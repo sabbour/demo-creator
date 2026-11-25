@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
@@ -9,6 +10,8 @@ import {
 } from "../shared/pack-intake.js";
 import {
   createPackChatState,
+  parseStoredPackChoiceCardV1,
+  parseStoredPackChatStateV1,
   packChatStateSchemaV1,
   type PackChatStateV1,
 } from "../shared/pack-chat.js";
@@ -27,7 +30,6 @@ import {
 } from "../shared/packs.js";
 import {
   computePackCandidateHash,
-  computePackRightsSourceHashV1,
   runPackControlChecksV1,
   validatePackPackageBytes,
   validatePackWorkspaceSnapshot,
@@ -165,7 +167,7 @@ export class PackStore {
     let raw: unknown;
     try { raw = JSON.parse(bytes.toString("utf8")); }
     catch { throw new Error("The saved Pack intake is not valid JSON."); }
-    const state = packIntakeStateSchemaV1.parse(raw);
+    const state = this.parseStoredPackIntake(raw);
     if (state.intakeId !== intakeId) throw new Error("The saved Pack intake identity changed.");
     return state;
   }
@@ -183,7 +185,7 @@ export class PackStore {
       let raw: unknown;
       try { raw = JSON.parse(bytes.toString("utf8")); }
       catch { throw new Error("A saved Pack intake is not valid JSON."); }
-      const state = packIntakeStateSchemaV1.parse(raw);
+      const state = this.parseStoredPackIntake(raw);
       if (entry.name !== path.basename(this.intakeDirectory(state.intakeId))) {
         throw new Error("The saved Pack intake folder does not match its record.");
       }
@@ -206,9 +208,9 @@ export class PackStore {
       const directory = this.intakeDirectory(state.intakeId);
       const target = path.join(directory, "intake.json");
       const bytes = await this.readRegularFile(target);
-      const current = bytes ? packIntakeStateSchemaV1.parse(JSON.parse(bytes.toString("utf8"))) : null;
+      const current = bytes ? this.parseStoredPackIntake(JSON.parse(bytes.toString("utf8"))) : null;
       const serialized = Buffer.from(JSON.stringify(state), "utf8");
-      if (current?.revision === state.revision && bytes?.equals(serialized)) return state;
+      if (current?.revision === state.revision && isDeepStrictEqual(current, state)) return state;
       if ((current?.revision ?? null) !== expectedRevision) {
         throw new Error("The saved Pack intake changed. Reload it before saving.");
       }
@@ -291,7 +293,7 @@ export class PackStore {
     let raw: unknown;
     try { raw = JSON.parse(bytes.toString("utf8")); }
     catch { throw new Error("The saved Pack Chat history is not valid JSON."); }
-    const state = packChatStateSchemaV1.parse(raw);
+    const state = parseStoredPackChatStateV1(raw);
     if (state.workspaceId !== workspaceId) throw new Error("The saved Pack Chat history belongs to another workspace.");
     return state;
   }
@@ -317,7 +319,7 @@ export class PackStore {
       const file = path.join(directory, "chat.json");
       const bytes = await this.readRegularFile(file);
       const current = bytes
-        ? packChatStateSchemaV1.parse(JSON.parse(bytes.toString("utf8")))
+        ? parseStoredPackChatStateV1(JSON.parse(bytes.toString("utf8")))
         : createPackChatState(state.workspaceId);
       if (current.workspaceId !== state.workspaceId || current.revision !== expectedRevision) {
         throw new Error("Pack Chat changed. Reload before saving.");
@@ -636,11 +638,6 @@ export class PackStore {
         throw new Error("The saved Pack evidence bytes do not match their receipt.");
       }
       const licenseBytes = item.licenseBytes;
-      if (receipt.rights.status === "reviewed" &&
-          (!(licenseBytes instanceof Uint8Array) || licenseBytes.byteLength === 0 ||
-           licenseBytes.byteLength > packLimitsV1.textBytes)) {
-        throw new Error("Reviewed Pack evidence needs its bounded license text.");
-      }
       if (licenseBytes) {
         try {
           new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes);
@@ -680,8 +677,6 @@ export class PackStore {
         : Buffer.from(value.licenseBase64, "base64");
       if (bytes.toString("base64") !== value.bytesBase64 ||
           bytes.byteLength !== receipt.byteCount || this.sha256(bytes) !== receipt.sha256 ||
-          (receipt.rights.status === "reviewed" &&
-            (!licenseBytes?.byteLength || licenseBytes.byteLength > packLimitsV1.textBytes)) ||
           (licenseBytes && licenseBytes.toString("base64") !== value.licenseBase64)) {
         throw new Error("The saved Pack evidence bytes do not match their receipt.");
       }
@@ -755,9 +750,7 @@ export class PackStore {
     const expectedPaths = new Set([
       ...candidate.output.files.map((file) => file.path),
       ...manifest.references.map((receipt) => receipt.filePath),
-      ...manifest.references.flatMap((receipt) =>
-        receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []),
-      ...(manifest.rights.status === "reviewed" ? [manifest.rights.licensePath] : []),
+      ...manifest.files.filter((file) => file.role === "license").map((file) => file.path),
       ...manifest.build.outputs.map((output) => output.path),
       ...manifest.files.filter((file) => file.role === "test-evidence").map((file) => file.path),
     ]);
@@ -778,14 +771,6 @@ export class PackStore {
         throw new Error("The Pack product build does not match its reviewed references.");
       }
     }
-    if (manifest.rights.status === "reviewed" &&
-        manifest.rights.sourceRevisionHash !== computePackRightsSourceHashV1(
-          candidate.contentHash,
-          manifest.references,
-          this.sha256,
-        )) {
-      throw new Error("The Pack rights review is stale for the selected references.");
-    }
     if (manifest.references.length !== candidate.output.selectedEvidenceIds.length ||
         manifest.assets.length !== candidate.output.selectedAssetIds.length) {
       throw new Error("The Pack evidence inventory does not match the editable candidate.");
@@ -794,16 +779,9 @@ export class PackStore {
       const savedReceipt = manifest.references.find((receipt) => receipt.evidenceId === evidenceId);
       const sourceReceipt = snapshot.selectedEvidence.find((receipt) => receipt.evidenceId === evidenceId);
       if (!savedReceipt || !sourceReceipt) throw new Error("The Pack evidence receipt is missing.");
-      const { filePath: _savedPath, rights: savedRights, ...savedMetadata } = savedReceipt;
-      const { filePath: _sourcePath, rights: sourceRights, ...sourceMetadata } = sourceReceipt;
-      const savedRightsMetadata = savedRights.status === "reviewed"
-        ? { ...savedRights, licensePath: null }
-        : savedRights;
-      const sourceRightsMetadata = sourceRights.status === "reviewed"
-        ? { ...sourceRights, licensePath: null }
-        : sourceRights;
-      if (JSON.stringify(savedMetadata) !== JSON.stringify(sourceMetadata) ||
-          JSON.stringify(savedRightsMetadata) !== JSON.stringify(sourceRightsMetadata)) {
+      const { filePath: _savedPath, rights: _savedRights, ...savedMetadata } = savedReceipt;
+      const { filePath: _sourcePath, rights: _sourceRights, ...sourceMetadata } = sourceReceipt;
+      if (JSON.stringify(savedMetadata) !== JSON.stringify(sourceMetadata)) {
         throw new Error("A Pack evidence receipt changed during materialization.");
       }
     }
@@ -898,6 +876,24 @@ export class PackStore {
       await this.fileSystem.unlink(temporary).catch(() => undefined);
       throw error;
     }
+  }
+
+  private parseStoredPackIntake(value: unknown): PackIntakeStateV1 {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return packIntakeStateSchemaV1.parse(value);
+    }
+    const record = value as Record<string, unknown>;
+    if (!Array.isArray(record.messages)) return packIntakeStateSchemaV1.parse(value);
+    return packIntakeStateSchemaV1.parse({
+      ...record,
+      messages: record.messages.map((message) => {
+        if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+        const stored = message as Record<string, unknown>;
+        return "choice" in stored && stored.choice !== undefined
+          ? { ...stored, choice: parseStoredPackChoiceCardV1(stored.choice) }
+          : message;
+      }),
+    });
   }
 
   workspaceDirectory(workspaceId: string): string {

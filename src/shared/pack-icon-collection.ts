@@ -64,7 +64,7 @@ export const packIconWorkspaceAssetSchemaV2 = z.strictObject({
   category: packTextSchema.optional(),
   mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
   selected: z.boolean(),
-  rightsLicenseHash: packHashSchema.nullable(),
+  rightsLicenseHash: packHashSchema.nullable().optional(),
   rightsGroupHash: packHashSchema.nullable().optional(),
   safety: z.strictObject({
     status: z.enum(["passing", "failing", "blocked", "not-run"]),
@@ -132,32 +132,6 @@ export const packIconCollectionFileSelectionSchemaV2 = z.strictObject({
 });
 export type PackIconCollectionFileSelectionV2 = z.infer<typeof packIconCollectionFileSelectionSchemaV2>;
 
-export const packIconCollectionRightsReviewSchemaV2 = z.strictObject({
-  binding: packWorkspaceBindingSchemaV1,
-  assetId: packIdSchema,
-  contentReviewed: z.literal(true),
-  licenseText: z.string().trim().min(1).max(1024 * 1024),
-  restrictions: z.array(packTextSchema).min(1).max(32),
-  attribution: packTextSchema,
-  allowPackAsset: z.literal(true),
-});
-export type PackIconCollectionRightsReviewV2 = z.infer<typeof packIconCollectionRightsReviewSchemaV2>;
-
-export const packIconCollectionGroupRightsReviewSchemaV2 = z.strictObject({
-  binding: packWorkspaceBindingSchemaV1,
-  assetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets)
-    .refine((assetIds) => new Set(assetIds).size === assetIds.length, {
-      message: "Icon IDs must be unique.",
-      path: ["assetIds"],
-    }),
-  contentReviewed: z.literal(true),
-  licenseText: z.string().trim().min(1).max(1024 * 1024),
-  restrictions: z.array(packTextSchema).min(1).max(32),
-  attribution: packTextSchema,
-  allowPackAsset: z.literal(true),
-});
-export type PackIconCollectionGroupRightsReviewV2 = z.infer<typeof packIconCollectionGroupRightsReviewSchemaV2>;
-
 export const packIconPreviewHandleSchemaV2 = z.strictObject({
   handleId: z.string().uuid(),
   mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
@@ -169,6 +143,8 @@ export const packIconPreviewRequestSchemaV2 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   assetId: packIdSchema,
   variant: z.enum(["original", "packaged"]),
+  displaySize: z.number().positive().max(2048).optional(),
+  pixelRatio: z.number().positive().max(8).optional(),
 });
 export type PackIconPreviewRequestV2 = z.infer<typeof packIconPreviewRequestSchemaV2>;
 

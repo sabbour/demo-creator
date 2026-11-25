@@ -42,14 +42,10 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
         hash(content.bytes) !== receipt.sha256) {
       throw new Error("Pack evidence bytes do not match their receipt.");
     }
-    if (receipt.rights.status === "reviewed") {
-      if (!content.licenseBytes?.byteLength || content.licenseBytes.byteLength > packLimitsV1.textBytes) {
-        throw new Error("Reviewed Pack evidence needs its bounded license text.");
-      }
-      decodeUtf8(content.licenseBytes, "The Pack evidence license is not valid UTF-8.");
-    } else if (content.licenseBytes && content.licenseBytes.byteLength > packLimitsV1.textBytes) {
+    if (content.licenseBytes && content.licenseBytes.byteLength > packLimitsV1.textBytes) {
       throw new Error("The Pack evidence license exceeds its byte limit.");
     }
+    if (content.licenseBytes) decodeUtf8(content.licenseBytes, "The Pack evidence license is not valid UTF-8.");
 
     const existing = this.evidence.get(receipt.evidenceId);
     const next = copyEvidence(receipt, content);
@@ -65,16 +61,12 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     for (const receipt of draft.manifest.references) {
       const bytes = files.get(receipt.filePath);
       const file = draft.manifest.files.find((entry) => entry.path === receipt.filePath);
-      const licenseBytes = receipt.rights.status === "reviewed"
-        ? files.get(receipt.rights.licensePath)
-        : undefined;
-      if (!bytes || !file || (receipt.rights.status === "reviewed" && !licenseBytes)) {
+      if (!bytes || !file) {
         throw new Error("The saved Pack evidence files are incomplete.");
       }
       this.register(receipt, {
         bytes,
         mimeType: file.mime,
-        ...(licenseBytes ? { licenseBytes } : {}),
       });
     }
   }
@@ -125,7 +117,6 @@ function evidenceModelBlockers(receipt: PackEvidenceReceiptV1, mimeType: string,
   if (receipt.redaction !== "reviewed" && receipt.redaction !== "not-required") {
     blockers.push("Review redaction before Send.");
   }
-  if (receipt.rights.status !== "reviewed") blockers.push("Review rights before Send.");
   if (!receipt.supplyPurposes.includes("model-context")) blockers.push("This reference is not approved for model context.");
   if (receipt.representation === "screenshot" || receipt.representation === "icon") {
     if (!["image/png", "image/jpeg", "image/webp"].includes(mimeType)) {

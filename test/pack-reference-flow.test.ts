@@ -914,6 +914,64 @@ test("Pack Chat renders a request proposal once on the assistant response", () =
   assert.ok(chatHistory.children[1]?.find("proposal"));
 });
 
+test("Pack Chat renders resolved origin approval after its user message", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const approval = new FakeElement("Approved for this Pack");
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      draft: "",
+      messages: [
+        { role: "user", status: "complete", text: "Build this icon Pack", requestId: "request-one" },
+        { role: "assistant", status: "complete", text: "I found the icons.", requestId: "request-one" },
+      ],
+      changeSets: [],
+    },
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [approval],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+  assert.equal(chatHistory.children[0]?.className, "chat-message chat-message-user");
+  assert.equal(chatHistory.children[1], approval);
+  assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
+});
+
 test("Pack Chat replaces a detached activity root after an asynchronous teardown", async () => {
   const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
     ts.ScriptTarget.Latest, true);

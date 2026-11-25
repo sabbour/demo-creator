@@ -33,19 +33,12 @@ export function createPackIconCollectionManifestV2(
   version = "0.1.0",
 ): PackManifestV2IconCollection {
   const iconBytes = Buffer.from("offline icon bytes");
-  const licenseBytes = Buffer.from("offline license terms");
   const validationBytes = Buffer.from("offline icon validation evidence");
   const fixtureHash = sha256(new TextEncoder().encode("labelled offline icon fixture"));
   const files: PackFileV1[] = [
     { path: "icons/original.png", role: "icon-original", mime: "image/png", byteCount: iconBytes.length, sha256: sha256(iconBytes) },
-    { path: "licenses/icon.txt", role: "license", mime: "text/plain", byteCount: licenseBytes.length, sha256: sha256(licenseBytes) },
     { path: "validation/icons.txt", role: "test-evidence", mime: "text/plain", byteCount: validationBytes.length, sha256: sha256(validationBytes) },
   ];
-  const rights = {
-    status: "reviewed" as const, licensePath: "licenses/icon.txt",
-    restrictions: ["Offline fixture terms"], attribution: "Offline fixture source",
-    sourceRevisionHash: sha256(iconBytes),
-  };
   const input = {
     assetInventory: fixtureHash, originals: fixtureHash, evidenceRights: fixtureHash,
     transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
@@ -54,15 +47,15 @@ export function createPackIconCollectionManifestV2(
     schemaVersion: 2, evidenceId: "icon-evidence", sourceId: "fixture-source", assetId: "icon-record",
     representation: "icon", filePath: "icons/original.png", byteCount: iconBytes.length, sha256: sha256(iconBytes),
     locator: { kind: "opaque", value: "fixture-source-revision" }, recordedAt: "2026-11-06T00:00:00Z",
-    redaction: "not-required", review: "reviewed", rights, supplyPurposes: ["pack-asset"],
+    redaction: "not-required", review: "reviewed", supplyPurposes: ["pack-asset"],
     provenance: { kind: "source-file", sourceRevisionHash: sha256(iconBytes) },
   }];
-  const validation = ["schema", "asset-safety", "source-evidence", "rights", "icon-identity"].map((check) => ({
+  const validation = ["schema", "asset-safety", "source-evidence", "icon-identity"].map((check) => ({
     validationId: `check-${check}`, check, testId: `offline-${check}`, testVersion: "1.0.0",
     status: "passing" as const, input: { ...input },
     evidencePaths: check === "schema" ? []
       : check === "source-evidence" ? ["icons/original.png"]
-        : check === "rights" ? ["licenses/icon.txt"] : ["validation/icons.txt"],
+        : ["validation/icons.txt"],
     reason: null, decisionRecordId: null,
   }));
   const manifest = packManifestSchemaV2IconCollection.parse({
@@ -76,7 +69,7 @@ export function createPackIconCollectionManifestV2(
     transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
     components: [], files, references,
     assets: [{ assetId: "icon-record", filePath: "icons/original.png", evidenceId: "icon-evidence" }],
-    rights, validation, blockedReasons: [],
+    validation, blockedReasons: [],
   });
   const inputBinding = computePackIconCollectionValidationBindingV2(manifest, sha256);
   return validatePackManifestV2IconCollection({

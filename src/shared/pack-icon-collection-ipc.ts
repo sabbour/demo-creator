@@ -6,8 +6,6 @@ export const packIconCollectionIpcChannels = {
   close: "pack-icon-collection:close",
   addFiles: "pack-icon-collection:add-files",
   selectAssets: "pack-icon-collection:select-assets",
-  reviewRights: "pack-icon-collection:review-rights",
-  reviewRightsGroup: "pack-icon-collection:review-rights-group",
   discoverBrowserInventory: "pack-icon-collection:discover-browser-inventory",
   startTask: "pack-icon-collection:start-task",
   stopTask: "pack-icon-collection:stop-task",

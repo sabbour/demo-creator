@@ -10,7 +10,7 @@ import {
   type PackManifest, type PackLibraryRecordV1, type PackIconCollectionEvidenceReceiptV2,
   type PackLocalSchemaV1, type PackJsonValue, type PackComponentV1, type PackFileV1,
   type PackBuildResultV1, type PackEvidenceReceiptV1,
-  packValidationArtifactSchemaV1, packRightsAttestationSchemaV1, type PackValidationInputHashesV1,
+  packValidationArtifactSchemaV1, type PackValidationInputHashesV1,
   packVersionSchema,
 } from "./packs.js";
 import {
@@ -142,7 +142,10 @@ function validateMime(files: readonly PackFileV1[]): void {
   };
   for (const file of files) requireThat(file.mime === mimeByExtension[file.path.split(".").at(-1)!], "files.mime", `MIME mismatch for "${file.path}".`);
 }
-function validateReceiptMetadata(receipt: Pick<PackEvidenceReceiptV1, "assetId" | "locator" | "supplyPurposes">): void {
+function validateReceiptMetadata(
+  receipt: Pick<PackEvidenceReceiptV1, "assetId" | "locator" | "supplyPurposes">,
+  draftLocalReview = false,
+): void {
   if (receipt.locator.kind === "public-url") {
     let url: URL;
     try { url = new URL(receipt.locator.value); } catch { throw new PackContractError("references.locator", "Invalid public URL."); }
@@ -150,8 +153,14 @@ function validateReceiptMetadata(receipt: Pick<PackEvidenceReceiptV1, "assetId" 
       "references.locator", "Use a sanitized HTTPS locator without credentials, query, or fragment.");
   }
   unique(receipt.supplyPurposes, "references.supplyPurposes");
-  if (receipt.assetId !== null) requireThat(receipt.supplyPurposes.includes("pack-asset"),
+  if (receipt.assetId !== null) requireThat(hasAssetPurpose(receipt, draftLocalReview),
     "references.assetId", "Asset IDs require a declared Pack asset purpose.");
+}
+
+// A draft is a local preview, so local-review covers it. Acceptance requires pack-asset.
+function hasAssetPurpose(receipt: Pick<PackEvidenceReceiptV1, "supplyPurposes">, draftLocalReview: boolean): boolean {
+  return receipt.supplyPurposes.includes("pack-asset") ||
+    (draftLocalReview && receipt.supplyPurposes.includes("local-review"));
 }
 
 export function validatePackLocalSchema(value: unknown): PackLocalSchemaV1 {
@@ -453,7 +462,6 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     validateReceiptMetadata(receipt);
     const file = inventory.get(receipt.filePath);
     requireThat(file && file.sha256 === receipt.sha256 && file.byteCount === receipt.byteCount, "references.filePath", "Receipt file integrity mismatch.");
-    if (receipt.rights.status === "reviewed") requireThat(inventory.get(receipt.rights.licensePath)?.role === "license", "references.rights.licensePath", "License file is missing.");
   }
   for (const asset of manifest.assets) {
     const receipt = manifest.references.find((r) => r.evidenceId === asset.evidenceId);
@@ -461,7 +469,6 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     requireThat(["font", "icon-original", "icon-transformed", "capture"].includes(inventory.get(asset.filePath)?.role ?? ""),
       "assets.filePath", "A declared packaged asset file is required.");
   }
-  if (manifest.rights.status === "reviewed") requireThat(inventory.get(manifest.rights.licensePath)?.role === "license", "rights.licensePath", "License file is missing.");
   unique(manifest.validation.map((r) => r.validationId), "validation.validationId");
   unique(manifest.validation.map((r) => r.check), "validation.check");
   requireThat(packValidationChecksV1.every((check) => manifest.validation.some((record) => record.check === check)),
@@ -472,20 +479,18 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     if (record.status !== "passing") requireThat(record.reason !== null, "validation.reason", "An incomplete or failed check needs a reason.");
     else {
       requireThat(record.reason === null, "validation.reason", "A passing check cannot have a blocking reason.");
-      if (["fidelity", "isolation", "rights", "evidence", "controls"].includes(record.check)) {
+      if (["fidelity", "isolation", "evidence", "controls"].includes(record.check)) {
         requireThat(record.evidencePaths.length > 0, "validation.evidencePaths", "Measured evidence is required.");
       }
       if (record.check === "fidelity") requireThat(record.fidelityThreshold !== null && record.scope === "product-capture", "validation.fidelityThreshold", "A fidelity threshold and product evidence are required.");
       if (record.check === "isolation") requireThat(record.scope === "native", "validation.scope", "Offline schemas do not prove isolation.");
-      if (record.check === "rights") requireThat(manifest.rights.status === "reviewed" &&
-        manifest.references.every((r) => r.rights.status === "reviewed"), "validation.rights", "Unresolved rights cannot pass.");
       if (record.check === "evidence") requireThat(manifest.productBuild.status === "captured" && manifest.references.length > 0 &&
         manifest.components.every((c) => c.evidenceIds.length > 0) && manifest.references.every((r) => r.review === "reviewed"), "validation.evidence", "Required reviewed evidence is missing.");
       if (record.check === "build") requireThat(build.status === "succeeded", "validation.build", "An unbuilt draft cannot pass build validation.");
     }
     requireThat(record.inputHashes.runtime === manifest.runtimeManifestHash, "validation.inputHashes.runtime", "Stale runtime validation.");
     requireThat(record.inputHashes.source === build.binding.sourceHash, "validation.inputHashes.source", "Stale source validation.");
-    if (expectedHashes && (manifest.status === "executable-candidate" ||
+    if (expectedHashes && record.check !== "rights" && (manifest.status === "executable-candidate" ||
         record.inputHashes.candidate !== undefined || record.inputHashes.rights !== undefined ||
         record.inputHashes.build !== undefined)) {
       const staleFields = Object.keys(expectedHashes)
@@ -497,11 +502,11 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
   }
   if (manifest.status === "executable-candidate") {
     requireThat(build.status === "succeeded", "status", "Executable candidates require a successful build.");
-    requireThat(manifest.productBuild.status === "captured" && manifest.rights.status === "reviewed" &&
+    requireThat(manifest.productBuild.status === "captured" &&
       manifest.components.every((c) => c.evidenceIds.length > 0) &&
-      manifest.references.every((r) => r.review === "reviewed" && r.rights.status === "reviewed") &&
-      manifest.validation.every((record) => record.status === "passing") &&
-      manifest.validation.every((record) => record.inputHashes.candidate && record.inputHashes.rights &&
+      manifest.references.every((r) => r.review === "reviewed") &&
+      manifest.validation.filter((record) => record.check !== "rights").every((record) => record.status === "passing") &&
+      manifest.validation.filter((record) => record.check !== "rights").every((record) => record.inputHashes.candidate &&
         record.inputHashes.build), "status", "Every current evidence, rights, build, fidelity, and isolation check must pass.");
   }
   return manifest;
@@ -528,8 +533,9 @@ export function validatePackManifestV2IconCollection(
   const inventory = new Map(manifest.files.map((file) => [file.path, file]));
   const linkedOriginals = new Set<string>();
   const linkedPackagedFiles = new Set<string>();
+  const draftLocalReview = manifest.status === "draft";
   for (const receipt of manifest.references) {
-    validateReceiptMetadata(receipt);
+    validateReceiptMetadata(receipt, draftLocalReview);
     requireThat(receipt.assetId !== null && receipt.representation === "icon" &&
       (receipt.schemaVersion === 2 || receipt.renderProfile === null),
       "references", "An icon receipt with no screen profile is required.");
@@ -543,16 +549,12 @@ export function validatePackManifestV2IconCollection(
     requireThat(original?.role === "icon-original" && original.sha256 === receipt.sha256 &&
       original.byteCount === receipt.byteCount, "references.filePath", "Original icon bytes must match their evidence receipt.");
     linkedOriginals.add(receipt.filePath);
-    if (receipt.rights.status === "reviewed") {
-      requireThat(inventory.get(receipt.rights.licensePath)?.role === "license",
-        "references.rights.licensePath", "License file is missing.");
-    }
   }
 
   const receiptByEvidenceId = new Map(manifest.references.map((item) => [item.evidenceId, item]));
   for (const asset of manifest.assets) {
     const receipt = receiptByEvidenceId.get(asset.evidenceId);
-    requireThat(receipt?.assetId === asset.assetId && receipt.supplyPurposes.includes("pack-asset"),
+    requireThat(receipt?.assetId === asset.assetId && hasAssetPurpose(receipt, draftLocalReview),
       "assets.evidenceId", "The selected icon must link to its Pack-asset receipt.");
     const original = inventory.get(receipt.filePath)!;
     const packaged = inventory.get(asset.filePath);
@@ -571,11 +573,6 @@ export function validatePackManifestV2IconCollection(
     if (file.role === "icon-original") requireThat(linkedOriginals.has(file.path), "files.path", "Unlinked original icon file.");
     if (file.role === "icon-transformed") requireThat(linkedPackagedFiles.has(file.path), "files.path", "Unlinked transformed icon file.");
   }
-  if (manifest.rights.status === "reviewed") {
-    requireThat(inventory.get(manifest.rights.licensePath)?.role === "license",
-      "rights.licensePath", "License file is missing.");
-  }
-
   unique(manifest.validation.map((record) => record.validationId), "validation.validationId");
   unique(manifest.validation.map((record) => record.check), "validation.check");
   requireThat(packIconCollectionValidationChecksV2.every((check) =>
@@ -586,7 +583,7 @@ export function validatePackManifestV2IconCollection(
     requireThat(record.input.transformVersion === manifest.transformVersion &&
       record.input.assetVerifierCompatibility === manifest.assetVerifierCompatibility,
     "validation.input", "Validation used a different transform or asset verifier.");
-    if (sha256) {
+    if (sha256 && record.check !== "rights") {
       requireThat(equalJson(record.input, computePackIconCollectionValidationBindingV2(manifest, sha256)),
         "validation.input", "Validation input hashes are stale.");
     }
@@ -598,19 +595,9 @@ export function validatePackManifestV2IconCollection(
           "validation.evidencePaths", "Asset safety and identity checks need test evidence.");
       }
       if (record.check === "source-evidence") {
-        requireThat(manifest.references.every((receipt) => receipt.review === "reviewed" &&
+        requireThat(manifest.references.every((receipt) =>
           hasSourceRevisionBinding(receipt) && evidencePathSet.has(receipt.filePath)),
-        "validation.source-evidence", "Reviewed source bytes and revision evidence are required.");
-      }
-      if (record.check === "rights") {
-        const licensePaths = [
-          ...(manifest.rights.status === "reviewed" ? [manifest.rights.licensePath] : []),
-          ...manifest.references.flatMap((receipt) => receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []),
-        ];
-        requireThat(manifest.rights.status === "reviewed" &&
-          manifest.references.every((receipt) => receipt.rights.status === "reviewed") &&
-          licensePaths.every((path) => evidencePathSet.has(path)),
-        "validation.rights", "Reviewed Pack and icon rights need linked license evidence.");
+        "validation.source-evidence", "Current source bytes and revision evidence are required.");
       }
     } else {
       requireThat(record.reason !== null, "validation.reason", "An incomplete or failed check needs a reason.");
@@ -618,11 +605,11 @@ export function validatePackManifestV2IconCollection(
   }
   if (manifest.status === "validated-candidate") {
     requireThat(sha256 !== undefined, "validation.input", "A hash verifier is required for validated candidates.");
-    requireThat(manifest.validation.every((record) => record.status === "passing"),
+    requireThat(manifest.validation.filter((record) => record.check !== "rights")
+      .every((record) => record.status === "passing"),
       "validation", "A validated candidate requires every applicable check to pass.");
-    requireThat(manifest.rights.status === "reviewed" &&
-      manifest.references.every((receipt) => receipt.review === "reviewed" && receipt.rights.status === "reviewed"),
-    "status", "A validated candidate requires reviewed source evidence and rights.");
+    requireThat(manifest.references.every((receipt) => hasSourceRevisionBinding(receipt)),
+    "status", "A validated candidate requires current source evidence.");
   }
   return manifest;
 }
@@ -693,7 +680,7 @@ export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: Pac
 export type PackSha256V1 = (bytes: Uint8Array) => string;
 
 export function computePackValidationInputHashesV1(
-  manifest: Pick<PackManifestV1, "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build" | "rights">,
+  manifest: Pick<PackManifestV1, "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build">,
   sha256: PackSha256V1,
 ): PackValidationInputHashesV1 {
   const inventory = new Map(manifest.files.map((file) => [file.path, file]));
@@ -707,19 +694,7 @@ export function computePackValidationInputHashesV1(
     references: digest(manifest.references),
     profile: digest(manifest.compatibility),
     runtime: manifest.runtimeManifestHash,
-    rights: digest([
-      manifest.rights,
-      manifest.rights.status === "reviewed"
-        ? [manifest.rights.licensePath, inventory.get(manifest.rights.licensePath)?.sha256]
-        : null,
-      manifest.references.map((receipt) => [
-        receipt.evidenceId,
-        receipt.rights,
-        receipt.rights.status === "reviewed"
-          ? inventory.get(receipt.rights.licensePath)?.sha256
-          : null,
-      ]),
-    ]),
+    rights: digest([]),
     build: manifest.build.status === "succeeded"
       ? manifest.build.buildHash
       : digest({
@@ -808,65 +783,6 @@ function validatePackValidationArtifacts(
         bytes.byteLength === evidence.byteCount && sha256(bytes) === evidence.sha256,
       `validation.${record.check}`, "A check evidence file is missing or changed.");
     }
-    if (record.check === "rights") {
-      const details = artifact.details;
-      const rights = manifest.rights;
-      const license = rights.status === "reviewed" ? inventory.get(rights.licensePath) : null;
-      const attestationPath = "rights/pack-attestation.json";
-      const attestationBytes = files.get(attestationPath);
-      let attestationValue: unknown;
-      try {
-        attestationValue = attestationBytes
-          ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(attestationBytes))
-          : null;
-      } catch {
-        throw new PackContractError("validation.rights", "The Pack rights attestation is not valid UTF-8 JSON.");
-      }
-      const attestation = attestationValue === null
-        ? null
-        : parse(packRightsAttestationSchemaV1, attestationValue);
-      const expectedRightsSourceHash = computePackRightsSourceHashV1(
-        manifest.build.binding.candidateHash,
-        manifest.references,
-        sha256,
-      );
-      const licensePath = rights.status === "reviewed" ? rights.licensePath : null;
-      const expectedRightsHash = rights.status === "reviewed"
-        ? computePackRightsHashV1(rights, license?.sha256 ?? "", sha256)
-        : null;
-      if (rights.status === "reviewed") {
-        requireThat(details !== null && typeof details === "object" && !Array.isArray(details) &&
-          "confirmRedistributionRights" in details && details.confirmRedistributionRights === true &&
-          "licensePath" in details && details.licensePath === licensePath &&
-          "licenseSha256" in details && details.licenseSha256 === license?.sha256 &&
-          attestation !== null && attestation.confirmRedistributionRights &&
-          attestation.candidateHash === manifest.build.binding.candidateHash &&
-          attestation.rightsSourceHash === expectedRightsSourceHash &&
-          attestation.rightsHash === expectedRightsHash &&
-          attestation.licensePath === licensePath &&
-          attestation.licenseSha256 === license?.sha256 &&
-          "rightsSourceHash" in details && details.rightsSourceHash === expectedRightsSourceHash &&
-          "rightsHash" in details && details.rightsHash === expectedRightsHash &&
-          record.evidencePaths.includes(attestationPath),
-        "validation.rights", "The rights report needs the author's permission confirmation and current license evidence.");
-      } else {
-        requireThat(record.status !== "passing" && attestation === null &&
-          details !== null && typeof details === "object" && !Array.isArray(details) &&
-          "confirmRedistributionRights" in details && details.confirmRedistributionRights === false,
-        "validation.rights", "Unreviewed Pack rights cannot pass.");
-      }
-      if (record.status === "passing") {
-        requireThat(manifest.references.every((receipt) => receipt.rights.status === "reviewed"),
-          "validation.rights", "Every selected reference needs reviewed redistribution rights.");
-      }
-      const requiredLicenses = [
-        ...(rights.status === "reviewed" ? [rights.licensePath] : []),
-        ...manifest.references.flatMap((receipt) =>
-          receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []),
-      ];
-      requireThat(requiredLicenses.every((licensePath) => record.evidencePaths.includes(licensePath)),
-        "validation.rights", "The rights check must include each reviewed license.");
-    }
     if (record.check === "fidelity" && record.status === "passing") {
       requireThat(artifact.evidence.filter((item) => item.mime === "image/png").length >= 2 &&
         artifact.details !== null && typeof artifact.details === "object" && !Array.isArray(artifact.details) &&
@@ -912,27 +828,6 @@ function validatePackValidationArtifacts(
   }
 }
 
-export function computePackRightsSourceHashV1(
-  candidateHash: string,
-  references: readonly PackEvidenceReceiptV1[],
-  sha256: PackSha256V1,
-): string {
-  return sha256(utf8(JSON.stringify([
-    candidateHash,
-    references.map((receipt) => [
-      receipt.evidenceId, receipt.sourceId, receipt.sourceRevision, receipt.captureRevision, receipt.sha256,
-    ]),
-  ])));
-}
-
-export function computePackRightsHashV1(
-  rights: { restrictions: string[]; attribution: string },
-  licenseHash: string,
-  sha256: PackSha256V1,
-): string {
-  return sha256(utf8(JSON.stringify([licenseHash, rights.restrictions, rights.attribution])));
-}
-
 export function computePackIconCollectionValidationBindingV2(
   manifest: PackManifestV2IconCollection, sha256: PackSha256V1,
 ): PackManifestV2IconCollection["validation"][number]["input"] {
@@ -945,13 +840,12 @@ export function computePackIconCollectionValidationBindingV2(
     receipt.assetId, receipt.evidenceId, receipt.filePath, receipt.byteCount, receipt.sha256,
     receipt.sourceId,
     receipt.schemaVersion === 1
-      ? [receipt.sourceRevision, receipt.rights.status === "reviewed" ? receipt.rights.sourceRevisionHash : null]
+      ? [receipt.sourceRevision]
       : receipt.provenance.sourceRevisionHash,
     receipt.locator,
   ]);
   const evidenceRights = [
-    manifest.rights,
-    references.map((receipt) => [receipt.evidenceId, receipt.review, receipt.rights, receipt.supplyPurposes]),
+    references.map((receipt) => [receipt.evidenceId, receipt.review, receipt.supplyPurposes]),
   ];
   return {
     assetInventory: sha256(utf8(JSON.stringify([files, assets]))),
@@ -1163,10 +1057,13 @@ export function validatePackLibraryRecord(
     record.contentHash === inspected.contentHash && record.acceptance.contentHash === inspected.contentHash,
   "library.contentHash", "Acceptance must bind the exact inspected Pack.");
   requireThat(packValidationChecksV1.every((check) => manifest.validation.some((r) => r.check === check && r.status === "passing")) &&
-    manifest.validation.every((r) => r.status === "passing"), "library.validation", "All required checks must pass.");
+    manifest.validation.filter((r) => r.check !== "rights").every((r) => r.status === "passing"),
+  "library.validation", "All required checks must pass.");
   unique(record.inspectedValidationHashes.map((r) => r.validationId), "library.inspectedValidationHashes");
-  requireThat(record.inspectedValidationHashes.length === manifest.validation.length, "library.inspectedValidationHashes", "Validation inventory mismatch.");
-  for (const validation of manifest.validation) {
+  const applicableValidation = manifest.validation.filter((item) => item.check !== "rights");
+  requireThat(record.inspectedValidationHashes.length === applicableValidation.length,
+    "library.inspectedValidationHashes", "Validation inventory mismatch.");
+  for (const validation of applicableValidation) {
     // This hash covers the canonical parsed validation record, not its own evidence file.
     requireThat(record.inspectedValidationHashes.some((r) => r.validationId === validation.validationId &&
       r.sha256 === sha256(utf8(JSON.stringify(validation)))), "library.inspectedValidationHashes", "Stale validation hash.");
@@ -1236,10 +1133,10 @@ export function validatePackCreatorWorkflowOutput(value: unknown, selection: Pac
 }
 export function validatePackSendReview(value: unknown, receipts: readonly PackEvidenceReceiptV1[]) {
   const review = parse(packSendReviewSchemaV1, value);
-  receipts.forEach(validateReceiptMetadata);
+  receipts.forEach((receipt) => validateReceiptMetadata(receipt));
   unique(review.evidence.map((e) => e.evidenceId), "send.evidence");
   for (const evidence of review.evidence) requireThat(receipts.some((r) => r.evidenceId === evidence.evidenceId &&
-    r.sha256 === evidence.sha256 && r.review === "reviewed" && r.rights.status === "reviewed" &&
+    r.sha256 === evidence.sha256 && r.review === "reviewed" &&
     r.supplyPurposes.includes("model-context") && r.provenance?.kind !== "synthetic-browser-fixture"),
   "send.evidence", "Current reviewed model-context evidence is required.");
   return review;

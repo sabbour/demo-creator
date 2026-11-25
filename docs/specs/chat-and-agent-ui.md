@@ -90,6 +90,10 @@ remain Planned.
 creation moves to the shared Chat, Canvas, and Browser workspace. Acceptance
 is Planned.
 
+**Status of the prototype Pack flow amendment:** Proposed for the Pack
+clauses of CHAT-69 through CHAT-72 and CHAT-77. **Acceptance:** Planned.
+See the [simplified Pack flow](./product-packs.md#simplified-pack-flow).
+
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
 contract is in
@@ -234,7 +238,7 @@ evidence below remains tied to its original version.
   the Canvas. Distinguish an agent suggestion from an author-confirmed
   value. For a broad request, propose a bounded scope for the author to
   confirm or revise. Do not invent required facts, evidence, identities,
-  targets, rights, or approvals. Missing generation inputs pause
+  targets, or approvals. Missing generation inputs pause
   generation, not the conversation or draft recovery. Preserve the
   capability's explicit defaults and optional inputs.
 
@@ -243,7 +247,7 @@ evidence below remains tied to its original version.
   request. A Canvas edit updates task state; approval requires the explicit
   author action specified by the capability's existing approval contract.
   Keep model Send, local change acceptance, capture and evidence review,
-  rights, library acceptance, resource creation, publishing, and destructive
+  resource creation, publishing, and destructive
   decisions separate. A changed bound input invalidates the affected
   approval or validation result.
 
@@ -289,7 +293,7 @@ The following capability contracts apply this shared rule:
 | --- | --- | --- |
 | Welcome and project creation | CHAT-55 and CHAT-64 through CHAT-68 below | Replace the standalone setup-form placement with A2UI in Chat bound to a project-setup Canvas. Retain required name/description validation, explicit Create, folder selection, and guarded creation. |
 | Project, edition, and reference authoring | [Demo authoring pipeline](./demo-authoring-pipeline.md) and CHAT-34/54 | Use Canvas editors and contextual A2UI over the same typed operations, source revisions, and review boundaries. |
-| Pack creation, reference collection, and icon setup | [PACK-37 through PACK-45](./product-packs.md#pack-37--gather-and-confirm-scope-in-pack-chat) | Use **New Pack** for both Pack types. Chat and the live Pack Canvas share scope, sources, and rights. Main creates the workspace from the minimum scope. Draft and library acceptance stay separate. |
+| Pack creation, reference collection, and icon setup | [Simplified Pack flow](./product-packs.md#simplified-pack-flow) | Use **New Pack** for both Pack types. Chat and the live Pack Canvas share scope and sources. Main creates the workspace from the minimum scope and saves the ready Pack after build. |
 | Settings, connections, and prerequisites | [Setup and connections](./setup-and-connections-wizard.md) | Present progressive A2UI setup in Chat with a bound Settings/connection Canvas, rather than a static wizard or settings form. Preserve sign-in, secrets, cost disclosure, and resource approvals. |
 | Capture and evidence | [Live capture browser](./live-capture-browser.md) | Drive app-owned setup and review through Chat/A2UI and bound task state while retaining native browser controls, takeover, exact-byte selection, and Send boundaries. |
 | Validation, render, publish, and delivery | [Quality gates](./quality-gates.md) and [Render and delivery](./render-and-delivery.md) | Gather workflow inputs in Chat/A2UI, reflect edits and actual results in Canvas, and retain deterministic gates and explicit external-effect approvals. |
@@ -349,7 +353,7 @@ paths. Pack shows live activity; project chat streams reply text.
   or HTTPS targets, and closes only tabs the agent opened. Source proposals
   retain the inspected page URL. Main enforces site approval and runs
   permitted capture, acquisition, build, and preview in the same task.
-  Authors decide source rights and library acceptance separately.
+  Main saves the ready Pack and makes it available in demos.
   Pack intake has canvas, icon-target, website-target, and target-browser
   skills. Icon Chat has canvas, icon-target, and target-browser skills.
   Component Chat has canvas, website-target, and target-browser skills.
@@ -369,9 +373,8 @@ paths. Pack shows live activity; project chat streams reply text.
   Demo editor or Pack Canvas. A capability response supplies the valid
   actions and input schemas. Action calls carry the current revision and fail
   on stale revisions or a foreign owner. Immediate Canvas actions update the
-  visible state. Protected acquisition, capture, rights, validation, build,
-  and acceptance actions return an approval-required result and retain the
-  existing host confirmation.
+  visible state. Main enforces site approval and capture privacy. Main applies
+  valid local Pack edits and builds without separate confirmation cards.
   Any authorized agent controlling the shared browser shows a transient,
   non-interactive action indicator. It never includes typed values or
   credentials. The browser uses an actual desktop page viewport that is
@@ -1492,7 +1495,7 @@ declare these actions; a Pack-specific catalog extension and its schemas
 must be approved and tested before enabling them. Unknown, stale, malformed,
 or historical actions do nothing. Except for an explicit CHAT-57 question
 answer, no A2UI action starts a model request; no A2UI action grants capture,
-edit, rights, or acceptance. A broken surface cannot hide the candidate or chat.
+edit authority. A broken surface cannot hide the Pack or Chat.
 See [Pack Creator](./product-packs.md#unified-pack-authoring-experience-accepted)
 and [ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md).
 The proposed default model selection for generation is in
@@ -1504,6 +1507,11 @@ stale-target behavior in
 Normal Send sends the disclosed request without a second approval.
 
 #### Pack choice and approval cards (Proposed)
+
+In the prototype, use approval cards for site access. The
+[simplified Pack flow](./product-packs.md#simplified-pack-flow) supersedes
+Pack scope review and standalone change approval cards. Main keeps the
+owner and payload checks below.
 
 **Acceptance:** Planned. See [ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
 in the [architecture overview](../architecture/overview.md#9-architecture-decisions)
@@ -4154,12 +4162,12 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Every app workflow uses Chat/A2UI and a bound Canvas, with no static data-entry forms (CHAT-69). | Inventory Welcome, project/edition/reference authoring, component and icon Pack creation/refinement, Settings/connections/prerequisites, capture/evidence, validation, render, publish, and delivery. Cover reference URLs before and after Pack creation, icon collection scope/source/rights, optional paths, and recovery. Reject static data-entry forms and required raw schema entry; retain host action and approval controls. Exercise keyboard and screen-reader input, narrow layouts, typed replies, and direct Canvas editing. | Planned |
+| Every app workflow uses Chat/A2UI and a bound Canvas, with no static data-entry forms (CHAT-69). | Inventory Welcome, project/edition/reference authoring, component and icon Pack creation/refinement, Settings/connections/prerequisites, capture/evidence, validation, render, publish, and delivery. Cover reference URLs before and after Pack creation, icon collection scope and sources, optional paths, and recovery. Reject static data-entry forms and required raw schema entry; retain host action and approval controls. Exercise keyboard and screen-reader input, narrow layouts, typed replies, and direct Canvas editing. | Planned |
 | Pack cards keep identity through unrelated state updates. | Resolve a card after a revision change. Submit a duplicate, wrong owner, or changed payload. Fail a resolution and offer a fresh retry from the stale card. Count one model dispatch for a model-facing choice click. | Planned |
 | Pack Canvas pauses affected work on a changed author value. | During an active request, blur an unchanged value, reflect an agent update, and commit a different author value. Keep the first two running. Pause affected work in the third case and preserve the edit for Send. | Planned |
 | Chat/A2UI and Canvas share one versioned task state, preserve conflicts, and send current permitted state to the agent before its next action (CHAT-70). | Edit through each view and inspect the other view and the next agent-visible state. Edit while planning, a tool call, or generation is pending; hold dependent dispatch, reject stale results, and preserve newer and conflicting values. Assert that editing or resolving a conflict never automatically replans, resends, or restarts generation. The author's explicit Send resumes with current permitted state after disclosure and preflight. Cover unsaved edits, owner switches, duplicate/out-of-order updates, failed synchronization, and stale A2UI. | Planned |
 | Missing or ambiguous input produces focused questions without inventing scope (CHAT-71). | Start incomplete and broad requests in each workflow. Answer through A2UI, typed Chat, and Canvas; assert confirmed answers are reused, optional inputs stay optional, suggestions remain distinct, and dependent work pauses without blocking conversation or losing a draft. | Planned |
-| Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, rights, validation, library acceptance, publish, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
+| Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, Pack site approval, Demo publishing, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
 | Setup requires connected Copilot; existing local work remains available (CHAT-73). | Exercise signed-out, disconnected, failed/checking readiness, mid-setup disconnect, saved A2UI/legacy proposals, and reconnect across Welcome, new component/icon Packs, and Settings/connections. Assert the connection-required message, no host-authored offline setup path, no new setup effect, preserved drafts, reachable Copilot connection/check actions, and deliberate continuation after a current readiness check. Keep existing-project opening, editing/saving, transaction reconciliation, author browsing, deterministic local validation, and local icon packaging available under their existing guards. Assert no artificial model request, automatic Send, or replayed creation/approval after reconnect. | Planned |
 
 ### Accepted Home and first-story fixes — all checks Planned
@@ -4377,9 +4385,9 @@ the pending Pack patch; they are migration targets, not acceptance evidence.
 | Add a reference to a saved Pack workspace | `src\renderer\index.ts:10690–10721` | Fixed Website address field and Add reference action. |
 | Edit reference metadata | `src\renderer\index.ts:13088–13181` | Modal form for URL, title, and description; file-backed references retain title/description entry. |
 | Set up an icon collection | `src\renderer\pack-creator.ts:2033–2079` | `renderIconStart` collects collection name, version, intended contents, and public source pages in a static form. |
-| Name an icon source and record rights data | `src\renderer\pack-creator.ts:2109–2121`, `2212–2256` | Source-label entry before file selection, then license text, restrictions, and attribution fields. Explicit rights confirmations remain separate host-held decisions. |
+| Name a local icon source | `src\renderer\pack-creator.ts:2109–2121` | Source-label entry before file selection. |
 | Revise a component Pack brief | `src\renderer\pack-creator.ts:2549–2605` | Fixed Product name and Creation request fields with Apply brief. |
-| Configure capture and record evidence rights | `src\renderer\pack-creator.ts:2982–3001`, `3223–3243` | Saved-reference/surface/profile choices and page state, then license terms, restrictions, and attribution entry. Capture, content-review, and model-use decisions retain their existing gates. |
+| Configure capture | `src\renderer\pack-creator.ts:2982–3001` | Saved-reference, surface, and profile choices and page state. Keep capture privacy and model-use decisions. |
 | Add or edit a planned action | `src\renderer\index.ts:13749–13813` | Fixed action type, summary, and target form with Save/Cancel, built as a `div` rather than a `<form>`. |
 
 #### Controls and editors that need binding, not a form count

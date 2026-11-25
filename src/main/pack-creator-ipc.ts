@@ -82,8 +82,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.captureBrowserEvidence(window, args[0]));
   handle(packCreatorIpcChannels.discardBrowserCapture, 1, (window, args) =>
     options.workspaces.discardBrowserCapture(window, args[0]));
-  handle(packCreatorIpcChannels.reviewBrowserEvidenceRights, 1, (window, args) =>
-    options.workspaces.reviewBrowserEvidenceRights(window, args[0]));
+  handle(packCreatorIpcChannels.reviewBrowserEvidence, 1, (window, args) =>
+    options.workspaces.reviewBrowserEvidence(window, args[0]));
   handle(packCreatorIpcChannels.sendDisclosure, 1, (window, args) =>
     options.workspaces.getSendDisclosure(window, packIdSchema.parse(args[0])));
   handle(packCreatorIpcChannels.acceptanceData, 1, (window, args) =>
@@ -157,10 +157,6 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       options.iconCollections!.addFiles(window, args[0]));
     handle(iconChannels.selectAssets, 1, (window, args) =>
       options.iconCollections!.selectAssets(window, args[0]));
-    handle(iconChannels.reviewRights, 1, (window, args) =>
-      options.iconCollections!.reviewRights(window, args[0]));
-    handle(iconChannels.reviewRightsGroup, 1, (window, args) =>
-      options.iconCollections!.reviewRightsGroup(window, args[0]));
     handle(iconChannels.discoverBrowserInventory, 1, (window, args) =>
       options.iconCollections!.discoverBrowserInventory(window, args[0]));
     handle(iconChannels.startTask, 1, (window, args) =>

@@ -68,8 +68,6 @@ const api: DesktopApi = {
   closePackIconCollection: (binding) => ipcRenderer.invoke(iconPackChannels.close, binding),
   addPackIconFiles: (request) => ipcRenderer.invoke(iconPackChannels.addFiles, request),
   selectPackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.selectAssets, request),
-  reviewPackIconRights: (request) => ipcRenderer.invoke(iconPackChannels.reviewRights, request),
-  reviewPackIconRightsGroup: (request) => ipcRenderer.invoke(iconPackChannels.reviewRightsGroup, request),
   discoverPackIconBrowserInventory: (binding) =>
     ipcRenderer.invoke(iconPackChannels.discoverBrowserInventory, binding),
   startPackIconCreationTask: (request) => ipcRenderer.invoke(iconPackChannels.startTask, request),
@@ -104,7 +102,7 @@ const api: DesktopApi = {
   selectPackEvidence: (binding, ids) => ipcRenderer.invoke(packChannels.selectEvidence, binding, ids),
   capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
   discardPackBrowserCapture: (request) => ipcRenderer.invoke(packChannels.discardBrowserCapture, request),
-  reviewPackBrowserEvidenceRights: (review) => ipcRenderer.invoke(packChannels.reviewBrowserEvidenceRights, review),
+  reviewPackBrowserEvidence: (review) => ipcRenderer.invoke(packChannels.reviewBrowserEvidence, review),
   getPackSendDisclosure: (modelId) => ipcRenderer.invoke(packChannels.sendDisclosure, modelId),
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
   acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),

@@ -229,22 +229,11 @@ function pendingChoiceOwner(
   };
 }
 
-test("workspace routes rights review and candidate validation to the main service", async () => {
+test("workspace routes candidate validation to the main service", async () => {
   const harness = createHarness(async () => null);
   const workspace = harness.service.create(harness.window, makeBrief());
   const binding = makeBinding(workspace);
 
-  await assert.rejects(harness.service.command(harness.window, {
-    schemaVersion: 1,
-    kind: "review-pack-rights",
-    binding,
-    review: {
-      licenseText: "Pack redistribution license.",
-      restrictions: ["Redistribution is permitted."],
-      attribution: "Product Main authors.",
-      confirmRedistributionRights: true,
-    },
-  }), /Create a Pack candidate before reviewing rights/i);
   await assert.rejects(harness.service.command(harness.window, {
     schemaVersion: 1,
     kind: "validate-candidate",
@@ -409,7 +398,7 @@ test("Pack Canvas tools validate actions, revisions, owners, and approvals", asy
       componentTools.find((tool) => tool.name === "canvas_list_capabilities")!,
       {},
     ) as string) as typeof capabilities;
-    for (const action of ["capture", "review-rights", "validate", "build", "accept"]) {
+    for (const action of ["capture", "validate", "build", "accept"]) {
       const schema = componentCapabilities.actions.find((item) => item.name === action)?.inputSchema;
       assert.deepEqual(Object.keys(schema ?? {}).sort(), [
         "additionalProperties", "properties", "required", "type",
@@ -629,6 +618,185 @@ test("UUID-prefixed icon intake creates a workspace and binds Pack Chat through 
     unregister();
     harness.destroy();
   }
+});
+
+test("Pack Chat load preserves an auto-promoted intake reply until its build finishes", async () => {
+  const inventory = {
+    pageUrl: "https://example.test/icons",
+    inventoryHash: "e".repeat(64),
+    totalCount: 1,
+    uniqueContentCount: 1,
+    expectedTotal: 1,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-24T00:00:00.000Z",
+  };
+  const buildGate = deferred<PackIconCollectionWorkspaceSnapshotV2>();
+  const buildStarted = deferred<void>();
+  let approved = false;
+  let iconSnapshot = makeIconChatSnapshot();
+  let iconService!: PackIconCollectionWorkspaceService;
+  let reviewId = "";
+  let inventoryReads = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => iconService,
+    async () => {
+      const tool = harness.service.acquisitionTools(harness.window)
+        .find((item) => item.name === "pack_download_icons");
+      assert.ok(tool?.handler);
+      const result = await tool.handler({ inventoryHash: inventory.inventoryHash }, {
+        sessionId: "session",
+        toolCallId: "intake-auto-build",
+        toolName: "pack_download_icons",
+        arguments: { inventoryHash: inventory.inventoryHash },
+      });
+      const downloadResult = JSON.parse(String(result));
+      assert.equal(downloadResult.status, "download_queued");
+      assert.match(
+        downloadResult.nextStep,
+        /Do not call any more tools\. Return your final answer now\./u,
+      );
+      const readsBeforeCanvas = inventoryReads;
+      const canvasState = await harness.service.canvasTools(harness.window)
+        .find((item) => item.name === "canvas_get_state")!.handler!({}, {
+          sessionId: "session",
+          toolCallId: "intake-canvas-state",
+          toolName: "canvas_get_state",
+          arguments: {},
+        });
+      assert.deepEqual(canvasState, {
+        textResultForLlm:
+          "The download is queued. Do not call any more tools. Return your final answer now.",
+        resultType: "failure",
+      });
+      assert.equal(inventoryReads, readsBeforeCanvas);
+      return {
+        message: "The icon Pack is being downloaded and built.",
+        scope: {
+          productName: "Recovered icons",
+          surfaces: null,
+          references: [inventory.pageUrl],
+          version: "1.0.0",
+          intendedContents: "The discovered icons",
+        },
+        changeSet: null,
+        a2uiMessages: [],
+      };
+    },
+    undefined,
+    undefined,
+    async (_window: ReferenceBrowserWindow, hash?: string) => {
+      inventoryReads += 1;
+      return !hash || hash === inventory.inventoryHash
+        ? structuredClone(inventory)
+        : null;
+    },
+    undefined,
+    {
+      isOriginApprovedForPack: () => approved,
+      ensureOriginApprovedForPack: async () => { approved = true; },
+    },
+  );
+  iconService = {
+    create: async () => iconSnapshot,
+    currentSnapshot: (window: ReferenceBrowserWindow) =>
+      window === harness.window ? iconSnapshot : null,
+    setDiscoveredInventory: async () => iconSnapshot,
+    addBrowserInventory: async () => iconSnapshot,
+    buildForAgent: async () => {
+      buildStarted.resolve();
+      iconSnapshot = await buildGate.promise;
+      return iconSnapshot;
+    },
+    preview: async () => ({ handleId: "preview-auto-build" }),
+    readPreview: () => {},
+  } as unknown as PackIconCollectionWorkspaceService;
+
+  const intake = harness.service.startPackIntake(
+    harness.window,
+    `intake-${randomUUID()}`,
+    "icons",
+  );
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    message: "Download the discovered icons and build the Pack.",
+    modelId: "model-live",
+  });
+  reviewId = review.reviewId;
+  const sending = harness.service.sendPackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    reviewId,
+  });
+  await buildStarted.promise;
+  const binding = {
+    workspaceId: iconSnapshot.workspaceId,
+    expectedWorkspaceRevision: iconSnapshot.revision,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const orphanRequestId = `request-${randomUUID()}`;
+  const chat = harness.chatStates.get(iconSnapshot.workspaceId)!;
+  chat.messages.push({
+    messageId: `message-${randomUUID()}`,
+    requestId: orphanRequestId,
+    role: "assistant",
+    text: "Interrupted request.",
+    status: "sending",
+    createdAt: "2026-11-24T12:00:00.000Z",
+  });
+
+  const recovered = await harness.service.loadPackChat(harness.window, binding);
+  assert.equal(
+    recovered.messages.find((message) =>
+      message.requestId === reviewId && message.role === "assistant")?.status,
+    "sending",
+  );
+  assert.equal(
+    recovered.messages.find((message) => message.requestId === orphanRequestId)?.status,
+    "failed",
+  );
+
+  iconSnapshot = {
+    ...iconSnapshot,
+    revision: iconSnapshot.revision + 1,
+    candidate: {
+      candidateId: "candidate-auto-build",
+      revision: 0,
+      contentHash: "c".repeat(64),
+      status: "validated-candidate",
+      packageContentHash: "c".repeat(64),
+      validation: [],
+      assets: [],
+    } as unknown as PackIconCollectionWorkspaceSnapshotV2["candidate"],
+  };
+  buildGate.resolve(iconSnapshot);
+  await sending;
+
+  const complete = await harness.service.loadPackChat(harness.window, {
+    ...binding,
+    expectedWorkspaceRevision: iconSnapshot.revision,
+    candidateId: iconSnapshot.candidate?.candidateId ?? null,
+    expectedCandidateRevision: iconSnapshot.candidate?.revision ?? null,
+    candidateHash: iconSnapshot.candidate?.contentHash ?? null,
+  });
+  assert.equal(
+    complete.messages.find((message) =>
+      message.requestId === reviewId && message.role === "assistant")?.status,
+    "complete",
+  );
+  harness.destroy();
 });
 
 test("icon collection snapshots bind and release the browser owner revision", () => {
@@ -1626,55 +1794,9 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   assert.equal(asset.receipt.provenance.kind, "shared-browser");
   assert.equal(asset.receipt.provenance.pageUrl, "https://catalog.example.test/reference");
   assert.equal(asset.receipt.provenance.selector, "svg[data-approved-icon]");
-  assert.equal(asset.receipt.review, "pending");
-
-  turns.push({
-    response: {
-      message: "Record the rights supplied by the author.",
-      changeSet: {
-        summary: "Record reviewed redistribution rights.",
-        change: {
-          kind: "review-rights",
-          assetId: asset.assetId,
-          licenseText: "The source terms allow redistribution in this Pack.",
-          restrictions: ["Keep the source attribution."],
-          attribution: "Shared page originals",
-        },
-      },
-      a2uiMessages: [],
-    },
-  });
-  const rightsReview = await invoke(packCreatorIpcChannels.chatPrepare, {
-    binding: workspaceBinding(),
-    message: "The selected source allows this exact icon to be redistributed in the Pack. Keep attribution.",
-    modelId: "model-live",
-  }) as { reviewId: string };
-  const rightsProposed = await invoke(packCreatorIpcChannels.chatSend, {
-    binding: workspaceBinding(),
-    reviewId: rightsReview.reviewId,
-  }) as PackChatStateV1;
-  await invoke(
-    packCreatorIpcChannels.resolveChoice,
-    pendingChoiceOwner(
-      await invoke(packCreatorIpcChannels.chatLoad, workspaceBinding()),
-      rightsProposed.changeSets.at(-1)!.changeSetId,
-    ),
-  );
-  snapshot = iconService.currentSnapshot(harness.window)!;
-  assert.equal(snapshot.assets[0]?.receipt.review, "pending");
-  assert.equal(snapshot.assets[0]?.receipt.rights.status, "unresolved");
-  await invoke(packIconCollectionIpcChannels.reviewRights, {
-    binding: workspaceBinding(),
-    assetId: asset.assetId,
-    contentReviewed: true,
-    licenseText: "The source terms allow redistribution in this Pack.",
-    restrictions: ["Keep the source attribution."],
-    attribution: "Shared page originals",
-    allowPackAsset: true,
-  });
+  assert.equal(asset.receipt.review, "reviewed");
   snapshot = iconService.currentSnapshot(harness.window)!;
   assert.equal(snapshot.assets[0]?.receipt.review, "reviewed");
-  assert.equal(snapshot.assets[0]?.receipt.rights.status, "reviewed");
   assert.deepEqual(snapshot.assets[0]?.receipt.supplyPurposes, ["local-review", "pack-asset"]);
   await control.stop();
 
@@ -1690,7 +1812,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   assert.equal(snapshot.creationTask?.status, "paused", snapshot.creationTask?.message);
   assert.equal(snapshot.candidate?.status, "validated-candidate");
   assert.deepEqual(snapshot.candidate?.validation.map((item) => item.status), [
-    "passing", "passing", "passing", "passing", "passing",
+    "passing", "passing", "passing", "passing",
   ]);
   assert.equal(snapshot.candidate?.packageContentHash?.length, 64);
 
@@ -1700,7 +1822,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   }) as { packId: string; version: string; contentHash: string };
   const loaded = await invoke(packIconCollectionIpcChannels.loadAccepted, accepted.packId, accepted.version) as {
     manifest: {
-      references: Array<{ provenance: { kind: string; pageUrl?: string }; rights: { status: string } }>;
+      references: Array<{ provenance: { kind: string; pageUrl?: string } }>;
       assets: Array<{ assetId: string }>;
     };
     files: Array<{ path: string; bytes: Uint8Array }>;
@@ -1708,7 +1830,6 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   assert.equal(accepted.contentHash, snapshot.candidate?.packageContentHash);
   assert.equal(loaded.manifest.references[0]?.provenance.kind, "shared-browser");
   assert.equal(loaded.manifest.references[0]?.provenance.pageUrl, "https://catalog.example.test/reference");
-  assert.equal(loaded.manifest.references[0]?.rights.status, "reviewed");
   assert.equal(loaded.manifest.assets.length, 1);
   const originalPath = snapshot.assets[0]!.receipt.filePath;
   assert.deepEqual(
@@ -2145,6 +2266,117 @@ test("one icon-intent turn changes the intake kind and preserves its owner and d
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
 });
 
+test("failed first icon download keeps the migrated chat reply failed", async (t) => {
+  const root = await makeTestDirectory();
+  t.after(() => root.cleanup());
+  const inventory = {
+    pageUrl: "https://icons.example.test/gallery",
+    inventoryHash: "a".repeat(64),
+    totalCount: 1,
+    uniqueContentCount: 1,
+    expectedTotal: 1,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-24T12:00:00.000Z",
+  };
+  const store = new PackIconCollectionStore(path.join(root.path, "user-data"));
+  const library = new PackLibraryStore(path.join(root.path, "user-data"));
+  let iconService!: PackIconCollectionWorkspaceService;
+  let harness!: ReturnType<typeof createHarness>;
+  iconService = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async () => [{
+      stableId: "icon-one",
+      name: "Icon One",
+      selector: "svg",
+      pageUrl: inventory.pageUrl,
+      sourceUrl: null,
+      mime: "image/svg+xml",
+      bytes: new TextEncoder().encode("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+    }],
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: () => {},
+  });
+  iconService.buildForAgent = async () => {
+    throw new Error("The Pack build failed.");
+  };
+  harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => iconService,
+    async () => {
+      const tool = harness.service.acquisitionTools(harness.window)
+        .find((item) => item.name === "pack_download_icons")!;
+      await tool.handler!({ inventoryHash: inventory.inventoryHash }, {
+        sessionId: "session",
+        toolCallId: "download",
+        toolName: "pack_download_icons",
+        arguments: { inventoryHash: inventory.inventoryHash },
+      });
+      return {
+        message: "Download and build the icon.",
+        scope: {
+          kind: "icons",
+          productName: "Failed Build Icons",
+          surfaces: null,
+          references: [inventory.pageUrl],
+          version: "1.0.0",
+          intendedContents: "One icon.",
+        },
+        a2uiMessages: [],
+      };
+    },
+    (workspaceId) => store.workspaceDirectory(workspaceId),
+    undefined,
+    async (_window, hash) => !hash || hash === inventory.inventoryHash ? structuredClone(inventory) : null,
+    undefined,
+    {
+      isOriginApprovedForPack: () => true,
+      ensureOriginApprovedForPack: async () => {},
+    },
+  );
+  t.after(() => harness.destroy());
+  const intake = harness.service.startPackIntake(
+    harness.window, "intake-failed-first-download", "icons");
+  const scoped = await harness.service.updatePackIntakeScope(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    scope: {
+      ...intake.scope,
+      productName: "Failed Build Icons",
+      version: "1.0.0",
+      intendedContents: "One icon.",
+      references: [inventory.pageUrl],
+    },
+  });
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId: scoped.intakeId,
+    revision: scoped.revision,
+    message: "Download and build the icon.",
+    modelId: "model-live",
+  });
+  await assert.rejects(
+    harness.service.sendPackIntake(harness.window, {
+      intakeId: scoped.intakeId,
+      reviewId: review.reviewId,
+    }),
+    /Pack build failed/u,
+  );
+  const snapshot = iconService.currentSnapshot(harness.window);
+  assert.ok(snapshot);
+  const reply = harness.chatStates.get(snapshot.workspaceId)?.messages.at(-1);
+  assert.equal(reply?.status, "failed");
+  assert.equal(reply?.text, "The icon download failed: The Pack build failed.");
+});
+
 test("Pack Chat dispatches the reviewed message and stores a separate response history", async () => {
   const dispatches: Array<{ prompt: string; modelId: string; signal: AbortSignal; context: string | undefined }> = [];
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
@@ -2183,16 +2415,6 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
       stateDescription: "After sign in.",
     },
   });
-  await harness.service.updatePackChatFromCanvas(harness.window, {
-    binding,
-    summary: "Record the capture rights.",
-    change: {
-      kind: "capture-rights",
-      licenseText: "Approved capture terms.",
-      restrictions: ["Keep the captured page within this Pack."],
-      attribution: "Product team.",
-    },
-  });
   const review = await harness.service.preparePackChat(harness.window, {
     binding,
     message: "Suggest a header layout.",
@@ -2224,14 +2446,6 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
       surfaceId: "overview",
       profileId: "desktop-light",
       stateDescription: "After sign in.",
-    },
-  }, {
-    summary: "Record the capture rights.",
-    change: {
-      kind: "capture-rights",
-      licenseText: "Approved capture terms.",
-      restrictions: ["Keep the captured page within this Pack."],
-      attribution: "Product team.",
     },
   }]);
   assert.deepEqual(prompt.references, [{ referenceId: "source-main", url: referenceUrl }]);
@@ -2353,7 +2567,6 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
   };
   let iconService: PackIconCollectionWorkspaceService | null = null;
   const dispatches: Array<{ prompt: string; modelId: string; signal: AbortSignal }> = [];
-  let rightsReviews = 0;
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined, undefined,
     async (prompt, modelId, signal, context) => {
       dispatches.push({ prompt: context ?? prompt, modelId, signal });
@@ -2366,22 +2579,7 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
           },
         };
       }
-      if (dispatches.length === 2) {
-        return {
-          message: "I propose recording the source rights.",
-          changeSet: {
-            summary: "Record the search icon rights.",
-            change: {
-              kind: "review-rights",
-              assetId: "asset-icon-chat-two",
-              licenseText: "Public icon library license.",
-              restrictions: ["Do not remove attribution."],
-              attribution: "Public icon library.",
-            },
-          },
-        };
-      }
-      if (dispatches.length === 4) {
+      if (dispatches.length === 3) {
         return {
           message: "I propose updating the saved collection brief.",
           changeSet: {
@@ -2411,10 +2609,6 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
           selected: request.assetIds.includes(asset.assetId),
         })),
       };
-      return iconSnapshot;
-    },
-    reviewRights: async () => {
-      rightsReviews += 1;
       return iconSnapshot;
     },
     addFiles: async () => iconSnapshot,
@@ -2524,42 +2718,6 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     ]);
 
     const nextBinding = { ...binding, expectedWorkspaceRevision: iconSnapshot.revision };
-    const rightsReview = await invoke(packCreatorIpcChannels.chatPrepare, {
-      binding: nextBinding,
-      message: "Record the search icon rights.",
-      modelId: "model-live",
-    }) as { reviewId: string; prompt: string };
-    const proposedRights = await invoke(packCreatorIpcChannels.chatSend, {
-      binding: nextBinding,
-      reviewId: rightsReview.reviewId,
-    }) as PackChatStateV1;
-    const updatedPrompt = JSON.parse(dispatches[1]!.prompt) as Record<string, unknown>;
-    assert.deepEqual(updatedPrompt.selectedIcons, [{
-      assetId: "asset-icon-chat-two",
-      name: "search",
-      mime: "image/svg+xml",
-      safety: "passing",
-    }]);
-    const proposedRightsChange = proposedRights.changeSets.at(-1)!;
-    assert.equal(proposedRightsChange.status, "proposed");
-    const acceptedRightsResult = await invoke(
-      packCreatorIpcChannels.resolveChoice,
-      pendingChoiceOwner(
-        await invoke(packCreatorIpcChannels.chatLoad, nextBinding),
-        proposedRightsChange.changeSetId,
-      ),
-    ) as { kind: "pack-workspace"; chat: { changeSets: Array<{ status: string }> } };
-    const acceptedRights = acceptedRightsResult.chat;
-    assert.equal(acceptedRights.changeSets.at(-1)?.status, "accepted");
-    assert.equal(rightsReviews, 0,
-      "accepting proposed rights text must not record author confirmation");
-    assert.equal(iconSnapshot.assets[1]?.receipt.review, "pending");
-    assert.equal(iconSnapshot.assets[1]?.receipt.rights.status, "unresolved");
-    await assert.rejects(invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-      binding: nextBinding,
-      changeSetId: proposedRightsChange.changeSetId,
-      contentHash: proposedRightsChange.contentHash!,
-    }), /no longer available/u);
     await invoke(packCreatorIpcChannels.chatCanvasEdit, {
       binding: nextBinding,
       summary: "Update the icon source label.",
@@ -2572,25 +2730,15 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     };
     const currentReview = await invoke(packCreatorIpcChannels.chatPrepare, {
       binding: afterCanvasBinding,
-      message: "What are the current rights?",
+      message: "What is the current source?",
       modelId: "model-live",
     }) as { reviewId: string; prompt: string };
     const finished = await invoke(packCreatorIpcChannels.chatSend, {
       binding: afterCanvasBinding,
       reviewId: currentReview.reviewId,
     }) as { draft: string; changeSets: Array<{ status: string }> };
-    const currentPrompt = JSON.parse(dispatches[2]!.prompt) as Record<string, unknown>;
+    const currentPrompt = JSON.parse(dispatches[1]!.prompt) as Record<string, unknown>;
     assert.deepEqual(currentPrompt.canvasChanges, [
-      {
-        summary: "Record the search icon rights.",
-        change: {
-          kind: "review-rights",
-          assetId: "asset-icon-chat-two",
-          licenseText: "Public icon library license.",
-          restrictions: ["Do not remove attribution."],
-          attribution: "Public icon library.",
-        },
-      },
       {
         summary: "Update the icon source label.",
         change: { kind: "set-source-label", sourceLabel: "First-party icon set" },
@@ -3587,21 +3735,6 @@ test("accepted capture Canvas edits invalidate prepared Pack Chat reviews", asyn
         stateDescription: "Overview after navigation.",
       },
     },
-    {
-      label: "rights",
-      first: {
-        kind: "capture-rights",
-        licenseText: "First license.",
-        restrictions: ["First restriction."],
-        attribution: "First attribution.",
-      },
-      second: {
-        kind: "capture-rights",
-        licenseText: "Updated license.",
-        restrictions: ["Updated restriction."],
-        attribution: "Updated attribution.",
-      },
-    },
   ];
 
   for (const edit of edits) {
@@ -4146,7 +4279,7 @@ test("a failed create cannot close a replacement workspace or clear its evidence
   service.close(harness.window);
 });
 
-test("synthetic browser capture is workspace-bound, rights-reviewed, and never Send-eligible", async () => {
+test("synthetic browser capture is workspace-bound and never Send-eligible", async () => {
   const browserId = "11111111-1111-4111-8111-111111111111";
   const captured = makeBrowserCapture(browserId);
   const harness = createHarness(async () => null, true, async (_window, requestedId) => {
@@ -4170,35 +4303,29 @@ test("synthetic browser capture is workspace-bound, rights-reviewed, and never S
   assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
 
   preview.bytes.fill(0);
-  const rightsReview = {
+  const evidenceReview = {
     schemaVersion: 1,
     binding: makeBinding(created),
     captureId: preview.captureId,
     sha256: preview.sha256,
     contentReviewed: true,
     redaction: "not-required",
-    rights: {
-      licenseText: "Synthetic fixture, for local review only.",
-      restrictions: ["Synthetic fixture only."],
-      attribution: "Local synthetic fixture.",
-      allowModelContext: false,
-    },
+    allowModelContext: false,
   };
-  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, {
-    ...rightsReview,
+  assert.throws(() => harness.service.reviewBrowserEvidence(harness.window, {
+    ...evidenceReview,
     binding: {
-      ...rightsReview.binding,
-      expectedWorkspaceRevision: rightsReview.binding.expectedWorkspaceRevision + 1,
+      ...evidenceReview.binding,
+      expectedWorkspaceRevision: evidenceReview.binding.expectedWorkspaceRevision + 1,
     },
   }), /workspace changed/i);
-  const item = harness.service.reviewBrowserEvidenceRights(harness.window, rightsReview);
+  const item = harness.service.reviewBrowserEvidence(harness.window, evidenceReview);
   assert.equal(item.receipt.provenance?.kind, "synthetic-browser-fixture");
   assert.deepEqual(item.receipt.supplyPurposes, ["local-review"]);
-  assert.equal(item.receipt.rights.status, "reviewed");
   assert.equal(item.modelEligible, false);
 });
 
-test("discard clears an unreviewed capture and rejects later rights review", async () => {
+test("discard clears an unreviewed capture and rejects later review", async () => {
   const browserId = "12121212-1212-4212-8212-121212121212";
   const captured = makeBrowserCapture(browserId);
   const harness = createHarness(async () => null, true, async () => captured);
@@ -4225,22 +4352,17 @@ test("discard clears an unreviewed capture and rejects later rights review", asy
   assert.equal(harness.service.discardBrowserCapture(harness.window, discard), true);
   assert.equal(harness.service.discardBrowserCapture(harness.window, discard), false);
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
-  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, {
+  assert.throws(() => harness.service.reviewBrowserEvidence(harness.window, {
     schemaVersion: 1,
     ...discard,
     sha256: preview.sha256,
     contentReviewed: true,
     redaction: "not-required",
-    rights: {
-      licenseText: "Synthetic fixture, for local review only.",
-      restrictions: ["Synthetic fixture only."],
-      attribution: "Local synthetic fixture.",
-      allowModelContext: false,
-    },
+    allowModelContext: false,
   }), /capture changed/i);
 });
 
-test("public web rights review grants model context only after explicit consent", async () => {
+test("public web capture grants model context only after explicit consent", async () => {
   const browserId = "22222222-2222-4222-8222-222222222222";
   const captured = {
     ...makeBrowserCapture(browserId),
@@ -4257,19 +4379,14 @@ test("public web rights review grants model context only after explicit consent"
   const preview = await harness.service.captureBrowserEvidence(harness.window, request);
   preview.bytes.fill(0);
 
-  const item = harness.service.reviewBrowserEvidenceRights(harness.window, {
+  const item = harness.service.reviewBrowserEvidence(harness.window, {
     schemaVersion: 1,
     binding: makeBinding(created),
     captureId: preview.captureId,
     sha256: preview.sha256,
     contentReviewed: true,
     redaction: "not-required",
-    rights: {
-      licenseText: "Public web reference, local review.",
-      restrictions: ["Use only within this Demo Creator Pack."],
-      attribution: "Microsoft Learn",
-      allowModelContext: true,
-    },
+    allowModelContext: true,
   });
 
   assert.deepEqual(item.receipt.provenance, {
@@ -4315,7 +4432,7 @@ test("redaction review stores decoded reviewed PNG bytes and clears the pending 
     harness.window,
     makeCaptureRequest(created, browserId, "synthetic-reference"),
   );
-  const rightsReview = {
+  const evidenceReview = {
     schemaVersion: 1,
     binding: makeBinding(created),
     captureId: preview.captureId,
@@ -4323,19 +4440,14 @@ test("redaction review stores decoded reviewed PNG bytes and clears the pending 
     contentReviewed: true,
     redaction: "reviewed",
     redactedBytes: new Uint8Array(preview.bytes),
-    rights: {
-      licenseText: "Synthetic fixture, for local review only.",
-      restrictions: ["Synthetic fixture only."],
-      attribution: "Local synthetic fixture.",
-      allowModelContext: false,
-    },
+    allowModelContext: false,
   } as const;
-  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, rightsReview),
+  assert.throws(() => harness.service.reviewBrowserEvidence(harness.window, evidenceReview),
     /could not be decoded/i);
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
   decodable = true;
-  const item = harness.service.reviewBrowserEvidenceRights(harness.window, {
-    ...rightsReview,
+  const item = harness.service.reviewBrowserEvidence(harness.window, {
+    ...evidenceReview,
     redactedBytes: new Uint8Array(preview.bytes),
   });
 
@@ -4343,19 +4455,14 @@ test("redaction review stores decoded reviewed PNG bytes and clears the pending 
   assert.equal(item.receipt.sha256, sha256(preview.bytes));
   assert.deepEqual((await harness.evidenceStore.read(item.receipt)).bytes, preview.bytes);
   assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
-  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, {
+  assert.throws(() => harness.service.reviewBrowserEvidence(harness.window, {
     schemaVersion: 1,
     binding: makeBinding(created),
     captureId: preview.captureId,
     sha256: preview.sha256,
     contentReviewed: true,
     redaction: "not-required",
-    rights: {
-      licenseText: "Synthetic fixture, for local review only.",
-      restrictions: ["Synthetic fixture only."],
-      attribution: "Local synthetic fixture.",
-      allowModelContext: false,
-    },
+    allowModelContext: false,
   }), /capture changed/i);
 });
 
@@ -4382,7 +4489,7 @@ test("browser capture rejects a different owner generation and clears its bytes"
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
 });
 
-test("component evidence tool keeps Pack Chat current and records pending unresolved capture metadata", async () => {
+test("component evidence tool keeps Pack Chat current and records pending capture source metadata", async () => {
   const browserId = "33333333-3333-4333-8333-333333333333";
   const captured = makeBrowserCapture(browserId);
   const modelStarted = deferred<void>();
@@ -4478,7 +4585,7 @@ test("component evidence tool keeps Pack Chat current and records pending unreso
   assert.equal(evidence.receipt.evidenceId, capturedResult.evidenceId);
   assert.equal(evidence.receipt.redaction, "not-required");
   assert.equal(evidence.receipt.review, "pending");
-  assert.equal(evidence.receipt.rights.status, "unresolved");
+  assert.equal(evidence.receipt.rights, undefined);
   const linkedDuringCapture = harness.service.currentSnapshot(harness.window)!;
   assert.deepEqual(
     linkedDuringCapture.candidate?.output.components[0]?.evidenceIds,
@@ -4890,24 +4997,29 @@ test("concurrent Pack choice resolution rejects the second reservation", async (
       modelCalls += 1;
       return modelCalls === 1
         ? {
-            message: "Review the icon redistribution rights.",
+          message: "Select the source icon.",
             changeSet: {
-              summary: "Record the icon source rights.",
+            summary: "Keep the source icon.",
               change: {
-                kind: "review-rights" as const,
-                assetId: "asset-icon-chat-one",
-                licenseText: "The source terms allow redistribution.",
-                restrictions: ["Keep attribution."],
-                attribution: "Shared source",
+              kind: "select-icons" as const,
+              assetIds: ["asset-icon-chat-one"],
               },
             },
+          choice: {
+            question: "Keep this icon in the Pack?",
+            options: [
+              { optionId: "keep", label: "Keep icon", effect: "approve-change" as const },
+              { optionId: "skip", label: "Skip", effect: "skip" as const },
+            ],
+          },
           }
-        : await gate.promise.then(() => ({ message: "Rights reviewed.", changeSet: null }));
+        : await gate.promise.then(() => ({ message: "Icon selected.", changeSet: null }));
     },
     () => iconService,
   );
   iconService = {
     currentSnapshot: () => iconSnapshot,
+    selectAssets: async () => iconSnapshot,
   } as unknown as PackIconCollectionWorkspaceService;
 
   const binding = {

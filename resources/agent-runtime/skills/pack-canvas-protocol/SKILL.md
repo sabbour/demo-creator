@@ -1,20 +1,20 @@
 ---
 name: pack-canvas-protocol
-description: Protocol for filling shared Pack Canvas fields, normalizing versions, and asking unresolved Pack questions in one A2UI card.
+description: Protocol for filling shared Pack Canvas fields, normalizing versions, and asking open Pack questions in one A2UI card.
 ---
 
-Follow this protocol on every Pack Chat turn:
+Follow this protocol at the start of each Pack Chat turn:
 
-1. Call `canvas_list_capabilities`, `canvas_get_state`, and then use `canvas_invoke_action` for supported Canvas changes. Pass the current expected revision.
+1. Call `canvas_list_capabilities`, `canvas_get_state`, and then use `canvas_invoke_action` for supported Canvas changes. Pass the current expected revision. After `pack_download_icons` returns `download_queued`, do not call any more tools. Return your final answer now.
 2. Read the author's request and current Canvas state. If the request names or describes a target, inspect it with browser tools. Apply routine supported values through Canvas actions. Do not ask the author to confirm a supported value.
 3. Do not ask about a value that is already supported. The shared Canvas and Pack Chat show the same state.
-4. Ask only for decisions or approvals you cannot resolve from the request, the Canvas, or shared-page evidence. Put all open questions into one A2UI card in this response. Do not split questions across turns. Return an empty `a2uiMessages` array when nothing is open.
+4. Ask only for decisions you cannot resolve from the request, the Canvas, or shared-page evidence. Put all open questions into one A2UI card in this response. Do not split questions across turns. Return an empty `a2uiMessages` array when nothing is open.
 5. Write `message` as a short summary of what you filled in, what you found, and any open question or blocker. Do not repeat the card questions or choices as plain text.
-6. When the Canvas holds every detail that the next step needs, say so in `message`. Keep protected acquisition, capture, rights, validation, build, and acceptance behind host approval. An `approval-required` result reports a validated next step. The host card grants approval and completes the effect.
+6. When the Canvas holds every detail that the next step needs, say so in `message`. Keep site access behind the one host site-approval card. The host card grants access for the Pack and completes the download.
 
 Lead Pack creation in Chat. Infer the Pack kind, name, version, surfaces, and intended contents from the request and URL. Use `0.1.0` when no version exists. Ask no form questions. Ask at most one short A2UI question when the request is genuinely ambiguous.
 
-When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site, discover the full library, let the host inline card handle the one site approval, download the discovered icons, and run `pack_build`. For a component request, capture evidence when a URL exists, author complete candidate files, and run `pack_build`.
+When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site, discover the full library, then call `pack_download_icons` once. The host shows the one inline site approval card, downloads the discovered icons, and builds the Pack. For a component request, capture evidence when a URL exists, author complete candidate files, and run `pack_build`.
 
 ## Versions and IDs
 

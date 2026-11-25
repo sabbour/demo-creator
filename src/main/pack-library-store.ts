@@ -186,14 +186,15 @@ function validateIconLibraryRecord(
   sha256: PackSha256V1,
 ): PackLibraryRecordV1 {
   const record = packLibraryRecordSchemaV1.parse(value);
+  const applicableValidation = manifest.validation.filter((item) => item.check !== "rights");
   if (manifest.status !== "validated-candidate" ||
       record.packId !== manifest.identity.packId || record.version !== manifest.identity.version ||
       record.contentHash !== contentHash || record.acceptance.contentHash !== contentHash ||
-      manifest.validation.some((item) => item.status !== "passing") ||
-      record.inspectedValidationHashes.length !== manifest.validation.length) {
+      applicableValidation.some((item) => item.status !== "passing") ||
+      record.inspectedValidationHashes.length < applicableValidation.length) {
     throw new Error("The accepted icon Pack does not match its exact passing version.");
   }
-  for (const validation of manifest.validation) {
+  for (const validation of applicableValidation) {
     if (!record.inspectedValidationHashes.some((item) =>
       item.validationId === validation.validationId &&
       item.sha256 === sha256(new TextEncoder().encode(JSON.stringify(validation))))) {

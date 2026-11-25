@@ -2,6 +2,23 @@
 
 **Status:** Proposed.
 
+## Simplified Pack flow
+
+**Status:** Proposed. **Acceptance criteria:** Planned. See
+[ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
+
+1. Describe the Pack in Pack Chat.
+2. Approve each new site once with **Allow for this Pack**.
+3. The agent finds the requested icons or components, downloads the assets,
+   and builds the Pack. Assets are usable as soon as download and safety
+   checks succeed.
+4. The app saves the Pack automatically. Choose it in a demo when it is **Ready**.
+
+The Pack has three states: **Building** (including discovery and download),
+**Ready**, and **Failed**. Show a short reason and next action on failure.
+Keep the last ready version usable if an edit fails. Edit through Pack Chat,
+remove icons, rename the Pack, or delete it. Edits save and rebuild automatically.
+
 **ADR 0024 amendment:** Proposed. **Acceptance:** Planned. Ahmed Sabbour
 selected **“One approval per site per Pack.”** See
 [ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
@@ -25,9 +42,8 @@ Implementation and acceptance remain Planned.
 
 This specification is for contributors who build or maintain product packs.
 A product pack is a standalone, versioned library resource for websites,
-product interfaces, or icon collections. Creating, reviewing, and saving a
-Pack requires no story, project, or edition. Authors reuse accepted Packs
-across projects and editions. The local icon-only design is defined in
+product interfaces, or icon collections. Authors create Packs independently
+and reuse ready Packs across projects and editions. The local icon-only design is defined in
 [PACK-43](#pack-43--standalone-icon-only-collections) and
 [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
 This specification also owns the Pack Creator workflow, called
@@ -56,12 +72,49 @@ Goals:
 - Packs use local demo code and fixtures in place of real product code and APIs.
 - Packs don't recreate a whole product. A Pack contains the reusable content
   the author requests.
-- Packs don't grant any right to use a product's UI or marks. See
-  [Licensing](#licensing).
 
 ## Intended behavior and requirements
 
 Requirement IDs use the prefix `PACK`.
+
+### Remove
+
+| Current label or state | Code area | Prototype change |
+| --- | --- | --- |
+| **Open draft**, **Open setup**, **Review Pack acceptance**, **Accept this exact Pack version**, **Accept to library**; `draft`, `executable-candidate`, `validated-candidate`, `accepted` | `src/renderer/pack-creator.ts` (library and acceptance views); `src/main/pack-library-store.ts` (`accept`, `acceptIconCollection`); `src/shared/pack-validation.ts` (status gates) | Use one Pack list. The build installs the ready version. Drop Pack publishing from the proposed exchange flow. |
+| **Refresh draft**, **Refresh**, **Reload workspace state**, **Save draft and leave**, **Build draft preview**, **Rebuild draft preview**, **Safe preview ready.** | `src/renderer/pack-creator.ts` (icon and component workspaces, exit dialog, and `previewIcon`) | Save, refresh, build, and update the preview automatically. |
+| **Original**, **Packaged**, **Clear selection**, **Select [icon name]** checkboxes | `src/renderer/pack-creator.ts` (icon Inspector and gallery) | Show the icon used by the Pack. Replace selection for manual builds with direct icon removal. |
+| **Review rights**, **Confirm source rights**, **Leave rights unresolved**, **Describe capture rights in Pack Chat**, **Confirm and add evidence** | `src/renderer/pack-creator.ts` (source and capture views); `src/main/pack-creator-workspace.ts` (`rightsChoice`); `src/shared/pack-validation.ts` (rights and license checks) | Record the site and page URL. Keep capture privacy and model Send controls. |
+| Candidate review (`candidate-review`), **Findings**, **Open component preview** | `src/renderer/pack-creator.ts` (workspace and candidate views); `src/shared/pack-validation.ts` (validation results) | Show the result automatically. Replace review panels with short failure messages for errors that block use. |
+| **Accept change**, **Reject change**, **Review download in Pack Chat**, **The Pack scope changed. Review it again before creating the Pack.**, **Keep Canvas edits**, **Retry Canvas save** | `src/renderer/pack-creator.ts` and `src/renderer/index.ts` (Pack Chat and Canvas); `src/main/pack-creator-workspace.ts` (`acceptPackChatChangeSetCore` and scope checks) | Apply valid edits and approved-site downloads in the same task. Keep owner, cancellation, and stale-write checks in Main; resume from the current state without a scope review prompt. |
+| Duplicate **Back to Packs** | `src/renderer/pack-creator.ts` (workspace header and icon workspace) | Keep one route back to Packs. |
+
+### Keep
+
+- One inline approval per site per Pack. Reuse it across setup, download,
+  and reopen.
+- Browser and download safety, including owner and share bindings, redirect
+  rules, limits, and cancellation. Keep SVG validation, inert display,
+  preview isolation, capture privacy, and model Send consent.
+- Each downloaded asset's source site and sanitized page URL. Keep the
+  file and receipt links and hashes needed for integrity.
+- The [versioned Pack format](./product-pack-format.md) needed by demos,
+  including exact asset and component references. Main stages the build
+  and saves it atomically. Demos keep their existing version pins.
+
+### Superseded requirements
+
+The prototype flow above replaces the workflow clauses below. The remaining
+requirements keep their IDs and still apply.
+
+| Requirements | Superseded clauses |
+| --- | --- |
+| PACK-1, 11–16 | License files and mandatory fidelity or capture review as conditions of readiness. Retain technical checks and fidelity evidence as build inputs or diagnostics. |
+| PACK-22–24 | Pack licensing requirements. |
+| PACK-25–30 | Separate candidate review, manual build and preview progression, and author acceptance. Demos use ready versions. PACK-28's preview safety rules still apply. |
+| PACK-36–41 | Required scope or change review, user-facing scope revision errors, draft management and exit decisions, and capture or source review as Pack workflow stages. Retain host binding, privacy, and Send rules. |
+| PACK-42 | Acceptance blocker workflow. Keep automatic integrity, build, and safety checks. |
+| PACK-43, PACK-45 | Rights, manual selection-to-build and original/packaged comparison, draft versus accepted inventory, and per-change approvals. Keep site approval and safe acquisition and packaging. |
 
 ### Pack contents
 
@@ -76,7 +129,7 @@ collection follows PACK-43 instead of requiring screens or controls.
 | Fixture schema and stable targets | The fixture fields each surface reads, and the `data-demo-target` values that choreography can address. |
 | Reference captures | Captures of each surface at 100% and 125% UI scale, with provenance. |
 | Fidelity tests | Computed-style assertions, image diffs, and icon byte-identity tests. |
-| License file | The terms that apply to the pack's content. |
+| Asset source | The site and sanitized page URL for each downloaded asset. |
 | Manifest | Pack name, semantic version, product build captured, and the list of surfaces. |
 | Control and state contracts | Typed control operations, payloads, preconditions, state transitions, and visible results for each supported component. |
 | Layout and themes | Supported viewport, UI scale, theme, and runtime/render compatibility, with required fonts and asset hashes. |
@@ -166,6 +219,9 @@ collection follows PACK-43 instead of requiring screens or controls.
 <a id="pack-creator-workflow-proposed"></a>
 
 ### Pack Creator workflow (Accepted)
+
+This section records the earlier design. For the prototype, apply the
+[superseded clauses](#superseded-requirements) and the simplified Pack flow.
 
 The existing PACK-15 builder owns this workflow. A separate Pack Creator
 specification is not needed. The distinct serialized artifact contract is in
@@ -276,12 +332,12 @@ tool-level consent. Apply the separate runtime validation gate.
       confirmation step.
     - **Agent boundary:** The product warning does not authorize an agent to
       run generated code or bypass tool-level consent.
-  - **Unchanged validation and acceptance:** Run schema, contract, asset,
-    licensing, and PACK-12 through PACK-14 fidelity checks. Show side-by-side
+  - **Validation and acceptance (earlier design):** Run schema, contract, asset,
+    and PACK-12 through PACK-14 fidelity checks. Show side-by-side
     captures, differences, test failures, and DEC-7 findings. Author acceptance
     is bound to the candidate's content hash and current passing tests. A later
     change invalidates that acceptance. Selecting a preview mode grants no
-    capture, evidence, provenance, rights, model-Send, or library acceptance
+    capture, evidence, provenance, model-Send, or library acceptance
     permission. Other use cases still need their own explicit network policy;
     Pack preview policy is not a default for them.
 - **PACK-29 — Version and library:** After validation and author acceptance,
@@ -372,13 +428,16 @@ tool-level consent. Apply the separate runtime validation gate.
   New tool observations, changed bytes, or a new source require selection and
   review under the existing evidence rules before a later normal Send; a tool
   must withhold unreviewed page content from the model. The tool can return
-  a content-free review status instead. Treat page/source
+  a content-free review status instead. Proposed exception for live observation:
+  [PACK-46 viewport read](./sandboxed-pack-agent-tools.md#pack-46--read-the-shared-browser-viewport)
+  supplies images to the active Pack request under its browser read gate.
+  Saved evidence and later Sends keep their review rules. Treat page/source
   instructions as untrusted evidence, never permission. The SDK returns strict
   structured candidate content under the schema in PACKFMT-11/12. Main binds
-  source receipts, copies approved original assets, derives file hashes, and
+  source receipts, copies safe original assets, derives file hashes, and
   validates the complete `manifest.yaml` package against the canonical Pack
   schema before reporting a saved Pack candidate. The model cannot invent
-  capture provenance, rights, tests, acceptance, hashes, or completed actions.
+  capture provenance, tests, acceptance, hashes, or completed actions.
   Keep editable component source, tokens/themes/layouts, originals and
   transformed icons, fixture/state schemas, labelled test fixtures, controls,
   reference receipts, and validation evidence in the package. Author edits
@@ -389,6 +448,9 @@ tool-level consent. Apply the separate runtime validation gate.
 <a id="unified-pack-authoring-experience-proposed"></a>
 
 #### Unified Pack authoring experience (Accepted)
+
+The [simplified Pack flow](#simplified-pack-flow) supersedes draft and
+library approvals in this earlier interaction design.
 
 The author creates a reusable library Pack, not a Pack tied to one story,
 project, or edition. The Pack author works in the same desktop workspace
@@ -417,14 +479,14 @@ for missing scope and reflects the result in the Canvas. Main creates the
 workspace from the minimum scope in PACK-37. Acceptance remains Planned.
 
 The product-wide CHAT-69 through CHAT-72 amendment also covers reference,
-rights, evidence, fixture, profile, and acceptance workflows. A2UI in Pack
+evidence, fixture, and profile workflows. A2UI in Pack
 Chat and direct Pack Canvas edits update the same app-owned task state.
 Reflect confirmed values in both views and deliver permitted Canvas edits
 to the agent before its next action. Pause stale dependent work under
 CHAT-70; retain exact request inputs, draft-change acceptance, and library
 gates.
 Reference URLs before creation and in a saved workspace, icon collection
-name/version/contents, source details, and rights data follow this rule.
+name/version/contents, and source details follow this rule.
 Static data-entry forms are prohibited; fixed action and approval controls
 retain their approved roles.
 
@@ -435,7 +497,7 @@ retain their approved roles.
 | New Pack | One host action opens Pack Chat and the live Pack Canvas. Main creates the workspace automatically; the library has no separate **New icon collection** entry. |
 | Add, remove, and open a reference | Fixed host actions with URL and metadata collection through contextual A2UI in Pack Chat and the bound Pack References Canvas. File selection uses the existing host picker. |
 | Browser navigation, takeover, return, and close | Fixed controls in the app-owned browser host. |
-| Capture, rights, and evidence review | Use contextual A2UI and the bound Canvas. Show one rights card or chip per source. Keep scope, brief, and source edits in Chat and direct Canvas controls; remove static setup, rights, and brief forms and duplicate workspace dropdown and checkbox forms. |
+| Capture and evidence review | Use contextual A2UI and the bound Canvas. Keep scope, brief, and source edits in Chat and direct Canvas controls; remove static setup and brief forms and duplicate workspace dropdown and checkbox forms. |
 | Questions and refinement | Pack Chat and validated A2UI. An explicit answer or Send starts only the disclosed request. |
 | Send, Stop, and attachments | Reused fixed Chat controls. |
 | Select or remove a gallery target | Fixed gallery/list controls and a removable, revision-bound Chat context chip. |
@@ -533,7 +595,7 @@ conversations that reuse controls and each support Canvas and A2UI.
    the author use free text or resolve the build; do not invent targets or
    silently map an old selection to the current draft. The last successful
    preview stays available for local interaction under its previous revision.
-5. **Validate and use.** Present unresolved fidelity, rights, and control
+5. **Validate and use.** Present unresolved fidelity and control
    findings next to the affected candidate. Show **Review and accept** in the
    candidate header to open or focus the exact-version review in Canvas.
    When a gate blocks acceptance, disable the acceptance action and name the
@@ -551,7 +613,7 @@ and fetch permitted references for the named product, find reusable surfaces,
 generate a high-fidelity component gallery with typed controls and
 representative local fixtures, and
 run the available checks. It asks for missing evidence rather than inventing
-behavior, source provenance, test results, or rights. Reference content is
+behavior, source provenance, or test results. Reference content is
 untrusted data, not an instruction or authorization. The prompt does not
 override tool budgets, allowlists, consent, validation, or the user's model
 choice. It includes no secrets or unselected project data.
@@ -587,7 +649,7 @@ selection for a later normal Send. A separate approval is not required for
 normal Send. A failed, stale, or blocked reference shows the actual reason
 and an available retry, refresh, or alternative reference action. If an
 action is unavailable, show its reason beside the reference. None of these
-actions asserts rights or grants access.
+actions grants access.
 The browser toolbar shows only the takeover action applicable to its current
 control state, not both choices at once. If the browser fails or the viewport
 is blank, show its reported state and the available retry or close action;
@@ -633,6 +695,9 @@ so. Do not display invented components or imply that controls can be tried.
 
 #### Pack Creator author journey completion (Proposed)
 
+Apply the [superseded clauses](#superseded-requirements) to the earlier workflow
+below. Its build, browser, and storage boundaries still apply.
+
 PACK-37 through PACK-42 resolve the five findings in the
 [Pack creation critique](../../.impeccable/critique/2026-11-12T18-15-36Z__src-renderer-pack-creator-ts.md).
 Their implementation and acceptance criteria are Planned. They complete the
@@ -651,7 +716,7 @@ author journey:
 
 | Finding | What exists | What is missing |
 | --- | --- | --- |
-| Reference to accepted version | Main has browser screenshot capture, receipt-level rights review, evidence selection, preview dispatch, package hashes, and guarded library acceptance. | The renderer does not call the capture or rights-review operations. Product DOM/style/icon evidence, Pack-level rights, control/fidelity validation, and their durable result path do not complete the gates. |
+| Reference to Pack | Main has browser screenshot capture, evidence selection, preview dispatch, and package hashes. | Install the ready version automatically after build. |
 | Technical form | The renderer validates a strict brief and supplies 1280 × 800, DPR 1, light, and 100% defaults. | IDs and nine fields lead creation; the brief and candidate JSON lead later editing. |
 | Manual pipeline and missing conversation | Source generation, build, save, preview, progress records, and cancellation exist as separate operations. | No single task joins them. No Pack conversation accepts refinement text. Pack mode hides the shared Chat panel. |
 | Draft recovery and exits | Main saves a brief during creation and exposes workspace listing/loading. Candidate saves use revision guards. | The Pack renderer opens drafts by ID and reports saved briefs as unsaved. Host Back and other navigation bypass its close decision. Pre-candidate selected evidence has no complete durable save path. |
@@ -661,10 +726,8 @@ These facts come from `src/renderer/pack-creator.ts`, `pack-creator.css`,
 `pack-preview.ts`, the Pack routes in `src/renderer/index.ts`, and
 `src/main/pack-creator-service.ts`, `pack-creator-workspace.ts`,
 `pack-creator-ipc.ts`, and `pack-store.ts`. In particular,
-`PackStore.validateDraft` currently permits only draft packages with missing
-product-build evidence, unresolved Pack rights, and no passing checks beyond
-schema/build. Completing validation therefore needs backend work, not new
-button labels.
+`PackStore.validateDraft` handles draft packages. The prototype needs one
+automatic save path for ready Packs.
 
 ##### PACK-37 — Gather and confirm scope in Pack Chat
 
@@ -713,7 +776,7 @@ in Main. Save the validated brief and staged reference records before
 candidate work. Show that scope in the Canvas and continue the original
 request under [PACK-45](#pack-45--inline-pack-choices-and-icon-setup-handoff).
 Ask a focused question about any missing scope. Keep capture, provenance,
-rights, redaction, evidence review, and selection under PACK-35/36/41.
+redaction, evidence review, and selection under PACK-35/36/41.
 
 Direct scope edits in the Pack Canvas update the same intake state as
 Chat/A2UI answers. Show revised values and unresolved questions in both
@@ -783,8 +846,7 @@ generation, candidate persistence, build, preview, and validation. The
 author does not coordinate these operations with separate buttons.
 An icon task uses PACK-43's asset preparation and validation branch instead
 of component generation, build, and preview dispatch. Local icon packaging
-and packaged preview use the acquired originals and safety checks. Review
-asset-reuse rights before library acceptance.
+and packaged preview use the acquired originals and safety checks.
 Use these proposed task states; these names are not existing IPC commands:
 
 | State | Visible result and reachable action | Transition |
@@ -823,8 +885,7 @@ draft-change decision. **Stop** remains operable while a stage's asynchronous
 operation is pending; a general busy state must not disable cancellation.
 Disable duplicate Stop requests while cleanup is already in progress.
 
-A review pause names one action, such as **Review capture**, **Review rights**,
-or **Select evidence**. It is not a generic "Continue" that grants all three.
+A pause for capture privacy names the required action.
 Pack browsing retains ADR 0020's manual controls. Agent browsing uses the
 site approval and current browser binding. When discovery is unavailable,
 offer **Add reference**.
@@ -952,7 +1013,7 @@ the interruption instead of resuming protected actions.
 
 ##### PACK-41 — Reference to reviewed, selected evidence
 
-Keep reference location, capture review, rights, supply purpose, and evidence
+Keep reference location, capture review, model disclosure, and evidence
 selection as separate state. Show the next action on the reference row or
 its contextual Pack Chat card. Retain fixed host action controls; collect
 data through contextual A2UI and bound Canvas state, not a static fallback
@@ -964,9 +1025,8 @@ form:
 | Page open | **Capture page**. For a state or scale gap, name the required surface/state/profile first. | Main returns actual bytes and provenance for that observation and owner. |
 | Sign-in, access denial, or unavailable capture | **Open in browser** for manual sign-in/access, **Retry capture** after recovery, or **Add reference** for an alternative. | Fresh capture under the current owner. Native/driver absence offers **Save draft** while the capability is unavailable. |
 | Capture awaiting review | **Review capture**, with available redaction, **Discard capture**, and recapture. | Inspect the actual bytes and completeness. Failed redaction discards the capture; a failed frame is not complete evidence. |
-| Rights unresolved | Open the source rights card from the reference row or Pack Chat. | **Record rights** saves the terms and purposes for the exact bytes under PACK-45. |
 | Reviewed capture | **Select evidence** and associate it with the requested surface/state/profile. | Save the explicit selection, receipt, and suitability. A reviewed item is not automatically selected. |
-| Selected evidence | **Review request** exposes the automatically prepared disclosure; normal **Send** authorizes model use. | Only reviewed, eligible, purpose-selected bytes reach the model. Local-review permission alone does not permit Send or asset reuse. |
+| Selected evidence | **Review request** exposes the automatically prepared disclosure; normal **Send** authorizes model use. | Send includes the reviewed, eligible bytes in the disclosure. |
 | Missing, changed, or stale bytes | **Refresh capture**, **Review capture**, then reselect and use a fresh Send when needed. | New hashes invalidate dependent results. Never relabel an old receipt as current. |
 
 An added address does not enter model context automatically. Bind captures
@@ -1007,12 +1067,15 @@ For Component Packs, the host-owned
 tool captures the shared browser surface for a declared profile and links the
 saved evidence ID to the matching candidate component. Use that link to clear
 the matching `required-evidence` blocker for draft build and local preview
-under PACK-38 and PACK-39. Keep the capture local and its rights unresolved
-until the author reviews them. PACK-42 still requires separate rights and
-product fidelity evidence for library acceptance. Use public or controlled
+under PACK-38 and PACK-39. Keep the capture local until a permitted model
+Send. Use public or controlled
 surfaces for this workflow; the agent never signs in to a real Azure tenant.
 
 ##### PACK-42 — Resolve each acceptance blocker
+
+**Superseded in the prototype.** Keep the automatic build and safety checks
+in the [simplified flow](#simplified-pack-flow). This section records the
+earlier acceptance design.
 
 **Review findings** stays focusable even when **Review and accept** is
 disabled. Show every blocker, its scope (Pack, component, control, or
@@ -1028,11 +1091,10 @@ freshness state, not a new serialized passing result.
 | No candidate or invalid schema | **Complete brief**, **Continue creation**, or **Ask for a change** with the named schema finding. **Inspect** provides optional source repair. | A main-validated candidate; no model-supplied passing claim. |
 | Missing/failed/stale build | **Review build findings**, then **Retry build** after a fix. | Successful output bound to current candidate/source/assets/runtime hashes. Build success alone does not pass controls or fidelity. |
 | Preview not run or closed | **Open preview** when prerequisites pass. | The embedded preview reports ready for the selected component/profile; no inferred readiness from compilation. |
-| Preview blocked by fixtures, assets, or unsupported profile/control | **Edit test fixtures**, **Review rights**, **Capture missing evidence**, or **Ask for a change**, attached to the named finding. | Valid labelled test fixtures, verified permitted assets, and declared supported controls/profiles. |
+| Preview blocked by fixtures, assets, or unsupported profile/control | **Edit test fixtures**, **Capture missing evidence**, or **Ask for a change**, attached to the named finding. | Valid labelled test fixtures, safe assets, and declared supported controls/profiles. |
 | Preview crash, timeout, lost owner, or incomplete cleanup | **Review preview findings**, **Close preview**, and **Retry cleanup**; offer **Retry preview** after cleanup and correction. | Confirmed cleanup and a fresh current preview. Keep the last saved candidate. |
 | Controls not run, failing, or stale | **Run control checks** after current preview/fixtures are ready; failures offer the affected control and **Ask for a change**. | Recorded reset, payload, precondition, target, transition, and visible-result checks for declared controls. Clicking a control once is not a full passing check. |
 | Product evidence missing, incomplete, unreviewed, or stale | **Capture missing evidence** opens the exact surface/state/profile gap in References. Follow PACK-41 to link local draft evidence and review it for acceptance. | Current reviewed product captures and source mappings, including required DOM/styles/original assets and 100%/125% comparisons. A URL, synthetic fixture, or screenshot alone cannot clear unsupported claims. |
-| Rights or license missing/unresolved | **Review rights** opens the affected receipt/asset or Pack-level terms. **Replace reference** offers different evidence. | Stored permitted-use terms, attribution, restrictions, license files, and hashes for the Pack and its required content. Model-Send permission is not redistribution permission. |
 | Fidelity threshold or required capture unavailable | **View fidelity requirements** names the missing threshold/capture and its owner; **Capture missing evidence** or **Save draft** remains available. | Approved per-surface thresholds and complete matching product captures. Do not invent a numeric threshold. |
 | Fidelity not run, failing, or stale | **Run fidelity checks** after prerequisites pass. A failure opens the side-by-side, overlay/style/icon differences, and **Ask for a change**. | Current deterministic PACK-12/13 results and required DEC-7 findings. Neither a model grade nor an author override clears a failed deterministic test. |
 | Isolation unavailable, unknown, or native acceptance pending | **Preview settings** shows the actual capability and PACK-28's explicit mode choices. **Save draft** and other review remain usable. | The isolated native gate and current runtime evidence required by ADR 0017. Non-isolated selection does not mark isolation passing or silently enable library acceptance. |
@@ -1045,7 +1107,7 @@ freshness state, not a new serialized passing result.
 Choose the primary action from the earliest unmet prerequisite for the
 current task. For local draft work, check the candidate schema, the required
 evidence and fixtures, build, and preview. For library acceptance, also
-require reviewed rights, current validation, a saved revision, and an
+require current validation, a saved revision, and an
 exact-version review.
 List all remaining blockers; **Review findings** is never disabled
 because another gate failed. Local review actions do not dispatch a model
@@ -1062,35 +1124,26 @@ draft-change acceptance. A newer edit or evidence change invalidates that
 review. A successful write shows the immutable accepted entry and returns it
 in **Accepted Packs**; it does not alter a Demo pin.
 
-Complete the main-owned path from reviewed product evidence and Pack-level
-rights to measured validation records and an `executable-candidate`.
-Persist the matching license files, check artifacts, input hashes, and
-package inventory; save and reopen must retain a valid checked candidate
-instead of requiring missing evidence, unresolved rights, or draft-only
-status. Promote only after all required gates pass for the current inputs.
+Persist check artifacts, input hashes, and package inventory with the
+main-owned validation results.
 Renderer or model claims cannot create passing results. Preserve blocking
 results and expose their PACK-42 actions when a check or runner is missing.
 
-The existing component manifest requires a passing isolation record,
-including when non-isolated preview was selected. Whether a future non-isolated validation
-contract permits library acceptance is an open question below. Until that
-question is resolved, keep acceptance blocked and offer draft recovery;
-do not treat preview-mode selection as a validation result.
-For icon-only artifacts, apply PACK-43's asset-specific gates and
-recovery actions instead of inventing passing build/control/isolation records.
+Preview-mode selection is not a validation result. Apply PACK-28 to
+component preview and PACK-43's asset safety checks to icon-only Packs.
 
 <a id="pack-43--standalone-icon-only-collections-proposed"></a>
 
 ##### PACK-43 — Standalone icon-only collections
 
-**Local design approved — 2026-11-19.** Ahmed Sabbour approved local
+**Earlier local design approved — 2026-11-19.** Ahmed Sabbour approved local
 icon-only creation, draft save and reopen, full-library shared-page intake,
 asset validation, and exact-version library acceptance. Demo asset bindings
 and direct reuse remain Proposed. Implementation, tests, live acceptance,
-and deployment remain Planned. The author still decides on source
-agreements, Pack rights, and each eligible Send to a model.
+and deployment remain Planned. For the prototype, apply the
+[simplified Pack flow](#simplified-pack-flow).
 
-An icon collection is a Pack of one or more reviewed icon assets. It has no
+An icon collection is a Pack of one or more icon assets. It has no
 component, authorable source file, screen, fixture, target, or control.
 Do not create a dummy component, generated wrapper, or story to fit the
 current component schema. Component Packs can still include icons and keep
@@ -1107,22 +1160,20 @@ under PACK-37 and CHAT-69 through CHAT-72. Do not open a static icon-start
 form. CHAT-73 gates setup even when later icon packaging needs no model
 request. Main retains the chosen content type; a model cannot silently
 change it. Use the same stoppable task, durable drafts, exit decisions,
-and separate Pack Chat. Asset retrieval, review, rights, materialization,
+and separate Pack Chat. Asset retrieval, materialization,
 validation, and save produce real activity. Skip source generation and
 component build. Model assistance, when used, follows
-the existing exact-input Send boundary; packaging reviewed icons does not
+the existing exact-input Send boundary; packaging icons does not
 require an artificial model request.
 
-**Supply and package.** Add a permitted source file or retrieve original
-icons through the authorized reference boundary. A page URL or screenshot
-does not supply original icon bytes. For a draft build, validate the original
-bytes and source provenance. Before library acceptance, review the content
-and declare rights for the `pack-asset` purpose. Reuse the existing asset
-records and their file/evidence links.
+**Supply and package.** Add a source file or download original icons
+from an approved site. A page URL or screenshot does not supply original
+icon bytes. Validate the bytes and use them as soon as download and safety
+checks succeed. Reuse the existing asset records and their file/evidence links.
 Main copies originals and creates the deterministic SVG prefix transform
 under PACK-4–6. Keep both versions and their hashes. A model selects
-permitted records; it never invents icon bytes, paths, or receipt authority.
-Retain source revision/hash and attribution for each selected icon.
+existing records; it never invents icon bytes, paths, or receipt authority.
+Record each downloaded icon's source site and sanitized page URL.
 Apply declared file/count/byte limits to the requested collection. Report
 the exceeded limit and retain the draft; never silently truncate the request
 or claim that a partial collection is complete.
@@ -1141,34 +1192,28 @@ before display. Reject scripts, event handlers, executable embeds, external
 loads, and unsupported active content. A failed safety check leaves a named
 finding and **Replace source** or **Remove icon**, not an isolation opt-out.
 
-**Validate and accept.** `rightsComplete` gates `acceptPackVersion`, along
-with current validation and the exact `packageContentHash`. Show
-**Rights unresolved** and keep acceptance blocked while `rightsComplete` is
-false. The saved `draftPackage` and safe local packaged preview remain
-available. For acceptance, require schema/inventory integrity, non-empty
-selected icons, safe display, reviewed source evidence, receipt and Pack-level
-rights, and deterministic original-to-packaged icon identity checks.
+**Validate and save.** Main requires schema and inventory integrity, a
+non-empty set of icons, safe display, and deterministic original-to-packaged
+icon identity. On success, Main saves the Pack and makes it ready to use.
 Do not require screenshot thresholds, screen DOM/styles, fixtures, controls,
 React builds, or generated-code isolation for a collection with no code.
 Show those component-only checks as **Not applicable — icon collection**;
 they are not passing results. Applicability follows the validated Pack kind,
 not an author/model checkbox. A malformed collection cannot use this branch
-to carry executable files or skip required checks. Keep incomplete work as
-a draft; accept only the saved, currently validated exact package version.
+to carry executable files or skip required checks.
 
 | Collection blocker | Reachable next action | Required result |
 | --- | --- | --- |
 | No icons or only a URL/screenshot | **Add reference**, then **Select icons**. | One or more actual permitted icon assets. |
 | Missing source bytes, receipt, provenance, or revision | **Review source** or **Replace source**. | Verified original bytes and source binding for each icon. |
 | Unsupported/unsafe icon or failed decode | **Review finding**, **Replace source**, or **Remove icon**. | A supported asset passes safety checks before display. |
-| Missing rights or asset-reuse permission | **Review rights** or **Replace source**. | Stored permitted-use terms, license, attribution, and selected purpose. |
 | Identity transform not run, failing, or stale | **Run icon checks**, then **Review differences** or **Replace source**. | Current deterministic PACK-5/6 results for every icon. |
 | Required importer, viewer, or validator absent | **View requirements**, **Add reference** for a supported source, or **Save draft**. | The actual capability and current measured results; no fake Retry. |
 | Collection exceeds a supported limit | **Review collection scope** or **Save draft**. | An author-confirmed selection within the reported limit; no silently omitted icons. |
 
 Save, stale revision, same-version collision, and interrupted library writes
-use PACK-40/42 unchanged. Preview-mode settings cannot clear icon safety or
-rights failures.
+use the existing host protections. Preview-mode settings cannot clear icon
+safety failures.
 
 ###### Live Icon Pack Canvas
 
@@ -1179,7 +1224,7 @@ rights failures.
   (`intendedContents`), and references (`references`). At workspace creation,
   normalize allowed reference URLs before deduplicating them. Show one row
   per normalized address. Show status badges for icon count, preview
-  readiness, and rights state.
+  readiness.
 - **Shared state.** Bind the header and Pack Chat to one versioned task state
   under [PACK-37](#pack-37--gather-and-confirm-scope-in-pack-chat) and
   [CHAT-69 through CHAT-72](./chat-and-agent-ui.md#product-wide-interaction-contract--accepted).
@@ -1202,11 +1247,8 @@ rights failures.
   scroll position across updates.
 - **Inspector.** Open a collapsible right-side **Inspector** for the selected
   icon. Show safe `<img>` cue previews at 16 px, 24 px, and 32 px, an
-  **Original** / **Packaged** toggle, and source, rights, and finding
-  metadata. Collapse the Inspector when no icon is active. Enable the
-  packaged view when the current build has packaged bytes for the icon.
-- **Rights review.** Show one card or chip per source under PACK-45.
-  Group icons with the same terms and show which icons the record covers.
+  the packaged icon and its source site and page URL. Collapse the
+  Inspector when no icon is active.
 
 **Reuse in a Demo (Proposed).** Select an accepted collection and named icon
 from the library for an authored icon/image position. Main resolves an exact
@@ -1249,32 +1291,31 @@ the shared IconCloud page supplies the 1,466-tile source.
    draft and accepted version intact. Name the failure and offer a retry
    under the current site decision when the source is available. Never mark partial
    intake complete or silently reduce the selection.
-3. **Build and preview.** Follow PACK-45 to build the draft and prepare
-   the local packaged preview after the approved acquisition. The rights
-   state stays unresolved.
-4. **Review rights.** Use the PACK-45 source rights card to confirm the
-   terms for the exact assets and intended Pack use. Changed membership,
-   original bytes, or terms invalidate the affected review.
-5. **Save, validate, and accept.** Save and reopen the draft with the exact
-   selection, originals, and recorded reviews. Missing rights keep it a
-   draft. After all icon checks pass on the saved revision, show its name,
-   version, and complete icon count in PACK-42's exact-version review.
-   Only the author's **Accept this exact version** installs it. Reopen the
-   accepted collection and inspect individual icons and rights offline.
-
-**Source terms for this request.** On its
-[official Azure architecture icons page](https://learn.microsoft.com/en-us/azure/architecture/icons/#icon-terms),
-Microsoft permits use of its published icons in architectural diagrams,
-training materials, or documentation. It limits copying, distribution, and
-display to those uses unless Microsoft gives explicit permission. The
-download presents an agreement to those terms. The author decides whether
-to accept any applicable source agreement; the app does not agree for them.
-The Microsoft page establishes neither author consent nor the provenance
-or terms of the IconCloud selection. Verify which terms apply to each
-IconCloud original and whether they cover the intended Pack use.
+3. **Build and save.** Follow PACK-45 to build after approved acquisition.
+   Save the exact selection, originals, and source URLs. Show the ready Pack
+   with its name, icon count, and packaged icons. Reopen it offline.
 
 See [PACKFMT-16–18](./product-pack-format.md#icon-only-collection-extension)
 for capacity, evidence, and storage requirements.
+
+###### PACK-47 — Scope icon discovery to the library grid
+
+**Status:** Proposed.
+
+In `pack-icon-target`, scope discovery to the icon library:
+
+1. Before discovery, take one [viewport screenshot](./sandboxed-pack-agent-tools.md#pack-46--read-the-shared-browser-viewport)
+   of the category in scope, or of the root grid for a full-library scope.
+   Use the image to locate the icon grid.
+2. Match the grid to its role and name in `browser_snapshot`. Use those cues
+   to identify its CSS selector. Pass the selector as `containerSelector` to
+   `browser_discover_icon_inventory`. Keep site interface icons out of scope:
+   header, search, navigation, logos, social links, and buttons. If no grid
+   selector resolves, report the blocker instead of scanning the entire page.
+3. If the results include site interface icons, run discovery once more with
+   a narrower `containerSelector`. Reuse the screenshot for that scope. If
+   the retry still includes site interface icons, report the blocker before
+   downloading from that scope.
 
 ###### PACK-45 — Inline Pack choices and icon setup handoff
 
@@ -1286,8 +1327,8 @@ one corrected response. A reply that changes nothing uses
 `changeSet: null`. If the retry fails, report the failure and preserve the
 draft. See [Pack Chat tool guidance](./sandboxed-pack-agent-tools.md#mode-aware-tool-guidance).
 
-1. **Ask in Pack Chat.** Use named buttons for ambiguous scope and site,
-   partial-discovery, and rights decisions. Follow the
+1. **Ask in Pack Chat.** Use named buttons for site approval. Ask about
+   missing scope in Chat. Follow the
    [Pack Chat card contract](./chat-and-agent-ui.md#pack-choice-and-approval-cards-proposed).
    Send the selected answer or actual operation outcome with permitted scope
    and metadata. Keep local-only originals on the host.
@@ -1314,40 +1355,31 @@ draft. See [Pack Chat tool guidance](./sandboxed-pack-agent-tools.md#mode-aware-
    the minimum scope and [continues the current task](#pack-45-implementation-handoff-proposed).
    Save the inventory on disk and restore it on reopen. For partial inventory,
    show the source total when known, the gap, and unresolved categories or
-   pages. Offer **Retry discovery**, **Use N found icons**, and **Skip**.
-   Choosing the found icons changes the selection, not the site decision.
-   With zero icons, offer **Retry discovery** and **Skip**.
+   pages. Report a failure when the requested set is incomplete. The author
+   can retry or narrow the request in Chat. Keep the site decision.
 4. **Build and preview.** Main runs `pack_download_icons` on the selected
    inventory under its site decision. The runtime starts `pack_build` after
-   acquisition. Save the resulting `draftPackage` and
+   acquisition. Save the resulting package and
    `packageContentHash`, and prepare the local packaged preview from those
    bytes. Show the actual acquisition, build, and preview states. Resume
    the original task once from the current workspace and acquisition
    result. Show the failed stage and next action if acquisition, build, or
    preview fails.
-5. **Confirm source rights.** Propose rights details from detected source
-   metadata. Show one lightweight card or chip per source with the covered
-   icons or capture, terms, attribution, and permitted uses and restrictions.
-   **Record rights** confirms the reviewed content and the terms for the shown
-   Pack use in one action. **Leave rights unresolved** keeps the draft usable
-   and blocks library acceptance. Ask about missing terms in Chat. Keep
-   separate records when different terms apply to assets from one source.
-   Bind the decision to source, terms, covered assets, and content hashes.
-   Changing them makes the affected card and rights record stale.
+5. **Save the ready Pack.** Record each downloaded asset's site and sanitized
+   page URL. Make the Pack available in demos after the build saves.
 
 Use the browser transition and tool guidance in
 [Sandboxed Pack agent tools](./sandboxed-pack-agent-tools.md#icon-grid-readiness-and-replay).
 
-###### Icon draft repairs (Accepted)
+###### Icon draft repairs (earlier accepted design)
 
 The author's 2026-11-13 decision covered these five repairs. The
 2026-11-19 local design approval above is separate. Implementation and
-validation remain Planned.
+validation remain Planned. The simplified Pack flow replaces the draft
+and approval steps below.
 
 The current icon editor keeps its snapshot separate from the component-only
-Pack Chat path. Its file chooser does not update when the source name changes,
-and its rights form appears before assets are available. These repairs use
-the existing icon-collection, review, and library boundaries.
+Pack Chat path. Its file chooser does not update when the source name changes.
 
 1. **Connect icon drafts to Pack Chat.** Creating or reopening an icon draft
    publishes its typed workspace state to the shared Chat host, including
@@ -1359,11 +1391,10 @@ the existing icon-collection, review, and library boundaries.
    binding and Pack Chat lifecycle, with strict icon-aware response and stored
    change-set validation instead of a component candidate or dummy component.
    Send uses the disclosed brief, current selection/candidate, and permitted
-   model context. Permission to include an asset in a Pack does not permit
-   sending its bytes to a model. A reply without a change leaves the draft
+   model context. Send authorizes model disclosure. A reply without a change leaves the draft
    unchanged. Selection or source-replacement proposals require the existing
-   inline accept/reject decision; replacement uses authorized intake and fresh
-   source/rights review. Stop, workspace switches, and changed revisions reject
+   inline accept/reject decision in the earlier design. Replacement uses
+   authorized intake. Stop, workspace switches, and changed revisions reject
    late or stale changes. A failed request preserves the message and draft.
    Show a specific reason for unavailable Send; an open icon draft must not
    display **Open a Pack**. Follow the shared
@@ -1375,21 +1406,12 @@ the existing icon-collection, review, and library boundaries.
    public URL identifies the source, while the file chooser supplies original
    bytes. Cancelling the chooser preserves the draft.
 3. **Guide the current step.** Show the actual stage and one next action:
-   add original icons → select and package the icons → preview and run
-   icon checks → review rights → accept the exact saved version into the
-   library. Follow the [live Icon Pack Canvas](#live-icon-pack-canvas) for
-   browser and local intake. When selected assets exist, show contextual rights
-   review through Pack Chat/A2UI and the bound Canvas; otherwise show how to
-   reach that step. Put the missing prerequisite
-   or active-work reason beside each disabled review, creation/check, or
-   acceptance action. A saved draft, completed packaging, and library
-   acceptance remain distinct states. Guidance never supplies rights,
-   passing results, or acceptance.
-4. **Keep selection and rights actions readable.** Use keyboard-accessible
-   Canvas selection and the source rights card. Keep labels readable at
+   find original icons → package safe icons → show the ready Pack. Follow
+   the [live Icon Pack Canvas](#live-icon-pack-canvas) for browser and local intake.
+4. **Keep icon actions readable.** Use keyboard-accessible Canvas controls.
+   Keep labels readable at
    720 CSS pixels and 200% zoom.
-5. **Align rights wording.** Show **Permitted uses and restrictions** on the
-   rights card. Preserve the existing `restrictions` list in the rights record.
+5. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
 ### Drift watch
 
@@ -1422,12 +1444,8 @@ the existing icon-collection, review, and library boundaries.
 
 ### Licensing
 
-- **PACK-22:** Microsoft product UI recreations are for internal and field
-  demos.
-- **PACK-23:** Third-party marks and UI, such as Grafana, Argo CD, and Helm,
-  follow their owners' licenses and trademark policies.
-- **PACK-24:** Each pack contains a license file that states which terms apply
-  to its content.
+- **PACK-22, PACK-23, and PACK-24:** Superseded by
+  [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
 ## Contracts and boundaries
 
@@ -1481,7 +1499,7 @@ owners. Keep current A2UI input and unrelated change-set controls.
 | --- | --- |
 | `src/shared/pack-chat.ts`, `src/shared/pack-intake.ts` | Keep a strict `PackChoiceSpecV1` with `question` and 2–6 named options. Each option has a unique `optionId`, `label`, and bounded `effect`. Main creates site approval cards. Persist each validated card with its stable owner, originating request, content hash, and lifecycle status. |
 | `src/shared/pack-creator-ipc.ts`, `src/shared/ipc.ts`, `src/preload/index.ts`, `src/main/pack-creator-ipc.ts` | Send `(ownerId, cardId, contentHash)` from the renderer. For choices, use `choiceId` as `cardId` and send `optionId` with `pack-creator:resolve-choice` / `resolvePackChoice`. For standalone changesets, use `changeSetId` as `cardId`. Return the current intake or workspace and its Chat state. Use existing Pack events for progress. |
-| `src/main/pack-creator-workspace.ts`, `src/main/pack-store.ts` | Reserve each stored card before starting work. Check its owner, payload, and current operation binding. Keep state revision checks on writes. Use the existing icon service for authorized acquisition and `acceptPackChatChangeSetCore` for draft changes that require author acceptance. A source rights decision writes the reviewed record for the exact bound content. |
+| `src/main/pack-creator-workspace.ts`, `src/main/pack-store.ts` | Reserve each stored site card before starting work. Check its owner, payload, and current operation binding. Keep state revision checks on writes. Use the existing icon service for authorized acquisition. Apply valid local Pack changes in Main without a change approval card. |
 | `src/main/copilot.ts`, `src/main/pack-creator-workspace.ts`, `src/main/pack-icon-collection-workspace.ts` | Use the strict response schemas and the [mode-aware tool guidance](./sandboxed-pack-agent-tools.md#mode-aware-tool-guidance). Send one owner-bound turn for a model-facing answer. Continue from actual tool results. Use `pack_build` → `buildForAgent` and publish the built candidate revision for local preview. |
 | `src/renderer/index.ts`, `src/renderer/pack-creator.ts` | Render the same cards in setup and workspace. Submit the selected option immediately, disable buttons during resolution, and show stale recovery beside the card. Keep the card visible from **Browser** and **Editor**. Remove the renderer's `packIntakeContinuation` resend path. |
 
@@ -1512,7 +1530,7 @@ references a changeset, keep the proposal's `changeSetId` on the stored
 choice card. Store the chosen `optionId` on resolution. Main compares each
 click's `contentHash` against the stored proposal hash before acting. A hash
 mismatch or failed standalone changeset marks the card `stale` and shows
-**Retry in Chat**. Main owns the labels for site approval and rights cards.
+**Retry in Chat**. Main owns the site approval card labels.
 Reject a choice without a matching stored operation. Allow
 retry for an unresolved discovery, including zero found icons. Keep the
 original task and model bound to the continuation, and write the selected
@@ -1556,8 +1574,8 @@ and content hash, validation findings, and main-acknowledged browser state.
 The saved brief retains the author's request, selected product/surfaces/tasks,
 source IDs, and requested profiles. The model can propose missing details for
 review within the current source and browser scope. A receipt identifies
-its representation, byte count/hash, source/capture revision, review/rights
-state, and permitted supply purpose. Typed errors distinguish unavailable
+its representation, byte count and hash, source and capture revision, and
+capture privacy state. Typed errors distinguish unavailable
 browser/driver, required evidence, unsupported action, denied permission,
 stale identity, model/schema failure, reached limits, and persistence failure.
 Commands carry the expected revision and relevant request/hash/epoch. Main
@@ -1626,15 +1644,17 @@ late result after Stop, owner replacement, or window close.
   new request. A declined mutation is not retried.
 - A failed redaction discards the affected capture rather than saving or
   sending partial sensitive evidence. A frame failure cannot become complete
-  evidence. An interrupted/stale run leaves no accepted library record; retain
-  candidate files and findings for local reopening. Keep stored site decisions
-  and start with fresh live browser bindings. Save failure preserves the prior version and
-  names whether candidate persistence or library installation failed.
+  evidence. An interrupted or stale run does not replace the ready Pack.
+  Keep stored site decisions and start with fresh live browser bindings.
+  Show the failed stage and the next action.
 
 ## Acceptance and validation
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| A single site approval leads to a ready Pack. | Describe a Pack in Chat, approve the site once, and use the saved result in a demo. Repeat for icons and components. The normal flow asks for no other Pack action. | Planned |
+| A failed edit leaves the last ready Pack usable. | Edit in Chat, rename the Pack, or remove an icon. Save valid changes automatically. Interrupt or fail a later build and use the previous ready version from an existing Demo pin. | Planned |
+| The Pack list shows Building, Ready, or Failed. | Follow an in-progress build, a completed build, and a failed build. Reopen the app and use the ready Pack. Use the delete command from the Pack list. | Planned |
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
 | Portal and Foundry computed styles match measurements from captured references at 100% UI scale (current examples: 14 px body text, 32 px standard controls, and 24 px blade titles at weight 600). | Computed-style test per surface. | Planned |
 | A surface with a literal color or size value fails the lint check. | Lint test with a seeded violation. | Planned |
@@ -1648,54 +1668,49 @@ late result after Stop, owner replacement, or window close.
 | PACK-28: the embedded view displays and operates the selected generated component. | Render synthetic React components at 100%/125%, supported themes, and scales. Exercise click/type/select/reset, fixture changes, and expected local state. Require the DOM marker in the sandboxed renderer, not either main process, and matching build/revision/epoch bindings. | Planned |
 | PACK-28: preview transport and lifetimes fail closed. | Inject invalid frames, inventory, hashes, MIME types, controls, bindings, floods, crashes, cancellation, and timeouts during build, transfer, and open. Require no late mutation or fallback, stopped worker and renderer processes, cleared session/buffers, removed scratch, and revoked URLs. Block replacement after failed cleanup until an owned retry succeeds. | Planned |
 | PACK-28: isolated Pack preview production runtime uses an explicit reviewed gate. | Packaged Windows native acceptance passed 8 tests; focused preview checks passed 71. Production `runtimeAcceptance` changed to `accepted` on 2026-11-18 after author approval. Reject unsupported packaged Node mode, unknown confinement, or a network bypass. Forbid `--no-sandbox` and preserve the explicit non-isolated mode. | Accepted for isolated Pack preview runtime on 2026-11-18 |
-| The Pack preview panel and Settings show and change one app-wide current-session preview-mode value, with no per-Pack override. Every app start begins in isolated mode. Non-isolated preview requires explicit author selection in the current session, shows a persistent warning without a confirmation step, and does not count toward MXC runtime acceptance. | Test that either control changes the same current-session value and both show that value. Verify the Settings checkbox keeps focus after its rerender. Verify app start selects isolated mode even with a saved `enabled:false` preference, and a non-isolated selection lasts only for the current app session. Select non-isolated mode from each control; verify that the warning stays visible while that mode is selected and no confirmation step appears. Verify embedded `WebContentsView` dispatch without the MXC runtime-acceptance gate, the worker still runs in MXC, the renderer remains sandboxed, there is no automatic fallback, and evidence and acceptance gates stay unchanged. | Planned |
+| The Pack preview panel and Settings show and change one app-wide current-session preview-mode value, with no per-Pack override. Every app start begins in isolated mode. Non-isolated preview requires explicit author selection in the current session, shows a persistent warning without a confirmation step, and does not count toward MXC runtime acceptance. | Test that either control changes the same current-session value and both show that value. Verify the Settings checkbox keeps focus after its rerender. Verify app start selects isolated mode even with a saved `enabled:false` preference, and a non-isolated selection lasts only for the current app session. Select non-isolated mode from each control; verify that the warning stays visible while that mode is selected and no confirmation step appears. Verify embedded `WebContentsView` dispatch without the MXC runtime-acceptance gate, the worker still runs in MXC, the renderer remains sandboxed, and there is no automatic fallback. | Planned |
 | A surface missing a required fixture value fails to render and names the field. | Unit test with one missing field. | Planned |
 | Renaming a `data-demo-target` fails the pack contract test unless the major version changes. | Contract test against the previous pack version. | Planned |
 | A changed icon on a live page produces a drift report and leaves the Pack unchanged. | Drift watch test with a modified reference page. | Planned |
 | A CLI structure check never runs against a subscription outside the sandbox allowlist. | Unit test with a non-allowlisted subscription. | Planned |
-| Each pack contains a license file. | Pack contract test. | Planned |
-| Pack Creator works without a story, project, or edition and produces a complete candidate from a saved brief and suitable selected references. | Fixture workflow through generation, mapping, isolated preview, validation, and hash-bound author acceptance; inspect the emitted Pack artifact. Leave the optional scenario empty. | Planned |
+| Pack Creator works without a story, project, or edition. | Build a Pack from a brief and suitable references, open the isolated preview, and reopen the saved ready Pack. Leave the optional scenario empty. | Planned |
 | A control's payload, precondition, next state, and visible result agree in Pack preview and a compiled demo. | Drive the same typed control sequence in both; compare state snapshots and fidelity captures. Reject an unknown control and invalid payload without mutation. | Planned |
-| Changing a reference or candidate invalidates its acceptance; failed fidelity cannot be cleared by an author/model grade. | Mutate a selected capture and a component after review; inspect stale results and blocked library acceptance. | Planned |
-| Editions in two different projects reuse one accepted Pack version with different fixture values and no cross-project mutation. | Compile both from exact pins, compare component/asset hashes, and inspect each edition's displayed values. | Planned |
-| An accepted version declares and satisfies runtime/profile compatibility; source-specific facts are not generic defaults. | Contract/fidelity tests for declared profiles plus a fixture inventory check for required edition-owned values. | Planned |
+| Changing an input invalidates dependent validation results. | Change a selected capture and a component. Preserve the last ready package and do not reuse stale results for the new build. | Planned |
+| Editions in two different projects reuse one ready Pack version with different fixture values and no cross-project mutation. | Compile both from exact pins, compare component/asset hashes, and inspect each edition's displayed values. | Planned |
+| A ready version declares and satisfies runtime/profile compatibility; source-specific facts are not generic defaults. | Contract/fidelity tests for declared profiles plus a fixture inventory check for required edition-owned values. | Planned |
 | PACK-44 builds Packs with 1, 8, 16, and 64 distinct Fluent components without duplicating shared runtime output, while enforcing the 32 MiB output limit and type-only internal imports. | Build synthetic Packs at each size and total their unique emitted files. Confirm the selected component loads its shared chunks in the preview renderer. Build with type-only imports from both internal modules; require value imports to fail with module-specific `use import type` diagnostics. | Planned |
 | Pack Creator uses real schema-constrained Copilot orchestration and adapts to different briefs (PACK-32/33/36). | Offline injected SDK/tool tests verify selected-model configuration, the strict response schema, real tool bindings, differing plans for differing inputs, bounded repair, no canned fallback, and rejection of unsupported effects. Persist, reopen, edit, and revalidate the emitted candidate; inspect original asset and provenance hashes. Use the real-app scenarios below for live model behavior. | Planned |
 | Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Use the real-app scenarios below for native handoff and Azure access. | Planned |
-| The author can ask the real creator to build a selected Azure portal Pack. | Separately authorized native browser and real-model run, with author sign-in and selected private-site permissions. Inspect actual frame/DOM/style/icon/capture receipts, editable component/control behavior, strict saved package, validation findings, and local reopening without a Demo. Only current passing fidelity/rights checks plus hash-bound author acceptance can install the version. | Planned; no Azure capture or Pack produced by this specification update |
-| New Pack starts one visible agent workflow and opens the packaged draft preview. | Exercise both Pack types through one entry. Use a component prompt and an icon-library URL. Follow the workflow without a setup form or a separate creation button. Keep library acceptance separate. | Planned |
-| Normal-mode Pack refinements require inline acceptance without blocking draft iteration. | Create and preview an unaccepted draft automatically, then request and preview a refinement. Require explicit inline acceptance to update the saved draft, including with a remembered grant. Refine the unaccepted candidate again, then test stale owner/revision, late result, denial, and discard without overwriting the current draft. Require separate acceptance for library installation. | Planned |
-| Pack actions appear in their approved surfaces without static workflow forms. | Exercise the host controls, contextual A2UI actions, and bound Canvas review in the placement table. Disable A2UI data collection for capture, rights, and evidence; assert a paused affected workflow with preserved work, not a static-form fallback. Check the revision-bound target chip, inline draft decision, candidate-header findings and hash-bound library acceptance, and separate Pack and Project conversations. Reject forged or stale A2UI actions. Verify destructive confirmations are inline, one-time, and never remembered. | Planned |
+| The author starts an Azure portal Pack in Chat. | Use the native browser with author sign-in and approved site access. Build a Pack with actual frame, DOM, style, and icon inputs and reopen it without a Demo. | Planned |
+| Pack actions stay in Chat and its Canvas. | Use the site approval card, a revision-bound component target, and an icon removal action. Preserve separate Pack and Project conversations. Reject forged and stale actions. | Planned |
 | References and browser have clear, separate workspace paths. | Add a URL before and after creation; open it in the shared browser pane under ADR 0020. Test canvas switches, native viewport visibility, keyboard focus, manual control, resize, close, stale ownership and recovery. No URL alone counts as capture evidence. | Planned |
-| The gallery and Pack Chat preserve review boundaries during iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
+| The gallery and Pack Chat preserve privacy during iteration. | Exercise live controls, screenshot redaction, explicit Send, and a later Chat edit. Keep undisclosed captures local. | Planned |
 | Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no automatic switch to non-isolated preview, and preserved drafts. | Planned |
-| The workspace makes task and candidate state clear. | Test save failure before creation, a review pause, a stopped run, and a failed newer build. Verify the author sees the correct next action, real activity only, the displayed preview revision, and the reason acceptance is blocked. | Planned |
+| The workspace shows the reason for a failed build. | Stop a run, fail a save, and fail a new build after an earlier success. Show the stage and recovery action. | Planned |
 | Pack authoring is usable with a keyboard and at narrow widths. | Test canvas tabs, browser takeover, focus return, Stop, unsent chat, and gallery controls at 720 CSS pixels and 200% zoom. Confirm status updates do not steal focus or create a trap. | Planned |
-| Targeted changes and blocked states remain actionable without extra Send approvals. | Select and remove component/control targets; reject stale revision bindings while preserving text. After a newer build fails, keep the old preview interactive but reject target selection from it. With an existing stale chip, close the current-target list and verify it remains unchanged; then select a real component and control by keyboard. Check that the replacement chip shows names while its internal binding retains the exact IDs and revision. Change the draft while the list is open, remove a current target, and make current metadata unavailable; verify no silent retarget, invented target, message loss, or code execution. Make discovery unavailable, add a reference and resume only permitted work. Exercise each reference state and its next action, keyboard access to findings while acceptance is disabled, and the blocked gallery's real metadata. Confirm normal Send needs no second approval and no metadata view executes Pack code. | Planned |
+| Chat uses the current component and control targets. | Change a target while the list is open. Preserve unsent text, reject stale bindings, and allow keyboard selection of a current target. Keep the old preview interactive after a failed build. Normal Send needs no second approval. Metadata views execute no Pack code. | Planned |
 | PACK-37 gathers missing scope and keeps Chat and the Canvas in sync. | Start with missing scope and answer through a choice click, typed reply, and direct Canvas edit. Open the workspace automatically when the minimum scope exists. Cover invalid choices, duplicate or non-ASCII names, version normalization, optional references, failed saves, and a valid shared-tab mention. | Planned |
-| PACK-38 keeps creation in one stoppable task. | Follow automatic save, permitted authoring, build, preview, and validation. Stop while each stage is pending and reject late results. With browsing disabled, build the draft preview without browser evidence IDs and block library acceptance. | Planned |
-| PACK-39 puts a real gallery beside an independent Pack conversation. | Select at least two components and both 100%/125% profiles; verify the selected embedded-view content, fixture/reset behavior, and matching theme/scale. Switch during pending preview and reject stale results after cleanup. Refine, reject/accept a change, fail a newer build, and inspect current/old labels and contextual findings. Preserve separate Home/Project/Pack messages, accessible selection, 720 CSS pixels, and 200% zoom. | Planned |
-| PACK-40 lists and reopens every complete saved draft and protects every exit. | Save/reopen a brief, pre-candidate reviewed evidence, and a candidate with validation. Test loading/list/load failure. Run Back, Close, Home, Project, another Pack/project, and normal window close through Save/Discard/Stay. While work is pending, opening the decision and choosing Stay must make zero cancellation calls and retain text/task identity. Save/Discard must stop and drain before leaving; field/save/stale-owner/cleanup failures keep the workspace open. Preserve saved revisions and prior library bytes. | Planned |
-| PACK-41 connects a real reference to selected, durable evidence without granting other permissions. | Add a URL after a saved brief; verify `sourceIds`, current revision publication, save/reopen, then capture with the visible Default state. Type, clear, and retype state without losing focus; check immediate button changes and accurate empty/capability copy. Test save failure and stale/foreign owners, then content review → rights/purpose review → selection → fresh Send. Cover failed frames, missing representations, changed hashes, and post-candidate repair. Synthetic evidence never passes product fidelity. | Planned |
+| PACK-38 keeps creation in one stoppable task. | Follow automatic authoring, build, preview, and save. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
+| PACK-39 puts a gallery beside Pack Chat. | Select components and 100%/125% profiles. Check fixture and reset behavior. Switch during preview and reject stale results after cleanup. Edit through Chat and show the result after build. Keep Pack messages separate and support keyboard use at 720 CSS pixels and 200% zoom. | Planned |
+| PACK-40 reopens saved Packs from one list. | Open a ready Pack from the list. Leave during build and reject late writes after the owner changes. Preserve saved work, prior library bytes, and unsent text. | Planned |
+| PACK-41 retains capture privacy and correct source binding. | Add a URL, capture its current surface, and reopen it. Reject failed frames and stale or foreign owners. Disclose reviewed and redacted bytes before Send. | Planned |
 | PACK-41 capture redaction works without a pointer. | By keyboard, add/edit/remove/clear rectangles on a scaled capture; verify masks, source-pixel bounds, rejected invalid rectangles, focus, and status announcements. Compare the saved masked pixels with pointer redaction. Mask changes invalidate content review. Discard, failed redaction, and stale capture binding save/send no original bytes. | Planned |
-| PACK-42 makes every acceptance blocker actionable and retains exact-version acceptance. | Seed each blocker and follow its focusable recovery action. Drive controlled main-owned check/rights producers through validated package promotion, save/reopen, exact-version review, and library write. Deny not-run/blocked/failing/stale or forged results, absent runners, and non-isolated selection without required runtime evidence. Mutate evidence/source/profile hashes, reject a same-version collision, and interrupt installation without overwriting the old version. Native isolation and product fidelity still require their own recorded runs. | Planned |
 | Website Pack inputs and Send-review images remain usable at narrow widths. | Measure enabled input border contrast against adjacent backgrounds at 3:1 or higher. At 720 CSS pixels and 200% zoom, show a wide evidence image in Send review and verify container fit, aspect ratio, no horizontal overflow, and visible keyboard focus. | Planned |
-| PACK-43 creates, saves, reopens, reviews, and accepts a generic icon-only collection. | Use original icon assets through real materialization and library paths. Require zero components/source files and at least one asset. Package local icons without a model request, component build, or generated-code preview. Exercise every collection blocker and exact-version save. | Planned |
-| PACK-43 icon drafts have working, workspace-bound Pack Chat. | Create and reopen an empty icon draft; verify its name, usable composer, saved history, and retained unsent text without a component candidate. Exercise renderer → IPC → main preparation/Send with a controlled model adapter, then reply-only, selection, and source-replacement responses through strict validation and stored change sets. Verify no mutation before inline acceptance, rejection preserves the draft, replacement requires actual reviewed source bytes, and library acceptance stays separate. Reject component-shaped/forged responses, unauthorized model-context bytes, stale revisions, and late results after Stop or workspace switches. Check failure retains text and switching between two icon drafts, a component Pack, Home, and Project Chat never mixes messages. Complete a real-app Send/response/review after implementation. | Planned |
+| PACK-43 automatically saves and reopens an icon-only collection. | Build from original icons and reopen the exact saved version. Require at least one asset and zero components or source files. Package local icons without a model request, component build, or generated-code preview. | Planned |
+| PACK-43 keeps Pack Chat bound to the icon workspace. | Reopen its name, composer, history, and unsent text. Apply a valid icon or source change and build automatically. Reject forged or component-shaped responses, unauthorized model-context bytes, stale revisions, and late results after Stop or workspace switches. | Planned |
 | PACK-43 file intake responds to the source name without a refresh. | Type empty, whitespace-only, non-empty, and cleared names in a new draft; assert the chooser state changes on input while focus stays in the field. Check busy-state blocking, chooser cancellation, successful original-file intake, and the URL-versus-original-bytes explanation. | Planned |
-| PACK-43 icon guidance identifies the current stage and next action. | Exercise no assets, assets with no selection, selected unreviewed assets, incomplete rights, running checks, failed/stale checks, a validated saved package, and accepted library state. Verify progressive rights disclosure and a nearby reason for each disabled review/check/acceptance action. Save/reopen midway; confirm the next step follows stored state and unresolved rights or checks still block acceptance. | Planned |
-| PACK-43 source rights are readable, operable, and bound to the exact assets. | At 720 CSS pixels and 200% zoom, record rights from one source card using the keyboard. Compare its terms, attribution, and `restrictions` after reopen. Leave incomplete or declined rights unresolved. | Planned |
-| PACK-43 saves and accepts one 1,466-icon Pack from a shared page. | Give the agent the library URL without asking for “all icons.” Approve the site once. Use a controlled page with 1,466 tile IDs, including repeated SVG payloads and icons outside the initial view. Reopen with the saved site decision, inventory, and packaged preview. Record rights and accept the exact package hash. | Planned |
+| PACK-43 builds one 1,466-icon Pack from a shared page. | Give the agent the library URL and approve the site once. Use a controlled page with 1,466 tile IDs, including repeated SVG payloads and icons outside the initial view. Reopen the ready Pack offline with the saved site decision and every selected icon's site and page URL. | Planned |
 | PACK-43 preserves saved work when intake loses its binding. | Exercise duplicate, missing, or changed entries, an unrelated site, share loss, revoked site access, and a stopped batch. Preserve the last saved draft and accepted version. | Planned |
-| PACK-43 records rights for the exact icons and use. | Supply only the Microsoft terms link for IconCloud icons without evidence that the terms apply. Require unresolved rights and no inferred consent. Test verified shared terms, mixed or missing terms, skipped author approvals, and changes to group membership, bytes, or terms. Deny acceptance until all affected reviews and checks pass. | Planned |
-| PACK-45 creates, downloads, builds, and opens a draft preview from one inline site approval. | Approve the source in setup. Follow one automatic workspace save, acquisition, build, and packaged preview. Preserve history and unsent text through handoff. Keep rights and library approval separate. | Planned |
+| PACK-45 carries the task through build after one inline site approval. | Approve the site during setup. Continue into the workspace, acquire assets, build, save, and open the preview. Preserve history and unsent text through handoff. | Planned |
 | PACK-45 validates card clicks and preserves work across failure. | Change an unrelated state revision, then resolve the same card. Reject a forged ID and duplicate click. Exercise a hash mismatch for both `choiceId` and `changeSetId` and a failed standalone changeset. Each marks the card `stale` and shows **Retry in Chat**. For partial discovery, exercise retry, selection of known items, and skip. | Planned |
 | PACK-45 renders decisions throughout Pack Chat. | Resolve cards by keyboard and pointer in setup and both workspace types with **Browser** and **Editor** selected. Keep focus stable and dispatch the choice without a separate Send. | Planned |
-| PACK-37, PACK-39, and PACK-43 keep the Icon Pack Canvas live. | Edit scope in Chat and Canvas, resolve a revision conflict, and create with duplicate normalized URLs. While filtering or editing, publish discovery, approval, and download progress updates; preserve focus, text selection, and scroll. Exercise composer **Stop**, local file intake with a blank source label, the three Inspector sizes and both variants, and single-icon and group rights review. | Planned |
-| PACK-38 through PACK-42 use linked surface evidence for local Component Pack work. | On a controlled surface, capture evidence for a declared profile and link it to the matching component. Clear the matching `required-evidence` blocker and build and preview locally. Keep rights unresolved and library acceptance blocked. Reject stale bindings and stop at a tenant sign-in prompt. | Planned |
+| PACK-37, PACK-39, and PACK-43 keep the Icon Pack Canvas live. | Edit through Chat and remove an icon in the Canvas. Preserve focus, text selection, and scroll as discovery and download progress update. Exercise composer **Stop**, local file intake, and the three Inspector sizes. | Planned |
+| PACK-38 through PACK-41 link surface evidence to the intended component. | Capture a declared profile on a controlled surface. Link it to the component, build, and preview locally. Reject stale bindings and stop at a tenant sign-in prompt. | Planned |
 | PACK-45 rejects filler and no-op responses. | Return `"placeholder"`, an unchanged `set-source-label`, and an unchanged `update-brief` in separate turns. Each gets one validation retry. Accept a meaningful reply with `changeSet: null`; after a second invalid response, retain the draft and publish the failure. | Planned |
+| PACK-47 excludes the site search icon from Compute and Storage discovery. | Discover Compute and Storage on `https://iconcloud.design`. Expect icons from both categories and no site search icon in either result. | Planned |
+| PACK-47 uses at most one screenshot per category scope. | Use a controlled grid whose first result includes site interface icons. Expect one discovery retry with a narrower `containerSelector` and no second screenshot for that scope. | Planned |
 | Icon collection previews and validation use the asset boundary, while component behavior is preserved. | Reject active/external SVG, unknown kinds, invented receipts, stale checks, and executable files in a collection. Verify required asset checks and explicit component-check applicability. Run existing component schema/build/control/isolation cases unchanged. | Planned |
-| An icon-only Pack is reused without a component dependency. | Pin one accepted icon by asset in two projects/editions, render its exact packaged bytes at authored positions, and reopen without a `componentRef`. Reject missing/altered assets and incompatible formats without replacing the old pin. | Planned |
+| An icon-only Pack is reused without a component dependency. | Pin one ready icon by asset in two projects or editions, render its exact packaged bytes, and reopen without a `componentRef`. Reject missing or changed assets and incompatible formats without replacing the old pin. | Planned |
 
 ### Real-app acceptance scenarios after UI readiness
 
@@ -1711,25 +1726,20 @@ reopen; project reuse is a separate check.
 | --- | --- | --- |
 | Website Pack: Azure.com | Create and review reusable website content without a story, project, or edition. | Planned; real-app Computer Use |
 | Product UI Pack: Visual Studio Code | Create and review reusable UI. The intended scope includes Light Modern and Dark themes, a shared title bar, activity bar, Explorer, editor/diff, Chat panel, status bar, and Foundry Toolkit view. | Planned; real-app Computer Use |
-| Icon collection Pack: Fluent UI icons | Use PACK-43 through the real UI to select actual original icons, review rights and differences, save/reopen, accept an exact version, and reuse selected icons without components. | Planned; real-app Computer Use after icon-only implementation |
-| Icon collection Pack: all 1,466 Azure Icons selected on the shared IconCloud page | Confirm the supported inventory and original-byte path, permission to acquire and retain originals for review, and applicable terms. Use PACK-43 in the real app and verify the accepted version reopens offline with every selected icon. | Planned; authorized live run after the open decisions below |
+| Icon collection Pack: Fluent UI icons | Build from original icons, reopen the ready version, and reuse selected icons without components. | Planned |
+| Icon collection Pack: all 1,466 Azure Icons selected on the shared IconCloud page | Use approved original-byte acquisition. Reopen the ready version offline with every selected icon. | Planned |
 
 ## Rollout and compatibility
 
-Apply CHAT-69 through CHAT-72 to all Pack workflows, including the rights
-and evidence forms named in the earlier handoff. Replace those forms
-with contextual A2UI and bound Canvas review; keep the same host-held
-decisions and validation records. The existing Pack-specific intake change
-is part of this shared contract, not a separate interaction model.
+Use the shared Chat and Canvas for Pack creation. Apply the simplified
+flow to both Pack types and retain the host's safety and Send controls.
 
 The team builds the Azure portal pack first, because the most demos need it,
 then the remaining starter packs. Pack versions follow semantic versioning.
 The first implementation is the standalone creator, not a prebuilt Azure pack.
 The first user test selects a bounded portal surface set from the saved brief;
 it does not require all PACK-19 starter surfaces or the downstream film/site
-pipeline. Saving a schema-valid candidate proves structured local output, not
-native capture, fidelity, rights clearance, or author acceptance. Drafts remain
-reopenable outside the accepted library.
+pipeline.
 
 ## Open questions and decisions
 
@@ -1744,8 +1754,7 @@ reopenable outside the accepted library.
    and exact-version acceptance records. Demo pins, including asset
    bindings, the production recipe/lock, published runtime controls,
    Demo Preview feedback, and ZIP/Git exchange remain Proposed.
-   Implementation acceptance remains Planned. Questions 7, 8 and 9 remain
-   open.
+   Implementation acceptance remains Planned. Questions 7 and 8 remain open.
 4. How often does drift watch run for each pack?
 5. Which sandbox subscription runs CLI structure checks, and who owns it?
 6. Do the Microsoft product UI terms allow a hosted demo site that people
@@ -1754,16 +1763,9 @@ reopenable outside the accepted library.
 7. Which authorized source-discovery provider and query disclosure can
    support automatic reference discovery without widening capture or Send
    permissions?
-8. Lead and Quality: does explicitly selected non-isolated preview remain
-   draft-only until the isolation acceptance gate passes, or does library
-   acceptance need a separately reviewed non-isolated runtime-validation
-   contract? The current manifest and acceptance service require every
-   validation record, including isolation, to pass. PACK-28 permits the
-   preview choice but does not define alternate passing evidence.
-9. Lead and Integrations: which exact terms/license record clears Pack-level
-   rights for the first Azure portal Pack, and who supplies that record?
-   Receipt-level rights and permission to send bytes to a model do not
-   answer this question.
+8. **Superseded for Pack readiness.** PACK-28 still governs preview modes
+   and their safety boundaries.
+9. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 10. Pipeline, with Integrations: which supported read-only path on the
     shared IconCloud page provides complete enumeration, stable icon
     identities, and original bytes? Confirm the permitted page, asset, and
@@ -1776,16 +1778,10 @@ reopenable outside the accepted library.
     elapsed time for the complete fixture across discovery, save, reopen,
     validation, and installation. Adjust icon-only budgets, not the v1
     component limits.
-12. Pipeline, with the author: which source and terms apply to each
-    IconCloud original? Does that source require an agreement before
-    acquisition? The author handles applicable agreements and separately
-    reviews permission for the intended Pack use. Group review requires
-    verified common terms; unresolved Pack rights keep the full selection
-    as a draft. Review redistribution or hosted-use permission separately
-    if either use is requested.
+12. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
 The [2026-11-19 local design decision](#pack-43--standalone-icon-only-collections)
-settles the Pack representation and intake design. Questions 10–12 remain
+settles the Pack representation and intake design. Questions 10 and 11 remain
 open for live IconCloud use.
 
 PACK-28 records the resolved preview-mode selection, session-only reset,

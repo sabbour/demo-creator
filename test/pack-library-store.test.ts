@@ -343,13 +343,7 @@ async function makeExecutableFixture(): Promise<{
       },
     },
   }, built.draftPackage);
-  const rightsReviewed = validationService.reviewPackRights({
-    licenseText: "Synthetic persistence-test license.",
-    restrictions: ["Fixture use only."],
-    attribution: "Synthetic persistence-test evidence.",
-    confirmRedistributionRights: true,
-  }, makeBinding(builtSnapshot));
-  const validatedSnapshot = await validationService.validateCandidate(makeBinding(rightsReviewed));
+  const validatedSnapshot = await validationService.validateCandidate(makeBinding(builtSnapshot));
   await validationService.saveDraft(makeBinding(validatedSnapshot));
   const executableDraft = draftPackage!;
   return {
@@ -391,13 +385,7 @@ test("new isolation evidence requires split sandboxing and reads legacy sandboxe
       },
     },
   }, builtDraft);
-  const reviewed = creator.reviewPackRights({
-    licenseText: "Synthetic persistence-test license.",
-    restrictions: ["Fixture use only."],
-    attribution: "Synthetic persistence-test evidence.",
-    confirmRedistributionRights: true,
-  }, makeBinding(builtSnapshot));
-  const validated = await creator.validateCandidate(makeBinding(reviewed));
+  const validated = await creator.validateCandidate(makeBinding(builtSnapshot));
   await creator.saveDraft(makeBinding(validated));
   const isolationReport = JSON.parse(new TextDecoder().decode(
     saved!.files.find((file) => file.path === "checks/isolation.json")!.bytes,
@@ -436,7 +424,7 @@ function packageHash(draft: PackDraftPackageV1): string {
   return computePackContentHash(new TextEncoder().encode(draft.manifestYaml), draft.manifest.files, sha256);
 }
 
-test("saves incomplete rights and fidelity results without installing them", async (t) => {
+test("saves incomplete fidelity results without installing them", async (t) => {
   const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
   const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
   await fs.mkdir(root);
@@ -449,14 +437,13 @@ test("saves incomplete rights and fidelity results without installing them", asy
     workspaceRevision: 0, candidateId: null, candidateRevision: null, candidateHash: null,
   });
 
-  const checkDraft = async (rightsStatus: string, fidelityStatus: string) => {
+  const checkDraft = async (fidelityStatus: string) => {
     const saved = await store.loadWorkspace(builtSnapshot.workspaceId);
     assert.ok(saved?.draftPackage);
-    assert.equal(saved.draftPackage.manifest.validation.find((result) => result.check === "rights")?.status, rightsStatus);
     assert.equal(saved.draftPackage.manifest.validation.find((result) => result.check === "fidelity")?.status, fidelityStatus);
-    if (rightsStatus === "passing" || fidelityStatus === "passing") {
+    if (fidelityStatus === "passing") {
       for (const result of saved.draftPackage.manifest.validation) {
-        if (result.check !== "rights" && result.check !== "fidelity") assert.equal(result.status, "passing", result.check);
+        if (result.check !== "fidelity") assert.equal(result.status, "passing", result.check);
       }
     }
     const nextVersion = withPackVersion(saved.draftPackage, "0.1.1");
@@ -468,7 +455,7 @@ test("saves incomplete rights and fidelity results without installing them", asy
     assert.deepEqual(await library.listRecords(), [prior]);
     assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
   };
-  await checkDraft("not-run", "not-run");
+  await checkDraft("not-run");
 
   let fidelityStatus: "passing" | "blocked" | "not-run" = "passing";
   const imagePath = builtDraft.manifest.references.find((receipt) => receipt.representation === "screenshot")!.filePath;
@@ -507,22 +494,14 @@ test("saves incomplete rights and fidelity results without installing them", asy
   }, builtDraft);
   const validated = await creator.validateCandidate(makeBinding(builtSnapshot));
   await creator.saveDraft(makeBinding(validated));
-  await checkDraft("blocked", "passing");
-
-  const rightsReviewed = creator.reviewPackRights({
-    licenseText: "Synthetic persistence-test license.",
-    restrictions: ["Fixture use only."],
-    attribution: "Synthetic persistence-test evidence.",
-    confirmRedistributionRights: true,
-  }, makeBinding(validated));
   fidelityStatus = "blocked";
-  const fidelityBlocked = await creator.validateCandidate(makeBinding(rightsReviewed));
+  const fidelityBlocked = await creator.validateCandidate(makeBinding(validated));
   await creator.saveDraft(makeBinding(fidelityBlocked));
-  await checkDraft("passing", "blocked");
+  await checkDraft("blocked");
   fidelityStatus = "not-run";
   const fidelityNotRun = await creator.validateCandidate(makeBinding(fidelityBlocked));
   await creator.saveDraft(makeBinding(fidelityNotRun));
-  await checkDraft("passing", "not-run");
+  await checkDraft("not-run");
 });
 
 test("interrupted file writes leave prior acceptance intact and allow a verified retry", async (t) => {

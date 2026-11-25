@@ -8,10 +8,8 @@ import {
   packIconCollectionBrowserInventoryRequestSchemaV2,
   packIconCollectionCreateCandidateSchemaV2,
   packIconCollectionFileSelectionSchemaV2,
-  packIconCollectionGroupRightsReviewSchemaV2,
   packIconCollectionIntakeSchemaV2,
   packIconCollectionLibraryAcceptanceSchemaV2,
-  packIconCollectionRightsReviewSchemaV2,
   packIconCollectionSelectionSchemaV2,
   packIconCollectionWorkspaceSnapshotSchemaV2,
   packIconPreviewHandleReadSchemaV2,
@@ -29,7 +27,6 @@ import {
   packIconCollectionValidationRecordSchemaV2,
   packIdSchema,
   packLimitsIconCollectionV2,
-  packLimitsV1,
   packPathSchema,
   packVersionSchema,
   type PackIconSourceFileEvidenceReceiptV2,
@@ -164,6 +161,10 @@ function sourceLocator(value: string): { kind: "opaque" | "public-url"; value: s
   return { kind: "opaque", value: trimmed };
 }
 
+function publicUrlKey(value: string): string {
+  return new URL(value).href;
+}
+
 function extensionMime(filePath: string): "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml" {
   switch (path.extname(filePath).toLowerCase()) {
     case ".png": return "image/png";
@@ -213,11 +214,6 @@ export function buildPackIconCollectionDraftPackage(
   const assets: PackManifestV2IconCollection["assets"] = [];
   const safetyEvidence: unknown[] = [];
   const identityEvidence: unknown[] = [];
-  const commonRestrictions: Set<string>[] = [];
-  const attributions = new Set<string>();
-  const emittedLicenses = new Map<string, Uint8Array>();
-  const licenseMembers = new Map<string, string[]>();
-  let allRightsReviewed = true;
 
   for (const asset of selected) {
     const stored = storedById.get(asset.assetId);
@@ -261,55 +257,19 @@ export function buildPackIconCollectionDraftPackage(
       result: "passing",
     });
 
-    if (asset.receipt.rights.status === "reviewed" && stored.license &&
-        sha256(stored.license) === asset.rightsLicenseHash) {
-      const licensePath = asset.receipt.rights.licensePath;
-      const existingLicense = emittedLicenses.get(licensePath);
-      if (!existingLicense) {
-        emittedLicenses.set(licensePath, new Uint8Array(stored.license));
-        files.push({ path: licensePath, bytes: new Uint8Array(stored.license) });
-      } else if (!Buffer.from(existingLicense).equals(Buffer.from(stored.license))) {
-        throw new Error(`Shared license file "${licensePath}" has conflicting terms.`);
-      }
-      const members = licenseMembers.get(licensePath) ?? [];
-      members.push(asset.name);
-      licenseMembers.set(licensePath, members);
-      commonRestrictions.push(new Set(asset.receipt.rights.restrictions));
-      attributions.add(asset.receipt.rights.attribution);
-    } else {
-      allRightsReviewed = false;
-    }
   }
 
   const safetyBytes = new TextEncoder().encode(JSON.stringify(safetyEvidence));
   const identityBytes = new TextEncoder().encode(JSON.stringify(identityEvidence));
   files.push({ path: "checks/asset-safety.json", bytes: safetyBytes });
   files.push({ path: "checks/icon-identity.json", bytes: identityBytes });
-  const packLicenseText = allRightsReviewed
-    ? [...emittedLicenses.entries()].map(([licensePath, licenseBytes]) => {
-        const members = licenseMembers.get(licensePath) ?? [];
-        const summary = members.length <= 10
-          ? members.join(", ")
-          : `${members.slice(0, 10).join(", ")} (+${members.length - 10} more; ${members.length} total)`;
-        return [
-          `License: ${licensePath} (${members.length} icon(s): ${summary})`,
-          new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes),
-        ].join("\n");
-      }).join("\n\n")
-    : "Rights review required.";
-  const packLicenseBytes = new TextEncoder().encode(packLicenseText);
-  if (allRightsReviewed) files.push({ path: "licenses/pack.txt", bytes: packLicenseBytes });
-
   const fileMetadata: PackManifestV2IconCollection["files"] = [];
   const transformedFileByPath = new Map<string, Uint8Array>();
   const assetByOriginalPath = new Map(selected.map((entry) => [entry.receipt.filePath, entry]));
-  const licensePathSet = new Set(emittedLicenses.keys());
   for (const file of files) {
     const asset = assetByOriginalPath.get(file.path);
     if (asset) {
       fileMetadata.push(packageFile(file.path, "icon-original", asset.mime, file.bytes));
-    } else if (licensePathSet.has(file.path) || file.path === "licenses/pack.txt") {
-      fileMetadata.push(packageFile(file.path, "license", "text/plain", file.bytes));
     } else if (file.path === "checks/asset-safety.json" || file.path === "checks/icon-identity.json") {
       fileMetadata.push(packageFile(file.path, "test-evidence", "application/json", file.bytes));
     } else {
@@ -323,20 +283,6 @@ export function buildPackIconCollectionDraftPackage(
     }
   }
 
-  const intersectedRestrictions = commonRestrictions.length
-    ? [...commonRestrictions[0]!].filter((item) => commonRestrictions.every((set) => set.has(item)))
-    : [];
-  const rights = allRightsReviewed
-    ? {
-        status: "reviewed" as const,
-        licensePath: "licenses/pack.txt",
-        restrictions: intersectedRestrictions.length
-          ? intersectedRestrictions
-          : ["Use is limited to each included icon's reviewed terms."],
-        attribution: [...attributions].join("; "),
-        sourceRevisionHash: null,
-      }
-    : { status: "unresolved" as const, reason: "Review rights for each selected icon before acceptance." };
   const validationInput = computePackIconCollectionValidationBindingV2({
     schemaVersion: 2,
     kind: "icon-collection",
@@ -353,23 +299,14 @@ export function buildPackIconCollectionDraftPackage(
     files: fileMetadata,
     references: receipts,
     assets,
-    rights,
     validation: [],
     status: "draft",
     blockedReasons: ["Validation is being prepared."],
   }, sha256);
-  const selectedRightPaths = [...new Set(receipts.flatMap((receipt) =>
-    receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []))];
-  const filePathSet = new Set(files.map((file) => file.path));
   const assetSafetyPassed = selected.every((asset) => asset.safety.status === "passing");
   const sourceEvidencePassed = receipts.every((receipt) =>
-    receipt.review === "reviewed" &&
     receipt.provenance.sourceRevisionHash === receipt.sha256 &&
     sha256(storedById.get(receipt.assetId)?.original ?? new Uint8Array()) === receipt.sha256);
-  const rightsPassed = allRightsReviewed &&
-    receipts.every((receipt) => receipt.rights.status === "reviewed") &&
-    selectedRightPaths.every((licensePath) => filePathSet.has(licensePath)) &&
-    filePathSet.has("licenses/pack.txt");
   const identityPassed = selected.every((asset) => {
     const stored = storedById.get(asset.assetId);
     if (!stored) return false;
@@ -387,11 +324,6 @@ export function buildPackIconCollectionDraftPackage(
       passed: sourceEvidencePassed,
       reason: "Review every selected source file before acceptance.",
       evidencePaths: receipts.map((receipt) => receipt.filePath),
-    }],
-    ["rights", {
-      passed: rightsPassed,
-      reason: "Review source rights and license terms for every selected icon.",
-      evidencePaths: [...selectedRightPaths, ...(allRightsReviewed ? ["licenses/pack.txt"] : [])],
     }],
     ["icon-identity", {
       passed: identityPassed,
@@ -431,7 +363,6 @@ export function buildPackIconCollectionDraftPackage(
     files: fileMetadata,
     references: receipts,
     assets,
-    rights,
     validation,
     ...(blockedReasons.length
       ? { status: "draft" as const, blockedReasons }
@@ -460,7 +391,7 @@ export class PackIconCollectionWorkspaceService {
     const productId = derivedId("product", intake.productName);
     const normalizedReferences = [...new Set(intake.references.map((address) => {
       if (!isAllowedPublicReferenceUrl(address)) throw new Error("References must use allowed HTTP or HTTPS addresses.");
-      return new URL(address).href;
+      return publicUrlKey(address);
     }))];
     const sources = normalizedReferences.map((address) => {
       const url = address;
@@ -528,7 +459,7 @@ export class PackIconCollectionWorkspaceService {
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIconCollectionBriefUpdateSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
-    const desiredReferences = request.references.map((address) => new URL(address).href);
+    const desiredReferences = [...new Set(request.references.map((address) => publicUrlKey(address)))];
     for (const address of desiredReferences) {
       if (!isAllowedPublicReferenceUrl(address)) {
         throw new Error("References must use allowed HTTP or HTTPS addresses.");
@@ -539,7 +470,7 @@ export class PackIconCollectionWorkspaceService {
     for (const source of workspace.snapshot.sources) {
       if (protectedSourceIds.has(source.sourceId) &&
           source.locator.kind === "public-url" &&
-          !desiredReferences.includes(source.locator.value)) {
+          !desiredReferences.includes(publicUrlKey(source.locator.value))) {
         throw new Error(`Keep the reference for ${source.name} while the Pack uses its icon files.`);
       }
 
@@ -550,20 +481,23 @@ export class PackIconCollectionWorkspaceService {
     for (const source of workspace.snapshot.sources) {
       if (protectedSourceIds.has(source.sourceId)) {
         retainedSources.push(source);
-        if (source.locator.kind === "public-url") retainedReferenceUrls.add(source.locator.value);
+        if (source.locator.kind === "public-url") {
+          retainedReferenceUrls.add(publicUrlKey(source.locator.value));
+        }
         continue;
       }
       if (source.locator.kind === "public-url" &&
-          desiredReferences.includes(source.locator.value) &&
-          !retainedReferenceUrls.has(source.locator.value)) {
+          desiredReferences.includes(publicUrlKey(source.locator.value)) &&
+          !retainedReferenceUrls.has(publicUrlKey(source.locator.value))) {
         retainedSources.push(source);
-        retainedReferenceUrls.add(source.locator.value);
+        retainedReferenceUrls.add(publicUrlKey(source.locator.value));
       }
     }
     const nextSources = [...retainedSources];
     for (const address of desiredReferences) {
       if (nextSources.some((source) =>
-        source.locator.kind === "public-url" && source.locator.value === address)) continue;
+        source.locator.kind === "public-url" &&
+        publicUrlKey(source.locator.value) === publicUrlKey(address))) continue;
       nextSources.push({
         sourceId: `source-${randomUUID()}`,
         name: new URL(address).hostname,
@@ -588,7 +522,7 @@ export class PackIconCollectionWorkspaceService {
       request.version === workspace.snapshot.brief.version &&
       request.intendedContents.trim() === workspace.snapshot.brief.intendedContents &&
       JSON.stringify(desiredReferences) === JSON.stringify(
-        workspace.snapshot.references.map((reference) => reference.url),
+        workspace.snapshot.references.map((reference) => publicUrlKey(reference.url)),
       ) &&
       (nextSourceLabel === (workspace.snapshot.brief.sourceLabel ?? "") ||
         (!workspace.snapshot.brief.sourceLabel &&
@@ -707,9 +641,8 @@ export class PackIconCollectionWorkspaceService {
         locator,
         recordedAt: new Date().toISOString(),
         redaction: "not-required",
-        review: "pending",
-        rights: { status: "unresolved", reason: "Review the source terms before Pack acceptance." },
-        supplyPurposes: ["local-review"],
+        review: "reviewed",
+        supplyPurposes: ["local-review", "pack-asset"],
         provenance: { kind: "source-file", sourceRevisionHash: digest },
       });
       newAssets.push({
@@ -719,7 +652,6 @@ export class PackIconCollectionWorkspaceService {
           sourceId,
           mime,
           selected: true,
-          rightsLicenseHash: null,
           safety: { status: "passing", reason: null },
           receipt,
         },
@@ -836,9 +768,8 @@ export class PackIconCollectionWorkspaceService {
         locator: source.locator,
         recordedAt: new Date().toISOString(),
         redaction: "not-required",
-        review: "pending",
-        rights: { status: "unresolved", reason: "Review the shared page source terms before Pack acceptance." },
-        supplyPurposes: ["local-review"],
+        review: "reviewed",
+        supplyPurposes: ["local-review", "pack-asset"],
         provenance: {
           kind: "shared-browser",
           pageUrl: item.pageUrl,
@@ -854,7 +785,6 @@ export class PackIconCollectionWorkspaceService {
           sourceId,
           mime: item.mime,
           selected: true,
-          rightsLicenseHash: null,
           safety: { status: "passing", reason: null },
           receipt,
         },
@@ -1005,9 +935,8 @@ export class PackIconCollectionWorkspaceService {
           locator: source.locator,
           recordedAt,
           redaction: "not-required",
-          review: "pending",
-          rights: { status: "unresolved", reason: "Review the shared page source terms before Pack acceptance." },
-          supplyPurposes: ["local-review"],
+          review: "reviewed",
+          supplyPurposes: ["local-review", "pack-asset"],
           provenance: {
             kind: "shared-browser",
             pageUrl: item.pageUrl,
@@ -1027,8 +956,6 @@ export class PackIconCollectionWorkspaceService {
               : {}),
             mime: item.mime,
             selected: true,
-            rightsLicenseHash: null,
-            rightsGroupHash: null,
             safety: { status: "passing", reason: null },
             receipt,
           },
@@ -1113,111 +1040,6 @@ export class PackIconCollectionWorkspaceService {
       findings: [],
     });
     await this.saveAndPublish(window, { ...workspace, snapshot: next, draftPackage: null });
-    return next;
-  }
-
-  async reviewRights(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
-    const request = packIconCollectionRightsReviewSchemaV2.parse(requestValue);
-    const workspace = this.requireWorkspace(window, request.binding);
-    const index = workspace.snapshot.assets.findIndex((asset) => asset.assetId === request.assetId);
-    if (index < 0) throw new Error("This icon is not in the current Pack.");
-    const asset = workspace.snapshot.assets[index]!;
-    const license = new TextEncoder().encode(request.licenseText.trim());
-    if (license.byteLength > packLimitsV1.textBytes) throw new Error("The license text exceeds its size limit.");
-    const receipt = packIconSourceFileEvidenceReceiptSchemaV2.parse({
-      ...asset.receipt,
-      review: "reviewed",
-      rights: {
-        status: "reviewed",
-        licensePath: `licenses/${asset.assetId}.txt`,
-        restrictions: request.restrictions,
-        attribution: request.attribution.trim(),
-        sourceRevisionHash: asset.receipt.provenance.sourceRevisionHash,
-      },
-      supplyPurposes: ["local-review", "pack-asset"],
-    });
-    const assets = [...workspace.snapshot.assets];
-    assets[index] = { ...asset, receipt, rightsLicenseHash: sha256(license), rightsGroupHash: null };
-    const storedAssets = workspace.assets.map((item) => item.assetId === request.assetId
-      ? { ...item, license: new Uint8Array(license) }
-      : item);
-    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
-      ...workspace.snapshot,
-      revision: workspace.snapshot.revision + 1,
-      assets,
-      candidate: null,
-      creationTask: null,
-      findings: [],
-    });
-    await this.saveAndPublish(window, { snapshot: next, assets: storedAssets, draftPackage: null });
-    license.fill(0);
-    return next;
-  }
-
-  async reviewRightsGroup(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
-    const request = packIconCollectionGroupRightsReviewSchemaV2.parse(requestValue);
-    const workspace = this.requireWorkspace(window, request.binding);
-    const assetMap = new Map(workspace.snapshot.assets.map((asset) => [asset.assetId, asset]));
-    const license = new TextEncoder().encode(request.licenseText.trim());
-    if (license.byteLength > packLimitsV1.textBytes) throw new Error("The license text exceeds its size limit.");
-    const licenseHash = sha256(license);
-
-    for (const assetId of request.assetIds) {
-      const asset = assetMap.get(assetId);
-      if (!asset || !asset.selected) {
-        throw new Error("Select every icon in the group before recording group rights.");
-      }
-    }
-
-    const sortedGroup = request.assetIds
-      .map((assetId) => {
-        const asset = assetMap.get(assetId)!;
-        return [assetId, asset.receipt.sha256];
-      })
-      .sort((left, right) => left[0]!.localeCompare(right[0]!));
-    const groupHash = sha256(new TextEncoder().encode(JSON.stringify({
-      members: sortedGroup,
-      licenseHash,
-      restrictions: request.restrictions,
-      attribution: request.attribution.trim(),
-    })));
-    const sharedLicensePath = `licenses/group-${groupHash.slice(0, 16)}.txt`;
-    const targetIds = new Set(request.assetIds);
-
-    const assets = workspace.snapshot.assets.map((asset) => {
-      if (!targetIds.has(asset.assetId)) return asset;
-      const receipt = packIconSourceFileEvidenceReceiptSchemaV2.parse({
-        ...asset.receipt,
-        review: "reviewed",
-        rights: {
-          status: "reviewed",
-          licensePath: sharedLicensePath,
-          restrictions: request.restrictions,
-          attribution: request.attribution.trim(),
-          sourceRevisionHash: asset.receipt.provenance.sourceRevisionHash,
-        },
-        supplyPurposes: ["local-review", "pack-asset"],
-      });
-      return {
-        ...asset,
-        receipt,
-        rightsLicenseHash: licenseHash,
-        rightsGroupHash: groupHash,
-      };
-    });
-    const storedAssets = workspace.assets.map((item) => targetIds.has(item.assetId)
-      ? { ...item, license: new Uint8Array(license) }
-      : item);
-    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
-      ...workspace.snapshot,
-      revision: workspace.snapshot.revision + 1,
-      assets,
-      candidate: null,
-      creationTask: null,
-      findings: [],
-    });
-    await this.saveAndPublish(window, { snapshot: next, assets: storedAssets, draftPackage: null });
-    license.fill(0);
     return next;
   }
 
@@ -1333,7 +1155,11 @@ export class PackIconCollectionWorkspaceService {
       bytes = new Uint8Array(transformSafeSvgIds(Buffer.from(stored.original), iconIdPrefix(asset.assetId)));
     }
     if (asset.mime === "image/svg+xml") {
-      bytes = new Uint8Array(renderSafeSvg(Buffer.from(bytes)));
+      bytes = new Uint8Array(renderSafeSvg(
+        Buffer.from(bytes),
+        request.displaySize,
+        request.pixelRatio,
+      ));
       mime = "image/png";
     }
     if (bytes.byteLength > maxIconFileBytes) throw new Error("The icon preview exceeds its size limit.");
@@ -1466,7 +1292,7 @@ export class PackIconCollectionWorkspaceService {
           pauseReason: "candidate-review",
           message: allPassing
             ? "Review the icon names and passing checks before library acceptance."
-            : "Review the listed icon findings, resolve them, then create the Pack again.",
+            : "Resolve the failed icon checks, then build the draft preview again.",
         }).creationTask,
         findings: manifest.blockedReasons.map((message) => ({
           assetId: null,
@@ -1519,10 +1345,6 @@ export class PackIconCollectionWorkspaceService {
           stored.original.byteLength !== asset.receipt.byteCount ||
           sha256(stored.original) !== asset.receipt.sha256) {
         throw new Error("An icon asset is not bound to its source bytes.");
-      }
-      if (asset.receipt.rights.status === "reviewed" &&
-          (!stored.license || sha256(stored.license) !== asset.rightsLicenseHash)) {
-        throw new Error("An icon license does not match its reviewed rights.");
       }
     }
     if (workspace.draftPackage && snapshot.candidate) {

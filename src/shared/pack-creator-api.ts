@@ -172,7 +172,7 @@ export const packBrowserCaptureDiscardSchemaV1 = z.strictObject({
 });
 export type PackBrowserCaptureDiscardV1 = z.infer<typeof packBrowserCaptureDiscardSchemaV1>;
 
-export const packBrowserEvidenceRightsReviewSchemaV1 = z.strictObject({
+export const packBrowserEvidenceReviewSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   binding: packWorkspaceBindingSchemaV1,
   captureId: packIdSchema,
@@ -182,14 +182,9 @@ export const packBrowserEvidenceRightsReviewSchemaV1 = z.strictObject({
   redactedBytes: z.custom<Uint8Array>((value) =>
     value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= 8 * 1024 * 1024,
   ).optional(),
-  rights: z.strictObject({
-    licenseText: z.string().min(1).max(packLimitsV1.textBytes),
-    restrictions: z.array(packTextSchema).min(1).max(32),
-    attribution: packTextSchema,
-    allowModelContext: z.boolean(),
-  }),
+  allowModelContext: z.boolean(),
 }).refine((value) =>
   value.redaction === "reviewed" ? value.redactedBytes !== undefined : value.redactedBytes === undefined,
   { message: "Reviewed redaction needs the redacted capture bytes.", path: ["redactedBytes"] },
 );
-export type PackBrowserEvidenceRightsReviewV1 = z.infer<typeof packBrowserEvidenceRightsReviewSchemaV1>;
+export type PackBrowserEvidenceReviewV1 = z.infer<typeof packBrowserEvidenceReviewSchemaV1>;

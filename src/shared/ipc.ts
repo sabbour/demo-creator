@@ -184,8 +184,6 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   closePackIconCollection(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<boolean>;
   addPackIconFiles(request: import("./pack-icon-collection.js").PackIconCollectionFileSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   selectPackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  reviewPackIconRights(request: import("./pack-icon-collection.js").PackIconCollectionRightsReviewV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  reviewPackIconRightsGroup(request: import("./pack-icon-collection.js").PackIconCollectionGroupRightsReviewV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   discoverPackIconBrowserInventory(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<{
     pageUrl: string;
     inventoryHash: string;
@@ -239,7 +237,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   selectPackEvidence(binding: import("./pack-creator.js").PackWorkspaceBindingV1, evidenceIds: string[]): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
   discardPackBrowserCapture(request: import("./pack-creator-api.js").PackBrowserCaptureDiscardV1): Promise<boolean>;
-  reviewPackBrowserEvidenceRights(review: import("./pack-creator-api.js").PackBrowserEvidenceRightsReviewV1): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1>;
+  reviewPackBrowserEvidence(review: import("./pack-creator-api.js").PackBrowserEvidenceReviewV1): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1>;
   getPackSendDisclosure(modelId: string): Promise<import("./pack-creator-api.js").PackSendDisclosureV1>;
   getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
   acceptPackLibrary(binding: import("./pack-creator.js").PackWorkspaceBindingV1, packageContentHash: string): Promise<import("./packs.js").PackLibraryRecordV1>;

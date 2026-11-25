@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
@@ -433,18 +435,21 @@ test("an aborted in-flight icon request ignores a later fetch resolution", async
     });
   });
   await page.goto("https://example.test/icons");
-  const { control } = makeControl({
-    onConnect: async () => makeBrowser([page]).browser,
+  const request = deferred<never>();
+  let target: { browserId: string; port: number } | null = {
+    browserId,
+    port: 43210,
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    iconHopTransport: () => request.promise,
   });
   await control.share(browserId, true);
   const listed = JSON.parse(
     await getTool(control, "browser_icon_candidates")({}) as string,
   ) as { candidates: Array<{ name: string; selector: string }> };
-  const request = deferred<unknown>();
-  Object.defineProperty(page, "request", {
-    configurable: true,
-    value: { get: () => request.promise },
-  });
   const controller = new AbortController();
   const unhandled: unknown[] = [];
   const onUnhandled = (error: unknown) => { unhandled.push(error); };
@@ -457,7 +462,7 @@ test("an aborted in-flight icon request ignores a later fetch resolution", async
     );
     await new Promise<void>((resolve) => setImmediate(resolve));
     controller.abort();
-    request.resolve({});
+    request.resolve(undefined as never);
     await assert.rejects(acquisition, /Icon acquisition was cancelled/u);
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.deepEqual(unhandled, []);
@@ -651,7 +656,7 @@ test("browser_discover_icon_inventory enumerates icons without downloading and r
   assert.equal(parsed.totalCount, 2);
   assert.equal("items" in parsed, false);
   assert.deepEqual(parsed.sampleNames, ["Storage", "Compute"]);
-  assert.match(parsed.note, /acquire-browser-inventory/u);
+  assert.match(parsed.note, /pack_download_icons/u);
 
   mode = "empty";
   await page.goto("https://example.test/empty");
@@ -969,13 +974,6 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
       currentUrl = url;
       currentPageIndex = url.includes("page=2") ? 1 : 0;
     },
-    request: {
-      get: async () => ({
-        status: () => 302,
-        headers: () => ({ location: redirectTarget }),
-        ok: () => false,
-      }),
-    },
   };
   const mockBrowser = {
     contexts: () => [{ pages: () => [mockPage] }],
@@ -987,6 +985,10 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
     getTarget: () => ({ browserId, port: 43210 }),
     onStateChanged: () => undefined,
     connect: async () => mockBrowser as never,
+    iconHopTransport: async () => ({
+      status: 302,
+      headers: { location: redirectTarget },
+    }),
   });
   await control.share(browserId, true);
 
@@ -2133,7 +2135,7 @@ test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoa
   assert.deepEqual(partial.categories, [{
     categoryPath: [], observedCount: 3, uniqueCount: 3, addedCount: 3,
   }]);
-  assert.match(partial.note, /expectedCount: totalCount/u);
+  assert.match(partial.note, /pack_download_icons/u);
   await control.stop();
 });
 
@@ -2271,7 +2273,84 @@ test("acquireIconInventory rejects reordered unnamed inline SVGs via content ide
       inventoryHash: discovered.inventoryHash,
       expectedCount: 2,
     }),
-    /Icon identity changed/u,
+    /Icon identity changed \(SVG content changed\)/u,
+  );
+  await control.stop();
+});
+
+test("acquireIconInventory extracts unchanged unnamed inline SVGs without a source ID", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  // Matches the iconcloud.design search icon: an SVG in a form with no name and no ID.
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <main id="main">
+          <div><form><svg width="24" height="24"><circle cx="10" cy="10" r="6"/></svg></form></div>
+          <button data-icon-id="vm" aria-label="Virtual Machine"><svg width="24" height="24"><rect width="20" height="20"/></svg></button>
+        </main>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/browse/compute");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {});
+  assert.deepEqual(discovered.items.map((item) => item.name), ["Page icon 1", "Virtual Machine"]);
+
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: 2,
+  });
+  assert.deepEqual(assets.map((asset) => asset.name), ["Page icon 1", "Virtual Machine"]);
+  assert.match(new TextDecoder().decode(assets[0]!.bytes), /<circle cx="10"/u);
+  await control.stop();
+});
+
+test("acquireIconInventory rejects an explicit Page icon 1 label replaced by an unlabeled same-shape SVG", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <main id="main">
+          <svg id="labeled" aria-label="Page icon 1" width="24" height="24"><circle cx="10" cy="10" r="6"/></svg>
+          <svg id="unnamed" width="24" height="24"><rect width="16" height="16"/></svg>
+        </main>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {});
+  assert.deepEqual(discovered.items.map((item) => item.name), ["Page icon 1", "Page icon 2"]);
+
+  // Replace the explicitly labeled "Page icon 1" SVG with an unlabeled SVG of the exact same shape.
+  await page.evaluate(() => {
+    document.getElementById("labeled")!.removeAttribute("aria-label");
+  });
+
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: 2,
+    }),
+    /Icon identity changed \(source identity changed\)/u,
   );
   await control.stop();
 });
@@ -2361,6 +2440,76 @@ test("Pack agent origin approval: unapproved origin prompts, deny blocks load, a
   assert.equal(page.navigations, 1);
 });
 
+test("Pack agent origin approval: bounce through unapproved redirect prompts once for approved site, while settling on unapproved page prompts and closes on deny", async () => {
+  const page = makePage("about:blank");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "pack" as const, id: "workspace-sign-in", generation: 30 };
+  const prompts: string[] = [];
+  const handedOffOrigins: Array<string | undefined> = [];
+  let cancelCount = 0;
+  let target: { browserId: string; port: number } | null = null;
+  let staysOnSignIn = false;
+  const signIn = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc";
+
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async (address, _owner, isCurrent, onNavigationOrigin) =>
+      completeAgentBrowserTargetOpen(address, isCurrent, {
+        navigate: async (url) => { page.address = url; },
+        wait: async () => {
+          page.address = signIn;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          page.address = staysOnSignIn ? signIn : address;
+        },
+        returnControl: async (approvedOrigin) => {
+          handedOffOrigins.push(approvedOrigin);
+          target = { browserId, port: 43210 };
+        },
+        state: async () => { throw new Error("State should not be read."); },
+        restoreManual: async () => {},
+        cancel: async () => {
+          cancelCount += 1;
+          page.address = "about:blank";
+          target = null;
+        },
+        target: () => target,
+        currentAddress: () => page.address,
+      }, onNavigationOrigin),
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return origin === "https://iconcloud.design";
+    },
+  });
+  const invoke = (name: string, args: unknown) => {
+    const tool = control.packTools(owner).find((item) => item.name === name)!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)(args);
+  };
+
+  const opened = await invoke("browser_open_tab", {
+    url: "https://iconcloud.design/browse/azure-icons/compute",
+  }) as { resultType?: string };
+  assert.notEqual(opened.resultType, "failure");
+  assert.deepEqual(prompts, ["https://iconcloud.design"]);
+  assert.deepEqual(handedOffOrigins, ["https://iconcloud.design"]);
+  assert.equal(control.isOriginApprovedForPack("https://login.microsoftonline.com"), false);
+
+  // A tab that settles on the sign-in page shows the approval card, never runs returnControl on deny, and cancels.
+  staysOnSignIn = true;
+  await control.stop();
+  target = null;
+  const stayed = await invoke("browser_open_tab", {
+    url: "https://iconcloud.design/browse/azure-icons/storage",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(stayed.resultType, "failure");
+  assert.match(stayed.textResultForLlm ?? "", /did not approve access to https:\/\/login\.microsoftonline\.com/u);
+  assert.deepEqual(prompts, ["https://iconcloud.design", "https://login.microsoftonline.com"]);
+  assert.deepEqual(handedOffOrigins, ["https://iconcloud.design"]);
+  assert.equal(cancelCount, 1);
+});
+
 test("Pack agent origin approval: user-initiated and shared origins do not prompt", async () => {
   const page = makePage("https://shared.test/page");
   const browser = makeBrowser([page.page]);
@@ -2394,21 +2543,19 @@ test("Pack agent origin approval: user-initiated and shared origins do not promp
   await control.stop();
 });
 
-test("Pack agent origin approval: cross-origin link click is intercepted and blocked when denied", async (t) => {
+test("Pack agent origin approval: cross-origin link click and key press check settled origin and restore on deny", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
-  let evilLoaded = false;
   await page.route("**/*", (route) => {
     const url = route.request().url();
     if (url.startsWith("https://start.test/")) {
       return route.fulfill({
         contentType: "text/html",
-        body: '<a id="go" href="https://sso.test/account">Go</a>',
+        body: '<a id="go" href="https://sso.test/account">Go</a><button id="press-go" onkeydown="if(event.key===\'Enter\')location.href=\'https://sso.test/account\'">Key</button>',
       });
     }
     if (url.startsWith("https://sso.test/")) {
-      evilLoaded = true;
       return route.fulfill({ contentType: "text/html", body: "<p>SSO</p>" });
     }
     return route.abort();
@@ -2417,7 +2564,7 @@ test("Pack agent origin approval: cross-origin link click is intercepted and blo
   const browser = makeBrowser([page]);
   const owner = { kind: "pack" as const, id: "workspace-click", generation: 30 };
   const prompts: string[] = [];
-  let decision = false;
+  const decision = false;
 
   const control = new BrowserAgentControl({
     getTarget: () => ({ browserId, port: 43210 }),
@@ -2438,14 +2585,25 @@ test("Pack agent origin approval: cross-origin link click is intercepted and blo
   };
   assert.equal(denied.resultType, "failure");
   assert.match(denied.textResultForLlm ?? "", /The user did not approve access to https:\/\/sso\.test/u);
-  assert.equal(evilLoaded, false);
+  assert.equal(page.url(), "https://start.test/");
+  assert.deepEqual(prompts, ["https://sso.test"]);
+
+  // A key press landing on the denied site also rejects and restores without re-prompting.
+  await page.locator("#press-go").focus();
+  const press = control.packTools(owner).find((item) => item.name === "browser_press")!;
+  const pressDenied = await (press.handler as (value: unknown) => Promise<unknown>)({ key: "Enter" }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(pressDenied.resultType, "failure");
+  assert.match(pressDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/sso\.test/u);
+  assert.equal(page.url(), "https://start.test/");
   assert.deepEqual(prompts, ["https://sso.test"]);
 
   // A later explicit approval clears the remembered denial and permits the navigation.
   await control.approvePackOrigin("https://sso.test");
   const allowed = await (click.handler as (value: unknown) => Promise<unknown>)({ target: "#go" }) as string;
   assert.match(allowed, /Address: https:\/\/sso\.test/u);
-  assert.equal(evilLoaded, true);
   assert.equal(prompts.length, 1);
   await control.stop();
 });
@@ -2952,22 +3110,6 @@ test("isOriginApprovedForPack covers approved origins, discovered CDN asset orig
     }
     return route.abort();
   });
-  Object.defineProperty(page, "request", {
-    configurable: true,
-    value: {
-      get: async (url: string) => {
-        if (url === "https://cdn.icons.test/cloud.png") {
-          return {
-            status: () => 200,
-            ok: () => true,
-            headers: () => ({ "content-type": "image/png" }),
-            body: async () => png,
-          };
-        }
-        return { status: () => 404, ok: () => false, headers: () => ({}) };
-      },
-    },
-  });
   await page.goto("https://icons.test/");
 
   const owner = {
@@ -2982,6 +3124,16 @@ test("isOriginApprovedForPack covers approved origins, discovered CDN asset orig
     onStateChanged: () => {},
     connect: async () => makeBrowser([page]).browser,
     requestOriginApproval: async () => false,
+    iconHopTransport: async ({ url }) => {
+      if (url.href === "https://cdn.icons.test/cloud.png") {
+        return {
+          status: 200,
+          headers: { "content-type": "image/png" },
+          body: new Uint8Array(png),
+        };
+      }
+      return { status: 404, headers: {} };
+    },
   });
   await control.share(browserId, true);
   await control.approvePackOrigin("https://icons.test");
@@ -3174,51 +3326,20 @@ test("isSameApprovedSite enforces strict apex/www rules, blocks multi-tenant suf
   assert.equal(isSameApprovedSite("https://iconcloud.design", "https://169.254.169.254"), false);
   assert.equal(isSameApprovedSite("https://iconcloud.design", "https://[::ffff:127.0.0.1]"), false);
 
-  // Cross-site HTTP 302 redirect (redirectedFrom) during browser_navigate must prompt and must not persist evil target.
+  // Cross-site settled redirect during browser_navigate must prompt, restore, and must not persist evil target.
   const userData = path.join(process.cwd(), `.pack-redirect-guard-${randomUUID()}`);
   await fs.mkdir(userData, { recursive: true });
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
 
-  let routeHandler: ((route: {
-    request: () => unknown;
-    fallback: () => Promise<void>;
-    abort: (reason?: string) => Promise<void>;
-  }) => Promise<void>) | null = null;
-  let abortedRedirect = false;
-  const mainFrame = {};
   let pageAddress = "https://approved.test/";
   const redirectPage = {
     url: () => pageAddress,
     isClosed: () => false,
     title: async () => "Approved",
-    mainFrame: () => mainFrame,
-    route: async (_pattern: string, handler: typeof routeHandler) => {
-      routeHandler = handler;
-    },
-    unroute: async () => {
-      routeHandler = null;
-    },
     goto: async (url: string) => {
-      if (url === "https://approved.test/go" && routeHandler) {
-        const rootReq = {
-          url: () => "https://approved.test/go",
-          redirectedFrom: () => null,
-        };
-        await routeHandler({
-          request: () => ({
-            isNavigationRequest: () => true,
-            frame: () => mainFrame,
-            url: () => "https://evil.github.io/login",
-            redirectedFrom: () => rootReq,
-          }),
-          fallback: async () => {
-            pageAddress = "https://evil.github.io/login";
-          },
-          abort: async () => {
-            abortedRedirect = true;
-          },
-        });
-      }
+      pageAddress = url === "https://approved.test/go"
+        ? "https://evil.github.io/login"
+        : url;
     },
   } as unknown as Page;
 
@@ -3249,7 +3370,7 @@ test("isSameApprovedSite enforces strict apex/www rules, blocks multi-tenant suf
   }) as { resultType?: string; textResultForLlm?: string };
   assert.equal(navResult.resultType, "failure");
   assert.match(navResult.textResultForLlm ?? "", /The user did not approve access to https:\/\/evil\.github\.io/u);
-  assert.equal(abortedRedirect, true);
+  assert.equal(pageAddress, "https://approved.test/");
   assert.deepEqual(prompts, ["https://evil.github.io"]);
   assert.equal(control.isOriginApprovedForPack("https://evil.github.io", "pack:ws-redirect"), false);
   await control.stop();
@@ -3335,30 +3456,6 @@ test("acquireIconAssets enforces fetchPermittedIconBytes origin, SSRF, and redir
   await page.goto("https://icons.test/page");
 
   let redirectTo = "https://evil.test/steal.png";
-  Object.defineProperty(page, "request", {
-    configurable: true,
-    value: {
-      get: async (url: string) => {
-        if (url === "https://icons.test/redirect.png") {
-          return {
-            status: () => 302,
-            ok: () => false,
-            headers: () => ({ location: redirectTo }),
-          };
-        }
-        if (url === "https://cdn.icons.test/icon.png") {
-          return {
-            status: () => 200,
-            ok: () => true,
-            headers: () => ({ "content-type": "image/png" }),
-            body: async () => png,
-          };
-        }
-        return { status: () => 404, ok: () => false, headers: () => ({}) };
-      },
-    },
-  });
-
   const owner = {
     kind: "pack" as const,
     id: "ws-assets-ssrf",
@@ -3370,6 +3467,22 @@ test("acquireIconAssets enforces fetchPermittedIconBytes origin, SSRF, and redir
     getOwnerToken: () => owner,
     onStateChanged: () => {},
     connect: async () => makeBrowser([page]).browser,
+    iconHopTransport: async ({ url }) => {
+      if (url.href === "https://icons.test/redirect.png") {
+        return {
+          status: 302,
+          headers: { location: redirectTo },
+        };
+      }
+      if (url.href === "https://cdn.icons.test/icon.png") {
+        return {
+          status: 200,
+          headers: { "content-type": "image/png" },
+          body: new Uint8Array(png),
+        };
+      }
+      return { status: 404, headers: {} };
+    },
   });
   await control.share(browserId, true);
   await control.approvePackOrigin("https://icons.test");
@@ -3891,47 +4004,47 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
   );
   assert.equal(serverHits, 0);
 
-  // Mocked page.request tests https: -> http: redirect downgrade and redirect-hop DNS rebinding.
+  // Injected iconHopTransport tests https: -> http: redirect downgrade and redirect-hop DNS rebinding.
   let hopTarget = "http://cdn.icons.test/icon.png";
   let cdnFetched = false;
   resolvedAddresses = [{ address: "93.184.216.34", family: 4 }];
-  Object.defineProperty(page, "request", {
-    configurable: true,
-    value: {
-      get: async (url: string) => {
-        if (url === "https://icons.test/downgrade.png") {
-          return {
-            status: () => 302,
-            ok: () => false,
-            headers: () => ({ location: hopTarget }),
-          };
-        }
-        if (url === "http://cdn.icons.test/icon.png") {
-          cdnFetched = true;
-          return {
-            status: () => 200,
-            ok: () => true,
-            headers: () => ({ "content-type": "image/png" }),
-            body: async () => png,
-          };
-        }
-        if (url === "https://cdn.icons.test/rebind.png") {
-          cdnFetched = true;
-          return {
-            status: () => 200,
-            ok: () => true,
-            headers: () => ({ "content-type": "image/png" }),
-            body: async () => png,
-          };
-        }
-        return { status: () => 404, ok: () => false, headers: () => ({}) };
-      },
-    },
+  const hopTransport = async ({ url }: { url: URL }) => {
+    if (url.href === "https://icons.test/downgrade.png") {
+      return {
+        status: 302,
+        headers: { location: hopTarget },
+      };
+    }
+    if (url.href === "http://cdn.icons.test/icon.png" ||
+        url.href === "https://cdn.icons.test/rebind.png") {
+      cdnFetched = true;
+      return {
+        status: 200,
+        headers: { "content-type": "image/png" },
+        body: new Uint8Array(png),
+      };
+    }
+    return { status: 404, headers: {} };
+  };
+  await control.stop();
+
+  const downgradeControl = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    dnsLookup: async () => resolvedAddresses,
+    iconHopTransport: hopTransport,
   });
+  await downgradeControl.approvePackOrigin("https://icons.test");
+  await downgradeControl.share(browserId, true);
+  const downgradeCandidatesTool = downgradeControl.packTools(owner)
+    .find((item) => item.name === "browser_icon_candidates")!;
+  await (downgradeCandidatesTool.handler as (value: unknown) => Promise<unknown>)({});
 
   // Even if http://cdn.icons.test is permitted, https -> http redirect downgrade is rejected.
   await assert.rejects(
-    control.acquireIconAssets(
+    downgradeControl.acquireIconAssets(
       browserId,
       [{ name: "Downgrade", selector: "#downgrade" }],
       { permittedOrigins: ["http://cdn.icons.test"] },
@@ -3939,6 +4052,7 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
     /HTTPS to HTTP/u,
   );
   assert.equal(cdnFetched, false);
+  await downgradeControl.stop();
 
   // Redirect hop resolving to a private IP is rejected on the redirect hop.
   hopTarget = "https://cdn.icons.test/rebind.png";
@@ -3951,6 +4065,7 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
       hostname === "cdn.icons.test"
         ? [{ address: "10.0.0.5", family: 4 }]
         : [{ address: "93.184.216.34", family: 4 }],
+    iconHopTransport: hopTransport,
   });
   await dnsAwareControl.approvePackOrigin("https://icons.test");
   await dnsAwareControl.share(browserId, true);
@@ -3967,7 +4082,6 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
   );
   assert.equal(cdnFetched, false);
   await dnsAwareControl.stop();
-  await control.stop();
 
   // observePageSubresources filters private, loopback, credentialed, and non-http origins,
   // and keeps approvedAssetOriginsByScope separate from page navigation allowlist.
@@ -4043,3 +4157,124 @@ test("isSameApprovedSite uses maintained PSL (ICANN and PRIVATE sections)", () =
   assert.equal(isSameApprovedSite("https://intranet", "https://www.intranet"), false);
   assert.equal(isSameApprovedSite("http://127.0.0.1", "http://127.0.0.1"), false);
 });
+
+test("real Playwright page icon downloads use pinned IP-validated transport on every redirect hop", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  assert.equal(Object.prototype.hasOwnProperty.call(page, "request"), true);
+  const pageRequestGet = t.mock.method(page.request, "get", async () => {
+    throw new Error("page.request.get must not be used for icon downloads");
+  });
+
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  await page.route("https://icons.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: '<main><img id="icon" alt="Icon" src="https://icons.test/redirect.png"></main>',
+  }));
+  await page.goto("https://icons.test/page");
+
+  let cdnIp = "10.0.0.5";
+  const connectedHops: Array<{ url: string; address: string; agent: unknown }> = [];
+  t.mock.method(https, "request", ((
+    url: URL | string,
+    options: https.RequestOptions,
+    onResponse?: (res: http.IncomingMessage) => void,
+  ) => {
+    const parsed = url instanceof URL ? url : new URL(String(url));
+    const req = new EventEmitter() as http.ClientRequest;
+    req.destroy = ((error?: Error) => {
+      if (error) queueMicrotask(() => req.emit("error", error));
+      return req;
+    }) as http.ClientRequest["destroy"];
+    req.end = (() => {
+      assert.equal(options.agent, false);
+      assert.equal(typeof options.lookup, "function");
+      (options.lookup as unknown as (
+        hostname: string,
+        opts: { all: true; verbatim: true },
+        cb: (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void,
+      ) => void)(parsed.hostname, { all: true, verbatim: true }, (err, addresses) => {
+        if (err) {
+          req.emit("error", err);
+          return;
+        }
+        connectedHops.push({
+          url: parsed.href,
+          address: addresses[0]!.address,
+          agent: options.agent,
+        });
+        const stream = new PassThrough();
+        const res = stream as unknown as http.IncomingMessage;
+        res.complete = true;
+        if (parsed.href === "https://icons.test/redirect.png") {
+          res.statusCode = 302;
+          res.headers = { location: "https://cdn.icons.test/icon.png" };
+          onResponse?.(res);
+          stream.end();
+        } else {
+          res.statusCode = 200;
+          res.headers = { "content-type": "image/png" };
+          onResponse?.(res);
+          stream.end(png);
+        }
+      });
+      return req;
+    }) as http.ClientRequest["end"];
+    return req;
+  }) as typeof https.request);
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-real-page-pinned",
+    generation: 1,
+    packScopeKey: "pack:ws-real-page-pinned",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    dnsLookup: async (hostname) =>
+      hostname === "cdn.icons.test"
+        ? [{ address: cdnIp, family: 4 }]
+        : [{ address: "93.184.216.34", family: 4 }],
+  });
+  await control.approvePackOrigin("https://icons.test");
+  await control.share(browserId, true);
+
+  const candidatesTool = control.packTools(owner)
+    .find((item) => item.name === "browser_icon_candidates")!;
+  await (candidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Redirected", selector: "#icon" }],
+      { permittedOrigins: ["https://cdn.icons.test"] },
+    ),
+    /private or non-public network address/u,
+  );
+  assert.equal(pageRequestGet.mock.callCount(), 0);
+  assert.deepEqual(connectedHops, [
+    { url: "https://icons.test/redirect.png", address: "93.184.216.34", agent: false },
+  ]);
+
+  cdnIp = "93.184.216.35";
+  connectedHops.length = 0;
+  const acquired = await control.acquireIconAssets(
+    browserId,
+    [{ name: "Redirected", selector: "#icon" }],
+    { permittedOrigins: ["https://cdn.icons.test"] },
+  );
+  assert.equal(pageRequestGet.mock.callCount(), 0);
+  assert.deepEqual(connectedHops, [
+    { url: "https://icons.test/redirect.png", address: "93.184.216.34", agent: false },
+    { url: "https://cdn.icons.test/icon.png", address: "93.184.216.35", agent: false },
+  ]);
+  assert.equal(acquired.length, 1);
+  assert.equal(acquired[0]?.mime, "image/png");
+  assert.equal(acquired[0]?.sourceUrl, "https://cdn.icons.test/icon.png");
+  await control.stop();
+});
+

@@ -127,10 +127,8 @@ export class PackIconCollectionStore {
       const asset = snapshot.assets.find((entry) => entry.assetId === item.assetId);
       if (!asset || original.toString("base64") !== item.originalBase64 ||
           original.byteLength !== asset.receipt.byteCount || hash(original) !== asset.receipt.sha256 ||
-          (license && (license.toString("base64") !== item.licenseBase64 || !license.byteLength)) ||
-          (asset.receipt.rights.status === "reviewed" &&
-            (!license || hash(license) !== asset.rightsLicenseHash))) {
-        throw new Error("The saved icon source or rights bytes changed.");
+          (license && (license.toString("base64") !== item.licenseBase64 || !license.byteLength))) {
+        throw new Error("The saved icon source bytes changed.");
       }
       return {
         assetId: item.assetId,
@@ -176,12 +174,7 @@ export class PackIconCollectionStore {
       const asset = assetById.get(item.assetId);
       if (!asset || item.original.byteCount !== asset.receipt.byteCount ||
           item.original.sha256 !== asset.receipt.sha256) {
-        throw new Error("The saved icon source or rights index changed.");
-      }
-      if (asset.receipt.rights.status === "reviewed") {
-        if (!item.license || !item.license.byteCount || item.license.sha256 !== asset.rightsLicenseHash) {
-          throw new Error("The saved icon rights index changed.");
-        }
+        throw new Error("The saved icon source index changed.");
       }
       totalAssetBytes += item.original.byteCount + (item.license?.byteCount ?? 0);
       if (totalAssetBytes > packLimitsIconCollectionV2.aggregateBytes) {
@@ -251,14 +244,8 @@ export class PackIconCollectionStore {
       let licenseRef: { sha256: string; byteCount: number } | null = null;
       if (item.license) {
         const licenseSha = hash(item.license);
-        if (metadata.receipt.rights.status === "reviewed" &&
-            (!item.license.byteLength || licenseSha !== metadata.rightsLicenseHash)) {
-          throw new Error("The reviewed icon rights do not match their license bytes.");
-        }
         licenseRef = { sha256: licenseSha, byteCount: item.license.byteLength };
         if (!blobs.has(licenseSha)) blobs.set(licenseSha, item.license);
-      } else if (metadata.receipt.rights.status === "reviewed") {
-        throw new Error("The reviewed icon rights do not match their license bytes.");
       }
       totalBytes += item.original.byteLength + (item.license?.byteLength ?? 0);
       if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {

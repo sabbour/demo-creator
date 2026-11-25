@@ -75,16 +75,6 @@ export async function readSelectedPackEvidence(
         createHash("sha256").update(content.bytes).digest("hex") !== receipt.sha256) {
       throw new Error("Selected evidence changed after review.");
     }
-    if (receipt.rights.status === "reviewed") {
-      if (!content.licenseBytes?.byteLength || content.licenseBytes.byteLength > packLimitsV1.textBytes) {
-        throw new Error("The reviewed evidence license is not available.");
-      }
-      try {
-        new TextDecoder("utf-8", { fatal: true }).decode(content.licenseBytes);
-      } catch {
-        throw new Error("The reviewed evidence license is not valid UTF-8.");
-      }
-    }
     evidence.set(receipt.evidenceId, {
       receipt,
       bytes: content.bytes,

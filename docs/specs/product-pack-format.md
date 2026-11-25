@@ -14,6 +14,10 @@ bindings remain Proposed, as does the rest of the unapproved Pack format.
 Implementation, tests, live acceptance, and deployment remain Planned for
 the local icon-only scope.
 
+**Status of the prototype Pack flow amendment:** Proposed for PACKFMT-2,
+5–8, 10–11, and 13–19. **Acceptance:** Planned. See
+[ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
+
 This specification is for Pack Creator, pipeline, and runtime contributors.
 It defines the missing Pack format and Demo compatibility prerequisite in
 [M2](./milestone-roadmap.md#m2--capture-packs-and-preview).
@@ -31,10 +35,10 @@ scenario defaults, or a silently substituted version.
 
 Goals:
 
-1. Resolve an exact accepted Pack version and compatible component.
+1. Resolve an exact ready Pack version and compatible component.
    The proposed Demo asset bindings also resolve individual icon assets.
 2. Validate required content before preview or compilation executes it.
-3. Keep reference evidence, rights, fidelity, and author acceptance traceable.
+3. Keep asset sources, reference evidence, and fidelity traceable.
 4. Use the same contract for the local library and later ZIP/Git exchange.
 
 ## Non-goals
@@ -43,12 +47,16 @@ Goals:
   source-code execution during intake, or team synchronization service.
 - No automatic import of an entire hand-built demo or its browser profile.
 - No M1 schema migration, Pack UI, or enabled exchange/publish action.
-- No license grant or assurance of third-party support.
 
 ## Intended behavior and requirements
 
 Requirement IDs use the prefix `PACKFMT`. Field and file names below describe
 intended behavior, not an implemented schema.
+
+The [simplified Pack flow](./product-packs.md#simplified-pack-flow)
+supersedes manual acceptance, rights records, and Pack publishing in the
+requirements below. Keep the versioned package, strict schemas, and exact
+Demo references.
 
 ### Package and manifest
 
@@ -68,10 +76,10 @@ intended behavior, not an implemented schema.
   | Compatibility | Runtime control API version, supported render-profile constraints, viewport/UI-scale combinations, and themes. Exact runtime compatibility must be checked, not inferred from the Pack version alone. |
   | Components | Unique stable `componentId`, entry asset, declared fixture/state schemas and initial state, control definitions, stable targets, shell/token/theme/layout dependencies, and supported states. |
   | Controls | Unique component-scoped `controlId`, stable target, supported operation and payload schema, state preconditions, transition definition, visible result, and semantic tags used by gates. |
-  | Files | Package-relative path, MIME/role, byte count, and SHA-256 for each component bundle, token/theme/layout file, font, icon original/transformed asset, capture, test artifact, and license. |
-  | References | Pack-scoped ID, selected immutable evidence hash, sanitized source locator, capture/retrieval time, product build, viewport, DPR and scale when applicable, redaction/review state, and rights/provenance. No cookies, tokens, or private raw browser data. |
+  | Files | Package-relative path, MIME/role, byte count, and SHA-256 for each component bundle, token/theme/layout file, font, icon original/transformed asset, capture, and test artifact. |
+  | References | Pack-scoped ID, selected immutable evidence hash, sanitized source locator, capture/retrieval time, product build, viewport, DPR and scale when applicable, and redaction/review state. No cookies, tokens, or private raw browser data. |
   | Validation | Test definition/version and inspected component/control/reference/profile input hashes, deterministic results and evidence paths, fidelity thresholds, and DEC-7 record when present. |
-  | Rights and source | License path, supported-use restrictions, source file/revision hashes for adapted content, and attribution. Missing or unresolved required rights block acceptance. |
+  | Asset source | The site and sanitized page URL for each downloaded asset. |
 
 - **PACKFMT-3:** References and controls link to declared records by ID. Every
   file exists with the stated size/hash; every stable target resolves once
@@ -94,38 +102,37 @@ intended behavior, not an implemented schema.
 
 - **PACKFMT-5:** The existing Demo link remains
   `{packId, packVersion, componentId}`. The later production lock also records
-  the accepted package content hash and runtime/profile compatibility.
-  Resolve the exact version and component in the accepted local library.
-  Missing, draft, rejected, altered, or incompatible content blocks compile
+  the ready package content hash and runtime/profile compatibility.
+  Resolve the exact ready version and component in the local library.
+  Missing, altered, or incompatible content blocks compile
   with the affected ID and reason. Do not use a semver range, latest version,
   alias, or automatic download as a substitute.
-- **PACKFMT-6:** Freeze accepted versions. Changed bytes under the same version
+- **PACKFMT-6:** Freeze ready versions. Changed bytes under the same version
   fail integrity validation. A removed/renamed component, target or control,
   a narrowed fixture/payload schema, or changed transition semantics requires
   a major version. Additive compatible controls/components use a minor
-  version; compatible fidelity/asset fixes use a patch version. Every new
-  version needs current validation and author acceptance. A newly accepted
-  version must be newer than the latest accepted version for that Pack. Reject
+  version; compatible fidelity/asset fixes use a patch version. Main
+  assigns a new version on a successful build that changes package bytes.
+  A new version must be newer than the latest ready version. Reject
   lower versions; for example, reject `1.0.1` after `2.0.0`.
 - **PACKFMT-7:** Updating a pin is an explicit author change. Show the version,
   content, control/schema, and fidelity differences. Revalidate component
   mappings, edition fixtures, compiled actions, gate results, and output
-  compatibility. Keep the previous pin and artifacts until the new version
-  is accepted; never modify a published edition in place.
+  compatibility. Keep the previous pin and artifacts until the author selects
+  the new ready version; never modify a published edition in place.
 
 ### Local library and later Pack Exchange
 
-- **PACKFMT-8:** Pack Creator's working candidates stay separate from immutable
-  accepted library entries. The library can be used without Git or a remote
+- **PACKFMT-8:** Keep temporary build output separate from immutable ready
+  versions. Put ready Packs in one local library without Git or a remote
   registry. A Demo links a library entry without copying Pack references into
   project references. Selecting a Pack does not authorize sending its
-  contents to a model. Store the local author's acceptance and exact package
-  content hash in a main-owned library record outside the immutable package
+  contents to a model. Store the exact package content hash in a main-owned
+  library record outside the immutable package
   payload. This avoids a package that must contain its own final hash.
   The package hash covers the manifest and all listed immutable files;
   validation evidence records its inspected inputs, not a self-referential
-  result-file hash. Acceptance or freshness changes never rewrite that
-  accepted version's bytes.
+  result-file hash. Later edits never rewrite a ready version's bytes.
 - **PACKFMT-9:** In the follow-on Pack Exchange milestone, ZIP export contains
   the same manifest and listed files. ZIP intake rejects absolute/escaping
   paths, duplicate or case-colliding Windows paths, links/reparse targets,
@@ -135,11 +142,8 @@ intended behavior, not an implemented schema.
 - **PACKFMT-10:** Git import selects a repository and exact revision under
   explicit author approval. Read only the Pack subtree and validate it through
   the same intake path; do not execute hooks, builds, package installers,
-  submodules, or repository scripts. Git export/publishing requires an
-  explicit destination and separate per-action approval. Import/export
-  provenance is not proof of license permission or fidelity acceptance.
-  Imported validation or foreign acceptance claims are evidence to review,
-  not automatic local trust.
+  submodules, or repository scripts. The Git publishing proposal is
+  superseded for the prototype. Main applies local validation to imports.
 
 <a id="structured-creation-and-minimum-v1-bundle-proposed"></a>
 
@@ -155,7 +159,7 @@ intended behavior, not an implemented schema.
   original capture/font/icon bytes come only from main-held selected receipts,
   never model-supplied URLs or invented base64. Intermediate plans and
   needs-evidence/unsupported results are typed workflow outputs, not Packs.
-  Main resolves receipt IDs, copies reviewed assets, computes each immutable
+  Main resolves receipt IDs, copies safe selected assets, computes each immutable
   file's byte count/SHA-256, and constructs references/validation records from
   actual operations. It serializes `manifest.yaml` and validates the entire
   package against `PackManifestV1` before reporting a saved candidate. YAML
@@ -205,42 +209,37 @@ intended behavior, not an implemented schema.
   screenshot is not the component.
 - **PACKFMT-13:** A candidate records actual validation outcomes as passing,
   failing, blocked, or not run, with inspected input hashes and evidence scope.
-  Missing fidelity thresholds, native capture, required rights, or runtime
-  evidence cannot be recorded as passing. Such a schema-valid draft may be
-  saved/reopened in the workspace, but cannot enter the accepted library.
-  A candidate edit advances its revision/content hash and invalidates affected
-  results and acceptance. Main-owned review/acceptance records are outside the
-  immutable payload; the LLM response cannot supply them.
+  Missing fidelity evidence stays marked missing. Main checks the package,
+  build, and runtime safety before making it ready. Edits invalidate affected
+  results. Main records validation outcomes; the model does not supply them.
 - **PACKFMT-14:** Store standalone working state under the app's user-data
-  Pack workspace root and accepted versions under a separate local Pack
+  Pack workspace root and ready versions under a separate local Pack
   library root, neither beneath nor dependent on a Demo project. Main maps
   case-sensitive Pack/version IDs to safe storage keys; renderer/model strings
   cannot select arbitrary filesystem paths. A workspace retains its saved
   brief, selected Pack-owned evidence receipts, candidate packages, edits, and
   findings. It never persists live Send consent, credentials, or a resumable
-  browser action queue. An accepted library record contains the exact Pack ID,
-  semantic version, package content hash, local author acceptance and inspected
-  validation hashes, outside the package directory. For v1, compute the
+  browser action queue. A library record contains the exact Pack ID, semantic
+  version, package content hash, and inspected validation hashes, outside the
+  package directory. For v1, compute the
   package hash as SHA-256 of the UTF-8 bytes of
   `JSON.stringify([1, manifestSha256, fileTuples])`, where `manifestSha256`
   hashes the exact manifest bytes and each tuple is
   `[packageRelativePath, byteCount, sha256]`. Sort tuples by the canonical,
   case-sensitive package path in ordinal order. Exclude the library record.
-  Stage and verify all bytes before publishing the accepted record under a
-  main-owned write lock. An interrupted install cannot expose an accepted
+  Stage and verify all bytes before writing the ready record under a
+  main-owned write lock. An interrupted install cannot expose a ready
   entry. Reject an existing same-version/different-hash entry; never overwrite
-  it. Reopening a
-  draft, reviewing a component, and installing an accepted version are distinct
-  operations. Later Demo selection resolves this record by exact IDs/hash,
+  it. Demo selection resolves this record by exact IDs/hash,
   without copying references or silently upgrading a pin.
 
 <a id="icon-only-collection-extension-proposed"></a>
 
 ### Icon-only collection extension
 
-The approved local scope covers creation, draft save and reopen, full-library
-intake from the shared page, asset validation, and exact-version library
-acceptance. Direct reuse in Demo documents (PACKFMT-19) remains Proposed.
+The prototype covers creation, full-library intake from the shared page,
+automatic save and reopen, asset validation, and exact-version reuse.
+Direct reuse in Demo documents (PACKFMT-19) remains Proposed.
 
 The v1 candidate and manifest schemas in `src/shared/packs.ts` require a
 component, and the candidate requires an authorable file.
@@ -253,29 +252,28 @@ and [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
 
 The current icon path caps selected assets and receipts at 128 and package
 file and check-path lists at 512. The 1,466-SVG case needs 2,932 files for
-originals and derivatives alone, or 4,401 listed files in the current layout
-with separate icon licenses, Pack license, and check files. Its current
-reviewed browser receipts alone exceed the manifest parser's 32,768-node
+originals and derivatives alone. The current browser receipt layout exceeds
+the manifest parser's 32,768-node
 limit. Increasing just the asset limit cannot make this collection fit.
 
 - **PACKFMT-15 — Explicit format branch:** Introduce a strict candidate and
   manifest branch with `schemaVersion: 2` and `kind: "icon-collection"`.
   Existing component candidates and manifests retain version `1`, their
-  required source/components, and their unchanged validation/runtime rules.
+  required source/components, and their component validation/runtime rules.
   Dispatch by format version and kind before materialization or execution.
   Unknown versions/kinds fail closed. Do not silently relax v1 minimums or
-  rewrite existing accepted artifacts. This slice adds no v2 component
+  rewrite existing artifacts. This slice adds no v2 component
   format or automatic migration.
 - **PACKFMT-16 — Reuse asset records:** The icon candidate has empty
   `components` and authorable `files` lists, and one or more
   `selectedAssetIds` linked to selected evidence. The materialized manifest
   has empty `components`, at least one asset, and a non-empty hashed file
-  inventory. Reuse `{assetId, filePath, evidenceId}` and the existing file,
-  rights, and reference records rather than adding an icon catalog or fake
-  source entries. Main validates each selected asset against its reviewed
-  receipt and `pack-asset` permission. Optional SDK assistance uses the same
-  strict candidate contract; local asset selection can construct it without
-  a model call. Model output supplies neither raw icon bytes nor acceptance.
+  inventory. Reuse `{assetId, filePath, evidenceId}` and the existing file
+  and reference records. Main validates each selected asset against its
+  download receipt. Record the source site and sanitized page URL. The Pack
+  can use the asset as soon as download and safety checks succeed. Optional
+  SDK assistance uses the same strict candidate contract. Local asset
+  selection does not need a model call. Main supplies the raw icon bytes.
   Retain originals and deterministic SVG derivatives using the existing
   `icon-original` and `icon-transformed` roles. An asset's evidence link
   resolves its original; its file link resolves the packaged icon. Verify
@@ -287,9 +285,9 @@ limit. Increasing just the asset limit cannot make this collection fit.
   and validation evidence paths. Budget source records and diagnostics
   separately from icons. Reuse the source record across acquisition batches.
 - **PACKFMT-17 — Asset boundary and provenance:** Main materializes actual
-  selected source bytes and their license/evidence files under strict
-  path, file-count, byte, hash, and ownership checks. Record each icon's
-  source identity, actual origin and revision evidence, and original hash.
+  selected source bytes and their evidence files under strict path,
+  file-count, byte, hash, and ownership checks. Bind each icon to its
+  original hash and record its source as in PACKFMT-16.
   A browser screenshot or synthetic fixture cannot stand in for original
   icon bytes. Extend receipt provenance where required for source-file
   intake, preserving existing browser receipt meaning rather than
@@ -301,68 +299,56 @@ limit. Increasing just the asset limit cannot make this collection fit.
   fullscreen render profiles. It starts no generated-code helper and grants
   no network, filesystem, or dependency-install authority to Pack content.
   Define finite icon-only limits for individual and aggregate bytes
-  (including originals, derivatives, licenses, and check files), metadata
+  (including originals, derivatives, and check files), metadata
   and manifest bytes, parser nodes and depth, decode dimensions and pixels,
   and concurrent work. Enforce them during acquisition, save, and reopen,
   not after buffering a collection. A count within budget does not waive
   byte, parser, or decode limits. Keep v1 limits and safe parsing rules.
-  Each reviewed receipt links its original and the exact hashed license file
-  and retains its attribution, permitted uses, and restrictions. A license
-  link must reflect verified terms for that source and icon, not assumed
-  terms for a similarly named library. Receipts with verified common terms
-  can link to one license file. Keep the explicit review bound to the exact
-  group membership, original hashes, and license and rights data. Reuse the
-  reviewed license files for Pack-level evidence rather than repeating the
-  license text per icon. Pack-level allowed uses cannot exceed any included
-  icon's reviewed permission.
 - **PACKFMT-18 — Kind-specific validation:** Require actual schema/inventory,
-  asset-safety, source-evidence, rights, and deterministic icon-identity
+  asset-safety, source-evidence, and deterministic icon-identity
   results. Retain passing/failing/blocked/not-run outcomes and freshness.
   Derive applicability from the strict branch: component build, controls,
   screen style/image-diff checks, and generated-code isolation are not
   applicable to this code-free collection. Record their applicability and
   reason separately from passing results; author/model flags cannot waive
   checks. Bind collection results to the inspected asset inventory,
-  originals, evidence/rights records, transform version, and asset-verifier
+  originals, source evidence, transform version, and asset-verifier
   compatibility. Do not manufacture source/control/runtime hashes.
-  A collection manifest remains `draft` while required results are
-  incomplete; `validated-candidate` requires all applicable results to pass
-  on current inputs. Exact author acceptance remains a separate library
-  operation. Main stages draft files separately from metadata and publishes
-  the new draft revision after verification. Reuse PACKFMT-14's staged,
-  immutable library installation and publish its acceptance record last.
+  Main makes the collection ready after the applicable checks pass on
+  current inputs. Reuse PACKFMT-14's staged, immutable library save. Write
+  the ready record last.
   Verify the closed inventory and each listed file's bytes and hash at
   installation and offline reopen; reject missing, extra, or altered files.
   Read files in bounded batches. Return paged metadata and requested inert
   previews instead of sending every file's bytes to the renderer.
   Compute the v2 package hash with the PACKFMT-14 tuple algorithm, using `2`
   as the leading format value; retain `1` and existing hashes for v1.
-  Runtime acceptance for component Packs remains unchanged.
+  Component Packs retain their runtime safety checks.
 - **PACKFMT-19 — Direct asset reuse (Proposed):** Add a logical
   `PackAssetRef` of `{packId, packVersion, assetId}`, distinct from
   `PackComponentRef`. The consuming project's exact lock also records the
-  accepted package hash and asset-format compatibility. Bind it to an
+  ready package hash and asset-format compatibility. Bind it to an
   authored icon/image position without requiring or inventing a component.
   A versioned cue/edition extension carries asset bindings; do not write an
   unsupported field into an old document that would strip it on reopen.
   Preserve old project schemas and component references; any document
   upgrade is explicit and preserves its story, actions, and references.
   Selection and project serialization remain separate from library creation.
-  Main resolves only the exact accepted package and declared asset bytes;
-  altered, missing, draft, or incompatible content blocks the affected use.
+  Main resolves the exact ready package and declared asset bytes.
+  Altered, missing, or incompatible content blocks the affected use.
   No latest-version fallback, copied project reference, model-send grant,
   or dependency download is implied. Revalidate each claimed consuming
   preview/export profile before reporting support.
 
 ## Contracts and boundaries
 
-- Pack Creator owns candidates and hash-bound acceptance. The library owns
-  immutable accepted versions. The compiler owns exact Demo locks. Runtime
+- Pack Creator builds and saves Packs. The library owns immutable ready
+  versions. The compiler owns exact Demo locks. Runtime
   controls follow
   [Playback and stage mode](./playback-and-stage-mode.md#published-demo-control-contract-proposed).
-- Pack-owned references remain separate from project-owned references. Supply,
-  redaction, rights, and refresh use the
-  [production reference workflow](./demo-authoring-pipeline.md#references-in-demo-production-proposed).
+- Pack-owned references remain separate from project-owned references.
+  [PACK-41](./product-packs.md#pack-41--reference-to-reviewed-selected-evidence)
+  defines Pack capture review, redaction, evidence selection, and refresh.
 - A web reference capture can come from any host and any port, including
   `localhost` and private network addresses, so an author can record a local
   server app. Its URL must use HTTP or HTTPS, and it must not contain a user
@@ -373,13 +359,13 @@ limit. Increasing just the asset limit cannot make this collection fit.
   keep source ID `bing-public-web`.
 - The package contract refines
   [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
-  Publishing/delivery permissions remain in
+  Demo publishing and delivery permissions remain in
   [Render and delivery](./render-and-delivery.md).
 - The standalone local v1 approval covers PACKFMT-1 through PACKFMT-4,
   PACKFMT-6, PACKFMT-8, PACKFMT-13 and PACKFMT-14, alongside the already
   accepted PACKFMT-11/12 and ADR 0017. It unblocks shared validators,
-  candidate save and reopen, immutable library installation, and exact-version
-  acceptance records. Approval covers standalone local behavior only,
+  candidate save and reopen, and immutable library installation.
+  The earlier approval covers standalone local behavior,
   including where these requirements also mention later consumers.
   Demo pins, including asset bindings, the production recipe/lock, published
   runtime controls, Demo Preview feedback, and ZIP/Git exchange remain Proposed.
@@ -387,11 +373,9 @@ limit. Increasing just the asset limit cannot make this collection fit.
 
 ## Failure and recovery
 
-Failed validation retains diagnostics and leaves the existing library and
-Demo pins unchanged. Intake never overwrites an accepted version. A stale
-reference or test result requires current evidence and another acceptance.
-Interrupted intake leaves no accepted entry. A failed pin update retains the
-last valid edition and names the incompatible component/control/fixture.
+Failed validation leaves the last ready version and Demo pins unchanged.
+An interrupted build creates no ready entry. A failed pin update retains the
+last valid edition and names the incompatible component, control, or fixture.
 
 ## Acceptance and validation
 
@@ -405,10 +389,10 @@ last valid edition and names the incompatible component/control/fixture.
 | An explicit upgrade invalidates dependent compilation/gates without replacing old published artifacts. | Change one pin, inspect its dependency set, reject incompatibility, then accept a compatible version. | Planned |
 | Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, unsupported source/imports, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
 | Generated Pack code runs only inside the verified preview boundary. | Run the packaged native acceptance tests in ADR 0017, including adversarial code, denial of network and host access, display ownership, bounded bridge and transport, stale bindings, and process-tree cleanup. | Planned |
-| Incomplete evidence and interrupted library installation cannot become acceptance. | Seed blocked/not-run fidelity and rights results; assert draft save is allowed but install is denied. Interrupt writes before the accepted record, alter a same-version file, and supply an old hash-bound approval; assert no accepted entry/overwrite and preserved prior version. | Planned |
-| An icon-only artifact uses existing asset records with no components or authorable files. | Materialize a generic selected icon set, round-trip strict candidate/manifest YAML and local storage, and verify original/derived bytes and receipts. Reject empty collections, fake receipts, forbidden code files, unknown kinds/versions, and invalid transforms. | Planned |
-| Icon acceptance checks actual applicable results without weakening component gates. | Fail each icon check and alter an input hash; deny acceptance. Confirm component-only checks are not passing claims, asset safety is required, and no build/helper/model is dispatched for local packaging. Re-run v1 component validation and hash cases unchanged. | Planned |
-| Large icon collections keep strict limits and exact-version integrity. | Run the PACK-43 full-inventory fixture through the real writers and readers. Exercise each icon budget at its limit and one over. Mutate originals, derivatives, license files and receipt links; add an unlisted file. Require rejection before display or acceptance. Interrupt draft save and library installation before publication; reopen the last good revision and verify no new accepted record or overwrite. Check that the renderer receives pages and bounded previews, not the package bytes. | Planned |
+| Interrupted builds preserve the last ready version. | Interrupt writes before the ready record or alter a same-version file. Preserve the prior version and its Demo pins. | Planned |
+| An icon-only artifact uses existing asset records with no components or authorable files. | Download icons and build and preview the Pack. Reopen it and compare each asset's site, page URL, original, and derivative. Use the exact ready version in a demo. Reject empty collections, fake receipts, forbidden code files, unknown kinds or versions, and invalid transforms. | Planned |
+| Icon builds enforce applicable checks and preserve component safety. | Fail each icon safety or integrity check and alter an input hash. The new version stays unavailable and the last ready version remains usable. Apply the existing v1 path and hash checks to component Packs. | Planned |
+| Large icon collections keep strict limits and exact-version integrity. | Run the PACK-43 full-inventory fixture through the real writers and readers. Exercise each icon budget at its limit and one over. Mutate originals, derivatives, and receipt links; add an unlisted file. Require rejection before display or acceptance. Interrupt draft save and library installation before publication; reopen the last good revision and verify no new accepted record or overwrite. Check that the renderer receives pages and bounded previews, not the package bytes. | Planned |
 | Exact icon pins work across projects without a component reference. | Resolve one accepted asset in two projects/editions and each claimed output; preserve exact bytes on reopen. Reject stale, missing, altered, or incompatible pins. Verify old documents remain unchanged and unsupported readers reject the versioned extension without dropping bindings. | Planned |
 
 ## Rollout and compatibility
@@ -417,7 +401,7 @@ M2 first delivers the reviewed local format and library. Pack Exchange follows
 M2; it is not required to reuse a local Pack. Unknown format/runtime versions
 fail closed without rewriting their bytes. No migration or remote publishing
 is authorized by this proposal.
-Local icon collection acceptance and offline reopen require version-aware
+Local icon collection reopen requires version-aware
 readers, asset validation, and inert previews. Direct project reuse remains
 a separate proposal in PACKFMT-19. Keep existing valid small icon
 collections readable. Readers that cannot handle a larger inventory reject
@@ -430,19 +414,15 @@ it without truncation or rewriting. Existing v1 component Packs remain v1.
    PACKFMT-1–4, 6, 8, 13 and 14. See the standalone local approval boundary
    in [Contracts and boundaries](#contracts-and-boundaries).
    PACKFMT-11/12 and ADR 0017 remain Accepted.
-   [Product Packs questions 7, 8 and 9](./product-packs.md#open-questions-and-decisions)
-   remain open for source discovery, non-isolated library validation, and
-   first-Pack rights evidence.
+   [Product Packs question 7](./product-packs.md#open-questions-and-decisions)
+   remains open for source discovery.
 2. Lead and Quality: set fidelity thresholds and archive size/count/expansion
    limits before the relevant acceptance checks can pass.
-3. Lead and Integrations: confirm redistribution and hosted-use rights for
-   each starter Pack before its accepted release. A local-use license does
-   not establish permission to share a hosted demo externally.
+3. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 4. **Resolved — 2026-11-19, Ahmed Sabbour:** Selected
    "Approve the local icon-Pack design (Recommended)" for
    [PACKFMT-15–18](#icon-only-collection-extension) and the corresponding
    local scope of PACK-43 and ADR 0021. PACKFMT-19 remains Proposed.
-   Source agreements, Pack rights, and permission to send assets to a model
-   still require the author's separate decisions. The access path, resource
-   budgets, and applicable terms remain open in
-   [Product Packs questions 10–12](./product-packs.md#open-questions-and-decisions).
+   Site approval and model Send remain separate author decisions. The access
+   path and resource budgets remain open in
+   [Product Packs questions 10 and 11](./product-packs.md#open-questions-and-decisions).

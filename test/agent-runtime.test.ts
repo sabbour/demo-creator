@@ -221,8 +221,12 @@ test("ignores profile front matter configuration and scopes tools and skills per
       path.join(runtimeDir, "skills", "pack-canvas-protocol", "SKILL.md"),
       "utf8",
     );
-    assert.match(iconSkill, /categorySelector/u);
-    assert.match(iconSkill, /Do not stop after one category/u);
+    assert.match(iconSkill, /kind: "svg"/u);
+    assert.match(iconSkill, /browser_discover_icon_inventory` once/u);
+    assert.match(iconSkill, /pack_download_icons.*exactly once/u);
+    assert.match(iconSkill, /download_queued/u);
+    assert.doesNotMatch(iconSkill, /acquire-browser-assets/u);
+    assert.doesNotMatch(iconSkill, /`pack_download_icons` downloads the icons and builds the Pack/u);
     assert.match(canvasSkill, /set the initial Pack version to `0\.1\.0`/u);
     assert.match(canvasSkill, /do not present it as a source release/u);
 

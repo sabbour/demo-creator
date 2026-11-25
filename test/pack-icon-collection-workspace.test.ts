@@ -83,16 +83,7 @@ async function createReviewedDraft(service: PackIconCollectionWorkspaceService) 
     sourceLabel: "Source repository",
   });
   const asset = added.assets[0]!;
-  const reviewed = await service.reviewRights(window, {
-    binding: binding(added),
-    assetId: asset.assetId,
-    contentReviewed: true,
-    licenseText: "Terms allow reuse in this Pack.",
-    restrictions: ["Keep attribution with the icon collection."],
-    attribution: "Source repository",
-    allowPackAsset: true,
-  });
-  return { created, added, reviewed, assetId: asset.assetId };
+  return { created, added, reviewed: added, assetId: asset.assetId };
 }
 
 test("icon workspace creation deduplicates normalized reference URLs", async () => {
@@ -134,7 +125,7 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
   assert.equal(candidateSnapshot.candidate?.status, "validated-candidate");
   assert.ok(candidateSnapshot.candidate?.packageContentHash);
   assert.deepEqual(candidateSnapshot.candidate?.validation.map((check) => check.status), [
-    "passing", "passing", "passing", "passing", "passing",
+    "passing", "passing", "passing", "passing",
   ]);
   const packagedPath = candidateSnapshot.candidate!.output.selectedAssetIds[0]!;
   assert.equal(packagedPath, assetId);
@@ -152,6 +143,32 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
   const transformed = loaded.files.find((file) => file.path.startsWith("icons/transformed/"));
   assert.ok(transformed);
   assert.match(new TextDecoder().decode(transformed.bytes), /icon-[a-f0-9]{16}-shape/u);
+});
+
+test("a freshly imported icon Pack builds and can be accepted without a rights step", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Downloaded Resources",
+    version: "1.0.0",
+    intendedContents: "Icons ready for the Pack.",
+    references: [],
+  });
+  const added = await context.service.addFiles(window, {
+    binding: binding(created),
+    sourceLabel: "Source repository",
+  });
+  const started = await context.service.startCreationTask(window, { binding: binding(added) });
+  const candidateSnapshot = await waitForTask(context.service, started.creationTask!.taskId);
+  assert.equal(candidateSnapshot.creationTask?.status, "paused", candidateSnapshot.creationTask?.message);
+  assert.equal(candidateSnapshot.candidate?.status, "validated-candidate");
+  assert.ok(candidateSnapshot.candidate?.packageContentHash);
+  assert.equal(candidateSnapshot.candidate?.validation.some((check) => check.check === "rights"), false);
+  await context.service.acceptLibrary(window, {
+    binding: binding(candidateSnapshot),
+    packageContentHash: candidateSnapshot.candidate!.packageContentHash!,
+  });
 });
 
 test("agent icon build dispatches the fixed package operation through a per-call MXC worker", async (t) => {
@@ -340,6 +357,27 @@ test("the same icon brief is a no-op", async (t) => {
   assert.equal(updated.revision, created.revision);
 });
 
+test("equivalent root reference URLs keep the icon brief revision unchanged", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    version: "1.0.0",
+    intendedContents: "Azure icons.",
+    references: ["https://example.test"],
+  });
+  const updated = await context.service.updateBrief(window, {
+    binding: binding(created),
+    version: created.brief.version,
+    intendedContents: created.brief.intendedContents,
+    references: ["https://example.test", "https://example.test/"],
+    sourceLabel: "Azure Icons",
+  });
+  assert.equal(updated.revision, created.revision);
+  assert.equal(updated.references[0]?.url, "https://example.test/");
+});
+
 test("the saved icon brief updates intent, version, references, and source", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));
@@ -452,7 +490,7 @@ test("unsafe SVG files are rejected before they enter the saved icon inventory",
   assert.equal(context.service.currentSnapshot(window)?.assets.length, 0);
 });
 
-test("approved shared-browser icons become reviewed original assets in a validated Pack draft", async (t) => {
+test("a freshly downloaded icon Pack builds, previews, and accepts without a rights step", async (t) => {
   const browserAssets = [{
     name: "Approved page icon",
     selector: "svg[data-approved-icon]",
@@ -480,27 +518,30 @@ test("approved shared-browser icons become reviewed original assets in a validat
   assert.equal(asset.receipt.provenance.kind, "shared-browser");
   assert.equal(asset.receipt.provenance.pageUrl, "https://example.test/gallery");
   assert.equal(asset.receipt.provenance.selector, "svg[data-approved-icon]");
-  assert.equal(asset.receipt.review, "pending");
-  assert.deepEqual(asset.receipt.supplyPurposes, ["local-review"]);
+  assert.equal(asset.receipt.review, "reviewed");
+  assert.deepEqual(asset.receipt.supplyPurposes, ["local-review", "pack-asset"]);
 
-  const reviewed = await context.service.reviewRights(window, {
-    binding: binding(acquired),
-    assetId: asset.assetId,
-    contentReviewed: true,
-    licenseText: "The selected original can be redistributed in this Pack.",
-    restrictions: ["Keep the source attribution."],
-    attribution: "Shared page originals",
-    allowPackAsset: true,
-  });
-  const started = await context.service.startCreationTask(window, { binding: binding(reviewed) });
+  const started = await context.service.startCreationTask(window, { binding: binding(acquired) });
   const candidate = await waitForTask(context.service, started.creationTask!.taskId);
   assert.equal(candidate.candidate?.status, "validated-candidate");
   assert.equal(candidate.assets[0]?.receipt.provenance.kind, "shared-browser");
   assert.deepEqual(candidate.candidate?.validation.map((check) => check.status), [
-    "passing", "passing", "passing", "passing", "passing",
+    "passing", "passing", "passing", "passing",
   ]);
   assert.equal(candidate.candidate?.output.selectedAssetIds[0], asset.assetId);
   assert.equal(candidate.candidate?.packageContentHash?.length, 64);
+  const handle = await context.service.preview(window, {
+    binding: binding(candidate),
+    assetId: asset.assetId,
+    variant: "packaged",
+    displaySize: 32,
+    pixelRatio: 2,
+  });
+  const preview = context.service.readPreview(window, {
+    binding: binding(candidate),
+    handleId: handle.handleId,
+  });
+  assert.ok(preview.bytes.byteLength > 0);
   const accepted = await context.service.acceptLibrary(window, {
     binding: binding(candidate),
     packageContentHash: candidate.candidate!.packageContentHash!,
@@ -534,7 +575,7 @@ test("unapproved shared-browser assets never enter the icon workspace", async (t
   assert.equal(context.service.currentSnapshot(window)?.assets.length, 0);
 });
 
-test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews rights, accepts, and reopens offline", async (t) => {
+test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts, and reopens offline", async (t) => {
   const root = path.join(process.cwd(), "test", `.test-work-1466-${randomUUID()}`);
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(root, { recursive: true });
@@ -620,23 +661,10 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews 
     createHash("sha256").update(fixtureIcons[totalIcons - 1]!.bytes).digest("hex"),
   );
 
-  // Record explicit group rights review on the reopened draft.
-  const licenseText = "Microsoft Azure Architecture Icons License";
-  const restrictions = ["Permitted in architecture diagrams and documentation."];
-  const attribution = "Microsoft Corporation";
-  const reviewed = await service.reviewRightsGroup(window, {
-    binding: binding(reopened),
-    assetIds: reopened.assets.map((asset) => asset.assetId),
-    contentReviewed: true,
-    licenseText,
-    restrictions,
-    attribution,
-    allowPackAsset: true,
-  });
-  assert.equal(reviewed.assets.every((asset) => asset.receipt.review === "reviewed"), true);
+  assert.equal(reopened.assets.every((asset) => asset.receipt.review === "reviewed"), true);
 
   // Create and validate candidate.
-  const started = await service.startCreationTask(window, { binding: binding(reviewed) });
+  const started = await service.startCreationTask(window, { binding: binding(reopened) });
   const deadline = Date.now() + 90_000;
   let current = service.currentSnapshot(window);
   while (Date.now() < deadline) {
@@ -663,8 +691,8 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews 
   assert.ok(offline);
   assert.equal(offline.manifest.assets.length, totalIcons);
   assert.equal(offline.manifest.references.length, totalIcons);
-  // 1466 originals + 1466 transformed + 1 shared group license + pack.txt + 2 check JSONs = 2936
-  assert.equal(offline.manifest.files.length, totalIcons * 2 + 4);
+  // Each SVG has one original, one transformed file, and the package has two check JSON files.
+  assert.equal(offline.manifest.files.length, totalIcons * 2 + 2);
   for (let index = 0; index < totalIcons; index++) {
     const expectedHash = createHash("sha256").update(fixtureIcons[index]!.bytes).digest("hex");
     assert.equal(offline.manifest.references[index]!.sha256, expectedHash);

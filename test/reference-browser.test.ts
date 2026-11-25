@@ -1337,6 +1337,70 @@ test("Pack target-tab open retries agent handoff when a redirect starts during c
   assert.equal(state.controlState, "app");
 });
 
+test("a different origin leaves the Pack browser in manual control during handoff", async (t) => {
+  for (const phase of ["approval", "capture"] as const) {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    });
+    let agentControlPublished = false;
+    h.controller.onStateChangedV3((_window, state) => {
+      if (state.kind === "ready" && state.controlState === "app") agentControlPublished = true;
+    });
+    const approvedPage = "https://approved.test/start";
+    const otherPage = "https://different.test/next";
+    let notifyApprovalStarted!: () => void;
+    const approvalStarted = new Promise<void>((resolve) => { notifyApprovalStarted = resolve; });
+    let finishApproval!: () => void;
+    const approvalFinished = new Promise<void>((resolve) => { finishApproval = resolve; });
+    const captureLocal = h.host.captureLocal.bind(h.host);
+    if (phase === "capture") {
+      h.host.captureLocal = async () => {
+        const png = await captureLocal();
+        h.host.uri = otherPage;
+        return png;
+      };
+    }
+    let checks = 0;
+    const attempt = completeAgentBrowserTargetOpen(approvedPage, () => true, {
+      navigate: (address) => h.controller.navigateReference(h.window, opened.browserId, address),
+      wait: (current) => h.controller.waitForAgentHandoff(h.window, opened.browserId, 500, current),
+      currentAddress: () => h.controller.ownedControlTargetAddress(h.window, opened.browserId),
+      onNavigationOrigin: async (address) => {
+        assert.equal(address, approvedPage);
+        if (phase === "approval" && ++checks === 1) {
+          notifyApprovalStarted();
+          await approvalFinished;
+        }
+      },
+      returnControl: (approvedOrigin) => h.controller.returnControlForAgent(
+        h.window, opened.browserId, 500, () => true, approvedOrigin),
+      state: () => h.controller.stateV3(h.window, opened.browserId),
+      restoreManual: (epoch) => h.controller.takeOver(h.window, opened.browserId, epoch),
+      cancel: async () => {},
+      target: () => h.controller.agentControlTarget(h.window, opened.browserId),
+    });
+    const rejected = assert.rejects(attempt, /left the approved site before sharing/u);
+    if (phase === "approval") {
+      await Promise.race([approvalStarted, attempt]);
+      h.host.uri = otherPage;
+      h.host.navigationGeneration++;
+      finishApproval();
+    }
+    await rejected;
+    assert.equal(agentControlPublished, false, phase);
+    assert.equal(h.host.closed, false, phase);
+    assert.equal(h.host.manualInputEnabled, true, phase);
+    assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "manual", phase);
+  }
+});
+
 test("Pack target-tab open rejects and closes when a redirect does not settle before the deadline", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {

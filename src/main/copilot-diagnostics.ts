@@ -152,6 +152,39 @@ export function copilotDiagnostic(
   };
 }
 
+export interface ToolCallDiagnostic {
+  toolName: string;
+  durationMs: number;
+  success: boolean;
+  errorCode?: string | undefined;
+  resultChars: number;
+}
+
+export function toolCallDiagnostic(
+  requestId: string,
+  call: ToolCallDiagnostic,
+  metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
+) {
+  const toolName = sanitizeDiagnosticIdentifier(call.toolName);
+  const errorCode = sanitizeDiagnosticIdentifier(call.errorCode);
+  const taskName = sanitizeDiagnosticIdentifier(metadata.taskName);
+  const modelId = sanitizeDiagnosticIdentifier(metadata.modelId);
+  const count = (value: number) => Number.isSafeInteger(value) && value >= 0 ? value : -1;
+  return {
+    timestamp: new Date().toISOString(),
+    event: "copilot-tool-call" as const,
+    ...(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+      ? { requestId } : {}),
+    ...(taskName ? { taskName } : {}),
+    ...(modelId ? { modelId } : {}),
+    toolName: toolName ?? "unknown",
+    durationMs: count(call.durationMs),
+    success: call.success === true,
+    ...(errorCode ? { errorCode } : {}),
+    resultChars: count(call.resultChars),
+  };
+}
+
 const allowedBrowserOriginOutcomes = new Set<string>([
   "approved", "denied", "ui-unavailable", "request-ended", "owner-changed"
 ]);
@@ -219,6 +252,17 @@ export class CopilotDiagnostics {
     metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
   ): Promise<void> {
     const line = `${JSON.stringify(copilotDiagnostic(error, requestId, operation, metadata))}\n`;
+    const write = this.queue.then(() => this.write(line));
+    this.queue = write.catch(() => {});
+    return write;
+  }
+
+  recordToolCall(
+    requestId: string,
+    call: ToolCallDiagnostic,
+    metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
+  ): Promise<void> {
+    const line = `${JSON.stringify(toolCallDiagnostic(requestId, call, metadata))}\n`;
     const write = this.queue.then(() => this.write(line));
     this.queue = write.catch(() => {});
     return write;

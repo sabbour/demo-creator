@@ -227,7 +227,7 @@ test("format v2 accepts code-free icon collections and rejects invalid branch da
   assert.equal(validatePackManifestV2IconCollection(manifest, packSha256).components.length, 0);
   const applicability = getPackValidationApplicability(manifest);
   assert.deepEqual(applicability.filter((item) => item.applicability === "required").map((item) => item.check),
-    ["schema", "asset-safety", "source-evidence", "rights", "icon-identity"]);
+    ["schema", "asset-safety", "source-evidence", "icon-identity"]);
   const notApplicable = applicability.filter((item) => item.applicability === "not-applicable");
   assert.deepEqual(notApplicable.map((item) => item.check),
     ["component-build", "controls", "runtime", "style", "image-diff", "generated-code-isolation"]);
@@ -257,10 +257,6 @@ test("format v2 accepts code-free icon collections and rejects invalid branch da
   sourceReceipt.byteCount = originalSvg.byteCount;
   sourceReceipt.sha256 = originalSvg.sha256;
   sourceReceipt.provenance.sourceRevisionHash = originalSvg.sha256;
-  if (svgManifest.rights.status === "reviewed") {
-    svgManifest.rights.sourceRevisionHash = originalSvg.sha256;
-    sourceReceipt.rights = { ...svgManifest.rights };
-  }
   const transformedSvg = {
     ...originalSvg, path: "icons/transformed.svg", role: "icon-transformed" as const,
     byteCount: 12, sha256: packSha256("<svg id='p'/>"),
@@ -509,13 +505,13 @@ test("local transitions are typed, atomic, and do not mutate snapshots on failur
   rejectedCandidate((c) => { c.components[0]!.controls[0]!.visibleResult.stateFields = ["expanded"]; }, /visibleResult.*Unknown link/);
 });
 
-test("draft evidence/build/rights status cannot masquerade as executable or accepted", () => {
+test("draft evidence and build status cannot masquerade as executable or accepted", () => {
   const { manifest } = createPackDraftFixtureV1();
   assert.throws(() => validatePackManifest({ ...manifest, status: "executable-candidate", blockedReasons: [] }), /Executable candidates/);
   const builtClaim = structuredClone(manifest);
   builtClaim.components[0]!.builtEntry = "built/fake.js";
   assert.throws(() => validatePackManifest(builtClaim), /unbuilt draft/);
-  for (const check of ["build", "rights", "fidelity", "isolation", "evidence"] as const) {
+  for (const check of ["build", "fidelity", "isolation", "evidence"] as const) {
     const claim = structuredClone(manifest);
     const record = claim.validation.find((r) => r.check === check)!;
     record.status = "passing"; record.reason = null;

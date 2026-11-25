@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import path from "node:path";
 import test from "node:test";
 import type { Tool } from "@github/copilot-sdk";
 import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src/main/copilot.js";
@@ -7,7 +8,14 @@ import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedCh
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 import { z } from "zod";
-import { grammarSize, strictResponseSchema } from "../src/main/strict-response-schema.js";
+import {
+  grammarSize,
+  requestGrammarBudget,
+  responseGrammarBudget,
+  strictResponseSchema,
+  toolGrammarSize,
+} from "../src/main/strict-response-schema.js";
+import { assembleAgentTaskRuntime } from "../src/main/agent-runtime.js";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
@@ -187,11 +195,7 @@ test("strict Pack wire schemas meet provider rules and decode back to app values
   }));
 });
 
-function toolGrammarSize(tools: readonly Tool[]): number {
-  return tools.reduce((total, tool) => total + grammarSize(tool.parameters), 0);
-}
-
-function packRequestTools(): { intake: Tool[]; icons: Tool[] } {
+function packRequestTools(): { intake: Tool[]; workspace: Tool[] } {
   const window = Object.assign(new EventEmitter(), {
     isDestroyed: () => false,
     webContents: Object.assign(new EventEmitter(), { isDestroyed: () => false }),
@@ -227,28 +231,87 @@ function packRequestTools(): { intake: Tool[]; icons: Tool[] } {
     }) as never,
     onSnapshot: () => {},
   });
-  const intake = [...browser.packTools(owner), ...workspace.canvasTools(window)];
-  owners.clear(window);
-  owners.bindWorkspace(window, "icon-grammar", 0);
-  const icons = [
+  // Same provider order as setBrowserToolsProvider in src/main/app.ts.
+  const provided = () => [
     ...browser.packTools(owner),
     ...workspace.canvasTools(window),
+    ...workspace.acquisitionTools(window),
+    ...workspace.componentEvidenceTools(window),
+    ...workspace.workspaceTools(window),
     ...workspace.iconWorkspaceTools(window),
   ];
-  return { intake, icons };
+  const intake = provided();
+  owners.clear(window);
+  owners.bindWorkspace(window, "icon-grammar", 0);
+  return { intake, workspace: provided() };
 }
 
-test("Pack response and attached strict tool grammars stay below the combined request ceiling", () => {
-  const tools = packRequestTools();
-  assert.equal(tools.intake.length, 17);
-  assert.equal(tools.icons.length, 22);
-  for (const [name, schema, attached] of [
-    ["pack-intake", packIntakeResponseSchemaV1, tools.intake],
-    ["pack-icons-chat", packIconChatResponseSchemaV2, tools.icons],
+// 5207 is the largest request measured to pass live (pack-intake); pack-icons-chat failed at 6472.
+test("each Pack task request fits the 5207-character strict grammar budget with its tools", () => {
+  const provided = packRequestTools();
+  const agentRuntimeDirectory = path.join(process.cwd(), "resources", "agent-runtime");
+  const sizes: Record<string, number> = {};
+  for (const [taskName, schema, browserTools] of [
+    ["pack-intake", packIntakeResponseSchemaV1, provided.intake],
+    ["pack-candidate", packCandidateOutputSchemaV1, provided.intake],
+    ["pack-components-chat", packChatResponseSchemaV1, provided.workspace],
+    ["pack-icons-chat", packIconChatResponseSchemaV2, provided.workspace],
   ] as const) {
-    const combined = grammarSize(strictResponseSchema(schema).toJSONSchema()) + toolGrammarSize(attached);
-    assert.ok(combined <= 6500, `${name} combined grammar is ${combined} characters`);
+    const { tools } = assembleAgentTaskRuntime(taskName, { agentRuntimeDirectory, browserTools });
+    const wire = strictResponseSchema(schema, responseGrammarBudget(tools)).toJSONSchema();
+    assertStrictSchema(wire, taskName);
+    sizes[taskName] = grammarSize(wire) + toolGrammarSize(tools);
+    assert.ok(sizes[taskName] <= requestGrammarBudget,
+      `${taskName} sends ${sizes[taskName]} grammar characters with ${tools.length} tools`);
   }
+  const iconTools = assembleAgentTaskRuntime("pack-icons-chat", {
+    agentRuntimeDirectory,
+    browserTools: provided.workspace,
+  }).tools;
+  assert.ok(iconTools.some((tool) => tool.name === "pack_download_icons"));
+  assert.ok(grammarSize(strictResponseSchema(packIconChatResponseSchemaV2).toJSONSchema()) +
+    toolGrammarSize(iconTools) > requestGrammarBudget,
+  "the fixed response budget alone must exceed the request budget for pack-icons-chat");
+});
+
+test("a tool-sized response budget keeps icon chat changes decodable", () => {
+  const strict = strictResponseSchema(packIconChatResponseSchemaV2, 2000);
+  const wire = strict.toJSONSchema();
+  assert.ok(grammarSize(wire) <= 2000);
+  const change = {
+    kind: "acquire-browser-inventory",
+    sourceLabel: "iconcloud.design",
+    pageUrl: "https://iconcloud.design/browse/azure-icons",
+    inventoryHash: "a".repeat(64),
+    expectedCount: 12,
+    sourceTotal: null,
+    unresolved: null,
+    autoBuildAfterAcquire: null,
+  };
+  const decoded = strict.parse({
+    message: "Acquire the discovered icons.",
+    changeSet: { summary: "Acquire the discovered icons.", change: JSON.stringify(change) },
+    choice: null,
+    a2uiMessages: null,
+  }) as { changeSet: { change: Record<string, unknown> } };
+  assert.deepEqual(decoded.changeSet.change, {
+    kind: "acquire-browser-inventory",
+    sourceLabel: "iconcloud.design",
+    pageUrl: "https://iconcloud.design/browse/azure-icons",
+    inventoryHash: "a".repeat(64),
+    expectedCount: 12,
+    sourceTotal: null,
+    unresolved: null,
+  });
+  assert.throws(() => strict.parse({
+    message: "Acquire the discovered icons.",
+    changeSet: {
+      summary: "Acquire the discovered icons.",
+      change: JSON.stringify({ ...change, inventoryHash: "abc" }),
+    },
+    choice: null,
+    a2uiMessages: null,
+  }));
 });
 
 test("strict intake decode preserves full validation and round-trips icon acquisition and choice", () => {

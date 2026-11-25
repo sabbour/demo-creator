@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-25T00:42:40-08:00",
+  "title": "Design System: Demo Creator",
+  "extensions": {
+    "colorMeta": {
+      "brand": { "role": "primary", "displayName": "Communication Blue", "canonical": "#0f6cbd", "tonalRamp": ["#082338", "#0c3b5e", "#0f548c", "#0f6cbd", "#479ef5", "#96c6fa", "#cfe4fa", "#ebf3fc"] },
+      "brand-hover": { "role": "primary", "displayName": "Deep Communication Blue", "canonical": "#115ea3", "tonalRamp": ["#082338", "#0c3b5e", "#0f548c", "#115ea3", "#2886de", "#77b7f7", "#b4d6fa", "#ebf3fc"] },
+      "brand-pressed": { "role": "primary", "displayName": "Night Blue", "canonical": "#0c3b5e", "tonalRamp": ["#061724", "#082338", "#0a2e4a", "#0c3b5e", "#0e4775", "#0f548c", "#115ea3", "#0f6cbd"] },
+      "brand-tint": { "role": "primary", "displayName": "Selection Wash", "canonical": "#ebf3fc", "tonalRamp": ["#0f548c", "#0f6cbd", "#479ef5", "#77b7f7", "#96c6fa", "#b4d6fa", "#cfe4fa", "#ebf3fc"] },
+      "ink": { "role": "neutral", "displayName": "Ink", "canonical": "#242424", "tonalRamp": ["#242424", "#424242", "#616161", "#707070", "#bdbdbd", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "ink-secondary": { "role": "neutral", "displayName": "Graphite", "canonical": "#424242", "tonalRamp": ["#242424", "#424242", "#616161", "#707070", "#bdbdbd", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "ink-tertiary": { "role": "neutral", "displayName": "Pewter", "canonical": "#616161", "tonalRamp": ["#242424", "#424242", "#616161", "#707070", "#bdbdbd", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "ink-disabled": { "role": "neutral", "displayName": "Fog", "canonical": "#bdbdbd", "tonalRamp": ["#242424", "#424242", "#616161", "#707070", "#bdbdbd", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "ground": { "role": "neutral", "displayName": "Paper", "canonical": "#ffffff", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#e0e0e0", "#f0f0f0", "#fafafa", "#ffffff"] },
+      "ground-subtle": { "role": "neutral", "displayName": "Near Paper", "canonical": "#fafafa", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#e0e0e0", "#f0f0f0", "#fafafa", "#ffffff"] },
+      "ground-canvas": { "role": "neutral", "displayName": "Desk Gray", "canonical": "#f5f5f5", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#e0e0e0", "#f0f0f0", "#f5f5f5", "#ffffff"] },
+      "ground-muted": { "role": "neutral", "displayName": "Soft Gray", "canonical": "#f0f0f0", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#e0e0e0", "#f0f0f0", "#f5f5f5", "#ffffff"] },
+      "ground-pressed": { "role": "neutral", "displayName": "Pressed Gray", "canonical": "#e0e0e0", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#d1d1d1", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "stroke": { "role": "neutral", "displayName": "Control Stroke", "canonical": "#d1d1d1", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#d1d1d1", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "hairline": { "role": "neutral", "displayName": "Hairline", "canonical": "#e0e0e0", "tonalRamp": ["#242424", "#424242", "#616161", "#bdbdbd", "#d1d1d1", "#e0e0e0", "#f5f5f5", "#ffffff"] },
+      "success": { "role": "status", "displayName": "Success Green", "canonical": "#0e700e", "tonalRamp": ["#052505", "#094509", "#0e700e", "#107c10", "#54b054", "#9fd89f", "#c9eac7", "#dff6dd"] },
+      "success-tint": { "role": "status", "displayName": "Success Tint", "canonical": "#dff6dd", "tonalRamp": ["#052505", "#094509", "#0e700e", "#107c10", "#54b054", "#9fd89f", "#c9eac7", "#dff6dd"] },
+      "warning": { "role": "status", "displayName": "Warning Amber", "canonical": "#9d5d00", "tonalRamp": ["#3d2500", "#6b4100", "#9d5d00", "#bc6f00", "#da8a00", "#f2c661", "#fde8a6", "#fff4ce"] },
+      "warning-tint": { "role": "status", "displayName": "Warning Tint", "canonical": "#fff4ce", "tonalRamp": ["#3d2500", "#6b4100", "#9d5d00", "#bc6f00", "#da8a00", "#f2c661", "#fde8a6", "#fff4ce"] },
+      "danger": { "role": "status", "displayName": "Danger Red", "canonical": "#bc2f32", "tonalRamp": ["#3b0509", "#750b1c", "#bc2f32", "#c50f1f", "#dc626d", "#eeacb2", "#f6d1d5", "#fde7e9"] },
+      "danger-tint": { "role": "status", "displayName": "Danger Tint", "canonical": "#fde7e9", "tonalRamp": ["#3b0509", "#750b1c", "#bc2f32", "#c50f1f", "#dc626d", "#eeacb2", "#f6d1d5", "#fde7e9"] },
+      "danger-solid": { "role": "status", "displayName": "Close Red", "canonical": "#c50f1f", "tonalRamp": ["#3b0509", "#750b1c", "#a4262c", "#c50f1f", "#dc626d", "#eeacb2", "#f6d1d5", "#fde7e9"] }
+    },
+    "typographyMeta": {
+      "title": { "displayName": "Title", "purpose": "The heading of a full canvas, such as an edition or the Pack editor in its form views." },
+      "subtitle": { "displayName": "Subtitle", "purpose": "The Pack name in the contact-sheet header and section titles inside a canvas." },
+      "subtitle2": { "displayName": "Subtitle 2", "purpose": "Subsection headings." },
+      "body": { "displayName": "Body", "purpose": "All running text, field values, chat text, and secondary lines." },
+      "body-strong": { "displayName": "Body Strong", "purpose": "Category headings, the Removed tray heading, and button labels." },
+      "caption": { "displayName": "Caption", "purpose": "Tile labels and counts. One line, ellipsis at overflow." },
+      "caption-strong": { "displayName": "Caption Strong", "purpose": "Status badge text." },
+      "mono": { "displayName": "Mono", "purpose": "Literal values the author can copy, such as identifiers and paths." }
+    },
+    "shadows": [
+      { "name": "floating-bar", "value": "0 8px 24px rgb(0 0 0 / 16%)", "purpose": "The Pack selection bar and other floating action bars." },
+      { "name": "menu", "value": "0 8px 24px rgb(0 0 0 / 14%)", "purpose": "Overflow menus that open from a header." },
+      { "name": "popover", "value": "0 4px 16px rgb(0 0 0 / 12%)", "purpose": "Popovers and flyouts in chat and the editor." },
+      { "name": "composer-lift", "value": "0 1px 2px rgb(0 0 0 / 8%)", "purpose": "The chat composer only; the one resting surface with a shadow." }
+    ],
+    "motion": [
+      { "name": "state-fast", "value": "120ms ease", "purpose": "Hover fill and border changes on tiles and small controls." },
+      { "name": "reduced-motion", "value": "0.01ms", "purpose": "Transition duration under prefers-reduced-motion: reduce." }
+    ],
+    "breakpoints": [
+      { "name": "pack-sheet-narrow", "value": "520px (container)", "purpose": "Pack sheet: header stacks, sticky layers release, tiles become minmax(96px, 1fr)." },
+      { "name": "chat-below", "value": "720px", "purpose": "Chat moves below the canvas." },
+      { "name": "workspace-stack", "value": "820px", "purpose": "Pack workspace stacks the canvas above chat." }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one primary action in a region, such as Remove in the selection bar.",
+      "html": "<button class=\"ds-btn-primary\">Remove</button>",
+      "css": ".ds-btn-primary { min-height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--borderRadiusMedium, 4px); background: var(--colorBrandBackground, #0f6cbd); color: var(--colorNeutralForegroundOnBrand, #fff); font: 600 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; cursor: pointer; } .ds-btn-primary:hover { background: var(--colorBrandBackgroundHover, #115ea3); } .ds-btn-primary:active { background: var(--colorBrandBackgroundPressed, #0c3b5e); } .ds-btn-primary:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Supporting actions such as Clear and menu items.",
+      "html": "<button class=\"ds-btn-secondary\">Clear</button>",
+      "css": ".ds-btn-secondary { min-height: 32px; padding: 0 12px; border: 1px solid var(--colorNeutralStroke1, #d1d1d1); border-radius: var(--borderRadiusMedium, 4px); background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground1, #242424); font: 600 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; cursor: pointer; } .ds-btn-secondary:hover { background: var(--colorNeutralBackground1Hover, #f5f5f5); } .ds-btn-secondary:active { background: var(--colorNeutralBackground1Pressed, #e0e0e0); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Text Action",
+      "kind": "button",
+      "refersTo": "button-text",
+      "description": "A borderless blue text action, such as Undo in the Removed tray.",
+      "html": "<button class=\"ds-btn-text\">Undo</button>",
+      "css": ".ds-btn-text { min-height: 28px; padding: 0 8px; border: 0; background: transparent; color: var(--colorBrandForeground1, #115ea3); font: 400 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; cursor: pointer; } .ds-btn-text:hover { text-decoration: underline; } .ds-btn-text:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Filter Field",
+      "kind": "input",
+      "refersTo": "input-filter",
+      "description": "The full-width filter field under the Pack header.",
+      "html": "<input class=\"ds-input-filter\" type=\"search\" placeholder=\"Filter icons\" aria-label=\"Filter icons\">",
+      "css": ".ds-input-filter { width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--colorNeutralStroke1, #d1d1d1); border-radius: var(--borderRadiusMedium, 4px); background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground1, #242424); font: 400 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; } .ds-input-filter::placeholder { color: var(--colorNeutralForeground3, #616161); } .ds-input-filter:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Status Badge",
+      "kind": "chip",
+      "refersTo": "status-badge-ready",
+      "description": "A tinted pill with a dot that shows Ready, Building, or Failed.",
+      "html": "<span class=\"ds-status is-ready\" role=\"status\">Ready</span> <span class=\"ds-status is-building\">Building</span> <span class=\"ds-status is-failed\">Failed</span>",
+      "css": ".ds-status { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 8px; border-radius: 999px; font: 600 12px/16px 'Segoe UI Variable', 'Segoe UI', sans-serif; } .ds-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; } .ds-status.is-ready { color: var(--colorStatusSuccessForeground1, #0e700e); background: var(--colorStatusSuccessBackground1, #dff6dd); } .ds-status.is-building { color: var(--colorNeutralForeground2, #424242); background: var(--colorNeutralBackground4, #f0f0f0); } .ds-status.is-failed { color: var(--colorStatusDangerForeground1, #bc2f32); background: var(--colorStatusDangerBackground1, #fde7e9); }"
+    },
+    {
+      "name": "Icon Tile",
+      "kind": "custom",
+      "refersTo": "icon-tile",
+      "description": "A 112px square in the Pack contact sheet. Hover or focus reveals the remove button; selection adds a brand ring, wash, and check.",
+      "html": "<div class=\"ds-tile\" tabindex=\"0\" role=\"checkbox\" aria-checked=\"false\" aria-label=\"Disks\"><svg class=\"ds-tile-art\" viewBox=\"0 0 48 48\" aria-hidden=\"true\"><ellipse cx=\"24\" cy=\"14\" rx=\"16\" ry=\"6\" fill=\"#0f6cbd\"/><path d=\"M8 14v8c0 3.3 7.2 6 16 6s16-2.7 16-6v-8c0 3.3-7.2 6-16 6S8 17.3 8 14z\" fill=\"#115ea3\"/><path d=\"M8 26v8c0 3.3 7.2 6 16 6s16-2.7 16-6v-8c0 3.3-7.2 6-16 6S8 29.3 8 26z\" fill=\"#5ea30f\"/></svg><span class=\"ds-tile-name\">Disks</span><button class=\"ds-tile-remove\" type=\"button\" aria-label=\"Remove Disks\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M4 4l8 8M12 4l-8 8\" stroke=\"currentColor\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg></button></div> <div class=\"ds-tile is-marked\" tabindex=\"0\" role=\"checkbox\" aria-checked=\"true\" aria-label=\"Images\"><span class=\"ds-tile-check\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M3.5 8.5l3 3 6-7\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg></span><svg class=\"ds-tile-art\" viewBox=\"0 0 48 48\" aria-hidden=\"true\"><rect x=\"6\" y=\"8\" width=\"36\" height=\"26\" rx=\"2\" fill=\"#0f6cbd\"/><rect x=\"18\" y=\"36\" width=\"12\" height=\"4\" fill=\"#115ea3\"/><path d=\"M24 14l7 4v8l-7 4-7-4v-8z\" fill=\"#96c6fa\"/></svg><span class=\"ds-tile-name\">Images</span></div>",
+      "css": ".ds-tile { position: relative; display: inline-grid; width: 112px; height: 112px; vertical-align: top; align-content: center; justify-items: center; gap: 8px; padding: 12px 8px 10px; border: 1px solid var(--colorNeutralStroke2, #e0e0e0); border-radius: var(--borderRadiusMedium, 4px); background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground1, #242424); transition: border-color 120ms ease, background-color 120ms ease; } .ds-tile:hover { background: var(--colorNeutralBackground2, #fafafa); } .ds-tile:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; } .ds-tile.is-marked { border-color: var(--colorBrandBackground, #0f6cbd); background: var(--colorBrandBackground2, #ebf3fc); box-shadow: inset 0 0 0 1px var(--colorBrandBackground, #0f6cbd); } .ds-tile-art { width: 48px; height: 48px; } .ds-tile-name { display: block; width: 100%; overflow: hidden; font: 400 12px/16px 'Segoe UI Variable', 'Segoe UI', sans-serif; text-align: center; text-overflow: ellipsis; white-space: nowrap; } .ds-tile-remove { position: absolute; top: 4px; left: 4px; display: grid; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%; background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground2, #424242); opacity: 0; place-items: center; cursor: pointer; } .ds-tile:hover .ds-tile-remove, .ds-tile:focus-within .ds-tile-remove { opacity: 1; } .ds-tile-remove:hover { background: var(--colorNeutralBackground4, #f0f0f0); color: var(--colorNeutralForeground1, #242424); } .ds-tile-check { position: absolute; top: 6px; right: 6px; display: grid; width: 20px; height: 20px; border-radius: 50%; background: var(--colorBrandBackground, #0f6cbd); color: #fff; place-items: center; }"
+    },
+    {
+      "name": "Selection Bar",
+      "kind": "custom",
+      "refersTo": "selection-bar",
+      "description": "A floating bar that appears while tiles are selected: count, primary Remove, secondary Clear.",
+      "html": "<div class=\"ds-selection-bar\" role=\"region\" aria-label=\"Icon selection actions\"><span>3 selected</span><button class=\"ds-sel-primary\">Remove</button><button class=\"ds-sel-secondary\">Clear</button></div>",
+      "css": ".ds-selection-bar { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--colorNeutralStroke1, #d1d1d1); border-radius: var(--borderRadiusLarge, 8px); background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground1, #242424); box-shadow: 0 8px 24px rgb(0 0 0 / 16%); font: 400 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; } .ds-sel-primary, .ds-sel-secondary { min-height: 32px; padding: 0 12px; border-radius: 4px; font: 600 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; cursor: pointer; } .ds-sel-primary { border: 1px solid transparent; background: var(--colorBrandBackground, #0f6cbd); color: #fff; } .ds-sel-primary:hover { background: var(--colorBrandBackgroundHover, #115ea3); } .ds-sel-secondary { border: 1px solid var(--colorNeutralStroke1, #d1d1d1); background: var(--colorNeutralBackground1, #fff); color: var(--colorNeutralForeground1, #242424); } .ds-sel-secondary:hover { background: var(--colorNeutralBackground1Hover, #f5f5f5); } .ds-sel-primary:focus-visible, .ds-sel-secondary:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Removed Pill and Chip",
+      "kind": "chip",
+      "refersTo": "removed-pill",
+      "description": "The collapsed Removed tray pill and a per-icon Removed chip with Undo.",
+      "html": "<div class=\"ds-removed-pill\"><button class=\"ds-removed-toggle\" aria-expanded=\"false\">Removed (2)</button><span>·</span><button class=\"ds-removed-undo\">Undo</button></div> <span class=\"ds-removed-chip\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" aria-hidden=\"true\"><rect x=\"2\" y=\"4\" width=\"16\" height=\"12\" rx=\"2\" fill=\"#0f6cbd\"/></svg><span>AKS Automatic</span><button class=\"ds-removed-undo\">Undo</button></span>",
+      "css": ".ds-removed-pill { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border: 1px solid var(--colorNeutralStroke2, #e0e0e0); border-radius: 999px; background: var(--colorNeutralBackground2, #fafafa); font: 400 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; } .ds-removed-toggle { min-height: 24px; padding: 0; border: 0; background: transparent; color: var(--colorNeutralForeground1, #242424); font: inherit; cursor: pointer; } .ds-removed-undo { min-height: 24px; padding: 0 8px; border: 0; background: transparent; color: var(--colorBrandForeground1, #115ea3); font: inherit; cursor: pointer; } .ds-removed-undo:hover { text-decoration: underline; } .ds-removed-toggle:focus-visible, .ds-removed-undo:focus-visible { outline: 2px solid var(--colorFocusRing, #115ea3); outline-offset: 2px; } .ds-removed-chip { display: inline-flex; max-width: 220px; align-items: center; gap: 6px; padding: 4px 4px 4px 8px; border: 1px solid var(--colorNeutralStroke2, #e0e0e0); border-radius: 999px; background: var(--colorNeutralBackground1, #fff); font: 400 14px/20px 'Segoe UI Variable', 'Segoe UI', sans-serif; } .ds-removed-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Windows Desk",
+    "overview": "Demo Creator looks like a native Windows 11 app. It uses the Fluent 2 light theme without change: white and near-white grounds, 1px gray hairlines, Segoe UI Variable, and one blue. The content (a story, a cue list, a set of icons) is the loudest thing on the screen. The chrome stays gray and quiet so that the content carries the color.\n\nThe app is dense but calm. Panels sit side by side: Projects on the left, the canvas in the center, and Chat on the right. Hairlines divide them, not shadows or colored fills. Surfaces are flat at rest. Only layers that float above the content (menus, popovers, the selection bar) get a shadow.\n\nBlue is a signal, not a decoration. It marks what is selected, what has focus, and the one primary action in a region. Status colors (green, amber, red) appear only inside small tinted badges and messages.\n\nThe Pack canvas is one surface in this world. It shows the icons in a Pack as a contact sheet: a slim header, a filter field, sticky category headings, and a grid of square tiles.",
+    "keyCharacteristics": [
+      "Fluent 2 light tokens, used as published. The project adds no custom palette.",
+      "One type family, Segoe UI Variable, at weights 400, 500, and 600.",
+      "1px hairlines separate regions. Fills and shadows do not.",
+      "Brand blue only for selection, focus, primary actions, and text actions.",
+      "Flat at rest. Shadows only on floating layers.",
+      "4px corners on controls and tiles, 8px on floating panels, pills for badges and chips."
+    ],
+    "rules": [
+      { "name": "The Blue Is a Signal Rule", "body": "Brand blue marks selection, focus, the primary action, and text actions. Nothing else is blue. If a region has more than one blue button, one of them is wrong.", "section": "colors" },
+      { "name": "The Status Lives in a Badge Rule", "body": "Green, amber, and red appear only as a tinted pill or a message line. Never color a tile, a heading, or a panel with a status hue.", "section": "colors" },
+      { "name": "The One Family Rule", "body": "Segoe UI Variable carries every role. Use Consolas only for literal values that the author can copy.", "section": "typography" },
+      { "name": "The Count Is Quiet Rule", "body": "A count next to a label (\"Compute · 35\") is Caption in Pewter, after a middle dot. The label stays Body Strong in Ink.", "section": "typography" },
+      { "name": "The Flat-At-Rest Rule", "body": "Tiles, cards, panels, and headers have no shadow. A shadow means \"this floats and will go away\". The chat composer's lift is the one exception.", "section": "elevation" },
+      { "name": "The Inset Selection Rule", "body": "A selected tile shows selection with a 1px inset ring in brand blue plus the brand-tint fill, not with an outer shadow.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do use the Fluent 2 tokens in `src/renderer/styles.css` by name (`--colorNeutralStroke2`, `--size80`, `--borderRadiusMedium`). Do not write raw hex or px values where a token exists.",
+      "Do separate regions with a 1px Hairline (#e0e0e0) and a change from Desk Gray to Paper.",
+      "Do keep one primary button per region.",
+      "Do show focus on every interactive element with the 2px brand-hover ring and 2px offset.",
+      "Do use Fluent icons at 16px in controls and the source artwork at its real proportions in tiles.",
+      "Do honor `prefers-reduced-motion`; transitions drop to near zero."
+    ],
+    "donts": [
+      "Don't use brand blue for headings, category labels, section fills, or decoration.",
+      "Don't put a shadow on a tile, card, panel, or header at rest.",
+      "Don't color a tile, heading, or panel with a status hue; status lives in a badge or a message.",
+      "Don't add a second typeface. Consolas is only for literal values.",
+      "Don't set text smaller than Caption (12px) on a canvas."
+    ]
+  }
+}

@@ -6290,35 +6290,6 @@ function focusResolvedPackChoice(choiceId: string): void {
   }, 0);
 }
 
-function focusPackRightsReview(choice: PackChoiceCardV1, chat: PackChatStateV1): boolean {
-  if (!choice.selectedOptionId || !choice.changeSetId) return false;
-  const selected = choice.options.find((option) => option.optionId === choice.selectedOptionId);
-  if (selected?.effect !== "approve-change") return false;
-  const changeSet = chat.changeSets.find((item) => item.changeSetId === choice.changeSetId);
-  if (!changeSet || !("change" in changeSet)) return false;
-  if (changeSet.change.kind === "review-rights" &&
-      packChatWorkspaceSnapshot &&
-      "kind" in packChatWorkspaceSnapshot &&
-      disposePackCreator?.openIconRightsReview(changeSet.change.assetId)) {
-    packView = "editor";
-    m1dBrowserTabActive = false;
-    return true;
-  }
-  const key = changeSet.change.kind === "capture-rights"
-    ? "capture-rights-license"
-    : changeSet.change.kind === "review-rights"
-      ? `icon-rights-license-${changeSet.change.assetId}`
-      : "";
-  if (!key) return false;
-  packView = "editor";
-  m1dBrowserTabActive = false;
-  window.setTimeout(() => {
-    packCreatorHost?.querySelector<HTMLElement>(`[data-pack-focus="${CSS.escape(key)}"]`)
-      ?.focus({ preventScroll: false });
-  }, 0);
-  return true;
-}
-
 async function resolvePackChoice(
   choice: PackChoiceCardV1,
   optionId: string,
@@ -6383,13 +6354,7 @@ async function resolvePackChoice(
       owner,
     });
     applyPackChoiceResult(result, choice.choiceId);
-    let focusedRights = false;
-    if (result.kind === "pack-workspace") {
-      const resolved = result.chat.messages.find((message) =>
-        message.choice?.choiceId === choice.choiceId)?.choice;
-      if (resolved) focusedRights = focusPackRightsReview(resolved, result.chat);
-    }
-    if (!focusedRights) focusResolvedPackChoice(choice.choiceId);
+    focusResolvedPackChoice(choice.choiceId);
   } catch (error) {
     packChatNotice = error instanceof Error ? error.message : "The Pack choice could not be resolved.";
     failedPackChoiceIds.add(choice.choiceId);
@@ -6507,7 +6472,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   ));
   chatHistory.setAttribute("aria-live", streaming ? "off" : "polite");
   const nodes: HTMLElement[] = [];
-  nodes.push(...renderInlineBrowserOriginApprovals());
+  const originApprovals = renderInlineBrowserOriginApprovals();
   const snapshot = packChatWorkspaceSnapshot;
   const intake = !snapshot ? packIntakeState : null;
   const messages = snapshot
@@ -6575,6 +6540,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   } else {
     packChatActivityWidget = null;
   }
+  let originApprovalsAdded = false;
   for (const entry of messages) {
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
@@ -6650,6 +6616,13 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     }
     item.append(body);
     nodes.push(item);
+    if (entry.role === "user" && !originApprovalsAdded) {
+      nodes.push(...originApprovals);
+      originApprovalsAdded = true;
+    }
+  }
+  if (!originApprovalsAdded) {
+    nodes.push(...originApprovals);
   }
   if (packChatRequestActive || packIntakeRequestActive) {
     if (packChatStreamNode?.requestId === activeRequestId) {
@@ -6726,8 +6699,6 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
         ? `Replace the source for ${change.assetId} with originals from ${change.sourceLabel}.`
         : change.kind === "set-source-label"
           ? `Use ${change.sourceLabel} for the next icon files.`
-          : change.kind === "review-rights"
-            ? `Rights for ${change.assetId}: ${change.licenseText}; ${change.restrictions.join("; ")}; ${change.attribution}.`
           : change.kind === "acquire-browser-assets"
             ? `Acquire ${change.assets.length} reviewed page icon${change.assets.length === 1 ? "" : "s"} from ${change.sourceLabel}.`
             : change.kind === "acquire-browser-inventory"
@@ -6738,7 +6709,7 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
                 ? `Remove reference ${change.referenceId} from the Pack scope.`
               : change.kind === "capture-setup"
                 ? `Capture ${change.referenceId}, surface ${change.surfaceId}, profile ${change.profileId}. ${change.stateDescription}`
-                : `Capture rights: ${change.licenseText}; ${change.restrictions.join("; ")}; ${change.attribution}.`;
+                : "Open the current Pack state.";
     details.append(
       textElement("summary", "View proposed icon change"),
       textElement("p", detail, "chat-card-context"),

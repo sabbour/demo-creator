@@ -77,3 +77,4 @@ Thumbs.db
 .squad-workstream
 # Squad: local config (machine-specific, never commit)
 .squad/config.json
+test/fixtures/reference-browser/pack-ref-*/

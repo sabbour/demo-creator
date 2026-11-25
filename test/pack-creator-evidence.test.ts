@@ -40,7 +40,7 @@ test("rejects mismatched bytes, replaced receipts, and cancelled reads", async (
   await assert.rejects(store.read(receipt, controller.signal), /stopped/i);
 });
 
-test("requires valid bounded UTF-8 license text for reviewed evidence", () => {
+test("rejects license text that is not valid UTF-8", () => {
   const store = new PackCreatorEvidenceStore();
   assert.throws(
     () => store.register(makeReceipt(), {
@@ -49,12 +49,5 @@ test("requires valid bounded UTF-8 license text for reviewed evidence", () => {
       licenseBytes: Uint8Array.of(0xff),
     }),
     /valid UTF-8/i,
-  );
-  assert.throws(
-    () => store.register(makeReceipt(), {
-      bytes: new TextEncoder().encode("Selected evidence only."),
-      mimeType: "text/plain",
-    }),
-    /license text/i,
   );
 });

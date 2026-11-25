@@ -17,6 +17,9 @@ const jsonTextDescription = "JSON text. Demo Creator parses this text as JSON an
 // Providers compile response schemas and strict tool parameters into one grammar and reject large grammars.
 // Keep the response schema budget below 3500 because strict tool parameter schemas share the same limit.
 const grammarBudget = 3500;
+// Response plus tool grammar for one request: the largest live pass (pack-intake, 5207).
+// pack-icons-chat failed live at 6472 with "The compiled grammar is too large".
+export const requestGrammarBudget = 5207;
 
 function isRecord(value: unknown): value is JsonSchema {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -25,6 +28,15 @@ function isRecord(value: unknown): value is JsonSchema {
 export function grammarSize(node: unknown): number {
   return JSON.stringify(node, (key, value: unknown) =>
     key === "description" && typeof value === "string" ? undefined : value).length;
+}
+
+export function toolGrammarSize(tools: readonly { parameters?: unknown }[]): number {
+  return tools.reduce((total, tool) => total + grammarSize(tool.parameters ?? {}), 0);
+}
+
+/** The response grammar budget left after the request's tool parameter schemas. */
+export function responseGrammarBudget(tools: readonly { parameters?: unknown }[]): number {
+  return Math.max(0, Math.min(grammarBudget, requestGrammarBudget - toolGrammarSize(tools)));
 }
 
 interface CollapseSite {
@@ -47,11 +59,11 @@ class StrictSchemaConverter {
   constructor(private readonly root: JsonSchema) {}
 
   /** Moves the smallest sufficient subtrees into JSON text until the wire schema fits the grammar budget. */
-  fit(wire: JsonSchema): JsonSchema {
-    for (let size = grammarSize(wire); size > grammarBudget; size = grammarSize(wire)) {
+  fit(wire: JsonSchema, budget: number): JsonSchema {
+    for (let size = grammarSize(wire); size > budget; size = grammarSize(wire)) {
       const sites = this.collapseSites(wire);
       if (!sites.length) break;
-      const sufficient = sites.filter((site) => site.saving >= size - grammarBudget);
+      const sufficient = sites.filter((site) => site.saving >= size - budget);
       const site = sufficient.length
         ? sufficient.reduce((best, item) => item.saving < best.saving ? item : best)
         : sites.reduce((best, item) => item.saving > best.saving ? item : best);
@@ -221,24 +233,27 @@ class StrictSchemaConverter {
   }
 }
 
-const cache = new WeakMap<z.ZodType, StrictResponseSchema>();
+const cache = new WeakMap<z.ZodType, Map<number, StrictResponseSchema>>();
 
 /**
  * Converts an app response schema to the strict JSON Schema subset that model providers accept.
  * The wire schema omits app-side bounds, sends optional fields as nullable, and carries recursive
  * or open values as JSON text. `parse` reverses those changes, then runs the original schema.
+ * Pass `budget` from `responseGrammarBudget` so the response and the request's tools fit together.
  */
-export function strictResponseSchema(schema: z.ZodType): StrictResponseSchema {
-  const cached = cache.get(schema);
+export function strictResponseSchema(schema: z.ZodType, budget = grammarBudget): StrictResponseSchema {
+  const byBudget = cache.get(schema) ?? new Map<number, StrictResponseSchema>();
+  cache.set(schema, byBudget);
+  const cached = byBudget.get(budget);
   if (cached) return cached;
   const source = schema.toJSONSchema() as JsonSchema;
   const converter = new StrictSchemaConverter(source);
-  const wire = converter.fit(converter.convert(source));
+  const wire = converter.fit(converter.convert(source), budget);
   const strict: StrictResponseSchema = {
     _output: undefined,
     toJSONSchema: () => structuredClone(wire),
     parse: (value) => schema.parse(converter.decode(wire, value)),
   };
-  cache.set(schema, strict);
+  byBudget.set(budget, strict);
   return strict;
 }

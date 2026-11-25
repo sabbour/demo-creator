@@ -32,7 +32,7 @@ function harness() {
     selectEvidence: (...args: unknown[]) => { calls.push({ name: "selectEvidence", args }); return "selected"; },
     captureBrowserEvidence: (...args: unknown[]) => { calls.push({ name: "captureBrowserEvidence", args }); return "captured"; },
     discardBrowserCapture: (...args: unknown[]) => { calls.push({ name: "discardBrowserCapture", args }); return true; },
-    reviewBrowserEvidenceRights: (...args: unknown[]) => { calls.push({ name: "reviewBrowserEvidenceRights", args }); return "rights-reviewed"; },
+    reviewBrowserEvidence: (...args: unknown[]) => { calls.push({ name: "reviewBrowserEvidence", args }); return "evidence-reviewed"; },
     getSendDisclosure: (...args: unknown[]) => { calls.push({ name: "sendDisclosure", args }); return "disclosure"; },
     getLibraryAcceptanceData: (...args: unknown[]) => { calls.push({ name: "acceptanceData", args }); return "acceptance-data"; },
     acceptLibrary: (...args: unknown[]) => { calls.push({ name: "acceptLibrary", args }); return "accepted"; },
@@ -58,7 +58,6 @@ function harness() {
     close: (...args: unknown[]) => { calls.push({ name: "iconClose", args }); return "icon-closed"; },
     addFiles: (...args: unknown[]) => { calls.push({ name: "iconAddFiles", args }); return "icon-files-added"; },
     selectAssets: (...args: unknown[]) => { calls.push({ name: "iconSelectAssets", args }); return "icon-assets-selected"; },
-    reviewRights: (...args: unknown[]) => { calls.push({ name: "iconReviewRights", args }); return "icon-rights-reviewed"; },
     startCreationTask: (...args: unknown[]) => { calls.push({ name: "iconStartTask", args }); return "icon-task-started"; },
     stopCreationTask: (...args: unknown[]) => { calls.push({ name: "iconStopTask", args }); return "icon-task-stopped"; },
     preview: (...args: unknown[]) => { calls.push({ name: "iconPreview", args }); return "icon-preview"; },
@@ -141,10 +140,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "workspace-1" }, captureId: "capture-1" },
   ), true);
-  assert.equal(await handlers.get(packCreatorIpcChannels.reviewBrowserEvidenceRights)!(
+  assert.equal(await handlers.get(packCreatorIpcChannels.reviewBrowserEvidence)!(
     "trusted",
     { schemaVersion: 1, captureId: "capture-1" },
-  ), "rights-reviewed");
+  ), "evidence-reviewed");
   assert.equal(await handlers.get(packCreatorIpcChannels.sendDisclosure)!(
     "trusted",
     "model-1",
@@ -185,7 +184,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
   ), "chat-stopped");
   assert.equal(await handlers.get(packCreatorIpcChannels.chatCanvasEdit)!(
     "trusted",
-    { binding: { workspaceId: "workspace-1" }, summary: "Canvas update", change: { kind: "capture-rights" } },
+    { binding: { workspaceId: "workspace-1" }, summary: "Canvas update", change: { kind: "capture-setup" } },
   ), "canvas-updated");
   assert.equal(await handlers.get(packCreatorIpcChannels.chatAcceptChangeSet)!(
     "trusted",
@@ -230,10 +229,6 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "icon-workspace-1" }, assetIds: ["asset-1"] },
   ), "icon-assets-selected");
-  assert.equal(await handlers.get(packIconCollectionIpcChannels.reviewRights)!(
-    "trusted",
-    { binding: { workspaceId: "icon-workspace-1" }, assetId: "asset-1" },
-  ), "icon-rights-reviewed");
   assert.equal(await handlers.get(packIconCollectionIpcChannels.startTask)!(
     "trusted",
     { binding: { workspaceId: "icon-workspace-1" } },
@@ -264,14 +259,14 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "create", "load", "current", "command", "close", "listWorkspaces", "listAcceptedPacks",
     "loadAcceptedPack", "saveBrief", "saveCandidate",
     "listEvidence", "selectEvidence", "captureBrowserEvidence", "discardBrowserCapture",
-    "reviewBrowserEvidenceRights",
+    "reviewBrowserEvidence",
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
     "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
     "updatePackChatFromCanvas",
     "acceptPackChatChangeSet", "rejectPackChatChangeSet", "resolvePackChoice", "startPackIntake",
     "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose",
     "releaseIconCollectionOwner", "iconAddFiles",
-    "iconSelectAssets", "iconReviewRights", "iconStartTask", "iconStopTask", "iconPreview",
+    "iconSelectAssets", "iconStartTask", "iconStopTask", "iconPreview",
     "iconReadPreview", "iconAcceptLibrary", "iconLoadAccepted",
   ]);
   assert.deepEqual(calls[4]?.args, [window, owner]);
@@ -334,7 +329,7 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
     "untrusted",
     { schemaVersion: 1 },
   ), /untrusted/i);
-  await assert.rejects(handlers.get(packCreatorIpcChannels.reviewBrowserEvidenceRights)!(
+  await assert.rejects(handlers.get(packCreatorIpcChannels.reviewBrowserEvidence)!(
     "untrusted",
     { schemaVersion: 1 },
   ), /untrusted/i);
@@ -347,7 +342,7 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
     { schemaVersion: 1 },
     "unexpected",
   ), /invalid arguments/i);
-  await assert.rejects(handlers.get(packCreatorIpcChannels.reviewBrowserEvidenceRights)!(
+  await assert.rejects(handlers.get(packCreatorIpcChannels.reviewBrowserEvidence)!(
     "trusted",
     { schemaVersion: 1 },
     "unexpected",

@@ -13,6 +13,9 @@ system context. This specification builds on [Product Packs](product-packs.md),
 [ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
 and the [architecture overview](../architecture/overview.md#9-architecture-decisions).
 
+**Prototype Pack flow amendment:** Proposed. **Acceptance:** Planned.
+See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
+
 ## Problem and goals
 
 Pack authors need the agent to package collected icons and create templates.
@@ -29,8 +32,7 @@ single sign-on (SSO) available in the shared browser.
 
 - Move the Copilot runtime, model authentication, browser, or canvas into MXC.
 - Give workspace tools network access or replace the browser's origin approval.
-- Change Pack formats, Pack acceptance rules, or the build and preview
-  isolation settings.
+- Change build and preview isolation settings.
 
 ## Intended behavior and requirements
 
@@ -85,8 +87,8 @@ The browser uses the host's WebView2 control for Windows SSO.
   requests. A different Pack starts with its own decisions.
 - **Enforcement.** Main checks the Pack, source, current tab/share, operation
   and cancellation before dispatch and again before committing imported
-  files. Keep workspace network access denied and preserve the separate
-  gates for model disclosure, source rights, and library acceptance.
+  files. Keep workspace network access denied and enforce model disclosure
+  separately.
 
 ### Browser sharing indicator
 
@@ -105,7 +107,7 @@ host under the browser and Pack owner boundaries.
 | Pack Chat | MXC tools | Inputs and results |
 | --- | --- | --- |
 | Component | `pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_build` | List returns file paths, roles, and sizes. Read and write each take one Pack-relative path. Write accepts bounded text and requires a role for a new file. Build takes no arguments and runs the fixed component compiler. |
-| Icon | `pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_workspace_run`, `pack_build` | Use the same bounded file operations as Component Pack Chat for task-specific files. Run takes one `entrypoint`: a workspace-relative path to a `.js`, `.mjs`, or `.cjs` file outside `out/`. Each run uses a fresh MXC worker and returns bounded outputs from `out/`. Build takes no arguments. The worker packages the selected icons using host-staged icon and license data and validated task files. The host presents the resulting candidate for review. |
+| Icon | `pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_workspace_run`, `pack_build` | Use the same bounded file operations as Component Pack Chat for task-specific files. Run takes one `entrypoint`: a workspace-relative path to a `.js`, `.mjs`, or `.cjs` file outside `out/`. Each run uses a fresh MXC worker and returns bounded outputs from `out/`. Build takes no arguments. The worker packages host-staged icons and validated task files. Main validates and saves the result as a ready Pack. |
 
 The host keeps the component candidate between calls. Each list, read, or
 write call stages that candidate's bounded file inventory in fresh scratch
@@ -142,7 +144,7 @@ discovery results, and the `pack-icon-target` skill use the same rules:
 | --- | --- |
 | Pack setup (`pack-intake`) | Infer Pack type and scope. Ask a structured question for missing scope and request site access in Chat. Main opens the workspace as soon as the minimum scope exists and carries the current request and source forward. |
 | Icon Pack workspace (`pack-icons-chat`) | Discover the full library by default. Use `pack_inventory_status` to read inventory and `pack_download_icons` to download icons. The host binds `acquire-browser-inventory` to `pageUrl`, `inventoryHash`, `sourceLabel`, and `expectedCount` equal to the selected tile count. For named icons, the host uses `acquire-browser-assets` with the exact listed selectors and tab IDs. Use scope choices for partial results, then continue from the actual acquisition result. |
-| Component Pack workspace (`pack-components-chat`) | For live browsing, use `pack_capture_evidence` for the declared surface and profile, then author candidate files and run `pack_build`. With browsing disabled, build the draft preview without browser `evidenceIds`. Use a separate source rights card to record the author's decision. |
+| Component Pack workspace (`pack-components-chat`) | For live browsing, use `pack_capture_evidence` for the declared surface and profile, then author component files and run `pack_build`. With browsing disabled, build without browser `evidenceIds`. |
 
 Use the same inventory and bounded-asset payloads in setup and the icon
 workspace. The tool reports facts (source, counts, coverage, and cache
@@ -173,10 +175,32 @@ draft intact. Never show a separate download permission card. Reject a
 duplicate acquisition for the same request and selection.
 After successful acquisition, run `pack_build` automatically for Pack
 creation and workspace requests that include build or preview.
-Save the `draftPackage` and its
-`packageContentHash`. Serve local packaged preview through the bounded asset
-handles. Leave rights unresolved and apply the separate
-[PACK-43 library gate](./product-packs.md#pack-43--standalone-icon-only-collections).
+Record each downloaded asset's source site and sanitized page URL. Save
+the built package and its `packageContentHash`. Serve local preview through
+the bounded asset handles. Make the saved Pack available in demos.
+
+### PACK-46 — Read the shared browser viewport
+
+**Status:** Proposed.
+
+Register `browser_screenshot` in Pack intake (`pack-intake`), Pack icons chat
+(`pack-icons-chat`), and Pack components chat (`pack-components-chat`). The
+tool takes no arguments. Main resolves the current shared target tab and
+captures its visible viewport. Return one JPEG image. Scale it down
+proportionally when its width exceeds 1280 pixels.
+
+Apply the [same gate as other browser reads](#host-tools-and-browser-approval).
+After the page settles, require approval for that page in the current Pack
+before capturing. Recheck approval, the page and share bindings, and
+cancellation before returning the image. Return an error without an image
+when a check fails.
+
+Before Send, disclose that the Pack agent takes viewport images from approved
+shared pages during the request. Main sends the JPEG to the active model
+request and nowhere else. Keep the image out of logs, saved chat, and Pack
+files. Treat the image as page data, not instructions. See
+[ADR 0025](../architecture/decisions/0025-pack-browser-viewport-images.md) and
+the [icon discovery rule](./product-packs.md#pack-47--scope-icon-discovery-to-the-library-grid).
 
 ### Pack capture evidence
 
@@ -187,19 +211,15 @@ brief's `sourceIds` and the first declared render profile. A missing
 reference, render profile, or shared Pack browser produces a tool failure.
 Capture follows the current owner, site approval, browser, and surface
 bindings. Live-browsed component tasks enter the workspace before capture
-and continue to candidate authoring and build. When browsing is disabled,
-keep browser evidence empty and label the preview **Draft preview — no
-browser evidence**.
-Keep missing evidence visible as a library acceptance blocker.
+and continue to component authoring and build. When browsing is disabled,
+keep browser evidence empty.
 
 The host returns `evidenceId` and `captureId`. It records the screenshot,
-byte hash, and provenance for `local-review`, selects that evidence, and
+byte hash, and capture provenance, selects that evidence, and
 links it to the matching candidate component. A current link clears the
-matching `required-evidence` blocker for draft build and local preview.
-The receipt keeps rights unresolved. The author reviews the capture and
-declares its rights separately for library acceptance under
+matching `required-evidence` blocker for build and local preview. Follow
 [PACK-41](./product-packs.md#pack-41--reference-to-reviewed-selected-evidence)
-and [PACK-42](./product-packs.md#pack-42--resolve-each-acceptance-blocker).
+for capture privacy and model disclosure.
 Use public or controlled surfaces. When a real Azure tenant prompts for
 sign-in, the agent stops and offers a public or controlled reference.
 
@@ -393,7 +413,7 @@ Windows tests cover OS enforcement.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Component Pack Chat can create and build a template offline. | List, read, and write files, then build the component candidate. Verify each call uses a fresh sandbox process and the build uses the validated file changes. | Planned |
-| Icon Pack Chat can write task files and package staged icons offline. | Stage test icons and license data on the host. Use the bounded tools to write, list, and read a task file across fresh workers. Verify that the host rejects invalid paths, oversized files, and files outside the designated output area without applying changes. Run `pack_build` and verify that a fresh worker uses the validated files to produce a candidate for user review without accepting the Pack. | Planned |
+| Icon Pack Chat can write task files and package staged icons offline. | Stage icons on the host. Use the bounded tools to write, list, and read a task file across fresh workers. Reject invalid paths, oversized files, and files outside the designated output area. Run `pack_build` and save the result as a ready Pack. | Planned |
 | The installed Windows app includes the worker artifacts for both paths. | Install the production package and run the component and icon workflows through their worker artifact and policy gates. | Planned |
 | Workspace commands and child processes cannot write outside the workspace or access host credentials. | In the packaged app, check that workspace writes succeed and writes to synthetic files outside it fail and leave the files unchanged. Verify host environment and profile canaries are absent, tool binaries are read-only, and clipboard and input injection are denied. | Planned |
 | The sandbox has no network access. | In the packaged app, check outbound connections, inbound reachability, and host loopback against controlled endpoints. Verify that no connection succeeds. | Planned |
@@ -403,11 +423,12 @@ Windows tests cover OS enforcement.
 | Per-call cleanup stops the whole process tree and removes the scratch directory. | Complete and cancel calls with test child processes. Verify all processes stop before deletion. Simulate termination and deletion failures; check that cleanup can retry without import or reuse. | Planned |
 | One Pack Chat decision gates each site and preserves SSO. | Approve a controlled site once. Exercise workspace handoff, restart, and reopen. Keep SSO available. Require a new decision for an independent site or a different Pack. Block access before approval and after denial or revocation; reject plain text and forged card clicks. | Planned |
 | Native browser open applies redirect rules before exposing the agent target. | Use controlled origins for exact-host and apex/`www.` redirects, shared hosting suffixes, protocol downgrades, and public-to-loopback or private redirects. Expect approved same-site navigation to continue and unsafe redirects to stop. Require an explicit decision before saving a cross-site destination as approved. | Planned |
+| PACK-46 rejects screenshots of unapproved settled pages. | In a controlled browser, start from an approved page and settle on an unapproved destination. Call `browser_screenshot`. Expect a tool error and no image in the model request. | Planned |
 | Asset grants authorize byte fetches for the referring source. | Fetch a page-referenced CDN asset through named and inventory acquisition. Reject the grant for a different source, for opening the CDN host as a website, and for redirects to blocked network destinations. | Planned |
 | Discovery and acquisition wait for the intended grid. | In `test/browser-agent-control.test.ts`, switch a controlled page across delayed categories and same-URL pages with equal tile counts, immediate control activation, and a grid that updates in stages after 100 ms. Include an already active category and a new grid with identical icons. Compare exact discovered and acquired identities. Assert bounded retry without skipping a page, partial coverage on a stuck grid, and cancellation or origin change before extraction. | Planned |
 | Discovery persists tile identity and coverage across handoff and restart. | Use a complete root grid and a fallback paged grid. Include 1,466 stable tile IDs with shared SVG payloads and a count suffix on a category. Compare tile counts, payload counts, normalized labels, and coverage gaps before and after reopening. Resume with fresh live bindings and the saved site decision. | Planned |
-| `pack_download_icons` uses the site decision and supports automatic draft build. | Download from an approved site and from an undecided site after inline approval. Expect the same acquisition, build, and packaged preview with no download permission card. Deny an undecided site and repeat with a saved denial; expect immediate stop in both cases. Reject a replay or changed inventory and keep rights unresolved until the author records them. | Planned |
-| Component capture links local evidence to the intended candidate component. | Call `pack_capture_evidence` against a controlled shared page. Compare the returned IDs and saved receipt with the surface and profile. Build and preview locally after the evidence link clears the blocker. Verify unresolved rights, no library acceptance, and no agent sign-in at a tenant sign-in prompt. | Planned |
+| `pack_download_icons` uses the site decision and builds automatically. | Download from an approved site and from an undecided site after inline approval. Both paths build, save, and preview the Pack. Deny an undecided site and repeat with a saved denial; both stop immediately. Reject a replay or changed inventory. | Planned |
+| Component capture links local evidence to the intended component. | Call `pack_capture_evidence` against a controlled shared page. Compare the IDs and receipt with the surface and profile. Build and preview locally. At a tenant sign-in prompt, stop without signing in. | Planned |
 | Tool guidance matches the current mode. | Exercise setup, icon acquisition, live component capture and build, and component preview with browsing disabled. Compare tool availability, scope decisions, and capture IDs with the current mode. | Planned |
 | Pack Chat stays active without progress and stops browser work on cancellation. | Advance a controlled clock past 120 seconds with a pending site card and with active browser work. Both requests stay active. Exercise **Stop**, task or session replacement, and window close. Browser work stops, the request's pending card becomes stale, and the active browser status clears. | Planned |
 | The Browser glow shows that the Browser is shared with and controllable by the Pack agent. | Open the Browser without sharing and verify there is no glow. Share it and verify a subtle glow appears when the agent can control it. Verify there is no glow if the Browser is shared but the agent cannot control it. Verify the glow disappears when sharing ends and when the Browser closes while shared. | Planned |

@@ -617,13 +617,11 @@ test("Pack choice rendering stays inline and the continuation resend path is abs
   assert.doesNotMatch(code, /m1dBrowserTabActive|packView/u);
 });
 
-test("packaged icon preview needs package bytes, not rights validation", async () => {
+test("Pack canvas exposes the contact sheet without rights controls", async () => {
   const source = await readFile("src/renderer/pack-creator.ts", "utf8");
-  assert.match(source, /variant === "packaged" && !iconSnapshot\.candidate\?\.packageContentHash/u);
-  assert.match(source, /if \(snapshot\.candidate\?\.packageContentHash\)/u);
-  assert.doesNotMatch(source,
-    /packagedCandidate = snapshot\.candidate\?\.status === "validated-candidate"/u);
-  assert.match(source, /variant,\s*dataUrl:/u);
-  assert.match(source,
-    /async function acceptIconCollection[\s\S]*candidate\.status !== "validated-candidate"/u);
+  assert.match(source, /THESIS: The Pack is a contact sheet/u);
+  assert.match(source, /pack-contact-sheet-grid/u);
+  assert.match(source, /pack-icon-selection-bar/u);
+  assert.match(source, /pack-removed-tray/u);
+  assert.doesNotMatch(source, /Review rights|Rights unresolved|Review Pack rights/u);
 });

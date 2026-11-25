@@ -1,23 +1,20 @@
 ---
 name: pack-icon-target
-description: Procedure for inspecting an icon website and proposing bounded icon acquisition.
+description: Procedure for inspecting an icon website and acquiring its icon library.
 ---
 
-Inspect the named icon target before asking for facts shown on the page.
-Use browser_snapshot to identify the collection, source label, version, intended contents, and visible total.
-Use browser_icon_candidates for up to 32 specific visible icons. Propose acquire-browser-assets with exact selectors and each returned tabId.
-Use browser_discover_icon_inventory for the full icon library by default. Use the full library for URL targets, rather than the previous “full library only when” subset rule.
-For a library split across category controls, inspect each category only when the root grid does not already expose the source total. Pass categorySelector for the category controls and combine all categories into one discovery when the author asks for the whole library.
-Do not stop after one category when the root grid is incomplete. Inspect every category in the disclosed full-library scope.
-For lazy or paged libraries, pass containerSelector, categorySelector, expectedTotal, scrollToLoad, and nextPageSelector when supported by the page.
-Use the inventory identity from the tool. For inline SVGs without a source ID, the tool derives an identity from the observed page URL, category and section path, display name, position, and SVG content hash. This evidence traces the icon to the source.
-Use the unique Pack names from the tool. The tool adds a category or number when names collide and preserves the original display name. It preserves separate tiles even when their SVG markup is identical and reports unique content separately.
-Compare the deduplicated count with the source total. Report the duplicate count and any exact count gap. Compare the observed category counts with the source category counts and name the categories that differ. If the source gives no category totals, report the observed counts without assigning the gap to a category.
-Inspect missing categories, pages, and lazy-loaded items. Retry discovery with the observed scope and loading controls. Keep the source total unchanged and include all categories in the inventory for acquisition.
-When Pack workspace tools are available, write task-specific code to inspect or compare discovery evidence already in the workspace. Do not download originals or bypass browser approvals.
-If a gap remains, state that the inventory is partial and propose acquisition of the icons found. Do not ask for a new source or export because icons share names or lack source IDs. Do not claim completeness from a matching count alone.
-Call `pack_download_icons` after discovery. The host reuses the Pack's site approval, or shows the one inline “Allow for this Pack” card. Set `changeSet: null` in the final JSON.
-Keep the tabId and page URL in the working inspection. The proposal's pageUrl identifies the source tab.
-These tools do not download bytes. The host acquires the full library after the single site approval.
-Never replace `pack_download_icons` with a model-authored `changeSet`. Never ask the author to type “Approved.”
-After acquisition, run `pack_build` so the packaged preview is ready in the same turn.
+Inspect the target before asking for page facts. Use `browser_snapshot` to find the collection, source label, version, visible total, categories, and repeated graphics.
+
+## SVG icon sites
+
+Recognize an SVG site from a grid of repeated graphics or candidates with `kind: "svg"`. Discovery supports visible inline `<svg>` and `<img>` elements, including `<img src="*.svg">` and inline SVG `<use>` references. It does not collect CSS backgrounds or a bare sprite `<use>` outside an SVG. Raster `<img>` sources are supported.
+
+For each category scope, call `browser_discover_icon_inventory` once with the grid, category, loading, and pagination controls. Pass `expectedTotal` when shown. Never repeat discovery for the same category scope. If discovery returns a nonempty inventory, continue with that inventory.
+
+Use the host's source evidence and unique Pack names. Report duplicates, category counts, the source total, and exact gaps.
+
+The host acquires original SVG markup for inline SVG and downloads original SVG files for SVG image sources. Never replace an available SVG with a screenshot or raster. The host reuses the Pack's site approval or shows one inline “Allow for this Pack” card.
+
+Call `pack_download_icons` exactly once with the `inventoryHash`. When intake returns `download_queued`, do not call any more tools. Return your final answer now with `changeSet: null`; the host downloads, builds, and opens the preview after it. Icon Pack workspace chat returns `downloaded_and_built` after acquisition and build, and must then return its final answer without more tools.
+
+Do not create an acquisition choice card, ask the author to type “Approved,” call `pack_build`, or poll for download progress. Use the full library by default for an icon library URL.

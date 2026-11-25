@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { assertMediaFile, readMedia, transformSafeSvgIds } from "../src/main/safe-media.js";
+import { assertMediaFile, readMedia, renderSafeSvg, transformSafeSvgIds } from "../src/main/safe-media.js";
+import { rasterDimensions } from "../src/main/raster-image.js";
 import { makeTestDirectory } from "./helpers.js";
 
 test("accepted image and video formats match the full extension and signature matrix", async () => {
@@ -80,6 +81,14 @@ test("SVG preview rasterizes inert content and rejects active or external conten
   }
 });
 
+test("SVG preview renders at least twice the displayed size", () => {
+  const source = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12"/></svg>',
+  );
+  const dimensions = rasterDimensions(renderSafeSvg(source, 24, 1));
+  assert.ok(dimensions.width >= 48, `expected a crisp PNG width, received ${dimensions.width}`);
+});
+
 test("SVG ID transformation prefixes declarations and local references deterministically", () => {
   const source = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tone"/></defs><path fill="url(#tone)"/></svg>',
@@ -93,6 +102,21 @@ test("SVG ID transformation prefixes declarations and local references determini
     Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><path fill="url(#missing)"/></svg>'),
     "icon-one",
   ), /unknown ID/u);
+});
+
+test("SVG ID transformation accepts numeric-leading IDs from real icon assets", () => {
+  const source = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18">' +
+    '<defs><radialGradient id="548fd318-b3ed-4f2d-8adb-48f6e9685bcf">' +
+    '<stop offset="0" stop-color="#fff"/></radialGradient></defs>' +
+    '<rect width="2.89" height=".34" fill="url(#548fd318-b3ed-4f2d-8adb-48f6e9685bcf)"/>' +
+    '<rect width="2.89" height=".34" fill="#fff"/></svg>',
+  );
+  const transformed = transformSafeSvgIds(source, "icon-one").toString("utf8");
+  assert.match(transformed, /width="18"/u);
+  assert.match(transformed, /width="2\.89"/u);
+  assert.match(transformed, /id="icon-one-548fd318-b3ed-4f2d-8adb-48f6e9685bcf"/u);
+  assert.match(transformed, /url\(#icon-one-548fd318-b3ed-4f2d-8adb-48f6e9685bcf\)/u);
 });
 
 test("source media symbolic links are rejected", async (context) => {

@@ -16,7 +16,7 @@ export const packCreatorIpcChannels = {
   selectEvidence: "pack-creator:select-evidence",
   captureBrowserEvidence: "pack-creator:capture-browser-evidence",
   discardBrowserCapture: "pack-creator:discard-browser-capture",
-  reviewBrowserEvidenceRights: "pack-creator:review-browser-evidence-rights",
+  reviewBrowserEvidence: "pack-creator:review-browser-evidence",
   sendDisclosure: "pack-creator:send-disclosure",
   acceptanceData: "pack-creator:acceptance-data",
   acceptLibrary: "pack-creator:accept-library",

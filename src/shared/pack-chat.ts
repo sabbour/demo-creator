@@ -115,21 +115,13 @@ export const packChatResponseSchemaV1 = z.strictObject({
     z.strictObject({ summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."), brief: packBriefSchemaV1 }),
     z.strictObject({
       summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."),
-      change: z.discriminatedUnion("kind", [
-        z.strictObject({
-          kind: z.literal("capture-setup"),
-          referenceId: packIdSchema,
-          surfaceId: packIdSchema,
-          profileId: packIdSchema,
-          stateDescription: packTextSchema,
-        }),
-        z.strictObject({
-          kind: z.literal("capture-rights"),
-          licenseText: z.string().trim().min(1).max(1024 * 1024),
-          restrictions: z.array(packTextSchema).min(1).max(32),
-          attribution: packTextSchema,
-        }),
-      ]),
+      change: z.strictObject({
+        kind: z.literal("capture-setup"),
+        referenceId: packIdSchema,
+        surfaceId: packIdSchema,
+        profileId: packIdSchema,
+        stateDescription: packTextSchema,
+      }),
     }),
   ]).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   choice: packChoiceSpecSchemaV1.nullable().optional(),
@@ -160,7 +152,7 @@ const packIconAcquisitionChangeSchemaV2 = z.discriminatedUnion("kind", [
 ]);
 export { packIconAcquisitionChangeSchemaV2 };
 
-export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
+const packIconChatActiveChangeSchemaV2 = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("update-brief"),
     version: packVersionSchema,
@@ -183,14 +175,10 @@ export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
     kind: z.literal("set-source-label"),
     sourceLabel: z.string().trim().min(1).max(2048),
   }),
-  z.strictObject({
-    kind: z.literal("review-rights"),
-    assetId: packIdSchema,
-    licenseText: z.string().trim().min(1).max(1024 * 1024),
-    restrictions: z.array(packTextSchema).min(1).max(32),
-    attribution: packTextSchema,
-  }),
   ...packIconAcquisitionChangeSchemaV2.options,
+]);
+export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
+  ...packIconChatActiveChangeSchemaV2.options,
 ]);
 export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
 
@@ -199,7 +187,7 @@ export const packIconChatResponseSchemaV2 = z.strictObject({
     .describe("Real user-facing text. Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   changeSet: z.strictObject({
     summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."),
-    change: packIconChatChangeSchemaV2,
+    change: packIconChatActiveChangeSchemaV2,
   }).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
@@ -260,12 +248,6 @@ export const packChatWorkspaceChangeSchemaV1 = z.discriminatedUnion("kind", [
     profileId: packIdSchema,
     stateDescription: packTextSchema,
   }),
-  z.strictObject({
-    kind: z.literal("capture-rights"),
-    licenseText: z.string().trim().min(1).max(1024 * 1024),
-    restrictions: z.array(packTextSchema).min(1).max(32),
-    attribution: packTextSchema,
-  }),
 ]);
 export type PackChatWorkspaceChangeV1 = z.infer<typeof packChatWorkspaceChangeSchemaV1>;
 
@@ -309,6 +291,42 @@ export const packChatStateSchemaV1 = z.strictObject({
   changeSets: z.array(packChatChangeSetSchema).max(50),
 });
 export type PackChatStateV1 = z.infer<typeof packChatStateSchemaV1>;
+
+const storedPackChoiceCardSchemaV1 = packChoiceCardSchemaV1.omit({ contentHash: true }).extend({
+  contentHash: packHashSchema.optional(),
+});
+const storedPackChatMessageSchemaV1 = packChatMessageSchemaV1
+  .omit({ choice: true })
+  .extend({ choice: storedPackChoiceCardSchemaV1.optional() });
+const storedPackChatStateSchemaV1 = packChatStateSchemaV1.extend({
+  messages: z.array(storedPackChatMessageSchemaV1).max(200),
+});
+
+export function parseStoredPackChoiceCardV1(value: unknown): PackChoiceCardV1 {
+  const stored = storedPackChoiceCardSchemaV1.parse(value);
+  return packChoiceCardSchemaV1.parse({
+    ...stored,
+    contentHash: stored.contentHash ?? "0".repeat(64),
+    ...(stored.contentHash ? {} : {
+      status: "stale" as const,
+      staleReason: "This choice is out of date. Retry in Chat.",
+    }),
+  });
+}
+
+export function parseStoredPackChatStateV1(value: unknown): PackChatStateV1 {
+  const stored = storedPackChatStateSchemaV1.parse(value);
+  return packChatStateSchemaV1.parse({
+    ...stored,
+    messages: stored.messages.map((message) => {
+      if (!message.choice) return message;
+      return {
+        ...message,
+        choice: parseStoredPackChoiceCardV1(message.choice),
+      };
+    }),
+  });
+}
 
 export const packChatSendRequestSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,

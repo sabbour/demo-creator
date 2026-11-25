@@ -575,12 +575,22 @@ export class ReferenceBrowserController {
     return session.host.currentUri?.() ?? null;
   }
 
+  ownedControlTargetNavigationPending(
+    window: ReferenceBrowserWindow,
+    selectedBrowserId = this.windows.get(window.id),
+  ): boolean {
+    const session = selectedBrowserId ? this.sessions.get(selectedBrowserId) : undefined;
+    return Boolean(session && !session.closed && session.window === window &&
+      session.host?.state().navigationPending);
+  }
+
   /** Returns a manually controlled owned project browser to app control before sharing. */
   async returnControlForAgent(
     window: ReferenceBrowserWindow,
     browserId: string,
     timeoutMs = operationDeadlineMs,
     isCurrent: () => boolean = () => true,
+    approvedOrigin?: string,
   ): Promise<void> {
     const deadline = performance.now() + timeoutMs;
     const ensureUsableOrClose = async (session: BrowserSession): Promise<void> => {
@@ -605,12 +615,20 @@ export class ReferenceBrowserController {
         throw new Error("The browser open request is no longer current.");
       }
       const session = this.requireSession(window, browserId);
+      if (approvedOrigin !== undefined) {
+        const native = session.host?.state();
+        const settled = native?.loaded && !native.navigationPending;
+        if ((settled || session.controlState === "agent") &&
+            (!settled || !matchesApprovedHandoffOrigin(session.host, approvedOrigin))) {
+          throw new Error("The browser left the approved site before sharing.");
+        }
+      }
       if (session.controlState === "agent") return;
       if (session.controlState !== "manual" ||
           (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
       try {
         const state = session.projectReference || session.referenceFreePage
-          ? await this.returnProject(session, session.controlEpoch, true, deadline)
+          ? await this.returnProject(session, session.controlEpoch, true, deadline, approvedOrigin)
           : await this.giveControlBack(window, browserId, session.controlEpoch);
         if (state.controlState === "agent") return;
         throw new Error("The browser could not return control to the app before sharing.");
@@ -2980,6 +2998,7 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number,
     retryOnNavigation = false,
     deadline = performance.now() + operationDeadlineMs,
+    approvedOrigin?: string,
   ): Promise<ReferenceBrowserState> {
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
@@ -3023,6 +3042,9 @@ export class ReferenceBrowserController {
         if (retryOnNavigation) throw new NavigationChangedDuringHandoffError();
         throw new Error("The current page is unavailable.");
       }
+      if (!matchesApprovedHandoffOrigin(host, approvedOrigin)) {
+        throw new NavigationChangedDuringHandoffError();
+      }
       capture = await handoffWait(deadline, () => {
         const pending = this.captureToResult(
           session, host.captureLocal(), generation, epoch, overlayEpoch, false, true
@@ -3051,6 +3073,9 @@ export class ReferenceBrowserController {
         throw new Error("The current page changed during handoff.");
       }
       if (performance.now() >= deadline) throw new DeadlineError("The browser handoff timed out.");
+      if (!matchesApprovedHandoffOrigin(host, approvedOrigin)) {
+        throw new NavigationChangedDuringHandoffError();
+      }
       session.controlState = "agent";
       this.emitState(session);
       return this.toState(session);
@@ -4459,3 +4484,9 @@ class FixtureDriverUnavailableError extends Error {}
 class OverlayTransitionSupersededError extends Error {}
 class CaptureCancelledError extends Error {}
 class NavigationChangedDuringHandoffError extends Error {}
+
+function matchesApprovedHandoffOrigin(host: NativeWebView | null, approvedOrigin?: string): boolean {
+  if (approvedOrigin === undefined) return true;
+  const url = URL.parse(host?.currentUri?.() ?? "");
+  return (url?.protocol === "http:" || url?.protocol === "https:") && url.origin === approvedOrigin;
+}

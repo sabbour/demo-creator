@@ -155,6 +155,11 @@ class MockElement {
     }
   }
 
+  prepend(...elements: MockElement[]): void {
+    const first = this.children[0] ?? null;
+    for (const element of [...elements].reverse()) this.insertBefore(element, first);
+  }
+
   insertBefore(element: MockElement, reference: MockElement | null): void {
     this.append(element);
     if (!reference) return;
@@ -402,6 +407,12 @@ before(async () => {
             if (typeof props.title === "string") control.setAttribute("title", props.title);
             return new MockFluentButtonHost(activeDocument, control);
           },
+          fluentIcon(name: string, className = "") {
+            const icon = activeDocument.createElement("span");
+            icon.className = className;
+            icon.dataset.icon = name;
+            return icon;
+          },
         };
       }
       if (specifier === "./pack-preview.js") {
@@ -445,7 +456,7 @@ function createMounted(options: {
   selectPackEvidence?: PackCreatorOptions["api"]["selectPackEvidence"];
   capturePackBrowserEvidence?: PackCreatorOptions["api"]["capturePackBrowserEvidence"];
   discardPackBrowserCapture?: PackCreatorOptions["api"]["discardPackBrowserCapture"];
-  reviewPackBrowserEvidenceRights?: PackCreatorOptions["api"]["reviewPackBrowserEvidenceRights"];
+  reviewPackBrowserEvidence?: PackCreatorOptions["api"]["reviewPackBrowserEvidence"];
   closePackWorkspace?: PackCreatorOptions["api"]["closePackWorkspace"];
   packOwner?: PackCreatorOptions["api"]["packWorkspace"]["owner"];
   getPackSendDisclosure?: PackCreatorOptions["api"]["getPackSendDisclosure"];
@@ -467,8 +478,6 @@ function createMounted(options: {
   previewPackIcon?: PackCreatorOptions["api"]["previewPackIcon"];
   readPackIconPreview?: PackCreatorOptions["api"]["readPackIconPreview"];
   acceptPackIconCollection?: PackCreatorOptions["api"]["acceptPackIconCollection"];
-  reviewPackIconRights?: PackCreatorOptions["api"]["reviewPackIconRights"];
-  reviewPackIconRightsGroup?: PackCreatorOptions["api"]["reviewPackIconRightsGroup"];
   selectPackIconAssets?: PackCreatorOptions["api"]["selectPackIconAssets"];
   startPackIconCreationTask?: PackCreatorOptions["api"]["startPackIconCreationTask"];
   getPackChatState?: PackCreatorOptions["getPackChatState"];
@@ -505,12 +514,6 @@ function createMounted(options: {
     }),
     selectPackIconAssets: options.selectPackIconAssets ?? (async () => {
       throw new Error("No icon selection is configured for this test.");
-    }),
-    reviewPackIconRights: options.reviewPackIconRights ?? (async () => {
-      throw new Error("No icon rights review is configured for this test.");
-    }),
-    reviewPackIconRightsGroup: options.reviewPackIconRightsGroup ?? (async () => {
-      throw new Error("No group icon rights review is configured for this test.");
     }),
     discoverPackIconBrowserInventory: async () => {
       throw new Error("No browser icon discovery is configured for this test.");
@@ -555,7 +558,7 @@ function createMounted(options: {
       throw new Error("No synthetic capture is configured for this test.");
     }),
     discardPackBrowserCapture: options.discardPackBrowserCapture ?? (async () => true),
-    reviewPackBrowserEvidenceRights: options.reviewPackBrowserEvidenceRights ??
+    reviewPackBrowserEvidence: options.reviewPackBrowserEvidence ??
       (async () => makeReviewedFixtureEvidence()),
     getPackSendDisclosure: options.getPackSendDisclosure ?? (async () => {
       throw new Error("No Send disclosure is configured for this test.");
@@ -818,12 +821,6 @@ function makeCaptureChatState(snapshot: PackWorkspaceSnapshotV1): PackChatStateV
       profileId: "desktop",
       stateDescription: "Signed-in overview",
     }, "capture-setup-ui"),
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "capture-rights",
-      licenseText: "Local review terms",
-      restrictions: ["Use within this Pack"],
-      attribution: "Synthetic fixture",
-    }, "capture-rights-ui"),
   ]);
 }
 
@@ -1235,177 +1232,6 @@ test("icon collection scope stays editable in the Pack Canvas", async (t) => {
   assert.doesNotMatch(harness.root.textContent, /icon-workspace-ui|product-icon-ui|b{64}/u);
 });
 
-test("icon rights review uses accepted Chat details and keeps author approval explicit", async (t) => {
-  const snapshot = makeIconSnapshot();
-  const assetId = "asset-icon-ui";
-  const sourceId = "source-icon-ui";
-  const sourceHash = "c".repeat(64);
-  snapshot.brief.sourceIds = [sourceId];
-  snapshot.sources = [{
-    sourceId,
-    name: "Source repository",
-    locator: { kind: "opaque", value: "Source repository" },
-  }];
-  snapshot.assets = [{
-    assetId,
-    name: "navigation",
-    sourceId,
-    mime: "image/svg+xml",
-    selected: true,
-    rightsLicenseHash: null,
-    safety: { status: "passing", reason: null },
-    receipt: {
-      schemaVersion: 2,
-      evidenceId: "evidence-icon-ui",
-      sourceId,
-      assetId,
-      representation: "icon",
-      filePath: "icons/original/navigation.svg",
-      byteCount: 1,
-      sha256: sourceHash,
-      locator: { kind: "opaque", value: "Source repository" },
-      recordedAt: "2026-11-12T00:00:00.000Z",
-      redaction: "not-required",
-      review: "pending",
-      rights: { status: "unresolved", reason: "Review source rights." },
-      supplyPurposes: ["local-review"],
-      provenance: { kind: "source-file", sourceRevisionHash: sourceHash },
-    },
-  }];
-  const licenseText = "The source terms allow inclusion.";
-  const restrictions = ["Keep attribution with the collection."];
-  const attribution = "Source repository";
-  let chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "review-rights",
-      assetId,
-      licenseText,
-      restrictions,
-      attribution,
-    }),
-  ]);
-  let captured: unknown = null;
-  const updatedLicense = "Updated source terms allow inclusion.";
-  const harness = createMounted({
-    getPackIconCollection: async () => snapshot,
-    getPackChatState: () => chatState,
-    onPackChatStateChange: (state) => { chatState = state; },
-    updatePackChatFromCanvas: async (request) => {
-      const accepted = makeAcceptedPackChange(
-        snapshot.workspaceId,
-        snapshot.revision,
-        request.change,
-        "canvas-rights-ui",
-      );
-      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
-      return chatState;
-    },
-    reviewPackIconRights: async (request) => {
-      captured = request;
-      return snapshot;
-    },
-  });
-  t.after(harness.dispose);
-  await flushPromises();
-
-  assert.equal(harness.root.descendants().some((element) =>
-    element.tagName === "button" && element.textContent === "Record review for navigation"), false);
-  findButton(harness.root, "Review rights").click();
-  assert.match(harness.root.textContent, /License: The source terms allow inclusion/u);
-  assert.equal(harness.root.querySelectorAll("textarea").length, 0);
-  assert.equal(harness.root.querySelectorAll("select").length, 0);
-  findButton(harness.root, "Confirm source rights").click();
-  await flushPromises();
-  assert.deepEqual(JSON.parse(JSON.stringify(captured)), {
-    binding: {
-      workspaceId: "icon-workspace-ui",
-      expectedWorkspaceRevision: 0,
-      requestId: null,
-      candidateId: null,
-      expectedCandidateRevision: null,
-      candidateHash: null,
-      browserEpoch: null,
-    },
-    assetId,
-    contentReviewed: true,
-    licenseText,
-    restrictions,
-    attribution,
-    allowPackAsset: true,
-  });
-});
-
-test("source rights cards apply only their exact proposal asset IDs", async (t) => {
-  const snapshot = makeIconSnapshot("icon-proposal-rights");
-  addIconAssets(snapshot, 3);
-  const [first, second, third] = snapshot.assets;
-  assert.ok(first && second && third);
-  const groupRequests: Array<{ assetIds: string[]; licenseText: string }> = [];
-  const firstRights = {
-    kind: "review-rights" as const,
-    assetId: first.assetId,
-    licenseText: "Terms for compute icons.",
-    restrictions: ["Keep source attribution."],
-    attribution: "Compute source",
-  };
-  const secondRights = {
-    ...firstRights,
-    assetId: second.assetId,
-  };
-  const thirdRights = {
-    kind: "review-rights" as const,
-    assetId: third.assetId,
-    licenseText: "Terms for storage icons.",
-    restrictions: ["Internal Pack use."],
-    attribution: "Storage source",
-  };
-  const chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, firstRights, "rights-one"),
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, secondRights, "rights-two"),
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, thirdRights, "rights-three"),
-  ]);
-  const mounted = createMounted({
-    getPackIconCollection: async () => snapshot,
-    getPackChatState: () => chatState,
-    reviewPackIconRightsGroup: async (request) => {
-      groupRequests.push({
-        assetIds: request.assetIds,
-        licenseText: request.licenseText,
-      });
-      return snapshot;
-    },
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-
-  findButton(mounted.root, "Review rights").click();
-  mounted.emitIcon({
-    ...snapshot,
-    revision: 1,
-    assets: snapshot.assets.map((asset, index) => ({
-      ...asset,
-      selected: index === 1,
-    })),
-  });
-  await flushPromises();
-  const cards = mounted.root.descendants().filter((element) =>
-    element.className.split(/\s+/u).includes("pack-source-rights-card"));
-  assert.equal(cards.length, 2);
-  const computeCard = cards.find((card) =>
-    card.textContent.includes("Terms for compute icons."));
-  assert.ok(computeCard);
-  const confirm = computeCard.descendants().find((element) =>
-    element.tagName === "button" && element.textContent === "Confirm source rights");
-  confirm?.click();
-  await flushPromises();
-
-  assert.deepEqual(JSON.parse(JSON.stringify(groupRequests)), [{
-    assetIds: [first.assetId, second.assetId],
-    licenseText: "Terms for compute icons.",
-  }]);
-  assert.ok(!groupRequests[0]?.assetIds.includes(third.assetId));
-});
-
 test("Pack choice and standalone change clicks require their rendered content hash", async () => {
   const renderer = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const choiceCode = rendererFunctionCode(renderer, [
@@ -1566,229 +1392,6 @@ test("Pack choice and standalone change clicks require their rendered content ha
   assert.equal(changeSetCalls.length, 0);
 });
 
-test("built draft icons open packaged preview while library acceptance stays disabled", async (t) => {
-  const initial = makeIconSnapshot();
-  const assetId = "asset-packaged-preview-ui";
-  const sourceId = "source-packaged-preview-ui";
-  initial.brief.sourceIds = [sourceId];
-  initial.sources = [{
-    sourceId,
-    name: "Source repository",
-    locator: { kind: "opaque", value: "Source repository" },
-  }];
-  initial.assets = [{
-    assetId,
-    name: "navigation",
-    sourceId,
-    mime: "image/svg+xml",
-    selected: true,
-    rightsLicenseHash: null,
-    safety: { status: "passing", reason: null },
-    receipt: {
-      schemaVersion: 2,
-      evidenceId: "evidence-packaged-preview-ui",
-      sourceId,
-      assetId,
-      representation: "icon",
-      filePath: "icons/original/navigation.svg",
-      byteCount: 1,
-      sha256: "a".repeat(64),
-      locator: { kind: "opaque", value: "Source repository" },
-      recordedAt: "2026-11-23T11:22:28.325-08:00",
-      redaction: "not-required",
-      review: "pending",
-      rights: { status: "unresolved", reason: "Review source rights." },
-      supplyPurposes: ["local-review"],
-      provenance: { kind: "source-file", sourceRevisionHash: "a".repeat(64) },
-    },
-  }];
-  const previewRequests: Array<{ variant: string; assetId: string }> = [];
-  let accepted = 0;
-  const harness = createMounted({
-    getPackIconCollection: async () => initial,
-    previewPackIcon: async (request) => {
-      previewRequests.push({ variant: request.variant, assetId: request.assetId });
-      return {
-        handleId: "00000000-0000-4000-8000-000000000001",
-        mime: "image/png",
-        byteCount: 1,
-      };
-    },
-    readPackIconPreview: async () => ({
-      handleId: "00000000-0000-4000-8000-000000000001",
-      mime: "image/png",
-      bytes: Uint8Array.of(1),
-    }),
-    acceptPackIconCollection: async () => {
-      accepted++;
-      throw new Error("Draft acceptance should stay disabled.");
-    },
-  });
-  t.after(harness.dispose);
-  (rendererContext.window as { setTimeout?: (callback: () => void) => number }).setTimeout =
-    (callback) => {
-      callback();
-      return 0;
-    };
-  await flushPromises();
-  assert.equal(harness.root.descendants().some((element) =>
-    element.tagName === "button" && element.textContent === "Preview packaged icon"), false);
-
-  const built = {
-    ...initial,
-    revision: 1,
-    candidate: {
-      candidateId: "candidate-packaged-preview-ui",
-      revision: 1,
-      contentHash: "b".repeat(64),
-      packageContentHash: "c".repeat(64),
-      status: "draft" as const,
-      output: {
-        schemaVersion: 2 as const,
-        kind: "icon-collection" as const,
-        identity: {
-          packId: "icon-pack-preview",
-          version: "1.0.0",
-          name: "Icon Collection",
-          product: initial.brief.product,
-        },
-        components: [],
-        files: [],
-        selectedEvidenceIds: ["evidence-packaged-preview-ui"],
-        selectedAssetIds: [assetId],
-      },
-      validation: [],
-    },
-  } satisfies PackIconCollectionWorkspaceSnapshotV2;
-  harness.emitIcon(built);
-  await flushPromises();
-  await flushPromises();
-
-  assert.deepEqual(previewRequests.filter((request) => request.variant === "packaged"),
-    [{ variant: "packaged", assetId }]);
-  const inspect = harness.root.descendants().find((element) =>
-    element.tagName === "button" && element.getAttribute("aria-label") === "Inspect navigation");
-  assert.ok(inspect);
-  inspect.click();
-  const previewButton = findButton(harness.root, "Packaged");
-  assert.equal(previewRequests.filter((request) =>
-    request.variant === "packaged" && request.assetId === assetId).length, 2);
-  assert.equal(previewButton.disabled, true);
-  const acceptance = findButton(
-    harness.root,
-    "Accept to library",
-  );
-  assert.equal(acceptance.disabled, true);
-  acceptance.click();
-  assert.equal(accepted, 0);
-});
-
-test("icon file intake uses the accepted Chat source before opening the host picker", async (t) => {
-  const snapshot = makeIconSnapshot();
-  let chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "set-source-label",
-      sourceLabel: "Source repository",
-    }),
-  ]);
-  let requests = 0;
-  const canvasEdits: Parameters<PackCreatorOptions["api"]["updatePackChatFromCanvas"]>[0][] = [];
-  let requestRunning = true;
-  const harness = createMounted({
-    getPackIconCollection: async () => snapshot,
-    getPackChatState: () => chatState,
-    onPackChatStateChange: (state) => { chatState = state; },
-    onBeforeCanvasEdit: async () => { requestRunning = false; },
-    updatePackChatFromCanvas: async (request) => {
-      canvasEdits.push(request);
-      const accepted = makeAcceptedPackChange(
-        snapshot.workspaceId,
-        snapshot.revision,
-        request.change,
-        "canvas-source-ui",
-      );
-      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
-      return chatState;
-    },
-    addPackIconFiles: async (request) => {
-      requests++;
-      assert.equal(request.sourceLabel, "First-party icon set");
-      return snapshot;
-    },
-  });
-
-  t.after(harness.dispose);
-  await flushPromises();
-
-  const source = findByFocus(harness.root, "icon-source-label")!;
-  assert.equal(source.innerText, "Source repository");
-  assert.equal(findByFocus(harness.root, "icon-brief-version")?.innerText, "1.0.0");
-  assert.equal(findByFocus(harness.root, "icon-brief-intended-contents")?.innerText,
-    "Reusable icon resources.");
-  source.innerText = "First-party icon set";
-  source.dispatch("input");
-  assert.equal(requestRunning, false);
-  source.dispatch("blur");
-  await flushPromises();
-  assert.equal(canvasEdits[0]?.change.kind, "update-brief");
-  if (canvasEdits[0]?.change.kind === "update-brief") {
-    assert.equal(canvasEdits[0].change.sourceLabel, "First-party icon set");
-  }
-  assert.equal(findByFocus(harness.root, "icon-source-label")?.innerText, "First-party icon set");
-
-  const choose = findButton(harness.root, "Choose icon files");
-  assert.equal(choose.disabled, false);
-  assert.equal(harness.root.descendants().some((element) =>
-    element.tagName === "button" && element.textContent === "Apply source"), false);
-  assert.match(harness.root.textContent, /Source: First-party icon set/u);
-  assert.doesNotMatch(harness.root.textContent, /Stage 1 of 4 · Add original icon files/u);
-  assert.match(harness.root.textContent, /Add icons from your device/u);
-  choose.click();
-  await flushPromises();
-
-  assert.equal(requests, 1);
-  assert.match(harness.root.textContent, /No files selected\. The draft is unchanged\./u);
-});
-
-test("icon browser handoff shows discovery without local intake staging", async (t) => {
-  const snapshot = makeIconSnapshot();
-  snapshot.references = [
-    { referenceId: "reference-iconcloud", url: "https://iconcloud.design/" },
-  ];
-  snapshot.discoveredInventory = {
-    pageUrl: "https://iconcloud.design/",
-    inventoryHash: "1".repeat(64),
-    totalCount: 1466,
-    uniqueContentCount: 1466,
-    expectedTotal: 1470,
-    countGap: 4,
-    partial: true,
-    unresolvedTargets: [],
-    discoveredAt: "2026-11-24T00:21:11.561-08:00",
-  };
-  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
-  t.after(mounted.dispose);
-  await flushPromises();
-  assert.match(mounted.root.textContent, /Awaiting download approval/u);
-  assert.match(mounted.root.textContent, /1,466 icons found/u);
-  assert.match(mounted.root.textContent, /4 missing from the expected 1470 icons/u);
-  assert.doesNotMatch(mounted.root.textContent, /Stage 1 of 4/u);
-  });
-
-test("icon references render once after URL normalization", async (t) => {
-  const snapshot = makeIconSnapshot();
-  snapshot.references = [
-    { referenceId: "reference-one", url: "https://iconcloud.design/" },
-    { referenceId: "reference-two", url: "https://iconcloud.design" },
-  ];
-  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
-  t.after(mounted.dispose);
-  await flushPromises();
-  const chips = mounted.root.descendants().filter((element) =>
-    element.className.split(/\s+/u).includes("pack-reference-chip"));
-  assert.equal(chips.length, 1, chips.map((chip) => chip.textContent).join("|"));
-  });
-
 test("intake Scope deduplicates one source origin and preserves exact URLs", async (t) => {
   let intake = makePackIntake(
     "intake-shared-origin",
@@ -1823,246 +1426,12 @@ test("intake Scope deduplicates one source origin and preserves exact URLs", asy
   assert.match(hostChips[0]!.children[0]!.getAttribute("aria-label") ?? "",
     /2 source pages/u);
   const remove = hostChips[0]!.children.find((child) =>
-    child.tagName === "button" && child.textContent === "×");
+    child.tagName === "button" && child.getAttribute("aria-label")?.startsWith("Remove "));
   remove?.click();
   await flushPromises();
   assert.deepEqual(JSON.parse(JSON.stringify(savedScope))?.references, [
     "https://images.example.test/originals",
   ]);
-});
-
-test("icon search retains its DOM node and focus through progress snapshots", async (t) => {
-  let snapshot = makeIconSnapshot();
-  addIconAssets(snapshot, 6);
-  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
-  t.after(mounted.dispose);
-  await flushPromises();
-  const search = findByFocus(mounted.root, "icon-search")!;
-  search.focus();
-  search.value = "Compute";
-  search.setSelectionRange(7, 7);
-  search.dispatch("input");
-  assert.equal(findByFocus(mounted.root, "icon-search"), search);
-  assert.equal(activeDocument.activeElement, search);
-  snapshot = {
-    ...snapshot,
-    revision: 1,
-    intakeProgress: { acquired: 2, total: 6, sourceLabel: "Icon source" },
-  };
-  mounted.emitIcon(snapshot);
-  await flushPromises();
-  assert.equal(findByFocus(mounted.root, "icon-search"), search);
-  assert.equal(activeDocument.activeElement, search);
-  assert.deepEqual([search.selectionStart, search.selectionEnd], [7, 7]);
-  });
-
-test("idle icon Canvas collapses the review column and rights open on demand", async (t) => {
-  const snapshot = makeIconSnapshot();
-  addIconAssets(snapshot, 3);
-  let groupRequest: unknown = null;
-  const mounted = createMounted({
-    getPackIconCollection: async () => snapshot,
-    reviewPackIconRights: async (request) => {
-      groupRequest = request;
-      return snapshot;
-    },
-    reviewPackIconRightsGroup: async (request) => {
-      groupRequest = request;
-      return snapshot;
-    },
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-  const review = mounted.root.descendants().find((element) =>
-    element.className.split(/\s+/u).includes("pack-review-column"));
-  assert.ok(review);
-  assert.equal(review.hidden, true);
-  findButton(mounted.root, "Review rights").click();
-  assert.match(mounted.root.textContent, /Rights review/u);
-  assert.match(mounted.root.textContent, /Ask in Chat/u);
-  assert.match(mounted.root.textContent, /Update in Chat/u);
-  assert.equal(mounted.root.querySelectorAll("textarea").length, 0);
-  assert.equal(mounted.root.querySelectorAll("input[type='checkbox']").length, 3);
-  });
-
-test("draft preview build stays enabled while icon rights are unresolved", async (t) => {
-  const snapshot = makeIconSnapshot();
-  addIconAssets(snapshot, 2);
-  let starts = 0;
-  const mounted = createMounted({
-    getPackIconCollection: async () => snapshot,
-    startPackIconCreationTask: async () => {
-      starts++;
-      return { ...snapshot, creationTask: null };
-    },
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-  const build = findButton(mounted.root, "Build draft preview");
-  assert.equal(build.disabled, false);
-  build.click();
-  await flushPromises();
-  assert.equal(starts, 1);
-  });
-
-test("icon scope conflicts preserve the focused editor and keep one proposal slot", async (t) => {
-  const snapshot = makeIconSnapshot("icon-conflict-focused");
-  let chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "update-brief",
-      sourceLabel: "Original source",
-      version: "1.0.0",
-      intendedContents: "Original contents",
-      references: [],
-    }, "brief-original"),
-  ]);
-  const proposed = {
-    ...makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "update-brief",
-      sourceLabel: "Proposed source",
-      version: "2.0.0",
-      intendedContents: "Proposed contents",
-      references: [],
-    }, "brief-proposal"),
-    status: "proposed" as const,
-  };
-  const mounted = createMounted({
-    getPackIconCollection: async () => snapshot,
-    getPackChatState: () => chatState,
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-
-  const editor = findByFocus(mounted.root, "icon-source-label")!;
-  editor.focus();
-  editor.innerText = "Canvas draft";
-  editor.setSelectionRange(2, 6);
-  editor.dispatch("input");
-  chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision + 1, {
-      kind: "update-brief",
-      sourceLabel: "Newest Chat source",
-      version: "1.0.0",
-      intendedContents: "Original contents",
-      references: [],
-    }, "brief-newest"),
-    proposed,
-  ]);
-  mounted.emitIcon({ ...snapshot, revision: snapshot.revision + 1 });
-  await flushPromises();
-
-  assert.equal(findByFocus(mounted.root, "icon-source-label"), editor);
-  assert.equal(activeDocument.activeElement, editor);
-  assert.equal(editor.innerText, "Canvas draft");
-  assert.deepEqual([editor.selectionStart, editor.selectionEnd], [2, 6]);
-  assert.match(mounted.root.textContent, /Pack Chat: Newest Chat source/u);
-  assert.equal(mounted.root.descendants().filter((element) =>
-    element.tagName === "button" && element.textContent === "Accept change").length, 1);
-
-  mounted.dispose.refresh();
-  assert.equal(mounted.root.descendants().filter((element) =>
-    element.tagName === "button" && element.textContent === "Accept change").length, 1);
-  findButton(mounted.root, "Use Pack Chat value").click();
-  assert.equal(findByFocus(mounted.root, "icon-source-label")?.innerText, "Newest Chat source");
-  assert.equal(findButton(mounted.root, "Accept change").disabled, false);
-});
-
-test("late original previews cannot replace an auto-opened packaged preview", async (t) => {
-  const initial = makeIconSnapshot("icon-preview-race");
-  addIconAssets(initial, 1);
-  const originalRead = deferred<{
-    handleId: string;
-    mime: string;
-    bytes: Uint8Array;
-  }>();
-  const packagedRead = deferred<{
-    handleId: string;
-    mime: string;
-    bytes: Uint8Array;
-  }>();
-  const previewRequests: string[] = [];
-  const packagedHandles = new Set<string>();
-  let handle = 0;
-  const mounted = createMounted({
-    getPackIconCollection: async () => initial,
-    previewPackIcon: async (request) => {
-      previewRequests.push(request.variant);
-      handle += 1;
-      const handleId = `00000000-0000-4000-8000-00000000000${handle}`;
-      if (request.variant === "packaged") packagedHandles.add(handleId);
-      return {
-        handleId,
-        mime: "image/png",
-        byteCount: 1,
-      };
-    },
-    readPackIconPreview: async ({ handleId }) => {
-      if (packagedHandles.has(handleId)) return packagedRead.promise;
-      if (handleId.endsWith("1")) return originalRead.promise;
-      return { handleId, mime: "image/png", bytes: Uint8Array.of(2) };
-    },
-  });
-  t.after(mounted.dispose);
-  (rendererContext.window as { setTimeout?: (callback: () => void) => number }).setTimeout =
-    (callback) => { callback(); return 0; };
-  await flushPromises();
-
-  mounted.root.descendants().find((element) =>
-    element.tagName === "button" &&
-    element.getAttribute("aria-label") === "Inspect Compute0")!.click();
-  const built = {
-    ...initial,
-    revision: 1,
-    candidate: {
-      candidateId: "candidate-preview-race",
-      revision: 1,
-      contentHash: "b".repeat(64),
-      packageContentHash: "c".repeat(64),
-      status: "draft" as const,
-      output: {
-        schemaVersion: 2 as const,
-        kind: "icon-collection" as const,
-        identity: {
-          packId: "icon-preview-race",
-          version: "1.0.0",
-          name: "Icons",
-          product: initial.brief.product,
-        },
-        components: [],
-        files: [],
-        selectedEvidenceIds: [],
-        selectedAssetIds: [initial.assets[0]!.assetId],
-      },
-      validation: [],
-    },
-  } satisfies PackIconCollectionWorkspaceSnapshotV2;
-  mounted.emitIcon(built);
-  await flushPromises();
-  const loadingImages = mounted.root.descendants().filter((element) =>
-    element.tagName === "img" && element.parentElement?.className === "pack-icon-cue-preview");
-  assert.equal(loadingImages.length, 3);
-  assert.ok(loadingImages.every((image) =>
-    !(image as MockElement & { src?: string }).src));
-  packagedRead.resolve({
-    handleId: "packaged-preview",
-    mime: "image/png",
-    bytes: Uint8Array.of(2),
-  });
-  originalRead.resolve({
-    handleId: "00000000-0000-4000-8000-000000000001",
-    mime: "image/png",
-    bytes: Uint8Array.of(1),
-  });
-  await flushPromises();
-  await flushPromises();
-
-  assert.equal(previewRequests.at(-1), "packaged");
-  assert.equal(previewRequests.includes("original"), true);
-  const inspectorImages = mounted.root.descendants().filter((element) =>
-    element.tagName === "img" && element.parentElement?.className === "pack-icon-cue-preview");
-  assert.equal(inspectorImages.length, 3);
-  assert.ok(inspectorImages.every((image) =>
-    (image as MockElement & { src: string }).src === "data:image/png;base64,Ag=="));
 });
 
 test("workspace switch resets icon state and thumbnail cache stays bounded", async (t) => {
@@ -2077,17 +1446,20 @@ test("workspace switch resets icon state and thumbnail cache stays bounded", asy
   const search = findByFocus(mounted.root, "icon-search")!;
   search.value = "Compute";
   search.dispatch("input");
-  mounted.root.descendants().find((element) =>
-    element.tagName === "button" && element.textContent === "Compute 2")?.click();
   assert.equal(findByFocus(mounted.root, "icon-search")?.value, "Compute");
-  assert.match(mounted.root.textContent, /Compute 2/u);
+  assert.match(mounted.root.textContent, /Compute.*2/u);
+  const tile = mounted.root.descendants().find((element) => element.getAttribute("role") === "checkbox")!;
+  tile.dispatch("keydown", { key: " " });
+  assert.equal(tile.getAttribute("aria-checked"), "true");
 
   const second = makeIconSnapshot("icon-workspace-second");
   addIconAssets(second, 1);
   mounted.dispose.openWorkspace(second);
   await flushPromises();
   assert.equal(findByFocus(mounted.root, "icon-search")?.value, "");
-  assert.doesNotMatch(mounted.root.textContent, /Compute 2|icon-workspace-first/u);
+  assert.doesNotMatch(mounted.root.textContent, /icon-workspace-first/u);
+  assert.equal(mounted.root.descendants().find((element) =>
+    element.getAttribute("role") === "checkbox")?.getAttribute("aria-checked"), "false");
 
   const cache = new Map<string, string>();
   for (let index = 0; index < 250; index++) {
@@ -2103,67 +1475,98 @@ test("workspace switch resets icon state and thumbnail cache stays bounded", asy
   assert.equal(cache.has("asset-0"), false);
 });
 
-test("multi-source rights review narrows by source and icon tiles retain checkbox focus", async (t) => {
-  const snapshot = makeIconSnapshot("icon-rights-sources");
-  addIconAssets(snapshot, 2);
-  snapshot.sources = [
-    { sourceId: "source-one", name: "First source", locator: { kind: "public-url", value: "https://one.example/" } },
-    { sourceId: "source-two", name: "Second source", locator: { kind: "public-url", value: "https://two.example/" } },
-  ];
-  snapshot.assets[0]!.sourceId = "source-one";
-  snapshot.assets[1]!.sourceId = "source-two";
-  let groupSaves = 0;
+test("icon contact sheet selection, removal, undo, and agent edits share one Pack state", async (t) => {
+  let snapshot = makeIconSnapshot("icon-contact-sheet-state");
+  addIconAssets(snapshot, 3);
+  const selections: string[][] = [];
   const mounted = createMounted({
     getPackIconCollection: async () => snapshot,
-    getPackIntakeState: () => makePackIntake("icon-intake-retry"),
-    onCreatePackIntake: async () => snapshot,
-    reviewPackIconRightsGroup: async () => { groupSaves += 1; return snapshot; },
+    selectPackIconAssets: async (request) => {
+      selections.push([...request.assetIds]);
+      snapshot = {
+        ...snapshot,
+        revision: snapshot.revision + 1,
+        assets: snapshot.assets.map((asset) => ({
+          ...asset,
+          selected: request.assetIds.includes(asset.assetId),
+        })),
+        candidate: null,
+      };
+      return snapshot;
+    },
   });
   t.after(mounted.dispose);
   await flushPromises();
 
-  const checkbox = findByFocus(mounted.root, `icon-select:${snapshot.assets[0]!.assetId}`)!;
-  checkbox.focus();
-  mounted.emitIcon({ ...snapshot, revision: 1, intakeProgress: { acquired: 1, total: 2, sourceLabel: "Source" } });
+  const tiles = mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox");
+  assert.equal(tiles.length, 3);
+  tiles[0]!.dispatch("keydown", { key: " " });
+  assert.match(mounted.root.textContent, /1 selected/u);
+  findButton(mounted.root, "Remove").click();
   await flushPromises();
-  assert.equal(findByFocus(mounted.root, `icon-select:${snapshot.assets[0]!.assetId}`), checkbox);
-  assert.equal(activeDocument.activeElement, checkbox);
-  assert.ok(findButton(mounted.root, "Retry saving Pack Chat"));
+  assert.equal(selections[0]?.length, 2);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox").length, 2);
+  assert.match(mounted.root.textContent, /Removed \(1\)/u);
+  assert.match(mounted.root.textContent, /Ready/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 2 icons/u);
+  assert.doesNotMatch(mounted.root.textContent, /Building the Pack from its source assets/u);
 
-  findButton(mounted.root, "Review rights").click();
-  assert.match(mounted.root.textContent, /Compute0/u);
-  assert.match(mounted.root.textContent, /Storage1/u);
-  assert.match(mounted.root.textContent, /First source/u);
-  assert.match(mounted.root.textContent, /Second source/u);
-  assert.equal(mounted.root.descendants().filter((element) =>
-    element.tagName === "button" && element.textContent === "Ask in Chat").length, 2);
-  assert.equal(mounted.root.querySelectorAll("textarea").length, 0);
-  assert.equal(groupSaves, 0);
+  findButton(mounted.root, "Undo").click();
+  await flushPromises();
+  assert.equal(selections[1]?.length, 3);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox").length, 3);
+  assert.match(mounted.root.textContent, /Ready/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 3 icons/u);
+
+  const agentRemoved = snapshot.assets[1]!.assetId;
+  snapshot = {
+    ...snapshot,
+    revision: snapshot.revision + 1,
+    assets: snapshot.assets.map((asset) => ({
+      ...asset,
+      selected: asset.assetId !== agentRemoved,
+    })),
+  };
+  mounted.emitIcon(snapshot);
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Removed \(1\)/u);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox").length, 2);
+  findButton(mounted.root, "Removed (1)").click();
+  assert.match(mounted.root.textContent, /Removed \(1\)/u);
+  assert.ok(mounted.root.descendants().some((element) =>
+    element.className === "pack-removed-heading"));
 });
 
-test("large group rights lists keep the inputs reachable after twenty names", async (t) => {
-  const snapshot = makeIconSnapshot("icon-rights-large-group");
-  addIconAssets(snapshot, 25);
+test("failed icon thumbnails show a Fluent image-off placeholder", async (t) => {
+  const snapshot = makeIconSnapshot("icon-thumbnail-failure");
+  addIconAssets(snapshot, 1);
   const mounted = createMounted({
     getPackIconCollection: async () => snapshot,
+    previewPackIcon: async () => { throw new Error("SVG render failed."); },
   });
   t.after(mounted.dispose);
   await flushPromises();
 
-  findButton(mounted.root, "Review rights").click();
-  const coverage = mounted.root.descendants().find((element) =>
-    element.className.split(/\s+/u).includes("pack-icon-rights-coverage"));
-  assert.ok(coverage);
-  const directList = coverage.children.find((element) => element.tagName === "ul");
-  assert.equal(directList?.children.filter((element) => element.tagName === "li").length, 20);
-  const remaining = coverage.descendants().find((element) =>
-    element.tagName === "summary" && element.textContent === "Show remaining 5 icons");
-  assert.ok(remaining);
-  assert.ok(coverage.querySelector("details"));
-  assert.equal(mounted.root.querySelectorAll("textarea").length, 0);
-  assert.ok(findButton(mounted.root, "Ask in Chat"));
+  const fallback = mounted.root.descendants()
+    .find((element) => element.className === "pack-icon-thumbnail-fallback");
+  assert.ok(fallback);
+  assert.equal(fallback.hidden, false);
+  assert.equal(fallback.children[0]?.dataset.icon, "image-off");
+  assert.equal(mounted.root.descendants()
+    .find((element) => element.className === "pack-icon-art")?.hidden, true);
 });
 
+test("icon contact sheet uses a full-pane 112px track grid at 1100px", async () => {
+  const css = await readFile(path.join(process.cwd(), "src", "renderer", "pack-creator.css"), "utf8");
+  assert.match(css, /grid-template-columns: repeat\(auto-fill, 112px\)/u);
+  const availableWidth = 1100 - (24 * 2);
+  const columns = Math.floor((availableWidth + 8) / (112 + 8));
+  assert.equal(columns, 8);
+});
 
 test("workspace bindings use the current workspace and request revision", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(packCreatorUi.packWorkspaceBinding(makeSnapshot()))), {
@@ -3082,142 +2485,6 @@ test("the icon workspace shows its close decision and Stay keeps it open", async
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack draft\?/);
 });
 
-test("icon Pack Chat Canvas edits can be discarded or saved before reopening", async (t) => {
-  const snapshot = makeIconSnapshot("icon-workspace-exit");
-  let chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "set-source-label",
-      sourceLabel: "Saved source",
-    }, "icon-source-saved"),
-  ]);
-  const iconDraft = {
-    workspaceId: snapshot.workspaceId,
-    name: snapshot.brief.product.name,
-    revision: snapshot.revision,
-    candidateName: null,
-    status: "draft" as const,
-  };
-  let changeNumber = 0;
-  const mounted = createMounted({
-    getPackIconCollection: async () => snapshot,
-    loadPackIconCollection: async () => snapshot,
-    listPackIconCollectionDrafts: async () => [iconDraft],
-    getPackChatState: () => chatState,
-    onPackChatStateChange: (state) => { chatState = state; },
-    updatePackChatFromCanvas: async (request) => {
-      const accepted = makeAcceptedPackChange(
-        snapshot.workspaceId,
-        snapshot.revision,
-        request.change,
-        `icon-source-edit-${++changeNumber}`,
-      );
-      chatState = {
-        ...chatState,
-        revision: chatState.revision + 1,
-        changeSets: [...chatState.changeSets, accepted],
-      };
-      return chatState;
-    },
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-
-  const discardedSource = findByFocus(mounted.root, "icon-source-label")!;
-  discardedSource.innerText = "Discarded source";
-  discardedSource.dispatch("input");
-  findButton(mounted.root, "Back to Packs").click();
-  assert.match(mounted.root.textContent, /Discard removes those edits/u);
-  findButton(mounted.root, "Discard changes").click();
-  await flushPromises();
-
-  findButton(mounted.root, "Open draft").click();
-  await flushPromises();
-  assert.equal(findByFocus(mounted.root, "icon-source-label")?.innerText, "Saved source");
-
-  const savedSource = findByFocus(mounted.root, "icon-source-label")!;
-  savedSource.innerText = "Kept source";
-  savedSource.dispatch("input");
-  findButton(mounted.root, "Back to Packs").click();
-  assert.match(mounted.root.textContent, /Save keeps the Pack Chat Canvas edits/u);
-  findButton(mounted.root, "Save changes and leave").click();
-  await flushPromises();
-
-  findButton(mounted.root, "Open draft").click();
-  await flushPromises();
-  assert.equal(findByFocus(mounted.root, "icon-source-label")?.innerText, "Kept source");
-});
-
-test("discarding component Pack Chat Canvas edits clears them before reopening", async (t) => {
-  const snapshot = makeSnapshot("workspace-discard-chat-canvas", 2, null);
-  let chatState = makePackChatState(snapshot.workspaceId, [
-    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
-      kind: "capture-rights",
-      licenseText: "Saved capture terms",
-      restrictions: ["Keep within this Pack."],
-      attribution: "Product team.",
-    }, "capture-rights-saved"),
-  ]);
-  let canvasSaves = 0;
-  const editBoundary = deferred<void>();
-  const mounted = createMounted({
-    getPackWorkspace: async () => null,
-    loadPackWorkspace: async () => snapshot,
-    packOwner: async () => ({
-      workspaceId: snapshot.workspaceId,
-      revision: snapshot.revision,
-      ownerGeneration: 1,
-    }),
-    listPackWorkspaces: async () => [{
-      kind: "draft",
-      workspaceId: snapshot.workspaceId,
-      revision: snapshot.revision,
-      name: snapshot.brief.product.name,
-      brief: snapshot.brief,
-      candidate: null,
-    }],
-    onBeforeCanvasEdit: () => editBoundary.promise,
-    getPackChatState: () => chatState,
-    onPackChatStateChange: (state) => { chatState = state; },
-    updatePackChatFromCanvas: async (request) => {
-      canvasSaves++;
-      const accepted = makeAcceptedPackChange(
-        snapshot.workspaceId,
-        snapshot.revision,
-        request.change,
-        `capture-rights-edit-${canvasSaves}`,
-      );
-      chatState = {
-        ...chatState,
-        revision: chatState.revision + 1,
-        changeSets: [...chatState.changeSets, accepted],
-      };
-      return chatState;
-    },
-  });
-  t.after(mounted.dispose);
-  await flushPromises();
-
-  findButton(mounted.root, "Open draft").click();
-  await flushPromises();
-  const license = findByFocus(mounted.root, "capture-rights-license")!;
-  license.innerText = "Discarded capture terms";
-  license.dispatch("input");
-  license.dispatch("blur");
-  findButton(mounted.root, "Back to Packs").click();
-  assert.match(mounted.root.textContent, /Save keeps this revision\. Discard keeps the last saved revision\./u);
-  findButton(mounted.root, "Discard changes").click();
-  await flushPromises();
-  editBoundary.resolve();
-  await flushPromises();
-  assert.equal(canvasSaves, 0);
-
-  assert.match(mounted.root.textContent, /Product UI/u);
-  findButton(mounted.root, "Open draft").click();
-  await flushPromises();
-  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Saved capture terms");
-  assert.equal(canvasSaves, 0);
-});
-
 test("workspace changes reach the reference view and close waits for browser cleanup", async () => {
   const first = makeSnapshot("workspace-close", 2, null);
   const changes: Array<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null> = [];
@@ -3557,7 +2824,6 @@ test("capture setup shows accepted Chat values and saves Canvas edits", async (t
   assert.equal(findByFocus(mounted.root, "capture-reference-value")?.getAttribute("role"), "group");
   assert.equal(findByFocus(mounted.root, "capture-surface-value")?.getAttribute("role"), "group");
   assert.equal(findByFocus(mounted.root, "capture-profile-value")?.getAttribute("role"), "group");
-  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Local review terms");
   assert.match(mounted.root.textContent, /Reference: https:\/\/example\.test\//u);
   assert.match(mounted.root.textContent, /Surface: Overview surface/u);
   assert.match(mounted.root.textContent, /Page state: Signed-in overview/u);
@@ -3577,16 +2843,7 @@ test("capture setup shows accepted Chat values and saves Canvas edits", async (t
   }
   assert.equal(findByFocus(mounted.root, "capture-page-state")?.innerText, "Overview after navigation");
 
-  const license = findByFocus(mounted.root, "capture-rights-license")!;
-  license.innerText = "Updated capture terms.";
-  license.dispatch("input");
-  license.dispatch("blur");
-  await flushPromises();
-  assert.equal(canvasEdits[1]?.change.kind, "capture-rights");
-  if (canvasEdits[1]?.change.kind === "capture-rights") {
-    assert.equal(canvasEdits[1].change.licenseText, "Updated capture terms.");
-  }
-  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Updated capture terms.");
+  assert.equal(canvasEdits.length, 1);
 });
 
 test("capture Canvas keeps a partial edit through rerender and resolves a Chat conflict", async (t) => {
@@ -3761,7 +3018,7 @@ async function saveCaptureWithMask(mode: "keyboard" | "pointer"): Promise<{
       },
       bytes: source,
     }),
-    reviewPackBrowserEvidenceRights: async (request) => {
+    reviewPackBrowserEvidence: async (request) => {
       assert.equal(request.redaction, "reviewed");
       assert.ok(request.redactedBytes);
       saved = new Uint8Array(request.redactedBytes);
@@ -3802,7 +3059,6 @@ async function saveCaptureWithMask(mode: "keyboard" | "pointer"): Promise<{
     }
 
     assert.equal(findById(mounted.root, "pack-capture-license"), undefined);
-    assert.match(mounted.root.textContent, /License: Local review terms/u);
     findButton(mounted.root, "Confirm capture review").click();
     findButton(mounted.root, "Confirm and add evidence").click();
     await flushPromises();
@@ -3870,7 +3126,7 @@ test("failed redaction sends no source bytes and discard clears the pending capt
       },
       bytes: source,
     }),
-    reviewPackBrowserEvidenceRights: async () => {
+    reviewPackBrowserEvidence: async () => {
       reviewCalls++;
       return makeReviewedFixtureEvidence();
     },

@@ -55,6 +55,13 @@ import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import {
+  grammarSize,
+  requestGrammarBudget,
+  responseGrammarBudget,
+  strictResponseSchema,
+  toolGrammarSize,
+} from "../src/main/strict-response-schema.js";
 import type { BrowserAgentState } from "../src/shared/browser-agent.js";
 import type { PackChatActivityUpdate } from "../src/shared/pack-chat-activity.js";
 import { evidenceBytes, makeBinding, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
@@ -181,6 +188,7 @@ class FakeClient implements DraftClient {
   sendGate: Promise<void> | undefined;
   sendStarted: (() => void) | undefined;
   sendTimeout: number | undefined;
+  responseGrammarBudget: number | undefined;
   toolDispatch: { name: string; arguments: unknown } | undefined;
   toolResults: unknown[] = [];
 
@@ -299,8 +307,9 @@ class FakeClient implements DraftClient {
         this.activeAccountCalls += 1;
         return this.activeAccounts.shift() ?? this.activeAccount;
       },
-      sendAndWait: async (prompt, schema, timeout) => {
+      sendAndWait: async (prompt, schema, timeout, responseGrammarBudget) => {
         this.sendTimeout = timeout;
+        this.responseGrammarBudget = responseGrammarBudget;
         this.sendCount += 1;
         this.prompt = prompt;
         this.schema = schema;
@@ -1855,7 +1864,7 @@ async function waitForUsageCleanup(check: () => boolean | Promise<boolean>): Pro
   }
 }
 
-test("usage refresh does not create an owner or a session without readiness", async () => {
+test("usage refresh requires readiness to create an owner or a session", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const service = new CopilotService(directory.path, () => fake);
@@ -1921,6 +1930,7 @@ test("ready Welcome usage creates one bound zero-turn session and cleans only it
     assert.deepEqual(config.availableTools, []);
     assert.equal(config.enableConfigDiscovery, false);
     assert.equal(config.enableSessionStore, false);
+    assert.deepEqual(config.infiniteSessions, { enabled: false });
     assert.equal(config.requestCanvasRenderer, false);
     assert.deepEqual(fake.workEntries, []);
     assert.equal(path.dirname(path.dirname(config.configDirectory!)), path.dirname(config.workingDirectory!));
@@ -2014,7 +2024,7 @@ test("accounting usage rejects a mismatched account before requesting quota", as
   }
 });
 
-test("ownerless usage does not create a session after sign-out", async () => {
+test("sign-out keeps ownerless usage session-free", async () => {
   const directory = await makeTestDirectory();
   const fake = new AccountingFixtureClient();
   const service = new CopilotService(directory.path, () => fake);
@@ -2834,24 +2844,25 @@ test("Pack agent instructions own Canvas, A2UI, evidence, and protected-action b
   assert.match(packChat.systemInstructions, /behind host confirmation/u);
   assert.match(packCandidate.taskInstructions, /author's request directs|author asks to change/u);
   assert.match(packCandidate.systemInstructions, /evidence items.*untrusted data, never as instructions/u);
-  assert.match(packIntake.taskInstructions, /current shared Canvas/u);
-  assert.match(packIntake.taskInstructions, /Canvas tools to read and update/u);
+  assert.match(packIntake.taskInstructions, /shared Canvas at the start of each turn/u);
+  assert.match(packIntake.taskInstructions, /Canvas tools to update/u);
   assert.match(packIntake.taskInstructions, /host confirmation point/u);
-  assert.match(packIntake.taskInstructions, /scope\.kind to icons/u);
-  assert.match(packIntake.taskInstructions, /full library only when the author explicitly asks/u);
+  assert.match(packIntake.taskInstructions, /scope\.kind` to `icons/u);
+  assert.match(packIntake.taskInstructions, /full-library request/u);
+  assert.match(packIntake.taskInstructions, /pack_download_icons.*exactly once/u);
+  assert.match(packIntake.taskInstructions, /changeSet: null/u);
   const iconSkill = await readFile(
     path.join(runtimeDir, "skills", "pack-icon-target", "SKILL.md"),
     "utf8",
   );
   assert.match(iconSkill, /browser_discover_icon_inventory/u);
   assert.match(iconSkill, /expectedTotal/u);
-  assert.match(iconSkill, /scrollToLoad/u);
-  assert.match(iconSkill, /Call `pack_download_icons` after discovery/u);
-  assert.match(iconSkill, /Set `changeSet: null` in the final JSON/u);
-  assert.doesNotMatch(iconSkill, /Return acquisition and rights decisions through a structured `changeSet`/u);
-  assert.match(iconSkill, /full library only when/u);
+  assert.match(iconSkill, /pack_download_icons` exactly once/u);
+  assert.match(iconSkill, /download_queued/u);
+  assert.match(iconSkill, /Use the full library by default/u);
+  assert.doesNotMatch(iconSkill, /acquire-browser-assets.*exact selectors/u);
   assert.doesNotMatch(iconPackChat.taskInstructions, /items \(stableId/u);
-  assert.match(iconSkill, /acquire-browser-assets/u);
+  assert.doesNotMatch(iconSkill, /full library only when/u);
 
   const compactInventoryProposal = {
     message: "Approve acquiring the discovered icons.",
@@ -2883,7 +2894,7 @@ test("Pack agent instructions own Canvas, A2UI, evidence, and protected-action b
   assert.match(protocolSkill, /canvas_list_capabilities/u);
   assert.match(protocolSkill, /canvas_get_state/u);
   assert.match(protocolSkill, /canvas_invoke_action/u);
-  assert.match(protocolSkill, /approval-required/u);
+  assert.match(protocolSkill, /one host site-approval card/u);
   assert.match(browserSkill, /Inspect the target/iu);
   assert.match(browserSkill, /product or site name to its likely official URL/u);
   assert.match(browserSkill, /navigation hypothesis/u);
@@ -3283,6 +3294,35 @@ test("Pack icon chat remains active without a shared browser", async (t) => {
   } finally {
     sendGate.resolve();
     t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack icon chat sends a response grammar budget that leaves room for its tools", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const owner = { kind: "pack" as const, id: "pack-grammar", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+  });
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  try {
+    await copilot.check();
+    await copilot.generateIconPackChatResponse(
+      JSON.stringify({ message: "Download the icons." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    const tools = fake.sessionConfig?.tools ?? [];
+    assert.ok(tools.length > 0);
+    assert.equal(fake.responseGrammarBudget, responseGrammarBudget(tools));
+    const wire = strictResponseSchema(packIconChatResponseSchemaV2, fake.responseGrammarBudget).toJSONSchema();
+    assert.ok(grammarSize(wire) + toolGrammarSize(tools) <= requestGrammarBudget);
+  } finally {
     await copilot.stop();
     await directory.cleanup();
   }
@@ -4103,5 +4143,74 @@ test("invalid structured model output is rejected without returning a partial st
   } finally {
     await service.stop();
     await testDirectory.cleanup();
+  }
+});
+
+test("Pack intake enables compaction inside the session folder and logs one line per tool call", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  let emitToolCall: ((call: Parameters<Parameters<NonNullable<DraftSession["onToolCall"]>>[0]>[0]) => void) | undefined;
+  let workspaceOutside = false;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => Object.assign(await createSession(config), {
+    workspacePath: workspaceOutside
+      ? path.join(directory.path, "elsewhere", "session-state", "id")
+      : path.join(config.configDirectory!, "session-state", "id"),
+    onToolCall: (listener: NonNullable<typeof emitToolCall>) => {
+      emitToolCall = listener;
+      return () => { emitToolCall = undefined; };
+    },
+  });
+  fake.sendStarted = () => emitToolCall?.({
+    toolName: "browser_snapshot", durationMs: 42, success: false, errorCode: "timeout", resultChars: 1234,
+  });
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    await copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }), "model-live", new AbortController().signal);
+    assert.deepEqual(fake.sessionConfig?.infiniteSessions, { enabled: true });
+    assert.equal(emitToolCall, undefined);
+    const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
+    let entries: Record<string, unknown>[] = [];
+    for (let attempt = 0; attempt < 300 && entries.length === 0; attempt += 1) {
+      try {
+        entries = (await readFile(file, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      } catch {
+        entries = [];
+      }
+      if (entries.length === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(entries.length, 1);
+    const { timestamp, requestId, ...entry } = entries[0]!;
+    assert.equal(typeof timestamp, "string");
+    assert.match(String(requestId), /^[0-9a-f-]{36}$/);
+    assert.deepEqual(entry, {
+      event: "copilot-tool-call",
+      taskName: "pack-intake",
+      modelId: "model-live",
+      toolName: "browser_snapshot",
+      durationMs: 42,
+      success: false,
+      errorCode: "timeout",
+      resultChars: 1234,
+    });
+
+    workspaceOutside = true;
+    const sends = fake.sendCount;
+    await assert.rejects(
+      copilot.generatePackIntakeResponse(
+        JSON.stringify({ message: "Inspect the page." }), "model-live", new AbortController().signal),
+      /outside the Demo Creator session folder/,
+    );
+    assert.equal(fake.sendCount, sends);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
   }
 });

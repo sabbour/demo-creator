@@ -9,6 +9,10 @@ import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
 import { createPackIntakeState } from "../src/shared/pack-intake.js";
 import {
+  createPackChatState,
+  resolvePackChoiceRequestSchemaV1,
+} from "../src/shared/pack-chat.js";
+import {
   makeBinding,
   makeCandidate,
   makeEvidenceMap,
@@ -158,6 +162,66 @@ test("saves, lists, and reopens an incomplete Pack intake with its unsent draft"
   assert.equal((await store.loadPackIntake(state.intakeId))?.draft, state.draft);
 });
 
+test("loads hashless stored Pack intake choices as stale retry cards", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-intake-legacy-test-root", fileSystem);
+  const initial = createPackIntakeState("intake-legacy-choice");
+  const state: typeof initial = {
+    ...initial,
+    revision: 1,
+    draft: "Keep this setup draft.",
+    messages: [{
+      messageId: "message-intake-legacy-choice",
+      requestId: "request-intake-legacy-choice",
+      role: "assistant",
+      text: "Apply the older Pack proposal.",
+      status: "complete",
+      createdAt: "2026-11-24T12:00:00.000Z",
+      choice: {
+        choiceId: "choice-intake-legacy",
+        requestId: "request-intake-legacy-choice",
+        question: "Apply this proposal?",
+        details: ["An older stored proposal."],
+        contentHash: "f".repeat(64),
+        options: [
+          { optionId: "option-approve", label: "Approve", effect: "approve-change" },
+          { optionId: "option-skip", label: "Skip", effect: "skip" },
+        ],
+        status: "pending",
+        owner: { kind: "pack-intake", intakeId: initial.intakeId, revision: 1 },
+      },
+    }],
+  };
+  await store.savePackIntake(state, null);
+  const directory = path.dirname(store.inventoryDirectory(state.intakeId, "intake"));
+  const file = path.join(directory, "intake.json");
+  const raw = structuredClone(state) as {
+    messages: Array<{ choice?: { contentHash?: string } }>;
+  };
+  delete raw.messages[0]!.choice!.contentHash;
+  await fileSystem.unlink(file);
+  await fileSystem.writeFile(file, Buffer.from(JSON.stringify(raw)), { flag: "wx" });
+
+  const listed = await store.listPackIntakes();
+  const opened = await store.loadPackIntake(state.intakeId);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.messages[0]?.choice?.status, "stale");
+  assert.match(listed[0]?.messages[0]?.choice?.staleReason ?? "", /Retry in Chat/u);
+  assert.equal(opened?.messages[0]?.choice?.status, "stale");
+  assert.ok(opened);
+  assert.deepEqual(await store.savePackIntake(opened, opened.revision), opened);
+  await assert.rejects(store.savePackIntake({
+    ...opened,
+    draft: "Edit without a revision increase.",
+  }, opened.revision), /revision must increase/u);
+  assert.deepEqual(await store.loadPackIntake(opened.intakeId), opened);
+  assert.equal(resolvePackChoiceRequestSchemaV1.safeParse({
+    choiceId: "choice-intake-legacy",
+    optionId: "option-approve",
+    owner: { kind: "pack-intake", intakeId: initial.intakeId, revision: 1 },
+  }).success, false);
+});
+
 test("stores Pack Chat history separately for each saved workspace", async () => {
   const fileSystem = new MemoryFileSystem();
   const store = new PackStore("C:\\pack-chat-test-root", fileSystem);
@@ -196,6 +260,55 @@ test("stores Pack Chat history separately for each saved workspace", async () =>
     draft: "Stale overwrite.",
   }, firstChat.revision), /changed/i);
   assert.equal((await store.loadChat(first.workspaceId)).draft, "A private Pack Chat draft.");
+});
+
+test("loads hashless stored Pack Chat choices as stale retry cards", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-chat-legacy-test-root", fileSystem);
+  const workspace = makeWorkspace([]);
+  await store.saveBrief(workspace, {
+    workspaceRevision: workspace.revision,
+    candidateId: null,
+    candidateRevision: null,
+    candidateHash: null,
+  });
+  const state = createPackChatState(workspace.workspaceId);
+  state.messages.push({
+    messageId: "message-legacy-choice",
+    requestId: "request-legacy-choice",
+    role: "assistant",
+    text: "Apply the older Pack proposal.",
+    status: "complete",
+    createdAt: "2026-11-24T12:00:00.000Z",
+    choice: {
+      choiceId: "choice-legacy",
+      requestId: "request-legacy-choice",
+      question: "Apply this proposal?",
+      details: ["An older stored proposal."],
+      contentHash: "f".repeat(64),
+      options: [
+        { optionId: "option-approve", label: "Approve", effect: "approve-change" },
+        { optionId: "option-skip", label: "Skip", effect: "skip" },
+      ],
+      status: "pending",
+      owner: { kind: "pack-workspace", binding: makeBinding(workspace) },
+    },
+  });
+  const raw = structuredClone(state) as {
+    messages: Array<{ choice?: { contentHash?: string } }>;
+  };
+  delete raw.messages[0]!.choice!.contentHash;
+  const file = path.join(store.workspaceDirectory(workspace.workspaceId), "chat.json");
+  await fileSystem.writeFile(file, Buffer.from(JSON.stringify(raw)), { flag: "wx" });
+
+  const loaded = await store.loadChat(workspace.workspaceId);
+  assert.equal(loaded.messages[0]?.choice?.status, "stale");
+  assert.match(loaded.messages[0]?.choice?.staleReason ?? "", /Retry in Chat/u);
+  assert.equal(resolvePackChoiceRequestSchemaV1.safeParse({
+    choiceId: "choice-legacy",
+    optionId: "option-approve",
+    owner: { kind: "pack-workspace", binding: makeBinding(workspace) },
+  }).success, false);
 });
 
 test("saves and restores selected evidence with a brief workspace", async () => {
@@ -310,20 +423,11 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   assert.equal(reloaded?.snapshot.build?.status, "succeeded");
   assert.equal(reloaded?.draftPackage?.manifest.build.status, "succeeded");
   assert.ok(reloaded?.draftPackage?.files.some((file) => file.path === "build/overview.js"));
-  const rightsReviewed = service.reviewPackRights({
-    licenseText: "Pack redistribution license.",
-    restrictions: ["Redistribution is permitted."],
-    attribution: "Product Main authors.",
-    confirmRedistributionRights: true,
-  }, makeBinding(built));
-  await service.saveDraft(makeBinding(rightsReviewed));
-  const rightsReloaded = await store.loadWorkspace(workspace.workspaceId);
-  assert.equal(rightsReloaded?.draftPackage?.manifest.rights.status, "reviewed");
-  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "rights/pack-license.txt"));
-  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "rights/pack-attestation.json"));
-  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "checks/rights.json"));
-  assert.equal(rightsReloaded?.draftPackage?.manifest.validation.find((record) => record.check === "rights")?.status, "passing");
-  const reopenedService = new PackCreatorService(rightsReloaded!.snapshot, {
+  await service.saveDraft(makeBinding(built));
+  const persisted = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(persisted?.draftPackage?.manifest.validation.some((record) => record.check === "rights"), false);
+  assert.equal(persisted?.draftPackage?.files.some((file) => file.path.startsWith("rights/")), false);
+  const reopenedService = new PackCreatorService(persisted!.snapshot, {
     model: {
       isModelAvailable: () => false,
       async generatePackCandidate() { throw new Error("Not used."); },
@@ -331,21 +435,21 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
     evidenceReader: { async read() { throw new Error("Not used."); } },
     store,
     builder,
-  }, rightsReloaded!.draftPackage);
+  }, persisted!.draftPackage);
   await assert.rejects(
     store.saveDraft(
-      { ...rightsReloaded!.snapshot, build: null },
-      rightsReloaded!.draftPackage!,
+      { ...persisted!.snapshot, build: null },
+      persisted!.draftPackage!,
       {
-        workspaceRevision: rightsReloaded!.snapshot.revision,
-        candidateId: rightsReloaded!.snapshot.candidate!.candidateId,
-        candidateRevision: rightsReloaded!.snapshot.candidate!.revision,
-        candidateHash: rightsReloaded!.snapshot.candidate!.contentHash,
+        workspaceRevision: persisted!.snapshot.revision,
+        candidateId: persisted!.snapshot.candidate!.candidateId,
+        candidateRevision: persisted!.snapshot.candidate!.revision,
+        candidateHash: persisted!.snapshot.candidate!.contentHash,
       },
     ),
     /does not match its materialized package/i,
   );
-  const checked = await reopenedService.validateCandidate(makeBinding(rightsReloaded!.snapshot));
+  const checked = await reopenedService.validateCandidate(makeBinding(persisted!.snapshot));
   await reopenedService.saveDraft(makeBinding(checked));
   const checkedReloaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(checkedReloaded?.draftPackage?.manifest.status, "draft");

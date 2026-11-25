@@ -309,10 +309,6 @@ function outputMime(role: PackFileV1["role"]): PackFileV1["mime"] {
     : "text/javascript";
 }
 
-function receiptLicensePath(receipt: PackManifestV1["references"][number]): string | null {
-  return receipt.rights.status === "reviewed" ? receipt.rights.licensePath : null;
-}
-
 function compilerDiagnostics(
   result: BuildResult,
   packagePaths: ReadonlySet<string>,
@@ -584,7 +580,7 @@ export class PackBuildService {
       builtEntry: result.status === "succeeded" ? build?.entries?.get(component.componentId) ?? null : null,
       buildHash: result.status === "succeeded" ? result.buildHash : null,
     }));
-    const validation = input.manifest.validation.map((record) => ({
+    const validation = input.manifest.validation.filter((record) => record.check !== "rights").map((record) => ({
       ...record,
       status: record.check === "schema" ? "passing" as const
         : record.check === "build"
@@ -592,16 +588,7 @@ export class PackBuildService {
             : result.status === "cancelled" || result.status === "not-run" ? "not-run" as const
             : result.status === "blocked" ? "blocked" as const : "failing" as const
           : "not-run" as const,
-      evidencePaths: record.check === "rights" && input.manifest.rights.status === "reviewed"
-        ? [
-          input.manifest.rights.licensePath,
-          "rights/pack-attestation.json",
-          ...input.manifest.references.flatMap((receipt) => {
-            const path = receiptLicensePath(receipt);
-            return path ? [path] : [];
-          }),
-        ]
-        : [],
+      evidencePaths: [],
       reason: record.check === "schema" ? null
         : record.check === "build"
           ? result.status === "succeeded" ? null
@@ -614,7 +601,6 @@ export class PackBuildService {
       references: input.manifest.references,
       compatibility: input.manifest.compatibility,
       runtimeManifestHash: input.manifest.runtimeManifestHash,
-      rights: input.manifest.rights,
       build: result,
     }, this.sha256);
     const currentValidation = validation.map((record) => ({ ...record, inputHashes }));

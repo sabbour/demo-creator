@@ -234,10 +234,7 @@ test("builds only declared Pack source with the closed production compiler profi
   assert.equal(outcome.draftPackage.manifest.components[0]?.builtEntry, "build/overview.js");
   assert.equal(outcome.draftPackage.manifest.components[0]?.buildHash, outcome.result.buildHash);
   assert.equal(outcome.draftPackage.manifest.validation.find((item) => item.check === "build")?.status, "passing");
-  assert.equal(outcome.draftPackage.manifest.rights.status, "unresolved");
-  assert.equal(outcome.draftPackage.manifest.validation.find((item) => item.check === "rights")?.status, "not-run");
-  assert.equal(outcome.draftPackage.manifest.validation.find((item) => item.check === "rights")?.reason,
-    "Run candidate validation after the current build.");
+  assert.equal(outcome.draftPackage.manifest.validation.some((item) => item.check === "rights"), false);
   assert.equal(outcome.draftPackage.manifest.status, "draft");
   assert.ok(outcome.draftPackage.files.some((file) => file.path === "build/overview.js"));
   assert.equal(builtSnapshot.revision, snapshot.revision + 1);
@@ -248,7 +245,6 @@ test("builds only declared Pack source with the closed production compiler profi
   const acceptance = creator.libraryAcceptanceData(makeBinding(builtSnapshot));
   assert.equal(acceptance.canAccept, false);
   assert.ok(acceptance.blockers.some((blocker) => blocker.startsWith("controls: ")));
-  assert.ok(acceptance.blockers.some((blocker) => blocker.startsWith("rights: ")));
   await assert.rejects(
     creator.acceptLibrary(
       makeBinding(builtSnapshot),
@@ -261,12 +257,8 @@ test("builds only declared Pack source with the closed production compiler profi
   const validatedSnapshot = await creator.validateCandidate(makeBinding(builtSnapshot));
   await creator.saveDraft(makeBinding(validatedSnapshot));
   assert.ok(saved.draft);
-  const rights = saved.draft.manifest.validation.find((item) => item.check === "rights");
-  assert.equal(rights?.status, "blocked");
-  assert.match(rights.reason!, /Review Pack rights/i);
   const validatedAcceptance = creator.libraryAcceptanceData(makeBinding(validatedSnapshot));
   assert.equal(validatedAcceptance.canAccept, false);
-  assert.ok(validatedAcceptance.blockers.some((blocker) => blocker.startsWith("rights: Review Pack rights")));
   assert.ok(validatedAcceptance.packageContentHash);
   await assert.rejects(
     creator.acceptLibrary(makeBinding(validatedSnapshot), validatedAcceptance.packageContentHash),
@@ -300,44 +292,11 @@ test("validation after a blocked preview keeps the workspace usable", async () =
   assert.equal(validated.preview.binding, null);
   assert.deepEqual(validated.preview.findings, blockedPreview.preview.findings);
   assert.deepEqual(creator.currentSnapshot(), validated);
-  assert.ok(creator.libraryAcceptanceData(makeBinding(validated)).blockers
-    .some((blocker) => blocker.startsWith("rights: Review Pack rights")));
-
   await creator.saveDraft(makeBinding(validated));
   const published = saved.at(-1)!;
   assert.equal(published.snapshot.revision, validated.revision);
   assert.equal(published.snapshot.preview.status, "blocked");
   assert.equal(published.draft.manifest.build.status, "succeeded");
-});
-
-test("rights review preserves the block after a blocked preview", async () => {
-  const { creator, builtSnapshot, saved } = await makeBuiltCreator();
-  const blockedPreview = await creator.requestPreview(
-    makeBinding(builtSnapshot),
-    "overview",
-    "desktop-light",
-  );
-  assert.equal(blockedPreview.preview.status, "blocked");
-  if (blockedPreview.preview.status !== "blocked") assert.fail("Preview must be blocked without a host.");
-
-  const rightsReviewed = creator.reviewPackRights({
-    licenseText: "Pack redistribution license.",
-    restrictions: ["Redistribution is permitted."],
-    attribution: "Product Main authors.",
-    confirmRedistributionRights: true,
-  }, makeBinding(blockedPreview));
-  assert.equal(rightsReviewed.revision, blockedPreview.revision + 1);
-  assert.equal(rightsReviewed.preview.status, "blocked");
-  if (rightsReviewed.preview.status !== "blocked") assert.fail("Rights review must preserve the blocked preview.");
-  assert.equal(rightsReviewed.preview.binding, null);
-  assert.deepEqual(rightsReviewed.preview.findings, blockedPreview.preview.findings);
-  assert.deepEqual(creator.currentSnapshot(), rightsReviewed);
-
-  await creator.saveDraft(makeBinding(rightsReviewed));
-  const published = saved.at(-1)!;
-  assert.equal(published.snapshot.revision, rightsReviewed.revision);
-  assert.equal(published.snapshot.preview.status, "blocked");
-  assert.equal(published.draft.manifest.rights.status, "reviewed");
 });
 
 test("requestPreview passes only the selected hash-checked build and rejects stale owner events", async () => {

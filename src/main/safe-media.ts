@@ -81,8 +81,11 @@ export async function assertMediaFile(filePath: string, kind: ReferenceKind): Pr
   }
 }
 
-export function renderSafeSvg(source: Buffer): Buffer {
-  return Buffer.from(safeSvgRenderer(source).render().asPng());
+export function renderSafeSvg(source: Buffer, displaySize?: number, pixelRatio = 1): Buffer {
+  const targetWidth = displaySize === undefined
+    ? undefined
+    : Math.max(1, Math.ceil(displaySize * Math.max(pixelRatio, 2)));
+  return Buffer.from(safeSvgRenderer(source, targetWidth).render().asPng());
 }
 
 export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
@@ -91,8 +94,8 @@ export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
     throw new Error("The SVG asset prefix is invalid.");
   }
   const svg = new TextDecoder("utf-8", { fatal: true }).decode(source);
-  const ids = [...svg.matchAll(/\bid=(["'])([^"']+)\1/gu)].map((match) => match[2]!);
-  const idPattern = /^[A-Za-z_][A-Za-z0-9_.:-]*$/u;
+  const ids = [...svg.matchAll(/(?:^|\s)id=(["'])([^"']+)\1/gu)].map((match) => match[2]!);
+  const idPattern = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/u;
   if (new Set(ids).size !== ids.length || ids.some((id) => !idPattern.test(id))) {
     throw new Error("This SVG has invalid or duplicate IDs.");
   }
@@ -103,13 +106,15 @@ export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
     return mapped;
   };
   for (const match of svg.matchAll(/url\(([^)]*)\)/giu)) {
-    const reference = /^\s*(["']?)#([A-Za-z_][A-Za-z0-9_.:-]*)\1\s*$/u.exec(match[1]!);
+    const reference = /^\s*(["']?)#([A-Za-z0-9_][A-Za-z0-9_.:-]*)\1\s*$/u.exec(match[1]!);
     if (!reference) throw new Error("This SVG has an unsupported URL reference.");
     rewrite(reference[2]!);
   }
   const transformed = svg
-    .replace(/\bid=(["'])([^"']+)\1/gu, (_match, quote: string, id: string) => `id=${quote}${rewrite(id)}${quote}`)
-    .replace(/url\((\s*)(["']?)#([A-Za-z_][A-Za-z0-9_.:-]*)\2(\s*)\)/gu,
+    .replace(/(\s)id=(["'])([^"']+)\2/gu,
+      (_match, whitespace: string, quote: string, id: string) =>
+        `${whitespace}id=${quote}${rewrite(id)}${quote}`)
+    .replace(/url\((\s*)(["']?)#([A-Za-z0-9_][A-Za-z0-9_.:-]*)\2(\s*)\)/gu,
       (_match, before: string, quote: string, id: string, after: string) =>
         `url(${before}${quote}#${rewrite(id)}${quote}${after})`)
     .replace(/\b((?:[\w.-]+:)?href)=(["'])#([^"']+)\2/gu,
@@ -119,7 +124,7 @@ export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
   return result;
 }
 
-export function safeSvgRenderer(source: Buffer): Resvg {
+export function safeSvgRenderer(source: Buffer, targetWidth?: number): Resvg {
   const svg = source.toString("utf8");
   if (
     svg.includes("\0") ||
@@ -134,9 +139,16 @@ export function safeSvgRenderer(source: Buffer): Resvg {
   }
 
   try {
-    const renderer = new Resvg(svg, { font: { loadSystemFonts: false } });
+    const rendererOptions = { font: { loadSystemFonts: false } };
+    const renderer = new Resvg(svg, rendererOptions);
     assertImageDimensions(Math.ceil(renderer.width), Math.ceil(renderer.height));
-    return renderer;
+    if (!targetWidth) return renderer;
+    const scale = targetWidth / renderer.width;
+    assertImageDimensions(targetWidth, Math.ceil(renderer.height * scale));
+    return new Resvg(svg, {
+      ...rendererOptions,
+      fitTo: { mode: "width", value: targetWidth },
+    });
   } catch {
     throw new Error("This SVG could not be rendered safely.");
   }

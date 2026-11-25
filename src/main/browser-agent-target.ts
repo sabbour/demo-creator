@@ -9,13 +9,68 @@ export interface AgentBrowserTargetLifecycle {
     isCurrent: () => boolean,
     onNavigationOrigin?: (landedAddress: string) => Promise<void>,
   ): Promise<void>;
-  returnControl(): Promise<void>;
+  returnControl(approvedOrigin?: string): Promise<void>;
   state(): Promise<ReferenceBrowserStateV3>;
   restoreManual(expectedControlEpoch: number): Promise<unknown>;
   cancel(): Promise<unknown>;
   target(): BrowserAgentTarget | null;
   currentAddress?: () => string | null | Promise<string | null>;
+  navigationPending?: () => boolean;
   onNavigationOrigin?: (landedAddress: string) => Promise<void>;
+}
+
+export interface ReusedAgentBrowserTargetRestore {
+  priorAddress: string | null;
+  currentAddress(): string | null | Promise<string | null>;
+  navigate(address: string): Promise<unknown>;
+  waitSettled(): Promise<void>;
+  restoreBlank?(): Promise<unknown>;
+  restoreManual(): Promise<unknown>;
+  closeTarget(): Promise<unknown>;
+}
+
+const settledQuietPeriodMs = 1500;
+const openSettleDeadlineMs = 10_000;
+
+function isHttpAddress(address: string): boolean {
+  try {
+    const protocol = new URL(address).protocol;
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export async function restoreReusedAgentBrowserTarget(
+  restore: ReusedAgentBrowserTargetRestore,
+): Promise<void> {
+  try {
+    const currentAddress = await restore.currentAddress();
+    if (currentAddress !== restore.priorAddress) {
+      if (restore.priorAddress === "about:blank") {
+        if (restore.restoreBlank) {
+          await restore.restoreBlank();
+          return;
+        }
+        await restore.navigate("about:blank");
+        await restore.waitSettled();
+        if ((await restore.currentAddress()) !== "about:blank") {
+          throw new Error("The browser could not return to a blank page.");
+        }
+      } else if (restore.priorAddress && isHttpAddress(restore.priorAddress)) {
+        await restore.navigate(restore.priorAddress);
+        await restore.waitSettled();
+        if ((await restore.currentAddress()) !== restore.priorAddress) {
+          throw new Error("The browser could not return to the previous page.");
+        }
+      } else {
+        throw new Error("The previous browser address cannot be restored.");
+      }
+    }
+    await restore.restoreManual();
+  } catch {
+    await restore.closeTarget().catch(() => undefined);
+  }
 }
 
 export async function completeAgentBrowserTargetOpen(
@@ -28,17 +83,47 @@ export async function completeAgentBrowserTargetOpen(
   if (!isCurrent()) throw new Error("The browser open request is no longer current.");
   try {
     await lifecycle.navigate(address);
-    if (checkNavigationOrigin && lifecycle.currentAddress) {
-      const navigatedAddress = await lifecycle.currentAddress();
-      if (navigatedAddress) await checkNavigationOrigin(navigatedAddress);
-    }
     await lifecycle.wait(isCurrent, checkNavigationOrigin);
     if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-    if (checkNavigationOrigin && lifecycle.currentAddress) {
-      const settledAddress = await lifecycle.currentAddress();
-      if (settledAddress) await checkNavigationOrigin(settledAddress);
+    let settledAddress: string | null = null;
+    let approvedOrigin: string | undefined;
+    if (lifecycle.currentAddress) {
+      settledAddress = await lifecycle.currentAddress();
+      const overallDeadline = Date.now() + openSettleDeadlineMs;
+      let quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+      while (Date.now() < quietUntil) {
+        if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+        const delayMs = Math.min(25, Math.max(0, quietUntil - Date.now()));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+        const observed = await lifecycle.currentAddress();
+        // A sign-in page that posts back to the site keeps its address until the
+        // site answers, so a pending navigation is not a quiet page.
+        if (observed !== settledAddress || lifecycle.navigationPending?.()) {
+          settledAddress = observed;
+          await lifecycle.wait(isCurrent, checkNavigationOrigin);
+          if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+          settledAddress = await lifecycle.currentAddress();
+          quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+        }
+      }
+      if (!settledAddress || !isHttpAddress(settledAddress)) {
+        throw new Error("The browser did not open an HTTP or HTTPS page.");
+      }
+      await checkNavigationOrigin?.(settledAddress);
+      approvedOrigin = new URL(settledAddress).origin;
     }
-    await lifecycle.returnControl();
+    if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+    await lifecycle.returnControl(approvedOrigin);
+    if (isCurrent() && lifecycle.currentAddress) {
+      const handedOffAddress = await lifecycle.currentAddress();
+      if (!handedOffAddress || !isHttpAddress(handedOffAddress)) {
+        throw new Error("The browser did not open an HTTP or HTTPS page.");
+      }
+      if (handedOffAddress !== settledAddress) {
+        await checkNavigationOrigin?.(handedOffAddress);
+      }
+    }
   } catch (error) {
     try {
       await lifecycle.cancel();

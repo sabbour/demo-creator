@@ -66,9 +66,14 @@ import {
 } from "./agent-runtime.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
-import { CopilotDiagnostics, DiagnosticLoggingError, diagnosticLoggingNotices } from "./copilot-diagnostics.js";
+import {
+  CopilotDiagnostics,
+  DiagnosticLoggingError,
+  diagnosticLoggingNotices,
+  type ToolCallDiagnostic
+} from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
-import { strictResponseSchema } from "./strict-response-schema.js";
+import { responseGrammarBudget, strictResponseSchema } from "./strict-response-schema.js";
 import {
   SdkCanvasAdapter,
   sdkCanvasProvider,
@@ -129,13 +134,17 @@ export const generatedChatBatchResponseSchema = z.object({
 }).strict();
 
 export interface DraftSession {
+  readonly workspacePath?: string | undefined;
   onMessageDelta?(listener: (delta: string) => void): () => void;
   onPackActivity?(listener: (update: PackChatActivityUpdate) => void): () => void;
+  onToolCall?(listener: (call: ToolCallDiagnostic) => void): () => void;
   canvasSession?: CanvasSessionTransport;
   getActiveAccount?(): Promise<unknown>;
   getSelectedAgent?(): Promise<string | null>;
-  sendAndWait(prompt: string, schema: z.ZodType, timeout?: number): Promise<unknown>;
-  sendWithAttachments?(prompt: string, schema: z.ZodType, attachments: ResourceBlob[], timeout?: number): Promise<unknown>;
+  sendAndWait(prompt: string, schema: z.ZodType, timeout?: number, responseGrammarBudget?: number): Promise<unknown>;
+  sendWithAttachments?(
+    prompt: string, schema: z.ZodType, attachments: ResourceBlob[], timeout?: number, responseGrammarBudget?: number,
+  ): Promise<unknown>;
   abort?(): Promise<void>;
   disconnect(): Promise<void>;
 }
@@ -321,7 +330,7 @@ export function sessionOptions(
     memory: { enabled: false },
     skipEmbeddingRetrieval: true,
     embeddingCacheStorage: "in-memory",
-    infiniteSessions: { enabled: false },
+    infiniteSessions: { enabled: true },
     ...canvasOptions
   };
 }
@@ -412,6 +421,32 @@ export class CopilotService {
           const session = await client.createSession(config);
           return {
             canvasSession: session,
+            get workspacePath() { return session.workspacePath; },
+            onToolCall: (listener: (call: ToolCallDiagnostic) => void) => {
+              const started = new Map<string, { toolName: string; at: number }>();
+              const unsubscribes = [
+                session.on("tool.execution_start", (event) => {
+                  started.set(event.data.toolCallId, { toolName: event.data.toolName, at: Date.now() });
+                }),
+                session.on("tool.execution_complete", (event) => {
+                  const start = started.get(event.data.toolCallId);
+                  started.delete(event.data.toolCallId);
+                  listener({
+                    toolName: start?.toolName ?? "unknown",
+                    durationMs: start ? Date.now() - start.at : -1,
+                    success: Boolean(event.data.success),
+                    errorCode: event.data.error?.code,
+                    resultChars: event.data.result?.content?.length ?? 0,
+                  });
+                }),
+              ];
+              return () => {
+                started.clear();
+                for (const unsubscribe of unsubscribes) {
+                  try { unsubscribe(); } catch { /* Best-effort unsubscribe during teardown. */ }
+                }
+              };
+            },
             getActiveAccount: () => session.rpc.accounts.get({ query: { kind: "activeAccount" } }),
             getSelectedAgent: async () => {
               const current = await session.rpc.agent.getCurrent();
@@ -493,9 +528,10 @@ export class CopilotService {
                 }
               };
             },
-            sendAndWait: (prompt, schema, timeout) => session.sendAndWait(prompt, strictResponseSchema(schema), timeout),
-            sendWithAttachments: (prompt, schema, attachments, timeout) =>
-              session.sendAndWait({ prompt, attachments }, strictResponseSchema(schema), timeout),
+            sendAndWait: (prompt, schema, timeout, budget) =>
+              session.sendAndWait(prompt, strictResponseSchema(schema, budget), timeout),
+            sendWithAttachments: (prompt, schema, attachments, timeout, budget) =>
+              session.sendAndWait({ prompt, attachments }, strictResponseSchema(schema, budget), timeout),
             abort: () => session.abort(), disconnect: () => session.disconnect()
           };
         }
@@ -1222,6 +1258,7 @@ export class CopilotService {
       this.accountingSession = accounting;
       const session = await client.createSession({
         ...sessionOptions(model, workDirectory, configRoot, "Read account quota without a model request."),
+        infiniteSessions: { enabled: false },
         sessionId: accounting.sessionId
       });
       accounting.session = session;
@@ -1977,6 +2014,7 @@ export class CopilotService {
     let generationFailed = false;
     let unsubscribe: (() => void) | undefined;
     let unsubscribeActivity: (() => void) | undefined;
+    let unsubscribeToolCalls: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
     let acceptingDeltas = true;
@@ -2100,6 +2138,14 @@ export class CopilotService {
       }, () => {});
       session = await Promise.race([creating, interrupted]);
       this.activeSession = session;
+      if (session.workspacePath !== undefined && !isInsideDirectory(sessionRoot, session.workspacePath)) {
+        throw new Error("The Copilot session workspace is outside the Demo Creator session folder. No request was sent.");
+      }
+      unsubscribeToolCalls = session.onToolCall?.((call) => {
+        void this.diagnostics.recordToolCall(runId, call, { taskName, modelId }).catch(() =>
+          console.error(diagnosticLoggingNotices.failed)
+        );
+      });
       if (agentMismatchError) {
         throw agentMismatchError;
       }
@@ -2170,14 +2216,17 @@ export class CopilotService {
         throw new Error("This SDK session has no verified attachment route. No request was sent.");
       }
       beforeDispatch?.();
+      const grammarBudget = responseGrammarBudget(browserTools);
       const result = await Promise.race([interrupted, attachments.length
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
             sendPrompt, schema, attachments,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
+            grammarBudget,
           ), { taskName, modelId })
         : this.sdkRequest(runId, "send", logging, () => session!.sendAndWait(
             sendPrompt, schema,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
+            grammarBudget,
           ), { taskName, modelId })]);
       const normalized = normalize(result);
       if (canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {
@@ -2196,6 +2245,7 @@ export class CopilotService {
       this.rejectActiveRequest = undefined;
       try { unsubscribe?.(); } catch (error) { cleanupErrors.push(error); }
       try { unsubscribeActivity?.(); } catch (error) { cleanupErrors.push(error); }
+      try { unsubscribeToolCalls?.(); } catch (error) { cleanupErrors.push(error); }
       if (this.activeSession === session) {
         this.activeSession = undefined;
       }
@@ -2496,6 +2546,12 @@ async function isAccountingConfigRoot(accounting: AccountingSession): Promise<bo
     await isRealDirectory(accounting.accountingRoot) &&
     await isRealDirectory(path.dirname(accounting.configRoot)) &&
     await isRealDirectory(accounting.configRoot);
+}
+
+function isInsideDirectory(parent: string, child: string): boolean {
+  const relativePath = path.relative(parent, child);
+  return relativePath !== "" && relativePath !== ".." &&
+    !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
 }
 
 async function cleanupAccountingSessionPaths(accounting: AccountingSession): Promise<void> {

@@ -65,6 +65,16 @@ export interface BrowserAgentControlOptions {
     hostname: string,
     options: { all: true; verbatim: true },
   ): Promise<Array<{ address: string; family: number }>>;
+  iconHopTransport?(request: {
+    url: URL;
+    remainingBudget: number;
+    name: string;
+    signal?: AbortSignal | undefined;
+  }): Promise<{
+    status: number;
+    headers: Record<string, string | undefined>;
+    body?: Uint8Array;
+  }>;
   userDataDirectory?: string;
   permissionService?: PermissionService;
   packApprovalsFilePath?: string;
@@ -165,6 +175,7 @@ interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
   categorySelector: string | null;
   categoryIndex: number;
   sourceId: string;
+  sourceName?: string;
   targetIndex: number;
 }
 
@@ -249,6 +260,7 @@ type PersistedIconInventoryV2 = {
 
 const maxSnapshotLength = 20_000;
 const actionTimeoutMs = 10_000;
+const settledQuietPeriodMs = 1500;
 const maxAgentBrowserTabs = 4;
 
 function cleanIconCategoryLabel(value: string): string {
@@ -860,7 +872,6 @@ export class BrowserAgentControl {
         sourceUrl = new URL(selected.sourceUrl, pageUrl).href;
         const fetched = await abortable(
           this.fetchPermittedIconBytes(
-            page,
             sourceUrl,
             permittedOrigins,
             packLimitsIconCollectionV2.fileBytes,
@@ -1049,6 +1060,7 @@ export class BrowserAgentControl {
               svgContent: string | null;
               svgIdentityContent: string | null;
               name: string;
+              observedName: string;
               selector: string;
               kind: "image" | "svg";
               imageSrc?: string | null;
@@ -1178,6 +1190,7 @@ export class BrowserAgentControl {
                 svgContent,
                 svgIdentityContent,
                 name,
+                observedName: explicitName,
                 selector,
                 kind: image ? "image" : "svg",
                 imageSrc: image ? (image.currentSrc || image.src || null) : null,
@@ -1219,12 +1232,12 @@ export class BrowserAgentControl {
             const itemPath = [...categoryPath, ...(entry.sectionPath ?? [])]
               .map(cleanIconCategoryLabel);
             const position = entry.ordinal ?? offset + summary.observedCount;
-            const identityPosition = /^Page icon \d+$/u.test(entry.name) ? position : null;
+            const identityPosition = entry.observedName ? null : position;
             const resolvedStableId = entry.stableId
               ? entry.stableId
               : `observed-${createHash("sha256").update(JSON.stringify([
                 sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath,
-                entry.name, identityPosition, contentHash,
+                entry.observedName, identityPosition, contentHash,
               ])).digest("hex")}`;
             categoryIds.add(resolvedStableId);
             if (itemsByStableId.has(resolvedStableId)) continue;
@@ -1263,6 +1276,7 @@ export class BrowserAgentControl {
               categorySelector: rootDiscoveryComplete ? null : categorySelector,
               categoryIndex,
               sourceId: entry.stableId,
+              sourceName: entry.observedName,
               targetIndex,
             };
             itemsByStableId.set(resolvedStableId, stored);
@@ -1489,34 +1503,13 @@ export class BrowserAgentControl {
       if (owner) {
         await this.ensureOriginApproved(stored.rootOrigin, owner);
         if (!this.tabExists(stored.tabId, stored.browserId) && this.options.openTarget) {
-          const checkInventoryOpenedOrigin = async (landedUrl: string) => {
-            if (!isAllowedPublicReferenceUrl(landedUrl)) {
-              throw new Error("Only an http or https page without embedded credentials can be shared.");
-            }
-            if (this.canAutoApproveSameSite(owner, stored!.startUrl, landedUrl)) {
-              this.approveOrigin(landedUrl, owner);
-              return;
-            }
-            await this.ensureOriginApproved(landedUrl, owner);
-          };
+          const checkInventoryOpenedOrigin = this.openedOriginCheck(owner, stored.startUrl);
           const opened = await this.options.openTarget(
             stored.startUrl,
             owner,
             () => !options?.signal?.aborted,
             checkInventoryOpenedOrigin,
           );
-          const preAttachUrl = this.options.getTargetUrl?.(opened.browserId);
-          if (preAttachUrl) {
-            try {
-              await checkInventoryOpenedOrigin(preAttachUrl);
-            } catch (error) {
-              await opened.cancel?.().catch(() => undefined);
-              if (!opened.reused) {
-                await this.options.closeTarget?.(opened.browserId, owner).catch(() => undefined);
-              }
-              throw error;
-            }
-          }
           const wasSharing = Boolean(this.browser);
           const previousBrowser = this.browser;
           const previousBrowserId = this.browserId;
@@ -1880,10 +1873,9 @@ export class BrowserAgentControl {
                   : null;
                 if ((!direct || direct.kind !== entry.kind ||
                     direct.sourceId !== entry.sourceId ||
-                    direct.name !== entry.displayName) &&
-                    (Boolean(entry.sourceId) ||
-                      !/^Page icon \d+$/u.test(entry.displayName))) {
-                  fallbackKeys.add(`${entry.kind}\0${entry.sourceId}\0${entry.displayName}`);
+                    direct.name !== entry.sourceName) &&
+                    (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
+                  fallbackKeys.add(`${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`);
                 } else if (direct) {
                   directMatchElements.add(direct.element);
                 }
@@ -1947,13 +1939,12 @@ export class BrowserAgentControl {
               ? inspected.get(directMatches[0]!)
               : null;
             let candidate = direct && direct.kind === entry.kind &&
-              direct.sourceId === entry.sourceId && direct.name === entry.displayName
+              direct.sourceId === entry.sourceId && direct.name === entry.sourceName
               ? direct
               : null;
-            if (!candidate && (Boolean(entry.sourceId) ||
-                !/^Page icon \d+$/u.test(entry.displayName))) {
+            if (!candidate && (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
               const candidates = candidatesByKey.get(
-                `${entry.kind}\0${entry.sourceId}\0${entry.displayName}`,
+                `${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`,
               ) ?? [];
               if (candidates.length === 1) {
                 candidate = candidates[0]!;
@@ -2023,7 +2014,7 @@ export class BrowserAgentControl {
             stableId: item.stableId,
             selector: item.selector,
             sourceId: item.sourceId,
-            displayName: item.displayName,
+            sourceName: item.sourceName ?? item.displayName,
             kind: item.kind,
           })),
           iconSelector,
@@ -2111,7 +2102,6 @@ export class BrowserAgentControl {
           const fetched = await Promise.all(chunk.map(async ({ item, sourceUrl }) => {
             const { mime, bytes, finalUrl } = await abortable(
               this.fetchPermittedIconBytes(
-                extractionPage,
                 sourceUrl,
                 permittedAssetOrigins,
                 packLimitsIconCollectionV2.fileBytes,
@@ -2791,7 +2781,6 @@ export class BrowserAgentControl {
   }
 
   private async fetchPermittedIconBytes(
-    page: Page,
     initialUrl: string,
     permittedOrigins: ReadonlySet<string>,
     remainingBudget: number,
@@ -2804,7 +2793,6 @@ export class BrowserAgentControl {
   }> {
     let currentUrl = initialUrl;
     let sawHttps = false;
-    const hasMockedPageRequest = Object.prototype.hasOwnProperty.call(page, "request");
     for (let hop = 0; hop <= 5; hop++) {
       throwIfAborted(signal, "Icon acquisition was cancelled.");
       const parsed = new URL(currentUrl);
@@ -2820,64 +2808,64 @@ export class BrowserAgentControl {
         sawHttps = true;
       }
 
-      if (hasMockedPageRequest) {
+      let hopResult: {
+        status: number;
+        headers: Record<string, string | undefined>;
+        body?: Uint8Array;
+      };
+      if (this.options.iconHopTransport) {
         if (this.options.dnsLookup) {
           await this.validateAndResolveHost(parsed.hostname, this.options.dnsLookup, name);
         }
-        const response = await abortable(
-          page.request.get(currentUrl, {
-            timeout: packLimitsIconCollectionV2.acquisitionItemTimeoutMs,
-            maxRedirects: 0,
+        const rawHop = await abortable(
+          this.options.iconHopTransport({
+            url: parsed,
+            remainingBudget,
+            name,
+            signal,
           }),
           signal,
           "Icon acquisition was cancelled.",
         );
         throwIfAborted(signal, "Icon acquisition was cancelled.");
-        const status = response.status();
-        if (status >= 300 && status < 400) {
-          const location = response.headers()["location"];
-          if (!location || hop === 5) {
-            throw new Error(`The approved icon "${name}" exceeded allowed redirects.`);
+        const normalizedHeaders: Record<string, string | undefined> = {};
+        for (const [key, value] of Object.entries(rawHop.headers)) {
+          normalizedHeaders[key.toLowerCase()] = value;
+        }
+        if (rawHop.status >= 300 && rawHop.status < 400) {
+          hopResult = { status: rawHop.status, headers: normalizedHeaders };
+        } else {
+          if (rawHop.status < 200 || rawHop.status >= 300) {
+            throw new Error(`The approved icon "${name}" could not be read.`);
           }
-          currentUrl = new URL(location, currentUrl).href;
-          continue;
-        }
-        if (!response.ok()) {
-          throw new Error(`The approved icon "${name}" could not be read.`);
-        }
-        const contentLengthHeader = response.headers()["content-length"];
-        if (contentLengthHeader !== undefined) {
-          const declaredLength = Number(contentLengthHeader);
-          if (Number.isFinite(declaredLength) &&
-              (declaredLength > packLimitsIconCollectionV2.fileBytes || declaredLength > remainingBudget)) {
-            throw new Error(`The approved icon "${name}" exceeds the byte limit before download.`);
+          const maxAllowedBytes = Math.min(packLimitsIconCollectionV2.fileBytes, remainingBudget);
+          const contentLengthHeader = normalizedHeaders["content-length"];
+          if (contentLengthHeader !== undefined) {
+            const declaredLength = Number(contentLengthHeader);
+            if (Number.isFinite(declaredLength) && declaredLength > maxAllowedBytes) {
+              throw new Error(`The approved icon "${name}" exceeds the byte limit before download.`);
+            }
           }
+          const header = normalizedHeaders["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+          if (header !== "image/png" && header !== "image/jpeg" &&
+              header !== "image/webp" && header !== "image/svg+xml") {
+            throw new Error(`The approved icon "${name}" has an unsupported file type.`);
+          }
+          if (!rawHop.body || !rawHop.body.byteLength || rawHop.body.byteLength > maxAllowedBytes) {
+            throw new Error(`The approved icon "${name}" exceeds the byte limit.`);
+          }
+          hopResult = { status: rawHop.status, headers: normalizedHeaders, body: rawHop.body };
         }
-        const header = response.headers()["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
-        if (header !== "image/png" && header !== "image/jpeg" &&
-            header !== "image/webp" && header !== "image/svg+xml") {
-          throw new Error(`The approved icon "${name}" has an unsupported file type.`);
-        }
-        const body = new Uint8Array(await abortable(
-          response.body(),
+      } else {
+        hopResult = await this.fetchIconHopWithPinnedSocket(
+          parsed,
+          remainingBudget,
+          name,
           signal,
-          "Icon acquisition was cancelled.",
-        ));
+        );
         throwIfAborted(signal, "Icon acquisition was cancelled.");
-        if (!body.byteLength || body.byteLength > packLimitsIconCollectionV2.fileBytes ||
-            body.byteLength > remainingBudget) {
-          throw new Error(`The approved icon "${name}" exceeds the byte limit.`);
-        }
-        return { mime: header, bytes: body, finalUrl: currentUrl };
       }
 
-      const hopResult = await this.fetchIconHopWithPinnedSocket(
-        parsed,
-        remainingBudget,
-        name,
-        signal,
-      );
-      throwIfAborted(signal, "Icon acquisition was cancelled.");
       if (hopResult.status >= 300 && hopResult.status < 400) {
         const location = hopResult.headers["location"];
         if (!location || hop === 5) {
@@ -3297,16 +3285,7 @@ export class BrowserAgentControl {
           }
           const openingGeneration = this.generation;
           assertRequestCurrent();
-          const checkOpenedOrigin = async (landedUrl: string) => {
-            if (!isAllowedPublicReferenceUrl(landedUrl)) {
-              throw new Error("Only an http or https page without embedded credentials can be shared.");
-            }
-            if (this.canAutoApproveSameSite(expectedOwner, address, landedUrl)) {
-              this.approveOrigin(landedUrl, expectedOwner);
-              return;
-            }
-            await this.ensureOriginApproved(landedUrl, expectedOwner);
-          };
+          const checkOpenedOrigin = this.openedOriginCheck(expectedOwner, address);
           const openedTarget = await this.options.openTarget(
             address,
             expectedOwner,
@@ -3332,18 +3311,6 @@ export class BrowserAgentControl {
               await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
             }
             throw error;
-          }
-          const preAttachUrl = this.options.getTargetUrl?.(openedTarget.browserId);
-          if (preAttachUrl) {
-            try {
-              await checkOpenedOrigin(preAttachUrl);
-            } catch (error) {
-              await openedTarget.cancel?.().catch(() => undefined);
-              if (!openedTarget.reused) {
-                await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
-              }
-              throw error;
-            }
           }
           const previousBrowser = this.browser;
           const previousBrowserId = this.browserId;
@@ -3623,15 +3590,21 @@ export class BrowserAgentControl {
             unresolvedTargets: inventory.unresolvedTargets,
             categories: inventory.categories,
             sampleNames: inventory.items.slice(0, 12).map((item) => item.name),
-            note: "The host cached the discovered inventory. After retrying any missing scope, propose acquire-browser-inventory with pageUrl, inventoryHash, expectedCount: totalCount, and sourceLabel for author approval.",
+            note: "The host cached the discovered inventory. After retrying any missing scope, call pack_download_icons with this inventoryHash.",
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
         { target, tabId }, async (page, args) => {
-          await this.runWithNavigationOriginGuard(page, expectedOwner, async () => {
+          const previousAddress = page.url();
+          await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
             await page.locator(requireText(args.target, "target")).click({ timeout: actionTimeoutMs });
-          });
+          }, assertOwner);
+          assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
+          if (this.activeTabId) {
+            const active = this.logicalTabs.get(this.activeTabId);
+            if (active) active.address = current.address;
+          }
           return `Clicked ${args.target}. Address: ${safePageAddress(current.address)}`;
         }, this.generation, this.browserId!, ownerGuard, ["target"], expectedOwner),
       this.tool("browser_type", "Replace the text in one field on the shared browser page.",
@@ -3653,10 +3626,16 @@ export class BrowserAgentControl {
       this.tool("browser_press", "Press one key on the shared browser page, for example Enter.",
         { key: { type: "string", description: "A Playwright key name, for example Enter or Tab." }, tabId },
         async (page, args) => {
-          await this.runWithNavigationOriginGuard(page, expectedOwner, async () => {
+          const previousAddress = page.url();
+          await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
             await page.keyboard.press(requireText(args.key, "key"));
-          });
+          }, assertOwner);
+          assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
+          if (this.activeTabId) {
+            const active = this.logicalTabs.get(this.activeTabId);
+            if (active) active.address = current.address;
+          }
           return `Pressed ${args.key}. Address: ${safePageAddress(current.address)}`;
         }, this.generation, this.browserId!, ownerGuard, ["key"], expectedOwner),
       this.tool("browser_scroll", "Scroll the shared browser page up or down.",
@@ -3672,19 +3651,14 @@ export class BrowserAgentControl {
         { url: { type: "string", description: "An http or https address." }, tabId },
         async (page, args) => {
           const address = requireWebAddress(args.url);
+          const previousAddress = page.url();
           await this.ensureOriginApproved(address, expectedOwner);
           assertOwner();
           this.observePageSubresources(page, expectedOwner);
-          const approvedNavigationOrigin = safeOrigin(address);
-          await this.runWithNavigationOriginGuard(page, expectedOwner, async () => {
-            await page.goto(address, { timeout: actionTimeoutMs * 3 });
-          }, { approvedNavigationOrigin });
-          const current = this.currentPage(this.generation, this.browserId!);
-          if (this.canAutoApproveSameSite(expectedOwner, address, current.address)) {
-            this.approveOrigin(current.address, expectedOwner);
-          }
-          await this.ensureOriginApproved(current.address, expectedOwner);
+          await page.goto(address, { timeout: actionTimeoutMs * 3 });
+          await this.settleAndVerifyNavigation(page, expectedOwner, address, previousAddress, assertOwner, true);
           assertOwner();
+          const current = this.currentPage(this.generation, this.browserId!);
           const title = await page.title();
           const afterRead = this.currentPage(this.generation, this.browserId!);
           if (afterRead.address !== current.address) throw new Error("The page changed while it loaded.");
@@ -4095,6 +4069,247 @@ export class BrowserAgentControl {
     return isSameApprovedSite(approvedUrlOrOrigin, candidateUrlOrOrigin);
   }
 
+  private openedOriginCheck(
+    owner: BrowserOwnerToken | null,
+    requestedUrl: string,
+  ): (landedUrl: string) => Promise<void> {
+    return async (landedUrl: string) => {
+      if (!isAllowedPublicReferenceUrl(landedUrl)) {
+        throw new Error("Only an http or https page without embedded credentials can be shared.");
+      }
+      if (this.canAutoApproveSameSite(owner, requestedUrl, landedUrl)) {
+        this.approveOrigin(landedUrl, owner);
+        return;
+      }
+      await this.ensureOriginApproved(landedUrl, owner);
+    };
+  }
+
+  private async runActionAndSettleNavigation(
+    page: Page,
+    expectedOwner: BrowserOwnerToken | null,
+    previousAddress: string,
+    action: () => Promise<void>,
+    assertOwner?: () => void,
+  ): Promise<void> {
+    if (typeof page.on !== "function" || typeof page.off !== "function") {
+      await action();
+      await this.settleAndVerifyNavigation(
+        page,
+        expectedOwner,
+        previousAddress,
+        previousAddress,
+        assertOwner,
+        page.url() !== previousAddress,
+      );
+      return;
+    }
+    const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+    let navStarted = false;
+    let navCommitted = false;
+    let navFailed = false;
+    let markNavStarted: (() => void) | null = null;
+    let markNavDone: (() => void) | null = null;
+    const navStartedPromise = new Promise<void>((resolve) => {
+      markNavStarted = resolve;
+    });
+    const navDonePromise = new Promise<void>((resolve) => {
+      markNavDone = resolve;
+    });
+    const isMainFrameRequest = (req: { isNavigationRequest?: () => boolean; frame?: () => unknown }) => {
+      try {
+        return Boolean(req.isNavigationRequest?.() && (!mainFrame || req.frame?.() === mainFrame));
+      } catch {
+        return false;
+      }
+    };
+    const onRequest = (req: { isNavigationRequest?: () => boolean; frame?: () => unknown }) => {
+      if (isMainFrameRequest(req)) {
+        navStarted = true;
+        markNavStarted?.();
+      }
+    };
+    const onRequestFailed = (req: { isNavigationRequest?: () => boolean; frame?: () => unknown }) => {
+      if (isMainFrameRequest(req)) {
+        navFailed = true;
+        markNavDone?.();
+      }
+    };
+    const onFrameNavigated = (frame: unknown) => {
+      if (!mainFrame || frame === mainFrame) {
+        navStarted = true;
+        navCommitted = true;
+        markNavStarted?.();
+        markNavDone?.();
+      }
+    };
+    page.on("request", onRequest);
+    page.on("requestfailed", onRequestFailed);
+    page.on("framenavigated", onFrameNavigated);
+    try {
+      await action();
+      if (!navStarted && page.url() === previousAddress) {
+        await Promise.race([
+          navStartedPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 50)),
+        ]);
+      }
+      if (navStarted && !navCommitted && !navFailed && page.url() === previousAddress) {
+        await Promise.race([
+          navDonePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, actionTimeoutMs)),
+        ]);
+      }
+      if ((navStarted || page.url() !== previousAddress) &&
+          typeof page.waitForLoadState === "function") {
+        await page.waitForLoadState("load", { timeout: actionTimeoutMs }).catch(() => undefined);
+      }
+    } finally {
+      page.off("request", onRequest);
+      page.off("requestfailed", onRequestFailed);
+      page.off("framenavigated", onFrameNavigated);
+    }
+    await this.settleAndVerifyNavigation(
+      page,
+      expectedOwner,
+      previousAddress,
+      previousAddress,
+      assertOwner,
+      navStarted || page.url() !== previousAddress,
+    );
+  }
+
+  private async settleAndVerifyNavigation(
+    page: Page,
+    expectedOwner: BrowserOwnerToken | null,
+    referenceAddress: string,
+    previousAddress: string,
+    assertOwner?: () => void,
+    waitForQuietPeriod = true,
+  ): Promise<void> {
+    const requestSignal = this.options.getRequestSignal?.();
+    const activeGeneration = this.generation;
+    const activeBrowserId = this.browserId;
+    const checkCurrent = () => {
+      throwIfAborted(requestSignal, "The browser request was stopped.");
+      assertOwner?.();
+      if (activeBrowserId) {
+        this.assertCurrentShare(activeGeneration, activeBrowserId);
+      }
+    };
+    checkCurrent();
+    if (typeof page.waitForLoadState === "function") {
+      await abortable(
+        page.waitForLoadState("load", { timeout: actionTimeoutMs }).catch(() => undefined),
+        requestSignal,
+        "The browser request was stopped.",
+      );
+      checkCurrent();
+    }
+    if (waitForQuietPeriod) {
+      let settledAddress = page.url();
+      const overallDeadline = Date.now() + actionTimeoutMs;
+      let quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+      while (Date.now() < quietUntil) {
+        checkCurrent();
+        const delayMs = Math.min(25, Math.max(0, quietUntil - Date.now()));
+        await abortable(
+          new Promise<void>((resolve) => setTimeout(resolve, delayMs)),
+          requestSignal,
+          "The browser request was stopped.",
+        );
+        checkCurrent();
+        const observed = page.url();
+        if (observed !== settledAddress) {
+          settledAddress = observed;
+          if (typeof page.waitForLoadState === "function") {
+            const remainingMs = Math.max(100, overallDeadline - Date.now());
+            await abortable(
+              page.waitForLoadState("load", { timeout: remainingMs }).catch(() => undefined),
+              requestSignal,
+              "The browser request was stopped.",
+            );
+            checkCurrent();
+            settledAddress = page.url();
+          }
+          quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+        }
+      }
+    }
+    const current = this.currentPage(this.generation, this.browserId!);
+    if (this.canAutoApproveSameSite(expectedOwner, referenceAddress, current.address)) {
+      this.approveOrigin(current.address, expectedOwner);
+    }
+    try {
+      await this.ensureOriginApproved(current.address, expectedOwner);
+    } catch (error) {
+      await this.restoreUnapprovedPage(page, previousAddress, expectedOwner);
+      throw error;
+    }
+  }
+
+  private async restoreUnapprovedPage(
+    page: Page,
+    previousAddress: string,
+    expectedOwner: BrowserOwnerToken | null,
+  ): Promise<void> {
+    const isSafeCurrentUrl = (candidate: string): boolean => {
+      if (candidate === "about:blank") return true;
+      if (!safeOrigin(candidate)) return false;
+      try {
+        return this.unapprovedOriginFor(candidate, expectedOwner) === null;
+      } catch {
+        return false;
+      }
+    };
+    const updateActiveTabAddress = (address: string) => {
+      if (!this.activeTabId) return;
+      const active = this.logicalTabs.get(this.activeTabId);
+      if (active) active.address = address;
+    };
+    if (isSafeCurrentUrl(page.url())) {
+      updateActiveTabAddress(page.url());
+      return;
+    }
+    if (isSafeCurrentUrl(previousAddress) && typeof page.goto === "function") {
+      await page.goto(previousAddress, { timeout: actionTimeoutMs }).catch(() => undefined);
+      if (isSafeCurrentUrl(page.url())) {
+        updateActiveTabAddress(page.url());
+        return;
+      }
+    }
+    const activeTab = this.activeTabId ? this.logicalTabs.get(this.activeTabId) : undefined;
+    if (activeTab?.agentOpened && this.logicalTabs.size > 1 &&
+        expectedOwner && this.options.closeTarget && this.browserId) {
+      const closingTabId = this.activeTabId!;
+      await this.options.closeTarget(activeTab.browserId, expectedOwner).catch(() => undefined);
+      const connection = this.connections.get(activeTab.browserId);
+      this.connections.delete(activeTab.browserId);
+      if (connection) await this.closeConnection(connection);
+      this.logicalTabs.delete(closingTabId);
+      const remaining = [...this.logicalTabs.entries()][0];
+      if (remaining) {
+        await this.options.switchTarget?.(remaining[1].browserId, expectedOwner).catch(() => undefined);
+        const switchedBrowser = this.connections.get(remaining[1].browserId);
+        if (switchedBrowser) {
+          this.browser = switchedBrowser;
+          this.browserId = remaining[1].browserId;
+        }
+        this.activeTabId = remaining[0];
+      }
+      this.emit();
+      return;
+    }
+    if (typeof page.goto === "function") {
+      await page.goto("about:blank").catch(() => undefined);
+      if (isSafeCurrentUrl(page.url())) {
+        updateActiveTabAddress(page.url());
+        return;
+      }
+    }
+    await this.stop("The shared page navigated to an unapproved site.");
+  }
+
   private async cleanupUnapprovedTarget(params: {
     openedTarget: BrowserAgentTarget;
     owner: BrowserOwnerToken | null;
@@ -4352,78 +4567,6 @@ export class BrowserAgentControl {
       return await promise;
     } finally {
       this.pendingOriginApprovals.delete(key);
-    }
-  }
-
-  private async runWithNavigationOriginGuard<T>(
-    page: Page,
-    expectedOwner: BrowserOwnerToken | null,
-    fn: () => Promise<T>,
-    guardOptions?: { approvedNavigationOrigin?: string | null },
-  ): Promise<T> {
-    if (expectedOwner?.kind !== "pack" || !this.options.requestOriginApproval ||
-        typeof page.route !== "function" || typeof page.unroute !== "function") {
-      return fn();
-    }
-    const navigationBlock: {
-      blocked: { origin: string; reason: BrowserOriginApprovalFailureReason } | null;
-    } = { blocked: null };
-    const handler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
-      const req = route.request();
-      let isMainFrameNav = false;
-      try {
-        isMainFrameNav = req.isNavigationRequest() && req.frame() === page.mainFrame();
-      } catch {
-        isMainFrameNav = false;
-      }
-      if (!isMainFrameNav) {
-        await route.fallback().catch(() => undefined);
-        return;
-      }
-      const origin = safeOrigin(req.url());
-      if (!origin || this.approvedSetForSession(expectedOwner).has(origin)) {
-        await route.fallback().catch(() => undefined);
-        return;
-      }
-      const approvedNavOrigin = guardOptions?.approvedNavigationOrigin ?? null;
-      if (approvedNavOrigin && isAllowedPublicReferenceUrl(req.url()) &&
-          this.canAutoApproveSameSite(expectedOwner, approvedNavOrigin, origin)) {
-        this.approveOrigin(origin, expectedOwner);
-        await route.fallback().catch(() => undefined);
-        return;
-      }
-      const outcome = await this.requestAndRememberOriginApproval(origin, expectedOwner);
-      if (outcome.approved) {
-        await route.fallback().catch(() => undefined);
-      } else {
-        navigationBlock.blocked = { origin, reason: outcome.reason };
-        await route.abort("aborted").catch(() => undefined);
-      }
-    };
-    await page.route("**/*", handler);
-    try {
-      const result = await fn();
-      if (navigationBlock.blocked) {
-        if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
-          await page.goBack().catch(() => undefined);
-        }
-        throw originApprovalError(navigationBlock.blocked.origin, navigationBlock.blocked.reason);
-      }
-      return result;
-    } catch (error) {
-      if (navigationBlock.blocked) {
-        if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
-          await page.goBack().catch(() => undefined);
-        }
-        throw originApprovalError(navigationBlock.blocked.origin, navigationBlock.blocked.reason);
-      }
-      throw error;
-    } finally {
-      try {
-        await page.unroute("**/*", handler);
-      } catch {
-        // The page or browser is closed.
-      }
     }
   }
 }
