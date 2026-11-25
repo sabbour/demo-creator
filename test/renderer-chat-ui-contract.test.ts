@@ -12,6 +12,7 @@ import * as ts from "typescript";
 import { buildStoryDiff } from "../src/shared/chat.js";
 import type { Story } from "../src/shared/model.js";
 import { finalizePackChatActivity } from "../src/shared/pack-chat-activity.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -51,6 +52,7 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.rendererErrorText ??= rendererErrorText;
   context.isHomeDestination ??= () => !context.project || context.homeSelected === true;
   context.actionFormDraft ??= null;
   context.reviewSavePendingEditionId ??= null;

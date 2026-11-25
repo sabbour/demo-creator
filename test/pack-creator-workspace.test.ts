@@ -711,7 +711,9 @@ test("Pack Chat load preserves an auto-promoted intake reply until its build fin
     currentSnapshot: (window: ReferenceBrowserWindow) =>
       window === harness.window ? iconSnapshot : null,
     setDiscoveredInventory: async () => iconSnapshot,
+    startPackChatDownloadTask: async () => iconSnapshot,
     addBrowserInventory: async () => iconSnapshot,
+    settlePackChatDownloadTask: async () => iconSnapshot,
     buildForAgent: async () => {
       buildStarted.resolve();
       iconSnapshot = await buildGate.promise;
@@ -2296,6 +2298,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     let iconService!: PackIconCollectionWorkspaceService;
     let harness!: ReturnType<typeof createHarness>;
     let attempts = 0;
+    let buildAttempts = 0;
     let failBuild = true;
     iconService = new PackIconCollectionWorkspaceService({
       store,
@@ -2319,6 +2322,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     });
     const buildForAgent = iconService.buildForAgent.bind(iconService);
     iconService.buildForAgent = async (...args) => {
+      buildAttempts++;
       if (failBuild) throw new Error(failure.error);
       return buildForAgent(...args);
     };
@@ -2426,6 +2430,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     const runningOrCompleted = iconService.currentSnapshot(harness.window)?.creationTask;
     assert.notEqual(runningOrCompleted?.status, "failed");
     assert.equal(attempts >= (failure.name === "identity" ? 2 : 1), true);
+    assert.equal(buildAttempts >= (failure.name === "build" ? 2 : 1), true);
   }
 });
 
@@ -4854,6 +4859,7 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
     });
   iconService = {
     currentSnapshot: (window: ReferenceBrowserWindow) => window === harness.window ? iconSnapshot : null,
+    startPackChatDownloadTask: async () => iconSnapshot,
     addBrowserInventory: async (_window: ReferenceBrowserWindow, requestValue: unknown) => {
       const request = requestValue as { inventoryHash: string; expectedCount: number };
       assert.equal(request.inventoryHash, inventory.inventoryHash);
@@ -4865,6 +4871,7 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
       return iconSnapshot;
     },
     setDiscoveredInventory: async (_window: ReferenceBrowserWindow) => iconSnapshot,
+    settlePackChatDownloadTask: async () => iconSnapshot,
     buildForAgent: async (_window: ReferenceBrowserWindow) => iconSnapshot,
   } as unknown as PackIconCollectionWorkspaceService;
   const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();

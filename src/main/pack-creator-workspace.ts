@@ -1440,7 +1440,9 @@ export class PackCreatorWorkspaceService {
           // instead of rejecting the IPC call with a raw error.
           const text = stopped
             ? "The icon download stopped."
-            : `The icon download failed: ${copilotErrorMessage(error)}`;
+            : snapshot.creationTask?.status === "failed"
+              ? snapshot.creationTask.message
+              : copilotErrorMessage(error);
           const status = stopped ? "stopped" as const : "failed" as const;
           await this.mutatePackChat(window, snapshot.workspaceId, (state) => {
             const pending = active.requestedDownload && state.messages.some((message) =>

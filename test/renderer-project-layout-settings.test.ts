@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 import { randomUUID } from "node:crypto";
 import { chromium } from "playwright-core";
 import * as ts from "typescript";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 type MockNode = {
   id: string;
@@ -81,6 +82,7 @@ function loadFunction(
   name: string,
   context: RendererContext
 ): RendererFunction {
+  context.rendererErrorText ??= rendererErrorText;
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name

@@ -13,6 +13,7 @@ import {
   type WelcomeChatState,
   type WelcomeProjectSetupResponse
 } from "../src/shared/welcome-chat.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 type TestContext = Record<string, unknown>;
 
@@ -55,6 +56,7 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunctions(source: string, names: string[], context: TestContext): RendererApi {
+  context.rendererErrorText ??= rendererErrorText;
   context.welcomeCompletedActivity ??= new Map();
   context.welcomeRenderedMessageNodes ??= new Map();
   context.welcomeChatStream ??= null;

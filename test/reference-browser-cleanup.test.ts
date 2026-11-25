@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { ReferenceBrowserCleanup } from "../src/renderer/reference-browser-cleanup.js";
 import { normalizeBrowserAddress } from "../src/renderer/browser-address.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 test("cleanup retains each browser until its own confirmed close", async () => {
   const cleanup = new ReferenceBrowserCleanup();
@@ -348,6 +349,7 @@ test("unacknowledged close of a stale opening stays internal", async () => {
     m1dDialogs: { busy: false }, m1dBrowserNotice: "", resourceNotice: "", packScreen: false,
     view: { kind: "references" }, document: { querySelector: () => button },
     mustGet: () => button, setNotice: () => {}, clearM1dPageData: () => {},
+    rendererErrorText,
     updateM1dReferenceBrowserPanel: () => {}, render: () => {},
     window: { demoCreator: { referenceBrowser: {
       projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 7 }),

@@ -1082,7 +1082,9 @@ export class PackIconCollectionWorkspaceService {
     if (!workspace.snapshot.assets.some((asset) => asset.selected)) {
       throw new Error("Select at least one original icon before creating the Pack.");
     }
-    const taskId = `task-${randomUUID()}`;
+    const taskId = previousTask?.status === "running" && !this.tasks.get(window)
+      ? previousTask.taskId
+      : `task-${randomUUID()}`;
     const controller = new AbortController();
     const active: ActiveIconTask = { taskId, controller, completion: Promise.resolve() };
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
@@ -1090,7 +1092,7 @@ export class PackIconCollectionWorkspaceService {
       creationTask: {
         schemaVersion: 1,
         taskId,
-        sequence: 0,
+        sequence: previousTask?.taskId === taskId ? previousTask.sequence + 1 : 0,
         binding: request.binding,
         status: "running",
         stage: "preparing-icons",
@@ -1154,12 +1156,16 @@ export class PackIconCollectionWorkspaceService {
     if (this.tasks.has(window)) {
       throw new Error("Wait for the current icon Pack task to finish.");
     }
+    const previous = workspace.snapshot.creationTask;
+    const taskId = previous?.status === "running"
+      ? previous.taskId
+      : `task-${randomUUID()}`;
     const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       creationTask: {
         schemaVersion: 1,
-        taskId: `task-${randomUUID()}`,
-        sequence: 0,
+        taskId,
+        sequence: previous?.taskId === taskId ? previous.sequence + 1 : 0,
         binding: workspaceBinding(workspace.snapshot),
         status: "running",
         stage: "preparing-icons",
