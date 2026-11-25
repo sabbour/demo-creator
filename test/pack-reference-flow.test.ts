@@ -1215,6 +1215,7 @@ test("late Pack Chat activity rerenders instead of updating a detached root", as
     ) => ({ ...state, lastSequence: event.sequence }),
     sameChatTaskBinding: (left: unknown, right: unknown) =>
       JSON.stringify(left) === JSON.stringify(right),
+    markPackChatMessageAccepted: () => {},
     renderChatPanel: () => { renders += 1; },
     updatePackChatStreamNode: () => {},
     window: {
@@ -1459,6 +1460,7 @@ test("Pack intake and workspace live text updates one stable response and reject
       applyPackChatActivityEvent,
       sameChatTaskBinding: (left: unknown, right: unknown) =>
         JSON.stringify(left) === JSON.stringify(right),
+      markPackChatMessageAccepted: () => {},
       fluentPackChatActivity: (state: unknown) => ({
         host: new FakeElement("activity"),
         state,
@@ -1569,6 +1571,7 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     packChatRequestId: null,
     packChatRequestBinding: null,
     packChatNotice: "",
+    rendererErrorText,
     chatMessageInput: { value: "Use the edited Canvas values." },
     chatMentions: [],
     composerValueBeforeInput: "Use the edited Canvas values.",
@@ -1666,6 +1669,7 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
     getPackBrowserMentionError: () => null,
     getPackBrowserMessageError: () => null,
     packMessageBrowserContext: () => "",
+    rendererErrorText,
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -1955,6 +1959,7 @@ test("the bound icon workspace retains the original shared-tab request", async (
     packChatRequestId: null,
     packChatRequestBinding: null,
     packChatNotice: "",
+    rendererErrorText,
     selectedModelId: "model-current",
     copilotReady: true,
     localVoiceController: null,
@@ -2035,6 +2040,7 @@ test("Pack Chat keeps the draft when Send admission fails", async () => {
     getPackBrowserMentionError: () => null,
     getPackBrowserMessageError: () => null,
     packMessageBrowserContext: () => "",
+    rendererErrorText,
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -2044,7 +2050,7 @@ test("Pack Chat keeps the draft when Send admission fails", async () => {
   await send();
 
   assert.equal(context.chatMessageInput.value, review.message);
-  assert.equal(context.packChatNotice, "Pack Chat could not send this message.");
+  assert.equal(context.packChatNotice, "The Pack workspace changed.");
   assert.equal(context.packChatReview, null);
 });
 
@@ -2086,6 +2092,7 @@ test("Pack intake clears the composer before its pending response and restores o
     resizeChatComposer: () => {},
     renderChatPanel: () => {},
     getPackBrowserMessageError: () => null,
+    rendererErrorText,
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
     disposePackCreator: { refresh: () => {} },
@@ -2141,7 +2148,7 @@ test("Pack intake clears the composer before its pending response and restores o
     (preserveDraft?: boolean) => Promise<void>;
   await failedSend();
   assert.equal(failureContext.chatMessageInput.value, submitted);
-  assert.match(failureContext.packChatNotice, /could not send/u);
+  assert.equal(failureContext.packChatNotice, "Admission failed.");
 });
 
 test("Pack Chat clears the admitted message without waiting for the response or replacing a newer draft", async () => {
@@ -2182,7 +2189,12 @@ test("Pack Chat clears the admitted message without waiting for the response or 
         },
       },
       packChatWorkspaceSnapshot: snapshot,
-      packChatState: { workspaceId: snapshot.workspaceId, draft: "Submitted message" },
+      packChatState: {
+        workspaceId: snapshot.workspaceId,
+        draft: "Submitted message",
+        messages: [],
+        changeSets: [],
+      },
       packChatBusy: false,
       copilotReady: true,
       selectedModelId: "model-live",
@@ -2193,6 +2205,7 @@ test("Pack Chat clears the admitted message without waiting for the response or 
       packChatRequestId: null,
       packChatRequestBinding: null,
       packChatNotice: "",
+      rendererErrorText,
       chatMessageInput: { value: "Submitted message" },
       chatMentions: [{ kind: "browser" }],
       composerValueBeforeInput: "Submitted message",
@@ -2214,7 +2227,10 @@ test("Pack Chat clears the admitted message without waiting for the response or 
     const send = runInNewContext(`${code}; ({ preparePackChatMessage })`, context)
       .preparePackChatMessage as () => Promise<void>;
     const sending = send();
-    while (!context.packChatRequestActive) await new Promise((resolve) => setImmediate(resolve));
+    for (let attempt = 0; attempt < 20 && !context.packChatRequestActive; attempt++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(context.packChatRequestActive, true, context.packChatNotice);
     if (newerDraft) context.chatMessageInput.value = newerDraft;
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(context.chatMessageInput.value, newerDraft);
@@ -2670,6 +2686,7 @@ test("failed Pack Chat message shows warning and retries its saved text", () => 
     run: (action: () => unknown) => action(),
     preparePackChatMessage: (...args: unknown[]) => { retried.push(args); },
     preparePackIntakeMessage: (...args: unknown[]) => { retried.push(args); },
+    rendererErrorText,
     window: { demoCreator: { openExternalLink: async () => {} } },
   };
   const render = runInNewContext(`${code}; renderPackChatHistory`, context) as

@@ -491,14 +491,6 @@ export class BrowserAgentControl {
       this.approvedOriginsBySession.set(scopeKey, originSet);
 
       const assetSet = this.approvedAssetOriginsByScope.get(scopeKey) ?? new Set<string>();
-      for (const origin of entry.assetOrigins) {
-        const clean = safeOrigin(origin);
-        if (clean && !isPrivateOrLoopbackHost(new URL(clean).hostname)) {
-          assetSet.add(clean);
-        }
-      }
-      this.approvedAssetOriginsByScope.set(scopeKey, assetSet);
-
       if (entry.deniedOrigins?.length) {
         const deniedSet = this.deniedOriginsByScope.get(scopeKey) ?? new Set<string>();
         for (const origin of entry.deniedOrigins) {
@@ -506,6 +498,14 @@ export class BrowserAgentControl {
         }
         if (deniedSet.size) this.deniedOriginsByScope.set(scopeKey, deniedSet);
       }
+      for (const origin of entry.assetOrigins) {
+        const clean = safeOrigin(origin);
+        if (clean && !isPrivateOrLoopbackHost(new URL(clean).hostname) &&
+            !this.isSiteDeniedForScope(scopeKey, clean)) {
+          assetSet.add(clean);
+        }
+      }
+      this.approvedAssetOriginsByScope.set(scopeKey, assetSet);
     }
   }
 
@@ -991,6 +991,7 @@ export class BrowserAgentControl {
             packLimitsIconCollectionV2.fileBytes,
             request.name,
             options?.signal,
+            { allowHttpInitial: pageUrl.protocol === "http:" },
           ),
           options?.signal,
           "Icon acquisition was cancelled.",
@@ -1424,6 +1425,8 @@ export class BrowserAgentControl {
                 typeof entry.imageSrc === "string" && entry.imageSrc) {
               const assetOrigin = safeOrigin(entry.imageSrc);
               if (assetOrigin && assetOrigin !== rootOrigin &&
+                  (new URL(rootOrigin).protocol !== "https:" ||
+                    new URL(assetOrigin).protocol === "https:") &&
                   isAllowedPublicReferenceUrl(entry.imageSrc) &&
                   !isPrivateOrLoopbackHost(new URL(entry.imageSrc).hostname)) {
                 void this.recordPackAssetOrigin(activeDiscoveryScope, assetOrigin).catch(() => undefined);
@@ -2093,9 +2096,16 @@ export class BrowserAgentControl {
       ...input.baseOrigins,
       ...this.packPermittedAssetOriginsForScope(input.scopeKey),
     ]);
+    const allowHttpInitial = new URL(input.startAddress).protocol === "http:";
     const fetchFile = (address: string, item: StoredDiscoveredIcon) => abortable(
       this.fetchPermittedIconBytes(
-        address, permitted(), packLimitsIconCollectionV2.fileBytes, item.name, input.signal),
+        address,
+        permitted(),
+        packLimitsIconCollectionV2.fileBytes,
+        item.name,
+        input.signal,
+        { allowHttpInitial },
+      ),
       input.signal,
       cancelled,
     );
@@ -2915,6 +2925,8 @@ export class BrowserAgentControl {
             imageTasks.push({ item, sourceUrl });
           }
         }
+        const extractionAllowHttp = new URL(extractionPage.url()).protocol === "http:" &&
+          new URL(stored.rootOrigin).protocol === "http:";
         for (let offset = 0;
           offset < imageTasks.length;
           offset += packLimitsIconCollectionV2.acquisitionConcurrency) {
@@ -2930,6 +2942,7 @@ export class BrowserAgentControl {
                 packLimitsIconCollectionV2.fileBytes,
                 item.name,
                 options?.signal,
+                { allowHttpInitial: extractionAllowHttp },
               ),
               options?.signal,
               "Icon acquisition was cancelled.",
@@ -3612,6 +3625,7 @@ export class BrowserAgentControl {
     remainingBudget: number,
     name: string,
     signal?: AbortSignal,
+    options?: { allowHttpInitial?: boolean },
   ): Promise<{
     mime: PackBrowserIconAssetV1["mime"];
     bytes: Uint8Array;
@@ -3626,6 +3640,9 @@ export class BrowserAgentControl {
           isPrivateOrLoopbackHost(parsed.hostname) ||
           !permittedOrigins.has(parsed.origin)) {
         throw new Error(`The approved icon "${name}" redirected outside the permitted origins.`);
+      }
+      if (hop === 0 && parsed.protocol === "http:" && !options?.allowHttpInitial) {
+        throw new Error(`The approved icon "${name}" uses HTTP, which is not allowed for an HTTPS site.`);
       }
       if (sawHttps && parsed.protocol === "http:") {
         throw new Error(`The approved icon "${name}" redirected from HTTPS to HTTP, which is not allowed.`);
@@ -4935,6 +4952,7 @@ export class BrowserAgentControl {
     if (!origin) return Promise.resolve();
     if (isPrivateOrLoopbackHost(new URL(origin).hostname)) return Promise.resolve();
     const resolvedScope = this.resolvePromotedScopeKey(normalizePackScopeKey(scopeKey));
+    if (this.isSiteDeniedForScope(resolvedScope, origin)) return Promise.resolve();
     let set = this.approvedAssetOriginsByScope.get(resolvedScope);
     if (!set) {
       set = new Set<string>();
@@ -4959,7 +4977,7 @@ export class BrowserAgentControl {
     return [
       ...(origins ?? []),
       ...(assets ?? []),
-    ];
+    ].filter((origin) => !this.isSiteDeniedForScope(resolved, origin));
   }
 
   private isSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
@@ -5294,24 +5312,110 @@ export class BrowserAgentControl {
       return;
     }
     this.observedAssetPages.add(page);
-    page.on("request", (req) => {
+    const handleCompletedRequest = (
+      req: {
+        url(): string;
+        isNavigationRequest?(): boolean;
+        resourceType?(): string;
+        frame?(): unknown;
+        serviceWorker?(): unknown;
+        failure?(): unknown;
+        redirectedFrom?(): unknown;
+        existingResponse?(): { status?(): number; headers?(): Record<string, string> } | null;
+        response?(): Promise<{ status?(): number; headers?(): Record<string, string> } | null>;
+      },
+      res: { status?(): number; headers?(): Record<string, string> } | null,
+    ) => {
       try {
+        if (!res) return;
         if (typeof req.isNavigationRequest === "function" && req.isNavigationRequest()) return;
+        if (typeof req.failure === "function" && req.failure()) return;
+        if (typeof req.serviceWorker === "function" && req.serviceWorker()) return;
+
+        const status = typeof res.status === "function" ? res.status() : 0;
+        if (status < 200 || status >= 300) return;
+
         const activeOwner = this.options.getOwnerToken?.() ?? expectedOwner;
         if (activeOwner.kind !== "pack") return;
         const scopeKey = this.packScopeKeyForOwner(activeOwner);
         if (!scopeKey) return;
         const pageOrigin = safeOrigin(page.url());
         if (!pageOrigin || !this.isOriginApprovedForPack(pageOrigin, scopeKey)) return;
+
+        // Allow only the main frame or a same-origin iframe, never third-party iframes.
+        if (typeof page.mainFrame === "function") {
+          const mainFrame = page.mainFrame();
+          if (typeof req.frame !== "function") return;
+          const frame = req.frame();
+          if (!frame) return;
+          if (frame !== mainFrame) {
+            const frameUrl = typeof (frame as { url?: () => string }).url === "function"
+              ? (frame as { url: () => string }).url()
+              : "";
+            const frameOrigin = safeOrigin(frameUrl);
+            if (!frameOrigin || frameOrigin !== pageOrigin) return;
+          }
+        }
+
+        const resourceType = typeof req.resourceType === "function"
+          ? req.resourceType().toLowerCase()
+          : "";
+        const isDirectAssetType = resourceType === "image" || resourceType === "media" ||
+          resourceType === "font" || resourceType === "stylesheet";
+        const isContentTypedAsset = resourceType === "document" || resourceType === "other";
+        if (!isDirectAssetType && !isContentTypedAsset) return;
+        if (isContentTypedAsset) {
+          const headers = typeof res.headers === "function" ? res.headers() : {};
+          const rawContentType = Object.entries(headers)
+            .find(([key]) => key.toLowerCase() === "content-type")?.[1];
+          const contentType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+          if (!contentType.startsWith("image/")) return;
+        }
+
         const assetUrl = req.url();
         const assetOrigin = safeOrigin(assetUrl);
         if (!assetOrigin || assetOrigin === pageOrigin || !isAllowedPublicReferenceUrl(assetUrl)) {
           return;
         }
+        const pageProtocol = new URL(pageOrigin).protocol;
+        if (pageProtocol === "https:" && new URL(assetOrigin).protocol !== "https:") {
+          return;
+        }
+        if (typeof req.redirectedFrom === "function") {
+          let previous = req.redirectedFrom() as { url?(): string; redirectedFrom?(): unknown } | null;
+          while (previous) {
+            const previousUrl = typeof previous.url === "function" ? previous.url() : "";
+            const previousOrigin = safeOrigin(previousUrl);
+            if (previousOrigin && pageProtocol === "https:" &&
+                new URL(previousOrigin).protocol !== "https:") {
+              return;
+            }
+            previous = typeof previous.redirectedFrom === "function"
+              ? previous.redirectedFrom() as typeof previous
+              : null;
+          }
+        }
         if (isPrivateOrLoopbackHost(new URL(assetUrl).hostname)) {
           return;
         }
         void this.recordPackAssetOrigin(scopeKey, assetOrigin).catch(() => undefined);
+      } catch {
+        // Ignore subresource observation errors on closed/mock pages.
+      }
+    };
+
+    page.on("requestfinished", (req) => {
+      try {
+        const res = typeof req.existingResponse === "function" ? req.existingResponse() : null;
+        if (res) {
+          handleCompletedRequest(req, res);
+          return;
+        }
+        if (typeof req.response === "function") {
+          void req.response().then((asyncRes) => {
+            if (asyncRes) handleCompletedRequest(req, asyncRes);
+          }).catch(() => undefined);
+        }
       } catch {
         // Ignore subresource observation errors on closed/mock pages.
       }
@@ -5402,6 +5506,14 @@ export class BrowserAgentControl {
           this.deniedOriginsByScope.set(resolvedScope, set);
         }
         set.add(origin);
+        const assetSet = this.approvedAssetOriginsByScope.get(resolvedScope);
+        if (assetSet) {
+          for (const candidate of [...assetSet]) {
+            if (candidate === origin || isSameApprovedSite(origin, candidate)) {
+              assetSet.delete(candidate);
+            }
+          }
+        }
         await this.persistPackDenial(resolvedScope, origin).catch(() => undefined);
       }
     };

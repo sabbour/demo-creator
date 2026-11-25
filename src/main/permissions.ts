@@ -1003,6 +1003,7 @@ export class PackSiteApprovalStore {
       };
       const targetList = kind === "asset" ? existing.assetOrigins : existing.origins;
       const existingDenied = existing.deniedOrigins ?? [];
+      if (kind === "asset" && existingDenied.includes(origin)) return;
       const hadDenied = kind === "origin" && existingDenied.includes(origin);
       if (targetList.includes(origin) && !hadDenied) return;
       if (!targetList.includes(origin) && targetList.length >= maxOriginsPerPackScope) {
@@ -1042,18 +1043,19 @@ export class PackSiteApprovalStore {
         updatedAt: this.timestamp()
       };
       const existingDenied = existing.deniedOrigins ?? [];
-      const hadApproved = existing.origins.includes(origin);
+      const hadApproved = existing.origins.includes(origin) || existing.assetOrigins.includes(origin);
       if (existingDenied.includes(origin) && !hadApproved) return;
       if (!existingDenied.includes(origin) && existingDenied.length >= maxOriginsPerPackScope) {
         throw new Error("The Pack site denial limit was reached.");
       }
       const nextOrigins = existing.origins.filter((item) => item !== origin);
+      const nextAssets = existing.assetOrigins.filter((item) => item !== origin);
       const nextDenied = existingDenied.includes(origin)
         ? existingDenied
         : [...existingDenied, origin];
       const nextEntry: PackSiteApprovalEntry = {
         origins: nextOrigins,
-        assetOrigins: [...existing.assetOrigins],
+        assetOrigins: nextAssets,
         deniedOrigins: nextDenied,
         updatedAt: this.timestamp()
       };

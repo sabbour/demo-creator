@@ -1191,7 +1191,7 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
         const items = currentPageIndex === 0
           ? page1Items
           : duplicateOnPage2
-            ? [{ stableId: "az-1", name: "Dup", selector: "#dup", kind: "svg" as const }]
+            ? [{ stableId: "az-1", name: "Compute", selector: "#dup", kind: "svg" as const }]
             : page2Items;
         return {
           count: async () => items.length,
@@ -4495,8 +4495,10 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
   // observePageSubresources filters private, loopback, credentialed, and non-http origins,
   // and keeps approvedAssetOriginsByScope separate from page navigation allowlist.
   const subresourceEmitter = new EventEmitter();
+  const mainFrame = { url: () => "https://icons.test/icons" };
   const observedPage = Object.assign(subresourceEmitter, {
     url: () => "https://icons.test/icons",
+    mainFrame: () => mainFrame,
     isClosed: () => false,
     title: async () => "Icons",
     locator: () => ({
@@ -4532,9 +4534,17 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
     "ftp://cdn.bad.test/e.png",
     "https://cdn.icons.test/ok.png",
   ]) {
-    subresourceEmitter.emit("request", {
+    subresourceEmitter.emit("requestfinished", {
       isNavigationRequest: () => false,
+      failure: () => null,
+      serviceWorker: () => null,
+      frame: () => mainFrame,
+      resourceType: () => "image",
       url: () => url,
+      existingResponse: () => ({
+        status: () => 200,
+        headers: () => ({ "content-type": "image/png" }),
+      }),
     });
   }
   const approvalsFile = path.join(userData, "permissions", "pack-source-approvals.json");
@@ -4936,4 +4946,210 @@ test("discovery keeps differently named icons that share a source ID and SVG byt
   });
   assert.deepEqual(assets.map((asset) => asset.name), ["Virtual machine", "Scale set"]);
   await control.stop();
+});
+
+test("observePageSubresources requires completed asset responses from same-origin frames, enforces denials, and blocks plaintext HTTP under HTTPS", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url === "https://icons.test/gallery") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `
+          <main id="grid">
+            <img id="ok-img" data-icon-id="ok-1" alt="OK" src="https://cdn-ok.test/icon.png">
+            <img id="http-img" data-icon-id="http-1" alt="PlainHTTP" src="http://http-cdn.test/icon.png">
+            <img id="fail-img" alt="Fail" src="https://cdn-fail.test/missing.png">
+            <script src="https://script-only.test/app.js"></script>
+            <iframe src="https://thirdparty.test/embed.html"></iframe>
+            <iframe src="https://icons.test/same-origin-frame.html"></iframe>
+            <object data="https://object-svg.test/icon.svg" type="image/svg+xml"></object>
+            <object data="https://object-html.test/doc.html" type="text/html"></object>
+          </main>
+          <script>fetch("https://fetch-only.test/data.json").catch(() => {});</script>
+        `,
+      });
+    }
+    if (url === "https://icons.test/same-origin-frame.html") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<img src="https://same-frame-cdn.test/from-same-frame.png">',
+      });
+    }
+    if (url === "https://thirdparty.test/embed.html") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<img src="https://thirdparty-cdn.test/from-thirdparty-frame.png">',
+      });
+    }
+    if (url === "https://cdn-ok.test/icon.png" ||
+        url === "https://same-frame-cdn.test/from-same-frame.png" ||
+        url === "https://thirdparty-cdn.test/from-thirdparty-frame.png" ||
+        url === "http://http-cdn.test/icon.png") {
+      return route.fulfill({ contentType: "image/png", body: png });
+    }
+    if (url === "https://cdn-fail.test/missing.png") {
+      return route.fulfill({ status: 404, contentType: "text/plain", body: "Not found" });
+    }
+    if (url === "https://script-only.test/app.js") {
+      return route.fulfill({ contentType: "application/javascript", body: "window.__loaded = true;" });
+    }
+    if (url === "https://fetch-only.test/data.json") {
+      return route.fulfill({ contentType: "application/json", body: "{}" });
+    }
+    if (url === "https://object-svg.test/icon.svg") {
+      return route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>',
+      });
+    }
+    if (url === "https://object-html.test/doc.html") {
+      return route.fulfill({ contentType: "text/html", body: "<p>doc</p>" });
+    }
+    return route.abort();
+  });
+
+  const userData = path.join(process.cwd(), `.pack-subresource-hardening-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-subresource-hardening",
+    generation: 1,
+    packScopeKey: "pack:ws-subresource-hardening",
+  };
+  let allowPrompt = false;
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    requestOriginApproval: async () => allowPrompt,
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    iconHopTransport: async ({ url }) => {
+      if (url.href === "http://http-cdn.test/icon.png" || url.href === "http://http-site.test/icon.png") {
+        return { status: 200, headers: { "content-type": "image/png" }, body: new Uint8Array(png) };
+      }
+      return { status: 404, headers: {} };
+    },
+  });
+
+  // Pre-deny https://denied-cdn.test so recordPackAssetOrigin refuses to record it.
+  await page.goto("https://denied-cdn.test/blocked");
+  await control.share(browserId, true);
+  await assert.rejects(
+    control.packTools(owner).find((item) => item.name === "browser_snapshot")!.handler({}),
+    /declined/i,
+  );
+  await control.stop();
+
+  // Navigate to approved https://icons.test and attach subresource observer.
+  await control.approvePackOrigin("https://icons.test");
+  await page.goto("about:blank");
+  await control.share(browserId, true);
+  allowPrompt = true;
+  const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  await (navTool.handler as (value: unknown) => Promise<unknown>)({ url: "https://icons.test/gallery" });
+  await page.waitForLoadState("networkidle");
+
+  // Also simulate a denied-cdn subresource arriving on the approved page.
+  page.emit("requestfinished", {
+    isNavigationRequest: () => false,
+    failure: () => null,
+    serviceWorker: () => null,
+    frame: () => page.mainFrame(),
+    resourceType: () => "image",
+    url: () => "https://denied-cdn.test/icon.png",
+    existingResponse: () => ({
+      status: () => 200,
+      headers: () => ({ "content-type": "image/png" }),
+    }),
+  } as never);
+
+  const approvalsFile = path.join(userData, "permissions", "pack-source-approvals.json");
+  let entry: { origins: string[]; assetOrigins: string[]; deniedOrigins?: string[] } | undefined;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const persisted = JSON.parse(await fs.readFile(approvalsFile, "utf8")) as {
+      approvals: Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins?: string[] }>;
+    };
+    entry = persisted.approvals["pack:ws-subresource-hardening"];
+    if (entry?.assetOrigins?.includes("https://object-svg.test")) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  assert.deepEqual(
+    [...(entry?.assetOrigins ?? [])].sort(),
+    ["https://cdn-ok.test", "https://object-svg.test", "https://same-frame-cdn.test"],
+  );
+  assert.equal(entry?.assetOrigins?.includes("https://thirdparty-cdn.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://cdn-fail.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://script-only.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://fetch-only.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://object-html.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("http://http-cdn.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://denied-cdn.test"), false);
+
+  // fetchPermittedIconBytes rejects initial http:// fetch when approved page is https://,
+  // even if the http:// origin is explicitly passed in permittedOrigins.
+  const candidatesTool = control.packTools(owner).find((item) => item.name === "browser_icon_candidates")!;
+  await (candidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "PlainHTTP", selector: "#http-img" }],
+      { permittedOrigins: ["http://http-cdn.test"] },
+    ),
+    /HTTP, which is not allowed for an HTTPS site/u,
+  );
+  await control.stop();
+
+  // When the approved site itself uses http://, initial http:// fetch is allowed.
+  const httpPage = await realBrowser.newPage();
+  await httpPage.route("http://http-site.test/**", (route) => {
+    const url = route.request().url();
+    if (url === "http://http-site.test/page") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<main><img id="http-ok" alt="HttpOk" src="http://http-site.test/icon.png"></main>',
+      });
+    }
+    return route.abort();
+  });
+  await httpPage.goto("http://http-site.test/page");
+  const httpOwner = {
+    kind: "pack" as const,
+    id: "ws-http-site",
+    generation: 1,
+    packScopeKey: "pack:ws-http-site",
+  };
+  const httpControl = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => httpOwner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([httpPage]).browser,
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    iconHopTransport: async ({ url }) => {
+      if (url.href === "http://http-site.test/icon.png") {
+        return { status: 200, headers: { "content-type": "image/png" }, body: new Uint8Array(png) };
+      }
+      return { status: 404, headers: {} };
+    },
+  });
+  await httpControl.approvePackOrigin("http://http-site.test");
+  await httpControl.share(browserId, true);
+  const httpCandidates = httpControl.packTools(httpOwner).find((item) => item.name === "browser_icon_candidates")!;
+  await (httpCandidates.handler as (value: unknown) => Promise<unknown>)({});
+  const httpAssets = await httpControl.acquireIconAssets(
+    browserId,
+    [{ name: "HttpOk", selector: "#http-ok" }],
+  );
+  assert.equal(httpAssets.length, 1);
+  assert.equal(httpAssets[0]?.sourceUrl, "http://http-site.test/icon.png");
+  await httpControl.stop();
 });

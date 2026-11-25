@@ -76,9 +76,68 @@ test("SVG preview rasterizes inert content and rejects active or external conten
     const externalFile = path.join(testDirectory.path, "external.svg");
     await writeFile(externalFile, '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.com/image.png"/></svg>');
     await assert.rejects(() => readMedia(externalFile, "screenshot"), /active or external content/i);
+
+    const smilAnimateHref = path.join(testDirectory.path, "smil-animate.svg");
+    await writeFile(
+      smilAnimateHref,
+      '<svg xmlns="http://www.w3.org/2000/svg"><use href="#local"><animate attributeName="href" to="https://evil.test/x.svg"/></use></svg>',
+    );
+    await assert.rejects(() => readMedia(smilAnimateHref, "screenshot"), /active or external content/i);
+
+    const smilSetXlinkHref = path.join(testDirectory.path, "smil-set.svg");
+    await writeFile(
+      smilSetXlinkHref,
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="#local"><set attributeName="xlink:href" to="https://evil.test/x.png"/></image></svg>',
+    );
+    await assert.rejects(() => readMedia(smilSetXlinkHref, "screenshot"), /active or external content/i);
+
+    const cssEscapeStyleTag = path.join(testDirectory.path, "css-escape-style-tag.svg");
+    await writeFile(
+      cssEscapeStyleTag,
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>@\\69mport "https://evil.test/a.css"; rect { fill: u\\72l(https://evil.test/b.png); }</style><rect width="10" height="10"/></svg>',
+    );
+    await assert.rejects(() => readMedia(cssEscapeStyleTag, "screenshot"), /active or external content/i);
+
+    const cssEscapeStyleAttr = path.join(testDirectory.path, "css-escape-style-attr.svg");
+    await writeFile(
+      cssEscapeStyleAttr,
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill: u\\72l(https://evil.test/c.png)"/></svg>',
+    );
+    await assert.rejects(() => readMedia(cssEscapeStyleAttr, "screenshot"), /active or external content/i);
+
+    const entityDoctypeFile = path.join(testDirectory.path, "doctype.svg");
+    await writeFile(
+      entityDoctypeFile,
+      '<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+    );
+    await assert.rejects(() => readMedia(entityDoctypeFile, "screenshot"), /active or external content/i);
   } finally {
     await testDirectory.cleanup();
   }
+});
+
+test("SVG sanitizer renders multi-path icon with gradients and <use href=\"#id\">", () => {
+  const source = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+    '<defs>' +
+    '<linearGradient id="grad-bg" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0%" stop-color="#0078d4"/><stop offset="100%" stop-color="#50e6ff"/>' +
+    '</linearGradient>' +
+    '<path id="badge" d="M4 4h16v16H4z"/>' +
+    '</defs>' +
+    '<!-- safe comment stripped during serialization -->' +
+    '<use href="#badge" fill="url(#grad-bg)"/>' +
+    '<path d="M8 12h8" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>' +
+    '</svg>',
+  );
+  const png = renderSafeSvg(source, 24, 1);
+  const dimensions = rasterDimensions(png);
+  assert.ok(dimensions.width >= 48);
+  const transformed = transformSafeSvgIds(source, "icon-multi").toString("utf8");
+  assert.match(transformed, /id="icon-multi-grad-bg"/u);
+  assert.match(transformed, /id="icon-multi-badge"/u);
+  assert.match(transformed, /href="#icon-multi-badge"/u);
+  assert.match(transformed, /url\(#icon-multi-grad-bg\)/u);
 });
 
 test("SVG preview renders at least twice the displayed size", () => {

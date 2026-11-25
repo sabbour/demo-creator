@@ -10,6 +10,7 @@ import type { ImageAnnotationBinding } from "../src/shared/reference-preview.js"
 import { ImageMarkupWorkflow, reviewAndPersistImageMarkup } from "../src/renderer/image-markup-workflow.js";
 import { ReferenceBrowserDialogs } from "../src/renderer/reference-browser-dialogs.js";
 import { browserViewportPresets } from "../src/shared/browser-agent.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const projectVersion = hash(Buffer.from("project-version"));
@@ -300,8 +301,12 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.rendererErrorText = rendererErrorText;
   if (name === "referenceRow" || name === "removeReferenceFromChat") {
     loadFunction(source, "syncReferenceImageSelectionButtons", context);
+  }
+  if (name === "createM1dReferenceBrowserPanel") {
+    loadFunction(source, "createM1dBrowserEmptyState", context);
   }
   const declaration = findFunction(source, name);
   const functionText = declaration.getText().replace(/^export\s+/, "");

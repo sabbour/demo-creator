@@ -524,6 +524,8 @@ test("PackSiteApprovalStore works across ancestor junctions, rejects symlinked p
 
   // Explicit approval clears a prior denial, and promote carries deniedOrigins.
   await reloaded.deny("intake:intake-1", "https://blocked.test");
+  await reloaded.approve("intake:intake-1", "https://blocked.test/asset.png", "asset");
+  assert.equal((await reloaded.get("intake:intake-1")).assetOrigins.includes("https://blocked.test"), false);
   await reloaded.approve("intake:intake-1", "https://evil.test", "origin");
   await reloaded.promote("intake:intake-1", "pack:ws-1");
   assert.deepEqual(await reloaded.get("pack:ws-1"), {

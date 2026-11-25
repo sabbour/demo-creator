@@ -4801,8 +4801,6 @@ function validPackBrowserMention(): {
   label: string;
 } | null {
   const state = m1dReferenceBrowserState;
-  const statusBar = document.querySelector<HTMLElement>(".reference-browser-status-bar");
-  if (statusBar) statusBar.hidden = state?.kind !== "ready";
   const hasPackOwner = Boolean(
     (packIntakeState && !packChatWorkspaceSnapshot) ||
     (packChatWorkspaceSnapshot && packOwner),
@@ -5866,7 +5864,8 @@ function startPackChatActivityTracking(
 }
 
 function markPackChatMessageAccepted(requestId: string): void {
-  if (packChatState) {
+  if (typeof packChatState !== "undefined" &&
+      packChatState && Array.isArray(packChatState.messages)) {
     let changed = false;
     const messages = packChatState.messages.map((message) => {
       if (message.role !== "user" || message.requestId !== requestId ||
@@ -5876,7 +5875,8 @@ function markPackChatMessageAccepted(requestId: string): void {
     });
     if (changed) packChatState = { ...packChatState, messages };
   }
-  if (packIntakeState) {
+  if (typeof packIntakeState !== "undefined" &&
+      packIntakeState && Array.isArray(packIntakeState.messages)) {
     let changed = false;
     const messages = packIntakeState.messages.map((message) => {
       if (message.role !== "user" || message.requestId !== requestId ||
@@ -6655,21 +6655,17 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       message.role === "assistant" &&
       message.requestId === activityState.requestId),
   );
-  const failedBuild = snapshot && "kind" in snapshot
-    ? snapshot.creationTask?.status === "failed"
-    : false;
+  const iconSnapshot = snapshot && "kind" in snapshot ? snapshot : null;
+  const failedBuild = iconSnapshot?.creationTask?.status === "failed";
   const failedAssistant = [...messages].reverse().find((message) =>
     message.role === "assistant" && message.status === "failed");
   const failedBuildCause = failedBuild
     ? snapshot?.creationTask?.message ??
       failedAssistant?.text ??
       "The Pack build stopped before the icons were added."
-    : failedAssistant
+    : iconSnapshot && failedAssistant
       ? failedAssistant.text
-      : snapshot && "kind" in snapshot && snapshot.assets.length === 0 &&
-          packChatNotice
-        ? packChatNotice
-        : "";
+      : "";
   if (!snapshot && !intake) {
     const empty = emptyState("copilot", "Describe the Pack",
       "Start from a request, or open the Browser, share a page, and mention that tab.");
@@ -7041,7 +7037,9 @@ function renderPackChatLiveCard(): void {
   const iconBuildFailed = packChatWorkspaceSnapshot &&
     "kind" in packChatWorkspaceSnapshot &&
     (packChatWorkspaceSnapshot.creationTask?.status === "failed" ||
-      (packChatWorkspaceSnapshot.assets.length === 0 && Boolean(packChatNotice)));
+      packChatState?.workspaceId === packChatWorkspaceSnapshot.workspaceId &&
+      packChatState.messages.some((message) =>
+        message.role === "assistant" && message.status === "failed"));
   if (packChatNotice && !iconBuildFailed) {
     const notice = textElement("p", rendererErrorText(packChatNotice, ""), "chat-card-context");
     notice.setAttribute("role", "status");
@@ -13504,19 +13502,15 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
     moreMenu?.append(addPageMenu);
   }
-  status.textContent = state?.kind === "ready" && m1dBrowserNotice === "Browser closed."
-    ? ""
-    : m1dBrowserNotice === "Browser closed." && state?.kind !== "ready"
-      ? ""
-    : m1dBrowserNotice || (m1dBrowserOpening
+  status.textContent = m1dBrowserOpening
     ? "Opening the app browser…"
     : state?.kind === "ready"
-      ? state.navigationStatus === "loaded"
-        ? "Page content stays local until you add a snapshot to Chat."
-        : "Enter a URL above and press Enter to open it."
-      : packScreen
-        ? packOwner ? "Enter a URL above to open a website." : "Create or open a Pack workspace first."
-        : project ? "Enter a URL above to open a website." : "Open or create a Project first.");
+    ? m1dBrowserNotice || (state.navigationStatus === "loaded"
+      ? "Page content stays local until you add a snapshot to Chat."
+      : "Enter a URL above and press Enter to open it.")
+    : /^(Browser closed\.|The reference browser stopped\.)$/u.test(m1dBrowserNotice)
+      ? ""
+      : rendererErrorText(m1dBrowserNotice, "");
   const statusRow = document.createElement("div");
   statusRow.className = "reference-browser-status-row";
   statusRow.hidden = !status.textContent;
@@ -14009,6 +14003,7 @@ async function closeM1dPopup(browserId: string, generation: string | undefined):
 
 function updateM1dReferenceBrowserPanel(): void {
   const status = document.querySelector<HTMLElement>("#m1d-reference-browser-status");
+  const statusBar = document.querySelector<HTMLElement>(".reference-browser-status-bar");
   let cancelSnapshot = document.querySelector<HTMLButtonElement>("#m1d-cancel-page-snapshot");
   if (m1dPageAcquisitionRequest && status?.parentElement) {
     if (!cancelSnapshot) {
@@ -14025,13 +14020,14 @@ function updateM1dReferenceBrowserPanel(): void {
     cancelSnapshot?.remove();
   }
   const state = m1dReferenceBrowserState;
+  if (statusBar) statusBar.hidden = state?.kind !== "ready";
   const packShareEligible = !packScreen || Boolean(packOwner) || Boolean(packIntakeState);
   const agentControlsBrowser = state?.kind === "ready" && state.active &&
     state.visible && !state.overlayHidden && packShareEligible &&
     m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.error === null &&
     m1dBrowserAgentState.browserId === state.browserId &&
-    (Boolean(m1dBrowserAgentState.action) || state.controlState === "app");
+    Boolean(m1dBrowserAgentState.action);
   document.querySelector<HTMLElement>("#m1d-reference-browser-viewport")
     ?.classList.toggle("is-agent-controlled", Boolean(agentControlsBrowser));
   if (status) {
@@ -14040,8 +14036,7 @@ function updateM1dReferenceBrowserPanel(): void {
       : !state
         ? "No page content is shared."
         : "");
-    const visibleStatus = /^(Browser opened\.|Page loaded\.|Browser closed\.)$/u.test(statusText) &&
-      state?.kind !== "ready"
+    const visibleStatus = /^(Browser opened\.|Page loaded\.|Browser closed\.|The reference browser stopped\.|No page content is shared\.)$/u.test(statusText)
       ? ""
       : /^(Browser opened\.|Page loaded\.)$/u.test(statusText)
       ? ""

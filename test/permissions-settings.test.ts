@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 class Element {
   children: Element[] = [];
@@ -72,6 +73,7 @@ test("Permissions Settings shows loading, grants, revocation, empty, and storage
   };
   const create = runInNewContext(`${javascript}; permissionsSettings;`, {
     Error,
+    rendererErrorText,
     document,
     HTMLElement: Element,
     fluentText: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),

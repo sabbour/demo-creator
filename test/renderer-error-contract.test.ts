@@ -5,6 +5,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { defaultChatUiState, validateChatUiState, type ChatHistoryEntry } from "../src/shared/chat.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -23,6 +24,7 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.rendererErrorText = rendererErrorText;
   if (["sendChatRequest", "sendM1dReviewedPage"].includes(name)) {
     loadFunction(source, "updateChatProposalAfterSend", context);
   }

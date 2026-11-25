@@ -10,6 +10,7 @@ import {
   visibleBrowserBounds,
 } from "../src/renderer/reference-browser-layout.js";
 import { toPhysicalBounds } from "../src/main/reference-browser.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 test("fitted browser lays the page out at exactly the preset size at any pane and display scale", () => {
   const panes = [
@@ -64,7 +65,7 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
   assert.deepEqual(fitBrowserBounds(
     { x: 10, y: 20, width: 1000, height: 300 },
     { width: 1600, height: 900 },
-  ), { x: 278.88888888888886, y: 40, width: 462.22222222222223, height: 260 });
+  ), { x: 278.8888888888889, y: 40, width: 462.2222222222222, height: 260 });
   assert.deepEqual(fitBrowserViewport(
     { x: 20, y: 10, width: 1060, height: 820 },
     { width: 1440, height: 900 },
@@ -181,6 +182,7 @@ test("browser success status is hidden while loading and failure feedback remain
     updateFluentButton: () => {},
     HTMLButtonElement: class {},
     HTMLInputElement: class {},
+    rendererErrorText,
   };
   const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -462,8 +464,8 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   assert.equal(calls[0]?.zoom, 0);
   viewport = null;
   await run();
-  assert.equal(calls[1]?.width, 40);
-  assert.equal(calls[1]?.height, 22.5);
+  assert.equal(calls[1]?.width, 0);
+  assert.equal(calls[1]?.height, 0);
   context.m1dBrowserTabActive = false;
   await run();
   assert.equal(calls[2]?.width, 0);
@@ -671,6 +673,11 @@ test("the browser status bar exposes the driver and share action", async () => {
   assert.equal(renderState().share?.attributes.get("aria-pressed"), "true");
   assert.equal(renderState().takeOver?.label, "Take over");
   assert.match(renderState().statusBar?.className ?? "", /is-agent-driving/);
+  const activityLabels = renderState().statusBar?.children
+    .flatMap((child) => child.children)
+    .map((child) => child.label) ?? [];
+  assert.match(activityLabels.join(" "), /Agent is discovering icons/u);
+  assert.doesNotMatch(activityLabels.join(" "), /Agent is using this tab/u);
   const progress = renderState().statusBar?.children
     .flatMap((child) => child.children)
     .find((child) => child.attributes.get("role") === "progressbar");

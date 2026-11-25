@@ -33,6 +33,7 @@ import {
   packPreviewExecutionModeText,
   packPreviewStatusText,
 } from "../src/renderer/pack-preview.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 test("renderer source does not create CSP-blocked inline style attributes", async () => {
   const pending = ["src/renderer"];
@@ -84,6 +85,7 @@ class MockElement {
   readonly children: MockElement[] = [];
   readonly attributes = new Map<string, string>();
   readonly dataset: Record<string, string> = {};
+  readonly style: Record<string, string> = {};
   readonly listeners = new Map<string, MockListener[]>();
   private text = "";
   private storedId = "";
@@ -450,6 +452,7 @@ before(async () => {
           renderPackPreview: () => activeDocument.createElement("section"),
         };
       }
+      if (specifier === "./renderer-error-text.js") return { rendererErrorText };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },
   };
@@ -1755,6 +1758,7 @@ test("Pack preview controls share the current-session mode and show the warning 
           },
         };
       }
+      if (specifier === "./renderer-error-text.js") return { rendererErrorText };
       throw new Error(`Unexpected preview import: ${specifier}`);
     },
   });
@@ -2619,6 +2623,31 @@ test("a saved icon workspace leaves without a close prompt", async (t) => {
 
   assert.doesNotMatch(mounted.root.textContent, /Icon Collection/);
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack draft\?/);
+});
+
+test("a failed Pack Chat build no longer leaves the icon header in Building state", async (t) => {
+  const snapshot = makeIconSnapshot("icon-workspace-failed");
+  snapshot.assets = [];
+  snapshot.creationTask = null;
+  const chatState = makePackChatState(snapshot.workspaceId);
+  chatState.messages = [{
+    messageId: "message-failed",
+    requestId: "request-failed",
+    role: "assistant",
+    status: "failed",
+    text: "The icon download failed.",
+    createdAt: "2026-11-25T12:00:00.000Z",
+  } as never];
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    getPackChatState: () => chatState,
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Failed/u);
+  assert.doesNotMatch(mounted.root.textContent, /Building/u);
+  assert.doesNotMatch(mounted.root.textContent, /The icon download failed\./u);
 });
 
 test("closing an icon Pack draft does not show a closed-draft banner", async () => {

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 class ChoiceElement {
   static active: ChoiceElement | null = null;
@@ -476,6 +477,7 @@ test("a stale Pack owner rejection does not show a Chat notice", async () => {
     packChatReview: null,
     packScreen: true,
     packNotice: "",
+    rendererErrorText,
     render: () => {},
     window: {
       demoCreator: {
@@ -634,6 +636,7 @@ test("choice resolution errors refresh the settled workspace choice state", asyn
     packChatState: null,
     packChatWorkspaceId: "",
     packChatNotice: "",
+    rendererErrorText,
     packIntakeReview: null,
     startPackChatActivityTracking: () => {},
     renderChatPanel: () => {},
