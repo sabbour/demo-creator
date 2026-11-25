@@ -4738,9 +4738,9 @@ test("browser layout passes display zoom to the native host", async () => {
     overlayEpoch: 0,
   });
   assert.equal(host.zoomFactor, 0.7361111111);
-  assert.deepEqual(host.bounds, { x: 15, y: 30, width: 111, height: 70 });
+  assert.deepEqual(host.bounds, { x: 15, y: 30, width: 110, height: 69 });
   const capture = Buffer.from((await controller.captureLocal(window, browserId)).png);
-  assert.deepEqual([capture.readUInt32BE(16), capture.readUInt32BE(20)], [111, 70]);
+  assert.deepEqual([capture.readUInt32BE(16), capture.readUInt32BE(20)], [110, 69]);
   await controller.close(window, browserId);
 });
 

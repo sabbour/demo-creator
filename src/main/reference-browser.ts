@@ -4436,7 +4436,7 @@ function matchesPngViewport(
   }
 }
 
-function toPhysicalBounds(
+export function toPhysicalBounds(
   layout: ReferenceBrowserLayout,
   contentWidth: number,
   contentHeight: number,
@@ -4452,11 +4452,14 @@ function toPhysicalBounds(
   const right = Math.min(contentWidth, layout.x + layout.width);
   const bottom = Math.min(contentHeight, layout.y + layout.height);
   if (right <= left || bottom <= top) return { x: 0, y: 0, width: 0, height: 0 };
-  const x = Math.floor(left * scaleFactor);
-  const y = Math.floor(top * scaleFactor);
-  const endX = Math.ceil(right * scaleFactor);
-  const endY = Math.ceil(bottom * scaleFactor);
-  return { x, y, width: endX - x, height: endY - y };
+  const x = Math.round(left * scaleFactor);
+  const y = Math.round(top * scaleFactor);
+  return {
+    x,
+    y,
+    width: Math.round((right - left) * scaleFactor),
+    height: Math.round((bottom - top) * scaleFactor),
+  };
 }
 
 function requireHost(session: BrowserSession): NativeWebView {

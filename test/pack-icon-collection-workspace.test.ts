@@ -19,7 +19,10 @@ import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import type { PackWorkspaceBindingV1 } from "../src/shared/pack-creator.js";
-import type { PackIconCollectionWorkspaceSnapshotV2 } from "../src/shared/pack-icon-collection.js";
+import {
+  packIconCollectionWorkspaceSnapshotSchemaV2,
+  type PackIconCollectionWorkspaceSnapshotV2,
+} from "../src/shared/pack-icon-collection.js";
 import { validatePackManifest } from "../src/shared/pack-validation.js";
 import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
 
@@ -45,6 +48,9 @@ async function setup(browserAssets: Array<{
   selector: string;
   pageUrl: string;
   sourceUrl: string | null;
+  categoryPath?: string[];
+  keywords?: string[];
+  sourceName?: string;
   mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
   bytes: Uint8Array;
 }> = [], packageBuilder?: Pick<MxcPackBuildWorkerService, "buildIconCollection">) {
@@ -143,6 +149,60 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
   const transformed = loaded.files.find((file) => file.path.startsWith("icons/transformed/"));
   assert.ok(transformed);
   assert.match(new TextDecoder().decode(transformed.bytes), /icon-[a-f0-9]{16}-shape/u);
+});
+
+test("old icon workspace assets load without keywords", () => {
+  const parsed = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "workspace-old",
+    revision: 1,
+    brief: {
+      schemaVersion: 2,
+      contentType: "icon-collection",
+      product: { productId: "product-old", name: "Old Icons" },
+      version: "1.0.0",
+      intendedContents: "Old collection.",
+      sourceIds: [],
+    },
+    sources: [],
+    references: [],
+    assets: [{
+      assetId: "icon-old",
+      name: "Old Icon",
+      sourceId: "source-old",
+      category: "Legacy",
+      mime: "image/svg+xml",
+      selected: true,
+      safety: { status: "passing", reason: null },
+      receipt: {
+        schemaVersion: 2,
+        evidenceId: "evidence-old",
+        sourceId: "source-old",
+        assetId: "icon-old",
+        representation: "icon",
+        filePath: "icons/original/icon-old.svg",
+        byteCount: 1,
+        sha256: "a".repeat(64),
+        locator: { kind: "public-url", value: "https://example.test/icons" },
+        recordedAt: "2026-11-25T00:00:00.000Z",
+        redaction: "not-required",
+        review: "reviewed",
+        supplyPurposes: ["local-review", "pack-asset"],
+        provenance: {
+          kind: "shared-browser",
+          pageUrl: "https://example.test/icons",
+          sourceUrl: null,
+          selector: "svg",
+          sourceRevisionHash: "a".repeat(64),
+        },
+      },
+    }],
+    candidate: null,
+    creationTask: null,
+    findings: [],
+  });
+  assert.equal(parsed.assets[0]?.keywords, undefined);
 });
 
 test("a freshly imported icon Pack builds and can be accepted without a rights step", async (t) => {
@@ -496,6 +556,9 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
     selector: "svg[data-approved-icon]",
     pageUrl: "https://example.test/gallery",
     sourceUrl: null,
+    keywords: ["azure", "icon"],
+    categoryPath: ["Azure"],
+    sourceName: "Approved page icon",
     mime: "image/svg+xml" as const,
     bytes: new Uint8Array(svg),
   }];
@@ -565,6 +628,11 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
   });
   const loaded = await context.service.loadAcceptedPack(accepted.packId, accepted.version);
   assert.equal(loaded?.manifest.references[0]?.filePath, asset.receipt.filePath);
+  assert.deepEqual(loaded?.manifest.assets[0]?.keywords, ["azure", "icon"]);
+  assert.equal(loaded?.manifest.assets[0]?.category, "Azure");
+  assert.equal(loaded?.manifest.assets[0]?.name, "Approved page icon");
+  assert.equal(loaded?.manifest.assets[0]?.sourceName, "Approved page icon");
+  assert.equal(loaded?.manifest.assets[0]?.sourceUrl, null);
   assert.deepEqual(
     loaded?.files.find((file) => file.path === asset.receipt.filePath)?.bytes,
     new Uint8Array(svg),
@@ -614,6 +682,8 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
       sourceUrl: null,
       mime: "image/svg+xml" as const,
       categoryPath: ["Azure"],
+      keywords: ["azure", "icons", String(index + 1)],
+      sourceName: `Source Icon ${num}`,
       bytes: new Uint8Array(svgBytes),
     };
   });
@@ -664,6 +734,9 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
   });
   assert.equal(acquired.assets.length, totalIcons);
   assert.equal(acquired.assets[0]?.category, "Azure");
+  assert.deepEqual(acquired.assets[0]?.keywords, ["azure", "icons", "1"]);
+  assert.equal(acquired.assets[0]?.sourceName, "Source Icon 0001");
+  assert.equal(acquired.assets[0]?.sourceUrl, null);
   assert.ok(progressEvents.includes(totalIcons));
   assert.equal(acquired.intakeProgress, null);
 
@@ -672,6 +745,8 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
   const reopened = await service.load(window, acquired.workspaceId);
   assert.ok(reopened);
   assert.equal(reopened.assets.length, totalIcons);
+  assert.deepEqual(reopened.assets[0]?.keywords, ["azure", "icons", "1"]);
+  assert.equal(reopened.assets[0]?.sourceName, "Source Icon 0001");
   assert.equal(reopened.assets[0]?.receipt.sha256, createHash("sha256").update(fixtureIcons[0]!.bytes).digest("hex"));
   assert.equal(
     reopened.assets[totalIcons - 1]?.receipt.sha256,
@@ -695,7 +770,6 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
   assert.equal(current?.creationTask?.status, "paused", current?.creationTask?.message);
   assert.equal(current?.candidate?.status, "validated-candidate");
   assert.equal(current?.candidate?.output.selectedAssetIds.length, totalIcons);
-
   // Accept exact package hash and reopen offline.
   const record = await service.acceptLibrary(window, {
     binding: binding(current!),

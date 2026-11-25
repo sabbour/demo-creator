@@ -242,7 +242,16 @@ export function buildPackIconCollectionDraftPackage(
       : packageFile(packagedPath, packagedRole, "image/svg+xml", packagedBytes);
     if (packagedPath !== asset.receipt.filePath) files.push({ path: packagedPath, bytes: packagedBytes });
     receipts.push(asset.receipt);
-    assets.push({ assetId: asset.assetId, filePath: packagedPath, evidenceId: asset.receipt.evidenceId });
+    assets.push({
+      assetId: asset.assetId,
+      filePath: packagedPath,
+      evidenceId: asset.receipt.evidenceId,
+      name: asset.name,
+      ...(asset.category ? { category: asset.category } : {}),
+      ...(asset.keywords ? { keywords: asset.keywords } : {}),
+      ...(asset.sourceName ? { sourceName: asset.sourceName } : {}),
+      ...(asset.sourceUrl !== undefined ? { sourceUrl: asset.sourceUrl } : {}),
+    });
     safetyEvidence.push({
       asset: asset.assetId,
       sourceHash: asset.receipt.sha256,
@@ -790,6 +799,14 @@ export class PackIconCollectionWorkspaceService {
           assetId,
           name: approved.name,
           sourceId,
+          category: item.categoryPath?.at(-1) ||
+            (new URL(item.pageUrl).pathname.split("/").filter(Boolean).at(-1) || "Icons")
+              .replace(/[-_]+/gu, " ")
+              .replace(/\b\w/gu, (value) => value.toUpperCase()),
+          keywords: item.keywords ??
+            [...new Set(approved.name.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])],
+          sourceName: item.sourceName ?? approved.name,
+          sourceUrl: item.sourceUrl,
           mime: item.mime,
           selected: true,
           safety: { status: "passing", reason: null },
@@ -961,6 +978,9 @@ export class PackIconCollectionWorkspaceService {
             ...(item.categoryPath?.at(-1)?.trim()
               ? { category: item.categoryPath.at(-1)!.trim() }
               : {}),
+            keywords: item.keywords ?? [],
+            sourceName: item.sourceName ?? item.name,
+            sourceUrl: item.sourceUrl,
             mime: item.mime,
             selected: true,
             safety: { status: "passing", reason: null },

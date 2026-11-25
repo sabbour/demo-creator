@@ -7,11 +7,15 @@ import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
 import { navigationNotice } from "./reference-browser-navigation.js";
 import { normalizeBrowserAddress } from "./browser-address.js";
+import { rendererErrorText } from "./renderer-error-text.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { permissionsSettings } from "./permissions-settings.js";
 import type { SandboxStatus } from "../shared/sandbox-status.js";
-import type { BrowserAgentState } from "../shared/browser-agent.js";
+import type {
+  BrowserAgentState,
+  BrowserOriginApprovalRequest,
+} from "../shared/browser-agent.js";
 import { BrowserVoiceCaptureProvider } from "./voice-capture.js";
 import {
   LocalVoiceController,
@@ -650,7 +654,7 @@ async function selectHomeDestination(): Promise<void> {
     try {
       await flushChatMetadataBeforeProjectSwitch();
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Chat and canvas state could not be saved.", true);
+      setNotice(rendererErrorText(error, "Chat and canvas state could not be saved."), true);
       return;
     }
   }
@@ -812,8 +816,12 @@ function renderPackChatToolStatus(): void {
   packChatToolStatusIndicator.update(status);
 }
 window.demoCreator.onPackChatToolStatusChanged((status) => {
+  const previousStatus = packChatToolStatus;
   packChatToolStatus = status;
   packChatToolTaskId = status.taskId;
+  if (previousStatus?.status !== "running" && status.status === "running") {
+    showAgentBrowserCanvasWhenActive();
+  }
   if (status.status === "running" && packChatWorkspaceSnapshot &&
       status.workspaceId === packChatWorkspaceSnapshot.workspaceId &&
       (!packChatRequestActive || packChatRequestId !== status.taskId)) {
@@ -1204,7 +1212,7 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
     await layoutM1dReferenceBrowser();
   },
   onError: (error) => {
-    setNotice(error instanceof Error ? error.message : "The browser dialog is unavailable.", true);
+    setNotice(rendererErrorText(error, "The browser dialog is unavailable."), true);
   }
 });
 for (const dialog of [
@@ -1214,8 +1222,74 @@ for (const dialog of [
 
 let browserAgentRenderFrame: number | null = null;
 
+let canvasAutoFollowTurn = "";
+let canvasAutoFollowSuppressed = false;
+let canvasAutoFollowLastBrowserAction = "";
+
+function activeCanvasTurnId(): string {
+  return (packChatRequestId ?? packIntakeRequestId ??
+    (chatRequestActive ? activeChatMessageId : "")) ||
+    (packChatToolStatus?.status === "running" ? packChatToolTaskId ?? "" : "");
+}
+
+function beginCanvasAutoFollowTurn(): void {
+  const turnId = activeCanvasTurnId();
+  if (!turnId) return;
+  if (turnId !== canvasAutoFollowTurn) {
+    canvasAutoFollowTurn = turnId;
+    canvasAutoFollowSuppressed = false;
+    canvasAutoFollowLastBrowserAction = "";
+  }
+}
+
+function suppressCanvasAutoFollow(): void {
+  if (activeCanvasTurnId()) {
+    beginCanvasAutoFollowTurn();
+    canvasAutoFollowSuppressed = true;
+  }
+}
+
+function showAgentBrowserCanvasWhenActive(): void {
+  const browserId = m1dReferenceBrowserState?.browserId;
+  const actionSequence = m1dBrowserAgentState.action
+    ? String(m1dBrowserAgentState.action.sequence)
+    : "";
+  const agentUsingCurrentBrowser = Boolean(
+    m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.error === null &&
+    browserId &&
+    m1dBrowserAgentState.browserId === browserId &&
+    actionSequence &&
+    m1dReferenceBrowserState?.kind === "ready"
+  );
+  if (!agentUsingCurrentBrowser) return;
+  beginCanvasAutoFollowTurn();
+  if (canvasAutoFollowSuppressed || actionSequence === canvasAutoFollowLastBrowserAction) return;
+  canvasAutoFollowLastBrowserAction = actionSequence;
+  m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = canvasAutoFollowSuppressed
+    ? m1dBrowserTabActive
+    : true;
+  render();
+}
+
+function showBuiltPackCanvas(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void {
+  if (!packScreen) return;
+  const completed = "kind" in snapshot
+    ? snapshot.creationTask?.status === "completed"
+    : snapshot.build?.status === "succeeded" || snapshot.preview.status === "ready" ||
+      snapshot.creationTask?.status === "completed";
+  if (!completed || canvasAutoFollowSuppressed) return;
+  m1dBrowserTabActive = false;
+  packView = "editor";
+  render();
+}
+
 function receiveBrowserAgentState(state: BrowserAgentState): void {
   m1dBrowserAgentState = state;
+  if (typeof showAgentBrowserCanvasWhenActive === "function") {
+    showAgentBrowserCanvasWhenActive();
+  }
   if (!m1dBrowserPaneOpen || browserAgentRenderFrame !== null) return;
   browserAgentRenderFrame = requestAnimationFrame(() => {
     browserAgentRenderFrame = null;
@@ -1229,17 +1303,50 @@ void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catc
 });
 
 type InlineBrowserOriginApproval = {
-  request: { requestId: string; origin: string };
+  request: BrowserOriginApprovalRequest;
   status: "pending" | "approved" | "blocked";
 };
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
 const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
+
+function currentPackOriginApprovalScope(): string | null {
+  if (packChatWorkspaceSnapshot) return `pack:${packChatWorkspaceSnapshot.workspaceId}`;
+  if (packIntakeState) return `intake:${packIntakeState.intakeId}`;
+  return null;
+}
+
+function clearInlineBrowserOriginApprovals(): void {
+  for (const requestId of inlineBrowserOriginApprovals.keys()) {
+    inlineBrowserOriginApprovals.delete(requestId);
+    pendingBrowserOriginApprovals.delete(requestId);
+    void window.demoCreator.browserAgent.resolveOriginApproval(requestId, {
+      approved: false,
+      reason: "ui-unavailable",
+    }).catch(() => undefined);
+  }
+}
+
+function queueInlineBrowserOriginApproval(
+  request: BrowserOriginApprovalRequest,
+): "added" | "duplicate" | "stale" {
+  if (inlineBrowserOriginApprovals.has(request.requestId)) return "duplicate";
+  if (request.packScopeKey !== currentPackOriginApprovalScope()) return "stale";
+  inlineBrowserOriginApprovals.set(request.requestId, { request, status: "pending" });
+  return "added";
+}
+
 window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
-  const inPackChat = packScreen && !chatPanel.hidden &&
-    Boolean(chatHistory.offsetParent ?? !chatHistory.hidden);
   const packOwned = "ownerKind" in request && request.ownerKind === "pack";
-  if (inPackChat || packOwned) {
-    inlineBrowserOriginApprovals.set(request.requestId, { request, status: "pending" });
+  if (packOwned) {
+    const result = queueInlineBrowserOriginApproval(request);
+    if (result === "duplicate") return;
+    if (result === "stale") {
+      void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, {
+        approved: false,
+        reason: "ui-unavailable",
+      }).catch(() => undefined);
+      return;
+    }
     pendingBrowserOriginApprovals.set(request.requestId, () => {
       inlineBrowserOriginApprovals.delete(request.requestId);
       renderChatPanel();
@@ -1342,6 +1449,7 @@ window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
 function renderInlineBrowserOriginApprovals(): HTMLElement[] {
   const cards: HTMLElement[] = [];
   for (const approval of inlineBrowserOriginApprovals.values()) {
+    if (approval.request.packScopeKey !== currentPackOriginApprovalScope()) continue;
     const card = document.createElement("section");
     card.className = "pack-chat-origin-approval chat-card";
     card.dataset.originApproval = approval.request.requestId;
@@ -1409,6 +1517,9 @@ window.demoCreator.onPackIntakeChanged((state) => {
 
 function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
   const previous = m1dReferenceBrowserState;
+  const agentOpenedCurrentBrowser = state.kind === "ready" &&
+    state.browserId === m1dBrowserAgentState.browserId &&
+    m1dBrowserAgentState.sharing && Boolean(m1dBrowserAgentState.action);
   if (state.kind === "ready" && state.active === false) {
     if (previous && previous.browserId === state.browserId &&
         state.ownerGeneration === previous.ownerGeneration &&
@@ -1420,6 +1531,9 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
       updateM1dReferenceBrowserPanel();
     }
     return;
+  }
+  if (agentOpenedCurrentBrowser) {
+    showAgentBrowserCanvasWhenActive();
   }
   const switchedActiveBrowser = state.kind === "ready" &&
     (!previous || state.browserId !== previous.browserId);
@@ -1444,7 +1558,7 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
         browserViewportPresets[0].id,
       ).then(receiveBrowserAgentState).catch((error: unknown) => {
         m1dInitializedViewports.delete(state.browserId);
-        m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+        m1dBrowserNotice = rendererErrorText(error);
         updateM1dReferenceBrowserPanel();
       });
     }
@@ -2147,7 +2261,7 @@ async function copyActiveScriptForReview(edition: Edition): Promise<void> {
 }
 
 function setNotice(text: string, isError = false): void {
-  notice.textContent = text;
+  notice.textContent = rendererErrorText(text, "");
   notice.classList.toggle("notice-error", isError);
 }
 
@@ -2224,7 +2338,7 @@ function updateWindowMaximized(maximized: boolean): void {
 function run(action: () => void | Promise<void>): void {
   setNotice("");
   void Promise.resolve().then(action).catch((error: unknown) => {
-    const text = error instanceof Error ? error.message : String(error);
+    const text = rendererErrorText(error);
     if (text.includes("changed outside Demo Creator")) {
       projectConflict = true;
       updateHeader();
@@ -2732,7 +2846,7 @@ function queueProjectEdit(): void {
     if (state.version) version = state.version;
   }).catch(error => {
     projectAutosaveState = { ...projectAutosaveState, status: "error", pending: true,
-      error: error instanceof Error ? error.message : String(error) };
+      error: rendererErrorText(error) };
   }).finally(() => {
     autosaveQueued--;
     receiveAutosaveState(projectAutosaveState);
@@ -3163,6 +3277,7 @@ function renderCanvasHost(): void {
 }
 
 function selectBrowserCanvasTab(): void {
+  suppressCanvasAutoFollow();
   if (packScreen && !m1dBrowserPaneOpen && m1dReferenceBrowserState === null) {
     const opening = packIntakeState || packChatWorkspaceSnapshot
       ? openSharedBrowser()
@@ -3178,6 +3293,7 @@ function selectBrowserCanvasTab(): void {
 }
 
 function selectWorkspaceCanvasTab(): void {
+  suppressCanvasAutoFollow();
   leaveBrowserBeforeCanvasChange(() => {
     m1dBrowserTabActive = false;
     render();
@@ -3186,6 +3302,7 @@ function selectWorkspaceCanvasTab(): void {
 }
 
 function selectPackViewTab(target: "editor" | "references"): void {
+  suppressCanvasAutoFollow();
   leaveBrowserBeforeCanvasChange(() => {
     m1dBrowserTabActive = false;
     packView = target;
@@ -3487,7 +3604,7 @@ async function openSharedBrowser(): Promise<void> {
     if (openedBrowserId && openedBrowserId !== previousBrowserId) {
       await retireOpening(openedBrowserId);
     }
-    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+    m1dBrowserNotice = rendererErrorText(error);
   } finally {
     m1dBrowserOperationPending = false;
     finishOpening();
@@ -4407,7 +4524,7 @@ async function startNewStoryChat(): Promise<void> {
     clearM1dPageData();
     if (pageRequestId) {
       void window.demoCreator.referenceBrowser.cancelPageRead({ requestId: pageRequestId })
-        .catch((error: unknown) => setNotice(error instanceof Error ? error.message : String(error), true));
+        .catch((error: unknown) => setNotice(rendererErrorText(error), true));
     }
     render();
     chatMessageInput.focus();
@@ -4416,7 +4533,7 @@ async function startNewStoryChat(): Promise<void> {
     metadataNeedsRetry = true;
     retryChatStateButton.classList.remove("hidden");
     setChatStateMessage("Chat and canvas state not saved. Retry metadata saving.", true);
-    setNotice(error instanceof Error ? error.message : "The new chat could not be saved.", true);
+    setNotice(rendererErrorText(error, "The new chat could not be saved."), true);
   } finally {
     newChatResetPending = false;
     renderChatPanel();
@@ -4684,6 +4801,8 @@ function validPackBrowserMention(): {
   label: string;
 } | null {
   const state = m1dReferenceBrowserState;
+  const statusBar = document.querySelector<HTMLElement>(".reference-browser-status-bar");
+  if (statusBar) statusBar.hidden = state?.kind !== "ready";
   const hasPackOwner = Boolean(
     (packIntakeState && !packChatWorkspaceSnapshot) ||
     (packChatWorkspaceSnapshot && packOwner),
@@ -5530,7 +5649,7 @@ function queuePackChatDraftSave(): void {
       else replacePackChatState(state);
     }).catch((error: unknown) => {
       if (generation !== packChatDraftGeneration) return;
-      packChatNotice = error instanceof Error ? error.message : "Pack Chat draft could not be saved.";
+      packChatNotice = rendererErrorText(error, "Pack Chat draft could not be saved.");
       renderChatPanel();
     });
     packChatDraftSaveOperation = operation;
@@ -5591,7 +5710,7 @@ async function preparePackChatMessage(
     packChatBusy = false;
     await sendReviewedPackChat(preserveDraft, validatedBrowser);
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not prepare this message.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not prepare this message.");
   } finally {
     if (!packChatRequestActive) packChatBusy = false;
     renderChatPanel();
@@ -5642,7 +5761,7 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
     packChatBusy = false;
     await sendReviewedPackIntake(preserveDraft);
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not prepare this message.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not prepare this message.");
   } finally {
     if (!packIntakeRequestActive) packChatBusy = false;
     disposePackCreator?.refresh();
@@ -5672,6 +5791,9 @@ async function ensurePackIntake(): Promise<PackIntakeStateV1 | null> {
     return null;
   }
   if (!packIntakeStartPromise) {
+    if (typeof clearInlineBrowserOriginApprovals === "function") {
+      clearInlineBrowserOriginApprovals();
+    }
     packIntakeStartPromise = window.demoCreator.startPackIntake(`intake-${newId()}`, "components")
       .then(async (state) => {
         if (!packScreen || packChatWorkspaceSnapshot) return state;
@@ -5700,7 +5822,7 @@ async function ensurePackIntake(): Promise<PackIntakeStateV1 | null> {
   try {
     return await packIntakeStartPromise;
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "Pack setup could not start.";
+    packChatNotice = rendererErrorText(error, "Pack setup could not start.");
     renderChatPanel();
     return null;
   }
@@ -5727,6 +5849,7 @@ function startPackChatActivityTracking(
         !sameChatTaskBinding(event.binding, scope)) return;
     const next = applyPackChatActivityEvent(packChatActivityState, event);
     if (next === packChatActivityState) return;
+    markPackChatMessageAccepted(event.requestId);
     packChatActivityState = next;
     if (event.type === "start") chatRequestStatus.textContent = "Pack agent working";
     if (event.type === "delta") {
@@ -5740,6 +5863,29 @@ function startPackChatActivityTracking(
     updatePackChatStreamNode();
     if (!packChatStreamNode?.node.isConnected) renderChatPanel();
   });
+}
+
+function markPackChatMessageAccepted(requestId: string): void {
+  if (packChatState) {
+    let changed = false;
+    const messages = packChatState.messages.map((message) => {
+      if (message.role !== "user" || message.requestId !== requestId ||
+          message.status !== "sending") return message;
+      changed = true;
+      return { ...message, status: "complete" as const };
+    });
+    if (changed) packChatState = { ...packChatState, messages };
+  }
+  if (packIntakeState) {
+    let changed = false;
+    const messages = packIntakeState.messages.map((message) => {
+      if (message.role !== "user" || message.requestId !== requestId ||
+          message.status !== "sending") return message;
+      changed = true;
+      return { ...message, status: "complete" as const };
+    });
+    if (changed) packIntakeState = { ...packIntakeState, messages };
+  }
 }
 
 function updatePackChatStreamNode(): void {
@@ -5879,6 +6025,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         packIntakeState = current;
+        markPackChatMessageAccepted(review.reviewId);
         renderChatPanel();
         break;
       }
@@ -5923,7 +6070,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
       composerValueBeforeInput = draft;
       resizeChatComposer();
     }
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not send this message.");
     activityOutcome = "error";
   } finally {
     if (activityOutcome) finishPackChatActivity(review.reviewId, activityOutcome);
@@ -5953,7 +6100,7 @@ async function stopPackIntakeRequest(): Promise<void> {
     composerValueBeforeInput = state.draft;
     resizeChatComposer();
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not stop the request.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not stop the request.");
   } finally {
     packChatBusy = false;
     packIntakeRequestActive = false;
@@ -5990,7 +6137,7 @@ async function answerPackIntakeQuestion(request: PackIntakeAnswerRequestV1): Pro
     resizeChatComposer();
     renderChatPanel();
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "This Pack Chat answer is no longer available.";
+    packChatNotice = rendererErrorText(error, "This Pack Chat answer is no longer available.");
     renderChatPanel();
   }
 }
@@ -6052,6 +6199,7 @@ async function sendReviewedPackChat(
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         replacePackChatState(current);
+        markPackChatMessageAccepted(review.reviewId);
         renderChatPanel();
         break;
       }
@@ -6083,7 +6231,7 @@ async function sendReviewedPackChat(
       composerValueBeforeInput = draft;
       resizeChatComposer();
     }
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not send this message.");
     activityOutcome = "error";
   } finally {
     if (activityOutcome) finishPackChatActivity(review.reviewId, activityOutcome);
@@ -6113,7 +6261,7 @@ async function stopPackChatRequest(): Promise<void> {
     composerValueBeforeInput = state.draft;
     resizeChatComposer();
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not stop the request.";
+    packChatNotice = rendererErrorText(error, "Pack Chat could not stop the request.");
   } finally {
     packChatBusy = false;
     packChatRequestActive = false;
@@ -6145,7 +6293,7 @@ async function updatePackChatChangeSet(
       disposePackCreator?.refresh();
     }
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "The Pack change set could not be updated.";
+    packChatNotice = rendererErrorText(error, "The Pack change set could not be updated.");
     if (packChatWorkspaceSnapshot) {
       const binding = packChatWorkspaceBinding(packChatWorkspaceSnapshot);
       await window.demoCreator.loadPackChat(binding)
@@ -6365,7 +6513,7 @@ async function resolvePackChoice(
     applyPackChoiceResult(result, choice.choiceId);
     focusResolvedPackChoice(choice.choiceId);
   } catch (error) {
-    packChatNotice = error instanceof Error ? error.message : "The Pack choice could not be resolved.";
+    packChatNotice = rendererErrorText(error, "The Pack choice could not be resolved.");
     failedPackChoiceIds.add(choice.choiceId);
     choice.status = "stale";
     choice.staleReason = "This choice is no longer active. Continue in Chat.";
@@ -6507,6 +6655,21 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       message.role === "assistant" &&
       message.requestId === activityState.requestId),
   );
+  const failedBuild = snapshot && "kind" in snapshot
+    ? snapshot.creationTask?.status === "failed"
+    : false;
+  const failedAssistant = [...messages].reverse().find((message) =>
+    message.role === "assistant" && message.status === "failed");
+  const failedBuildCause = failedBuild
+    ? snapshot?.creationTask?.message ??
+      failedAssistant?.text ??
+      "The Pack build stopped before the icons were added."
+    : failedAssistant
+      ? failedAssistant.text
+      : snapshot && "kind" in snapshot && snapshot.assets.length === 0 &&
+          packChatNotice
+        ? packChatNotice
+        : "";
   if (!snapshot && !intake) {
     const empty = emptyState("copilot", "Describe the Pack",
       "Start from a request, or open the Browser, share a page, and mention that tab.");
@@ -6517,16 +6680,31 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     progress.className = "chat-message chat-message-assistant chat-progress";
     progress.append(fluentChatProgress("Loading Pack Chat…"));
     nodes.push(progress);
-  } else if (!messages.length) {
+  } else if (!messages.length && !failedBuildCause) {
     const empty = emptyState("copilot", snapshot
       ? `Ask about ${snapshot.brief.product.name}`
       : "Describe the Pack",
-      snapshot && "kind" in snapshot
-        ? "Pack Chat uses this icon collection brief and selected icon details. Original file bytes stay local."
-        : snapshot
-          ? "Pack Chat uses this Pack brief, its current candidate, and selected Pack evidence."
-          : "Describe the Pack you want. Pack Chat will ask for missing details.");
+      snapshot ? "" : "Describe the Pack you want. Pack Chat will ask for missing details.");
     empty.classList.add("chat-empty");
+    if (snapshot) {
+      const starters = snapshot && "kind" in snapshot && snapshot.assets.length === 0
+        ? ["Try the download again", "Add a different source", "Review the icon source"]
+        : snapshot && "kind" in snapshot
+          ? ["Add more categories", "Rename icons", "Show icons without names"]
+          : ["Refine the Pack brief", "Update this candidate", "Review the selected evidence"];
+      const chips = document.createElement("div");
+      chips.className = "chat-starter-chips";
+      for (const starter of starters) {
+        chips.append(button(starter, () => {
+          chatMessageInput.value = starter;
+          composerValueBeforeInput = starter;
+          resizeChatComposer();
+          queuePackChatDraftSave();
+          chatMessageInput.focus();
+        }, { className: "button button-quiet chat-starter-chip" }));
+      }
+      empty.append(chips);
+    }
     nodes.push(empty);
   }
   if (activityState && (activeActivity || completedActivity)) {
@@ -6555,6 +6733,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   }
   let originApprovalsAdded = false;
   for (const entry of messages) {
+    if (failedBuildCause && entry === failedAssistant) continue;
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
     if (entry.status === "failed") item.classList.add("chat-message-failed");
@@ -6590,7 +6769,16 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       }
       if (entry.choice) body.append(renderPackChoiceCard(entry.choice));
     }
-    if (entry.status !== "complete") {
+    const acceptedWhileSending = entry.role === "user" &&
+      entry.status === "sending" &&
+      (Boolean(activityState &&
+        activityState.requestId === entry.requestId &&
+        activityState.lastSequence > 0) ||
+        messages.some((message) =>
+          message.role === "assistant" &&
+          message.requestId === entry.requestId &&
+          message.status !== "sending"));
+    if (entry.status !== "complete" && !acceptedWhileSending) {
       if (entry.role === "user" && entry.status === "failed") {
         const status = document.createElement("div");
         status.className = "pack-chat-failure-status";
@@ -6636,6 +6824,22 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   }
   if (!originApprovalsAdded) {
     nodes.push(...originApprovals);
+  }
+  if (failedBuildCause) {
+    const failure = document.createElement("section");
+    failure.className = "pack-chat-failure-card";
+    failure.setAttribute("role", "alert");
+    failure.append(
+      textElement("h3", "The Pack build stopped"),
+      textElement("p", rendererErrorText(failedBuildCause, "The Pack build stopped before the icons were added.")),
+      button("Try again", () => void run(() => snapshot
+        ? preparePackChatMessage("Try the icon download again.")
+        : preparePackIntakeMessage("Try the download again.")), {
+        className: "button button-primary",
+        disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
+      }),
+    );
+    nodes.push(failure);
   }
   if (packChatRequestActive || packIntakeRequestActive) {
     if (packChatStreamNode?.requestId === activeRequestId) {
@@ -6834,21 +7038,17 @@ function renderPackChatA2UISurface(surface: NonNullable<PackChatMessageV1["a2uiS
 function renderPackChatLiveCard(): void {
   chatLiveCard.replaceChildren();
   chatLiveCard.hidden = false;
-  if (packChatNotice) {
-    const notice = textElement("p", packChatNotice, "chat-card-context");
+  const iconBuildFailed = packChatWorkspaceSnapshot &&
+    "kind" in packChatWorkspaceSnapshot &&
+    (packChatWorkspaceSnapshot.creationTask?.status === "failed" ||
+      (packChatWorkspaceSnapshot.assets.length === 0 && Boolean(packChatNotice)));
+  if (packChatNotice && !iconBuildFailed) {
+    const notice = textElement("p", rendererErrorText(packChatNotice, ""), "chat-card-context");
     notice.setAttribute("role", "status");
     chatLiveCard.append(notice);
   }
-  if (packIntakeRequestActive) {
-    chatLiveCard.append(
-      textElement("h3", "Pack Chat is responding"),
-      textElement("p", "Pack Chat uses this Pack intake only.", "chat-card-context"),
-    );
-  } else if (packChatRequestActive) {
-    chatLiveCard.append(
-      textElement("h3", "Pack Chat is responding"),
-      textElement("p", "Pack Chat uses this Pack workspace only.", "chat-card-context"),
-    );
+  if (packIntakeRequestActive || packChatRequestActive) {
+    if (!packChatNotice) chatLiveCard.hidden = true;
   } else if (!packChatState ||
       (packChatWorkspaceSnapshot && packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId)) {
     if (packChatWorkspaceSnapshot) {
@@ -9457,7 +9657,7 @@ function cancelActiveWelcomeRequest(): void {
   if (!active?.requestId || active.cancelSent) return;
   active.cancelSent = true;
   void window.demoCreator.cancelWelcomeChat(active.contextId, active.requestId).catch((error: unknown) => {
-    setNotice(error instanceof Error ? error.message : String(error), true);
+    setNotice(rendererErrorText(error), true);
   });
 }
 
@@ -9584,7 +9784,7 @@ async function sendWelcomeChatMessage(): Promise<void> {
   } catch (error) {
     if (generation === welcomeRequestGeneration) {
       updateWelcomeMessageOutcome(messageId, "failed");
-      const errorText = error instanceof Error ? error.message : String(error);
+      const errorText = rendererErrorText(error);
       const responseMessageId = appendWelcomeMessage("assistant", errorText, "failed");
       if (welcomeChatStream?.generation === generation) {
         welcomeChatStream.activity = finalizePackChatActivity(
@@ -10051,7 +10251,7 @@ async function sendChatRequest(): Promise<void> {
     if (generation === chatRequestGeneration) {
       markChatStreamIncomplete();
       updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
-      const errorText = error instanceof Error ? error.message : String(error);
+      const errorText = rendererErrorText(error);
       setNotice(errorText, true);
       chatRequestStatus.textContent = errorText;
       const failedStream = getActiveChatStream();
@@ -11245,7 +11445,7 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
   try {
     result = await window.demoCreator.confirmProjectDelete(plan.confirmationId);
   } catch (error) {
-    projectDeleteError.textContent = error instanceof Error ? error.message : String(error);
+    projectDeleteError.textContent = rendererErrorText(error);
     projectDeleteError.hidden = false;
     projectDeleteDescription.textContent = "The project was not deleted. Review the error before you try again.";
     projectDeleteDetails.replaceChildren();
@@ -11375,7 +11575,7 @@ async function copyProjectToDedicatedFolder(): Promise<void> {
 }
 
 function showProjectLifecycleError(error: unknown, description: string): void {
-  projectDeleteError.textContent = error instanceof Error ? error.message : String(error);
+  projectDeleteError.textContent = rendererErrorText(error);
   projectDeleteError.hidden = false;
   projectDeleteDescription.textContent = description;
   projectDeleteDetails.replaceChildren();
@@ -11423,7 +11623,7 @@ async function saveProjectEnrichmentSetting(value: boolean): Promise<void> {
     );
     if (isActiveProjectPath(settingsProjectFilePath)) resourcePolicy = settingsProjectState;
   } catch (error) {
-    settingsProjectError = error instanceof Error ? error.message : String(error);
+    settingsProjectError = rendererErrorText(error);
   } finally {
     settingsWorkBusy = false;
     renderSettingsProjectPane();
@@ -11442,7 +11642,7 @@ async function retryProjectEnrichmentSetting(): Promise<void> {
     settingsProjectState = await window.demoCreator.retryProjectSettings(settingsProjectFilePath);
     if (isActiveProjectPath(settingsProjectFilePath)) resourcePolicy = settingsProjectState;
   } catch (error) {
-    settingsProjectError = error instanceof Error ? error.message : String(error);
+    settingsProjectError = rendererErrorText(error);
   } finally {
     settingsWorkBusy = false;
     renderSettingsProjectPane();
@@ -11466,7 +11666,7 @@ async function selectProjectSettings(filePath: string): Promise<void> {
   try {
     settingsProjectState = await window.demoCreator.getProjectSettings(filePath);
   } catch (error) {
-    settingsProjectError = error instanceof Error ? error.message : String(error);
+    settingsProjectError = rendererErrorText(error);
   } finally {
     settingsWorkBusy = false;
     renderSettingsProjectPane();
@@ -12037,7 +12237,7 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
     try {
       await action();
     } catch (error) {
-      packNotice = error instanceof Error ? error.message : "The Pack workspace could not complete the action.";
+      packNotice = rendererErrorText(error, "The Pack workspace could not complete the action.");
     } finally {
       packBusy = false;
       render();
@@ -12383,9 +12583,10 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     }
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
-    packNotice = error instanceof Error ? error.message : "The references could not be loaded.";
+    packNotice = rendererErrorText(error, "The references could not be loaded.");
   }
   if (packScreen) render();
+  if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
 }
 
 async function updateIconPackChat(
@@ -12456,6 +12657,7 @@ async function updateIconPackChat(
     packNotice = message || "Pack Chat could not load this icon draft.";
   }
   if (packScreen) render();
+  if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
 }
 
 function renderPackReferencePanel(page: HTMLElement): void {
@@ -12549,10 +12751,12 @@ function renderContent(): void {
             }
           }
           chatMessageInput.focus();
+          if (context) chatMessageInput.setSelectionRange(context.length, context.length);
           renderChatPanel();
         },
         onStartPackIntake: async (kind = "components") => {
           if (packIntakeState && !packChatWorkspaceSnapshot) return packIntakeState;
+          clearInlineBrowserOriginApprovals();
           const state = await window.demoCreator.startPackIntake(`intake-${newId()}`, kind);
           packIntakeState = state;
           packIntakeReview = null;
@@ -12565,6 +12769,7 @@ function renderContent(): void {
           return state;
         },
         onOpenPackIntake: async (intakeId) => {
+          clearInlineBrowserOriginApprovals();
           const state = await window.demoCreator.openPackIntake(intakeId);
           packIntakeState = state;
           packIntakeReview = null;
@@ -13098,7 +13303,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       clearM1dPageData();
     }
     if (isProjectCurrent()) {
-      m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+      m1dBrowserNotice = rendererErrorText(error);
       resourceNotice = m1dBrowserNotice;
       if (m1dBrowserPaneOpen || view.kind === "references") render();
     }
@@ -13198,12 +13403,44 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   viewport.className = "reference-browser-viewport";
   viewport.setAttribute("role", "region");
   viewport.setAttribute("aria-label", "Website viewport");
+  const pageFrame = document.createElement("div");
+  pageFrame.className = "reference-browser-page-frame";
+  pageFrame.setAttribute("aria-hidden", "true");
+  viewport.append(pageFrame);
   if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
-    viewport.append(emptyState(
-      "globe",
-      "Open a website",
-      "Enter a URL above and press Enter to open it."
-    ));
+    const sourceUrl = packScreen ? (() => {
+      const snapshot = packChatWorkspaceSnapshot;
+      if (!snapshot) return null;
+      if ("kind" in snapshot) {
+        return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
+          snapshot.sources.find((source) =>
+            source.locator.kind === "public-url" && /^https?:/u.test(source.locator.value))?.locator.value ??
+          snapshot.assets.find((asset) => asset.sourceUrl)?.sourceUrl ??
+          null;
+      }
+      return null;
+    })() : null;
+    const sourceHost = sourceUrl ? (() => {
+      try { return new URL(sourceUrl).hostname; } catch { return sourceUrl; }
+    })() : "";
+    const empty = sourceUrl
+      ? emptyState(
+        "globe",
+        "The browser is closed",
+        `Reopen ${sourceHost} to keep working on this Pack, or enter another address.`,
+      )
+      : emptyState(
+        "globe",
+        "Open a website",
+        "Enter a URL above to inspect a source page in this workspace.",
+      );
+    if (sourceUrl) {
+      empty.append(button(`Reopen ${sourceHost}`, () => {
+        m1dAddressValue = sourceUrl;
+        void submitM1dBrowserAddress(sourceUrl);
+      }, { className: "button button-primary" }));
+    }
+    viewport.append(empty);
   }
   panel.append(viewport);
   if (typeof ResizeObserver !== "undefined") {
@@ -13268,7 +13505,11 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
     moreMenu?.append(addPageMenu);
   }
-  status.textContent = m1dBrowserNotice || (m1dBrowserOpening
+  status.textContent = state?.kind === "ready" && m1dBrowserNotice === "Browser closed."
+    ? ""
+    : m1dBrowserNotice === "Browser closed." && state?.kind !== "ready"
+      ? ""
+    : m1dBrowserNotice || (m1dBrowserOpening
     ? "Opening the app browser…"
     : state?.kind === "ready"
       ? state.navigationStatus === "loaded"
@@ -13457,16 +13698,25 @@ function appendBrowserAgentControls(
   notice.setAttribute("aria-live", "polite");
   panel.append(notice);
 
-  const agentDriving = sharedHere && Boolean(m1dBrowserAgentState.action);
+  const agentDriving = sharedHere && Boolean(
+    m1dBrowserAgentState.action || browserState?.controlState === "app"
+  );
   const statusBar = document.createElement("div");
   statusBar.className = `reference-browser-status-bar${agentDriving ? " is-agent-driving" : ""}`;
+  statusBar.hidden = browserState?.kind !== "ready";
   const driver = document.createElement("div");
   driver.className = "reference-browser-driver";
   driver.append(fluentIcon(agentDriving ? "sparkle" : "globe", "reference-browser-driver-icon"));
+  const action = agentDriving && m1dBrowserAgentState.action
+    ? browserAgentActionStatus(m1dBrowserAgentState.action.label)
+    : null;
   const activity = textElement(
     "span",
-    agentDriving ? "Agent is using this tab" : "You are browsing",
-    "reference-browser-driver-label reference-browser-driver-label-full"
+    agentDriving
+      ? action ? `Agent is ${action.label.charAt(0).toLowerCase()}${action.label.slice(1)}`
+        : "Agent is using this tab"
+      : "You are browsing",
+    "reference-browser-driver-label reference-browser-driver-label-full",
   );
   activity.setAttribute("aria-live", "polite");
   const compactActivity = textElement(
@@ -13476,11 +13726,7 @@ function appendBrowserAgentControls(
   );
   compactActivity.setAttribute("aria-hidden", "true");
   driver.append(activity, compactActivity);
-  if (agentDriving && m1dBrowserAgentState.action) {
-    const action = browserAgentActionStatus(m1dBrowserAgentState.action.label);
-    const actionText = textElement("span", action.label, "reference-browser-activity");
-    actionText.setAttribute("aria-live", "polite");
-    driver.append(actionText);
+  if (action) {
     if (action.completed !== null && action.total !== null) {
       const progress = document.createElement("span");
       progress.className = "reference-browser-progress";
@@ -13512,25 +13758,54 @@ function appendBrowserAgentControls(
   divider.setAttribute("aria-hidden", "true");
   statusBar.append(divider);
 
-  const viewportSelect = document.createElement("select");
-  viewportSelect.id = "m1d-browser-viewport";
-  viewportSelect.className = "reference-browser-viewport-select";
-  viewportSelect.setAttribute("aria-label", "Page viewport");
+  const viewportMenu = document.createElement("details");
+  viewportMenu.id = "m1d-browser-viewport";
+  viewportMenu.className = "reference-browser-viewport-menu";
+  const viewportTrigger = document.createElement("summary");
+  viewportTrigger.className = "reference-browser-viewport-select";
+  viewportTrigger.setAttribute("aria-label", "Page viewport");
+  const presetName = textElement("span", "", "reference-browser-viewport-name");
+  const presetSize = textElement("span", "", "reference-browser-viewport-size");
+  const presetScale = textElement("span", "", "reference-browser-viewport-scale");
+  viewportTrigger.append(
+    presetName,
+    presetSize,
+    presetScale,
+    fluentIcon("chevron-down", "reference-browser-viewport-chevron")
+  );
+  const viewportOptions = document.createElement("div");
+  viewportOptions.className = "reference-browser-viewport-options";
+  viewportOptions.setAttribute("role", "menu");
+  viewportOptions.setAttribute("aria-label", "Viewport presets");
   for (const preset of browserViewportPresets) {
-    const option = document.createElement("option");
-    option.value = preset.id;
-    option.textContent = preset.label;
-    option.selected = preset.id === m1dBrowserAgentState.viewport?.id;
-    viewportSelect.append(option);
-  }
-  viewportSelect.disabled = browserState?.kind !== "ready";
-  viewportSelect.addEventListener("change", () => {
-    void runM1dBrowserOperation(async () => {
-      m1dBrowserAgentState = await window.demoCreator.browserAgent.selectViewport(viewportSelect.value);
-      await layoutM1dReferenceBrowser();
+    const option = button(preset.label, () => {
+      viewportMenu.open = false;
+      void runM1dBrowserOperation(async () => {
+        m1dBrowserAgentState = await window.demoCreator.browserAgent.selectViewport(preset.id);
+        await layoutM1dReferenceBrowser();
+      });
+    }, {
+      className: "button button-quiet reference-browser-viewport-option",
+      disabled: browserState?.kind !== "ready",
     });
+    option.setAttribute("role", "menuitemradio");
+    option.setAttribute("aria-checked", String(
+      preset.id === m1dBrowserAgentState.viewport?.id
+    ));
+    viewportOptions.append(option);
+  }
+  viewportMenu.append(viewportTrigger, viewportOptions);
+  if (browserState?.kind !== "ready") {
+    viewportTrigger.setAttribute("aria-disabled", "true");
+    viewportMenu.addEventListener("click", (event) => event.preventDefault());
+  }
+  viewportMenu.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !viewportMenu.open) return;
+    event.preventDefault();
+    viewportMenu.open = false;
+    viewportTrigger.focus();
   });
-  statusBar.append(viewportSelect);
+  statusBar.append(viewportMenu);
   panel.append(statusBar);
 }
 
@@ -13724,7 +13999,7 @@ async function closeM1dPopup(browserId: string, generation: string | undefined):
   try {
     await window.demoCreator.referenceBrowser.closePopup(browserId, generation);
   } catch (error) {
-    m1dBrowserNotice = error instanceof Error ? error.message : "The sign-in window could not close.";
+    m1dBrowserNotice = rendererErrorText(error, "The sign-in window could not close.");
   } finally {
     m1dBrowserOperationPending = false;
     render();
@@ -13753,9 +14028,9 @@ function updateM1dReferenceBrowserPanel(): void {
   const agentControlsBrowser = state?.kind === "ready" && state.active &&
     state.visible && !state.overlayHidden && packShareEligible &&
     m1dBrowserAgentState.sharing &&
-    Boolean(m1dBrowserAgentState.action) &&
     m1dBrowserAgentState.error === null &&
-    m1dBrowserAgentState.browserId === state.browserId;
+    m1dBrowserAgentState.browserId === state.browserId &&
+    (Boolean(m1dBrowserAgentState.action) || state.controlState === "app");
   document.querySelector<HTMLElement>("#m1d-reference-browser-viewport")
     ?.classList.toggle("is-agent-controlled", Boolean(agentControlsBrowser));
   if (status) {
@@ -13764,9 +14039,12 @@ function updateM1dReferenceBrowserPanel(): void {
       : !state
         ? "No page content is shared."
         : "");
-    const visibleStatus = /^(Browser opened\.|Page loaded\.)$/u.test(statusText)
+    const visibleStatus = /^(Browser opened\.|Page loaded\.|Browser closed\.)$/u.test(statusText) &&
+      state?.kind !== "ready"
       ? ""
-      : statusText;
+      : /^(Browser opened\.|Page loaded\.)$/u.test(statusText)
+      ? ""
+      : rendererErrorText(statusText, "");
     status.textContent = visibleStatus;
     status.hidden = !visibleStatus;
     if (status.parentElement) {
@@ -13823,17 +14101,25 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
     m1dBrowserViewportBounds = { ...bounds };
   }
-  const fit = fitBrowserViewport(bounds, m1dBrowserAgentState.viewport ?? null);
+  const fit = fitBrowserViewport(bounds, m1dBrowserAgentState.viewport ?? null,
+    window.devicePixelRatio);
   bounds = { x: fit.x, y: fit.y, width: fit.width, height: fit.height };
-  const viewportSelect = document.querySelector<HTMLSelectElement>("#m1d-browser-viewport");
+  const viewportMenu = document.querySelector<HTMLDetailsElement>("#m1d-browser-viewport");
   const preset = m1dBrowserAgentState.viewport;
-  if (viewportSelect && preset) {
-    const selected = viewportSelect.options[viewportSelect.selectedIndex];
+  if (viewportMenu && preset) {
     const scale = Math.round(fit.scale * 100);
-    if (selected) {
-      selected.textContent = (viewportRect?.width ?? 0) < 560
-        ? `${preset.width} × ${preset.height} · ${scale}%`
-        : `${preset.label} · ${scale}%`;
+    viewportMenu.querySelector<HTMLElement>(".reference-browser-viewport-name")!.textContent =
+      `${preset.label.split(" ")[0]} `;
+    viewportMenu.querySelector<HTMLElement>(".reference-browser-viewport-size")!.textContent =
+      `${preset.width} × ${preset.height} `;
+    viewportMenu.querySelector<HTMLElement>(".reference-browser-viewport-scale")!.textContent =
+      `· ${scale}%`;
+    const frame = viewport?.querySelector<HTMLElement>(".reference-browser-page-frame");
+    if (frame) {
+      frame.style.left = `${fit.x - (viewportRect?.x ?? fit.x)}px`;
+      frame.style.top = `${fit.y - (viewportRect?.y ?? fit.y)}px`;
+      frame.style.width = `${fit.width}px`;
+      frame.style.height = `${fit.height}px`;
     }
   }
   try {
@@ -13844,7 +14130,7 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
       overlayEpoch: state.overlayEpoch
     });
   } catch (error) {
-    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+    m1dBrowserNotice = rendererErrorText(error, "", { silentBrowserUnavailable: true });
   }
 }
 
@@ -13870,7 +14156,7 @@ async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void
   try {
     await action();
   } catch (error) {
-    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+    m1dBrowserNotice = rendererErrorText(error);
   } finally {
     m1dBrowserOperationPending = false;
     if (packScreen) updateM1dReferenceBrowserPanel();
@@ -14125,7 +14411,7 @@ async function cancelM1dPageRequest(requestId = m1dPageEvidence?.requestId ?? m1
       m1dBrowserNotice = "Snapshot capture cancelled.";
     } catch (error) {
       if (m1dCancelledPageRequestId === requestId) m1dCancelledPageRequestId = null;
-      m1dBrowserNotice = error instanceof Error ? error.message : "The snapshot capture could not be cancelled.";
+      m1dBrowserNotice = rendererErrorText(error, "The snapshot capture could not be cancelled.");
     }
     updateM1dReferenceBrowserPanel();
     return;
@@ -14136,7 +14422,7 @@ async function cancelM1dPageRequest(requestId = m1dPageEvidence?.requestId ?? m1
     m1dBrowserNotice = "The page request was cancelled.";
     render();
   } catch (error) {
-    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+    m1dBrowserNotice = rendererErrorText(error);
     updateM1dReferenceBrowserPanel();
   }
 }
@@ -14331,7 +14617,7 @@ async function sendM1dReviewedPage(): Promise<void> {
       if (generation === chatRequestGeneration) {
         markChatStreamIncomplete();
         updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
-        const message = error instanceof Error ? error.message : String(error);
+        const message = rendererErrorText(error);
         const failedStream = getActiveChatStream();
         const streamText = failedStream?.text ?? "";
         const streamMessageId = failedStream?.messageId ?? newId();
@@ -14656,7 +14942,7 @@ async function refreshLinkMetadata(referenceId: string): Promise<void> {
   try { await flushProjectEdits(); }
   catch (error) {
     resourceTargetState = "error";
-    resourceNotice = error instanceof Error ? error.message : String(error);
+    resourceNotice = rendererErrorText(error);
     if (view.kind === "references") render();
     return;
   }
@@ -14685,7 +14971,7 @@ async function refreshLinkMetadata(referenceId: string): Promise<void> {
     if (!resourceEnrichmentFailed) resourceNotice = "Link metadata refreshed with an anonymous metadata fetch.";
   } catch (error) {
     resourceTargetState = "error";
-    resourceNotice = `Link metadata refresh failed: ${error instanceof Error ? error.message : String(error)}`;
+    resourceNotice = `Link metadata refresh failed: ${rendererErrorText(error)}`;
   } finally {
     resourceBusy = false;
     resourceRefreshingMetadata = false;
@@ -14733,7 +15019,7 @@ function showDocumentTextPreview(reference: DemoReference): void {
   }).catch(error => {
     if (generation !== previewDialogGeneration) return;
     state.textContent = "Text preview unavailable.";
-    previewError.textContent = error instanceof Error ? error.message : String(error);
+    previewError.textContent = rendererErrorText(error);
     panel.append(button("Retry preview", () => showDocumentTextPreview(reference), {
       ariaLabel: `Retry text preview for ${title}`
     }));
@@ -14876,7 +15162,7 @@ function showResourceMetadataPreview(reference: DemoReference): void {
       thumbnailStatus.textContent = "This preview is no longer current. Close it and open the saved reference again.";
     } else {
       thumbnailStatus.textContent = "Preview unavailable.";
-      previewError.textContent = error instanceof Error ? error.message : String(error);
+      previewError.textContent = rendererErrorText(error);
       panel.append(button("Retry preview", () => showResourceMetadataPreview(reference), {
         ariaLabel: `Retry preview for ${title}`
       }));
@@ -15063,7 +15349,7 @@ async function showImageMarkup(
     shown = true;
   } catch (error) {
     if (imageMarkupViewerInstance === instance) {
-      setNotice(error instanceof Error ? error.message : String(error), true);
+      setNotice(rendererErrorText(error), true);
     }
   } finally {
     if (!shown && imageMarkupViewerInstance === instance) {
@@ -15256,7 +15542,7 @@ async function acquireResources(
       }
     } catch (error) {
       resourceTargetState = "error";
-      resourceNotice = error instanceof Error ? error.message : String(error);
+      resourceNotice = rendererErrorText(error);
       throw error;
     } finally {
       resourceBusy = false;
@@ -15288,7 +15574,7 @@ async function enrichResourceBatch(retry: boolean): Promise<void> {
     resourceNotice = [result.notice, failureNotice].filter(Boolean).join(" ");
     resourceEnrichmentFailed = false;
   } catch (error) {
-    resourceNotice = `Imports retained. Enrichment did not complete: ${error instanceof Error ? error.message : String(error)} Use Retry reference details to send again. ${failureNotice}`;
+    resourceNotice = `Imports retained. Enrichment did not complete: ${rendererErrorText(error)} Use Retry reference details to send again. ${failureNotice}`;
     resourceEnrichmentFailed = true;
   } finally {
     resourceBusy = false;
@@ -15387,7 +15673,7 @@ async function showPreview(reference: DemoReference): Promise<void> {
   } catch (error) {
     if (generation !== previewDialogGeneration ||
         !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) return;
-    previewError.textContent = error instanceof Error ? error.message : String(error);
+    previewError.textContent = rendererErrorText(error);
     if (!previewDialog.open) previewDialog.showModal();
   }
 }
@@ -16488,7 +16774,7 @@ async function handleWindowCloseRequest(): Promise<void> {
       try {
         await activeSave;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = rendererErrorText(error);
         setNotice(`The save failed. The window will stay open. ${message}`, true);
         await window.demoCreator.resolveWindowClose(false);
         return;
@@ -16528,7 +16814,7 @@ async function handleWindowCloseRequest(): Promise<void> {
     }
     await window.demoCreator.resolveWindowClose(true);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = rendererErrorText(error);
     setNotice(message, true);
     await window.demoCreator.resolveWindowClose(false);
   } finally {
@@ -16629,7 +16915,7 @@ async function generateDraft(): Promise<void> {
     const failedStream = getActiveChatStream();
     if (failedStream) bindChatStreamNode(failedStream.messageId, "error");
     updateChatOutcome(messageId, chatRequestDispatched ? "failed" : "not-sent");
-    const errorText = error instanceof Error ? error.message : String(error);
+    const errorText = rendererErrorText(error);
     setNotice(errorText, true);
     chatRequestStatus.textContent = errorText;
     const errorMessageId = sessionId ? appendChatMessage("assistant", errorText, "failed", undefined, false, undefined, {
@@ -17182,7 +17468,7 @@ async function installLocalVoiceModel(source: "zip" | "folder"): Promise<void> {
       voiceModelInstallMessage = "";
     }
   } catch (error) {
-    voiceModelInstallMessage = `Could not install the dictation model. ${error instanceof Error ? error.message : ""}`;
+    voiceModelInstallMessage = `Could not install the dictation model. ${rendererErrorText(error, "")}`;
   } finally {
     voiceModelInstallPending = false;
     renderVoiceControllerUi();
@@ -17396,7 +17682,7 @@ async function startChatDictation(
   } catch (error) {
     voiceModelDownloadPending = false;
     if (allowDownload) voiceModelInstallMessage = "Could not start the model download. Try again.";
-    else setNotice(error instanceof Error ? error.message : "Could not start dictation.", true);
+    else setNotice(rendererErrorText(error, "Could not start dictation."), true);
   } finally {
     voiceSetupAttemptPending = false;
     renderChatPanel();
@@ -17933,12 +18219,12 @@ window.demoCreator.onWindowStateChanged(({ maximized }) => updateWindowMaximized
 window.demoCreator.onWindowCloseRequested(() => void handleWindowCloseRequest());
 void window.demoCreator.getWindowState()
   .then(({ maximized }) => updateWindowMaximized(maximized))
-  .catch((error: unknown) => setNotice(error instanceof Error ? error.message : String(error), true));
+  .catch((error: unknown) => setNotice(rendererErrorText(error), true));
 
 void initializeRequestDiagnosticsSetting();
 welcomeChatLoadPromise = loadWelcomeChatState();
 void welcomeChatLoadPromise.catch((error: unknown) => {
-  setNotice(error instanceof Error ? error.message : String(error), true);
+  setNotice(rendererErrorText(error), true);
 });
 render();
 void refreshLocalVoiceSetupStatus();

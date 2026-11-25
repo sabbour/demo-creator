@@ -2267,7 +2267,7 @@ test("one icon-intent turn changes the intake kind and preserves its owner and d
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
 });
 
-test("failed first icon download keeps the migrated chat reply failed", async (t) => {
+test("failed first icon download reports the failure in the migrated chat without rejecting", async (t) => {
   const root = await makeTestDirectory();
   t.after(() => root.cleanup());
   const inventory = {
@@ -2281,29 +2281,147 @@ test("failed first icon download keeps the migrated chat reply failed", async (t
     unresolvedTargets: [],
     discoveredAt: "2026-11-24T12:00:00.000Z",
   };
-  const store = new PackIconCollectionStore(path.join(root.path, "user-data"));
-  const library = new PackLibraryStore(path.join(root.path, "user-data"));
-  let iconService!: PackIconCollectionWorkspaceService;
+  const failures = [
+    { name: "build", error: "The Pack build failed." },
+    {
+      name: "identity",
+      error: "The approved icon \"ABS Member\" failed extraction: Icon identity changed " +
+        "(source identity changed). The page changed after discovery. Discover the icon " +
+        "inventory again, then download it with the new inventory hash.",
+    },
+  ];
+  for (const failure of failures) {
+    const store = new PackIconCollectionStore(path.join(root.path, "user-data", failure.name));
+    const library = new PackLibraryStore(path.join(root.path, "user-data", failure.name));
+    let iconService!: PackIconCollectionWorkspaceService;
+    let harness!: ReturnType<typeof createHarness>;
+    iconService = new PackIconCollectionWorkspaceService({
+      store,
+      library,
+      chooseSourceFiles: async () => [],
+      acquireBrowserInventory: async () => {
+        if (failure.name === "identity") throw new Error(failure.error);
+        return [{
+          stableId: "icon-one",
+          name: "Icon One",
+          selector: "svg",
+          pageUrl: inventory.pageUrl,
+          sourceUrl: null,
+          mime: "image/svg+xml",
+          bytes: new TextEncoder().encode("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        }];
+      },
+      decodeImage: () => ({ width: 32, height: 32 }),
+      onSnapshot: () => {},
+    });
+    iconService.buildForAgent = async () => {
+      throw new Error(failure.error);
+    };
+    harness = createHarness(
+      async () => null,
+      true,
+      undefined,
+      realpathSync("."),
+      undefined,
+      undefined,
+      undefined,
+      () => iconService,
+      async () => {
+        const tool = harness.service.acquisitionTools(harness.window)
+          .find((item) => item.name === "pack_download_icons")!;
+        await tool.handler!({ inventoryHash: inventory.inventoryHash }, {
+          sessionId: "session",
+          toolCallId: "download",
+          toolName: "pack_download_icons",
+          arguments: { inventoryHash: inventory.inventoryHash },
+        });
+        return {
+          message: "Download and build the icon.",
+          scope: {
+            kind: "icons",
+            productName: "Failed Build Icons",
+            surfaces: null,
+            references: [inventory.pageUrl],
+            version: "1.0.0",
+            intendedContents: "One icon.",
+          },
+          a2uiMessages: [],
+        };
+      },
+      (workspaceId) => store.workspaceDirectory(workspaceId),
+      undefined,
+      async (_window, hash) => !hash || hash === inventory.inventoryHash ? structuredClone(inventory) : null,
+      undefined,
+      {
+        isOriginApprovedForPack: () => true,
+        ensureOriginApprovedForPack: async () => {},
+      },
+    );
+    t.after(() => harness.destroy());
+    const intake = harness.service.startPackIntake(
+      harness.window, `intake-failed-first-download-${failure.name}`, "icons");
+    const scoped = await harness.service.updatePackIntakeScope(harness.window, {
+      intakeId: intake.intakeId,
+      revision: intake.revision,
+      scope: {
+        ...intake.scope,
+        productName: "Failed Build Icons",
+        version: "1.0.0",
+        intendedContents: "One icon.",
+        references: [inventory.pageUrl],
+      },
+    });
+    const review = await harness.service.preparePackIntake(harness.window, {
+      intakeId: scoped.intakeId,
+      revision: scoped.revision,
+      message: "Download and build the icon.",
+      modelId: "model-live",
+    });
+    const sent = await harness.service.sendPackIntake(harness.window, {
+      intakeId: scoped.intakeId,
+      reviewId: review.reviewId,
+    });
+    assert.equal(sent.intakeId, scoped.intakeId);
+    assert.equal(harness.service.currentPackIntake(harness.window), null);
+    const snapshot = iconService.currentSnapshot(harness.window);
+    assert.ok(snapshot);
+    const reply = harness.chatStates.get(snapshot.workspaceId)?.messages.at(-1);
+    assert.equal(reply?.status, "failed");
+    assert.equal(reply?.text, `The icon download failed: ${failure.error}`);
+  }
+});
+
+test("icon intake does not download a cached inventory that the agent did not request", async (t) => {
+  const root = await makeTestDirectory();
+  t.after(() => root.cleanup());
+  const inventory = {
+    pageUrl: "https://icons.example.test/listing",
+    inventoryHash: "b".repeat(64),
+    totalCount: 4,
+    uniqueContentCount: 1,
+    expectedTotal: null,
+    countGap: null,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-25T12:00:00.000Z",
+  };
+  const store = new PackIconCollectionStore(root.path);
+  const library = new PackLibraryStore(root.path);
+  let acquisitions = 0;
   let harness!: ReturnType<typeof createHarness>;
-  iconService = new PackIconCollectionWorkspaceService({
+  const iconService = new PackIconCollectionWorkspaceService({
     store,
     library,
     chooseSourceFiles: async () => [],
-    acquireBrowserInventory: async () => [{
-      stableId: "icon-one",
-      name: "Icon One",
-      selector: "svg",
-      pageUrl: inventory.pageUrl,
-      sourceUrl: null,
-      mime: "image/svg+xml",
-      bytes: new TextEncoder().encode("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
-    }],
+    acquireBrowserInventory: async () => {
+      acquisitions++;
+      return [];
+    },
     decodeImage: () => ({ width: 32, height: 32 }),
     onSnapshot: () => {},
   });
-  iconService.buildForAgent = async () => {
-    throw new Error("The Pack build failed.");
-  };
+  const reply = "Discovery found only listing glyphs, so I did not download them.";
+  let continuedChats = 0;
   harness = createHarness(
     async () => null,
     true,
@@ -2311,33 +2429,26 @@ test("failed first icon download keeps the migrated chat reply failed", async (t
     realpathSync("."),
     undefined,
     undefined,
-    undefined,
-    () => iconService,
     async () => {
-      const tool = harness.service.acquisitionTools(harness.window)
-        .find((item) => item.name === "pack_download_icons")!;
-      await tool.handler!({ inventoryHash: inventory.inventoryHash }, {
-        sessionId: "session",
-        toolCallId: "download",
-        toolName: "pack_download_icons",
-        arguments: { inventoryHash: inventory.inventoryHash },
-      });
-      return {
-        message: "Download and build the icon.",
-        scope: {
-          kind: "icons",
-          productName: "Failed Build Icons",
-          surfaces: null,
-          references: [inventory.pageUrl],
-          version: "1.0.0",
-          intendedContents: "One icon.",
-        },
-        a2uiMessages: [],
-      };
+      continuedChats++;
+      return { message: "Unexpected continuation.", changeSet: null };
     },
+    () => iconService,
+    async () => ({
+      message: reply,
+      scope: {
+        kind: "icons",
+        productName: "Listing Icons",
+        surfaces: null,
+        references: [inventory.pageUrl],
+        version: "1.0.0",
+        intendedContents: "The listed icon files.",
+      },
+      a2uiMessages: [],
+    }),
     (workspaceId) => store.workspaceDirectory(workspaceId),
     undefined,
-    async (_window, hash) => !hash || hash === inventory.inventoryHash ? structuredClone(inventory) : null,
+    async () => structuredClone(inventory),
     undefined,
     {
       isOriginApprovedForPack: () => true,
@@ -2345,37 +2456,23 @@ test("failed first icon download keeps the migrated chat reply failed", async (t
     },
   );
   t.after(() => harness.destroy());
-  const intake = harness.service.startPackIntake(
-    harness.window, "intake-failed-first-download", "icons");
-  const scoped = await harness.service.updatePackIntakeScope(harness.window, {
+  const intake = harness.service.startPackIntake(harness.window, "intake-rejected-inventory", "icons");
+  const review = await harness.service.preparePackIntake(harness.window, {
     intakeId: intake.intakeId,
     revision: intake.revision,
-    scope: {
-      ...intake.scope,
-      productName: "Failed Build Icons",
-      version: "1.0.0",
-      intendedContents: "One icon.",
-      references: [inventory.pageUrl],
-    },
-  });
-  const review = await harness.service.preparePackIntake(harness.window, {
-    intakeId: scoped.intakeId,
-    revision: scoped.revision,
-    message: "Download and build the icon.",
+    message: "Create an icon Pack from the listing.",
     modelId: "model-live",
   });
-  await assert.rejects(
-    harness.service.sendPackIntake(harness.window, {
-      intakeId: scoped.intakeId,
-      reviewId: review.reviewId,
-    }),
-    /Pack build failed/u,
-  );
+  await harness.service.sendPackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    reviewId: review.reviewId,
+  });
+  assert.equal(acquisitions, 0);
+  assert.equal(continuedChats, 0);
   const snapshot = iconService.currentSnapshot(harness.window);
   assert.ok(snapshot);
-  const reply = harness.chatStates.get(snapshot.workspaceId)?.messages.at(-1);
-  assert.equal(reply?.status, "failed");
-  assert.equal(reply?.text, "The icon download failed: The Pack build failed.");
+  assert.equal(snapshot.assets.length, 0);
+  assert.equal(harness.chatStates.get(snapshot.workspaceId)?.messages.at(-1)?.text, reply);
 });
 
 test("Pack Chat dispatches the reviewed message and stores a separate response history", async () => {
@@ -2700,6 +2797,8 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     assert.deepEqual(prompt.selectedIcons, [{
       assetId: "asset-icon-chat-one",
       name: "navigation",
+      keywords: [],
+      sourceUrl: null,
       mime: "image/svg+xml",
       safety: "passing",
     }]);

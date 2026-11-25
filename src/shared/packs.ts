@@ -256,7 +256,14 @@ export const packIconCollectionFileSchemaV2 = packFileSchemaV1.refine((file) => 
   return file.role !== "icon-transformed" || (file.mime === "image/svg+xml" && file.path.endsWith(".svg"));
 });
 export const packAssetRecordSchemaV1 = z.strictObject({
-  assetId: packIdSchema, filePath: packPathSchema, evidenceId: packIdSchema,
+  assetId: packIdSchema,
+  filePath: packPathSchema,
+  evidenceId: packIdSchema,
+  name: packTextSchema.optional(),
+  category: packTextSchema.optional(),
+  keywords: z.array(packTextSchema).max(64).optional(),
+  sourceName: packTextSchema.optional(),
+  sourceUrl: z.string().url().max(2048).nullable().optional(),
 });
 export type PackAssetRecordV1 = z.infer<typeof packAssetRecordSchemaV1>;
 export const packAssetFormatCompatibilityV2 = "icon-image-v1" as const;

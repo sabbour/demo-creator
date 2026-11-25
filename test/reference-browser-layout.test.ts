@@ -8,6 +8,42 @@ import {
   fitBrowserViewport,
   visibleBrowserBounds,
 } from "../src/renderer/reference-browser-layout.js";
+import { toPhysicalBounds } from "../src/main/reference-browser.js";
+
+test("fitted browser lays the page out at exactly the preset size at any pane and display scale", () => {
+  const panes = [
+    { x: 266, y: 175.33334350585938, width: 768, height: 714 },
+    { x: 266, y: 204.6666717529297, width: 428, height: 563.3333740234375 },
+    { x: 370.4, y: 241.2, width: 1065.3, height: 990.7 },
+    { x: 10, y: 20, width: 1800, height: 1200 },
+    { x: 0, y: 0, width: 333, height: 1000 },
+  ];
+  for (const preset of [
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 1600, height: 900 },
+  ]) {
+    for (const scaleFactor of [1, 1.25, 1.5, 1.75, 2]) {
+      for (const pane of panes) {
+        const fit = fitBrowserViewport(pane, preset, scaleFactor);
+        const bounds = toPhysicalBounds({ ...fit, zoom: fit.scale, sequence: 1, overlayEpoch: 0 },
+          4000, 4000, scaleFactor);
+        // WebView2 rounds the view up to whole DIPs, then to whole device pixels, and lays out
+        // that size / (RasterizationScale * ZoomFactor) page pixels.
+        const viewSize = (devicePixels: number) =>
+          Math.ceil(Math.ceil(devicePixels / scaleFactor - 1e-9) * scaleFactor - 1e-9);
+        const layoutWidth = viewSize(bounds.width) / (scaleFactor * fit.scale);
+        const layoutHeight = viewSize(bounds.height) / (scaleFactor * fit.scale);
+        const label = JSON.stringify({ preset, scaleFactor, pane });
+        assert.ok(Math.abs(layoutWidth - preset.width) < 1e-6, `${label} width ${layoutWidth}`);
+        assert.ok(Math.abs(layoutHeight - preset.height) < 1e-6, `${label} height ${layoutHeight}`);
+        assert.ok(fit.width <= pane.width + 1e-9 && fit.height <= pane.height + 1e-9, label);
+        assert.ok(Math.abs((fit.x - pane.x) * 2 + fit.width - pane.width) < 1e-6, label);
+        assert.ok(Math.abs((fit.y - pane.y) * 2 + fit.height - pane.height) < 1e-6, label);
+      }
+    }
+  }
+});
 
 test("browser bounds follow the scroll viewport and hide outside it", () => {
   const clip = { x: 10, y: 20, width: 100, height: 80 };
@@ -84,11 +120,11 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(renderer, /text: sharedHere \? "Shared" : "Share"/);
   assert.match(renderer, /THESIS: One quiet bar tells who drives; the toolbar only navigates\./);
   assert.doesNotMatch(renderer, /toolbar\.append\(viewportSelect\)/);
-  assert.match(renderer, /statusBar\.append\(viewportSelect\)/);
+  assert.match(renderer, /statusBar\.append\(viewportMenu\)/);
   assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*height:\s*32px;[^}]*min-height:\s*32px/s);
   assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
   assert.match(renderer, /\(m1dBrowserAgentState\.tabs\?\.length \?\? 0\) > 1/);
-  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*164px[^}]*height:\s*24px/s);
+  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*display:\s*flex;[^}]*height:\s*24px/s);
   assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
   assert.match(styles, /\.canvas-tabs\s*\{[^}]*overflow:\s*hidden/s);
   assert.match(styles, /@container browser-toolbar \(max-width:\s*520px\)[\s\S]*?reference-browser-share-button[\s\S]*?font-size:\s*0/s);
@@ -247,7 +283,7 @@ test("shared browser glows only while the agent controls that browser", async ()
   update();
   assert.equal(glow, false);
 
-  assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled\s*\{[^}]*box-shadow:[^}]*var\(--colorBrandStroke1\)[^}]*var\(--colorBrandBackground\)/s);
+  assert.match(styles, /\.reference-browser-page-frame\s*\{[^}]*box-shadow:\s*0 8px 24px/s);
 });
 
 test("browser cleanup never creates user-facing controls or messages", async () => {
@@ -576,4 +612,75 @@ test("the browser status bar exposes the driver and share action", async () => {
   const eligiblePackShare = renderState();
   assert.equal(eligiblePackShare.share?.disabled, false);
   assert.equal(eligiblePackShare.share?.label, "Shared");
+});
+
+test("browser and Pack canvases follow the agent until the author chooses a tab", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "activeCanvasTurnId",
+    "beginCanvasAutoFollowTurn",
+    "suppressCanvasAutoFollow",
+    "showAgentBrowserCanvasWhenActive",
+    "showBuiltPackCanvas",
+  ]);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name && names.has(item.name.text));
+  assert.equal(declarations.length, names.size);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const context = {
+    packChatRequestId: "turn-1",
+    packIntakeRequestId: null as string | null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    canvasAutoFollowTurn: "",
+    canvasAutoFollowSuppressed: false,
+    canvasAutoFollowLastBrowserAction: "",
+    m1dReferenceBrowserState: {
+      kind: "ready",
+      browserId: "browser-1",
+    },
+    m1dBrowserAgentState: {
+      sharing: true,
+      error: null as string | null,
+      browserId: "browser-1",
+      action: { label: "Opening target tab", sequence: 3 },
+    },
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    packScreen: true,
+    packView: "references",
+    renders: 0,
+    render: () => { context.renders++; },
+  };
+  const api = runInNewContext(
+    `${code}; ({
+      showAgentBrowserCanvasWhenActive,
+      showBuiltPackCanvas,
+      suppressCanvasAutoFollow
+    })`,
+    context,
+  ) as {
+    showAgentBrowserCanvasWhenActive(): void;
+    showBuiltPackCanvas(snapshot: Record<string, unknown>): void;
+    suppressCanvasAutoFollow(): void;
+  };
+
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+  assert.equal(context.m1dBrowserPaneOpen, true);
+
+  api.showBuiltPackCanvas({ creationTask: { status: "completed" }, kind: "icon-collection" });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.packView, "editor");
+
+  context.m1dBrowserTabActive = false;
+  context.m1dBrowserAgentState.action = { label: "Inspecting icons", sequence: 4 };
+  api.suppressCanvasAutoFollow();
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, false);
 });

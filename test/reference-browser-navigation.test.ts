@@ -201,6 +201,7 @@ test("completed link and redirect navigation updates the address bar", async () 
   };
   const context = {
     m1dReferenceBrowserState: initial,
+    m1dBrowserAgentState: { browserId: null, sharing: false, action: null },
     m1dAddressValue: initial.address,
     m1dBrowserNotice: "",
     m1dBrowserCleanup: { remember: () => {} },
@@ -316,6 +317,7 @@ test("a late start response keeps the final redirected address", async () => {
   };
   const context = {
     m1dReferenceBrowserState: initial,
+    m1dBrowserAgentState: { browserId: null, sharing: false, action: null },
     m1dAddressValue: initial.address,
     m1dBrowserNotice: "",
     m1dBrowserCleanup: { remember: () => {} },

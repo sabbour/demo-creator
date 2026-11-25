@@ -21,7 +21,6 @@ import {
 } from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
 import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
-import { fitBrowserViewport } from "../src/renderer/reference-browser-layout.js";
 
 const browserId = "e6312725-7228-4a2d-bcb9-8485808d8432";
 const secondBrowserId = "920d4ba9-8db9-4af4-89cb-273c65be6597";
@@ -1027,17 +1026,9 @@ test("viewport capture keeps the preset size independent of renderer fit scale",
     });
     await control.share(browserId, true);
     await control.selectViewport("wide-1600");
-    assert.deepEqual(page.viewport, { width: 1600, height: 900 });
-    for (const available of [
-      { x: 0, y: 0, width: 800, height: 450 },
-      { x: 0, y: 0, width: 400, height: 225 },
-    ]) {
-      const fit = fitBrowserViewport(available, { width: 1600, height: 900 });
-      assert.equal(fit.width, available.width);
-      assert.equal(fit.height, available.height);
-      assert.ok(fit.scale < 1);
-      assert.deepEqual(page.viewport, { width: 1600, height: 900 });
-    }
+    // The native host applies the preset with bounds and ZoomFactor; a CDP override would double it.
+    assert.deepEqual(page.viewport, { width: 0, height: 0 });
+    assert.equal(control.state().viewport?.id, "wide-1600");
     if (owner.kind === "pack") {
       await control.approvePackOrigin("https://preset.test/", owner.packScopeKey);
       const screenshot = control.packTools(owner)
@@ -1050,7 +1041,7 @@ test("viewport capture keeps the preset size independent of renderer fit scale",
         caret: "hide",
       });
     }
-    assert.deepEqual(page.viewport, { width: 1600, height: 900 });
+    assert.deepEqual(page.viewport, { width: 0, height: 0 });
     await control.stop();
   }
 });
@@ -1425,6 +1416,94 @@ test("discoverIconInventory targets the icon grid, excludes page chrome, preserv
       { stableId: "az-func", name: "Function Apps" },
     ],
   );
+  await control.stop();
+});
+
+test("discoverIconInventory rejects id-like labels and groups GUID-backed tiles by real categories", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main>
+        <nav>
+          <a class="category" href="/browse/azure-icons/compute">Compute 38</a>
+          <a class="category" href="/browse/azure-icons/storage">Storage 18</a>
+        </nav>
+        <section id="icon-grid">
+          <h2>Compute</h2>
+          <button class="tile" data-icon-id="aabde0b6-2289-4d6f-8be8-5bb670bc80c0"
+            aria-label="Virtual Machines"><svg id="uuid-c6c3f75e-5369-448e-b895-3f99fb11bebe"
+              width="18" height="18"><path d="M1 1h16v16H1z"/></svg></button>
+          <button class="tile" data-icon-id="b7c2a418-e983-45bb-8b22-a3ab53d9ffdb"
+            title="Availability Sets"><svg width="18" height="18"><path d="M2 2h14v14H2z"/></svg></button>
+        </section>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/browse/azure-icons/compute");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#icon-grid",
+    categorySelector: "nav .category",
+  });
+  assert.deepEqual(inventory.items.map((item) => item.name), [
+    "Virtual Machines",
+    "Availability Sets",
+  ]);
+  assert.deepEqual(inventory.items.map((item) => item.categoryPath), [
+    ["Compute"],
+    ["Compute"],
+  ]);
+  assert.ok(inventory.items.every((item) =>
+    item.keywords?.includes("compute") && item.keywords?.length > 1));
+  await control.stop();
+});
+
+test("discoverIconInventory finds library category navigation without a supplied selector", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const category = pathname.endsWith("/storage") ? "Storage" : "Compute";
+    const name = category === "Storage" ? "Azure Fileshares" : "Virtual Machines";
+    return route.fulfill({
+      contentType: "text/html",
+      body: `
+        <nav>
+          <a href="/browse/azure-icons/compute">Compute 38</a>
+          <a href="/browse/azure-icons/storage">Storage 18</a>
+        </nav>
+        <main id="grid">
+          <button class="icon-tile" data-icon-id="${category.toLowerCase()}-${name}" aria-label="${name}">
+            <svg width="18" height="18">${category === "Storage"
+              ? '<rect width="16" height="16"/>'
+              : '<circle cx="9" cy="9" r="7"/>'}</svg>
+          </button>
+        </main>
+      `,
+    });
+  });
+  await page.goto("https://example.test/browse/azure-icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.deepEqual(inventory.categories, [
+    { categoryPath: ["Compute"], observedCount: 1, uniqueCount: 1, addedCount: 1 },
+    { categoryPath: ["Storage"], observedCount: 1, uniqueCount: 1, addedCount: 1 },
+  ]);
+  assert.deepEqual(inventory.items.map((item) => [item.name, item.categoryPath]), [
+    ["Virtual Machines", ["Compute"]],
+    ["Azure Fileshares", ["Storage"]],
+  ], JSON.stringify(inventory.items));
   await control.stop();
 });
 
@@ -1805,6 +1884,59 @@ test("acquireIconInventory preserves tile data identifiers and href identities",
     "resource-one",
     "/icons/resource-two",
   ]);
+  await control.stop();
+});
+
+test("acquireIconInventory keeps GUID-labelled tiles stable when discovery reads human names", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button data-icon-id="0b1c6a52-6f1e-4b8a-9d3c-2a4f5e6d7c81" title="ABS Member">
+          <svg id="member-art" aria-label="uuid-5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a" width="18" height="18">
+            <circle cx="9" cy="9" r="7"/>
+          </svg>
+        </button>
+        <button data-icon-id="9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a">
+          <svg width="18" height="18"><rect width="16" height="16"/></svg>
+          <span class="label">Azure AD B2C</span><span>Download</span>
+        </button>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/browse/azure-icons/identity");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    nameSelector: ".label",
+  });
+  assert.deepEqual(discovered.items.map((item) => item.name), ["ABS Member", "Azure AD B2C"]);
+  const request = {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  };
+  const acquired = await control.acquireIconInventory(browserId, request);
+  assert.deepEqual(acquired.map((item) => [item.name, item.sourceName]), [
+    ["ABS Member", "ABS Member"],
+    ["Azure AD B2C", "Azure AD B2C"],
+  ]);
+
+  await page.evaluate(() => {
+    document.getElementById("member-art")!
+      .setAttribute("aria-label", "uuid-00000000-1111-4222-8333-444444444444");
+  });
+  await assert.rejects(
+    control.acquireIconInventory(browserId, request),
+    /"ABS Member" failed extraction: Icon identity changed \(source identity changed\)\. .*Discover the icon inventory again/u,
+  );
   await control.stop();
 });
 
@@ -2226,7 +2358,7 @@ test("discovery names same-named SVGs, records provenance, and counts identical 
   await control.stop();
 });
 
-test("shared browser shows action feedback and applies a real viewport preset", async (t) => {
+test("shared browser shows action feedback and selects a viewport preset without a CDP override", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
@@ -2250,18 +2382,17 @@ test("shared browser shows action feedback and applies a real viewport preset", 
     onStateChanged: (state) => { if (state.action) actions.push(state.action.label); },
     connect: async () => browser.browser,
   });
-  await control.share(browserId, true);
-  assert.deepEqual(await page.evaluate(() => ({
+  const size = () => page.evaluate(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
-  })), { width: 1440, height: 900 });
+  }));
+  const initial = await size();
+  await control.share(browserId, true);
+  assert.deepEqual(await size(), initial);
   const viewports = JSON.parse(await getTool(control, "browser_list_viewports")({}) as string);
   assert.equal(viewports.active.id, "desktop-1440");
   await getTool(control, "browser_set_viewport")({ presetId: "wide-1600" });
-  assert.deepEqual(await page.evaluate(() => ({
-    width: window.innerWidth,
-    height: window.innerHeight,
-  })), { width: 1600, height: 900 });
+  assert.deepEqual(await size(), initial);
   assert.equal(control.state().viewport?.id, "wide-1600");
   await getTool(control, "browser_click")({ target: "#target" });
   assert.ok(actions.includes("Agent is selecting on the page"));
@@ -2339,11 +2470,11 @@ test("author can resize an owned unshared browser without enabling sharing", asy
     connect: async () => browser.browser,
   });
   const state = await control.selectViewport("desktop-1280");
-  assert.deepEqual(viewport, { width: 1280, height: 800 });
+  assert.deepEqual(viewport, { width: 0, height: 0 });
   assert.equal(state.sharing, false);
   assert.equal(state.browserId, null);
   assert.equal(state.viewport?.id, "desktop-1280");
-  assert.equal(browser.closeCount, 1);
+  assert.equal(browser.closeCount, 0);
 });
 
 test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoad, and expectedTotal across a nested async scroll container", async (t) => {
@@ -4556,3 +4687,253 @@ test("real Playwright page icon downloads use pinned IP-validated transport on e
   await control.stop();
 });
 
+
+function linkedFileListingHtml(rows: string[]): string {
+  return `
+    <header><a href="/">Home</a><svg width="16" height="16"><path d="M0 0h16v16z"/></svg></header>
+    <main>
+      <nav><a href="/tree">Up</a></nav>
+      <table id="listing">
+        ${rows.map((href) => `
+          <tr><td><svg width="16" height="16"><path d="M1 1h14v14z"/></svg>
+          <a href="${href}">${href.split("/").at(-1)}</a></td></tr>`).join("")}
+      </table>
+    </main>
+  `;
+}
+
+const linkedFileFolders: Record<string, string[]> = {
+  "/tree/icons": ["/tree", "/tree/icons/compute", "/tree/icons/storage", "/view/icons/README.md"],
+  "/tree/icons/compute": ["/tree/icons", "/tree/icons/compute/labeled", "/tree/icons/compute/plain"],
+  "/tree/icons/compute/labeled": [
+    "/view/icons/compute/labeled/virtual-machine.svg",
+    "/view/icons/compute/labeled/virtual-machine.png",
+  ],
+  "/tree/icons/compute/plain": [
+    "/view/icons/compute/plain/virtual-machine.svg",
+    "/view/icons/compute/plain/virtual-machine.png",
+  ],
+  "/tree/icons/storage": ["/tree/icons", "/view/icons/storage/disk_volume.svg"],
+};
+
+test("linked-file discovery follows folders, keeps one variant, and names icons from paths", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const requestedFolders: string[] = [];
+  await page.route("https://files.test/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const rows = linkedFileFolders[pathname];
+    if (!rows) return route.fulfill({ status: 404, body: "" });
+    requestedFolders.push(pathname);
+    return route.fulfill({ contentType: "text/html", body: linkedFileListingHtml(rows) });
+  });
+  await page.goto("https://files.test/tree/icons");
+  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  await control.share(browserId, true);
+
+  const unfiltered = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+    followFolders: true,
+  });
+  assert.equal(unfiltered.totalCount, 3);
+  assert.equal(unfiltered.linkedFiles?.foldersVisited, 5);
+  assert.equal(unfiltered.linkedFiles?.filesFound, 5);
+  assert.deepEqual(unfiltered.linkedFiles?.repeatedNames.examples, [
+    { name: "virtual-machine", folders: ["compute/labeled", "compute/plain"] },
+  ]);
+  assert.equal(unfiltered.items.some((item) => /page icon/iu.test(item.name)), false);
+
+  const chosen = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+    followFolders: true,
+    fileTypes: ["svg", "png"],
+    preferVariants: ["plain", "labeled"],
+  });
+  assert.deepEqual(chosen.items.map((item) => item.name), ["Disk volume", "Virtual machine"]);
+  assert.deepEqual(chosen.items.map((item) => item.categoryPath), [["Storage"], ["Compute"]]);
+  assert.deepEqual(chosen.items.map((item) => item.selector), [
+    "https://files.test/view/icons/storage/disk_volume.svg",
+    "https://files.test/view/icons/compute/plain/virtual-machine.svg",
+  ]);
+  assert.equal(chosen.linkedFiles?.repeatedNames.count, 0);
+  assert.equal(new URL(page.url()).pathname, "/tree/icons");
+
+  requestedFolders.length = 0;
+  const excluded = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+    followFolders: true,
+    fileTypes: ["svg"],
+    exclude: ["labeled"],
+  });
+  assert.deepEqual(excluded.items.map((item) => item.name), ["Disk volume", "Virtual machine"]);
+  assert.equal(requestedFolders.includes("/tree/icons/compute/labeled"), false);
+  await control.stop();
+});
+
+function linkedFileByteFixture(viewerBody: (name: string) => string) {
+  const svg = (name: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><title>${name}</title><path d="M0 0h16v16z"/></svg>`;
+  const hops: string[] = [];
+  const iconHopTransport = async ({ url }: { url: URL }) => {
+    hops.push(url.href);
+    if (url.pathname.startsWith("/view/")) {
+      return { status: 200, headers: { "content-type": "text/html" }, body: new TextEncoder().encode("<html></html>") };
+    }
+    if (url.origin === "https://files.test" && url.pathname.startsWith("/raw/")) {
+      return { status: 302, headers: { location: `https://bytes.test/store${url.pathname.slice(4)}` } };
+    }
+    if (url.origin === "https://bytes.test" && url.pathname !== "/store/set/c.svg") {
+      const name = url.pathname.split("/").at(-1)!;
+      return { status: 200, headers: { "content-type": "image/svg+xml" }, body: new TextEncoder().encode(svg(name)) };
+    }
+    return { status: 404, headers: {} };
+  };
+  const route = async (page: Page) => {
+    await page.route("https://files.test/**", (fulfilled) => {
+      const pathname = new URL(fulfilled.request().url()).pathname;
+      if (pathname === "/tree/set") {
+        return fulfilled.fulfill({
+          contentType: "text/html",
+          body: linkedFileListingHtml(["/view/set/a.svg", "/view/set/b.svg", "/view/set/c.svg"]),
+        });
+      }
+      if (pathname.startsWith("/view/set/")) {
+        return fulfilled.fulfill({ contentType: "text/html", body: viewerBody(pathname.split("/").at(-1)!) });
+      }
+      if (pathname.startsWith("/raw/")) {
+        return fulfilled.fulfill({
+          status: 302,
+          headers: { location: `https://bytes.test/store${pathname.slice(4)}` },
+        });
+      }
+      return fulfilled.fulfill({ status: 404, body: "" });
+    });
+    await page.route("https://bytes.test/**", (fulfilled) => fulfilled.fulfill({
+      contentType: "image/svg+xml",
+      body: svg("page"),
+    }));
+  };
+  return { hops, iconHopTransport, route };
+}
+
+test("linked-file download resolves one file page, learns the byte pattern, and falls back per file", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  // File c is stored in another folder, so the learned pattern misses it.
+  const fixture = linkedFileByteFixture((name) =>
+    `<main><img src="/raw/${name === "c.svg" ? "other" : "set"}/${name}"></main>`);
+  await fixture.route(page);
+  const openedViewers: string[] = [];
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame() && frame.url().includes("/view/")) openedViewers.push(frame.url());
+  });
+  await page.goto("https://files.test/tree/set");
+  const owner = { kind: "pack" as const, id: "ws-linked-files", generation: 1, packScopeKey: "pack:ws-linked-files" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    iconHopTransport: fixture.iconHopTransport,
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin("https://files.test");
+  const discovered = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+  });
+  assert.equal(discovered.totalCount, 3);
+  const progress: number[] = [];
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  }, { onProgress: (acquired) => progress.push(acquired) });
+
+  assert.deepEqual(assets.map((asset) => asset.name), ["A", "B", "C"]);
+  assert.deepEqual(assets.map((asset) => asset.sourceUrl), [
+    "https://bytes.test/store/set/a.svg",
+    "https://bytes.test/store/set/b.svg",
+    "https://bytes.test/store/other/c.svg",
+  ]);
+  assert.equal(assets.every((asset) => asset.mime === "image/svg+xml"), true);
+  // Only a (to learn the pattern) and c (the fallback) open their file pages.
+  assert.deepEqual(openedViewers, [
+    "https://files.test/view/set/a.svg",
+    "https://files.test/view/set/c.svg",
+  ]);
+  // b goes straight to the learned byte address with no page or redirect hop.
+  assert.deepEqual(fixture.hops.filter((hop) => hop.includes("/b.svg")), [
+    "https://bytes.test/store/set/b.svg",
+  ]);
+  assert.equal(progress.at(-1), 3);
+  assert.equal(new URL(page.url()).pathname, "/tree/set");
+  await control.stop();
+});
+
+test("linked-file download rejects a byte host that no approved page loaded", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const fixture = linkedFileByteFixture((name) => `<main><a href="/raw/set/${name}">Raw</a></main>`);
+  await fixture.route(page);
+  await page.goto("https://files.test/tree/set");
+  const owner = { kind: "pack" as const, id: "ws-linked-unloaded", generation: 1, packScopeKey: "pack:ws-linked-unloaded" };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    iconHopTransport: fixture.iconHopTransport,
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin("https://files.test");
+  const discovered = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+  });
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: discovered.totalCount,
+    }),
+    /linked file "A" could not be downloaded\. No byte address .*redirected outside the permitted origins/u,
+  );
+  await control.stop();
+});
+
+test("discovery keeps differently named icons that share a source ID and SVG bytes", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const shared = '<svg id="shape" width="24" height="24"><path d="M0 0h20v20z"/></svg>';
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button aria-label="Virtual machine">${shared}</button>
+        <button aria-label="Scale set">${shared}</button>
+        <button aria-label="Virtual machine">${shared}</button>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  await control.share(browserId, true);
+  const inventory = await control.discoverIconInventory(browserId, { containerSelector: "#grid" });
+  assert.deepEqual(inventory.items.map((item) => item.name), ["Virtual machine", "Scale set"]);
+  assert.equal(inventory.duplicateCount, 1);
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: inventory.pageUrl,
+    inventoryHash: inventory.inventoryHash,
+    expectedCount: inventory.totalCount,
+  });
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual machine", "Scale set"]);
+  await control.stop();
+});

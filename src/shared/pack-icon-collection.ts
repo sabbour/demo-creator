@@ -62,6 +62,9 @@ export const packIconWorkspaceAssetSchemaV2 = z.strictObject({
   sourceId: packIdSchema,
   stableId: z.string().trim().min(1).max(256).optional(),
   category: packTextSchema.optional(),
+  keywords: z.array(packTextSchema).max(64).optional(),
+  sourceName: packTextSchema.optional(),
+  sourceUrl: z.string().url().max(2048).nullable().optional(),
   mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
   selected: z.boolean(),
   rightsLicenseHash: packHashSchema.nullable().optional(),
@@ -190,6 +193,9 @@ export const packIconCollectionBrowserInventoryItemSchemaV2 = z.strictObject({
   name: z.string().trim().min(1).max(120),
   selector: z.string().trim().min(1).max(4000),
   pageUrl: z.string().url().max(2048),
+  categoryPath: z.array(packTextSchema).max(16).optional(),
+  keywords: z.array(packTextSchema).max(64).optional(),
+  sourceName: packTextSchema.optional(),
 });
 export type PackIconCollectionBrowserInventoryItemV2 =
   z.infer<typeof packIconCollectionBrowserInventoryItemSchemaV2>;

@@ -988,6 +988,51 @@ summary:focus-visible {
   color: var(--muted);
 }
 
+.chat-starter-chips {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: var(--size80);
+  margin-top: var(--size120);
+}
+
+.chat-starter-chip.button {
+  min-height: 28px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusCircular);
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeCaption);
+}
+
+.pack-chat-failure-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--size80);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorStatusDangerBackground1);
+}
+
+.pack-chat-failure-card h3,
+.pack-chat-failure-card p {
+  margin: 0;
+}
+
+.pack-chat-failure-card h3 {
+  color: var(--colorStatusDangerForeground1);
+  font-size: var(--fontSizeBody);
+  line-height: var(--lineHeightBody);
+}
+
+.pack-chat-failure-card p {
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeBody);
+  line-height: var(--lineHeightBody);
+}
+
 .chat-message {
   width: 100%;
   max-width: 100%;
@@ -3012,11 +3057,11 @@ summary:focus-visible {
 .reference-browser-toolbar {
   container-name: browser-toolbar;
   container-type: inline-size;
-  min-height: 40px;
+  min-height: 44px;
   flex-wrap: nowrap;
-  gap: var(--size60);
+  gap: var(--size80);
   overflow: hidden;
-  padding: var(--size40) var(--size120);
+  padding: var(--size80) var(--size120);
   border-bottom: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground1);
 }
@@ -3034,10 +3079,12 @@ summary:focus-visible {
   min-width: 140px;
   flex: 1 1 0;
   gap: var(--size80);
+  min-height: 28px;
   padding: 0 var(--size100);
   border: 1px solid var(--colorNeutralStroke1);
-  border-radius: var(--borderRadiusLarge);
-  background: var(--colorNeutralBackground3);
+  border-color: transparent;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground4);
 }
 
 .reference-browser-address-icon {
@@ -3106,14 +3153,64 @@ summary:focus-visible {
   outline-offset: -2px;
 }
 
+.reference-browser-viewport-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.reference-browser-viewport-menu > summary {
+  list-style: none;
+}
+
+.reference-browser-viewport-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
 .reference-browser-viewport-select {
-  min-width: 164px;
+  display: flex;
+  min-width: 0;
   height: 24px;
-  border: 1px solid var(--colorNeutralStroke1);
+  align-items: center;
+  gap: var(--size40);
+  padding: 0 var(--size60);
+  border: 0;
   border-radius: var(--borderRadiusMedium);
   color: var(--colorNeutralForeground1);
-  background: var(--colorNeutralBackground1);
+  background: transparent;
+  cursor: pointer;
   font-size: var(--fontSizeCaption);
+  line-height: var(--lineHeightCaption);
+  white-space: nowrap;
+}
+
+.reference-browser-viewport-menu[open] > .reference-browser-viewport-select {
+  background: var(--colorNeutralBackground1Selected);
+}
+
+.reference-browser-viewport-options {
+  position: absolute;
+  z-index: 30;
+  right: 0;
+  bottom: calc(100% + var(--size60));
+  display: grid;
+  min-width: 190px;
+  gap: var(--size20);
+  padding: var(--size80);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground1);
+  box-shadow: var(--shadow16);
+}
+
+.reference-browser-viewport-option {
+  justify-content: flex-start;
+  min-height: 30px;
+}
+
+.reference-browser-viewport-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
 }
 
 .browser-agent-context-row {
@@ -3161,6 +3258,8 @@ summary:focus-visible {
   color: var(--colorNeutralForeground2);
   background: var(--colorNeutralBackground1);
   font-size: var(--fontSizeCaption);
+  line-height: var(--lineHeightCaption);
+  overflow: hidden;
 }
 
 .reference-browser-status-bar.is-agent-driving {
@@ -3184,9 +3283,13 @@ summary:focus-visible {
 }
 
 .reference-browser-driver-label {
+  max-width: 180px;
   flex: 0 0 auto;
   color: var(--colorNeutralForeground1);
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .reference-browser-driver-label-compact {
@@ -3195,6 +3298,8 @@ summary:focus-visible {
 
 .reference-browser-activity {
   min-width: 0;
+  max-width: 260px;
+  flex: 1 1 auto;
   color: var(--colorNeutralForeground2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3217,9 +3322,12 @@ summary:focus-visible {
 }
 
 .reference-browser-driver-action.button {
+  height: 24px;
   min-height: 24px;
   flex: 0 0 auto;
   padding: 2px var(--size40);
+  border: 0;
+  box-shadow: none;
   color: var(--colorBrandForeground1);
 }
 
@@ -3301,13 +3409,26 @@ summary:focus-visible {
   position: relative;
   flex: 1 1 0;
   overflow: hidden;
-  background: var(--colorNeutralBackground1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--colorNeutralBackground3);
 }
 
-.reference-browser-viewport.is-agent-controlled {
+.reference-browser-viewport.is-agent-controlled .reference-browser-page-frame {
+  border-color: var(--colorBrandStroke1);
   box-shadow:
+    0 8px 24px rgb(0 0 0 / 12%),
     0 0 0 1px var(--colorBrandStroke1),
-    0 0 8px color-mix(in srgb, var(--colorBrandBackground) 32%, transparent);
+    0 0 16px 3px color-mix(in srgb, var(--colorBrandStroke1) 34%, transparent);
+}
+
+.reference-browser-page-frame {
+  position: absolute;
+  border: 1px solid color-mix(in srgb, var(--colorNeutralStroke1) 70%, transparent);
+  border-radius: var(--borderRadiusSmall);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 12%);
+  pointer-events: none;
 }
 
 .reference-browser-viewport > .empty-state {
@@ -6189,6 +6310,20 @@ svg.empty-state-icon {
 
   .reference-browser-activity,
   .reference-browser-progress {
+    display: none;
+  }
+
+  .reference-browser-viewport-name {
+    display: none;
+  }
+}
+
+@container browser-status (max-width: 420px) {
+  .reference-browser-driver-icon {
+    display: none;
+  }
+
+  .reference-browser-viewport-scale {
     display: none;
   }
 }

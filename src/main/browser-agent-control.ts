@@ -102,6 +102,9 @@ export interface PackBrowserIconAssetRequestV1 {
 export interface PackBrowserIconAssetV1 extends PackBrowserIconAssetRequestV1 {
   pageUrl: string;
   sourceUrl: string | null;
+  categoryPath?: string[];
+  keywords?: string[];
+  sourceName?: string;
   mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
   bytes: Uint8Array;
 }
@@ -111,6 +114,7 @@ export interface PackBrowserIconInventoryItemV2 {
   name: string;
   displayName: string;
   aliases: string[];
+  keywords?: string[];
   selector: string;
   kind: "image" | "svg";
   pageUrl: string;
@@ -155,6 +159,20 @@ export interface PackBrowserIconInventoryDiscoveryV2 {
   };
   categories: IconInventoryCategoryV2[];
   items: PackBrowserIconInventoryItemV2[];
+  linkedFiles?: LinkedFileDiscoveryReportV1;
+}
+
+export interface LinkedFileDiscoveryReportV1 {
+  foldersVisited: number;
+  filesFound: number;
+  filesKept: number;
+  excludedByFilter: number;
+  variantsCollapsed: number;
+  folders: Array<{ path: string; fileCount: number }>;
+  repeatedNames: {
+    count: number;
+    examples: Array<{ name: string; folders: string[] }>;
+  };
 }
 
 export interface PackBrowserIconInventoryRequestV2 {
@@ -172,6 +190,8 @@ export interface PackBrowserIconInventoryRequestV2 {
 export interface PackBrowserIconInventoryAssetV2 extends PackBrowserIconAssetV1 {
   stableId: string;
   categoryPath?: string[];
+  keywords?: string[];
+  sourceName?: string;
 }
 
 interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
@@ -180,7 +200,12 @@ interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
   categoryIndex: number;
   sourceId: string;
   sourceName?: string;
+  // The raw page label that extraction recomputes to confirm the same icon.
+  sourceIdentityName?: string;
   targetIndex: number;
+  // Set for a linked-file item: the listing link of the file. Extraction
+  // fetches bytes by address instead of replaying page elements.
+  fileUrl?: string;
 }
 
 interface StoredIconGridTarget {
@@ -285,6 +310,101 @@ function encodeViewportJpeg(png: Uint8Array, maxWidth: number): Uint8Array {
 function cleanIconCategoryLabel(value: string): string {
   const label = value.replace(/\s+/gu, " ").trim();
   return label.replace(/[\s\u00a0]*(?:\(?\d[\d,]*\)?)$/u, "").trim() || label;
+}
+
+function isIconLabelIdLike(value: string): boolean {
+  const label = value.trim();
+  return /^(?:uuid[-_:]?)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(label) ||
+    /^(?:0x)?[0-9a-f]{16,}$/iu.test(label) ||
+    /^icon-(?:[a-z0-9]+-)*\d+$/iu.test(label);
+}
+
+function humanIconLabel(value: string | null | undefined): string {
+  const label = value?.replace(/\s+/gu, " ").trim().slice(0, 120) ?? "";
+  return label && !isIconLabelIdLike(label) ? label : "";
+}
+
+function titleCaseSlug(value: string): string {
+  return value.split(/[-_]+/u).filter(Boolean)
+    .map((word) => word ? `${word[0]!.toUpperCase()}${word.slice(1)}` : "")
+    .join(" ");
+}
+
+function iconSearchKeywords(name: string, categoryPath: readonly string[]): string[] {
+  const words = [name, ...categoryPath]
+    .flatMap((value) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+    .filter((word) => word.length > 1);
+  return [...new Set(words)];
+}
+
+const linkedFileTypes = ["svg", "png", "webp", "jpg", "jpeg"] as const;
+
+function decodePathSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Turns a file or folder name such as "control_plane_components" into "Control plane components". */
+function linkedFileLabel(segment: string): string {
+  const words = decodePathSegment(segment).replace(/[-_.\s]+/gu, " ").trim().slice(0, 120);
+  return words ? `${words[0]!.toUpperCase()}${words.slice(1)}` : "";
+}
+
+function linkedFileExtension(pathname: string): string | null {
+  const last = decodePathSegment(pathname.split("/").filter(Boolean).at(-1) ?? "");
+  return /\.([a-z][a-z0-9]{0,4})$/iu.exec(last)?.[1]?.toLowerCase() ?? null;
+}
+
+interface LinkedFileBytePattern {
+  listingPrefix: string;
+  bytesOrigin: string;
+  bytesPrefix: string;
+  search: string;
+}
+
+/**
+ * Learns how one listing link maps to its byte address. The two paths share a
+ * tail that ends with the file name; only the parts before that tail differ.
+ */
+function inferLinkedFileBytePattern(
+  listingUrl: string,
+  bytesUrl: string,
+): LinkedFileBytePattern | null {
+  const listing = new URL(listingUrl);
+  const bytes = new URL(bytesUrl);
+  const left = listing.pathname.split("/");
+  const right = bytes.pathname.split("/");
+  let shared = 0;
+  while (shared < left.length - 1 && shared < right.length - 1 &&
+      left[left.length - 1 - shared] === right[right.length - 1 - shared]) {
+    shared++;
+  }
+  if (shared === 0) return null;
+  if (bytes.search && bytes.search.toLowerCase().includes(
+    (left.at(-1) ?? "").toLowerCase())) {
+    return null;
+  }
+  return {
+    listingPrefix: left.slice(0, left.length - shared).join("/"),
+    bytesOrigin: bytes.origin,
+    bytesPrefix: right.slice(0, right.length - shared).join("/"),
+    search: bytes.search,
+  };
+}
+
+function applyLinkedFileBytePattern(
+  pattern: LinkedFileBytePattern,
+  listingUrl: string,
+): string | null {
+  const listing = new URL(listingUrl);
+  const path = listing.pathname;
+  if (path !== pattern.listingPrefix && !path.startsWith(`${pattern.listingPrefix}/`)) {
+    return null;
+  }
+  return `${pattern.bytesOrigin}${pattern.bytesPrefix}${path.slice(pattern.listingPrefix.length)}${pattern.search}`;
 }
 
 type BrowserIconCandidateV1 = {
@@ -468,12 +588,8 @@ export class BrowserAgentControl {
         agentOpened: false,
         browserId,
       });
-      if (typeof current.page.setViewportSize === "function") {
-        const preset = this.viewports.get(browserId) ?? browserViewportPresets[0];
-        await current.page.setViewportSize({ width: preset.width, height: preset.height });
-        this.viewports.set(browserId, preset);
-        await this.options.onViewportChanged?.(browserId);
-      }
+      this.viewports.set(browserId, this.viewports.get(browserId) ?? browserViewportPresets[0]);
+      await this.options.onViewportChanged?.(browserId);
       this.connections.set(browserId, browser);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -754,12 +870,9 @@ export class BrowserAgentControl {
       agentOpened,
       browserId: target.browserId,
     });
-    if (typeof current.page.setViewportSize === "function") {
-      const preset = this.viewports.get(target.browserId) ?? browserViewportPresets[0];
-      await current.page.setViewportSize({ width: preset.width, height: preset.height });
-      this.viewports.set(target.browserId, preset);
-      await this.options.onViewportChanged?.(target.browserId);
-    }
+    this.viewports.set(target.browserId,
+      this.viewports.get(target.browserId) ?? browserViewportPresets[0]);
+    await this.options.onViewportChanged?.(target.browserId);
     this.emit();
     return this.state();
   }
@@ -797,35 +910,16 @@ export class BrowserAgentControl {
     if (!preset) throw new Error("The browser viewport preset is not available.");
     const target = this.options.getTarget();
     if (!target) throw new Error("The owned browser is not open.");
-    let temporary: Browser | null = null;
-    const browser = this.browser ?? (temporary = await
-      (this.options.connect ?? connectOverCdp)(`http://127.0.0.1:${target.port}`));
     const browserId = this.browserId ?? target.browserId;
-    const { page } = browser === this.browser
-      ? this.currentPage(this.generation, browserId, tabId)
-      : { page: browser.contexts().flatMap((context) => context.pages())
-          .find((item) => !item.isClosed()) };
-    if (!page) {
-      if (temporary) await this.closeConnection(temporary);
-      throw new Error("The browser page is unavailable.");
-    }
-    if (typeof page.setViewportSize !== "function") {
-      throw new Error("The browser cannot change the page viewport.");
-    }
-    try {
-      if (this.options.getTarget()?.browserId !== target.browserId) {
-        throw new Error("The owned browser changed while its viewport was opening.");
-      }
-      await page.setViewportSize({ width: preset.width, height: preset.height });
-      if (this.options.getTarget()?.browserId !== target.browserId ||
-          (this.options.getOwnerToken && owner &&
-            !sameBrowserOwner(owner, this.options.getOwnerToken()))) {
-        throw new Error("The browser workspace owner changed.");
-      }
-      this.viewports.set(browserId, preset);
-      await this.options.onViewportChanged?.(browserId);
-    } finally {
-      if (temporary) await this.closeConnection(temporary);
+    if (tabId !== undefined && this.browser) this.currentPage(this.generation, browserId, tabId);
+    // The native host fits the preset to the pane with bounds and ZoomFactor. A CDP
+    // viewport override on top of that ZoomFactor would lay the page out too wide.
+    this.viewports.set(browserId, preset);
+    await this.options.onViewportChanged?.(browserId);
+    if (this.options.getTarget()?.browserId !== target.browserId ||
+        (this.options.getOwnerToken && owner &&
+          !sameBrowserOwner(owner, this.options.getOwnerToken()))) {
+      throw new Error("The browser workspace owner changed.");
     }
     this.emit();
     return this.state();
@@ -937,12 +1031,22 @@ export class BrowserAgentControl {
       expectedTotal?: number;
       scrollToLoad?: boolean;
       categorySelector?: string;
+      nameSelector?: string;
+      nameAttribute?: string;
+      source?: "rendered" | "linkedFiles";
+      fileTypes?: string[];
+      followFolders?: boolean;
+      exclude?: string[];
+      preferVariants?: string[];
       onProgress?: (completed: number, total: number) => void;
     },
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const generation = this.generation;
     const { page, address } = this.currentPage(generation, browserId, options?.tabId);
     const tabId = options?.tabId ?? this.tabId(page);
+    if (options?.source === "linkedFiles") {
+      return this.discoverLinkedFileInventory(generation, browserId, tabId, page, address, options);
+    }
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
     const startUrl = new URL(rootUrl.origin);
@@ -954,7 +1058,37 @@ export class BrowserAgentControl {
     const nextSelector = options?.nextPageSelector ??
       'nav a[rel="next"], a[rel="next"], button[aria-label*="next" i], [data-testid="next-page"], [data-next-page]';
     const hasCustomContainer = Boolean(options?.containerSelector?.trim());
-    const categorySelector = options?.categorySelector?.trim() || null;
+    let categorySelector = options?.categorySelector?.trim() || null;
+    let automaticCategorySelector = false;
+    const pathSegments = rootUrl.pathname.split("/").filter(Boolean);
+    const browseIndex = pathSegments.indexOf("browse");
+    const librarySlug = browseIndex >= 0 ? pathSegments[browseIndex + 1] : pathSegments.at(-2);
+    const categorySlug = browseIndex >= 0 ? pathSegments[browseIndex + 2] : null;
+    const libraryName = titleCaseSlug(decodeURIComponent(librarySlug || "Icons"));
+    const routeCategory = humanIconLabel(categorySlug ? titleCaseSlug(decodeURIComponent(categorySlug)) : "");
+    if (!categorySelector && !categorySlug && browseIndex >= 0 && librarySlug) {
+      const categoryPrefix = `/${pathSegments.slice(0, browseIndex + 2).join("/")}/`;
+      const discoveredCategorySelector = await page.evaluate(({ prefix }) => {
+        const links = Array.from(document.querySelectorAll<HTMLAnchorElement>("a[href]"))
+          .filter((link) => {
+            const href = link.getAttribute("href") ?? "";
+            const text = link.textContent?.replace(/\s+/gu, " ").trim() ?? "";
+            if (!href.startsWith(prefix) || !text || link.closest("main")) return false;
+            const style = getComputedStyle(link);
+            return style.display !== "none" && style.visibility !== "hidden" &&
+              link.getBoundingClientRect().width > 0;
+          });
+        const uniquePaths = new Set(links.map((link) => link.pathname));
+        return uniquePaths.size > 1
+          ? `a[href^="${prefix.replaceAll('"', '\\"')}"]`
+          : null;
+      }, { prefix: categoryPrefix });
+      if (discoveredCategorySelector &&
+          await page.locator(discoveredCategorySelector).count() > 1) {
+        categorySelector = discoveredCategorySelector;
+        automaticCategorySelector = true;
+      }
+    }
     const iconLocatorSelector = hasCustomContainer
       ? `${options!.containerSelector!.trim()} img, ${options!.containerSelector!.trim()} svg`
       : "img, svg";
@@ -970,6 +1104,7 @@ export class BrowserAgentControl {
       ? await page.locator(categorySelector).count()
       : 1;
     if (!categoryCount) throw new Error("The category selector did not match any category controls.");
+    const initialCategoryAddress = page.url();
     const totalMilestones = options?.expectedTotal ?? packLimitsIconCollectionV2.assets;
     const reportProgress = () => {
       options?.onProgress?.(Math.min(items.length, totalMilestones), totalMilestones);
@@ -979,22 +1114,28 @@ export class BrowserAgentControl {
       generation, browserId, tabId,
     });
     const rootGridCount = await page.locator(iconLocatorSelector).count();
-    const rootDiscoveryComplete = options?.expectedTotal !== undefined &&
+    const rootDiscoveryComplete = !automaticCategorySelector && options?.expectedTotal !== undefined &&
       rootGridCount >= options.expectedTotal;
-    if (rootDiscoveryComplete) {
-      categoryCount = 1;
-    }
-
+    if (rootDiscoveryComplete) categoryCount = 1;
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
       const visitedAddresses = new Set<string>();
       const categoryIds = new Set<string>();
       const categoryPath: string[] = [];
       if (categorySelector && !rootDiscoveryComplete) {
         try {
+          if (automaticCategorySelector && page.url() !== initialCategoryAddress) {
+            await page.goto(initialCategoryAddress, { waitUntil: "domcontentloaded" });
+            await this.waitForSettledIconGrid({
+              page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+              generation, browserId, tabId,
+            });
+          }
           const category = page.locator(categorySelector).nth(categoryIndex);
-          categoryPath.push(cleanIconCategoryLabel(await category.evaluate((el, index) =>
+          const categoryLabel = cleanIconCategoryLabel(await category.evaluate((el, index) =>
             (el.getAttribute("aria-label") || el.textContent || "")
-              .replace(/\s+/gu, " ").trim().slice(0, 120) || `Category ${index + 1}`, categoryIndex)));
+              .replace(/\s+/gu, " ").trim().slice(0, 120) || `Category ${index + 1}`, categoryIndex));
+          const usableCategory = humanIconLabel(categoryLabel);
+          if (usableCategory) categoryPath.push(usableCategory);
           const beforeCategory = await this.iconGridSnapshot(
             page, iconLocatorSelector, categorySelector,
           );
@@ -1010,7 +1151,8 @@ export class BrowserAgentControl {
             (element instanceof HTMLOptionElement && element.selected) ||
             (element instanceof HTMLInputElement &&
               ["checkbox", "radio"].includes(element.type) && element.checked));
-          await this.waitForSettledIconGrid({
+          if (categoryIndex > 0 || page.url() !== initialCategoryAddress) {
+            await this.waitForSettledIconGrid({
             page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
             generation, browserId, tabId,
             ...(categoryActive
@@ -1019,7 +1161,8 @@ export class BrowserAgentControl {
                   previousFingerprint: beforeCategory.fingerprint,
                   click: () => category.click({ timeout: actionTimeoutMs }),
                 }),
-          });
+            });
+          }
         } catch (error) {
           unresolvedTargets.push({
             kind: "category",
@@ -1081,6 +1224,8 @@ export class BrowserAgentControl {
               svgIdentityContent: string | null;
               name: string;
               observedName: string;
+              sourceLabel: string;
+              keywords?: string[];
               selector: string;
               kind: "image" | "svg";
               imageSrc?: string | null;
@@ -1160,7 +1305,44 @@ export class BrowserAgentControl {
                 tile?.getAttribute("title")?.trim() ||
                 tileText
               ).slice(0, 120);
-              const name = explicitName || `Page icon ${index + 1}`;
+              const selectedNameNode = range.nameSelector
+                ? (tile?.querySelector(range.nameSelector) ?? (
+                    element.matches(range.nameSelector) ? element : null
+                  ))
+                : null;
+              const selectedName = range.nameAttribute
+                ? (selectedNameNode?.getAttribute(range.nameAttribute)?.trim() ||
+                   element.getAttribute(range.nameAttribute)?.trim() ||
+                   tile?.getAttribute(range.nameAttribute)?.trim())
+                : (selectedNameNode?.textContent?.replace(/\s+/gu, " ").trim());
+              const slugFromHref = (() => {
+                const href = tile?.getAttribute("href") ?? "";
+                if (!href) return "";
+                try {
+                  const last = new URL(href, location.href).pathname.split("/").filter(Boolean).at(-1) ?? "";
+                  return decodeURIComponent(last).replace(/[-_]+/gu, " ").trim();
+                } catch {
+                  return "";
+                }
+              })();
+              const rawCandidates = [
+                selectedName,
+                tile?.getAttribute("aria-label"),
+                tile?.getAttribute("title"),
+                explicitName,
+                element.querySelector("title")?.textContent,
+                tile?.getAttribute("download")?.replace(/\.[^.]+$/u, ""),
+                tileText,
+                slugFromHref,
+              ].map((value) => value?.replace(/\s+/gu, " ").trim().slice(0, 120) ?? "");
+              const rawName = selectedName || explicitName || rawCandidates.find(Boolean) || "";
+              const name = rawCandidates.find((value) =>
+                value && !(
+                  /^(?:uuid[-_:]?)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(value) ||
+                  /^(?:0x)?[0-9a-f]{16,}$/iu.test(value) ||
+                  /^icon-(?:[a-z0-9]+-)*\d+$/iu.test(value)
+                )) || `Page icon ${index + 1}`;
+              const observedName = explicitName || selectedName || rawName;
               const explicitId = (
                 element.getAttribute("data-icon-id")?.trim() ||
                 element.getAttribute("data-id")?.trim() ||
@@ -1210,7 +1392,9 @@ export class BrowserAgentControl {
                 svgContent,
                 svgIdentityContent,
                 name,
+                // Extraction recomputes this exact label chain, so it must stay raw.
                 observedName: explicitName,
+                sourceLabel: observedName ? name : "",
                 selector,
                 kind: image ? "image" : "svg",
                 imageSrc: image ? (image.currentSrc || image.src || null) : null,
@@ -1224,6 +1408,8 @@ export class BrowserAgentControl {
             limit: packLimitsIconCollectionV2.discoveryPageSize,
             hasCustomContainer,
             maxIdentitySvgChars: 256 * 1024,
+            nameSelector: options?.nameSelector?.trim() || null,
+            nameAttribute: options?.nameAttribute?.trim() || null,
           });
 
           const activeDiscoveryOwner = this.options.getOwnerToken?.() ?? null;
@@ -1249,23 +1435,41 @@ export class BrowserAgentControl {
               throw new Error(`Icon "${entry.name}" has no stable identity. Look for a source icon ID or asset URL.`);
             }
             summary.observedCount++;
-            const itemPath = [...categoryPath, ...(entry.sectionPath ?? [])]
-              .map(cleanIconCategoryLabel);
+            const hasSourceCategory = categoryPath.length > 0 || Boolean(routeCategory);
+            const sectionPath = hasSourceCategory ? [] : (entry.sectionPath ?? [])
+              .map(cleanIconCategoryLabel)
+              .map(humanIconLabel)
+              .filter(Boolean);
+            const pathBase = categoryPath.length
+              ? categoryPath
+              : routeCategory
+                ? [routeCategory]
+                : [libraryName];
+            const itemPath = [...pathBase, ...sectionPath]
+              .filter((label, index, all) => label && all.indexOf(label) === index);
+            const effectivePath = itemPath.length ? itemPath : [libraryName];
             const position = entry.ordinal ?? offset + summary.observedCount;
             const identityPosition = entry.observedName ? null : position;
-            const resolvedStableId = entry.stableId
+            let resolvedStableId = entry.stableId
               ? entry.stableId
               : `observed-${createHash("sha256").update(JSON.stringify([
                 sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath,
                 entry.observedName, identityPosition, contentHash,
               ])).digest("hex")}`;
+            const sameIdentity = itemsByStableId.get(resolvedStableId);
+            if (sameIdentity && (sameIdentity.displayName !== entry.name ||
+                sameIdentity.sourceIdentityName !== entry.observedName)) {
+              // A shared source ID or shared bytes do not make two named icons one icon.
+              resolvedStableId = `${resolvedStableId.slice(0, 243)}#${createHash("sha256")
+                .update(JSON.stringify([entry.name, entry.observedName])).digest("hex").slice(0, 12)}`;
+            }
             categoryIds.add(resolvedStableId);
             if (itemsByStableId.has(resolvedStableId)) continue;
             if (items.length >= packLimitsIconCollectionV2.assets) {
               throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
             }
             let name = entry.name;
-            const categoryName = itemPath.at(-1);
+            const categoryName = effectivePath.at(-1);
             if (usedNames.has(name.toLowerCase()) && categoryName) {
               const ending = ` (${categoryName.slice(0, 56)})`;
               name = `${name.slice(0, 120 - ending.length)}${ending}`;
@@ -1281,10 +1485,11 @@ export class BrowserAgentControl {
               name,
               displayName: entry.name,
               aliases: [],
+              keywords: iconSearchKeywords(entry.name, effectivePath),
               selector: entry.selector,
               kind: entry.kind,
               pageUrl: sanitizedPageUrl,
-              categoryPath: itemPath,
+              categoryPath: effectivePath,
               pageNumber: pageNumber + 1,
               ordinal: position,
               contentHash,
@@ -1296,7 +1501,8 @@ export class BrowserAgentControl {
               categorySelector: rootDiscoveryComplete ? null : categorySelector,
               categoryIndex,
               sourceId: entry.stableId,
-              sourceName: entry.observedName,
+              sourceName: entry.sourceLabel,
+              sourceIdentityName: entry.observedName,
               targetIndex,
             };
             itemsByStableId.set(resolvedStableId, stored);
@@ -1497,6 +1703,573 @@ export class BrowserAgentControl {
     };
   }
 
+  /**
+   * Discovers icons that a listing page links to as files, for example a
+   * folder listing. The host reads links only; it fetches no bytes here.
+   */
+  private async discoverLinkedFileInventory(
+    generation: number,
+    browserId: string,
+    tabId: string,
+    page: Page,
+    address: string,
+    options: {
+      containerSelector?: string;
+      fileTypes?: string[];
+      followFolders?: boolean;
+      exclude?: string[];
+      preferVariants?: string[];
+      onProgress?: (completed: number, total: number) => void;
+    },
+  ): Promise<PackBrowserIconInventoryDiscoveryV2> {
+    const rootUrl = new URL(address);
+    const rootOrigin = rootUrl.origin;
+    const startUrl = new URL(rootOrigin);
+    startUrl.pathname = rootUrl.pathname;
+    const startDirectory = rootUrl.pathname.endsWith("/") ? rootUrl.pathname : `${rootUrl.pathname}/`;
+    const requestedTypes = (options.fileTypes ?? [])
+      .map((value) => value.trim().replace(/^\./u, "").toLowerCase())
+      .filter((value): value is typeof linkedFileTypes[number] =>
+        (linkedFileTypes as readonly string[]).includes(value));
+    const fileTypes = requestedTypes.length ? [...new Set(requestedTypes)] : [...linkedFileTypes];
+    const exclude = new Set((options.exclude ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean));
+    const variants = (options.preferVariants ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean);
+    const containerSelector = options.containerSelector?.trim() || null;
+    const maxPages = packLimitsIconCollectionV2.discoveryMaxPages;
+    const isExcluded = (segment: string) => exclude.has(decodePathSegment(segment).toLowerCase());
+
+    type FolderTarget = { address: string; folders: string[] };
+    type ListedFile = {
+      url: string;
+      fileName: string;
+      base: string;
+      extension: string;
+      folders: string[];
+      pageUrl: string;
+      targetIndex: number;
+    };
+    const queue: FolderTarget[] = [{ address: page.url(), folders: [] }];
+    const queuedPaths = new Set<string>([rootUrl.pathname.replace(/\/$/u, "")]);
+    const visited: Array<FolderTarget & { pageUrl: string; fileCount: number }> = [];
+    const unresolvedTargets: IconInventoryUnresolvedTargetV2[] = [];
+    const files = new Map<string, ListedFile>();
+    let excludedByFilter = 0;
+
+    while (queue.length) {
+      const target = queue.shift()!;
+      if (visited.length >= maxPages) {
+        unresolvedTargets.push({
+          kind: "page",
+          categoryIndex: 0,
+          categoryPath: target.folders.map(linkedFileLabel),
+          pageNumber: visited.length + 1,
+          reason: `The listing exceeds the ${maxPages}-folder discovery limit.`,
+        });
+        continue;
+      }
+      this.assertCurrentShare(generation, browserId);
+      if (visited.length > 0) {
+        await page.goto(target.address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 });
+      }
+      const landed = this.currentPage(generation, browserId, tabId).address;
+      if (new URL(landed).origin !== rootOrigin) {
+        throw new Error("The shared browser navigated outside the permitted origin during icon discovery.");
+      }
+      await this.waitForStableListing(page, containerSelector);
+      const listing = await page.evaluate((selector) => {
+        const roots = selector
+          ? Array.from(document.querySelectorAll(selector))
+          : [document.querySelector('main, [role="main"]') ?? document.body];
+        const chrome = 'nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]';
+        const links: string[] = [];
+        for (const root of roots) {
+          for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
+            if (!selector && link.closest(chrome)) continue;
+            links.push(link.href);
+          }
+        }
+        return { found: roots.length > 0, links: links.slice(0, 20_000) };
+      }, containerSelector);
+      const pageUrl = new URL(rootOrigin);
+      pageUrl.pathname = new URL(landed).pathname;
+      const targetIndex = visited.length;
+      const entry = { ...target, pageUrl: pageUrl.href, fileCount: 0 };
+      visited.push(entry);
+      if (!listing.found) {
+        unresolvedTargets.push({
+          kind: "page",
+          categoryIndex: 0,
+          categoryPath: target.folders.map(linkedFileLabel),
+          pageNumber: targetIndex + 1,
+          reason: "The container selector did not match this folder page.",
+        });
+        continue;
+      }
+      for (const href of listing.links) {
+        let link: URL;
+        try {
+          link = new URL(href);
+        } catch {
+          continue;
+        }
+        if (link.protocol !== "https:" && link.protocol !== "http:") continue;
+        link.hash = "";
+        const extension = linkedFileExtension(link.pathname);
+        if (extension && (fileTypes as string[]).includes(extension)) {
+          if (!isAllowedPublicReferenceUrl(link.href) || isPrivateOrLoopbackHost(link.hostname)) continue;
+          if (files.has(link.href)) continue;
+          const fileName = decodePathSegment(link.pathname.split("/").filter(Boolean).at(-1)!);
+          if (target.folders.some(isExcluded) || isExcluded(fileName)) {
+            excludedByFilter++;
+            continue;
+          }
+          files.set(link.href, {
+            url: link.href,
+            fileName,
+            base: fileName.slice(0, -(extension.length + 1)),
+            extension,
+            folders: target.folders,
+            pageUrl: pageUrl.href,
+            targetIndex,
+          });
+          entry.fileCount++;
+          continue;
+        }
+        const folderPath = link.pathname.replace(/\/$/u, "");
+        if (!options.followFolders || extension || link.origin !== rootOrigin ||
+            !link.pathname.startsWith(startDirectory) || queuedPaths.has(folderPath)) {
+          continue;
+        }
+        const folders = folderPath.slice(startDirectory.length).split("/").filter(Boolean);
+        if (!folders.length || folders.length <= target.folders.length ||
+            folders.slice(0, target.folders.length).join("/") !== target.folders.join("/")) {
+          continue;
+        }
+        queuedPaths.add(folderPath);
+        if (folders.some(isExcluded)) {
+          excludedByFilter++;
+          continue;
+        }
+        queue.push({ address: link.href, folders });
+      }
+      options.onProgress?.(files.size, packLimitsIconCollectionV2.assets);
+    }
+    if (page.url() !== address) {
+      await page.goto(address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 });
+    }
+
+    // Keep one file per icon: the preferred variant folder, then the preferred file type.
+    const variantRank = (folders: readonly string[]) => {
+      const ranks = folders.map((folder) => variants.indexOf(decodePathSegment(folder).toLowerCase()))
+        .filter((rank) => rank >= 0);
+      return ranks.length ? Math.min(...ranks) : variants.length;
+    };
+    const categoryFolders = (folders: readonly string[]) => folders.filter((folder) =>
+      !variants.includes(decodePathSegment(folder).toLowerCase()));
+    const chosen = new Map<string, ListedFile>();
+    let variantsCollapsed = 0;
+    for (const file of files.values()) {
+      const key = `${categoryFolders(file.folders).join("/")}\0${file.base.toLowerCase()}`;
+      const current = chosen.get(key);
+      if (!current) {
+        chosen.set(key, file);
+        continue;
+      }
+      variantsCollapsed++;
+      const better = variantRank(file.folders) - variantRank(current.folders) ||
+        fileTypes.indexOf(file.extension as typeof fileTypes[number]) -
+          fileTypes.indexOf(current.extension as typeof fileTypes[number]);
+      if (better < 0) chosen.set(key, file);
+    }
+    const kept = [...chosen.values()];
+    if (kept.length > packLimitsIconCollectionV2.assets) {
+      throw new Error(`The listing exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
+    }
+    if (!kept.length && !unresolvedTargets.length) {
+      throw new Error(
+        `The listing links to no ${fileTypes.join(", ")} files in ${visited.length} folder page(s). ` +
+        "Check the container selector, the file types, and whether the files are in subfolders.",
+      );
+    }
+
+    const repeated = new Map<string, Set<string>>();
+    for (const file of kept) {
+      const folders = repeated.get(file.base.toLowerCase()) ?? new Set<string>();
+      folders.add(file.folders.join("/") || "/");
+      repeated.set(file.base.toLowerCase(), folders);
+    }
+    const repeatedNames = [...repeated.entries()].filter(([, folders]) => folders.size > 1);
+
+    const libraryName = linkedFileLabel(rootUrl.pathname.split("/").filter(Boolean).at(-1) ?? "") ||
+      rootUrl.hostname;
+    const usedNames = new Set<string>();
+    const items: PackBrowserIconInventoryItemV2[] = [];
+    const itemsByStableId = new Map<string, StoredDiscoveredIcon>();
+    const categories = new Map<string, IconInventoryCategoryV2>();
+    for (const [index, file] of kept.entries()) {
+      const categoryPath = categoryFolders(file.folders).map(linkedFileLabel).filter(Boolean);
+      const effectivePath = categoryPath.length ? categoryPath : [libraryName];
+      const displayName = linkedFileLabel(file.base) || file.fileName;
+      let name = displayName;
+      const categoryName = effectivePath.at(-1)!;
+      if (usedNames.has(name.toLowerCase())) {
+        const ending = ` (${categoryName.slice(0, 56)})`;
+        name = `${name.slice(0, 120 - ending.length)}${ending}`;
+      }
+      const base = name;
+      for (let suffix = 2; usedNames.has(name.toLowerCase()); suffix++) {
+        const ending = `-${suffix}`;
+        name = `${base.slice(0, 120 - ending.length)}${ending}`;
+      }
+      usedNames.add(name.toLowerCase());
+      const stableId = `file-${createHash("sha256").update(file.url).digest("hex").slice(0, 40)}`;
+      const item: PackBrowserIconInventoryItemV2 = {
+        stableId,
+        name,
+        displayName,
+        aliases: [],
+        keywords: iconSearchKeywords(displayName, effectivePath),
+        selector: file.url,
+        kind: "image",
+        pageUrl: file.pageUrl,
+        categoryPath: effectivePath,
+        pageNumber: file.targetIndex + 1,
+        ordinal: index + 1,
+        contentHash: null,
+      };
+      items.push(item);
+      itemsByStableId.set(stableId, {
+        ...item,
+        internalPageAddress: visited[file.targetIndex]!.address,
+        categorySelector: null,
+        categoryIndex: 0,
+        sourceId: file.url,
+        sourceName: file.fileName,
+        sourceIdentityName: file.fileName,
+        targetIndex: file.targetIndex,
+        fileUrl: file.url,
+      });
+      const categoryKey = effectivePath.join("\0");
+      const category = categories.get(categoryKey) ??
+        { categoryPath: effectivePath, observedCount: 0, uniqueCount: 0, addedCount: 0 };
+      category.observedCount++;
+      category.uniqueCount++;
+      category.addedCount++;
+      categories.set(categoryKey, category);
+    }
+
+    const inventoryHash = createHash("sha256")
+      .update(JSON.stringify([...itemsByStableId.values()]))
+      .digest("hex");
+    const partial = unresolvedTargets.length > 0;
+    const summary = {
+      pageUrl: startUrl.href,
+      inventoryHash,
+      totalCount: items.length,
+      uniqueContentCount: items.length,
+      expectedTotal: null,
+      countGap: null,
+      partial,
+      unresolvedTargets,
+      discoveredAt: new Date().toISOString(),
+    } satisfies PackBrowserIconInventorySummaryV2;
+    const owner = this.options.getOwnerToken?.() ?? null;
+    const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
+    this.observePageSubresources(page, owner);
+    const categoryList = [...categories.values()];
+    const storedInventory: StoredDiscoveredInventory = {
+      generation,
+      browserId,
+      tabId,
+      rootOrigin,
+      startUrl: startUrl.href,
+      startAddress: address,
+      gridSelector: containerSelector,
+      categorySelector: null,
+      nextPageSelector: "",
+      targets: visited.map((target, index) => ({
+        categoryIndex: 0,
+        categoryPath: categoryFolders(target.folders).map(linkedFileLabel),
+        pageNumber: index + 1,
+        internalPageAddress: target.address,
+        categoryIdentity: null,
+        pageControlIdentity: null,
+        fingerprint: "",
+        postScrollFingerprints: [],
+      })),
+      inventoryHash,
+      itemsByStableId,
+      summary,
+      owner: owner ? { id: owner.id, generation: owner.generation } : null,
+      categories: categoryList,
+      duplicateCount: variantsCollapsed,
+      ...(packScopeKey ? { packScopeKey } : {}),
+    };
+    this.discoveredInventory = storedInventory;
+    this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
+    await this.persistDiscoveredInventory(packScopeKey);
+    options.onProgress?.(items.length, items.length);
+    return {
+      pageUrl: startUrl.href,
+      inventoryHash,
+      totalCount: items.length,
+      expectedTotal: null,
+      countGap: null,
+      duplicateCount: variantsCollapsed,
+      uniqueContentCount: items.length,
+      partial,
+      unresolvedTargets,
+      unresolved: unresolvedTargets,
+      coverage: {
+        uniqueCount: items.length,
+        sourceTotal: null,
+        countGap: null,
+        unresolvedTargets,
+        partial,
+      },
+      categories: categoryList,
+      items,
+      linkedFiles: {
+        foldersVisited: visited.length,
+        filesFound: files.size,
+        filesKept: kept.length,
+        excludedByFilter,
+        variantsCollapsed,
+        folders: visited.slice(0, 40).map((target) => ({
+          path: target.folders.map(decodePathSegment).join("/") || "/",
+          fileCount: target.fileCount,
+        })),
+        repeatedNames: {
+          count: repeatedNames.length,
+          examples: repeatedNames.slice(0, 5).map(([name, folders]) => ({
+            name,
+            folders: [...folders].map((folder) => decodePathSegment(folder)),
+          })),
+        },
+      },
+    };
+  }
+
+  private async waitForStableListing(page: Page, containerSelector: string | null): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    let previous = -1;
+    let stableRounds = 0;
+    while (Date.now() < deadline) {
+      const count = await page.evaluate((selector) => {
+        const roots = selector ? Array.from(document.querySelectorAll(selector)) : [document];
+        return roots.reduce((sum, root) => sum + root.querySelectorAll("a[href]").length, 0);
+      }, containerSelector);
+      if (count > 0 && count === previous) {
+        if (++stableRounds >= 2) return;
+      } else {
+        stableRounds = 0;
+      }
+      previous = count;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+
+  /**
+   * Downloads linked-file icons. The host resolves the first file, learns how
+   * a listing link maps to its byte address, and applies that pattern to the
+   * other files in bounded parallel batches. Every derived address passes the
+   * normal byte checks. A file that fails falls back to opening its own page.
+   */
+  private async acquireLinkedFiles(input: {
+    items: StoredDiscoveredIcon[];
+    scopeKey: string | undefined;
+    baseOrigins: ReadonlySet<string>;
+    isAllowedFilePage: (address: string) => boolean;
+    generation: number;
+    browserId: string;
+    tabId: string;
+    startAddress: string;
+    deadline: number;
+    signal: AbortSignal | undefined;
+    onProgress: (acquired: number) => void;
+  }): Promise<{ assets: PackBrowserIconInventoryAssetV2[]; bytes: number }> {
+    const cancelled = "Icon acquisition was cancelled.";
+    const permitted = () => new Set<string>([
+      ...input.baseOrigins,
+      ...this.packPermittedAssetOriginsForScope(input.scopeKey),
+    ]);
+    const fetchFile = (address: string, item: StoredDiscoveredIcon) => abortable(
+      this.fetchPermittedIconBytes(
+        address, permitted(), packLimitsIconCollectionV2.fileBytes, item.name, input.signal),
+      input.signal,
+      cancelled,
+    );
+    const checkTime = () => {
+      throwIfAborted(input.signal, cancelled);
+      if (Date.now() > input.deadline) throw new Error("Icon acquisition timed out.");
+      this.assertCurrentShare(input.generation, input.browserId);
+    };
+    type Fetched = Awaited<ReturnType<typeof fetchFile>>;
+    let strategy: { kind: "direct" } | { kind: "pattern"; pattern: LinkedFileBytePattern } |
+      { kind: "page" } = { kind: "page" };
+    let openedFilePage = false;
+
+    const resolveFromFilePage = async (item: StoredDiscoveredIcon) => {
+      checkTime();
+      const fileUrl = item.fileUrl!;
+      if (!input.isAllowedFilePage(fileUrl)) {
+        throw new Error(`The file page of "${item.name}" is outside the approved site.`);
+      }
+      const { page } = this.currentPage(input.generation, input.browserId, input.tabId);
+      openedFilePage = true;
+      await abortable(
+        page.goto(fileUrl, { waitUntil: "load", timeout: actionTimeoutMs * 3 }),
+        input.signal,
+        cancelled,
+      );
+      // Let the page finish loading the file so the host records its byte host.
+      await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => undefined);
+      const landed = this.currentPage(input.generation, input.browserId, input.tabId).address;
+      if (!input.isAllowedFilePage(landed)) {
+        throw new Error(`The file page of "${item.name}" redirected outside the approved site.`);
+      }
+      const fileName = decodePathSegment(new URL(fileUrl).pathname.split("/").filter(Boolean).at(-1) ?? "")
+        .toLowerCase();
+      const candidates = await page.evaluate((name) => {
+        const found: Array<{ url: string; rank: number }> = [];
+        const here = new URL(location.href);
+        here.hash = "";
+        const sources: Array<[string | null, number]> = [];
+        for (const image of Array.from(document.images)) sources.push([image.currentSrc || image.getAttribute("src"), 0]);
+        for (const object of Array.from(document.querySelectorAll("object[data]"))) sources.push([object.getAttribute("data"), 0]);
+        for (const embed of Array.from(document.querySelectorAll("embed[src]"))) sources.push([embed.getAttribute("src"), 0]);
+        for (const link of Array.from(document.querySelectorAll("a[href]"))) {
+          sources.push([link.getAttribute("href"), link.hasAttribute("download") ? 1 : 2]);
+        }
+        for (const [value, rank] of sources) {
+          if (!value) continue;
+          try {
+            const url = new URL(value, location.href);
+            if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+            url.hash = "";
+            const last = url.pathname.split("/").filter(Boolean).at(-1) ?? "";
+            let decoded = last;
+            try { decoded = decodeURIComponent(last); } catch { /* Keep the raw segment. */ }
+            if (decoded.toLowerCase() !== name || url.href === here.href) continue;
+            found.push({ url: url.href, rank });
+          } catch {
+            // Ignore malformed page addresses.
+          }
+        }
+        return found;
+      }, fileName);
+      const ordered = [...new Map(candidates
+        .sort((left, right) => left.rank - right.rank)
+        .map((candidate) => [candidate.url, candidate])).values()].slice(0, 6);
+      let lastError: unknown;
+      for (const candidate of ordered) {
+        try {
+          const fetched = await fetchFile(candidate.url, item);
+          const final = new URL(fetched.finalUrl);
+          const finalName = decodePathSegment(final.pathname.split("/").filter(Boolean).at(-1) ?? "")
+            .toLowerCase();
+          // Prefer the final address so later files skip the redirect hop.
+          const byteAddress = !final.search && finalName === fileName ? fetched.finalUrl : candidate.url;
+          return { fetched, byteAddress };
+        } catch (error) {
+          throwIfAborted(input.signal, cancelled);
+          lastError = error;
+        }
+      }
+      const reason = lastError instanceof Error ? `: ${lastError.message}` : ".";
+      throw new Error(`No byte address on the file page of "${item.name}" passed the safety checks${reason}`);
+    };
+
+    const learn = (item: StoredDiscoveredIcon, byteAddress: string) => {
+      if (strategy.kind === "direct") return;
+      const pattern = inferLinkedFileBytePattern(item.fileUrl!, byteAddress);
+      if (pattern) strategy = { kind: "pattern", pattern };
+    };
+    const derivedAddress = (item: StoredDiscoveredIcon) => strategy.kind === "direct"
+      ? item.fileUrl!
+      : strategy.kind === "pattern"
+        ? applyLinkedFileBytePattern(strategy.pattern, item.fileUrl!)
+        : null;
+
+    const assets = new Map<string, PackBrowserIconInventoryAssetV2>();
+    let bytes = 0;
+    const record = (item: StoredDiscoveredIcon, fetched: Fetched) => {
+      bytes += fetched.bytes.byteLength;
+      if (bytes > packLimitsIconCollectionV2.aggregateBytes) {
+        throw new Error("The acquired icons exceed the collection byte limit.");
+      }
+      const final = new URL(fetched.finalUrl);
+      const safeSource = new URL(final.origin);
+      safeSource.pathname = final.pathname;
+      assets.set(item.stableId, {
+        stableId: item.stableId,
+        name: item.name,
+        selector: item.selector,
+        pageUrl: item.pageUrl,
+        categoryPath: item.categoryPath,
+        ...(item.keywords ? { keywords: item.keywords } : {}),
+        sourceName: item.sourceName || item.displayName,
+        sourceUrl: safeSource.href,
+        mime: fetched.mime,
+        bytes: fetched.bytes,
+      });
+    };
+    const resolveAndRecord = async (item: StoredDiscoveredIcon) => {
+      try {
+        const resolved = await resolveFromFilePage(item);
+        record(item, resolved.fetched);
+        learn(item, resolved.byteAddress);
+      } catch (error) {
+        throwIfAborted(input.signal, cancelled);
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`The linked file "${item.name}" could not be downloaded. ${message}`);
+      }
+    };
+
+    try {
+      const [first, ...rest] = input.items;
+      checkTime();
+      try {
+        record(first!, await fetchFile(first!.fileUrl!, first!));
+        strategy = { kind: "direct" };
+      } catch (error) {
+        throwIfAborted(input.signal, cancelled);
+        await resolveAndRecord(first!);
+      }
+      input.onProgress(assets.size);
+      const batchSize = packLimitsIconCollectionV2.acquisitionConcurrency;
+      for (let offset = 0; offset < rest.length; offset += batchSize) {
+        checkTime();
+        const chunk = rest.slice(offset, offset + batchSize);
+        const settled = await Promise.allSettled(chunk.map(async (item) => {
+          const address = derivedAddress(item);
+          if (!address) throw new Error("No byte address pattern applies to this file.");
+          return fetchFile(address, item);
+        }));
+        const fallback: StoredDiscoveredIcon[] = [];
+        for (const [index, outcome] of settled.entries()) {
+          if (outcome.status === "fulfilled") {
+            record(chunk[index]!, outcome.value);
+          } else {
+            throwIfAborted(input.signal, cancelled);
+            fallback.push(chunk[index]!);
+          }
+        }
+        for (const item of fallback) await resolveAndRecord(item);
+        input.onProgress(assets.size);
+      }
+    } finally {
+      if (openedFilePage && !input.signal?.aborted) {
+        const { page } = this.currentPage(input.generation, input.browserId, input.tabId);
+        if (input.isAllowedFilePage(input.startAddress)) {
+          await page.goto(input.startAddress, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs * 3 })
+            .catch(() => undefined);
+        }
+      }
+    }
+    return { assets: input.items.map((item) => assets.get(item.stableId)!), bytes };
+  }
+
   async acquireIconInventory(
     browserId: string,
     request: PackBrowserIconInventoryRequestV2,
@@ -1628,8 +2401,34 @@ export class BrowserAgentControl {
     const results: PackBrowserIconInventoryAssetV2[] = [];
     let totalBytes = 0;
 
+    const linkedItems = resolvedItems.filter((item) => item.fileUrl);
+    if (linkedItems.length) {
+      const linked = await this.acquireLinkedFiles({
+        items: linkedItems,
+        scopeKey,
+        baseOrigins: permittedAssetOrigins,
+        isAllowedFilePage: (address) => {
+          const parsed = new URL(address);
+          return isAllowedPublicReferenceUrl(address) &&
+            !isPrivateOrLoopbackHost(parsed.hostname) &&
+            permittedPageOrigins.has(parsed.origin) &&
+            (parsed.origin === stored.rootOrigin || isSameApprovedSite(stored.startUrl, address));
+        },
+        generation: activeGeneration,
+        browserId: activeBrowserId,
+        tabId: stored.tabId,
+        startAddress: stored.startAddress,
+        deadline,
+        signal: options?.signal,
+        onProgress: (acquired) => options?.onProgress?.(acquired, request.expectedCount),
+      });
+      totalBytes += linked.bytes;
+      results.push(...linked.assets);
+    }
+
     const byTarget = new Map<number, Array<typeof resolvedItems[number]>>();
     for (const discovered of resolvedItems) {
+      if (discovered.fileUrl) continue;
       const list = byTarget.get(discovered.targetIndex) ?? [];
       list.push(discovered);
       byTarget.set(discovered.targetIndex, list);
@@ -2034,7 +2833,9 @@ export class BrowserAgentControl {
             stableId: item.stableId,
             selector: item.selector,
             sourceId: item.sourceId,
-            sourceName: item.sourceName ?? item.displayName,
+            sourceName: item.sourceIdentityName !== undefined
+              ? item.sourceIdentityName
+              : item.displayName,
             kind: item.kind,
           })),
           iconSelector,
@@ -2098,6 +2899,8 @@ export class BrowserAgentControl {
               selector: item.selector,
               pageUrl: item.pageUrl,
               categoryPath: item.categoryPath,
+              ...(item.keywords ? { keywords: item.keywords } : {}),
+              sourceName: item.sourceName || item.displayName,
               sourceUrl: null,
               mime: "image/svg+xml",
               bytes,
@@ -2147,6 +2950,8 @@ export class BrowserAgentControl {
               selector: item.selector,
               pageUrl: item.pageUrl,
               categoryPath: item.categoryPath,
+              ...(item.keywords ? { keywords: item.keywords } : {}),
+              sourceName: item.sourceName || item.displayName,
               sourceUrl: safeSource.href,
               mime,
               bytes,
@@ -2196,7 +3001,8 @@ export class BrowserAgentControl {
         const missing = unresolved.values().next().value!;
         const detail = failures.get(missing.stableId) ?? "approved icon was not visible";
         throw new Error(
-          `The approved icon "${missing.name}" failed extraction: Icon identity changed (${detail}).`,
+          `The approved icon "${missing.name}" failed extraction: Icon identity changed (${detail}). ` +
+          "The page changed after discovery. Discover the icon inventory again, then download it with the new inventory hash.",
         );
       }
       results.push(...pageItems.map((item) => targetResults.get(item.stableId)!));
@@ -3599,12 +4405,36 @@ export class BrowserAgentControl {
             return JSON.stringify({ candidates, note: "Selectors identify a possible acquisition proposal. No bytes were downloaded." });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_discover_icon_inventory",
-        "Discover up to 10,000 visible IMG and SVG icons across categories, scrolling, and pagination without downloading assets. The host records source evidence, assigns unique Pack names, and reports duplicate counts and count gaps. Use the returned inventory for the one pack_download_icons call.",
+        "Discover up to 10,000 icons without downloading bytes. With the default source, the host collects visible IMG and SVG icons across categories, scrolling, and pagination. With source linkedFiles, the host collects icon files that the page links to, such as a file or folder listing, and can follow subfolders. The host records source evidence, assigns unique Pack names, and reports duplicate counts and count gaps. Use the returned inventory for the one pack_download_icons call.",
         {
           tabId,
+          source: {
+            type: "string",
+            enum: ["rendered", "linkedFiles"],
+            description: "rendered (default) collects icons drawn on the page. linkedFiles collects files that page links point to.",
+          },
+          fileTypes: {
+            type: "array",
+            items: { type: "string", enum: ["svg", "png", "webp", "jpg", "jpeg"] },
+            description: "linkedFiles only. File types to collect, in preference order. When one icon exists as several types, the host keeps the first type in this list.",
+          },
+          followFolders: {
+            type: "boolean",
+            description: "linkedFiles only. Follow same-site folder links below the current page.",
+          },
+          exclude: {
+            type: "array",
+            items: { type: "string" },
+            description: "linkedFiles only. Folder or file names to skip. The host does not open excluded folders.",
+          },
+          preferVariants: {
+            type: "array",
+            items: { type: "string" },
+            description: "linkedFiles only. Variant folder names in preference order. When the same icon is in several variant folders, the host keeps the first variant and leaves variant folder names out of categories.",
+          },
           containerSelector: {
             type: "string",
-            description: "Optional CSS selector for the icon grid or list container, excluding page chrome.",
+            description: "Optional CSS selector for the icon grid, list, or file listing container, excluding page chrome.",
           },
           expectedTotal: {
             type: "integer",
@@ -3622,6 +4452,14 @@ export class BrowserAgentControl {
             type: "string",
             description: "Optional CSS selector for library category controls. Each category is inspected for a full-library discovery.",
           },
+          nameSelector: {
+            type: "string",
+            description: "Optional CSS selector for the element that contains an icon's human name.",
+          },
+          nameAttribute: {
+            type: "string",
+            description: "Optional attribute on nameSelector, the icon, or its tile that contains the human name.",
+          },
         }, async (_page, args, invocation) => {
           const inventory = await this.discoverIconInventory(this.browserId!, {
             ...(typeof args.tabId === "string" ? { tabId: args.tabId } : {}),
@@ -3630,6 +4468,15 @@ export class BrowserAgentControl {
             ...(args.scrollToLoad !== undefined ? { scrollToLoad: args.scrollToLoad as boolean } : {}),
             ...(args.nextPageSelector !== undefined ? { nextPageSelector: args.nextPageSelector as string } : {}),
             ...(args.categorySelector !== undefined ? { categorySelector: args.categorySelector as string } : {}),
+            ...(args.nameSelector !== undefined ? { nameSelector: args.nameSelector as string } : {}),
+            ...(args.nameAttribute !== undefined ? { nameAttribute: args.nameAttribute as string } : {}),
+            ...(args.source === "linkedFiles" || args.source === "rendered"
+              ? { source: args.source as "rendered" | "linkedFiles" } : {}),
+            ...(Array.isArray(args.fileTypes) ? { fileTypes: (args.fileTypes as unknown[]).map(String) } : {}),
+            ...(typeof args.followFolders === "boolean" ? { followFolders: args.followFolders } : {}),
+            ...(Array.isArray(args.exclude) ? { exclude: (args.exclude as unknown[]).map(String) } : {}),
+            ...(Array.isArray(args.preferVariants)
+              ? { preferVariants: (args.preferVariants as unknown[]).map(String) } : {}),
             onProgress: (completed, total) => {
               this.updateAgentActionProgress(
                 `Discovering icons ${completed.toLocaleString()} of ${total.toLocaleString()}`,
@@ -3649,7 +4496,10 @@ export class BrowserAgentControl {
             unresolvedTargets: inventory.unresolvedTargets,
             categories: inventory.categories,
             sampleNames: inventory.items.slice(0, 12).map((item) => item.name),
-            note: "The host cached the discovered inventory. After retrying any missing scope, call pack_download_icons with this inventoryHash.",
+            ...(inventory.linkedFiles ? { linkedFiles: inventory.linkedFiles } : {}),
+            note: inventory.linkedFiles
+              ? "The host listed linked files and downloaded nothing. If repeatedNames shows the same icon in several folders, run discovery again with preferVariants or exclude and explain the choice to the author. Then call pack_download_icons once with this inventoryHash."
+              : "The host cached the discovered inventory. After retrying any missing scope, call pack_download_icons with this inventoryHash.",
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
@@ -4891,6 +5741,7 @@ function buildInventoryDiscoveryResult(
     name: item.name,
     displayName: item.displayName,
     aliases: item.aliases,
+    ...(item.keywords ? { keywords: item.keywords } : {}),
     selector: item.selector,
     kind: item.kind,
     pageUrl: item.pageUrl,

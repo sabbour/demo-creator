@@ -840,7 +840,16 @@ export function computePackIconCollectionValidationBindingV2(
   const files = [...manifest.files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
     .map((file) => [file.path, file.role, file.mime, file.byteCount, file.sha256]);
   const assets = [...manifest.assets].sort((a, b) => a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0)
-    .map((asset) => [asset.assetId, asset.filePath, asset.evidenceId]);
+    .map((asset) => [
+      asset.assetId,
+      asset.filePath,
+      asset.evidenceId,
+      asset.name ?? null,
+      asset.category ?? null,
+      asset.keywords ?? [],
+      asset.sourceName ?? null,
+      asset.sourceUrl ?? null,
+    ]);
   const references = [...manifest.references].sort((a, b) => a.evidenceId < b.evidenceId ? -1 : a.evidenceId > b.evidenceId ? 1 : 0);
   const originals = references.map((receipt) => [
     receipt.assetId, receipt.evidenceId, receipt.filePath, receipt.byteCount, receipt.sha256,

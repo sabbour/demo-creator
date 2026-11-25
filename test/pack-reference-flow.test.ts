@@ -980,6 +980,55 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
   assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
 });
 
+test("Pack origin approvals are scoped to their intake and deduped by request id", () => {
+  const selected = ["currentPackOriginApprovalScope", "queueInlineBrowserOriginApproval"].map((name) => {
+    const declaration = parsed.statements.find((item) =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration, `Missing ${name}`);
+    return declaration.getText();
+  }).join("\n");
+  const code = ts.transpileModule(selected, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const approvals = new Map<string, unknown>();
+  const context = {
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: { intakeId: "intake-current" },
+    inlineBrowserOriginApprovals: approvals,
+  };
+  const queue = runInNewContext(
+    `${code}; queueInlineBrowserOriginApproval`,
+    context,
+  ) as (request: {
+    requestId: string;
+    origin: string;
+    ownerKind: "pack";
+    packScopeKey: string;
+  }) => "added" | "duplicate" | "stale";
+  const request = {
+    requestId: "approval-one",
+    origin: "https://iconcloud.design",
+    ownerKind: "pack" as const,
+    packScopeKey: "intake:intake-current",
+  };
+
+  assert.equal(queue(request), "added");
+  assert.equal(queue(request), "duplicate");
+  assert.equal(approvals.size, 1);
+  assert.equal(queue({
+    ...request,
+    requestId: "approval-old",
+    packScopeKey: "intake:intake-previous",
+  }), "stale");
+  assert.equal(approvals.size, 1);
+});
+
+test("starting or opening an intake clears previous Pack origin approvals", () => {
+  assert.match(source, /if \(!packIntakeStartPromise\) \{[\s\S]*?clearInlineBrowserOriginApprovals\(\);/u);
+  assert.match(source, /onStartPackIntake: async[\s\S]*?clearInlineBrowserOriginApprovals\(\);/u);
+  assert.match(source, /onOpenPackIntake: async[\s\S]*?clearInlineBrowserOriginApprovals\(\);/u);
+});
+
 test("Pack origin approval focuses its Allow for this Pack button", () => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "focusInlineBrowserOriginApproval");

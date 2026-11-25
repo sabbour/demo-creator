@@ -35,6 +35,7 @@ import type {
 } from "../shared/pack-creator-api.js";
 import { fluentButton, fluentIcon, fluentStaticIcon } from "./fluent.js";
 import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-preview.js";
+import { rendererErrorText as errorText } from "./renderer-error-text.js";
 
 export interface PackCreatorCopilotState extends CopilotStatus {
   selectedModelId: string;
@@ -303,17 +304,6 @@ function sameCandidate(
   return left?.candidateId === right?.candidateId &&
     left?.revision === right?.revision &&
     left?.contentHash === right?.contentHash;
-}
-
-function errorText(error: unknown): string {
-  const clean = (message: string) => message.replace(
-    /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i,
-    "",
-  );
-  if (error instanceof Error) return clean(error.message);
-  if (error && typeof error === "object" && "message" in error &&
-      typeof error.message === "string") return clean(error.message);
-  return "The Pack workspace request failed.";
 }
 
 function sameBinding(left: PackWorkspaceBindingV1, right: PackWorkspaceBindingV1): boolean {
@@ -1744,6 +1734,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         await stopIconCreationTask();
         if (iconSnapshot?.creationTask?.status !== "stopped") return false;
       }
+      if (iconSnapshot && !hasUnsavedPackChatCanvasDrafts(iconSnapshot.workspaceId)) return true;
       if (exitDecision) return exitDecision;
       closeConfirmation = true;
       exitDecision = new Promise((resolve) => { resolveExitDecision = resolve; });
@@ -3411,13 +3402,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         node("p", "Choose a starting point. Pack Chat will shape the rest of the scope.", "pack-panel-hint"),
       );
       const prompts = node("div", undefined, "pack-starter-prompts");
-      for (const prompt of [
-        "Azure icon pack from iconcloud.design",
-        "Component pack from a web app URL",
-        "Pack from the browser tab I open",
-      ]) {
-        prompts.append(actionButton(prompt, () => {
-          options.onFocusPackChat?.(prompt, true);
+      for (const [label, prompt] of [
+        ["Icon Pack from a website", "Create an icon Pack from "],
+        ["Component Pack from a web app", "Create a component Pack from "],
+        ["Pack from the browser tab I open", "Create a Pack from the browser tab I open"],
+      ] as const) {
+        prompts.append(actionButton(label, () => {
+          options.onFocusPackChat?.(prompt, false);
         }, { disabled: !copilotReady }));
       }
       empty.append(prompts);
@@ -3575,7 +3566,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       sourceSite = sourceSiteValue;
     }
     identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
-    const state = snapshot.creationTask?.status === "failed"
+    const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
+      .reverse()
+      .find((message) => message.role === "assistant" && message.status === "failed");
+    const state = snapshot.creationTask?.status === "failed" || failedChatMessage
       ? "Failed"
       : snapshot.assets.length > 0
         ? "Ready"
@@ -3617,10 +3611,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
     const stateMessage = state === "Building"
       ? snapshot.creationTask?.message ?? ""
-      : state === "Failed"
-        ? snapshot.creationTask?.message ?? "The Pack could not be created."
-        : notice;
-    if ((state !== "Ready" && stateMessage) || (notice && noticeIsError)) {
+      : notice;
+    if ((state === "Building" && stateMessage) || (notice && noticeIsError)) {
       const message = node("p", stateMessage, `pack-sheet-message${state === "Failed" || noticeIsError ? " is-error" : ""}`);
       message.setAttribute("role", state === "Failed" || noticeIsError ? "alert" : "status");
       host.append(message);
@@ -3699,7 +3691,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (categoryEnd >= viewportStart && categoryTop <= viewportEnd) {
         if (categoryTop > priorEnd) {
           const spacer = node("div", undefined, "pack-virtual-spacer");
-          spacer.setAttribute("style", `height:${categoryTop - priorEnd}px`);
+          spacer.style.height = `${categoryTop - priorEnd}px`;
           canvas.append(spacer);
         }
         const section = node("section", undefined, "pack-icon-section");
@@ -3717,8 +3709,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         const lastRow = Math.min(rows, Math.ceil(relativeEnd / rowHeight) + 1);
         const firstIndex = firstRow * columns;
         const lastIndex = Math.min(assets.length, lastRow * columns);
-        grid.setAttribute("style",
-          `height:${gridHeight}px;padding-top:${firstRow * rowHeight + 12}px`);
+        grid.style.height = `${gridHeight}px`;
+        grid.style.paddingTop = `${firstRow * rowHeight + 12}px`;
         for (let index = firstIndex; index < lastIndex; index++) {
           const asset = assets[index]!;
           const tile = node("div", undefined, `pack-icon-tile${iconMarkedAssetIds.has(asset.assetId) ? " is-marked" : ""}`);
@@ -3785,7 +3777,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const totalHeight = categoryTop;
     if (totalHeight > priorEnd) {
       const spacer = node("div", undefined, "pack-virtual-spacer");
-      spacer.setAttribute("style", `height:${totalHeight - priorEnd}px`);
+      spacer.style.height = `${totalHeight - priorEnd}px`;
       canvas.append(spacer);
     }
     if (categories.size === 0) {
@@ -4571,12 +4563,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         image.alt = "Captured reference page. Black areas are removed when saved.";
         image.src = `data:image/png;base64,${bytesToBase64(capturePreview.bytes)}`;
         captureFrame.append(image);
-        const maskStyle = (mask: { x: number; y: number; width: number; height: number }) =>
-          `left:${mask.x / capturePreview!.width * 100}%;top:${mask.y / capturePreview!.height * 100}%;` +
-          `width:${mask.width / capturePreview!.width * 100}%;height:${mask.height / capturePreview!.height * 100}%;`;
+        const updateMaskStyle = (
+          overlay: HTMLElement,
+          mask: { x: number; y: number; width: number; height: number },
+        ) => {
+          overlay.style.left = `${mask.x / capturePreview!.width * 100}%`;
+          overlay.style.top = `${mask.y / capturePreview!.height * 100}%`;
+          overlay.style.width = `${mask.width / capturePreview!.width * 100}%`;
+          overlay.style.height = `${mask.height / capturePreview!.height * 100}%`;
+        };
         for (const mask of captureRedactions) {
           const overlay = node("span", undefined, "pack-redaction-mask");
-          overlay.setAttribute("style", maskStyle(mask));
+          updateMaskStyle(overlay, mask);
           overlay.setAttribute("aria-label", "Redacted area");
           captureFrame.append(overlay);
         }
@@ -4604,12 +4602,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         };
         const updateDragOverlay = (point: { x: number; y: number }) => {
           if (!dragStart || !dragOverlay) return;
-          dragOverlay.setAttribute("style", maskStyle({
+          updateMaskStyle(dragOverlay, {
             x: Math.min(dragStart.x, point.x),
             y: Math.min(dragStart.y, point.y),
             width: Math.abs(point.x - dragStart.x),
             height: Math.abs(point.y - dragStart.y),
-          }));
+          });
         };
         captureFrame.addEventListener("pointerdown", (event) => {
           if (!captureRedactionMode) return;
@@ -5425,7 +5423,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       createOpen = false;
       selectedKind = null;
       closeConfirmation = false;
-      setNotice("Saved icon Pack draft closed.");
       void refreshIconDrafts();
     } catch (error) {
       if (mounted && iconGeneration === token) setNotice(errorText(error), true);

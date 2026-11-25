@@ -2,6 +2,7 @@ import { fluentButton, fluentField, fluentInput, fluentText } from "./fluent.js"
 import { settingsRow, settingsSection } from "./settings-layout.js";
 import type { DesktopApi } from "../shared/ipc.js";
 import type { VideoToolsStatus } from "../shared/video-tools.js";
+import { rendererErrorText } from "./renderer-error-text.js";
 
 export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refresh: () => Promise<void> } {
   const host = document.createElement("section");
@@ -130,7 +131,7 @@ export function videoToolsSettings(api: DesktopApi): { host: HTMLElement; refres
       draft = state.attemptPath ?? state.configuredPath ?? "";
       render();
     } catch (error) {
-      state = { ...state, state: "failed", reason: error instanceof Error ? error.message : String(error) };
+      state = { ...state, state: "failed", reason: rendererErrorText(error) };
       render();
     }
   };

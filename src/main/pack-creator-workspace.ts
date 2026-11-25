@@ -1127,6 +1127,7 @@ export class PackCreatorWorkspaceService {
       intakeRevision: review.revision,
     });
     activity.emitStart();
+    let promotedIntake: PackIntakeStateV1 | null = null;
     try {
       if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
       if (!this.options.model.generatePackIntakeResponse ||
@@ -1313,6 +1314,7 @@ export class PackCreatorWorkspaceService {
           : {}),
       });
       this.setPackIntake(window, updated);
+      promotedIntake = updated;
       const canContinueWorkspace = updated.kind === "icons"
         ? Boolean(this.options.getIconCollections?.() &&
           this.options.model.generateIconPackChatResponse)
@@ -1361,7 +1363,7 @@ export class PackCreatorWorkspaceService {
                   message.role === "assistant" && message.status === "sending"
                   ? {
                       ...message,
-                      text: `Downloaded and built ${built.assets.length.toLocaleString()} icons. The packaged preview is ready.`,
+                      text: `Downloaded and built ${built.assets.length.toLocaleString()} icons. They are on the Editor canvas.`,
                       status: "complete" as const,
                     }
                   : message,
@@ -1390,30 +1392,40 @@ export class PackCreatorWorkspaceService {
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       const current = this.packIntakes.get(window);
       if (!current || current.intakeId !== review.intakeId) {
-        if (active.requestedDownload) {
-          const workspace = this.currentPackChatWorkspace(window);
-          const snapshot = workspace?.kind === "icons"
-            ? workspace.service.currentSnapshot(window)
-            : null;
-          if (snapshot) {
-            const text = stopped
-              ? "The icon download stopped."
-              : `The icon download failed: ${copilotErrorMessage(error)}`;
-            await this.mutatePackChat(window, snapshot.workspaceId, (state) => ({
+        const workspace = this.currentPackChatWorkspace(window);
+        const snapshot = workspace?.kind === "icons"
+          ? workspace.service.currentSnapshot(window)
+          : null;
+        if (snapshot && promotedIntake) {
+          // The intake already became this Pack. Report the failure in its chat
+          // instead of rejecting the IPC call with a raw error.
+          const text = stopped
+            ? "The icon download stopped."
+            : `The icon download failed: ${copilotErrorMessage(error)}`;
+          const status = stopped ? "stopped" as const : "failed" as const;
+          await this.mutatePackChat(window, snapshot.workspaceId, (state) => {
+            const pending = active.requestedDownload && state.messages.some((message) =>
+              message.requestId === review.reviewId &&
+              message.role === "assistant" && message.status === "sending");
+            return {
               ...state,
-              messages: state.messages.map((message) =>
-                message.requestId === review.reviewId &&
-                  message.role === "assistant" && message.status === "sending"
-                  ? {
-                      ...message,
-                      text,
-                      status: stopped ? "stopped" as const : "failed" as const,
-                    }
-                  : message,
-              ).slice(-200),
-            }));
-            throw error;
-          }
+              messages: (pending
+                ? state.messages.map((message) =>
+                    message.requestId === review.reviewId &&
+                      message.role === "assistant" && message.status === "sending"
+                      ? { ...message, text, status }
+                      : message)
+                : [...state.messages, {
+                    messageId: `message-${randomUUID()}`,
+                    requestId: review.reviewId,
+                    role: "assistant" as const,
+                    text,
+                    status,
+                    createdAt: new Date().toISOString(),
+                  }]).slice(-200),
+            };
+          });
+          return structuredClone(promotedIntake);
         }
         throw error;
       }
@@ -1509,22 +1521,10 @@ export class PackCreatorWorkspaceService {
       if (!icons) throw new Error("The icon Pack workspace is unavailable.");
       const inventory = await this.options.getDiscoveredInventory?.(
         window, undefined, `pack:${snapshot.workspaceId}`);
-      if (inventory && this.isPackOriginApproved(
-        window, inventory.pageUrl, `pack:${snapshot.workspaceId}`)) {
-        await this.withActivePackToolWrite(window, async () => {
-          const acquired = await icons.addBrowserInventory(window, {
-            binding,
-            sourceLabel: new URL(inventory.pageUrl).hostname.replace(/^www\./u, ""),
-            pageUrl: inventory.pageUrl,
-            inventoryHash: inventory.inventoryHash,
-            expectedCount: inventory.totalCount,
-          }, { signal: active.controller.signal });
-          const withInventory = await icons.setDiscoveredInventory(window, inventory);
-          binding = iconWorkspaceBinding(withInventory ?? acquired);
-          binding = iconWorkspaceBinding(await icons.buildForAgent(
-            window, binding, active.controller.signal));
-        });
-      } else if (state.scope.references.length || inventory) {
+      // A cached inventory is not a download request. The agent calls
+      // pack_download_icons when it accepts the inventory; when it does not,
+      // its reply already explains why, so the host must not download anyway.
+      if (!inventory && state.scope.references.length) {
         await this.continuePromotedPackChat(
           window, binding, active.review.modelId,
           "Discover and download the full icon library, then build the Pack.",
@@ -3770,6 +3770,10 @@ export class PackCreatorWorkspaceService {
         selectedIcons: snapshot.assets.filter((asset) => asset.selected).map((asset) => ({
           assetId: asset.assetId,
           name: asset.name,
+          category: asset.category,
+          keywords: asset.keywords ?? [],
+          sourceName: asset.sourceName,
+          sourceUrl: asset.sourceUrl ?? null,
           mime: asset.mime,
           safety: asset.safety.status,
         })),

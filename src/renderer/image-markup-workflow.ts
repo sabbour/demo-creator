@@ -4,6 +4,7 @@ import type {
   ImageAnnotationSnapshot,
   StagedImageAnnotations
 } from "../shared/image-annotations.js";
+import { rendererErrorText } from "./renderer-error-text.js";
 
 export interface ImageMarkupWorkflowState {
   revision: number;
@@ -110,7 +111,7 @@ export class ImageMarkupWorkflow {
       if (!this.closed && revision === this.state.revision) {
         this.state = {
           ...this.state,
-          error: error instanceof Error ? error.message : String(error)
+          error: rendererErrorText(error)
         };
         this.publishState();
       }
@@ -151,7 +152,7 @@ export class ImageMarkupWorkflow {
         if (!this.closed && revision === this.state.revision) {
           this.state = {
             ...this.state,
-            error: error instanceof Error ? error.message : String(error)
+            error: rendererErrorText(error)
           };
           this.publishState();
         }
@@ -178,7 +179,7 @@ export class ImageMarkupWorkflow {
         if (!this.closed && revision === this.state.revision) {
           this.state = {
             ...this.state,
-            error: error instanceof Error ? error.message : String(error)
+            error: rendererErrorText(error)
           };
           this.publishState();
         }

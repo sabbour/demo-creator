@@ -1,6 +1,7 @@
 import { fluentButton, fluentText } from "./fluent.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
 import type { DesktopApi } from "../shared/ipc.js";
+import { rendererErrorText } from "./renderer-error-text.js";
 import type { PermissionGrant } from "../shared/permissions.js";
 
 export function permissionsSettings(api: DesktopApi): { host: HTMLElement; refresh: () => Promise<void> } {
@@ -73,7 +74,7 @@ export function permissionsSettings(api: DesktopApi): { host: HTMLElement; refre
     if (busy) return;
     busy = true; error = ""; render();
     try { await action?.(); grants = await api.getPermissionGrants(); }
-    catch (failure) { error = failure instanceof Error ? failure.message : "Permissions could not be loaded."; }
+    catch (failure) { error = rendererErrorText(failure, "Permissions could not be loaded."); }
     finally { busy = false; render(); }
   }
   const refresh = () => change();

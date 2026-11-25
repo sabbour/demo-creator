@@ -2,6 +2,7 @@ import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackPreviewStateV1 } from "../shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../shared/pack-preview-settings.js";
 import type { DesktopApi } from "../shared/ipc.js";
+import { rendererErrorText } from "./renderer-error-text.js";
 import { fluentButton, fluentCheckbox, fluentWarningCallout } from "./fluent.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
 
@@ -137,7 +138,7 @@ export function createPackPreviewSettingsControl(
     try {
       receive(await api.getPackPreviewSettings());
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : "Pack preview settings could not be loaded.";
+      error = rendererErrorText(failure, "Pack preview settings could not be loaded.");
     } finally {
       busy = false;
       if (!disposed) render();
@@ -152,7 +153,7 @@ export function createPackPreviewSettingsControl(
     try {
       receive(await api.setPackPreviewSandbox(!nonIsolated, settings.revision));
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : "Pack preview settings could not be changed.";
+      error = rendererErrorText(failure, "Pack preview settings could not be changed.");
       try { receive(await api.getPackPreviewSettings()); } catch { /* Keep the last known setting. */ }
     } finally {
       busy = false;
@@ -163,7 +164,7 @@ export function createPackPreviewSettingsControl(
   const unsubscribe = api.onPackPreviewSettingsChanged(receive);
   void api.getPackPreviewSettings().then(receive).catch((failure: unknown) => {
     if (!disposed) {
-      error = failure instanceof Error ? failure.message : "Pack preview settings could not be loaded.";
+      error = rendererErrorText(failure, "Pack preview settings could not be loaded.");
       render();
     }
   });

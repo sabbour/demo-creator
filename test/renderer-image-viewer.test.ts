@@ -1102,7 +1102,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   for (const label of ["Read visible page", "Review", "Update redactions", "Cancel page request", "Send with reviewed page"]) {
     assert.equal(findNode(panel, item => item.tagName === "button" && item.textContent === label), undefined);
   }
-  assert.deepEqual(descendants(panel).filter(item => item.tagName === "select").map(item => item.id),
+  assert.deepEqual(descendants(panel).filter(item => item.tagName === "details" && item.id).map(item => item.id),
     ["m1d-browser-viewport"]);
   control("More browser actions").click();
   assert.equal(panel.querySelector("#m1d-browser-overflow-menu")?.hidden, false);

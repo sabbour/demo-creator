@@ -1871,11 +1871,44 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
 
   assert.equal(starts, 1);
   assert.match(intakeMounted.root.textContent, /Describe the Pack in Chat/u);
-  assert.match(intakeMounted.root.textContent, /Azure icon pack from iconcloud\.design/u);
+  assert.match(intakeMounted.root.textContent, /Icon Pack from a website/u);
+  assert.match(intakeMounted.root.textContent, /Component Pack from a web app/u);
+  assert.match(intakeMounted.root.textContent, /Pack from the browser tab I open/u);
+  assert.doesNotMatch(intakeMounted.root.textContent, /iconcloud\.design/u);
   assert.equal(intakeMounted.root.querySelectorAll("input, textarea, select").length, 0);
   assert.equal(intakeMounted.root.descendants().some((element) =>
     element.tagName === "button" && element.textContent === "Build Pack"), false);
   intakeMounted.dispose();
+});
+
+test("Pack starter prefills Chat without sending", async () => {
+  const intake = createPackIntakeState("intake-starter");
+  let chatContext: string | undefined;
+  let submit: boolean | undefined;
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => intake,
+    onFocusPackChat: (context, shouldSubmit) => {
+      chatContext = context;
+      submit = shouldSubmit;
+    },
+  });
+  await flushPromises();
+
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+  findButton(mounted.root, "Icon Pack from a website").click();
+
+  assert.equal(chatContext, "Create an icon Pack from ");
+  assert.equal(submit, false);
+  mounted.dispose();
 });
 
 test("a lazy Pack intake opens the existing scope Canvas without a second intake", async () => {
@@ -2571,6 +2604,20 @@ test("the icon workspace shows its close decision and Stay keeps it open", async
 
   assert.match(mounted.root.textContent, /Icon Collection/);
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack draft\?/);
+});
+
+test("closing an icon Pack draft does not show a closed-draft banner", async () => {
+  const mounted = createMounted({
+    getPackIconCollection: async () => makeIconSnapshot(),
+  });
+  await flushPromises();
+
+  findButton(mounted.root, "Back to Packs").click();
+  findButton(mounted.root, "Leave saved draft").click();
+  await flushPromises();
+
+  assert.doesNotMatch(mounted.root.textContent, /Saved icon Pack draft closed/u);
+  mounted.dispose();
 });
 
 test("workspace changes reach the reference view and close waits for browser cleanup", async () => {
