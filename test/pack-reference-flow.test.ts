@@ -2181,25 +2181,29 @@ test("a stale owner during opening closes the browser rather than showing it", a
   assert.equal(h.context.packView, "references");
 });
 
-test("cleanup failure blocks in-app leaving but not window close", async () => {
+test("pending cleanup never blocks in-app leaving or window close", async () => {
   const h = harness();
   h.cleanup.add("browser");
-  await assert.rejects(h.actions.closePackWorkspace(), /Finish browser cleanup/);
-  assert.equal(h.context.packScreen, true);
+  assert.equal(await h.actions.closePackWorkspace(), true);
+  assert.equal(h.context.packScreen, false);
+  assert.equal(h.cleanup.has("browser"), true);
+
+  const windowHarness = harness();
   const exitGuards: Array<boolean | undefined> = [];
   let browserCloses = 0;
-  h.context.m1dReferenceBrowserState = h.state;
-  h.context.closeM1dReferenceBrowser = async () => {
+  windowHarness.cleanup.add("browser");
+  windowHarness.context.m1dReferenceBrowserState = windowHarness.state;
+  windowHarness.context.closeM1dReferenceBrowser = async () => {
     browserCloses++;
-    h.context.m1dReferenceBrowserState = null;
+    windowHarness.context.m1dReferenceBrowserState = null;
   };
-  h.context.packExitGuard = async (appExit) => {
+  windowHarness.context.packExitGuard = async (appExit) => {
     exitGuards.push(appExit);
-    if (appExit) await h.context.closeM1dReferenceBrowser();
+    if (appExit) await windowHarness.context.closeM1dReferenceBrowser();
     return true;
   };
   const closeDecisions: boolean[] = [];
-  Object.assign(h.context, {
+  Object.assign(windowHarness.context, {
     closeRequestActive: false,
     actionFormDraft: null,
     chatBusy: false,
@@ -2217,16 +2221,17 @@ test("cleanup failure blocks in-app leaving but not window close", async () => {
     chatModelSavePromise: undefined,
     setNotice: () => {},
   });
-  Object.assign(h.context.window.demoCreator, {
+  Object.assign(windowHarness.context.window.demoCreator, {
     resolveWindowClose: async (allow: boolean) => { closeDecisions.push(allow); },
   });
 
-  await h.actions.handleWindowCloseRequest();
+  await windowHarness.actions.handleWindowCloseRequest();
 
   assert.deepEqual(exitGuards, [true]);
   assert.equal(browserCloses, 1);
   assert.deepEqual(closeDecisions, [true]);
-  assert.equal(h.context.packScreen, false);
+  assert.equal(windowHarness.context.packScreen, false);
+  assert.equal(windowHarness.cleanup.has("browser"), true);
 });
 
 test("leaving an icon Pack closes its workspace through the renderer IPC caller", async () => {

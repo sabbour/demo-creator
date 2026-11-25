@@ -1543,12 +1543,10 @@ function createWindow(): void {
             () => true,
           ),
           restoreBlank: async () => {
-            const closed = await referenceBrowser.close(referenceWindow, reusedId);
-            if (closed.kind === "closed") {
-              const reopened = await openOwnedTab();
-              if (reopened.kind === "cleanup-pending") {
-                throw new Error("Browser cleanup is pending after closing the unapproved tab.");
-              }
+            await referenceBrowser.close(referenceWindow, reusedId);
+            const reopened = await openOwnedTab();
+            if (reopened.kind === "cleanup-pending") {
+              throw new Error("The browser tab could not open. Try again.");
             }
           },
           restoreManual: restoreExistingManual,
@@ -1592,7 +1590,7 @@ function createWindow(): void {
       }
       const opened = await openOwnedTab();
       if (opened.kind === "cleanup-pending") {
-        throw new Error("Finish browser cleanup before inspecting the target.");
+        throw new Error("The browser tab could not open. Try again.");
       }
       return completeAgentBrowserTargetOpen(address, isCurrent, {
         navigate: (value) =>

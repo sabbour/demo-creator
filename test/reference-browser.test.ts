@@ -956,6 +956,107 @@ test("Pack owner expires on renderer reload or loss without reviving old work", 
   assert.throws(() => registry.assertCurrent(next), /changed/);
 });
 
+test("Project and Pack owner replacement closes the owned browser before a new owner can use it", async (t) => {
+  {
+    const h = await makeM1dProjectHarness(t);
+    const replacement = {
+      ...h.context,
+      version: "b".repeat(64),
+      project: { ...h.context.project, id: "project-replacement" },
+    };
+    h.ownerResolver.associate(h.window, replacement);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await assert.rejects(
+      h.controller.stateV3(h.window, h.browserId),
+      /not available/iu,
+    );
+    assert.equal(h.host.closed, true);
+    assert.equal(h.controller.ownedControlTarget(h.window), null);
+  }
+
+  {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0,
+      y: 0,
+      width: 80,
+      height: 50,
+      sequence: 1,
+      overlayEpoch: 0,
+    });
+    h.owners.bind(
+      h.window,
+      "replacement-workspace",
+      0,
+      h.binding.canonicalWorkspaceDirectory,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await assert.rejects(
+      h.controller.stateV3(h.window, opened.browserId),
+      /not available/iu,
+    );
+    assert.equal(h.host.closed, true);
+    assert.equal(h.controller.ownedControlTarget(h.window), null);
+  }
+});
+
+test("Pack takeover revokes agent control, and return grants it on the same owner and page", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0,
+    y: 0,
+    width: 80,
+    height: 50,
+    sequence: 1,
+    overlayEpoch: 0,
+  });
+  await h.controller.navigateReference(
+    h.window,
+    opened.browserId,
+    "https://approved.test/library",
+  );
+
+  const manual = await h.controller.stateV3(h.window, opened.browserId);
+  const shared = await h.controller.giveControlBack(
+    h.window,
+    opened.browserId,
+    manual.controlEpoch,
+  );
+  assert.equal(shared.controlState, "agent");
+  assert.equal(h.host.manualInputEnabled, false);
+  assert.equal(h.controller.agentControlTarget(h.window)?.browserId, opened.browserId);
+
+  const takenOver = await h.controller.takeOver(
+    h.window,
+    opened.browserId,
+    shared.controlEpoch,
+  );
+  assert.equal(takenOver.controlState, "manual");
+  assert.equal(h.host.manualInputEnabled, true);
+  assert.equal(h.controller.agentControlTarget(h.window), null);
+
+  await h.controller.returnControlForAgent(h.window, opened.browserId);
+  const returned = await h.controller.stateV3(h.window, opened.browserId);
+  assert.equal(returned.controlState, "app");
+  assert.equal(h.host.manualInputEnabled, false);
+  assert.equal(h.controller.agentControlTarget(h.window)?.browserId, opened.browserId);
+  await h.controller.close(h.window, opened.browserId);
+});
+
 test("closing a Pack owner uses retained webContents after window destruction", () => {
   const registry = new PackCreatorBrowserOwnerRegistry();
   const window = createWindow(8014);
@@ -1759,6 +1860,7 @@ function makeController(options: {
   loadNativeAddon?: () => { runtimeVersion(): string | null; WebView2Host: new () => FakeHost };
   removeProfile?: (path: string) => Promise<void>;
   onCleanupPending?: () => void;
+  cleanupRetry?: { delayMs: number; attempts: number };
   onCloseResult?: (result: { kind: "closed" | "cleanup-pending" }) => void;
   onDiagnostic?: (diagnostic: ReferenceBrowserDiagnostic) => void;
   getScaleFactor?: () => number;
@@ -1803,6 +1905,7 @@ function makeController(options: {
     now: () => Date.parse("2026-11-05T00:00:00.000Z"),
     ...(options.onDiagnostic ? { onDiagnostic: options.onDiagnostic } : {}),
     ...(options.onCloseResult ? { onCloseResult: options.onCloseResult } : {}),
+    ...(options.cleanupRetry ? { cleanupRetry: options.cleanupRetry } : {}),
     onCleanupPending: () => {
       cleanupPendingCount++;
       options.onCleanupPending?.();
@@ -4504,22 +4607,18 @@ test("failed project open returns only an owned cleanup reference through IPC an
   resolver.associate(window, context);
   await assert.rejects(api.openProjectReference(action), /stale/);
   const nextOwner = await api.projectOwner();
-  const blocked = await api.openProjectReference({
-    ...action, expectedOwnerGeneration: nextOwner.ownerGeneration
-  });
-  assert.deepEqual(blocked, { kind: "cleanup-pending", browserId: failed.browserId });
-  assert.equal(profiles, 1);
-  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "cleanup-pending" });
-  assert.equal((await stat(failedProfile)).isDirectory(), true);
-  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
-  assert.equal(removals, 3);
-  await assert.rejects(stat(failedProfile), { code: "ENOENT" });
-
   const replacement = await api.openProjectReference({
     ...action, expectedOwnerGeneration: nextOwner.ownerGeneration
   });
   assert.equal(replacement.kind, "ready");
   assert.notEqual(replacement.browserId, failed.browserId);
+  assert.equal(profiles, 2);
+  assert.deepEqual(await api.pendingCleanup(), [failed.browserId]);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "cleanup-pending" });
+  assert.equal((await stat(failedProfile)).isDirectory(), true);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
+  assert.equal(removals, 3);
+  await assert.rejects(stat(failedProfile), { code: "ENOENT" });
   await assert.rejects(api.retryCleanup(replacement.browserId), /not awaiting cleanup/);
   assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
   assert.deepEqual(await api.pendingCleanup(), []);
@@ -4527,6 +4626,69 @@ test("failed project open returns only an owned cleanup reference through IPC an
   assert.equal(replacementHost.closed, false);
   assert.deepEqual(await api.close(replacement.browserId), { kind: "closed" });
   dispose();
+  await controller.dispose();
+});
+
+test("slow browser exit keeps cleanup pending without blocking a new tab", async () => {
+  const hosts: FakeHost[] = [];
+  const { controller } = makeController({
+    cleanupRetry: { delayMs: 60_000, attempts: 1 },
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "fixture-runtime",
+      WebView2Host: class {
+        constructor() { const host = new FakeHost(); hosts.push(host); return host; }
+      } as unknown as new () => FakeHost
+    })
+  });
+  const window = createWindow(910);
+  const first = await openBrowser(controller, window);
+  hosts[0]!.processExited = false;
+  assert.deepEqual(await controller.close(window, first.browserId), { kind: "cleanup-pending" });
+  const second = await openBrowser(controller, window);
+  assert.notEqual(second.browserId, first.browserId);
+  assert.deepEqual(controller.listPendingCleanup(window), [first.browserId]);
+  hosts[0]!.processExited = true;
+  await controller.dispose();
+});
+
+test("pending browser cleanup retries automatically and removes the profile", async () => {
+  const result = makeController({ cleanupRetry: { delayMs: 5, attempts: 5 } });
+  const { browserId, window } = await openBrowser(result.controller, createWindow(911));
+  result.host.processExited = false;
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.equal(result.removedProfiles.length, 0);
+  result.host.processExited = true;
+  for (let i = 0; i < 100 && result.controller.listPendingCleanup(window).length; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(result.controller.listPendingCleanup(window), []);
+  assert.equal(result.removedProfiles.length, 1);
+  await result.controller.dispose();
+});
+
+test("four pending browser cleanups block a fifth tab", async () => {
+  const hosts: FakeHost[] = [];
+  const { controller } = makeController({
+    cleanupRetry: { delayMs: 60_000, attempts: 1 },
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "fixture-runtime",
+      WebView2Host: class {
+        constructor() { const host = new FakeHost(); hosts.push(host); return host; }
+      } as unknown as new () => FakeHost
+    })
+  });
+  const window = createWindow(912);
+  for (let i = 0; i < 4; i++) {
+    const { browserId } = await openBrowser(controller, window);
+    hosts[i]!.processExited = false;
+    assert.deepEqual(await controller.close(window, browserId), { kind: "cleanup-pending" });
+  }
+  const blocked = await controller.open(window, "synthetic-reference");
+  assert.equal(blocked.kind, "unavailable");
+  if (blocked.kind !== "unavailable") throw new Error("The fifth tab unexpectedly opened.");
+  assert.equal(blocked.cleanupBrowserId, controller.listPendingCleanup(window)[0]);
+  assert.equal(hosts.length, 4);
+  for (const host of hosts) host.processExited = true;
   await controller.dispose();
 });
 
@@ -4577,6 +4739,8 @@ test("browser layout passes display zoom to the native host", async () => {
   });
   assert.equal(host.zoomFactor, 0.7361111111);
   assert.deepEqual(host.bounds, { x: 15, y: 30, width: 111, height: 70 });
+  const capture = Buffer.from((await controller.captureLocal(window, browserId)).png);
+  assert.deepEqual([capture.readUInt32BE(16), capture.readUInt32BE(20)], [111, 70]);
   await controller.close(window, browserId);
 });
 

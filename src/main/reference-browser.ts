@@ -56,6 +56,9 @@ const captureLimitBytes = 8 * 1024 * 1024;
 const operationDeadlineMs = 10_000;
 const pageReadAttempts = 3;
 const processExitDeadlineMs = 5_000;
+const maxPendingCleanupsPerWindow = 4;
+export const pendingCleanupLimitMessage =
+  "Closed browser tabs are still shutting down. Try again in a few seconds.";
 const maxRecentCloseResults = 32;
 const requireFromMain = createRequire(__filename);
 
@@ -339,6 +342,8 @@ interface BrowserSession {
   hostProcessExited: boolean;
   closeReason: "cancelled" | "context-changed" | "task-ended" | "operation-failed";
   closePromise: Promise<ReferenceBrowserCloseResult> | null;
+  cleanupRetryTimer: ReturnType<typeof setTimeout> | null;
+  cleanupRetryAttempts: number;
   onWindowClosed: () => void;
 }
 
@@ -375,6 +380,8 @@ export interface ReferenceBrowserControllerOptions {
   createCaptureImage?(png: Uint8Array): CaptureImage;
   now?: () => number;
   onCleanupPending?(): void;
+  /** Automatic retries for a closed browser whose process or profile cleanup is still pending. */
+  cleanupRetry?: { delayMs: number; attempts: number };
   onCloseResult?(result: ReferenceBrowserCloseResult): void;
   onDiagnostic?(diagnostic: ReferenceBrowserDiagnostic): void;
 }
@@ -442,6 +449,7 @@ export class ReferenceBrowserController {
     sent: boolean;
   }>();
   private generation = 0;
+  private disposed = false;
 
   constructor(private readonly options: ReferenceBrowserControllerOptions) {
     this.profileProvider = options.profileProvider ?? new ReferenceProfileProviderV3();
@@ -470,8 +478,10 @@ export class ReferenceBrowserController {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
     for (const unsubscribe of this.ownerSubscriptions.splice(0)) unsubscribe();
     const sessions = [...this.sessions.values(), ...this.pendingProfileCleanup.values()];
+    for (const session of sessions) this.clearCleanupRetry(session);
     await Promise.all(sessions.map((session) => this.closeSession(session)));
     this.stateChangedListeners.clear();
     this.stateChangedV3Listeners.clear();
@@ -732,13 +742,12 @@ export class ReferenceBrowserController {
         ? "Close the current browser before opening another."
         : "The previous browser cleanup is still pending.");
     }
-    const pendingCleanup = [...this.pendingProfileCleanup.values()]
-      .find((session) => session.window === window);
-    if (pendingCleanup) {
+    const pendingCleanupId = this.pendingCleanupLimitReached(window);
+    if (pendingCleanupId) {
       return {
         kind: "unavailable",
         reason: "initialization-failed",
-        cleanupBrowserId: pendingCleanup.browserId
+        cleanupBrowserId: pendingCleanupId
       };
     }
 
@@ -835,6 +844,8 @@ export class ReferenceBrowserController {
       hostProcessExited: false,
       closeReason: "cancelled",
       closePromise: null,
+      cleanupRetryTimer: null,
+      cleanupRetryAttempts: 0,
       onWindowClosed: () => {
         void this.closeSession(session);
       }
@@ -1187,6 +1198,9 @@ export class ReferenceBrowserController {
     }
     const activeId = this.windows.get(window.id);
     const active = activeId ? this.sessions.get(activeId) : undefined;
+    if (allowAdditional && this.pendingCleanupLimitReached(window)) {
+      throw new Error(pendingCleanupLimitMessage);
+    }
     if (active) {
       const sameBinding = input.kind === "project"
         ? active.projectOwnerBinding === binding
@@ -1203,15 +1217,10 @@ export class ReferenceBrowserController {
         }
         active.visible = false;
       } else {
-        const closed = await this.closeSession(active, "context-changed");
-        if (closed.kind === "cleanup-pending") {
-          return { kind: "cleanup-pending", browserId: active.browserId };
-        }
+        await this.closeSession(active, "context-changed");
       }
     }
-    const pendingCleanup = [...this.pendingProfileCleanup.values()]
-      .find((session) => session.window === window);
-    if (pendingCleanup) return { kind: "cleanup-pending", browserId: pendingCleanup.browserId };
+    if (this.pendingCleanupLimitReached(window)) throw new Error(pendingCleanupLimitMessage);
 
     const pending = { binding, session: undefined as BrowserSession | undefined };
     this.pendingOwnedOpens.set(window, pending);
@@ -2426,16 +2435,7 @@ export class ReferenceBrowserController {
         session.lastLayoutSequence = layout.sequence;
         session.lastLayout = { ...layout };
         session.bounds = bounds;
-        session.captureBounds = {
-          x: 0,
-          y: 0,
-          width: layout.zoom === undefined
-            ? bounds.width
-            : Math.max(0, Math.round(bounds.width / zoom / scaleFactor)),
-          height: layout.zoom === undefined
-            ? bounds.height
-            : Math.max(0, Math.round(bounds.height / zoom / scaleFactor)),
-        };
+        session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
         session.scaleFactor = scaleFactor;
         return;
       }
@@ -2487,16 +2487,8 @@ export class ReferenceBrowserController {
     session.lastLayoutSequence = layout.sequence;
     session.lastLayout = { ...layout };
     session.bounds = bounds;
-    session.captureBounds = {
-      x: 0,
-      y: 0,
-      width: layout.zoom === undefined
-        ? bounds.width
-        : Math.max(0, Math.round(bounds.width / zoom / scaleFactor)),
-      height: layout.zoom === undefined
-        ? bounds.height
-        : Math.max(0, Math.round(bounds.height / zoom / scaleFactor)),
-    };
+    // WebView2 captures the device-pixel surface, so ZoomFactor does not change the PNG size.
+    session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
     session.scaleFactor = scaleFactor;
     session.visible = shouldShow;
     if (shouldShow && session.driverPausedForOverlay && session.driver &&
@@ -3823,7 +3815,9 @@ export class ReferenceBrowserController {
       if (result.kind === "cleanup-pending") {
         this.pendingProfileCleanup.set(session.browserId, session);
         session.closePromise = null;
+        this.scheduleCleanupRetry(session);
       } else {
+        this.clearCleanupRetry(session);
         this.pendingProfileCleanup.delete(session.browserId);
       }
       try {
@@ -3845,6 +3839,32 @@ export class ReferenceBrowserController {
       this.closeResults.delete(oldest);
     }
     return closing;
+  }
+
+  private scheduleCleanupRetry(session: BrowserSession): void {
+    const retry = this.options.cleanupRetry ?? { delayMs: 1_000, attempts: 5 };
+    if (this.disposed || session.cleanupRetryTimer ||
+        session.cleanupRetryAttempts >= retry.attempts) return;
+    session.cleanupRetryTimer = setTimeout(() => {
+      session.cleanupRetryTimer = null;
+      session.cleanupRetryAttempts++;
+      if (!this.disposed && this.pendingProfileCleanup.get(session.browserId) === session) {
+        void this.closeSession(session);
+      }
+    }, retry.delayMs);
+    session.cleanupRetryTimer.unref?.();
+  }
+
+  private clearCleanupRetry(session: BrowserSession): void {
+    if (session.cleanupRetryTimer) clearTimeout(session.cleanupRetryTimer);
+    session.cleanupRetryTimer = null;
+  }
+
+  /** Closed tabs keep separate profiles, so only a full queue of pending cleanups blocks a new tab. */
+  private pendingCleanupLimitReached(window: ReferenceBrowserWindow): string | null {
+    const pending = [...this.pendingProfileCleanup.values()]
+      .filter((session) => session.window === window && session.closed);
+    return pending.length >= maxPendingCleanupsPerWindow ? pending[0]!.browserId : null;
   }
 
   private async finishClose(session: BrowserSession): Promise<ReferenceBrowserCloseResult> {

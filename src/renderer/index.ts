@@ -1,7 +1,7 @@
 import { resetReviewState } from "../shared/drafts.js";
 import { restoreChatModelSelection } from "./chat-model-selection.js";
 import type { ChatModelPreference } from "../shared/app-settings.js";
-import { fitBrowserViewport, visibleBrowserBounds } from "./reference-browser-layout.js";
+import { fitBrowserViewport, type BrowserRect } from "./reference-browser-layout.js";
 import { browserViewportPresets } from "../shared/browser-agent.js";
 import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
@@ -996,8 +996,8 @@ let m1dBrowserAgentState: BrowserAgentState = {
 const m1dInitializedViewports = new Set<string>();
 const m1dBrowserCleanup = new ReferenceBrowserCleanup();
 const m1dOpeningClosePending = new Set<string>();
-let m1dBrowserCleanupRestoring = true;
-let m1dBrowserCleanupRestoreError = false;
+let m1dBrowserViewportObserver: ResizeObserver | null = null;
+let m1dBrowserViewportBounds: BrowserRect | null = null;
 let m1dBrowserOpening: Promise<void> | null = null;
 let m1dReferenceId: string | null = null;
 let m1dAddressValue = "";
@@ -3344,10 +3344,7 @@ function openCanvas(
 }
 
 function renderSharedBrowserPane(): void {
-  const recoveryStatusVisible = m1dBrowserCleanupRestoreError &&
-    m1dReferenceBrowserState === null;
-  const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null ||
-    recoveryStatusVisible;
+  const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
   const active = browserHost.contains(document.activeElement)
     ? document.activeElement as HTMLElement
     : null;
@@ -3356,14 +3353,16 @@ function renderSharedBrowserPane(): void {
     ? [active.selectionStart, active.selectionEnd] as const
     : null;
   const homeView = isHomeDestination() && !packScreen;
-  const browserVisible = isOpen && (recoveryStatusVisible ||
-    (!homeView && m1dBrowserTabActive));
+  const browserVisible = isOpen && !homeView && m1dBrowserTabActive;
   browserHost.hidden = !browserVisible;
   if (!isOpen) {
     browserHost.replaceChildren();
     return;
   }
   browserHost.replaceChildren(createM1dReferenceBrowserPanel());
+  if (typeof layoutM1dReferenceBrowser === "function") {
+    void layoutM1dReferenceBrowser();
+  }
   updateM1dReferenceBrowserPanel();
   if (activeId) {
     const replacement = document.getElementById(activeId);
@@ -3382,11 +3381,8 @@ async function openSharedBrowser(): Promise<void> {
   m1dBrowserPaneOpen = true;
   m1dBrowserTabActive = true;
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
-  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dBrowserCleanup.size ||
-      m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
-    m1dBrowserNotice = m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError
-      ? "Finish browser cleanup before opening it."
-      : "Wait for the current browser operation to finish.";
+  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dDialogs.busy) {
+    m1dBrowserNotice = "Wait for the current browser operation to finish.";
     render();
     return;
   }
@@ -3456,7 +3452,7 @@ async function openSharedBrowser(): Promise<void> {
     const opened = await api.openOwned(request);
     if (opened.kind === "cleanup-pending") {
       m1dBrowserCleanup.remember(opened.browserId);
-      m1dBrowserNotice = "Browser cleanup is still pending.";
+      m1dBrowserNotice = "Browser closed.";
       return;
     }
     openedBrowserId = opened.browserId;
@@ -12088,10 +12084,6 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
       if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
     }
   }
-  if (!appExit && (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
-      m1dBrowserCleanupRestoreError)) {
-    throw new Error("Finish browser cleanup before leaving the Pack workspace.");
-  }
   const workspaceSnapshot = packChatWorkspaceSnapshot;
   if (workspaceSnapshot && "kind" in workspaceSnapshot) {
     const owner = await window.demoCreator.packWorkspace.owner();
@@ -12208,9 +12200,8 @@ async function savePackIntakeForReturn(intakeId: string): Promise<PackIntakeStat
 }
 
 async function openPackReference(referenceId: string): Promise<void> {
-  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dBrowserCleanup.size ||
-      m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
-    throw new Error("Finish browser cleanup before opening the saved page.");
+  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dDialogs.busy) {
+    throw new Error("Wait for the current browser operation to finish.");
   }
   m1dBrowserPaneOpen = true;
   m1dBrowserTabActive = true;
@@ -12238,7 +12229,7 @@ async function openPackReference(referenceId: string): Promise<void> {
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(opened.browserId);
-      m1dBrowserNotice = "Browser cleanup is still pending.";
+      m1dBrowserNotice = "Browser closed.";
       return;
     }
     openedId = opened.browserId;
@@ -12255,7 +12246,7 @@ async function openPackReference(referenceId: string): Promise<void> {
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(state.browserId);
-      m1dBrowserNotice = "Browser cleanup is still pending.";
+      m1dBrowserNotice = "Browser closed.";
       return;
     }
     m1dReferenceBrowserState = state;
@@ -12659,9 +12650,8 @@ function renderContent(): void {
           await flushPackChatDraft();
           await m1dBrowserOpening;
           if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
-          if (!appExit && (m1dReferenceBrowserState || m1dBrowserCleanup.size ||
-              m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError)) {
-            throw new Error("Finish browser cleanup before closing the Pack workspace.");
+          if (!appExit && m1dReferenceBrowserState) {
+            throw new Error("Close the shared browser before closing the Pack workspace.");
           }
         },
         registerExitGuard: (guard) => { packExitGuard = guard; },
@@ -12990,10 +12980,8 @@ function renderReferences(): void {
 }
 
 async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
-  if (m1dBrowserOperationPending || m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
-      m1dBrowserCleanupRestoreError ||
-      m1dDialogs.busy) {
-    resourceNotice = "Finish browser cleanup before opening the saved page.";
+  if (m1dBrowserOperationPending || m1dDialogs.busy) {
+    resourceNotice = "Wait for the current browser operation to finish.";
     render();
     return;
   }
@@ -13039,7 +13027,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
-      m1dBrowserNotice = "Browser cleanup is still pending.";
+      m1dBrowserNotice = "Browser closed.";
       resourceNotice = m1dBrowserNotice;
       return;
     }
@@ -13070,7 +13058,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
-      m1dBrowserNotice = "Browser cleanup is still pending.";
+      m1dBrowserNotice = "Browser closed.";
       resourceNotice = m1dBrowserNotice;
       return;
     }
@@ -13218,6 +13206,13 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     ));
   }
   panel.append(viewport);
+  if (typeof ResizeObserver !== "undefined") {
+    m1dBrowserViewportObserver?.disconnect();
+    m1dBrowserViewportObserver = new ResizeObserver(() => {
+      void layoutM1dReferenceBrowser();
+    });
+    m1dBrowserViewportObserver.observe(viewport);
+  }
   appendBrowserAgentControls(panel, toolbar, state);
 
   if (m1dReferenceId && !packScreen) {
@@ -13284,17 +13279,8 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
         : project ? "Enter a URL above to open a website." : "Open or create a Project first.");
   const statusRow = document.createElement("div");
   statusRow.className = "reference-browser-status-row";
-  statusRow.hidden = !status.textContent &&
-    !m1dBrowserCleanup.size && !m1dBrowserCleanupRestoreError;
+  statusRow.hidden = !status.textContent;
   statusRow.append(status);
-  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
-    const retry = button("Retry browser cleanup", retryM1dBrowserCleanup, {
-      className: "button button-quiet reference-browser-cleanup-retry",
-      disabled: m1dBrowserOpening !== null || m1dBrowserCleanupRestoring,
-    });
-    retry.id = "m1d-browser-retry-cleanup";
-    statusRow.append(retry);
-  }
   viewport.before(statusRow);
   updateM1dReferenceBrowserPanel();
   return panel;
@@ -13471,19 +13457,26 @@ function appendBrowserAgentControls(
   notice.setAttribute("aria-live", "polite");
   panel.append(notice);
 
+  const agentDriving = sharedHere && Boolean(m1dBrowserAgentState.action);
   const statusBar = document.createElement("div");
-  statusBar.className = `reference-browser-status-bar${sharedHere ? " is-agent-driving" : ""}`;
+  statusBar.className = `reference-browser-status-bar${agentDriving ? " is-agent-driving" : ""}`;
   const driver = document.createElement("div");
   driver.className = "reference-browser-driver";
-  driver.append(fluentIcon(sharedHere ? "sparkle" : "globe", "reference-browser-driver-icon"));
+  driver.append(fluentIcon(agentDriving ? "sparkle" : "globe", "reference-browser-driver-icon"));
   const activity = textElement(
     "span",
-    sharedHere ? "Agent is using this tab" : "You are browsing",
-    "reference-browser-driver-label"
+    agentDriving ? "Agent is using this tab" : "You are browsing",
+    "reference-browser-driver-label reference-browser-driver-label-full"
   );
   activity.setAttribute("aria-live", "polite");
-  driver.append(activity);
-  if (sharedHere && m1dBrowserAgentState.action) {
+  const compactActivity = textElement(
+    "span",
+    agentDriving ? "Agent" : "You",
+    "reference-browser-driver-label reference-browser-driver-label-compact"
+  );
+  compactActivity.setAttribute("aria-hidden", "true");
+  driver.append(activity, compactActivity);
+  if (agentDriving && m1dBrowserAgentState.action) {
     const action = browserAgentActionStatus(m1dBrowserAgentState.action.label);
     const actionText = textElement("span", action.label, "reference-browser-activity");
     actionText.setAttribute("aria-live", "polite");
@@ -13503,14 +13496,14 @@ function appendBrowserAgentControls(
   }
   statusBar.append(driver);
 
-  const driverAction = sharedHere ? button("Take over", () => {
+  const driverAction = agentDriving ? button("Take over", () => {
     if (browserState) void stopSharingBrowserAgent(browserState.browserId);
   }, {
     className: "button button-quiet reference-browser-driver-action",
     disabled: m1dBrowserOperationPending || !browserState,
   }) : null;
   if (driverAction) {
-    if (sharedHere) driverAction.id = "m1d-browser-takeover";
+    driverAction.id = "m1d-browser-takeover";
     statusBar.append(driverAction);
   }
 
@@ -13760,6 +13753,7 @@ function updateM1dReferenceBrowserPanel(): void {
   const agentControlsBrowser = state?.kind === "ready" && state.active &&
     state.visible && !state.overlayHidden && packShareEligible &&
     m1dBrowserAgentState.sharing &&
+    Boolean(m1dBrowserAgentState.action) &&
     m1dBrowserAgentState.error === null &&
     m1dBrowserAgentState.browserId === state.browserId;
   document.querySelector<HTMLElement>("#m1d-reference-browser-viewport")
@@ -13776,8 +13770,7 @@ function updateM1dReferenceBrowserPanel(): void {
     status.textContent = visibleStatus;
     status.hidden = !visibleStatus;
     if (status.parentElement) {
-      status.parentElement.hidden = !visibleStatus &&
-        !m1dBrowserCleanup.size && !m1dBrowserCleanupRestoreError;
+      status.parentElement.hidden = !visibleStatus;
     }
   }
   const address = document.querySelector<HTMLInputElement>("#m1d-reference-browser-address");
@@ -13813,17 +13806,35 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   const state = m1dReferenceBrowserState;
   const viewport = document.querySelector<HTMLElement>("#m1d-reference-browser-viewport");
   if (!state || state.kind !== "ready") return;
-  let bounds = visibleBrowserBounds(
-    viewport && viewport.getClientRects().length ? viewport.getBoundingClientRect() : null,
-    canvasHost.getClientRects().length ? canvasHost.getBoundingClientRect() : null
-  );
+  const viewportRect = viewport && viewport.getClientRects().length
+    ? viewport.getBoundingClientRect()
+    : null;
+  const paneActive = typeof m1dBrowserTabActive === "undefined" || m1dBrowserTabActive;
+  let bounds = viewportRect && viewportRect.width > 0 && viewportRect.height > 0
+    ? {
+        x: viewportRect.x,
+        y: viewportRect.y,
+        width: viewportRect.width,
+        height: viewportRect.height,
+      }
+    : paneActive && m1dBrowserViewportBounds
+      ? m1dBrowserViewportBounds
+      : { x: 0, y: 0, width: 0, height: 0 };
+  if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
+    m1dBrowserViewportBounds = { ...bounds };
+  }
   const fit = fitBrowserViewport(bounds, m1dBrowserAgentState.viewport ?? null);
   bounds = { x: fit.x, y: fit.y, width: fit.width, height: fit.height };
   const viewportSelect = document.querySelector<HTMLSelectElement>("#m1d-browser-viewport");
   const preset = m1dBrowserAgentState.viewport;
   if (viewportSelect && preset) {
-    const selected =     viewportSelect.options[viewportSelect.selectedIndex];
-    if (selected) selected.textContent = `${preset.label} · ${Math.round(fit.scale * 100)}%`;
+    const selected = viewportSelect.options[viewportSelect.selectedIndex];
+    const scale = Math.round(fit.scale * 100);
+    if (selected) {
+      selected.textContent = (viewportRect?.width ?? 0) < 560
+        ? `${preset.width} × ${preset.height} · ${scale}%`
+        : `${preset.label} · ${scale}%`;
+    }
   }
   try {
     await window.demoCreator.referenceBrowser.layout(state.browserId, {
@@ -14376,21 +14387,25 @@ async function closeM1dReferenceBrowser(): Promise<void> {
     const result = await window.demoCreator.referenceBrowser.close(state.browserId);
     m1dBrowserCleanup.complete(state.browserId, result);
     updateM1dCleanupButton();
-    if (m1dReferenceBrowserState?.browserId === state.browserId) {
+    const closedCurrentBrowser =
+      m1dReferenceBrowserState?.browserId === state.browserId;
+    if (closedCurrentBrowser) {
       clearM1dPageData();
       m1dReferenceBrowserState = null;
     }
-    m1dBrowserNotice = result.kind === "cleanup-pending"
-      ? "Browser cleanup is still pending."
-      : "Browser closed.";
-    m1dBrowserPaneOpen = result.kind === "cleanup-pending";
-    m1dBrowserTabActive = result.kind === "cleanup-pending";
+    m1dBrowserNotice = "Browser closed.";
+    if (closedCurrentBrowser) {
+      m1dBrowserPaneOpen = false;
+      m1dBrowserTabActive = false;
+    }
     render();
   });
   if (!m1dBrowserPaneOpen && !m1dReferenceBrowserState) {
-    const canvasTab = canvasTabs.querySelector<HTMLElement>('[role="tab"]');
+    const canvasTab = typeof canvasTabs !== "undefined"
+      ? canvasTabs.querySelector<HTMLElement>('[role="tab"]')
+      : null;
     if (canvasTab) canvasTab.focus();
-    else {
+    else if (typeof canvasTitle !== "undefined") {
       canvasTitle.tabIndex = -1;
       canvasTitle.focus();
     }
@@ -14398,71 +14413,8 @@ async function closeM1dReferenceBrowser(): Promise<void> {
 }
 
 function updateM1dCleanupButton(): void {
-  const control = document.querySelector<HTMLButtonElement>("#m1d-browser-retry-cleanup");
-  if (!control) return;
-  control.hidden = m1dBrowserCleanup.size === 0 && !m1dBrowserCleanupRestoreError;
-  control.disabled = m1dBrowserOpening !== null || m1dBrowserCleanupRestoring;
+  // Cleanup is an internal lifecycle state and never creates an end-user control.
 }
-
-async function recoverM1dBrowserCleanup(): Promise<void> {
-  m1dBrowserCleanupRestoring = true;
-  updateM1dCleanupButton();
-  try {
-    const pending = await window.demoCreator.referenceBrowser.pendingCleanup();
-    for (const id of pending) m1dBrowserCleanup.remember(id);
-    m1dBrowserCleanupRestoreError = false;
-    if (pending.length) {
-      m1dBrowserPaneOpen = true;
-      m1dBrowserTabActive = true;
-      m1dBrowserNotice = "Browser cleanup is still pending. Select Retry browser cleanup.";
-      render();
-    }
-  } catch {
-    m1dBrowserCleanupRestoreError = true;
-    m1dBrowserNotice = "Browser cleanup status is unavailable. Select Retry browser cleanup.";
-    render();
-  } finally {
-    m1dBrowserCleanupRestoring = false;
-    updateM1dCleanupButton();
-    render();
-  }
-}
-
-function retryM1dBrowserCleanup(): void {
-  if (m1dBrowserCleanupRestoreError) {
-    void recoverM1dBrowserCleanup();
-    return;
-  }
-  const browserId = m1dBrowserCleanup.first;
-  if (!browserId) return;
-  void m1dBrowserCleanup.retry(browserId, async (id) => {
-    if (!m1dOpeningClosePending.has(id)) {
-      return window.demoCreator.referenceBrowser.retryCleanup(id);
-    }
-    const result = await window.demoCreator.referenceBrowser.close(id);
-    m1dOpeningClosePending.delete(id);
-    return result;
-  }).catch((error: unknown) => {
-    m1dBrowserNotice = error instanceof Error
-      ? error.message
-      : "Browser cleanup could not finish. Select Retry browser cleanup.";
-  }).finally(() => {
-    if (!m1dBrowserCleanup.has(browserId) &&
-        m1dReferenceBrowserState?.browserId === browserId) {
-      m1dReferenceBrowserState = null;
-      clearM1dPageData();
-    }
-    updateM1dCleanupButton();
-    if (m1dBrowserCleanup.first) {
-      m1dBrowserNotice = "Browser cleanup is still pending. Select Retry browser cleanup.";
-    } else if (!m1dBrowserCleanupRestoreError) {
-      m1dBrowserNotice = "Browser cleanup finished.";
-    }
-    render();
-  });
-}
-
-void recoverM1dBrowserCleanup();
 
 function focusReferenceInput(): void {
   document.querySelector<HTMLTextAreaElement>("#resource-intake-input")?.focus();

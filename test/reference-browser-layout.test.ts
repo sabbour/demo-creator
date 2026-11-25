@@ -78,7 +78,7 @@ test("browser state messages render once per animation frame", async () => {
 test("browser address fills the toolbar and risk details stay in the access dialog", async () => {
   const renderer = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
-  assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 0;[^}]*border-radius:[^}]*background:/s);
+  assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*140px;[^}]*flex:\s*1 1 0;[^}]*border-radius:[^}]*background:/s);
   assert.doesNotMatch(renderer, /m1d-reference-browser-go|reference-browser-address-go/);
   assert.doesNotMatch(styles, /\.reference-browser-address-go/);
   assert.match(renderer, /text: sharedHere \? "Shared" : "Share"/);
@@ -89,6 +89,10 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
   assert.match(renderer, /\(m1dBrowserAgentState\.tabs\?\.length \?\? 0\) > 1/);
   assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*164px[^}]*height:\s*24px/s);
+  assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
+  assert.match(styles, /\.canvas-tabs\s*\{[^}]*overflow:\s*hidden/s);
+  assert.match(styles, /@container browser-toolbar \(max-width:\s*520px\)[\s\S]*?reference-browser-share-button[\s\S]*?font-size:\s*0/s);
+  assert.match(styles, /@container browser-status \(max-width:\s*560px\)[\s\S]*?reference-browser-driver-label-compact[\s\S]*?display:\s*inline/s);
   assert.match(styles, /\.browser-agent-tabs\s*\{[^}]*min-height:\s*36px;[^}]*overflow-x:\s*auto/s);
   assert.match(styles, /\.browser-agent-tab\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/s);
   assert.match(styles, /\.browser-agent-context-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center[^}]*overflow:\s*hidden/s);
@@ -195,6 +199,7 @@ test("shared browser glows only while the agent controls that browser", async ()
       sharing: true,
       browserId: "browser",
       error: null as string | null,
+      action: { label: "Inspecting page" } as { label: string } | null,
     },
     m1dBrowserOperationPending: false,
     packScreen: false,
@@ -222,6 +227,10 @@ test("shared browser glows only while the agent controls that browser", async ()
   assert.equal(glow, false);
 
   context.m1dBrowserAgentState.error = null;
+  context.m1dBrowserAgentState.action = null;
+  update();
+  assert.equal(glow, false);
+  context.m1dBrowserAgentState.action = { label: "Inspecting page" };
   context.m1dBrowserAgentState.sharing = true;
   context.m1dBrowserAgentState.browserId = "other-browser";
   update();
@@ -241,33 +250,25 @@ test("shared browser glows only while the agent controls that browser", async ()
   assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled\s*\{[^}]*box-shadow:[^}]*var\(--colorBrandStroke1\)[^}]*var\(--colorBrandBackground\)/s);
 });
 
-test("cleanup retry is inside the browser status area", async () => {
+test("browser cleanup never creates user-facing controls or messages", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
-  const statusRow = source.indexOf('statusRow.className = "reference-browser-status-row"');
-  const statusAppend = source.indexOf("statusRow.append(status)");
-  const retryAppend = source.indexOf("statusRow.append(retry)", statusRow);
-  const viewportInsert = source.indexOf("viewport.before(statusRow)", statusRow);
-  assert.ok(statusRow >= 0);
-  assert.ok(statusAppend > statusRow);
-  assert.ok(retryAppend > statusAppend);
-  assert.ok(viewportInsert > retryAppend);
-  assert.match(styles, /\.reference-browser-status-row\s*\{[^}]*display:\s*flex/s);
-  assert.doesNotMatch(source, /workspace-command-status[\s\S]*?Retry browser cleanup[\s\S]*?<\/div>/);
+  assert.doesNotMatch(source, /Retry browser cleanup/);
+  assert.doesNotMatch(source, /Browser cleanup is still pending|Finish browser cleanup/);
+  assert.doesNotMatch(styles, /reference-browser-cleanup-retry/);
 });
 
-test("cleanup lookup failure remains reachable from a closed Home view", async () => {
+test("cleanup state does not reopen the browser from Home", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    ["renderSharedBrowserPane", "recoverM1dBrowserCleanup"].includes(item.name.text));
-  assert.equal(declarations.length, 2);
+    item.name.text === "renderSharedBrowserPane");
+  assert.equal(declarations.length, 1);
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
-  const retry = { id: "m1d-browser-retry-cleanup", hidden: false };
-  const panel = { retry };
+  const panel = {};
   const browserHost = {
     hidden: true,
     children: [] as unknown[],
@@ -278,8 +279,6 @@ test("cleanup lookup failure remains reachable from a closed Home view", async (
     m1dBrowserPaneOpen: false,
     m1dBrowserTabActive: false,
     m1dReferenceBrowserState: null,
-    m1dBrowserCleanupRestoreError: false,
-    m1dBrowserCleanupRestoring: false,
     m1dBrowserCleanup: { remember: () => {} },
     m1dBrowserNotice: "",
     browserHost,
@@ -291,24 +290,15 @@ test("cleanup lookup failure remains reachable from a closed Home view", async (
     isHomeDestination: () => true,
     createM1dReferenceBrowserPanel: () => panel,
     updateM1dReferenceBrowserPanel: () => {},
-    updateM1dCleanupButton: () => {},
-    window: { demoCreator: { referenceBrowser: {
-      pendingCleanup: async () => { throw new Error("lookup unavailable"); },
-    } } },
     render: () => {},
   };
-  const recover = runInNewContext(`${code}; recoverM1dBrowserCleanup`, context) as
-    () => Promise<void>;
   context.render = runInNewContext(
     `${code}; renderSharedBrowserPane`,
     context,
   ) as () => void;
-  await recover();
-
-  assert.equal(context.m1dBrowserCleanupRestoreError, true);
-  assert.equal(browserHost.hidden, false);
-  assert.equal(browserHost.children.length, 1);
-  assert.equal((browserHost.children[0] as typeof panel).retry.id, retry.id);
+  context.render();
+  assert.equal(browserHost.hidden, true);
+  assert.equal(browserHost.children.length, 0);
 });
 
 test("layout follows scroll and view changes without exposing a hidden surface", async () => {
@@ -333,6 +323,8 @@ test("layout follows scroll and view changes without exposing a hidden surface",
       viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 }
     },
     m1dLayoutSequence: 0,
+    m1dBrowserTabActive: true,
+    m1dBrowserViewportBounds: null as { x: number; y: number; width: number; height: number } | null,
     visibleBrowserBounds,
     fitBrowserViewport,
     document: { querySelector: (selector: string) =>
@@ -356,13 +348,17 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   await run();
   assert.deepEqual(Object.keys(calls[0] ?? {}).sort(),
     ["height", "overlayEpoch", "sequence", "width", "x", "y", "zoom"]);
-  assert.equal(calls[0]?.height, 20);
-  assert.equal(calls[0]?.zoom, 20 / 900);
+  assert.equal(calls[0]?.height, 22.5);
+  assert.equal(calls[0]?.zoom, 22.5 / 900);
   viewport = null;
   await run();
-  assert.equal(calls[1]?.width, 0);
-  assert.equal(calls[1]?.height, 0);
-  assert.equal(calls[1]?.sequence, 2);
+  assert.equal(calls[1]?.width, 40);
+  assert.equal(calls[1]?.height, 22.5);
+  context.m1dBrowserTabActive = false;
+  await run();
+  assert.equal(calls[2]?.width, 0);
+  assert.equal(calls[2]?.height, 0);
+  assert.equal(calls[2]?.sequence, 3);
 });
 
 test("the shared pane opens under the active Project or Pack owner", async () => {

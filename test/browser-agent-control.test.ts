@@ -21,6 +21,7 @@ import {
 } from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
 import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
+import { fitBrowserViewport } from "../src/renderer/reference-browser-layout.js";
 
 const browserId = "e6312725-7228-4a2d-bcb9-8485808d8432";
 const secondBrowserId = "920d4ba9-8db9-4af4-89cb-273c65be6597";
@@ -39,7 +40,10 @@ function makePage(initialUrl = "https://example.test/") {
   let keyPresses = 0;
   let scrolls = 0;
   let navigations = 0;
+  let snapshots = 0;
   let screenshots = 0;
+  let viewport = { width: 0, height: 0 };
+  let screenshotOptions: Record<string, unknown> | null = null;
   let inputType: string | null = null;
   let autocomplete: string | null = null;
   let inputValue = "";
@@ -50,17 +54,21 @@ function makePage(initialUrl = "https://example.test/") {
     title: async () => "Example",
     locator: () => ({
       getAttribute: async (name: string) => name === "type" ? inputType : name === "autocomplete" ? autocomplete : null,
-      ariaSnapshot: async () => "- heading \"Example\"",
+      ariaSnapshot: async () => { snapshots += 1; return "- heading \"Example\""; },
       click: async () => { clicks += 1; },
       fill: async (value: string) => { fills += 1; inputValue = value; }
     }),
     keyboard: { press: async () => { keyPresses += 1; } },
     mouse: { wheel: async () => { scrolls += 1; } },
-    screenshot: async () => {
+    screenshot: async (options?: Record<string, unknown>) => {
       screenshots += 1;
+      screenshotOptions = options ?? null;
       return Buffer.from("png");
     },
-    goto: async (url: string) => { navigations += 1; address = url; }
+    goto: async (url: string) => { navigations += 1; address = url; },
+    setViewportSize: async (value: { width: number; height: number }) => {
+      viewport = value;
+    },
   } as unknown as Page;
   return {
     page,
@@ -76,7 +84,10 @@ function makePage(initialUrl = "https://example.test/") {
     get keyPresses() { return keyPresses; },
     get scrolls() { return scrolls; },
     get navigations() { return navigations; },
+    get snapshots() { return snapshots; },
     get screenshots() { return screenshots; },
+    get viewport() { return viewport; },
+    get screenshotOptions() { return screenshotOptions; },
     get inputValue() { return inputValue; }
   };
 }
@@ -832,6 +843,216 @@ test("old tool handlers cannot use a later sharing generation", async () => {
   const result = await staleClick({ target: "button" }) as { resultType?: string };
   assert.equal(result.resultType, "failure");
   assert.equal(page.clicks, 0);
+});
+
+test("Project and Pack owners keep generation authority and site approval scopes separate", async () => {
+  const page = makePage("https://initial.test/");
+  const browser = makeBrowser([page.page]);
+  let owner: {
+    kind: "project" | "pack";
+    id: string;
+    generation: number;
+    projectVersion?: string;
+    packScopeKey?: string;
+  } = {
+    kind: "project",
+    id: "project-one",
+    generation: 1,
+    projectVersion: "version-one",
+  };
+  const prompts: string[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+  await control.share(browserId, true);
+
+  const firstProjectTools = control.demoTools(owner);
+  const firstProjectNavigate = firstProjectTools
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  assert.match(String(await firstProjectNavigate({
+    url: "https://project-site.test/library",
+  }, {} as never)), /Opened https:\/\/project-site\.test/u);
+  assert.deepEqual(prompts, []);
+
+  owner = { ...owner, generation: 2, projectVersion: "version-two" };
+  const staleProject = await firstProjectNavigate({
+    url: "https://project-stale.test/",
+  }, {} as never) as { resultType: string; textResultForLlm: string };
+  assert.equal(staleProject.resultType, "failure");
+  assert.match(staleProject.textResultForLlm, /owner changed/u);
+
+  owner = {
+    kind: "pack",
+    id: "pack-one",
+    generation: 3,
+    packScopeKey: "pack:pack-one",
+  };
+  const firstPackTools = control.packTools(owner);
+  const firstPackNavigate = firstPackTools
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  const deniedForPack = await firstPackNavigate({
+    url: "https://project-site.test/icons",
+  }, {} as never) as { resultType: string };
+  assert.equal(deniedForPack.resultType, "failure");
+  assert.deepEqual(prompts, ["https://project-site.test"]);
+
+  await control.approvePackOrigin("https://project-site.test/icons", "pack:pack-one");
+  assert.match(String(await firstPackNavigate({
+    url: "https://project-site.test/icons",
+  }, {} as never)), /Opened https:\/\/project-site\.test/u);
+
+  owner = { ...owner, generation: 4 };
+  const stalePack = await firstPackNavigate({
+    url: "https://project-site.test/stale",
+  }, {} as never) as { resultType: string; textResultForLlm: string };
+  assert.equal(stalePack.resultType, "failure");
+  assert.match(stalePack.textResultForLlm, /owner changed/u);
+  const currentPackNavigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  assert.match(String(await currentPackNavigate({
+    url: "https://project-site.test/current",
+  }, {} as never)), /Opened https:\/\/project-site\.test/u);
+  assert.deepEqual(prompts, ["https://project-site.test"]);
+
+  owner = {
+    kind: "pack",
+    id: "pack-two",
+    generation: 1,
+    packScopeKey: "pack:pack-two",
+  };
+  const otherPackNavigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  assert.equal((await otherPackNavigate({
+    url: "https://project-site.test/other-pack",
+  }, {} as never) as { resultType: string }).resultType, "failure");
+  assert.deepEqual(prompts, [
+    "https://project-site.test",
+    "https://project-site.test",
+  ]);
+  await control.stop();
+});
+
+test("agent reads wait for the active navigation to settle for Project and Pack owners", async () => {
+  for (const owner of [
+    {
+      kind: "project" as const,
+      id: "project-read",
+      generation: 1,
+      projectVersion: "read-version",
+    },
+    {
+      kind: "pack" as const,
+      id: "pack-read",
+      generation: 1,
+      packScopeKey: "pack:pack-read",
+    },
+  ]) {
+    const page = makePage("https://start.test/");
+    const browser = makeBrowser([page.page]);
+    const started = deferred<void>();
+    const release = deferred<void>();
+    page.page.goto = async (url: string) => {
+      page.address = "about:blank";
+      started.resolve();
+      await release.promise;
+      page.address = url;
+      return null;
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => browser.browser,
+    });
+    await control.share(browserId, true);
+    if (owner.kind === "pack") {
+      await control.approvePackOrigin("https://start.test/", owner.packScopeKey);
+      await control.approvePackOrigin("https://settled.test/page", owner.packScopeKey);
+    }
+    const tools = owner.kind === "pack" ? control.packTools(owner) : control.demoTools(owner);
+    const navigate = tools.find((tool) => tool.name === "browser_navigate")!.handler!;
+    const snapshot = tools.find((tool) => tool.name === "browser_snapshot")!.handler!;
+    const navigating = navigate({ url: "https://settled.test/page" }, {} as never);
+    await started.promise;
+    const reading = snapshot({}, {} as never);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(page.snapshots, 0, owner.kind);
+    release.resolve();
+    assert.match(String(await navigating), /Opened https:\/\/settled\.test/u);
+    assert.match(String(await reading), /Address: https:\/\/settled\.test/u);
+    assert.equal(page.snapshots, 1);
+
+    page.address = "about:blank";
+    const blank = await snapshot({}, {} as never) as {
+      resultType: string;
+      textResultForLlm: string;
+    };
+    assert.equal(blank.resultType, "failure");
+    assert.match(blank.textResultForLlm, /http or https/iu);
+    assert.equal(control.state().sharing, false);
+    await control.stop();
+  }
+});
+
+test("viewport capture keeps the preset size independent of renderer fit scale", async () => {
+  for (const owner of [
+    {
+      kind: "project" as const,
+      id: "project-preset",
+      generation: 1,
+      projectVersion: "preset-version",
+    },
+    {
+      kind: "pack" as const,
+      id: "pack-preset",
+      generation: 1,
+      packScopeKey: "pack:pack-preset",
+    },
+  ]) {
+    const page = makePage("https://preset.test/");
+    const browser = makeBrowser([page.page]);
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => browser.browser,
+      encodeViewportImage: () => new Uint8Array(Buffer.from("jpeg")),
+    });
+    await control.share(browserId, true);
+    await control.selectViewport("wide-1600");
+    assert.deepEqual(page.viewport, { width: 1600, height: 900 });
+    for (const available of [
+      { x: 0, y: 0, width: 800, height: 450 },
+      { x: 0, y: 0, width: 400, height: 225 },
+    ]) {
+      const fit = fitBrowserViewport(available, { width: 1600, height: 900 });
+      assert.equal(fit.width, available.width);
+      assert.equal(fit.height, available.height);
+      assert.ok(fit.scale < 1);
+      assert.deepEqual(page.viewport, { width: 1600, height: 900 });
+    }
+    if (owner.kind === "pack") {
+      await control.approvePackOrigin("https://preset.test/", owner.packScopeKey);
+      const screenshot = control.packTools(owner)
+        .find((tool) => tool.name === "browser_screenshot")!.handler!;
+      assert.equal((await screenshot({}, {} as never) as { resultType: string }).resultType, "success");
+      assert.deepEqual(page.screenshotOptions, {
+        type: "png",
+        fullPage: false,
+        animations: "disabled",
+        caret: "hide",
+      });
+    }
+    assert.deepEqual(page.viewport, { width: 1600, height: 900 });
+    await control.stop();
+  }
 });
 
 test("revoking while Playwright connects closes the late connection", async () => {

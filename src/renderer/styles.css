@@ -99,11 +99,19 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
 [hidden] {
   display: none !important;
 }
 
 body {
+  min-height: 0;
   min-width: 0;
   min-height: 100vh;
   margin: 0;
@@ -151,7 +159,7 @@ summary:focus-visible {
 .app-shell {
   display: flex;
   height: 100vh;
-  min-height: min(560px, 100vh);
+  min-height: 0;
   flex-direction: column;
 }
 
@@ -637,7 +645,7 @@ summary:focus-visible {
   min-height: 36px;
   align-items: stretch;
   gap: var(--size40);
-  overflow: auto hidden;
+  overflow: hidden;
   padding: var(--size20) var(--size80) 0;
   border-bottom: 1px solid var(--line);
   background: var(--colorNeutralBackground2);
@@ -702,6 +710,7 @@ summary:focus-visible {
 .canvas-tab-group {
   display: flex;
   min-width: 0;
+  flex: 0 1 auto;
   align-items: stretch;
 }
 
@@ -2964,7 +2973,8 @@ summary:focus-visible {
 .content.browser-focused {
   display: flex;
   flex-direction: column;
-  padding: var(--size160) var(--size200);
+  overflow: hidden;
+  padding: 0;
 }
 
 .browser-focused > .reference-browser-page {
@@ -2973,7 +2983,7 @@ summary:focus-visible {
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  gap: var(--size120);
+  gap: 0;
   margin: 0;
 }
 
@@ -3000,10 +3010,12 @@ summary:focus-visible {
 }
 
 .reference-browser-toolbar {
+  container-name: browser-toolbar;
+  container-type: inline-size;
   min-height: 40px;
   flex-wrap: nowrap;
   gap: var(--size60);
-  overflow: visible;
+  overflow: hidden;
   padding: var(--size40) var(--size120);
   border-bottom: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground1);
@@ -3019,7 +3031,7 @@ summary:focus-visible {
 }
 
 .reference-browser-address {
-  min-width: 0;
+  min-width: 140px;
   flex: 1 1 0;
   gap: var(--size80);
   padding: 0 var(--size100);
@@ -3135,6 +3147,8 @@ summary:focus-visible {
 }
 
 .reference-browser-status-bar {
+  container-name: browser-status;
+  container-type: inline-size;
   display: flex;
   width: 100%;
   height: 32px;
@@ -3173,6 +3187,10 @@ summary:focus-visible {
   flex: 0 0 auto;
   color: var(--colorNeutralForeground1);
   font-weight: 600;
+}
+
+.reference-browser-driver-label-compact {
+  display: none;
 }
 
 .reference-browser-activity {
@@ -3235,11 +3253,6 @@ summary:focus-visible {
 .reference-browser-status-row .reference-browser-status {
   min-width: 0;
   flex: 1 1 auto;
-}
-
-.reference-browser-cleanup-retry {
-  flex: 0 0 auto;
-  margin-inline-end: var(--size120);
 }
 
 .reference-browser-agent-status,
@@ -6156,6 +6169,30 @@ svg.empty-state-icon {
   padding-inline: var(--size100);
 }
 
+@container browser-toolbar (max-width: 520px) {
+  .reference-browser-toolbar .reference-browser-share-button {
+    width: 32px;
+    min-width: 32px;
+    padding: 0;
+    font-size: 0;
+  }
+}
+
+@container browser-status (max-width: 560px) {
+  .reference-browser-driver-label-full {
+    display: none;
+  }
+
+  .reference-browser-driver-label-compact {
+    display: inline;
+  }
+
+  .reference-browser-activity,
+  .reference-browser-progress {
+    display: none;
+  }
+}
+
 .reference-browser-toolbar .reference-browser-share-button.is-shared {
   border-color: var(--colorBrandStroke1);
   color: var(--colorBrandForeground1);
@@ -6235,6 +6272,12 @@ svg.empty-state-icon {
 .reference-browser-add-page summary {
   display: flex;
   min-height: 32px;
+  gap: 0;
+  padding-inline: var(--size40);
+  }
+
+  .canvas-tab {
+  padding-inline: var(--size60);
   align-items: center;
   gap: var(--size80);
   cursor: pointer;

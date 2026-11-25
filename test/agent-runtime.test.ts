@@ -313,6 +313,75 @@ test("Pack target tasks disclose opening tools without an existing browser", () 
   ]);
 });
 
+test("agent tasks receive only the browser tools allowed for their owner and task", () => {
+  const names = [
+    "browser_open_tab",
+    "browser_list_tabs",
+    "browser_list_viewports",
+    "browser_set_viewport",
+    "browser_switch_tab",
+    "browser_close_tab",
+    "browser_snapshot",
+    "browser_screenshot",
+    "browser_icon_candidates",
+    "browser_discover_icon_inventory",
+    "pack_inventory_status",
+    "pack_download_icons",
+    "pack_capture_evidence",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "browser_scroll",
+    "browser_navigate",
+    "canvas_list_capabilities",
+    "canvas_get_state",
+    "canvas_invoke_action",
+    "pack_workspace_list",
+    "pack_workspace_read",
+    "pack_workspace_write",
+    "pack_build",
+    "pack_workspace_run",
+  ].map(fakeTool);
+  const toolNames = (taskName: Parameters<typeof assembleAgentTaskRuntime>[0]) =>
+    assembleAgentTaskRuntime(taskName, {
+      agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+      browserTools: names,
+    }).tools.map((tool) => tool.name);
+
+  const projectSingle = toolNames("demo-story-single");
+  const projectBatch = toolNames("demo-story-batch");
+  for (const projectTask of [projectSingle, projectBatch]) {
+    assert.equal(projectTask.includes("browser_snapshot"), true);
+    assert.equal(projectTask.includes("browser_navigate"), true);
+    assert.equal(projectTask.includes("browser_screenshot"), false);
+    assert.equal(projectTask.includes("browser_icon_candidates"), false);
+    assert.equal(projectTask.includes("pack_capture_evidence"), false);
+    assert.equal(projectTask.some((name) => name.startsWith("pack_")), false);
+  }
+
+  const intake = toolNames("pack-intake");
+  assert.equal(intake.includes("browser_screenshot"), true);
+  assert.equal(intake.includes("browser_icon_candidates"), true);
+  assert.equal(intake.includes("pack_download_icons"), true);
+  assert.equal(intake.includes("pack_capture_evidence"), false);
+
+  const icons = toolNames("pack-icons-chat");
+  assert.equal(icons.includes("browser_screenshot"), true);
+  assert.equal(icons.includes("browser_icon_candidates"), true);
+  assert.equal(icons.includes("pack_workspace_run"), true);
+  assert.equal(icons.includes("pack_capture_evidence"), false);
+
+  const components = toolNames("pack-components-chat");
+  assert.equal(components.includes("browser_screenshot"), true);
+  assert.equal(components.includes("pack_capture_evidence"), true);
+  assert.equal(components.includes("browser_icon_candidates"), false);
+  assert.equal(components.includes("pack_workspace_run"), false);
+
+  const candidate = toolNames("pack-candidate");
+  assert.equal(candidate.includes("browser_screenshot"), false);
+  assert.equal(candidate.includes("browser_icon_candidates"), true);
+});
+
 test("fails explicitly before Send when a required asset is missing, invalid, or symlinked", async (t) => {
   const dir = await makeTestDirectory();
   const runtimeDir = path.join(dir.path, "agent-runtime");
