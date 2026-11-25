@@ -15,22 +15,32 @@ export const packLimitsV1 = Object.freeze({
 });
 
 export const packLimitsIconCollectionV2 = Object.freeze({
-  assets: 2048,
+  assets: 10_000,
   sources: 128,
-  files: 8192,
+  files: 32_768,
   fileBytes: 32 * 1024 * 1024,
-  aggregateBytes: 128 * 1024 * 1024,
-  manifestBytes: 8 * 1024 * 1024,
-  diagnostics: 512,
+  aggregateBytes: 256 * 1024 * 1024,
+  manifestBytes: 32 * 1024 * 1024,
+  diagnostics: 10_000,
   jsonDepth: 24,
-  jsonNodes: 262_144,
-  discoveryPageSize: 128,
-  discoveryMaxPages: 64,
+  jsonNodes: 1_000_000,
+  discoveryPageSize: 512,
+  discoveryMaxPages: 32,
   acquisitionBatchSize: 32,
   acquisitionConcurrency: 4,
   acquisitionItemTimeoutMs: 10_000,
-  acquisitionTotalTimeoutMs: 120_000,
+  acquisitionBaseTimeoutMs: 30_000,
+  acquisitionPerIconTimeoutMs: 50,
+  acquisitionMaxTimeoutMs: 600_000,
 });
+
+export function packIconAcquisitionTimeoutMs(iconCount: number): number {
+  return Math.min(
+    packLimitsIconCollectionV2.acquisitionMaxTimeoutMs,
+    packLimitsIconCollectionV2.acquisitionBaseTimeoutMs +
+      Math.max(0, iconCount) * packLimitsIconCollectionV2.acquisitionPerIconTimeoutMs,
+  );
+}
 
 export const packIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z][A-Za-z0-9._-]*$/);
 export const packTextSchema = z.string().min(1).max(4096).refine((s) => s.trim().length > 0);

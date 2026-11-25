@@ -60,6 +60,7 @@ export interface ReferenceBrowserLayout {
   y: number;
   width: number;
   height: number;
+  zoom?: number;
   sequence: number;
   overlayEpoch: number;
 }

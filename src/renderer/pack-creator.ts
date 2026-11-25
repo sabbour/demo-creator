@@ -33,7 +33,7 @@ import type {
   PackSendDisclosureV1,
   PackWorkspaceListItemV1,
 } from "../shared/pack-creator-api.js";
-import { fluentButton, fluentIcon } from "./fluent.js";
+import { fluentButton, fluentIcon, fluentStaticIcon } from "./fluent.js";
 import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-preview.js";
 
 export interface PackCreatorCopilotState extends CopilotStatus {
@@ -72,6 +72,7 @@ export interface PackCreatorOptions {
     | "setPackPreviewLayout"
     | "listPackEvidence"
     | "listPackWorkspaces"
+    | "deletePack"
     | "updatePackChatFromCanvas"
     | "openPackIntake"
     | "savePackIntake"
@@ -442,6 +443,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconThumbnailGeneration = 0;
   let iconThumbnailObserver: IntersectionObserver | null = null;
   const iconVisibleThumbnailKeys = new Set<string>();
+  const iconVirtualBoundScrollHosts = new WeakSet<HTMLElement>();
+  let iconVirtualScrollTop = 0;
+  let iconVirtualFocusAssetId: string | null = null;
+  const iconVirtualPositions = new Map<string, number>();
   const iconThumbnailTargets = new WeakMap<HTMLImageElement, {
     snapshot: PackIconCollectionWorkspaceSnapshotV2;
     asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
@@ -481,7 +486,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let stoppingCreationTaskId: string | null = null;
   let acceptedPack: PackLibraryRecordV1 | null = null;
   let acceptedCandidate: NonNullable<PackLibraryAcceptancePreviewV1["candidate"]> | null = null;
-  let acceptedPackRecords: PackLibraryRecordV1[] = [];
+  let acceptedPackRecords: Array<PackLibraryRecordV1 & { usedByProjectCount?: number }> = [];
+  let deletingPackId: { id: string; name: string; usedByProjectCount: number } | null = null;
   let acceptedPackSummaries = new Map<string, { name: string; kind: string }>();
   let acceptedPackDetails: AcceptedPackBrowserItemV1 | null = null;
   let acceptedPackLoadingId: string | null = null;
@@ -656,6 +662,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     iconPreview = null;
     pendingPackagedPreview = null;
     iconThumbnailGeneration += 1;
+    iconVirtualScrollTop = 0;
+    iconVirtualFocusAssetId = null;
+    iconVirtualPositions.clear();
     iconPreviewQueue.length = 0;
     iconThumbnailObserver?.disconnect();
     iconThumbnailObserver = null;
@@ -2281,34 +2290,32 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function moveIconTileFocus(
-    current: HTMLElement,
+    current: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
     key: string,
-    tiles: HTMLElement[],
+    assets: PackIconCollectionWorkspaceSnapshotV2["assets"],
+    host: HTMLElement,
+    columns: number,
   ): void {
-    if (!tiles.length) return;
-    const index = tiles.indexOf(current);
-    if (key === "ArrowLeft" || key === "ArrowRight") {
-      const offset = key === "ArrowLeft" ? -1 : 1;
-      tiles[(index + offset + tiles.length) % tiles.length]?.focus();
-      return;
-    }
-    const box = current.getBoundingClientRect();
-    const centerX = box.left + box.width / 2;
-    const centerY = box.top + box.height / 2;
-    const candidates = tiles.map((tile) => ({
-      tile,
-      box: tile.getBoundingClientRect(),
-      centerX: tile.getBoundingClientRect().left + tile.getBoundingClientRect().width / 2,
-      centerY: tile.getBoundingClientRect().top + tile.getBoundingClientRect().height / 2,
-    })).filter((item) => key === "ArrowUp"
-      ? item.centerY < centerY - 2
-      : item.centerY > centerY + 2);
-    const target = candidates.sort((left, right) => {
-      const row = Math.abs(left.centerY - centerY) - Math.abs(right.centerY - centerY);
-      const horizontal = Math.abs(left.centerX - centerX) - Math.abs(right.centerX - centerX);
-      return row === 0 ? horizontal : row;
-    })[0];
-    target?.tile.focus();
+    if (!assets.length) return;
+    const index = assets.findIndex((asset) => asset.assetId === current.assetId);
+    const offset = key === "Home" ? -assets.length
+      : key === "End" ? assets.length
+      : key === "ArrowLeft" ? -1
+      : key === "ArrowRight" ? 1
+      : key === "ArrowUp" ? -columns
+      : columns;
+    const target = assets[Math.max(0, Math.min(assets.length - 1, index + offset))];
+    if (!target) return;
+    iconVirtualFocusAssetId = target.assetId;
+    iconVirtualScrollTop = Math.max(0, (iconVirtualPositions.get(target.assetId) ?? 0) - 120);
+    const scrollHost = host.parentElement?.classList.contains("pack-creator-host")
+      ? host.parentElement
+      : host;
+    scrollHost.scrollTop = iconVirtualScrollTop;
+    renderIconWorkspace(host);
+    Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+      .find((element) => element.dataset.packFocus === `icon-tile:${target.assetId}`)
+      ?.focus();
   }
 
   async function startIconCreationTask(): Promise<void> {
@@ -2467,6 +2474,53 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     image.hidden = true;
     const fallback = image.parentElement?.querySelector<HTMLElement>(".pack-icon-thumbnail-fallback");
     if (fallback) fallback.hidden = false;
+  }
+
+  function requestIconThumbnailForElement(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    host: HTMLElement,
+  ): void {
+    const image = node("img");
+    image.alt = "";
+    image.hidden = true;
+    host.append(image);
+    const key = thumbnailKey(snapshot, asset);
+    const cached = iconThumbnailUrls.get(key);
+    if (cached) {
+      image.src = cached;
+      image.hidden = false;
+      return;
+    }
+    const render = iconThumbnailRequests.get(key) ?? new Promise<string>((resolve, reject) => {
+      iconPreviewQueue.push(async () => {
+        try {
+          const handle = await options.api.previewPackIcon({
+            binding: iconWorkspaceBinding(iconSnapshot!),
+            assetId: asset.assetId,
+            variant: "original",
+            displaySize: 20,
+            pixelRatio: 2,
+          });
+          const result = await options.api.readPackIconPreview({
+            binding: iconWorkspaceBinding(iconSnapshot!),
+            handleId: handle.handleId,
+          });
+          const url = `data:${result.mime};base64,${bytesToBase64(result.bytes)}`;
+          iconThumbnailUrls.set(key, url);
+          resolve(url);
+        } catch (error) {
+          reject(error);
+        }
+      });
+      runIconPreviewQueue();
+    });
+    void render.then((url) => {
+      image.src = url;
+      image.hidden = false;
+    }).catch(() => {
+      host.append(fluentStaticIcon("image-off", "pack-sheet-glyph"));
+    });
   }
 
   function requestIconThumbnail(
@@ -2871,6 +2925,64 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
+  function deletePackControl(id: string, name: string, usedByProjectCount = 0): HTMLElement {
+    const control = node("button", undefined, "pack-library-delete");
+    control.type = "button";
+    control.disabled = Boolean(busy);
+    control.dataset.packFocus = `delete-pack-${id}`;
+    control.setAttribute("aria-label", `Delete ${name}`);
+    control.title = `Delete ${name}`;
+    control.append(fluentIcon("delete", "pack-sheet-glyph"));
+    control.addEventListener("click", () => {
+      deletingPackId = { id, name, usedByProjectCount };
+      render();
+    });
+    return control;
+  }
+
+  function appendPackDeleteConfirmation(row: HTMLElement, id: string): void {
+    if (deletingPackId?.id !== id) return;
+    const confirmation = node("div", undefined, "pack-library-delete-confirmation");
+    confirmation.setAttribute("role", "group");
+    const copy = node("span", `Delete ${deletingPackId.name}? This removes its downloaded files.`);
+    if (deletingPackId.usedByProjectCount > 0) {
+      copy.append(node(
+        "span",
+        ` Used by ${deletingPackId.usedByProjectCount} project${deletingPackId.usedByProjectCount === 1 ? "" : "s"}.`,
+      ));
+    }
+    const actions = node("div", undefined, "pack-library-delete-actions");
+    const remove = actionButton("Delete", () => { void deletePack(deletingPackId!); }, {
+      disabled: Boolean(busy),
+      focusKey: `confirm-delete-pack-${id}`,
+    });
+    remove.className = "pack-library-delete-danger";
+    actions.append(remove, actionButton("Cancel", () => {
+      deletingPackId = null;
+      render();
+    }, { disabled: Boolean(busy), focusKey: `cancel-delete-pack-${id}` }));
+    confirmation.append(copy, actions);
+    row.append(confirmation);
+  }
+
+  async function deletePack(target: { id: string; name: string; usedByProjectCount: number }): Promise<void> {
+    if (busy) return;
+    busy = `Deleting ${target.name}…`;
+    setNotice("");
+    render();
+    try {
+      await options.api.deletePack(target.id);
+      deletingPackId = null;
+      await Promise.all([refreshDrafts(), refreshIconDrafts(), refreshAcceptedLibrary()]);
+      setNotice(`${target.name} was deleted.`);
+    } catch (error) {
+      setNotice(errorText(error), true);
+    } finally {
+      busy = "";
+      render();
+    }
+  }
+
   async function refreshAcceptedLibrary(): Promise<void> {
     const token = ++acceptedLibraryGeneration;
     acceptedLibraryLoading = true;
@@ -2887,6 +2999,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         record.contentHash === acceptedPackDetails!.record.contentHash)) {
         acceptedPackDetails = null;
       }
+
       acceptedLibraryLoading = false;
       render();
       const summaries = await Promise.all(records.map(async (record) => {
@@ -3476,7 +3589,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const sourceLink = actionButton("Open source site", () => {
         void options.openReference!(reference.referenceId);
       }, { focusKey: "open-pack-source" });
-      sourceLink.className = "pack-sheet-source-link";
+      sourceLink.className = `${sourceLink.className} pack-sheet-source-link`.trim();
+      const sourceLinkButton = sourceLink.querySelector<HTMLButtonElement>("button");
+      if (sourceLinkButton) {
+        sourceLinkButton.style.border = "0";
+        sourceLinkButton.style.background = "transparent";
+        sourceLinkButton.style.color = "var(--colorBrandForeground1)";
+        sourceLinkButton.style.padding = "0";
+        sourceLinkButton.style.minWidth = "0";
+        sourceLinkButton.style.textDecoration = "none";
+      }
       actions.append(sourceLink);
     }
     const more = node("details", undefined, "pack-sheet-overflow");
@@ -3530,77 +3652,141 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       list.push(asset);
       categories.set(category, list);
     }
+    const sortedCategories = [...categories].sort(([left], [right]) => left.localeCompare(right));
+    const allVisibleAssets = sortedCategories.flatMap(([, assets]) => assets);
     const canvas = node("main", undefined, "pack-contact-sheet-canvas");
     canvas.setAttribute("aria-label", `${snapshot.brief.product.name} icons`);
-    const tiles: HTMLElement[] = [];
-    for (const [category, assets] of [...categories].sort(([left], [right]) => left.localeCompare(right))) {
-      const section = node("section", undefined, "pack-icon-section");
-      const heading = node("h2", undefined, "pack-icon-category-heading");
-      heading.append(node("span", category), node("span", String(assets.length), "pack-icon-category-count"));
-      heading.id = `pack-category-${category.replace(/[^a-z0-9]+/giu, "-").toLowerCase()}`;
-      section.setAttribute("aria-labelledby", heading.id);
-      const grid = node("div", undefined, "pack-contact-sheet-grid");
-      grid.setAttribute("role", "group");
-      for (const asset of assets) {
-        const tile = node("div", undefined, `pack-icon-tile${iconMarkedAssetIds.has(asset.assetId) ? " is-marked" : ""}`);
-        tile.tabIndex = 0;
-        tile.dataset.assetId = asset.assetId;
-        tile.setAttribute("role", "checkbox");
-        tile.setAttribute("aria-checked", String(iconMarkedAssetIds.has(asset.assetId)));
-        tile.setAttribute("aria-label", iconDisplayName(asset));
-        tile.dataset.packFocus = `icon-tile:${asset.assetId}`;
-        const art = node("span", undefined, "pack-icon-art-frame");
-        const image = node("img", undefined, "pack-icon-art");
-        image.alt = "";
-        image.draggable = false;
-        const fallback = node("span", undefined, "pack-icon-thumbnail-fallback");
-        fallback.hidden = true;
-        fallback.append(fluentIcon("image-off", "pack-sheet-glyph"));
-        fallback.append(node("span", iconDisplayName(asset)));
-        image.addEventListener("error", () => {
-          showIconThumbnailFallback(image);
-        });
-        requestIconThumbnail(snapshot, asset, image);
-        const label = node("span", iconDisplayName(asset), "pack-icon-name");
-        label.title = asset.name;
-        const remove = node("button", undefined, "pack-icon-remove");
-        remove.type = "button";
-        remove.disabled = Boolean(busy);
-        remove.dataset.packFocus = `remove-icon:${asset.assetId}`;
-        remove.setAttribute("aria-label", `Remove ${iconDisplayName(asset)}`);
-        remove.title = `Remove ${iconDisplayName(asset)}`;
-        remove.append(fluentIcon("dismiss", "pack-sheet-glyph"));
-        remove.addEventListener("click", () => { void removeIconAssets([asset.assetId]); });
-        if (iconMarkedAssetIds.has(asset.assetId)) {
-          const check = node("span", undefined, "pack-icon-selection-check");
-          check.append(fluentIcon("check", "pack-sheet-glyph"));
-          tile.append(check);
-        }
-        art.append(image, fallback);
-        tile.append(art, label, remove);
-        tile.addEventListener("click", (event) => {
-          if ((event.target as HTMLElement).closest("button")) return;
-          toggleMarkedIcon(asset.assetId);
-        });
-        tile.addEventListener("keydown", (event) => {
-          if (event.key === " " || event.key === "Enter") {
-            event.preventDefault?.();
-            toggleMarkedIcon(asset.assetId);
-          } else if (event.key === "Delete" || event.key === "Backspace") {
-            event.preventDefault?.();
-            const ids = iconMarkedAssetIds.size ? [...iconMarkedAssetIds] : [asset.assetId];
-            void removeIconAssets(ids);
-          } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
-            moveIconTileFocus(tile, event.key, tiles);
-            event.preventDefault?.();
-          }
-        });
-        tiles.push(tile);
-        iconTileNodes.set(asset.assetId, tile);
-        grid.append(tile);
+    const scrollHost = host.parentElement?.classList.contains("pack-creator-host")
+      ? host.parentElement
+      : host;
+    if (!iconVirtualBoundScrollHosts.has(scrollHost)) {
+      iconVirtualBoundScrollHosts.add(scrollHost);
+      let scheduled = false;
+      scrollHost.addEventListener("scroll", () => {
+        iconVirtualScrollTop = scrollHost.scrollTop;
+        if (scheduled) return;
+        scheduled = true;
+        const renderWindow = () => {
+          scheduled = false;
+          if (iconSnapshot?.workspaceId === snapshot.workspaceId) renderIconWorkspace(host);
+        };
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(renderWindow);
+        else renderWindow();
+      });
+    }
+    iconVirtualScrollTop = scrollHost.scrollTop || iconVirtualScrollTop;
+    const availableWidth = Math.max(112, (host.clientWidth || scrollHost.clientWidth || 1052) - 48);
+    const columns = Math.max(1, Math.floor((availableWidth + 8) / 120));
+    const rowHeight = 120;
+    const viewportHeight = scrollHost.clientHeight || 720;
+    const viewportStart = Math.max(0, iconVirtualScrollTop - rowHeight * 2);
+    const viewportEnd = iconVirtualScrollTop + viewportHeight + rowHeight * 2;
+    const headingHeight = 48;
+    const sectionGap = 12;
+    iconVirtualPositions.clear();
+    let categoryTop = 0;
+    let priorEnd = 0;
+    for (const [category, assets] of sortedCategories) {
+      const rows = Math.ceil(assets.length / columns);
+      const gridHeight = rows * rowHeight + 24;
+      const categoryEnd = categoryTop + headingHeight + gridHeight;
+      for (let index = 0; index < assets.length; index++) {
+        iconVirtualPositions.set(
+          assets[index]!.assetId,
+          categoryTop + headingHeight + Math.floor(index / columns) * rowHeight,
+        );
       }
-      section.append(heading, grid);
-      canvas.append(section);
+      if (categoryEnd >= viewportStart && categoryTop <= viewportEnd) {
+        if (categoryTop > priorEnd) {
+          const spacer = node("div", undefined, "pack-virtual-spacer");
+          spacer.setAttribute("style", `height:${categoryTop - priorEnd}px`);
+          canvas.append(spacer);
+        }
+        const section = node("section", undefined, "pack-icon-section");
+        const heading = node("h2", undefined, "pack-icon-category-heading");
+        heading.append(node("span", category), node("span", String(assets.length), "pack-icon-category-count"));
+        heading.id = `pack-category-${category.replace(/[^a-z0-9]+/giu, "-").toLowerCase()}`;
+        section.setAttribute("aria-labelledby", heading.id);
+        const grid = node("div", undefined, "pack-contact-sheet-grid is-virtualized");
+        grid.setAttribute("role", "grid");
+        grid.setAttribute("aria-rowcount", String(rows));
+        grid.setAttribute("aria-colcount", String(columns));
+        const relativeStart = Math.max(0, viewportStart - (categoryTop + headingHeight));
+        const relativeEnd = Math.max(0, viewportEnd - (categoryTop + headingHeight));
+        const firstRow = Math.max(0, Math.floor(relativeStart / rowHeight) - 1);
+        const lastRow = Math.min(rows, Math.ceil(relativeEnd / rowHeight) + 1);
+        const firstIndex = firstRow * columns;
+        const lastIndex = Math.min(assets.length, lastRow * columns);
+        grid.setAttribute("style",
+          `height:${gridHeight}px;padding-top:${firstRow * rowHeight + 12}px`);
+        for (let index = firstIndex; index < lastIndex; index++) {
+          const asset = assets[index]!;
+          const tile = node("div", undefined, `pack-icon-tile${iconMarkedAssetIds.has(asset.assetId) ? " is-marked" : ""}`);
+          tile.tabIndex = 0;
+          tile.dataset.assetId = asset.assetId;
+          tile.setAttribute("role", "checkbox");
+          tile.setAttribute("aria-checked", String(iconMarkedAssetIds.has(asset.assetId)));
+          tile.setAttribute("aria-label", iconDisplayName(asset));
+          tile.setAttribute("aria-setsize", String(allVisibleAssets.length));
+          tile.setAttribute("aria-posinset", String(allVisibleAssets.findIndex((item) => item.assetId === asset.assetId) + 1));
+          tile.dataset.packFocus = `icon-tile:${asset.assetId}`;
+          const art = node("span", undefined, "pack-icon-art-frame");
+          const image = node("img", undefined, "pack-icon-art");
+          image.alt = "";
+          image.draggable = false;
+          const fallback = node("span", undefined, "pack-icon-thumbnail-fallback");
+          fallback.hidden = true;
+          fallback.append(fluentStaticIcon("image-off", "pack-sheet-glyph"));
+          image.addEventListener("error", () => showIconThumbnailFallback(image));
+          requestIconThumbnail(snapshot, asset, image);
+          const label = node("span", iconDisplayName(asset), "pack-icon-name");
+          label.title = asset.name;
+          const remove = node("button", undefined, "pack-icon-remove");
+          remove.type = "button";
+          remove.disabled = Boolean(busy);
+          remove.dataset.packFocus = `remove-icon:${asset.assetId}`;
+          remove.setAttribute("aria-label", `Remove ${iconDisplayName(asset)}`);
+          remove.title = `Remove ${iconDisplayName(asset)}`;
+          remove.append(fluentStaticIcon("dismiss", "pack-sheet-glyph"));
+          remove.addEventListener("click", () => { void removeIconAssets([asset.assetId]); });
+          if (iconMarkedAssetIds.has(asset.assetId)) {
+            const check = node("span", undefined, "pack-icon-selection-check");
+            check.append(fluentStaticIcon("check", "pack-sheet-glyph"));
+            tile.append(check);
+          }
+          art.append(image, fallback);
+          tile.append(art, label, remove);
+          tile.addEventListener("click", (event) => {
+            if ((event.target as HTMLElement).closest("button")) return;
+            toggleMarkedIcon(asset.assetId);
+          });
+          tile.addEventListener("keydown", (event) => {
+            if (event.key === " " || event.key === "Enter") {
+              event.preventDefault?.();
+              toggleMarkedIcon(asset.assetId);
+            } else if (event.key === "Delete" || event.key === "Backspace") {
+              event.preventDefault?.();
+              const ids = iconMarkedAssetIds.size ? [...iconMarkedAssetIds] : [asset.assetId];
+              void removeIconAssets(ids);
+            } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+              moveIconTileFocus(asset, event.key, allVisibleAssets, host, columns);
+              event.preventDefault?.();
+            }
+          });
+          iconTileNodes.set(asset.assetId, tile);
+          grid.append(tile);
+        }
+        section.append(heading, grid);
+        canvas.append(section);
+        priorEnd = categoryEnd;
+      }
+      categoryTop = categoryEnd + sectionGap;
+    }
+    const totalHeight = categoryTop;
+    if (totalHeight > priorEnd) {
+      const spacer = node("div", undefined, "pack-virtual-spacer");
+      spacer.setAttribute("style", `height:${totalHeight - priorEnd}px`);
+      canvas.append(spacer);
     }
     if (categories.size === 0) {
       canvas.append(node("p", iconSearchQuery ? "No icons match this filter." : "No icons are in this Pack.", "pack-sheet-empty"));
@@ -3667,7 +3853,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           image.src = cached;
           thumbnail.append(image);
         } else {
-          thumbnail.append(fluentIcon("image-off", "pack-sheet-glyph"));
+        requestIconThumbnailForElement(snapshot, asset, thumbnail);
         }
         chip.append(thumbnail, node("span", iconDisplayName(asset)));
         chip.append(actionButton("Undo", () => { void restoreIconAssets([asset.assetId]); }, {
@@ -4890,28 +5076,26 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         if (draft.kind === "draft") {
           details.append(node("strong", draft.candidate?.name ?? draft.name));
           details.append(node("span", "Component Pack", "pack-library-kind"));
-          details.append(node(
-            "span",
-            draft.candidate ? "Candidate saved" : "Draft saved",
-            "pack-library-status",
-          ));
-          row.append(details, actionButton("Open draft", () => { void loadWorkspace(draft.workspaceId); }, {
+          row.append(details, actionButton("Open", () => { void loadWorkspace(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-draft-${draft.workspaceId}`,
-          }));
+          }), deletePackControl(draft.workspaceId, draft.candidate?.name ?? draft.name));
+          appendPackDeleteConfirmation(row, draft.workspaceId);
         } else if (draft.kind === "intake") {
           details.append(node("strong", draft.name));
           details.append(node("span", draft.intakeKind === "icons" ? "Icon collection setup" : "Pack setup", "pack-library-kind"));
-          details.append(node("span", "Setup saved", "pack-library-status"));
-          row.append(details, actionButton("Open setup", () => { void openPackIntake(draft.intakeId); }, {
+          row.append(details, actionButton("Open", () => { void openPackIntake(draft.intakeId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-pack-intake-${draft.intakeId}`,
-          }));
+          }), deletePackControl(draft.intakeId, draft.name));
+          appendPackDeleteConfirmation(row, draft.intakeId);
         } else {
           details.append(node("strong", draft.name || "Unreadable Pack draft"));
           details.append(node("span", "Component Pack", "pack-library-kind"));
           details.append(node("span", "Needs attention", "pack-library-status"));
           row.append(details, node("p", draft.diagnostic, "pack-notice-warning"));
+          row.append(deletePackControl(draft.workspaceId, draft.name || "Unreadable Pack draft"));
+          appendPackDeleteConfirmation(row, draft.workspaceId);
         }
         list.append(row);
       }
@@ -4926,17 +5110,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             "p",
             draft.diagnostic ?? "This draft cannot be opened.",
             "pack-notice-warning",
-          ));
+          ), deletePackControl(draft.workspaceId, draft.name || "Unreadable icon collection"));
+          appendPackDeleteConfirmation(row, draft.workspaceId);
         } else {
-          details.append(node(
-            "span",
-            draft.candidateName ? "Candidate saved" : "Draft saved",
-            "pack-library-status",
-          ));
-          row.append(details, actionButton("Open draft", () => { void loadIconCollection(draft.workspaceId); }, {
+          row.append(details, actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-icon-draft-${draft.workspaceId}`,
-          }));
+          }), deletePackControl(draft.workspaceId, draft.name));
+          appendPackDeleteConfirmation(row, draft.workspaceId);
         }
         list.append(row);
       }
@@ -4954,13 +5135,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           "pack-library-status",
         ));
         row.append(details, actionButton(
-          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open accepted Pack",
+          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
           () => { void openAcceptedPack(record); },
           {
             disabled: acceptedLibraryLoading || acceptedPackLoadingId !== null || Boolean(busy),
             focusKey: `open-library-pack-${record.packId}-${record.version}`,
           },
-        ));
+        ), deletePackControl(record.packId, summary?.name ?? "Accepted Pack",
+          record.usedByProjectCount ?? 0));
+        appendPackDeleteConfirmation(row, record.packId);
         list.append(row);
       }
       section.append(list);
@@ -5296,7 +5479,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       sendApprovalChecked = false;
       disclosureHasUnsupportedEvidence = false;
       closeConfirmation = false;
-      setNotice("Pack workspace closed.");
+      setNotice("");
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
     } finally {

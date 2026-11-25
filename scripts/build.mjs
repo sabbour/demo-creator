@@ -115,6 +115,7 @@ if (process.platform === "win32") {
 await build({
   entryPoints: ["src/main/index.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "node",
   format: "cjs",
   target: "node20.19",
@@ -125,6 +126,7 @@ await build({
 await build({
   entryPoints: ["src/main/app.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "node",
   format: "cjs",
   target: "node20.19",
@@ -145,6 +147,7 @@ await build({
 await build({
   entryPoints: ["src/preload/index.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "node",
   format: "cjs",
   target: "node20.19",
@@ -155,6 +158,7 @@ await build({
 await build({
   entryPoints: ["src/main/pack-build-worker-entry.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "node",
   format: "cjs",
   target: "node20.19",
@@ -189,6 +193,7 @@ if (process.platform === "win32") {
 await build({
   entryPoints: ["src/preload/pack-preview.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "node",
   format: "cjs",
   target: "node20.19",
@@ -198,6 +203,7 @@ await build({
 await build({
   entryPoints: ["src/main/pack-preview-bootstrap.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "browser",
   format: "iife",
   target: ["chrome132"],
@@ -207,6 +213,7 @@ await build({
 await build({
   entryPoints: ["src/renderer/index.ts"],
   bundle: true,
+  define: { "process.env.NODE_ENV": "\"production\"" },
   platform: "browser",
   format: "iife",
   target: ["chrome132"],

@@ -51,6 +51,8 @@ import type {
 let packCreatorUi: typeof import("../src/renderer/pack-creator.js");
 let rendererContext: Record<string, unknown>;
 let activeDocument: MockDocument;
+// Each real fluentIcon call mounts a React root and a FluentProvider.
+let fluentIconMounts = 0;
 
 type MockEvent = {
   preventDefault?: () => void;
@@ -408,6 +410,13 @@ before(async () => {
             return new MockFluentButtonHost(activeDocument, control);
           },
           fluentIcon(name: string, className = "") {
+            fluentIconMounts++;
+            const icon = activeDocument.createElement("span");
+            icon.className = className;
+            icon.dataset.icon = name;
+            return icon;
+          },
+          fluentStaticIcon(name: string, className = "") {
             const icon = activeDocument.createElement("span");
             icon.className = className;
             icon.dataset.icon = name;
@@ -444,6 +453,7 @@ function createMounted(options: {
   createPackWorkspace?: PackCreatorOptions["api"]["createPackWorkspace"];
   listPackWorkspaces?: PackCreatorOptions["api"]["listPackWorkspaces"];
   listPackIconCollectionDrafts?: PackCreatorOptions["api"]["listPackIconCollectionDrafts"];
+  deletePack?: PackCreatorOptions["api"]["deletePack"];
   startPackCreationTask?: PackCreatorOptions["api"]["startPackCreationTask"];
   continuePackCreationTask?: PackCreatorOptions["api"]["continuePackCreationTask"];
   stopPackCreationTask?: PackCreatorOptions["api"]["stopPackCreationTask"];
@@ -508,6 +518,7 @@ function createMounted(options: {
       makePackChatState(request.binding.workspaceId)),
     getPackIconCollection: options.getPackIconCollection ?? (async () => null),
     listPackIconCollectionDrafts: options.listPackIconCollectionDrafts ?? (async () => []),
+    deletePack: options.deletePack ?? (async () => true),
     closePackIconCollection: async () => true,
     addPackIconFiles: options.addPackIconFiles ?? (async () => {
       throw new Error("No icon files are configured for this test.");
@@ -1541,6 +1552,23 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
     element.className === "pack-removed-heading"));
 });
 
+test("a 1,435-icon contact sheet does not mount a Fluent root per rendered tile", async (t) => {
+  const snapshot = makeIconSnapshot("icon-contact-sheet-large");
+  addIconAssets(snapshot, 1435);
+  snapshot.assets = snapshot.assets.map((asset, index) => ({ ...asset, selected: index !== 0 }));
+  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
+  t.after(mounted.dispose);
+  const mountsBefore = fluentIconMounts;
+  await flushPromises();
+  findButton(mounted.root, "Removed (1)").click();
+
+  const tiles = mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox").length;
+  assert.ok(tiles >= 50, `${tiles} icon tiles were rendered.`);
+  assert.ok(fluentIconMounts - mountsBefore < 50,
+    `${fluentIconMounts - mountsBefore} Fluent icon roots were mounted for ${tiles} icon tiles.`);
+});
+
 test("failed icon thumbnails show a Fluent image-off placeholder", async (t) => {
   const snapshot = makeIconSnapshot("icon-thumbnail-failure");
   addIconAssets(snapshot, 1);
@@ -1562,10 +1590,36 @@ test("failed icon thumbnails show a Fluent image-off placeholder", async (t) => 
 
 test("icon contact sheet uses a full-pane 112px track grid at 1100px", async () => {
   const css = await readFile(path.join(process.cwd(), "src", "renderer", "pack-creator.css"), "utf8");
+  const appCss = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
   assert.match(css, /grid-template-columns: repeat\(auto-fill, 112px\)/u);
   const availableWidth = 1100 - (24 * 2);
   const columns = Math.floor((availableWidth + 8) / (112 + 8));
   assert.equal(columns, 8);
+  assert.match(appCss, /pack-creator-host \.pack-creator \{[\s\S]*?width: min\(100%, 1120px\)/u);
+  assert.match(`${appCss}\n${css}`,
+    /pack-creator-host \.pack-creator\.pack-contact-sheet \{[\s\S]*?width: 100%[\s\S]*?max-width: none/u);
+});
+
+test("a 10,000-icon contact sheet renders a window and can focus the last icon", async (t) => {
+  const snapshot = makeIconSnapshot("icon-workspace-large");
+  addIconAssets(snapshot, 10_000);
+  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const tiles = mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox");
+  assert.ok(tiles.length < 300, `Rendered ${tiles.length} tiles.`);
+  assert.ok(tiles.length > 20, `Rendered only ${tiles.length} visible tiles.`);
+  assert.equal(tiles[0]?.getAttribute("aria-setsize"), "10000");
+  tiles[0]!.dispatch("keydown", { key: "End" });
+  const focused = mounted.root.descendants().find((element) =>
+    element.dataset.assetId === "asset-workbench-9999");
+  assert.ok(focused);
+  assert.equal(activeDocument.activeElement, focused);
+  assert.equal(focused.getAttribute("aria-posinset"), "10000");
+  assert.ok(mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox").length < 300);
 });
 
 test("workspace bindings use the current workspace and request revision", () => {
@@ -2027,7 +2081,7 @@ test("incomplete intake saves and reopens while Copilot is disconnected", async 
   assert.deepEqual(state.saved.scope.surfaces, []);
   assert.equal(state.saved.draft, "I will confirm the product later.");
 
-  findButton(mounted.root, "Open setup").click();
+  findButton(mounted.root, "Open").click();
   await flushPromises();
 
   assert.match(mounted.root.textContent, /What do you want to build/u);
@@ -2175,6 +2229,40 @@ test("the library combines draft kinds and accepted Packs without showing intern
   assert.doesNotMatch(mounted.root.textContent, /component-workspace-internal|icon-workspace-internal|sample-pack|[a-f0-9]{64}/u);
   assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
   mounted.dispose();
+});
+
+test("Pack rows delete through an inline confirmation", async (t) => {
+  let drafts = [{
+    kind: "draft" as const,
+    workspaceId: "workspace-delete-ui",
+    revision: 1,
+    name: "Azure Icons",
+    brief: makeSnapshot("workspace-delete-ui", 1, null).brief,
+    candidate: null,
+  }];
+  const deleted: string[] = [];
+  const mounted = createMounted({
+    listPackWorkspaces: async () => drafts,
+    deletePack: async (id) => {
+      deleted.push(id);
+      drafts = [];
+      return true;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  findByFocus(mounted.root, "delete-pack-workspace-delete-ui")!.click();
+  assert.match(mounted.root.textContent, /Delete Azure Icons\? This removes its downloaded files\./u);
+  findButton(mounted.root, "Cancel").click();
+  assert.match(mounted.root.textContent, /Azure Icons/u);
+  assert.deepEqual(deleted, []);
+
+  findByFocus(mounted.root, "delete-pack-workspace-delete-ui")!.click();
+  findButton(mounted.root, "Delete").click();
+  await flushPromises();
+  assert.deepEqual(deleted, ["workspace-delete-ui"]);
+  assert.doesNotMatch(mounted.root.textContent, /Azure IconsComponent Pack/u);
 });
 
 test("Pack tabs use the canvas tab bar and the standard canvas controls stay in the header", async () => {
@@ -2604,7 +2692,7 @@ test("saved drafts open by name and keep a newer workspace event", async () => {
   });
   await flushPromises();
 
-  findButton(mounted.root, "Open draft").click();
+  findButton(mounted.root, "Open").click();
   mounted.emit(newer);
   loadResult.resolve(loaded);
   await flushPromises();
@@ -3314,7 +3402,7 @@ test("reopens an accepted Pack by exact version and saves its component referenc
   await flushPromises();
 
   assert.match(mounted.root.textContent, /version 0\.1\.0/u);
-  findButton(mounted.root, "Open accepted Pack").click();
+  findButton(mounted.root, "Open").click();
   await flushPromises();
   assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
 
@@ -3343,7 +3431,7 @@ test("shows an explicit error when the accepted Pack disappears before it is reo
   });
   await flushPromises();
 
-  findButton(mounted.root, "Open accepted Pack").click();
+  findButton(mounted.root, "Open").click();
   await flushPromises();
   assert.match(mounted.root.textContent, /was not found\. Refresh the library and try again/);
   assert.doesNotMatch(mounted.root.textContent, /sample-pack|[a-f0-9]{64}/u);
@@ -3358,7 +3446,7 @@ test("ignores an accepted Pack load that finishes after the panel closes", async
     loadAcceptedPack: async () => load.promise,
   });
   await flushPromises();
-  findButton(mounted.root, "Open accepted Pack").click();
+  findButton(mounted.root, "Open").click();
   await flushPromises();
   mounted.dispose();
   const beforeLateResult = mounted.root.textContent;

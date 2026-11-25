@@ -52,7 +52,7 @@ type ChoiceCard = {
   changeSetId?: string;
   selectedOptionId?: string;
   staleReason?: string;
-  status: "pending" | "resolving" | "resolved" | "stale";
+  status: "pending" | "resolving" | "resolved" | "stale" | "superseded";
 };
 
 async function rendererFunctions(names: string[]): Promise<{
@@ -163,6 +163,12 @@ test("pending, resolved, and stale choices show clear inline states", async () =
   assert.equal(buttons.at(-2)?.disabled, true);
   assert.equal(buttons.at(-1)?.textContent, "Retry in Chat");
   assert.equal(buttons.at(-1)?.disabled, false);
+
+  const buttonCount = buttons.length;
+  const superseded = render({ ...pendingChoice(), status: "superseded" });
+  assert.match(superseded.children.map((child) => child.textContent).join(" "),
+    /Answered in chat/u);
+  assert.equal(buttons.length, buttonCount);
 });
 
 test("choice clicks send the selected intake or workspace owner to resolvePackChoice", async () => {
@@ -441,6 +447,65 @@ test("choice result invalidates an older workspace Chat load", async () => {
 
   assert.deepEqual(context.packChatState, resultChat);
   assert.equal(context.packReferenceGeneration, 2);
+});
+
+test("a stale Pack owner rejection does not show a Chat notice", async () => {
+  const { code } = await rendererFunctions(["updateIconPackChat"]);
+  const snapshot = {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "workspace-1",
+    revision: 5,
+    references: [],
+  };
+  const context = {
+    packReferenceGeneration: 0,
+    packIntakeState: null,
+    packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    synchronizePackChoiceWorkspaceHandoff: () => false,
+    packChatWorkspaceSnapshot: null,
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    packSnapshot: null,
+    packOwner: null,
+    packReferences: [],
+    packChatState: null,
+    packChatWorkspaceId: "",
+    packChatReview: null,
+    packScreen: true,
+    packNotice: "",
+    render: () => {},
+    window: {
+      demoCreator: {
+        packWorkspace: {
+          owner: async () => ({
+            workspaceId: "workspace-1",
+            revision: 5,
+            ownerGeneration: 1,
+          }),
+          references: async () => {
+            throw new Error(
+              "Error invoking remote method 'pack-workspace:references': " +
+              "Error: The Pack workspace owner changed.",
+            );
+          },
+        },
+      },
+    },
+  };
+  const update = runInNewContext(
+    `${ts.transpileModule(code, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText}
+     updateIconPackChat;`,
+    context,
+  ) as (value: typeof snapshot) => Promise<void>;
+
+  await update(snapshot);
+
+  assert.equal(context.packNotice, "");
 });
 
 test("workspace snapshots rebind an in-flight intake choice to workspace Stop", async () => {

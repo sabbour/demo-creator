@@ -49,8 +49,13 @@ const commonBrowserTools = [
   "canvas_invoke_action",
 ] as const;
 
-const packIconBrowserTools = [
+const packBrowserTools = [
   ...commonBrowserTools,
+  "browser_screenshot",
+] as const;
+
+const packIconBrowserTools = [
+  ...packBrowserTools,
   "browser_icon_candidates",
   "browser_discover_icon_inventory",
   "pack_inventory_status",
@@ -58,7 +63,7 @@ const packIconBrowserTools = [
 ] as const;
 
 const packComponentBrowserTools = [
-  ...commonBrowserTools,
+  ...packBrowserTools,
   "pack_capture_evidence",
 ] as const;
 
@@ -96,7 +101,7 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     taskFile: "pack-candidate.md",
     baseSkills: ["pack-canvas-protocol", "pack-icon-target", "pack-website-target"],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: packIconBrowserTools,
+    allowedBrowserTools: packIconBrowserTools.filter((name) => name !== "browser_screenshot"),
   },
   "demo-welcome-setup": {
     agent: "demo",

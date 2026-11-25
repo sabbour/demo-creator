@@ -5,7 +5,7 @@ import { packHashSchema, packIdSchema, packLimitsIconCollectionV2 } from "./pack
 export const packBuildWorkerProtocolLimitsV1 = Object.freeze({
   frameBytes: 1024 * 1024,
   chunkBytes: 256 * 1024,
-  transferBytes: 64 * 1024 * 1024,
+  transferBytes: 512 * 1024 * 1024,
 });
 
 export const packBuildWorkerBindingSchemaV1 = z.strictObject({

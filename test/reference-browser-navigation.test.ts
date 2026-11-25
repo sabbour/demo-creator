@@ -95,20 +95,16 @@ test("the address bar combines the current URL, page icon, and editable field", 
     address: "https://contoso.com/final",
     navigationStatus: "loaded"
   } as ReferenceBrowserStateV3);
-  const [icon, address, go] = form.children;
+  const [icon, address] = form.children;
   assert.equal(form.getAttribute("aria-label"), "Address and navigation");
-  assert.deepEqual(form.children.map((child) => child.tagName), ["span", "input", "button"]);
+  assert.deepEqual(form.children.map((child) => child.tagName), ["span", "input"]);
   assert.equal(icon?.className, "reference-browser-address-icon");
   assert.equal(address?.id, "m1d-reference-browser-address");
   assert.equal(address?.value, "https://contoso.com/final");
   assert.equal(address?.placeholder, "Enter a URL");
   assert.equal(address?.getAttribute("aria-label"), "Website address");
-  assert.equal(go?.id, "m1d-reference-browser-go");
-  assert.equal(go?.textContent, "Go");
-  assert.equal(go?.type, "submit");
-  assert.equal(go?.getAttribute("aria-label"), "Go");
   address!.value = "https://example.test/go";
-  go!.click();
+  address!.pressEnter();
   assert.deepEqual(submittedAddresses, ["https://example.test/go"]);
   address!.value = "https://example.test/enter";
   address!.pressEnter();
@@ -125,7 +121,7 @@ test("the address bar combines the current URL, page icon, and editable field", 
   } as ReferenceBrowserStateV3);
   assert.equal(emptyForm.children[1]?.value, "");
   assert.equal(emptyForm.children[1]?.placeholder, "Enter a URL");
-  assert.equal(emptyForm.children[2]?.textContent, "Go");
+  assert.equal(emptyForm.children.length, 2);
 
   context.m1dBrowserOperationPending = true;
   const pendingForm = create({
@@ -138,7 +134,7 @@ test("the address bar combines the current URL, page icon, and editable field", 
     navigationStatus: "loaded"
   } as ReferenceBrowserStateV3);
   assert.equal(pendingForm.children[1]?.disabled, true);
-  assert.equal(pendingForm.children[2]?.disabled, true);
+  assert.equal(pendingForm.children.length, 2);
 });
 
 test("late navigation IPC response cannot overwrite a completed failure", async () => {

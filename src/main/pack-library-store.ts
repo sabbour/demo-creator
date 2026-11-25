@@ -480,6 +480,45 @@ export class PackLibraryStore {
       left.version.localeCompare(right.version));
   }
 
+  async delete(packId: string): Promise<number> {
+    const records = (await this.listRecords()).filter((record) => record.packId === packId);
+    if (!records.length) return 0;
+    const lockKey = `pack:${packId}`;
+    if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
+    this.writing.add(lockKey);
+    try {
+      for (const record of records) {
+        const key = packageKey(record.packId, record.version, this.sha256);
+        await this.removeInside(this.packageRoot, path.join(this.packageRoot, key), true);
+        await this.removeInside(this.recordRoot, path.join(this.recordRoot, `${key}.json`), false);
+      }
+      return records.length;
+    } finally {
+      this.writing.delete(lockKey);
+    }
+  }
+
+  private async removeInside(root: string, target: string, directory: boolean): Promise<void> {
+    const relative = path.relative(path.resolve(root), path.resolve(target));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("The Pack library deletion path is outside its root.");
+    }
+    const info = await this.fileSystem.lstat(target);
+    if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile())) {
+      throw new Error("The Pack library deletion target is not a regular file or directory.");
+    }
+    if (this.fileSystem.realpath) {
+      const canonicalRoot = await this.fileSystem.realpath(root);
+      const canonicalTarget = await this.fileSystem.realpath(target);
+      const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
+      if (!canonicalRelative || canonicalRelative === ".." ||
+          canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
+        throw new Error("The Pack library deletion path escapes its root.");
+      }
+    }
+    await this.fileSystem.rm(target, { recursive: true, force: true });
+  }
+
   private async validateNewVersion(manifest: PackManifestV1): Promise<void> {
     const records = (await this.listRecords()).filter((record) => record.packId === manifest.identity.packId);
     if (records.length === 0) return;

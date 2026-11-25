@@ -449,6 +449,13 @@ export class PackIconCollectionWorkspaceService {
     return this.options.store.list();
   }
 
+  async delete(window: ReferenceBrowserWindow, workspaceIdValue: unknown): Promise<boolean> {
+    const workspaceId = packIdSchema.parse(workspaceIdValue);
+    const open = this.byId.get(workspaceId);
+    if (open) await this.close(open.window);
+    return this.options.store.delete(workspaceId);
+  }
+
   currentSnapshot(window: ReferenceBrowserWindow): PackIconCollectionWorkspaceSnapshotV2 | null {
     return this.open.get(window)?.snapshot ?? null;
   }
@@ -1189,7 +1196,10 @@ export class PackIconCollectionWorkspaceService {
         handle.revision !== workspace.snapshot.revision) {
       throw new Error("The icon preview has expired. Open it again.");
     }
-    return { mime: handle.mime, bytes: new Uint8Array(handle.bytes) };
+    const result = { mime: handle.mime, bytes: new Uint8Array(handle.bytes) };
+    this.previewHandles.get(window)!.delete(request.handleId);
+    handle.bytes.fill(0);
+    return result;
   }
 
   async acceptLibrary(window: ReferenceBrowserWindow, requestValue: unknown) {

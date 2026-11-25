@@ -491,6 +491,10 @@ export class PermissionService {
     return this.packApprovals.deny(packScopeKey, origin);
   }
 
+  forgetPackSiteApprovals(packScopeKey: string): Promise<void> {
+    return this.packApprovals.remove(packScopeKey);
+  }
+
   promotePackSiteApprovals(fromScopeKey: string, toScopeKey: string): Promise<void> {
     return this.packApprovals.promote(fromScopeKey, toScopeKey);
   }
@@ -1091,6 +1095,17 @@ export class PackSiteApprovalStore {
         ...(mergedDenied.length ? { deniedOrigins: mergedDenied } : {}),
         updatedAt: this.timestamp()
       };
+      await this.saveDocument({ schemaVersion: 1, approvals });
+    });
+  }
+
+  remove(packScopeKey: string): Promise<void> {
+    const scopeKey = normalizePackScope(packScopeKey);
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      if (!Object.hasOwn(document.approvals, scopeKey)) return;
+      const approvals = { ...document.approvals };
+      delete approvals[scopeKey];
       await this.saveDocument({ schemaVersion: 1, approvals });
     });
   }

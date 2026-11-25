@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
-#include "bounded-capture-stream.h"
 #include "browser-exit-signal.h"
 #include "process-handle.h"
 
@@ -417,8 +416,10 @@ std::string JsonQuote(const std::string& value) {
   return quoted;
 }
 
-std::optional<std::string> DecodeBase64(const std::string& value) {
-  if (value.empty() || value.size() > 192 * 1024 || value.size() % 4 != 0) {
+std::optional<std::string> DecodeBase64(
+    const std::string& value, size_t maxBytes = 192 * 1024) {
+  if (value.empty() || value.size() > (maxBytes * 4 / 3 + 4) ||
+      value.size() % 4 != 0) {
     return std::nullopt;
   }
   auto Decode = [](char character) -> int {
@@ -1156,6 +1157,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       InstanceMethod("goForward", &WebView2Host::GoForward),
       InstanceMethod("reloadReference", &WebView2Host::ReloadReference),
       InstanceMethod("setBounds", &WebView2Host::SetBounds),
+      InstanceMethod("setZoomFactor", &WebView2Host::SetZoomFactor),
       InstanceMethod("setVisible", &WebView2Host::SetVisible),
       InstanceMethod("setManualInput", &WebView2Host::SetManualInput),
       InstanceMethod("focus", &WebView2Host::Focus),
@@ -2417,6 +2419,21 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     return Napi::Boolean::New(env, true);
   }
 
+  Napi::Value SetZoomFactor(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 1 || !info[0].IsNumber() || !controller_) {
+      Napi::TypeError::New(env, "The browser scale is invalid.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const double zoomFactor = info[0].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(zoomFactor) || zoomFactor <= 0 || zoomFactor > 1) {
+      Napi::RangeError::New(env, "The browser scale is outside the allowed range.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    return Napi::Boolean::New(env, SUCCEEDED(controller_->put_ZoomFactor(zoomFactor)));
+  }
+
   Napi::Value SetVisible(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() != 1 || !info[0].IsBoolean()) {
@@ -2939,55 +2956,50 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
           .ThrowAsJavaScriptException();
       return env.Undefined();
     }
-    ComPtr<IStream> stream;
-    if (FAILED(BoundedCaptureStream::Create(kMaxCaptureBytes, &stream))) {
-      Napi::Error::New(env, "The local capture buffer could not be created.")
-          .ThrowAsJavaScriptException();
-      return env.Undefined();
-    }
     capturePending_ = std::make_shared<Pending>(env);
     Ref();
     captureRefHeld_ = true;
     const Napi::Promise promise = capturePending_->deferred.Promise();
-    const HRESULT result = webView_->CapturePreview(
-        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream.Get(),
-        Callback<ICoreWebView2CapturePreviewCompletedHandler>(
-            [this, env, stream](HRESULT captureResult) -> HRESULT {
+    const HRESULT result = webView_->CallDevToolsProtocolMethod(
+        L"Page.captureScreenshot",
+        L"{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":false}",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [this, env](HRESULT captureResult, LPCWSTR response) -> HRESULT {
               auto pending = capturePending_;
               if (!pending) {
                 FinishCaptureRef();
                 return S_OK;
               }
-              if (closed_ || processFailed_ || FAILED(captureResult)) {
+              if (closed_ || processFailed_ || FAILED(captureResult) || !response) {
                 QueueCaptureCompletion(env, pending, {}, "The local browser capture failed.",
                                        FAILED(captureResult) ? std::optional<HRESULT>(captureResult) : std::nullopt);
                 return S_OK;
               }
-              STATSTG stat{};
-              HGLOBAL memory = nullptr;
-              if (static_cast<BoundedCaptureStream*>(stream.Get())->Exceeded() ||
-                  FAILED(stream->Stat(&stat, STATFLAG_NONAME)) ||
-                  stat.cbSize.QuadPart <= 0 ||
-                  stat.cbSize.QuadPart > static_cast<ULONGLONG>(kMaxCaptureBytes) ||
-                  FAILED(static_cast<BoundedCaptureStream*>(stream.Get())->GetMemory(&memory))) {
-                QueueCaptureCompletion(env, pending, {}, "The browser capture exceeds the 8 MiB limit.", std::nullopt);
-                return S_OK;
-              }
-              const size_t length = static_cast<size_t>(stat.cbSize.QuadPart);
-              auto* bytes = static_cast<uint8_t*>(GlobalLock(memory));
+              std::string json = ToUtf8(response);
+              auto encoded = ReadJsonStringField(json, "data", 0, json.size());
+              auto decoded = encoded
+                  ? DecodeBase64(*encoded, kMaxCaptureBytes)
+                  : std::nullopt;
+              const auto clearCaptureCopies = [&] {
+                if (decoded && !decoded->empty()) {
+                  SecureZeroMemory(decoded->data(), decoded->size());
+                }
+                if (encoded && !encoded->empty()) {
+                  SecureZeroMemory(encoded->data(), encoded->size());
+                }
+                if (!json.empty()) SecureZeroMemory(json.data(), json.size());
+              };
               uint32_t width = 0;
               uint32_t height = 0;
-              if (!bytes || !IsPng(bytes, length, &width, &height)) {
-                if (bytes) {
-                  SecureZeroMemory(bytes, length);
-                  GlobalUnlock(memory);
-                }
+              if (!decoded || decoded->empty() || decoded->size() > kMaxCaptureBytes ||
+                  !IsPng(reinterpret_cast<const uint8_t*>(decoded->data()),
+                         decoded->size(), &width, &height)) {
+                clearCaptureCopies();
                 QueueCaptureCompletion(env, pending, {}, "The browser returned an invalid PNG.", std::nullopt);
                 return S_OK;
               }
-              std::vector<uint8_t> resultBytes(bytes, bytes + length);
-              SecureZeroMemory(bytes, length);
-              GlobalUnlock(memory);
+              std::vector<uint8_t> resultBytes(decoded->begin(), decoded->end());
+              clearCaptureCopies();
               QueueCaptureCompletion(env, pending, std::move(resultBytes), nullptr, std::nullopt);
               return S_OK;
             }).Get());

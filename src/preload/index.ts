@@ -88,6 +88,7 @@ const api: DesktopApi = {
   sendPackCreatorCommand: (command) => ipcRenderer.invoke(packChannels.command, command),
   closePackWorkspace: (owner) => ipcRenderer.invoke(packChannels.close, owner),
   listPackWorkspaces: () => ipcRenderer.invoke(packChannels.listWorkspaces),
+  deletePack: (id) => ipcRenderer.invoke(packChannels.deletePack, id),
   listAcceptedPacks: () => ipcRenderer.invoke(packChannels.listAcceptedPacks),
   loadAcceptedPack: (id, version) => ipcRenderer.invoke(packChannels.loadAcceptedPack, id, version),
   savePackBrief: (binding) => ipcRenderer.invoke(packChannels.saveBrief, binding),

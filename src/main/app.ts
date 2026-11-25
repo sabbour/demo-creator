@@ -694,6 +694,13 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   promotePackScope: async (window, fromScopeKey, toScopeKey) => {
     await getBrowserAgentControl(window as BrowserWindow).promotePackScope(fromScopeKey, toScopeKey);
   },
+  forgetPackSiteApprovals: (scopeKey) => permissions.forgetPackSiteApprovals(scopeKey),
+  countPackProjectUses: (packId) => {
+    if (!projectStore.hasOpenProject()) return 0;
+    const project = projectStore.getSavedProject();
+    return project.editions.some((edition) =>
+      edition.story.cues.some((cue) => cue.componentRef?.packId === packId)) ? 1 : 0;
+  },
   ensureOriginApprovedForPack: async (window, targetUrl, packScopeKey) => {
     const control = getBrowserAgentControl(window as BrowserWindow) as ReturnType<typeof getBrowserAgentControl> & {
       ensurePackOriginApproved?(url: string, scopeKey?: string): Promise<void>;

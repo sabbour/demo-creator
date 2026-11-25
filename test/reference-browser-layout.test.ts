@@ -3,7 +3,11 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { fitBrowserBounds, visibleBrowserBounds } from "../src/renderer/reference-browser-layout.js";
+import {
+  fitBrowserBounds,
+  fitBrowserViewport,
+  visibleBrowserBounds,
+} from "../src/renderer/reference-browser-layout.js";
 
 test("browser bounds follow the scroll viewport and hide outside it", () => {
   const clip = { x: 10, y: 20, width: 100, height: 80 };
@@ -22,19 +26,73 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
     { x: 10, y: 20, width: 1000, height: 300 },
     { width: 1600, height: 900 },
   ), { x: 243.33333333333337, y: 20, width: 533.3333333333333, height: 300 });
+  assert.deepEqual(fitBrowserViewport(
+    { x: 20, y: 10, width: 1060, height: 820 },
+    { width: 1440, height: 900 },
+  ), {
+    x: 20,
+    y: 88.75,
+    width: 1060,
+    height: 662.5,
+    scale: 1060 / 1440,
+  });
+  assert.deepEqual(fitBrowserViewport(
+    { x: 20, y: 10, width: 1800, height: 1200 },
+    { width: 1440, height: 900 },
+  ), { x: 200, y: 160, width: 1440, height: 900, scale: 1 });
+});
+
+test("browser state messages render once per animation frame", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "receiveBrowserAgentState");
+  assert.ok(declaration);
+  let scheduled: FrameRequestCallback | null = null;
+  let renders = 0;
+  const context = {
+    m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
+    m1dBrowserPaneOpen: true,
+    browserAgentRenderFrame: null as number | null,
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      scheduled = callback;
+      return 1;
+    },
+    render: () => { renders++; },
+  };
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const receive = runInNewContext(`${code}; receiveBrowserAgentState`, context) as
+    (state: { browserId: string; sharing: boolean; error: null }) => void;
+  for (let index = 0; index < 100; index++) {
+    receive({ browserId: `browser-${index}`, sharing: true, error: null });
+  }
+  assert.equal(renders, 0);
+  assert.ok(scheduled);
+  (scheduled as FrameRequestCallback | null)?.(0);
+  assert.equal(renders, 1);
+  assert.equal(context.m1dBrowserAgentState.browserId, "browser-99");
 });
 
 test("browser address fills the toolbar and risk details stay in the access dialog", async () => {
   const renderer = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
   assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 0;[^}]*border-radius:[^}]*background:/s);
-  assert.match(styles, /\.reference-browser-address \.reference-browser-address-go\.button-primary\s*\{[^}]*min-height:\s*28px;[^}]*background:\s*var\(--colorNeutralBackground1\)/s);
-  assert.match(styles, /\.reference-browser-address \.reference-browser-address-go\.button-primary:hover:not\(:disabled\)/);
-  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*112px[^}]*height:\s*32px/s);
+  assert.doesNotMatch(renderer, /m1d-reference-browser-go|reference-browser-address-go/);
+  assert.doesNotMatch(styles, /\.reference-browser-address-go/);
+  assert.match(renderer, /text: sharedHere \? "Shared" : "Share"/);
+  assert.match(renderer, /THESIS: One quiet bar tells who drives; the toolbar only navigates\./);
+  assert.doesNotMatch(renderer, /toolbar\.append\(viewportSelect\)/);
+  assert.match(renderer, /statusBar\.append\(viewportSelect\)/);
+  assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*height:\s*32px;[^}]*min-height:\s*32px/s);
+  assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
+  assert.match(renderer, /\(m1dBrowserAgentState\.tabs\?\.length \?\? 0\) > 1/);
+  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*164px[^}]*height:\s*24px/s);
   assert.match(styles, /\.browser-agent-tabs\s*\{[^}]*min-height:\s*36px;[^}]*overflow-x:\s*auto/s);
   assert.match(styles, /\.browser-agent-tab\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/s);
   assert.match(styles, /\.browser-agent-context-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center[^}]*overflow:\s*hidden/s);
-  assert.doesNotMatch(styles, /\.browser-agent-action-indicator\s*\{[^}]*position:\s*absolute/s);
+  assert.doesNotMatch(styles, /\.browser-agent-action-indicator\s*\{/);
   assert.match(renderer, /actionStatusRow\.append\(tabs\)/);
   assert.match(renderer, /actionStatusRow\.hidden = actionStatusRow\.childElementCount === 0/);
   assert.ok(renderer.indexOf("actionStatusRow.append(tabs)") <
@@ -78,6 +136,8 @@ test("browser success status is hidden while loading and failure feedback remain
     m1dBrowserAgentState: { sharing: false, browserId: null },
     m1dBrowserOperationPending: false,
     updateFluentButton: () => {},
+    HTMLButtonElement: class {},
+    HTMLInputElement: class {},
   };
   const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -141,6 +201,8 @@ test("shared browser glows only while the agent controls that browser", async ()
     packOwner: null,
     packIntakeState: null,
     updateFluentButton: () => {},
+    HTMLButtonElement: class {},
+    HTMLInputElement: class {},
   };
   const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -264,14 +326,17 @@ test("layout follows scroll and view changes without exposing a hidden surface",
     getClientRects: () => [1],
     getBoundingClientRect: () => ({ x: 20, y: 0, width: 40, height: 40 })
   };
-  const calls: Array<{ width: number; height: number; sequence: number }> = [];
+  const calls: Array<{ width: number; height: number; zoom: number; sequence: number }> = [];
   const context = {
     m1dReferenceBrowserState: { kind: "ready", browserId: "browser", overlayEpoch: 0 },
-    m1dBrowserAgentState: { viewport: { width: 1600, height: 900 } },
+    m1dBrowserAgentState: {
+      viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 }
+    },
     m1dLayoutSequence: 0,
     visibleBrowserBounds,
-    fitBrowserBounds,
-    document: { querySelector: () => viewport },
+    fitBrowserViewport,
+    document: { querySelector: (selector: string) =>
+      selector === "#m1d-reference-browser-viewport" ? viewport : null },
     content: {
       getClientRects: () => [1],
       getBoundingClientRect: () => ({ x: 10, y: 20, width: 100, height: 80 })
@@ -289,7 +354,10 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   }).outputText;
   const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;
   await run();
+  assert.deepEqual(Object.keys(calls[0] ?? {}).sort(),
+    ["height", "overlayEpoch", "sequence", "width", "x", "y", "zoom"]);
   assert.equal(calls[0]?.height, 20);
+  assert.equal(calls[0]?.zoom, 20 / 900);
   viewport = null;
   await run();
   assert.equal(calls[1]?.width, 0);
@@ -394,12 +462,13 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
   assert.equal(context.m1dReferenceBrowserState?.browserId, "browser-2");
 });
 
-test("the browser share control exposes its acknowledged state", async () => {
+test("the browser status bar exposes the driver and share action", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "appendBrowserAgentControls");
-  assert.ok(declaration);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["appendBrowserAgentControls", "browserAgentActionStatus"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
   class Element {
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -408,6 +477,8 @@ test("the browser share control exposes its acknowledged state", async () => {
     disabled = false;
     hidden = false;
     id = "";
+    style: Record<string, string> = {};
+    action: (() => void) | null = null;
     classes = new Set<string>();
     classList = {
       add: (...names: string[]) => { for (const name of names) this.classes.add(name); },
@@ -421,27 +492,45 @@ test("the browser share control exposes its acknowledged state", async () => {
       contains: (name: string) => this.classes.has(name)
     };
     append(...children: Element[]) { this.children.push(...children); }
+    prepend(...children: Element[]) { this.children.unshift(...children); }
+    querySelector(_selector: string): Element | null { return null; }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     addEventListener() {}
   }
   const context = {
-    m1dBrowserAgentState: { browserId: "browser", sharing: false, error: null },
+    m1dBrowserAgentState: {
+      browserId: "browser",
+      sharing: false,
+      error: null,
+      action: null as { label: string } | null,
+    },
     packScreen: false,
     packOwner: null as { workspaceId: string; revision: number; ownerGeneration: number } | null,
     packIntakeState: null as { intakeId: string; revision: number } | null,
     m1dBrowserOperationPending: false,
     document: { createElement: () => new Element() },
     browserSafetyDialog: { showModal: () => {} },
-    browserIconButton: (label: string, _icon: string, _action: () => void,
-      disabled = false) => Object.assign(new Element(), { label, disabled }),
-    button: (label: string, _action: () => void, options: { disabled?: boolean } = {}) =>
-      Object.assign(new Element(), { label, disabled: options.disabled ?? false }),
+    browserIconButton: (label: string, _icon: string, action: () => void,
+      disabled = false, id?: string) => Object.assign(new Element(), {
+        label, disabled, id: id ?? "", action
+      }),
+    button: (label: string, action: () => void, options: { disabled?: boolean } = {}) =>
+      Object.assign(new Element(), { label, disabled: options.disabled ?? false, action }),
     updateFluentButton: () => {},
-    fluentIconContainerElement: () => new Element(),
+    fluentIcon: () => new Element(),
     fluentTextElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
-    textElement: (_tag: string, label: string) => Object.assign(new Element(), { label })
+    textElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
+    browserViewportPresets: [
+      { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
+    ],
+    runM1dBrowserOperation: async () => {},
+    layoutM1dReferenceBrowser: async () => {},
+    shareBrowserWithAgent: async (browserId: string) => {
+      assert.equal(browserId, "browser");
+    },
+    stopSharingBrowserAgent: async () => {},
   };
-  const code = ts.transpileModule(declaration.getText(), {
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const render = runInNewContext(`${code}; appendBrowserAgentControls`, context) as (
@@ -453,24 +542,42 @@ test("the browser share control exposes its acknowledged state", async () => {
   };
   const renderState = () => {
     const toolbar = new Element();
-    render(new Element(), toolbar, state);
-    return toolbar.children[0]?.children[0];
+    const panel = new Element();
+    render(panel, toolbar, state);
+    const statusBar = panel.children.find((child) =>
+      child.className.includes("reference-browser-status-bar"));
+    const controls = toolbar.children[0];
+    const share = controls?.children.find((child) => child.id === "m1d-browser-share");
+    const takeOver = panel.children.flatMap((child) => [child, ...child.children])
+      .find((child) => child.id === "m1d-browser-takeover");
+    return { statusBar, share, takeOver };
   };
 
-  assert.equal(renderState()?.attributes.get("aria-pressed"), "false");
+  assert.equal(renderState().share?.label, "Share");
+  assert.equal(renderState().share?.attributes.get("aria-pressed"), "false");
+  renderState().share?.action?.();
+  assert.doesNotMatch(renderState().statusBar?.className ?? "", /is-agent-driving/);
   context.m1dBrowserAgentState.sharing = true;
-  assert.equal(renderState()?.attributes.get("aria-pressed"), "true");
+  context.m1dBrowserAgentState.action = {
+    label: "Discovering icons 1,064 of 1,466",
+  };
+  assert.equal(renderState().share?.label, "Shared");
+  assert.equal(renderState().share?.attributes.get("aria-pressed"), "true");
+  assert.equal(renderState().takeOver?.label, "Take over");
+  assert.match(renderState().statusBar?.className ?? "", /is-agent-driving/);
+  const progress = renderState().statusBar?.children
+    .flatMap((child) => child.children)
+    .find((child) => child.attributes.get("role") === "progressbar");
+  assert.equal(progress?.attributes.get("aria-valuenow"), "1064");
+  assert.equal(progress?.attributes.get("aria-valuemax"), "1466");
   context.packScreen = true;
   context.packOwner = null;
   context.packIntakeState = null;
   const packShare = renderState();
-  assert.equal(packShare?.attributes.get("aria-pressed"), "false");
-  assert.equal(packShare?.disabled, true);
-  assert.equal(packShare?.label, "Share page with agent");
-  assert.equal(packShare?.classList.contains("is-shared"), false);
+  assert.equal(packShare.share?.disabled, true);
+  assert.equal(packShare.share?.label, "Share");
   context.packOwner = { workspaceId: "pack-1", revision: 4, ownerGeneration: 7 };
   const eligiblePackShare = renderState();
-  assert.equal(eligiblePackShare?.attributes.get("aria-pressed"), "true");
-  assert.equal(eligiblePackShare?.disabled, false);
-  assert.equal(eligiblePackShare?.label, "Stop sharing");
+  assert.equal(eligiblePackShare.share?.disabled, false);
+  assert.equal(eligiblePackShare.share?.label, "Shared");
 });

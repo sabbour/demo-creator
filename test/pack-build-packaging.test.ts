@@ -29,6 +29,22 @@ test("packaged Pack builds include the esbuild service and platform binaries", (
   const buildScript = readFileSync("scripts/build.mjs", "utf8");
   assert.match(buildScript, /cp\("src\/main\/pack-build-worker-package\.json", resolve\(output, "main", "package\.json"\)\)/);
   assert.match(buildScript, /"dist\/main\/package\.json"/);
+  for (const entryPoint of [
+    "src/main/index.ts",
+    "src/main/app.ts",
+    "src/preload/index.ts",
+    "src/main/pack-build-worker-entry.ts",
+    "src/preload/pack-preview.ts",
+    "src/main/pack-preview-bootstrap.ts",
+    "src/renderer/index.ts",
+  ]) {
+    const entry = buildScript.match(new RegExp(
+      `entryPoints: \\["${entryPoint.replaceAll("/", "\\/")}"\\],[\\s\\S]*?outfile: "[^"]+"`,
+      "u",
+    ))?.[0];
+    assert.ok(entry, `${entryPoint} has a build declaration`);
+    assert.match(entry, /define: \{ "process\.env\.NODE_ENV": "\\"production\\"" \}/u);
+  }
   for (const packageName of ["react", "react-dom", "scheduler"]) {
     assert.ok(manifest.build.asarUnpack.includes(`node_modules/${packageName}/**/*`));
   }

@@ -666,6 +666,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
         },
         generation,
         signal: controller.signal,
+        timeoutMs: 0,
       });
       onStatus?.("running");
       if (controller.signal.aborted) {
@@ -1546,7 +1547,7 @@ function validateIconBuildInput(
     assetId: z.string().min(1).max(128),
     original: z.instanceof(Uint8Array),
     license: z.instanceof(Uint8Array).nullable(),
-  })).max(2048).parse(assetsValue);
+  })).max(packLimitsIconCollectionV2.assets).parse(assetsValue);
   let bytes = 0;
   for (const asset of assets) {
     bytes += asset.original.byteLength + (asset.license?.byteLength ?? 0);
@@ -1573,7 +1574,7 @@ function validateIconBuildOutcome(
   if (!value || typeof value !== "object") throw new Error("The icon Pack worker result is invalid.");
   const draft = value as PackIconCollectionDraftPackageV2;
   if (!draft.manifest || typeof draft.manifestYaml !== "string" ||
-      !Array.isArray(draft.files) || draft.files.length > 8192) {
+      !Array.isArray(draft.files) || draft.files.length > packLimitsIconCollectionV2.files) {
     throw new Error("The icon Pack worker returned an invalid package.");
   }
   let bytes = 0;

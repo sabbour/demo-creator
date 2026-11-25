@@ -1380,6 +1380,7 @@
   width: 100%;
   max-width: none;
   margin: 0;
+  flex: 1 1 auto;
 }
 
 .pack-sheet-header {
@@ -1585,6 +1586,16 @@
   padding: var(--size120) 0;
 }
 
+.pack-contact-sheet-grid.is-virtualized {
+  overflow: hidden;
+  align-content: start;
+}
+
+.pack-virtual-spacer {
+  width: 100%;
+  pointer-events: none;
+}
+
 .pack-contact-sheet .pack-icon-tile {
   position: relative;
   display: grid;
@@ -1657,16 +1668,9 @@
   justify-items: center;
   gap: var(--size20);
   color: var(--colorNeutralForeground3);
-  font-size: 9px;
+  font-size: var(--fontSizeCaption);
   line-height: 12px;
   text-align: center;
-}
-
-.pack-icon-thumbnail-fallback > span:last-child {
-  width: 44px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .pack-icon-name {
@@ -1855,7 +1859,8 @@
   }
 
   .pack-sheet-header {
-    position: static;
+    position: relative;
+    min-height: 0;
     flex-direction: column;
     align-items: stretch;
     gap: var(--size80);
@@ -1867,7 +1872,12 @@
   }
 
   .pack-sheet-header-actions {
+    width: 100%;
     justify-content: flex-start;
+  }
+
+  .pack-sheet-overflow {
+    margin-left: auto;
   }
 
   .pack-sheet-filter-bar {
@@ -1875,11 +1885,13 @@
   }
 
   .pack-contact-sheet h2.pack-icon-category-heading {
+    position: sticky;
     top: 0;
     min-height: 40px;
     height: auto;
     padding-top: var(--size80);
     padding-bottom: var(--size80);
+    box-shadow: 0 var(--size40) 0 var(--colorNeutralBackground1);
   }
 
   .pack-contact-sheet-grid {

@@ -167,6 +167,7 @@ interface NativeWebView {
   goForward?(): boolean;
   reloadReference?(): boolean;
   setBounds(x: number, y: number, width: number, height: number): boolean;
+  setZoomFactor?(zoomFactor: number): boolean;
   setVisible(visible: boolean): boolean;
   setManualInput(enabled: boolean): boolean;
   focus(): boolean;
@@ -312,6 +313,7 @@ interface BrowserSession {
   lastLayoutSequence: number;
   lastLayout: ReferenceBrowserLayout | null;
   bounds: PhysicalBounds;
+  captureBounds: PhysicalBounds;
   scaleFactor: number | null;
   visible: boolean;
   controlState: "agent" | "taking-over" | "manual" | "returning" | "stopped";
@@ -810,6 +812,7 @@ export class ReferenceBrowserController {
       lastLayoutSequence: 0,
       lastLayout: null,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
+      captureBounds: { x: 0, y: 0, width: 0, height: 0 },
       scaleFactor: null,
       visible: false,
       controlState: "manual",
@@ -2399,6 +2402,7 @@ export class ReferenceBrowserController {
     const bounds = toPhysicalBounds(layout, contentWidth, contentHeight,
       scaleFactor);
     const host = requireHost(session);
+    const zoom = layout.zoom ?? 1;
     if (host.state().popupStatus === "initializing") {
       if (bounds.width < 1 || bounds.height < 1 || session.overlayLatchHeld || session.overlayHidden) {
         try {
@@ -2415,9 +2419,23 @@ export class ReferenceBrowserController {
           await this.closeSession(session, "operation-failed");
           throw new Error("The native browser layout failed.");
         }
+        if (host.setZoomFactor && !host.setZoomFactor(zoom)) {
+          await this.closeSession(session, "operation-failed");
+          throw new Error("The native browser scale failed.");
+        }
         session.lastLayoutSequence = layout.sequence;
         session.lastLayout = { ...layout };
         session.bounds = bounds;
+        session.captureBounds = {
+          x: 0,
+          y: 0,
+          width: layout.zoom === undefined
+            ? bounds.width
+            : Math.max(0, Math.round(bounds.width / zoom / scaleFactor)),
+          height: layout.zoom === undefined
+            ? bounds.height
+            : Math.max(0, Math.round(bounds.height / zoom / scaleFactor)),
+        };
         session.scaleFactor = scaleFactor;
         return;
       }
@@ -2438,6 +2456,10 @@ export class ReferenceBrowserController {
       if (host.setVisible(false)) session.visible = false;
       void this.closeSession(session, "operation-failed");
       throw new Error("The native browser layout failed.");
+    }
+    if (host.setZoomFactor && !host.setZoomFactor(zoom)) {
+      await this.closeSession(session, "operation-failed");
+      throw new Error("The native browser scale failed.");
     }
     if (shouldShow && isUnloaded()) shouldShow = false;
     if (shouldShow && session.controlState === "manual" &&
@@ -2465,6 +2487,16 @@ export class ReferenceBrowserController {
     session.lastLayoutSequence = layout.sequence;
     session.lastLayout = { ...layout };
     session.bounds = bounds;
+    session.captureBounds = {
+      x: 0,
+      y: 0,
+      width: layout.zoom === undefined
+        ? bounds.width
+        : Math.max(0, Math.round(bounds.width / zoom / scaleFactor)),
+      height: layout.zoom === undefined
+        ? bounds.height
+        : Math.max(0, Math.round(bounds.height / zoom / scaleFactor)),
+    };
     session.scaleFactor = scaleFactor;
     session.visible = shouldShow;
     if (shouldShow && session.driverPausedForOverlay && session.driver &&
@@ -2666,12 +2698,15 @@ export class ReferenceBrowserController {
       }
       const dimensions = readPngDimensions(png);
       let outputPng = png;
-      if (dimensions.width !== session.bounds.width || dimensions.height !== session.bounds.height) {
+      if (dimensions.width !== session.captureBounds.width ||
+          dimensions.height !== session.captureBounds.height) {
         const scaleFactor = session.scaleFactor;
-        if (!canCropQuantizationExcess(dimensions, session.bounds, scaleFactor, allowSingleAxisExcess)) {
+        if (!canCropQuantizationExcess(
+          dimensions, session.captureBounds, scaleFactor, allowSingleAxisExcess
+        )) {
           host.reportCaptureViewportMismatch(
-            session.bounds.width,
-            session.bounds.height,
+            session.captureBounds.width,
+            session.captureBounds.height,
             dimensions.width,
             dimensions.height,
             scaleFactor
@@ -2681,7 +2716,7 @@ export class ReferenceBrowserController {
         normalizedBytes = cropPngToViewport(
           png,
           dimensions,
-          session.bounds,
+          session.captureBounds,
           this.options.createCaptureImage ?? createNativeCaptureImage
         );
         outputPng = normalizedBytes;
@@ -2691,11 +2726,11 @@ export class ReferenceBrowserController {
         throw new Error("The browser capture exceeds the 8 MiB limit.");
       }
       const finalDimensions = outputPng === png ? dimensions : readPngDimensions(outputPng);
-      if (finalDimensions.width !== session.bounds.width ||
-          finalDimensions.height !== session.bounds.height) {
+      if (finalDimensions.width !== session.captureBounds.width ||
+          finalDimensions.height !== session.captureBounds.height) {
         host.reportCaptureViewportMismatch(
-          session.bounds.width,
-          session.bounds.height,
+          session.captureBounds.width,
+          session.captureBounds.height,
           finalDimensions.width,
           finalDimensions.height,
           session.scaleFactor
@@ -2912,18 +2947,21 @@ export class ReferenceBrowserController {
         throw new Error("The current browser viewport is invalid.");
       }
       const dimensions = readPngDimensions(observation);
-      if ((dimensions.width !== session.bounds.width || dimensions.height !== session.bounds.height) &&
-          canCropQuantizationExcess(dimensions, session.bounds, session.scaleFactor, true)) {
+      if ((dimensions.width !== session.captureBounds.width ||
+           dimensions.height !== session.captureBounds.height) &&
+          canCropQuantizationExcess(
+            dimensions, session.captureBounds, session.scaleFactor, true
+          )) {
         const raw = observation;
         observation = cropPngToViewport(
           raw,
           dimensions,
-          session.bounds,
+          session.captureBounds,
           this.options.createCaptureImage ?? createNativeCaptureImage
         );
         if (observation.buffer !== raw.buffer) raw.fill(0);
       }
-      if (!matchesPngViewport(observation, session.bounds)) {
+      if (!matchesPngViewport(observation, session.captureBounds)) {
         throw new Error("The current browser viewport is invalid.");
       }
       this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
@@ -4259,7 +4297,7 @@ function pathsOverlap(left: string, right: string): boolean {
 }
 
 function validateLayout(layout: ReferenceBrowserLayout): void {
-  const values = [layout.x, layout.y, layout.width, layout.height];
+  const values = [layout.x, layout.y, layout.width, layout.height, layout.zoom ?? 1];
   if (!values.every(Number.isFinite) ||
       Math.abs(layout.x) > 32_768 ||
       Math.abs(layout.y) > 32_768 ||
@@ -4267,6 +4305,7 @@ function validateLayout(layout: ReferenceBrowserLayout): void {
       layout.height < 0 ||
       layout.width > 32_768 ||
       layout.height > 32_768 ||
+      (layout.zoom !== undefined && (layout.zoom <= 0 || layout.zoom > 1)) ||
       !Number.isSafeInteger(layout.sequence) ||
       layout.sequence < 1 ||
       !Number.isSafeInteger(layout.overlayEpoch) ||

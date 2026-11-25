@@ -640,9 +640,10 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     id = "";
     attributes = new Map<string, string>();
     append(...children: Element[]) { this.children.push(...children); }
+    prepend(...children: Element[]) { this.children.unshift(...children); }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     addEventListener() {}
-    querySelector(selector: string) { return selector === "#m1d-browser-overflow-menu" ? null : null; }
+    querySelector(_selector: string): Element | null { return null; }
   }
   const button = (_label: string, _action: () => unknown, options: { disabled?: boolean } = {}) => {
     const item = new Element();
@@ -685,6 +686,11 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     closeM1dPopup: async () => {},
     closeM1dReferenceBrowser: async () => {},
     fluentIcon: () => new Element(),
+    browserViewportPresets: [
+      { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
+    ],
+    runM1dBrowserOperation: async () => {},
+    layoutM1dReferenceBrowser: async () => {},
     HTMLElement: Element,
     HTMLButtonElement: Element,
     m1dReferenceBrowserState: browserState,
@@ -697,7 +703,9 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     (panel: Element, toolbar: Element, state: typeof browserState) => void;
   append(panel, toolbar, browserState);
 
-  assert.equal(buttons.get("m1d-browser-share")?.disabled, false);
+  const share = buttons.get("m1d-browser-share");
+  assert.equal(share?.disabled, false);
+  assert.equal(share?.attributes.get("aria-pressed"), "false");
   assert.doesNotMatch(panel.textContent, /not available in Pack mode/u);
 });
 
@@ -970,6 +978,29 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
   assert.equal(chatHistory.children[0]?.className, "chat-message chat-message-user");
   assert.equal(chatHistory.children[1], approval);
   assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
+});
+
+test("Pack origin approval focuses its Allow for this Pack button", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "focusInlineBrowserOriginApproval");
+  assert.ok(declaration);
+  const functionCode = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const card = new FakeElement();
+  const allow = new FakeElement("Allow for this Pack");
+  let scrolled = false;
+  const target = Object.assign(card, {
+    scrollIntoView() { scrolled = true; },
+    querySelector(selector: string) {
+      return selector === "[data-origin-approval-allow]" ? allow : null;
+    },
+  });
+  const focus = runInNewContext(`${functionCode}; focusInlineBrowserOriginApproval`, {}) as
+    (card: unknown) => void;
+  focus(target);
+  assert.equal(scrolled, true);
+  assert.equal(FakeElement.activeElement, allow);
 });
 
 test("Pack Chat replaces a detached activity root after an asynchronous teardown", async () => {

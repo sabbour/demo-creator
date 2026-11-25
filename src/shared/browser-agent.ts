@@ -26,6 +26,7 @@ export interface BrowserAgentState {
     tabId: string;
     address: string;
     active: boolean;
+    agentOpened: boolean;
   }>;
 }
 

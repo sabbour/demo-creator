@@ -1165,7 +1165,7 @@ test("icon workspace runner forwards only increasing declared progress milestone
           "console.log('{\"completed\":99,\"total\":100}');",
           "writeSync(fd, 'not-json\\n');",
           "writeSync(fd, JSON.stringify({ completed: 0, total: 3 }) + '\\n');",
-          "writeSync(fd, JSON.stringify({ completed: 1, total: 2049 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 1, total: 10001 }) + '\\n');",
           "writeSync(fd, JSON.stringify({ completed: 1, total: 3 }) + '\\n');",
           "writeSync(fd, JSON.stringify({ completed: 1, total: 3 }) + '\\n');",
           "writeSync(fd, JSON.stringify({ completed: 2, total: 4 }) + '\\n');",

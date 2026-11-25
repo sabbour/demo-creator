@@ -5,6 +5,7 @@ export const packCreatorIpcChannels = {
   command: "pack-creator:command",
   close: "pack-creator:close",
   listWorkspaces: "pack-creator:list-workspaces",
+  deletePack: "pack-creator:delete-pack",
   listAcceptedPacks: "pack-creator:list-accepted-packs",
   loadAcceptedPack: "pack-creator:load-accepted-pack",
   saveBrief: "pack-creator:save-brief",

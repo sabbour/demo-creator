@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -84,6 +84,8 @@ export interface PackStoreFileSystem {
   writeFile(path: string, data: Uint8Array, options: { flag: "wx"; mode?: number }): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
   unlink(path: string): Promise<void>;
+  rm?(path: string, options: { recursive: true; force: true }): Promise<void>;
+  realpath?(path: string): Promise<string>;
 }
 
 const nodeFileSystem: PackStoreFileSystem = {
@@ -94,6 +96,8 @@ const nodeFileSystem: PackStoreFileSystem = {
   writeFile: (file, bytes, options) => writeFile(file, bytes, options),
   rename: (from, to) => rename(from, to),
   unlink: (file) => unlink(file),
+  rm: (file, options) => rm(file, options),
+  realpath: (file) => realpath(file),
 };
 
 const storedEvidenceSchema = z.strictObject({
@@ -233,6 +237,13 @@ export class PackStore {
     if (!state) return;
     if (state.revision !== expectedRevision) throw new Error("The saved Pack intake changed before it could be removed.");
     await this.fileSystem.unlink(path.join(this.intakeDirectory(intakeId), "intake.json"));
+  }
+
+  async delete(id: string): Promise<boolean> {
+    packIdSchema.parse(id);
+    const workspace = await this.removeDirectoryInside(this.workspaceRoot, this.workspaceDirectory(id));
+    const intake = await this.removeDirectoryInside(this.intakeRoot, this.intakeDirectory(id));
+    return workspace || intake;
   }
 
   async loadWorkspace(workspaceId: string): Promise<PackStoredWorkspaceV1 | null> {
@@ -900,6 +911,32 @@ export class PackStore {
     packIdSchema.parse(workspaceId);
     const key = this.sha256(new TextEncoder().encode(workspaceId));
     return path.join(this.workspaceRoot, key);
+  }
+
+  private async removeDirectoryInside(root: string, target: string): Promise<boolean> {
+    const relative = path.relative(path.resolve(root), path.resolve(target));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("The Pack deletion path is outside its storage root.");
+    }
+    let info: Awaited<ReturnType<PackStoreFileSystem["lstat"]>>;
+    try {
+      info = await this.fileSystem.lstat(target);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error("The Pack deletion target is not a regular directory.");
+    }
+    const canonicalRoot = await (this.fileSystem.realpath ?? realpath)(root);
+    const canonicalTarget = await (this.fileSystem.realpath ?? realpath)(target);
+    const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
+    if (!canonicalRelative || canonicalRelative === ".." ||
+        canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
+      throw new Error("The Pack deletion path escapes its storage root.");
+    }
+    await (this.fileSystem.rm ?? rm)(target, { recursive: true, force: true });
+    return true;
   }
 
   inventoryDirectory(intakeOrWorkspaceId: string, kind: "intake" | "workspace"): string {

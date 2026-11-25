@@ -142,6 +142,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "browser_switch_tab",
       "browser_close_tab",
       "browser_snapshot",
+      "browser_screenshot",
       "browser_icon_candidates",
       "browser_discover_icon_inventory",
       "pack_inventory_status",
@@ -205,7 +206,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-shared-browser",
     ]);
-    assert.equal(packIcons.tools.length, 24);
+    assert.equal(packIcons.tools.length, 25);
     assert.deepEqual(packIcons.tools.map((tool) => tool.name).slice(-5), [
       "pack_workspace_list",
       "pack_workspace_read",
@@ -223,6 +224,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     );
     assert.match(iconSkill, /kind: "svg"/u);
     assert.match(iconSkill, /browser_discover_icon_inventory` once/u);
+    assert.match(iconSkill, /browser_screenshot` once/u);
     assert.match(iconSkill, /pack_download_icons.*exactly once/u);
     assert.match(iconSkill, /download_queued/u);
     assert.doesNotMatch(iconSkill, /acquire-browser-assets/u);
@@ -235,6 +237,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       browserTools: allBrowserTools,
     });
     assert.equal(packCandidate.enableSkills, true);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_screenshot"), false);
     assert.deepEqual(packCandidate.skillNames, [
       "pack-canvas-protocol",
       "pack-icon-target",
@@ -251,6 +254,21 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_workspace_write",
       "pack_build",
     ]);
+    assert.ok(packComponents.tools.some((tool) => tool.name === "browser_screenshot"));
+
+    for (const taskName of [
+      "pack-intake",
+      "pack-icons-chat",
+      "pack-components-chat",
+    ] as const) {
+      assert.ok(
+        assembleAgentTaskRuntime(taskName, {
+          agentRuntimeDirectory: runtimeDir,
+          browserTools: allBrowserTools,
+        }).tools.some((tool) => tool.name === "browser_screenshot"),
+        `${taskName} exposes browser_screenshot`,
+      );
+    }
     assert.ok(packComponents.tools.some((tool) => tool.name === "pack_capture_evidence"));
   } finally {
     await dir.cleanup();

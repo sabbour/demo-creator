@@ -654,7 +654,7 @@ export interface PackCreatorWorkspaceOptions {
   workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace"> &
     Partial<Pick<MxcPackBuildWorkerService, "operateIconWorkspace" | "runIconWorkspace">>;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
-  library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load">;
+  library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load" | "delete">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   adoptBrowserIntake?(
@@ -677,6 +677,8 @@ export interface PackCreatorWorkspaceOptions {
   ): void;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
+  forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
+  countPackProjectUses?(packId: string): number;
 }
 
 export class PackCreatorWorkspaceService {
@@ -991,7 +993,17 @@ export class PackCreatorWorkspaceService {
       ...state,
       revision: state.revision + 1,
       draft: pending.preserveDraft ? state.draft : "",
-      messages: [...state.messages, userMessage].slice(-200),
+      messages: [
+        ...state.messages.map((message) => message.choice?.status === "pending"
+          ? { ...message, choice: { ...message.choice, status: "superseded" as const } }
+          : message),
+        userMessage,
+      ].slice(-200),
+      ...(state.changeSets ? {
+        changeSets: state.changeSets.map((changeSet) => changeSet.status === "proposed"
+          ? { ...changeSet, status: "superseded" as const }
+          : changeSet),
+      } : {}),
     });
     this.setPackIntake(window, sending);
     active.stateRevision = sending.revision;
@@ -2299,7 +2311,7 @@ export class PackCreatorWorkspaceService {
       ? [
           makeTool(
             "pack_workspace_run",
-            "Run a task-authored .js, .mjs, or .cjs entrypoint inside the isolated MXC scratch workspace and return bounded outputs from out/. Long-running scripts can report progress milestones by writing newline-delimited JSON {\"completed\":N,\"total\":M} (1 <= N <= M <= 2048, constant M, increasing N) to fd Number(process.env.PACK_TASK_PROGRESS_FD).",
+            "Run a task-authored .js, .mjs, or .cjs entrypoint inside the isolated MXC scratch workspace and return bounded outputs from out/. Long-running scripts can report progress milestones by writing newline-delimited JSON {\"completed\":N,\"total\":M} (1 <= N <= M <= 10000, constant M, increasing N) to fd Number(process.env.PACK_TASK_PROGRESS_FD).",
             { entrypoint: { type: "string" } },
             ["entrypoint"],
             async (raw, signal, toolCallId) => {
@@ -2468,7 +2480,7 @@ export class PackCreatorWorkspaceService {
       ),
       makeTool(
         "pack_download_icons",
-        "Acquire the discovered icon inventory after the Pack site approval and build the Pack.",
+        "Acquire the whole discovered icon inventory, up to 10,000 icons, in one call after the Pack site approval, then build the Pack.",
         { inventoryHash: { type: "string" } },
         [],
         async (raw, signal) => {
@@ -3141,9 +3153,35 @@ export class PackCreatorWorkspaceService {
     return [...workspaces, ...intakes];
   }
 
-  listAcceptedPacks(): Promise<PackLibraryRecordV1[]> {
+  async listAcceptedPacks(): Promise<Array<PackLibraryRecordV1 & { usedByProjectCount?: number }>> {
     if (!this.options.library) throw new Error("The accepted Pack library is unavailable.");
-    return this.options.library.listRecords();
+    const records = await this.options.library.listRecords();
+    return records.map((record) => ({
+      ...record,
+      usedByProjectCount: this.options.countPackProjectUses?.(record.packId) ?? 0,
+    }));
+  }
+
+  async deletePack(window: ReferenceBrowserWindow, idValue: unknown): Promise<boolean> {
+    const id = packIdSchema.parse(idValue);
+    const componentOpen = this.workspacesById.get(id);
+    if (componentOpen) this.close(componentOpen.window);
+    const active = this.activePackChatRequests.get(window);
+    if (active?.review.binding.workspaceId === id) active.controller.abort();
+    const iconCollections = this.options.getIconCollections?.();
+    const [componentDeleted, iconDeleted, libraryDeleted] = await Promise.all([
+      this.options.store.delete(id),
+      iconCollections?.delete(window, id) ?? Promise.resolve(false),
+      this.options.library?.delete(id) ?? Promise.resolve(0),
+    ]);
+    await Promise.all([
+      this.options.forgetPackSiteApprovals?.(`pack:${id}`),
+      this.options.forgetPackSiteApprovals?.(`intake:${id}`),
+    ]);
+    if (this.options.browserOwners.getBinding(window)?.workspaceId === id) {
+      this.options.browserOwners.clear(window);
+    }
+    return componentDeleted || iconDeleted || libraryDeleted > 0;
   }
 
   async loadAcceptedPack(packId: string, version: string): Promise<AcceptedPackBrowserItemV1 | null> {
@@ -3883,14 +3921,22 @@ export class PackCreatorWorkspaceService {
       await this.mutatePackChat(window, review.binding.workspaceId, (current) => ({
         ...current,
         draft: pending.preserveDraft ? current.draft : "",
-        messages: [...current.messages, {
-          messageId: `message-${randomUUID()}`,
-          requestId: review.reviewId,
-          role: "user" as const,
-          text: review.message,
-          status: "sending" as const,
-          createdAt: new Date().toISOString(),
-        }].slice(-200),
+        messages: [
+          ...current.messages.map((message) => message.choice?.status === "pending"
+            ? { ...message, choice: { ...message.choice, status: "superseded" as const } }
+            : message),
+          {
+            messageId: `message-${randomUUID()}`,
+            requestId: review.reviewId,
+            role: "user" as const,
+            text: review.message,
+            status: "sending" as const,
+            createdAt: new Date().toISOString(),
+          },
+        ].slice(-200),
+        changeSets: current.changeSets.map((changeSet) => changeSet.status === "proposed"
+          ? { ...changeSet, status: "superseded" as const }
+          : changeSet),
       }));
     } catch (error) {
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);

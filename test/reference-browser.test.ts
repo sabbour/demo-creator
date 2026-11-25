@@ -88,6 +88,7 @@ class FakeHost {
   failHide = false;
   focusReleases = 0;
   bounds = { x: 0, y: 0, width: 0, height: 0 };
+  zoomFactor = 1;
   closed = false;
   processExited = true;
   debugListenerStatus: "owned" | "absent" | "foreign" | "unknown" = "owned";
@@ -259,6 +260,12 @@ class FakeHost {
   setBounds(x: number, y: number, width: number, height: number) {
     this.recordNativeCall("setBounds");
     this.bounds = { x, y, width, height };
+    return true;
+  }
+
+  setZoomFactor(value: number) {
+    this.recordNativeCall(`setZoomFactor(${value})`);
+    this.zoomFactor = value;
     return true;
   }
 
@@ -4556,6 +4563,23 @@ test("dispose waits for an in-flight close before returning", async () => {
   assert.equal(result.removedProfiles.length, 1);
 });
 
+test("browser layout passes display zoom to the native host", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 10,
+    y: 20,
+    width: 73.6111111111,
+    height: 46.0069444444,
+    zoom: 0.7361111111,
+    sequence: 1,
+    overlayEpoch: 0,
+  });
+  assert.equal(host.zoomFactor, 0.7361111111);
+  assert.deepEqual(host.bounds, { x: 15, y: 30, width: 111, height: 70 });
+  await controller.close(window, browserId);
+});
+
 test("failed navigation hides the latest layout and restores it only after recovery", async () => {
   const { controller, host } = makeController();
   const { browserId, window } = await openBrowser(controller);
@@ -5277,13 +5301,14 @@ test("native process waits retain the original process object across exit and re
   assert.match(handle, /if \(handle_\) CloseHandle\(handle_\)/);
 });
 
-test("native capture clears the source stream before releasing it", async () => {
+test("native capture uses the page screenshot protocol at the CSS viewport", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const capture = source.slice(source.indexOf("Napi::Value CaptureLocal"),
     source.indexOf("Napi::Value ReportCaptureViewportMismatch"));
-  assert.match(capture, /if \(!bytes \|\| !IsPng[\s\S]*?SecureZeroMemory\(bytes, length\);[\s\S]*?GlobalUnlock\(memory\);/);
-  assert.match(capture, /std::vector<uint8_t> resultBytes\(bytes, bytes \+ length\);[\s\S]*?SecureZeroMemory\(bytes, length\);[\s\S]*?GlobalUnlock\(memory\);/);
-  assert.match(source, /~CaptureCompletionWorker\(\)[\s\S]*?SecureZeroMemory\(bytes_\.data\(\), bytes_\.size\(\)\)/);
+  assert.match(capture, /Page\.captureScreenshot/);
+  assert.match(capture, /captureBeyondViewport.*false/);
+  assert.match(capture, /ReadJsonStringField\(json, "data"/);
+  assert.match(capture, /DecodeBase64\(\*encoded, kMaxCaptureBytes\)/);
 });
 
 test("native input-gate diagnostics report finite reasons without identifiers", async () => {

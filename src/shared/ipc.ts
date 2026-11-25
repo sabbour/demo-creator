@@ -215,7 +215,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   sendPackCreatorCommand(command: import("./pack-creator.js").PackCreatorCommandV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   closePackWorkspace(owner: import("./pack-workspace-ipc.js").PackWorkspaceOwner): Promise<boolean>;
   listPackWorkspaces(): Promise<import("./pack-creator-api.js").PackWorkspaceListItemV1[]>;
-  listAcceptedPacks(): Promise<import("./packs.js").PackLibraryRecordV1[]>;
+  deletePack(id: string): Promise<boolean>;
+  listAcceptedPacks(): Promise<Array<import("./packs.js").PackLibraryRecordV1 & { usedByProjectCount?: number }>>;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
   savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
   savePackCandidate(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;

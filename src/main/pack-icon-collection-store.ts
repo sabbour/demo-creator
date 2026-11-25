@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -376,6 +376,34 @@ export class PackIconCollectionStore {
 
   inventoryDirectory(workspaceId: string): string {
     return path.join(this.workspaceDirectory(workspaceId), "inventory");
+  }
+
+  async delete(workspaceId: string): Promise<boolean> {
+    packIdSchema.parse(workspaceId);
+    const target = this.workspaceDirectory(workspaceId);
+    const relative = path.relative(this.root, target);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("The icon Pack deletion path is outside its storage root.");
+    }
+    let info;
+    try {
+      info = await lstat(target);
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error("The icon Pack deletion target is not a regular directory.");
+    }
+    const canonicalRoot = await realpath(this.root);
+    const canonicalTarget = await realpath(target);
+    const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
+    if (!canonicalRelative || canonicalRelative === ".." ||
+        canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
+      throw new Error("The icon Pack deletion path escapes its storage root.");
+    }
+    await rm(target, { recursive: true, force: true });
+    return true;
   }
 
   private async ensureDirectory(directory: string): Promise<void> {

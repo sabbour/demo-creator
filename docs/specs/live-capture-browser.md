@@ -76,6 +76,11 @@ tab's close control closes the browser. This direction changes placement,
 toolbar, and address entry. The existing capture, sharing, and owner rules
 still apply.
 
+**Reusable Browser — Proposed.** [CAP-27](#cap-27-reusable-browser-session-and-canvas--proposed)
+defines one engine and canvas for Packs, Projects, and future Demo Creator
+features. [ADR 0027](../architecture/decisions/0027-reusable-browser-session-and-canvas.md)
+records the proposed architecture.
+
 **Approval record:** The parent Coordinator reports that Ahmed Sabbour chose
 **Approve the revised M1d plan (Recommended)** on **2026-11-08**. The approved
 full diff SHA-256 is
@@ -872,6 +877,10 @@ profile, page observation, or conversation to another owner.
 
 #### Compact icon toolbar
 
+[CAP-27](#cap-27-reusable-browser-session-and-canvas--proposed) carries the
+2026-11-25 visual direction for the toolbar and handoff controls. Keep the
+address, keyboard, menu, and popup behavior below.
+
 Use one compact toolbar row. Put Back, Forward, and Reload at the left. Put
 the address field after them, then the sharing toggle and the **More** button.
 Keep the address field usable on narrow canvases. Keep less common actions in
@@ -922,6 +931,10 @@ Escape closes the **More** menu and returns focus to its trigger. Native
 focus transfers require acknowledgement.
 
 #### Sharing and control feedback
+
+[CAP-27](#cap-27-reusable-browser-session-and-canvas--proposed) moves control
+feedback to the bottom status bar. Keep the acknowledgement and revocation
+rules below.
 
 When sharing is off, show only the sharing icon. After main grants access,
 show the icon in a green-tinted pill with the label **Shared**. Give the
@@ -977,6 +990,43 @@ Open the dialog only when the author activates the information icon.
 Use the normal overlay and focus guard.
 The dialog adds no confirmation button or per-action approval.
 Do not expose the port number or a raw CDP connection action in the toolbar.
+
+### CAP-27: Reusable Browser session and canvas — Proposed
+
+1. **Reuse the Browser.** Pack intake, Icon and Component Pack workspaces, and
+   Projects mount the same `BrowserCanvas` and use the same main-process
+   `BrowserSession` API. A future feature reuses both by providing an owner
+   adapter and choosing tools for its tasks. The adapter supplies the live
+   owner identity and generation separately from the approval scope.
+2. **Keep one tab and control model.** Main owns tab lifetime, navigation
+   and settle, native bounds and zoom, capture, and handoff. The canvas
+   renders one typed state and emits typed actions. Same-owner view changes
+   preserve the tab and its history; leaving Browser revokes the share.
+   An owner change revokes access and completes old-owner cleanup before
+   replacement, including inactive tabs. Main rejects stale actions and
+   results after an owner, share, or page change.
+3. **Use the approved Browser layout.** The
+   [direction](../../.impeccable/surfaces/src-renderer-reference-browser-layout-ts.md)
+   and [mock](../../.impeccable/mocks/browser-c-status-bar.png) show one
+   toolbar row: Back, Forward, Reload, address field, and **More**. Enter
+   navigates. Show the tab strip when there are two or more tabs. Lay the
+   page out at the selected viewport dimensions. Center it in the available
+   space and scale it down without cropping or enlarging it above 100%.
+4. **Show who drives.** Pin the 32-pixel status bar to the bottom. Show
+   **You are browsing** and **Let the agent use this tab** during manual
+   browsing. After Main grants the share, show **Agent is using this tab**
+   on the brand tint, with **Take over** and current activity and progress
+   when available. Put the viewport menu beside the control action; show the
+   preset name, dimensions, and fit percentage. Keep the pending and error
+   states distinct from a granted share or restored manual control.
+5. **Keep task and site authority separate.** Bind the common tool set to
+   the active Browser session. Register the intersection of the owner's
+   tools and the task's tools. Main checks the live binding, share, request,
+   tab, and applicable site policy before acting and before returning an
+   observation or committing acquired assets. The Pack adapter follows
+   [Pack site and download rules](sandboxed-pack-agent-tools.md#host-tools-and-browser-approval).
+   Project Chat keeps the CAP-25 share rules. Project snapshot selection and
+   disclosure keep the CAP-23 and CAP-24 Send rules.
 
 ### Captures
 
@@ -1097,6 +1147,15 @@ CAP-23 snapshot selection and normal Send remain independent of sharing.
 An icon-only **Add page to Chat** action changes presentation, not authority
 or payload rules. Unsupported capture in a particular owner remains an
 explicit unavailable action, not an automatic fallback.
+
+### Reusable Browser boundary (CAP-27)
+
+The [ADR 0027 interfaces](../architecture/decisions/0027-reusable-browser-session-and-canvas.md#proposed-typescript-interfaces)
+define the versioned state and actions between Main and the renderer. Main
+checks the trusted window and resolves the owner. The renderer returns the
+owner stamp and active tab from the state it displayed. Feature code owns
+saved-reference lookup, approval storage, evidence consumers, and Pack
+asset import. The Browser owns the live page and its native profile lifetime.
 
 ### M1d browser isolation — MXC
 
@@ -1755,6 +1814,13 @@ The existing response timeout and candidate validation remain unchanged.
 
 ## Failure and recovery
 
+For CAP-27, a denial stops the affected action. A closed approval surface,
+ended request, or changed owner stops the action with its own outcome, not
+a saved denial. Revoke the share before restoring manual input. If agent
+open fails, restore a reused tab or close the attempted tab. Keep the
+author's draft and selected snapshot. If native cleanup is pending, show
+the retry action and wait for cleanup before opening a replacement.
+
 For CAP-26, preserve the active draft and resource or recording selection when
 browser opening, navigation, sharing, or layout fails. Show the actual error
 in the Browser tab's status area. A share failure must not appear as successful
@@ -1799,6 +1865,10 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Pack and Project use the same Browser contract (CAP-27). | Run the same open, history, tab, and handoff sequence with Pack intake, both Pack workspaces, and a Project. Assert one tab list and matching renderer state. Switch owner during startup, approval, and capture; reject late calls and results and close every old-owner tab before replacement. | Planned |
+| One canvas follows the approved layout (CAP-27). | In the packaged Windows app, open Browser in Pack and Project screens. Exercise one and two tabs, keyboard navigation, popup dismissal, narrow bounds, viewport changes, and takeover during an agent action. Assert the displayed scale matches the page fit and native page bounds stay inside the page slot. | Planned |
+| Tool availability and approvals follow their own scopes (CAP-27). | Compare Project Chat, Pack intake, Icon Pack Chat, and candidate generation tool exposure. Reopen an approved Pack and exercise a redirect, asset fetch, and denial. Keep decisions with that Pack; reject a stale grant and keep cancelled or unavailable prompts distinct from denial. | Planned |
+| Capture consumers keep distinct authority (CAP-27). | Select a Project snapshot, stop sharing, and send the selected snapshot through normal Chat. Separately request a Pack viewport screenshot through an eligible active task. Revoke access while the screenshot runs and expect no image in the model request. | Planned |
 | The Browser tab is available for all five tasks (CAP-26). | In the real app, open the Browser tab during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that each task remains available from its Workspace tab. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify Pack Chat sharing and navigation under the Pack owner. Confirm Pack generation receives no browser tools. | Planned |
 | Address entry adds the required scheme (CAP-26). | Submit `google.com` and `www.example.com/path`; verify that the browser opens them with `https://`. Submit `localhost`, `127.0.0.1`, and `[::1]` with and without ports; verify that the browser opens them with `http://`. Verify that explicit unsupported schemes and credentials remain rejected by main-process validation. | Planned |
 | One browser survives same-owner tab and view changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Change views while Browser stays active and verify the same browser ID, history, page, address draft, and share. Switch to Workspace and verify sharing is revoked before the Browser tab is hidden. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
@@ -1845,6 +1915,30 @@ The following cases belong to the wider Proposed M2 flow:
 | The capture profile never contains a token issued to the setup wizard. | Test that inspects the profile after a wizard sign-in. | Planned |
 
 ## Rollout and compatibility
+
+### Reusable Browser migration
+
+Ship each step with working Pack and Project paths and passing regression
+tests.
+
+1. **Quality — Add regression coverage to the current paths.** Use the
+   browser controller, tool, renderer, and permission suites to pin tab
+   switching, owner changes, takeover, approval persistence, and capture
+   disclosure. Keep the packaged Windows cases in the acceptance table.
+2. **Integrations — Unify the engine.** Bind the existing Pack and Project
+   owner resolvers to `BrowserSession`. Route open, tab lifecycle, native
+   layout, and handoff through it. Keep the validated IPC routes and tool
+   callers working through the session.
+3. **Integrations — Bind tools and move policy to the owners.** Serve one
+   tool catalog with task and owner selection. Use the existing Pack
+   approval store from the Pack adapter and move inventory and acquisition
+   orchestration to Pack code. Keep stored keys, decisions, and tool names.
+4. **Experience — Extract the approved `BrowserCanvas`.** Move the settled
+   renderer panel after the current UI work lands. Mount it from Pack and
+   Project with one state and action contract. Keep the native layout and
+   overlay behavior while replacing owner checks with view state.
+
+### Earlier Browser rollout
 
 CAP-26 and ADR 0020 were **Approved on 2026-11-11**. CAP-26 replaces only
 the Browser-only placement and text-control presentation. The top-bar globe

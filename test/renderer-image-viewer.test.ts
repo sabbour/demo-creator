@@ -650,6 +650,13 @@ class MockNode {
     }
   }
 
+  prepend(...items: unknown[]): void {
+    const prior = this.children;
+    this.children = [];
+    this.append(...items);
+    this.children.push(...prior);
+  }
+
   replaceChildren(...items: unknown[]): void {
     this.children = [];
     this.append(...items);

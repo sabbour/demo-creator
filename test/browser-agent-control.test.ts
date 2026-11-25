@@ -39,6 +39,7 @@ function makePage(initialUrl = "https://example.test/") {
   let keyPresses = 0;
   let scrolls = 0;
   let navigations = 0;
+  let screenshots = 0;
   let inputType: string | null = null;
   let autocomplete: string | null = null;
   let inputValue = "";
@@ -55,6 +56,10 @@ function makePage(initialUrl = "https://example.test/") {
     }),
     keyboard: { press: async () => { keyPresses += 1; } },
     mouse: { wheel: async () => { scrolls += 1; } },
+    screenshot: async () => {
+      screenshots += 1;
+      return Buffer.from("png");
+    },
     goto: async (url: string) => { navigations += 1; address = url; }
   } as unknown as Page;
   return {
@@ -71,6 +76,7 @@ function makePage(initialUrl = "https://example.test/") {
     get keyPresses() { return keyPresses; },
     get scrolls() { return scrolls; },
     get navigations() { return navigations; },
+    get screenshots() { return screenshots; },
     get inputValue() { return inputValue; }
   };
 }
@@ -127,7 +133,7 @@ test("browser tools are absent until the author shares a valid single web page",
   assert.deepEqual(control.tools(), []);
   await control.share(browserId, true);
   assert.equal(control.state().sharing, true);
-  assert.equal(control.tools().length, 14);
+  assert.equal(control.tools().length, 15);
   await control.share(browserId, false);
   assert.equal(control.state().sharing, false);
   assert.equal(browser.closeCount, 1);
@@ -269,6 +275,57 @@ test("page snapshots do not return URL paths, queries, or fragments", async () =
   const result = await getTool(control, "browser_snapshot")({}) as string;
   assert.match(result, /Address: https:\/\/example\.test/u);
   assert.doesNotMatch(result, /account|secret|access_token|private|session/u);
+});
+
+test("Pack viewport screenshots require approval and return a capped JPEG image", async () => {
+  const page = makePage("https://icons.test/library");
+  const browser = makeBrowser([page.page]);
+  const owner = {
+    kind: "pack" as const,
+    id: "pack-screenshot",
+    generation: 1,
+    packScopeKey: "intake:pack-screenshot",
+  };
+  let approved = false;
+  let encodedWidth = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async () => approved,
+    encodeViewportImage: (png, maxWidth) => {
+      assert.equal(Buffer.from(png).toString(), "png");
+      encodedWidth = maxWidth;
+      return new Uint8Array(Buffer.from("jpeg"));
+    },
+  });
+  await control.share(browserId, true);
+  page.address = "https://unapproved.test/library";
+  const screenshot = getPackTool(control, "browser_screenshot");
+  const rejected = await screenshot({}) as { resultType: string; binaryResultsForLlm?: unknown[] };
+  assert.equal(rejected.resultType, "failure");
+  assert.equal(rejected.binaryResultsForLlm, undefined);
+  assert.equal(page.screenshots, 0);
+
+  approved = true;
+  await control.approvePackOrigin(page.address, owner.packScopeKey);
+  const captured = await screenshot({}) as {
+    resultType: string;
+    binaryResultsForLlm: Array<{ type: string; mimeType: string; data: string }>;
+  };
+  assert.equal(captured.resultType, "success");
+  assert.equal(encodedWidth, 1280);
+  assert.equal(page.screenshots, 1);
+  assert.deepEqual(captured.binaryResultsForLlm.map((item) => ({
+    type: item.type,
+    mimeType: item.mimeType,
+    data: item.data,
+  })), [{
+    type: "image",
+    mimeType: "image/jpeg",
+    data: Buffer.from("jpeg").toString("base64"),
+  }]);
 });
 
 test("cancelling a lazy tab open prevents late attach and sharing", async () => {

@@ -1305,6 +1305,21 @@ summary:focus-visible {
   margin-top: var(--size80);
 }
 
+.pack-chat-origin-approval {
+  display: grid;
+  gap: var(--size80);
+  padding: var(--size120) var(--size160);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground1);
+  outline: none;
+}
+
+.pack-chat-origin-approval .chat-card-context,
+.pack-chat-origin-approval .chat-card-actions {
+  margin: 0;
+}
+
 .pack-chat-choice {
   display: grid;
   gap: var(--size80);
@@ -1351,6 +1366,16 @@ summary:focus-visible {
 .pack-chat-choice-stale {
   border-color: var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
+}
+
+.pack-chat-choice-superseded {
+  border-color: var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+  color: var(--colorNeutralForeground3);
+}
+
+.pack-chat-choice-superseded .pack-chat-choice-status {
+  font-weight: 400;
 }
 
 .a2ui-surface {
@@ -2984,10 +3009,6 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
 }
 
-.reference-browser-toolbar > .reference-browser-viewport-select {
-  flex: 0 1 180px;
-}
-
 .reference-browser-toolbar > .reference-browser-controls {
   flex: 0 0 auto;
 }
@@ -3036,35 +3057,6 @@ summary:focus-visible {
   outline: 0;
 }
 
-.reference-browser-address .reference-browser-address-go.button-primary {
-  flex: 0 0 auto;
-  min-width: 40px;
-  min-height: 28px;
-  padding: 4px 10px;
-  border-color: var(--colorNeutralStroke1);
-  color: var(--colorBrandForeground1);
-  background: var(--colorNeutralBackground1);
-  font-size: var(--fontSizeCaption);
-  box-shadow: none;
-}
-
-.reference-browser-address .reference-browser-address-go.button-primary:hover:not(:disabled) {
-  border-color: var(--colorNeutralStroke1Hover);
-  color: var(--colorBrandForeground1Hover);
-  background: var(--colorNeutralBackground1Hover);
-}
-
-.reference-browser-address .reference-browser-address-go.button-primary:active:not(:disabled) {
-  border-color: var(--colorNeutralStroke1Pressed);
-  background: var(--colorNeutralBackground1Pressed);
-}
-
-.reference-browser-address .reference-browser-address-go.button-primary:disabled {
-  border-color: var(--colorNeutralStrokeDisabled);
-  color: var(--colorNeutralForegroundDisabled);
-  background: var(--colorNeutralBackgroundDisabled);
-}
-
 .browser-agent-tabs {
   display: flex;
   min-height: 36px;
@@ -3103,14 +3095,13 @@ summary:focus-visible {
 }
 
 .reference-browser-viewport-select {
-  width: clamp(112px, 18vw, 180px);
-  max-width: 180px;
-  min-width: 112px;
-  height: 32px;
+  min-width: 164px;
+  height: 24px;
   border: 1px solid var(--colorNeutralStroke1);
   border-radius: var(--borderRadiusMedium);
   color: var(--colorNeutralForeground1);
   background: var(--colorNeutralBackground1);
+  font-size: var(--fontSizeCaption);
 }
 
 .browser-agent-context-row {
@@ -3130,23 +3121,6 @@ summary:focus-visible {
   display: none !important;
 }
 
-.browser-agent-action-indicator {
-  min-width: 0;
-  max-width: min(42%, 280px);
-  flex: 0 1 auto;
-  padding: 4px 10px;
-  overflow: hidden;
-  border-radius: 999px;
-  color: #fff;
-  background: #005fb8;
-  box-shadow: 0 3px 10px rgb(0 0 0 / 18%);
-  font-size: var(--fontSizeCaption);
-  font-weight: 600;
-  pointer-events: none;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .browser-agent-context-row .browser-agent-tabs {
   min-width: 0;
   min-height: 30px;
@@ -3158,6 +3132,84 @@ summary:focus-visible {
 
 .browser-agent-tabs:only-child {
   flex-basis: 100%;
+}
+
+.reference-browser-status-bar {
+  display: flex;
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--size80);
+  padding: 0 var(--size120);
+  border-top: 1px solid var(--colorNeutralStroke2);
+  color: var(--colorNeutralForeground2);
+  background: var(--colorNeutralBackground1);
+  font-size: var(--fontSizeCaption);
+}
+
+.reference-browser-status-bar.is-agent-driving {
+  border-top-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
+}
+
+.reference-browser-driver {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--size60);
+}
+
+.reference-browser-driver-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--colorBrandForeground1);
+}
+
+.reference-browser-driver-label {
+  flex: 0 0 auto;
+  color: var(--colorNeutralForeground1);
+  font-weight: 600;
+}
+
+.reference-browser-activity {
+  min-width: 0;
+  color: var(--colorNeutralForeground2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.reference-browser-progress {
+  width: 80px;
+  height: 2px;
+  flex: 0 1 80px;
+  overflow: hidden;
+  border-radius: var(--borderRadiusSmall);
+  background: color-mix(in srgb, var(--colorBrandBackground) 22%, transparent);
+}
+
+.reference-browser-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--colorBrandBackground);
+}
+
+.reference-browser-driver-action.button {
+  min-height: 24px;
+  flex: 0 0 auto;
+  padding: 2px var(--size40);
+  color: var(--colorBrandForeground1);
+}
+
+.reference-browser-status-divider {
+  width: 1px;
+  height: 16px;
+  flex: 0 0 1px;
+  background: var(--colorNeutralStroke2);
 }
 
 
@@ -6098,12 +6150,14 @@ svg.empty-state-icon {
   padding: 0;
 }
 
-.reference-browser-share-button.is-shared {
+.reference-browser-toolbar .reference-browser-share-button {
   width: auto;
   min-width: 0;
   padding-inline: var(--size100);
+}
+
+.reference-browser-toolbar .reference-browser-share-button.is-shared {
   border-color: var(--colorBrandStroke1);
-  border-radius: 999px;
   color: var(--colorBrandForeground1);
   background: var(--colorBrandBackground2);
 }
@@ -6125,25 +6179,21 @@ svg.empty-state-icon {
     min-height: 30px;
   }
 
-  .reference-browser-toolbar > .reference-browser-viewport-select {
-    width: 112px;
-    min-width: 112px;
-    max-width: 112px;
-  }
-
   .reference-browser-address {
     gap: var(--size40);
     padding-inline: var(--size80);
   }
 
-  .reference-browser-address .reference-browser-address-go.button-primary {
-    min-width: 34px;
-    padding-inline: var(--size60);
+  .reference-browser-status-bar {
+    gap: var(--size60);
+    padding-inline: var(--size80);
   }
 
-  .browser-agent-action-indicator {
-    max-width: 38%;
+  .reference-browser-progress {
+    width: 48px;
+    flex-basis: 48px;
   }
+
 }
 
 .reference-browser-overflow {
@@ -6767,6 +6817,16 @@ svg.empty-state-icon {
   width: min(100%, 1120px);
 }
 
+.pack-creator-host .pack-creator.pack-contact-sheet {
+  width: 100%;
+  max-width: none;
+}
+
+.pack-sheet-source-link,
+.pack-sheet-source-link > .fui-Button {
+  appearance: none;
+}
+
 .pack-creator-header {
   max-width: 880px;
 }
@@ -6813,11 +6873,58 @@ svg.empty-state-icon {
 
 .pack-library-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: var(--size120);
   padding: var(--size120) 0;
   border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+
+.pack-library-delete {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--borderRadiusMedium);
+  background: transparent;
+  color: var(--colorNeutralForeground2);
+  cursor: pointer;
+  place-items: center;
+}
+
+.pack-library-delete:hover {
+  background: var(--colorStatusDangerBackground1);
+  color: var(--colorStatusDangerForeground1);
+}
+
+.pack-library-delete-confirmation {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size120);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+}
+
+.pack-library-delete-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--size80);
+}
+
+.pack-library-delete-danger .fui-Button {
+  border-color: var(--colorStatusDangerBackground3);
+  background: var(--colorStatusDangerBackground3);
+  color: var(--colorNeutralForegroundOnBrand);
+}
+
+.pack-library-delete-danger .fui-Button:hover {
+  border-color: var(--colorStatusDangerForeground1);
+  background: var(--colorStatusDangerForeground1);
 }
 
 .pack-library-item-details {
@@ -6837,6 +6944,13 @@ svg.empty-state-icon {
 .pack-library-item > .pack-notice-warning {
   grid-column: 1 / -1;
   margin: 0;
+}
+
+@media (max-width: 720px) {
+  .pack-library-delete-confirmation {
+    align-items: flex-start;
+    flex-direction: column;
+  }
 }
 
 @media (max-width: 720px) {

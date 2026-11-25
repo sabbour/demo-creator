@@ -66,6 +66,7 @@ import {
   SaveRegular,
   SearchRegular,
   ShieldRegular,
+  SparkleRegular,
   SettingsRegular,
   ShareScreenStartRegular,
   SquareMultipleRegular,
@@ -118,6 +119,7 @@ export const fluentIcons = {
   save: SaveRegular,
   search: SearchRegular,
   share: ShareRegular,
+  sparkle: SparkleRegular,
   "share-screen": ShareScreenStartRegular,
   send: ArrowUpRegular,
   shield: ShieldRegular,
@@ -576,6 +578,21 @@ export function fluentBadge(
 
 export function fluentIcon(name: FluentIconName, className = ""): HTMLElement {
   return fluentNode(fluentIconElement(name, className));
+}
+
+const staticIconTemplates = new Map<string, Element>();
+
+// Use for glyphs that repeat in large lists. fluentIcon mounts one React root and one
+// FluentProvider for each call. 1,435 icon tiles froze the renderer for 20 seconds.
+export function fluentStaticIcon(name: FluentIconName, className = ""): Element {
+  const key = `${name} ${className}`;
+  let template = staticIconTemplates.get(key);
+  if (!template) {
+    const host = fluentIcon(name, className);
+    template = host.querySelector("svg") ?? host;
+    staticIconTemplates.set(key, template);
+  }
+  return template.cloneNode(true) as Element;
 }
 
 export function fluentIconElement(name: FluentIconName, className = ""): ReactElement {

@@ -542,6 +542,23 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
     handleId: handle.handleId,
   });
   assert.ok(preview.bytes.byteLength > 0);
+  for (let index = 0; index < 40; index += 1) {
+    const thumbnailHandle = await context.service.preview(window, {
+      binding: binding(candidate),
+      assetId: asset.assetId,
+      variant: "original",
+      displaySize: 56,
+      pixelRatio: 2,
+    });
+    assert.ok(context.service.readPreview(window, {
+      binding: binding(candidate),
+      handleId: thumbnailHandle.handleId,
+    }).bytes.byteLength > 0);
+  }
+  assert.throws(() => context.service.readPreview(window, {
+    binding: binding(candidate),
+    handleId: handle.handleId,
+  }), /expired/u);
   const accepted = await context.service.acceptLibrary(window, {
     binding: binding(candidate),
     packageContentHash: candidate.candidate!.packageContentHash!,

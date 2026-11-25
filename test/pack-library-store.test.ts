@@ -424,6 +424,27 @@ function packageHash(draft: PackDraftPackageV1): string {
   return computePackContentHash(new TextEncoder().encode(draft.manifestYaml), draft.manifest.files, sha256);
 }
 
+test("deletes an accepted Pack package and record and rejects paths outside storage", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-library-delete-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const record = await library.accept(
+    executableDraft,
+    packageHash(executableDraft),
+    "local-author",
+    "2026-01-01T00:00:00.000Z",
+  );
+  assert.equal(await library.delete(record.packId), 1);
+  assert.equal((await library.listRecords()).length, 0);
+  assert.equal(await library.load(record.packId, record.version), null);
+  await assert.rejects((library as unknown as {
+    removeInside(root: string, target: string, directory: boolean): Promise<void>;
+  }).removeInside(path.join(root, "pack-library"), path.join(root, "outside"), true),
+  /outside its root/u);
+});
+
 test("saves incomplete fidelity results without installing them", async (t) => {
   const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
   const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);

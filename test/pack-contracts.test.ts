@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import Ajv from "ajv";
 import {
   packCandidateOutputJsonSchemaV1, packCandidateOutputSchemaV1, packRuntimeProfileV1, packStaticImportsV1,
-  packRuntimePinsV1, packLimitsV1, packLibraryRecordSchemaV1, packCandidateOutputSchemaV2IconCollection,
+  packRuntimePinsV1, packLimitsV1, packLimitsIconCollectionV2, packIconAcquisitionTimeoutMs,
+  packLibraryRecordSchemaV1, packCandidateOutputSchemaV2IconCollection,
   packCandidateOutputJsonSchemaV2IconCollection,
   packManifestSchemaV2IconCollection, packAssetRefSchema,
   type PackCandidateOutputV1, type PackManifestV1, type PackLocalSchemaV1, type PackFileV1,
@@ -301,6 +302,65 @@ test("format v2 accepts code-free icon collections and rejects invalid branch da
     packSha256(JSON.stringify([2, packSha256(manifestBytes), tuples])));
   assert.equal(contentHash(manifestBytes, manifest.files, packSha256),
     packSha256(JSON.stringify([1, packSha256(manifestBytes), tuples])));
+});
+
+test("icon collections support 10,000 assets with capacity-scaled discovery and acquisition", () => {
+  const base = createPackIconCollectionManifestV2();
+  const baseFile = base.files.find((file) => file.role === "icon-original")!;
+  const baseReference = base.references[0]!;
+  const baseAsset = base.assets[0]!;
+  const scaled = {
+    ...base,
+    files: [
+      ...base.files.filter((file) => file.role !== "icon-original"),
+      ...Array.from({ length: 10_000 }, (_, index) => ({
+        ...baseFile,
+        path: `icons/original-${index}.png`,
+      })),
+    ],
+    references: Array.from({ length: 10_000 }, (_, index) => ({
+      ...baseReference,
+      evidenceId: `evidence-${index}`,
+      assetId: `icon-${index}`,
+      filePath: `icons/original-${index}.png`,
+    })),
+    assets: Array.from({ length: 10_000 }, (_, index) => ({
+      ...baseAsset,
+      assetId: `icon-${index}`,
+      evidenceId: `evidence-${index}`,
+      filePath: `icons/original-${index}.png`,
+    })),
+  };
+  const binding = computePackIconCollectionValidationBindingV2(
+    packManifestSchemaV2IconCollection.parse(scaled),
+    packSha256,
+  );
+  scaled.validation = scaled.validation.map((record) => ({
+    ...record,
+    input: { ...binding },
+    evidencePaths: record.check === "source-evidence"
+      ? Array.from({ length: 10_000 }, (_, index) => `icons/original-${index}.png`)
+      : record.evidencePaths,
+  }));
+
+  assert.equal(validatePackManifestV2IconCollection(scaled, packSha256).assets.length, 10_000);
+  assert.equal(packManifestSchemaV2IconCollection.safeParse({
+    ...scaled,
+    assets: [...scaled.assets, {
+      ...scaled.assets[0]!,
+      assetId: "icon-10000",
+      evidenceId: "evidence-10000",
+      filePath: "icons/original-10000.png",
+    }],
+  }).success, false);
+  assert.ok(
+    packLimitsIconCollectionV2.discoveryPageSize *
+      packLimitsIconCollectionV2.discoveryMaxPages >= 10_000,
+  );
+  assert.ok(
+    packIconAcquisitionTimeoutMs(10_000) > packIconAcquisitionTimeoutMs(1),
+  );
+  assert.equal(packIconAcquisitionTimeoutMs(10_000), 530_000);
 });
 
 test("SDK JSON schema derives from shared Zod fields and rejects authority claims", () => {

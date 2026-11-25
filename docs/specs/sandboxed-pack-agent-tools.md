@@ -92,6 +92,11 @@ The browser uses the host's WebView2 control for Windows SSO.
 
 ### Browser sharing indicator
 
+[CAP-27](live-capture-browser.md#cap-27-reusable-browser-session-and-canvas--proposed)
+defines the shared Browser status bar that replaces the Pack glow in the
+reusable canvas. The Pack owner adapter supplies the site policy above and
+the Pack task selects its tools from the shared catalog.
+
 Show a subtle glow on the Browser surface only while it is shared with the
 Pack agent and the agent can control it. An open, unshared Browser does not
 glow. Remove the glow when sharing ends or the Browser closes.

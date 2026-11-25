@@ -444,11 +444,15 @@ function requireLayout(value: unknown): ReferenceBrowserLayout {
   }
   const layout = value as Record<string, unknown>;
   const keys = Object.keys(layout).sort();
-  if (keys.join(",") !== "height,overlayEpoch,sequence,width,x,y" ||
+  if ((keys.join(",") !== "height,overlayEpoch,sequence,width,x,y" &&
+       keys.join(",") !== "height,overlayEpoch,sequence,width,x,y,zoom") ||
       typeof layout.x !== "number" ||
       typeof layout.y !== "number" ||
       typeof layout.width !== "number" ||
       typeof layout.height !== "number" ||
+      (layout.zoom !== undefined && typeof layout.zoom !== "number") ||
+      (layout.zoom !== undefined &&
+        (!Number.isFinite(layout.zoom) || layout.zoom <= 0 || layout.zoom > 1)) ||
       typeof layout.sequence !== "number" ||
       typeof layout.overlayEpoch !== "number" ||
       !Number.isSafeInteger(layout.sequence) ||
@@ -462,6 +466,7 @@ function requireLayout(value: unknown): ReferenceBrowserLayout {
     y: layout.y,
     width: layout.width,
     height: layout.height,
+    ...(layout.zoom === undefined ? {} : { zoom: layout.zoom }),
     sequence: layout.sequence,
     overlayEpoch: layout.overlayEpoch
   };

@@ -68,7 +68,7 @@ export const packIntakeStateSchemaV1 = z.strictObject({
     summary: z.string().trim().min(1).max(2048),
     change: packIconAcquisitionChangeSchemaV2,
     changeHash: z.string().regex(/^[a-f0-9]{64}$/u),
-    status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+    status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
   })).max(50).optional(),
 });
 export type PackIntakeStateV1 = z.infer<typeof packIntakeStateSchemaV1>;

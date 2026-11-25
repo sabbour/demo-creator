@@ -95,7 +95,7 @@ export const packChoiceCardSchemaV1 = z.strictObject({
   changeSetId: packIdSchema.optional(),
   selectedOptionId: packIdSchema.optional(),
   staleReason: packTextSchema.optional(),
-  status: z.enum(["pending", "resolving", "resolved", "stale"]),
+  status: z.enum(["pending", "resolving", "resolved", "stale", "superseded"]),
   owner: packChoiceOwnerSchemaV1,
   modelId: packIdSchema.optional(),
   target: z.strictObject({
@@ -222,7 +222,7 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
   candidate: packCandidateOutputSchemaV1,
   candidateHash: packHashSchema,
   contentHash: packHashSchema.optional(),
-  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+  status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });
 export type PackChatChangeSetV1 = z.infer<typeof packChatChangeSetSchemaV1>;
 
@@ -234,7 +234,7 @@ export const packChatBriefChangeSetSchemaV1 = z.strictObject({
   brief: packBriefSchemaV1,
   briefHash: packHashSchema,
   contentHash: packHashSchema.optional(),
-  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+  status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });
 export type PackChatBriefChangeSetV1 = z.infer<typeof packChatBriefChangeSetSchemaV1>;
 
@@ -259,7 +259,7 @@ export const packChatWorkspaceChangeSetSchemaV1 = z.strictObject({
   change: packChatWorkspaceChangeSchemaV1,
   changeHash: packHashSchema,
   contentHash: packHashSchema.optional(),
-  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+  status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });
 export type PackChatWorkspaceChangeSetV1 = z.infer<typeof packChatWorkspaceChangeSetSchemaV1>;
 
@@ -271,7 +271,7 @@ export const packIconChatChangeSetSchemaV2 = z.strictObject({
   change: packIconChatChangeSchemaV2,
   changeHash: packHashSchema,
   contentHash: packHashSchema.optional(),
-  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+  status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });
 export type PackIconChatChangeSetV2 = z.infer<typeof packIconChatChangeSetSchemaV2>;
 

@@ -660,8 +660,14 @@ export function getPackValidationApplicability(value: unknown): PackValidationAp
 }
 
 export function parsePackManifestYamlForFormat(source: string, sha256?: PackSha256V1): PackManifest {
-  requireThat(utf8(source).byteLength <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
-  return validatePackManifestForFormat(parsePlainYaml(source), sha256);
+  const bytes = utf8(source).byteLength;
+  requireThat(bytes <= packLimitsIconCollectionV2.manifestBytes, "manifest", "Manifest byte limit reached.");
+  const value = parsePlainYaml(source);
+  if (typeof value !== "object" || value === null ||
+      (value as { kind?: unknown }).kind !== "icon-collection") {
+    requireThat(bytes <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
+  }
+  return validatePackManifestForFormat(value, sha256);
 }
 
 export function stringifyPackManifestYamlForFormat(manifest: PackManifest, sha256?: PackSha256V1): string {

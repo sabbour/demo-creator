@@ -658,6 +658,7 @@ test("Pack Chat load preserves an auto-promoted intake reply until its build fin
         toolName: "pack_download_icons",
         arguments: { inventoryHash: inventory.inventoryHash },
       });
+
       const downloadResult = JSON.parse(String(result));
       assert.equal(downloadResult.status, "download_queued");
       assert.match(
@@ -3418,14 +3419,13 @@ test("a later same-revision Pack Chat turn makes the previous proposal stale", a
     reviewId: secondReview.reviewId,
   });
   assert.equal(second.changeSets.find((item) =>
-    item.changeSetId === proposal.changeSetId)?.status, "proposed");
-  const afterDirectAccept = await harness.service.acceptPackChatChangeSet(harness.window, {
+    item.changeSetId === proposal.changeSetId)?.status, "superseded");
+  await assert.rejects(harness.service.acceptPackChatChangeSet(harness.window, {
     binding,
     changeSetId: proposal.changeSetId,
     contentHash: proposal.contentHash!,
-  });
-  assert.equal(afterDirectAccept.changeSets[0]?.status, "accepted");
-  assert.equal(updateCalls, 1);
+  }), /no longer available/u);
+  assert.equal(updateCalls, 0);
   harness.destroy();
 });
 
@@ -3586,7 +3586,7 @@ test("Pack Chat rejects concurrent approval during deferred Send admission and p
 
   admitLoadGate.resolve();
   const afterSend = await sending;
-  assert.equal(afterSend.changeSets.find((c) => c.changeSetId === priorProposal.changeSetId)?.status, "proposed");
+  assert.equal(afterSend.changeSets.find((c) => c.changeSetId === priorProposal.changeSetId)?.status, "superseded");
   assert.equal(updateCalls, 0);
 
   // Canvas-generated proposal after the request finishes still succeeds.
@@ -5050,6 +5050,68 @@ test("concurrent Pack choice resolution rejects the second reservation", async (
   const result = await first;
   assert.equal(result.kind, "pack-workspace");
   if (result.kind === "pack-workspace") assert.equal(result.activeRequestId, null);
+  harness.destroy();
+});
+
+test("typed Pack Chat answer supersedes pending choices and rejects a late click", async () => {
+  const iconSnapshot = makeIconChatSnapshot();
+  let iconService!: PackIconCollectionWorkspaceService;
+  let modelCalls = 0;
+  const harness = createHarness(
+    async () => null, true, undefined, realpathSync("."), undefined, undefined,
+    async () => {
+      modelCalls += 1;
+      return modelCalls === 1
+        ? {
+          message: "Choose the icon set.",
+          changeSet: {
+            summary: "Keep the Azure icons.",
+            change: { kind: "select-icons" as const, assetIds: ["asset-icon-chat-one"] },
+          },
+          choice: {
+            question: "Which icons should stay?",
+            options: [
+              { optionId: "azure", label: "Azure icons", effect: "approve-change" as const },
+              { optionId: "all", label: "All icons", effect: "skip" as const },
+            ],
+          },
+        }
+        : { message: "The Azure Icons selection is saved.", changeSet: null };
+    },
+    () => iconService,
+  );
+  iconService = {
+    currentSnapshot: () => iconSnapshot,
+    selectAssets: async () => iconSnapshot,
+  } as unknown as PackIconCollectionWorkspaceService;
+  const binding = {
+    workspaceId: iconSnapshot.workspaceId,
+    expectedWorkspaceRevision: iconSnapshot.revision,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const first = await harness.service.preparePackChat(harness.window, {
+    binding, message: "Choose icons.", modelId: "model-live",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding, reviewId: first.reviewId,
+  });
+  const request = pendingChoiceOwner(proposed, proposed.changeSets[0]!.changeSetId);
+  const second = await harness.service.preparePackChat(harness.window, {
+    binding, message: "Do the Azure Icons.", modelId: "model-live",
+  });
+  const answered = await harness.service.sendPackChat(harness.window, {
+    binding, reviewId: second.reviewId,
+  });
+  const oldChoice = answered.messages.find((message) =>
+    message.choice?.choiceId === request.choiceId)?.choice;
+  assert.equal(oldChoice?.status, "superseded");
+  assert.equal(answered.changeSets[0]?.status, "superseded");
+  await assert.rejects(harness.service.resolvePackChoice(harness.window, request),
+    /already been handled/i);
   harness.destroy();
 });
 

@@ -165,6 +165,12 @@ test("the author can stop sharing while the browser is loading", async () => {
         return value;
       },
       textElement: () => ({ setAttribute: () => {} }),
+      fluentIcon: () => ({ setAttribute: () => {} }),
+      browserViewportPresets: [
+        { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
+      ],
+      runM1dBrowserOperation: async () => {},
+      layoutM1dReferenceBrowser: async () => {},
       stopSharingBrowserAgent: (browserId: string) => { stops.push(browserId); }
     }
   ) as (panel: { append(...elements: unknown[]): void },
@@ -173,11 +179,11 @@ test("the author can stop sharing while the browser is loading", async () => {
   appendBrowserAgentControls({ append: () => {} }, { append: () => {} }, {
     browserId: "browser", kind: "ready", navigationStatus: "loading"
   });
-  const stopButton = buttons.find(({ label }) => label === "Stop sharing");
-  assert.ok(stopButton);
-  assert.equal(stopButton.disabled, false);
-  assert.equal(stopButton.attributes.get("aria-pressed"), "true");
-  stopButton.onClick();
+  const share = buttons.find(({ label }) => label === "Shared");
+  assert.ok(share);
+  assert.equal(share.disabled, false);
+  assert.equal(share.attributes.get("aria-pressed"), "true");
+  share.onClick();
   assert.deepEqual(stops, ["browser"]);
 });
 
