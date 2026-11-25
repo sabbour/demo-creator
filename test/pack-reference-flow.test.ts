@@ -9,6 +9,7 @@ import {
   createPackChatActivityState,
   finalizePackChatActivity,
 } from "../src/shared/pack-chat-activity.js";
+import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -17,6 +18,7 @@ const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
   "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
+  "markPackChatMessageAccepted",
   "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
@@ -29,6 +31,17 @@ const code = ts.transpileModule(declarations, {
 }).outputText;
 
 type IntakeState = { intakeId: string; revision: number; draft: string };
+
+test("renderer errors remove Electron IPC prefixes and map stale Browser failures", () => {
+  assert.equal(rendererErrorText(
+    new Error("Error invoking remote method 'pack-chat:send': Error: The model request failed."),
+  ), "The model request failed.");
+  assert.equal(rendererErrorText(
+    new Error("Error invoking remote method 'reference-browser:layout': Error: This fixture browser is not available to this window."),
+    "",
+    { silentBrowserUnavailable: true },
+  ), "");
+});
 
 function intakeSaveHarness(options: {
   saveDraft?: (draft: string) => Promise<IntakeState>;
@@ -219,6 +232,7 @@ function harness() {
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packIntakeRequestActive: false,
+    rendererErrorText,
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
     packChatWorkspaceSnapshot: null as typeof snapshot | null,
@@ -2378,7 +2392,8 @@ test("active Pack Chat keeps status visible without a second Stop button", () =>
   h.context.packIntakeState = { intakeId: "intake", revision: 1, draft: "" };
   h.context.packIntakeRequestActive = true;
   h.actions.renderPackChatLiveCard();
-  assert.match(h.chatLiveCard.textContent, /Pack Chat is responding/u);
+  assert.equal(h.chatLiveCard.hidden, true);
+  assert.doesNotMatch(h.chatLiveCard.textContent, /Pack Chat is responding/u);
   assert.equal(h.chatLiveCard.find("Stop response"), undefined);
 
   h.context.packIntakeRequestActive = false;
@@ -2386,8 +2401,150 @@ test("active Pack Chat keeps status visible without a second Stop button", () =>
   h.context.packChatRequestActive = true;
   h.context.packChatWorkspaceSnapshot = h.snapshot;
   h.actions.renderPackChatLiveCard();
-  assert.match(h.chatLiveCard.textContent, /Pack Chat is responding/u);
+  assert.equal(h.chatLiveCard.hidden, true);
+  assert.doesNotMatch(h.chatLiveCard.textContent, /Pack Chat is responding/u);
   assert.equal(h.chatLiveCard.find("Stop response"), undefined);
+});
+
+test("Pack Chat failed builds render one retry card and hide the raw live notice", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  let retries = 0;
+  const snapshot = {
+    workspaceId: "workspace",
+    revision: 1,
+    kind: "icon-collection",
+    brief: { product: { name: "Azure Icons" } },
+    assets: [],
+    creationTask: { status: "failed", message: "The source download failed." },
+  };
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: snapshot,
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: snapshot.workspaceId,
+      draft: "",
+      messages: [{
+        role: "assistant",
+        status: "failed",
+        requestId: "failed-request",
+        text: "Error invoking remote method 'pack-chat:send': Error: The source download failed.",
+      }],
+      changeSets: [],
+    },
+    packChatNotice: "Error invoking remote method 'pack-chat:send': Error: The source download failed.",
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: (_icon: string, title: string) => new FakeElement(title),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: (label: string, action: () => unknown) => new FakeElement(label, action),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: () => { retries += 1; },
+    preparePackIntakeMessage: () => {},
+    rendererErrorText,
+    chatMessageInput: { value: "", focus() {} },
+    queuePackChatDraftSave: () => {},
+    resizeChatComposer: () => {},
+    composerValueBeforeInput: "",
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+  assert.match(chatHistory.textContent, /The Pack build stopped/u);
+  assert.match(chatHistory.textContent, /The source download failed\./u);
+  assert.doesNotMatch(chatHistory.textContent, /Error invoking remote method/u);
+  assert.equal(chatHistory.textContent.match(/The Pack build stopped/gu)?.length, 1);
+  chatHistory.find("Try again")?.action?.();
+  assert.equal(retries, 1);
+});
+
+test("Pack Chat suggestions fill the composer without sending", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const input = { value: "", focus() {} };
+  let saves = 0;
+  let sends = 0;
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: {
+      workspaceId: "workspace",
+      revision: 1,
+      kind: "icon-collection",
+      brief: { product: { name: "Azure Icons" } },
+      assets: [],
+      creationTask: null,
+    },
+    packIntakeState: null,
+    packChatState: { workspaceId: "workspace", draft: "", messages: [], changeSets: [] },
+    packChatNotice: "",
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    emptyState: (_icon: string, title: string) => new FakeElement(title),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: (label: string, action: () => unknown) => new FakeElement(label, action),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: () => { sends += 1; },
+    preparePackIntakeMessage: () => { sends += 1; },
+    rendererErrorText,
+    chatMessageInput: input,
+    queuePackChatDraftSave: () => { saves += 1; },
+    resizeChatComposer: () => {},
+    composerValueBeforeInput: "",
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+  assert.match(chatHistory.textContent, /Ask about Azure Icons/u);
+  assert.doesNotMatch(chatHistory.textContent, /Pack Chat uses this icon collection/u);
+  chatHistory.find("Try the download again")?.action?.();
+  assert.equal(input.value, "Try the download again");
+  assert.equal(saves, 1);
+  assert.equal(sends, 0);
 });
 
 test("Pack terminal outcomes finalize missing completion events without hiding failed tools", () => {

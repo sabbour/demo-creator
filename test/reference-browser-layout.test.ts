@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import {
+  browserViewportGutter,
   fitBrowserBounds,
   fitBrowserViewport,
   visibleBrowserBounds,
@@ -38,6 +39,8 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
         assert.ok(Math.abs(layoutWidth - preset.width) < 1e-6, `${label} width ${layoutWidth}`);
         assert.ok(Math.abs(layoutHeight - preset.height) < 1e-6, `${label} height ${layoutHeight}`);
         assert.ok(fit.width <= pane.width + 1e-9 && fit.height <= pane.height + 1e-9, label);
+        assert.ok(fit.width <= pane.width - browserViewportGutter * 2 + 1e-9, label);
+        assert.ok(fit.height <= pane.height - browserViewportGutter * 2 + 1e-9, label);
         assert.ok(Math.abs((fit.x - pane.x) * 2 + fit.width - pane.width) < 1e-6, label);
         assert.ok(Math.abs((fit.y - pane.y) * 2 + fit.height - pane.height) < 1e-6, label);
       }
@@ -57,20 +60,20 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
   assert.deepEqual(fitBrowserBounds(
     { x: 0, y: 0, width: 800, height: 800 },
     { width: 1600, height: 900 },
-  ), { x: 0, y: 175, width: 800, height: 450 });
+  ), { x: 20, y: 186.25, width: 760, height: 427.5 });
   assert.deepEqual(fitBrowserBounds(
     { x: 10, y: 20, width: 1000, height: 300 },
     { width: 1600, height: 900 },
-  ), { x: 243.33333333333337, y: 20, width: 533.3333333333333, height: 300 });
+  ), { x: 278.88888888888886, y: 40, width: 462.22222222222223, height: 260 });
   assert.deepEqual(fitBrowserViewport(
     { x: 20, y: 10, width: 1060, height: 820 },
     { width: 1440, height: 900 },
   ), {
-    x: 20,
-    y: 88.75,
-    width: 1060,
-    height: 662.5,
-    scale: 1060 / 1440,
+    x: 40,
+    y: 101.25,
+    width: 1020,
+    height: 637.5,
+    scale: 1020 / 1440,
   });
   assert.deepEqual(fitBrowserViewport(
     { x: 20, y: 10, width: 1800, height: 1200 },
@@ -194,6 +197,76 @@ test("browser success status is hidden while loading and failure feedback remain
   update();
   assert.equal(status.hidden, false);
   assert.equal(status.textContent, "Opening the page…");
+  context.m1dReferenceBrowserState = null as unknown as typeof context.m1dReferenceBrowserState;
+  context.m1dBrowserNotice = "Browser closed.";
+  update();
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, "");
+});
+
+test("closed Browser uses a Pack source empty state and remains generic without one", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "createM1dBrowserEmptyState");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  type TestNode = {
+    text: string;
+    children: TestNode[];
+    append(...children: TestNode[]): void;
+    readonly textContent: string;
+    action: (() => unknown) | undefined;
+  };
+  const makeNode = (text: string): TestNode => ({
+    text,
+    children: [],
+    append(...children: TestNode[]) { this.children.push(...children); },
+    get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); },
+    action: undefined,
+  });
+  let submitted = "";
+  const context = {
+    packScreen: true,
+    packChatWorkspaceSnapshot: {
+      kind: "icon-collection",
+      references: [{ referenceId: "ref", url: "https://iconcloud.design/azure/" }],
+      sources: [],
+      assets: [],
+    },
+    packReferences: [],
+    m1dAddressValue: "",
+    URL,
+    emptyState: (_icon: string, title: string, description: string) =>
+      makeNode(`${title} ${description}`),
+    button: (label: string, action: () => unknown) => {
+      const node = makeNode(label);
+      node.action = action;
+      return node;
+    },
+    submitM1dBrowserAddress: async (url: string) => { submitted = url; },
+  };
+  const create = runInNewContext(`${code}; createM1dBrowserEmptyState`, context) as
+    () => TestNode;
+  const packEmpty = create();
+  assert.match(packEmpty.textContent, /The browser is closed/u);
+  assert.match(packEmpty.textContent, /Reopen iconcloud\.design/u);
+  packEmpty.children[0]?.action?.();
+  assert.equal(context.m1dAddressValue, "https://iconcloud.design/azure/");
+  await Promise.resolve();
+  assert.equal(submitted, context.m1dAddressValue);
+
+  context.packChatWorkspaceSnapshot = {
+    kind: "icon-collection",
+    references: [],
+    sources: [],
+    assets: [],
+  };
+  const genericEmpty = create();
+  assert.match(genericEmpty.textContent, /Open a website/u);
+  assert.doesNotMatch(genericEmpty.textContent, /Reopen/u);
 });
 
 test("shared browser glows only while the agent controls that browser", async () => {
@@ -284,6 +357,7 @@ test("shared browser glows only while the agent controls that browser", async ()
   assert.equal(glow, false);
 
   assert.match(styles, /\.reference-browser-page-frame\s*\{[^}]*box-shadow:\s*0 8px 24px/s);
+  assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled \.reference-browser-page-frame\s*\{[^}]*0 0 16px 3px/s);
 });
 
 test("browser cleanup never creates user-facing controls or messages", async () => {
@@ -384,8 +458,8 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   await run();
   assert.deepEqual(Object.keys(calls[0] ?? {}).sort(),
     ["height", "overlayEpoch", "sequence", "width", "x", "y", "zoom"]);
-  assert.equal(calls[0]?.height, 22.5);
-  assert.equal(calls[0]?.zoom, 22.5 / 900);
+  assert.equal(calls[0]?.height, 0);
+  assert.equal(calls[0]?.zoom, 0);
   viewport = null;
   await run();
   assert.equal(calls[1]?.width, 40);

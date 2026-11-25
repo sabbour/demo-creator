@@ -9606,7 +9606,7 @@ async function persistWelcomeChatState(): Promise<boolean> {
       welcomeMetadataNeedsRetry = true;
       retryChatStateButton.classList.remove("hidden");
       setChatStateMessage(error instanceof Error
-        ? `Welcome Chat not saved. Retry saving. ${error.message}`
+        ? `Welcome Chat not saved. Retry saving. ${rendererErrorText(error)}`
         : "Welcome Chat not saved. Retry saving.", true);
       updateFluentButton(mustGet<HTMLButtonElement>("#chat-send"), { disabled: true });
     }
@@ -10593,7 +10593,7 @@ async function refreshChatProposal(batch = false): Promise<void> {
         }
       }
       setNotice(error instanceof Error
-        ? `The comparison could not be refreshed. ${error.message}`
+        ? `The comparison could not be refreshed. ${rendererErrorText(error)}`
         : "The comparison could not be refreshed.", true);
     }
   } finally {
@@ -12649,10 +12649,7 @@ async function updateIconPackChat(
     }
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
-    const message = typeof error === "object" && error !== null &&
-      "message" in error && typeof error.message === "string"
-      ? error.message
-      : "";
+    const message = rendererErrorText(error, "");
     if (message.endsWith("The Pack workspace owner changed.")) return;
     packNotice = message || "Pack Chat could not load this icon draft.";
   }
@@ -13051,9 +13048,7 @@ function renderReferences(): void {
     }).catch((error: unknown) => {
       if (activeProjectFilePath !== filePath || resourcePolicyPath !== filePath) return;
       resourcePolicy = null;
-      resourcePolicyError = error instanceof Error && error.message.trim()
-        ? error.message
-        : "Project settings could not be loaded.";
+      resourcePolicyError = rendererErrorText(error, "Project settings could not be loaded.");
       resourceNotice = resourcePolicyError;
       if (view.kind === "references") render();
     });
@@ -13317,6 +13312,42 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   }
 }
 
+function createM1dBrowserEmptyState(): HTMLElement {
+  const sourceUrl = packScreen ? (() => {
+    const snapshot = packChatWorkspaceSnapshot;
+    if (!snapshot) return null;
+    if ("kind" in snapshot) {
+      return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
+        snapshot.sources.find((source) =>
+          source.locator.kind === "public-url" && /^https?:/u.test(source.locator.value))?.locator.value ??
+        snapshot.assets.find((asset) => asset.sourceUrl)?.sourceUrl ??
+        null;
+    }
+    return packReferences.find((reference) => /^https?:/u.test(reference.url))?.url ?? null;
+  })() : null;
+  const sourceHost = sourceUrl ? (() => {
+    try { return new URL(sourceUrl).hostname; } catch { return sourceUrl; }
+  })() : "";
+  const empty = sourceUrl
+    ? emptyState(
+      "globe",
+      "The browser is closed",
+      `Reopen ${sourceHost} to keep working on this Pack, or enter another address.`,
+    )
+    : emptyState(
+      "globe",
+      "Open a website",
+      "Enter a URL above to inspect a source page in this workspace.",
+    );
+  if (sourceUrl) {
+    empty.append(button(`Reopen ${sourceHost}`, () => {
+      m1dAddressValue = sourceUrl;
+      void submitM1dBrowserAddress(sourceUrl);
+    }, { className: "button button-primary" }));
+  }
+  return empty;
+}
+
 function createM1dReferenceBrowserPanel(): HTMLElement {
   const state = m1dReferenceBrowserState;
   const panel = document.createElement("section");
@@ -13408,39 +13439,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   pageFrame.setAttribute("aria-hidden", "true");
   viewport.append(pageFrame);
   if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
-    const sourceUrl = packScreen ? (() => {
-      const snapshot = packChatWorkspaceSnapshot;
-      if (!snapshot) return null;
-      if ("kind" in snapshot) {
-        return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
-          snapshot.sources.find((source) =>
-            source.locator.kind === "public-url" && /^https?:/u.test(source.locator.value))?.locator.value ??
-          snapshot.assets.find((asset) => asset.sourceUrl)?.sourceUrl ??
-          null;
-      }
-      return null;
-    })() : null;
-    const sourceHost = sourceUrl ? (() => {
-      try { return new URL(sourceUrl).hostname; } catch { return sourceUrl; }
-    })() : "";
-    const empty = sourceUrl
-      ? emptyState(
-        "globe",
-        "The browser is closed",
-        `Reopen ${sourceHost} to keep working on this Pack, or enter another address.`,
-      )
-      : emptyState(
-        "globe",
-        "Open a website",
-        "Enter a URL above to inspect a source page in this workspace.",
-      );
-    if (sourceUrl) {
-      empty.append(button(`Reopen ${sourceHost}`, () => {
-        m1dAddressValue = sourceUrl;
-        void submitM1dBrowserAddress(sourceUrl);
-      }, { className: "button button-primary" }));
-    }
-    viewport.append(empty);
+    viewport.append(createM1dBrowserEmptyState());
   }
   panel.append(viewport);
   if (typeof ResizeObserver !== "undefined") {
@@ -13688,7 +13687,9 @@ function appendBrowserAgentControls(
 
   const notice = textElement(
     "p",
-    m1dBrowserAgentState.error ??
+    (m1dBrowserAgentState.error
+      ? rendererErrorText(m1dBrowserAgentState.error, "")
+      : "") ||
       (sharedHere
         ? "The agent can read and act on this page without asking while sharing is on."
         : "Sharing is off. The agent cannot read or control this page."),
@@ -15526,7 +15527,8 @@ async function acquireResources(
       resourceTargetState = batch.references.length === 0 && batch.failures.length > 0 ? "unsupported" : "idle";
       resourceEnrichmentFailed = false;
       resourceDetails = null;
-      resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ")].filter(Boolean).join(" ");
+      resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) =>
+        `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${rendererErrorText(item.message)}`).join(" ")].filter(Boolean).join(" ");
       if (batch.references.length) {
         changed();
         await flushProjectEdits();
@@ -15560,7 +15562,8 @@ async function acquireResources(
 async function enrichResourceBatch(retry: boolean): Promise<void> {
   if (!project || !resourceBatch || resourceBusy) return;
   const batch = resourceBatch;
-  const failureNotice = batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ");
+  const failureNotice = batch.failures.map((item) =>
+    `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${rendererErrorText(item.message)}`).join(" ");
   const filePath = activeProjectFilePath;
   resourceBusy = true;
   resourceEnriching = true;

@@ -27,7 +27,7 @@ Use the host's source evidence and unique Pack names. Report duplicates, categor
 Reason from what the listing shows. Do not assume a site layout.
 
 1. Read the listing with `browser_snapshot`. Find the container that holds the file and folder links, and the folders that hold the icons the author asked for. Open a folder with `browser_navigate` when you need to see what it holds.
-2. Look for variants: the same file names in parallel folders, or the same icon as several file types. Choose one variant. Prefer SVG over raster files. Prefer the plain or unlabeled form unless the author asked for another. Tell the author in chat which variant you chose and why.
+2. Look for variants: the same file names in parallel folders, or the same icon as several file types. Choose one variant. Prefer SVG over raster files. Prefer the form without added text or decoration unless the author asked for another. Tell the author in chat which variant you chose and why.
 3. Call `browser_discover_icon_inventory` once from the top folder of the requested scope with `source: "linkedFiles"`, `containerSelector`, `followFolders: true`, `fileTypes` in preference order, and `preferVariants` with the variant folder names in preference order. Use `exclude` for folders or files that are out of scope; the host does not open them.
 4. Read `linkedFiles` in the result. If `repeatedNames.count` is above zero, the listing still has the same icon in several folders. Run discovery once more with `preferVariants` or `exclude`. Check `foldersVisited` and `filesKept` against what the listing shows.
 5. The host names icons from file names and categories from folder names. It leaves variant folder names out of categories. Do not rename icons yourself.
@@ -39,6 +39,6 @@ The host checks every byte address. It accepts only the approved site and the ho
 
 The host acquires original SVG markup for inline SVG and downloads original SVG files for SVG image sources. Never replace an available SVG with a screenshot or raster. The host reuses the Pack's site approval or shows one inline “Allow for this Pack” card.
 
-Call `pack_download_icons` exactly once with the `inventoryHash` for the whole requested library, up to 10,000 icons. When intake returns `download_queued`, do not call any more tools. Return your final answer now with `changeSet: null`; the host downloads, builds, and opens the preview after it. Icon Pack workspace chat returns `downloaded_and_built` after acquisition and build, and must then return its final answer without more tools.
+Call `pack_download_icons` exactly once with the `inventoryHash` for the whole requested library, up to 10,000 icons. When intake returns `download_queued`, do not call any more tools. Return your final answer now with `changeSet: null`; the host downloads, builds, and shows the icons on the Editor canvas after it. Icon Pack workspace chat returns `downloaded_and_built` after acquisition and build, and must then return its final answer without more tools.
 
 Do not create an acquisition choice card, ask the author to type “Approved,” call `pack_build`, or poll for download progress. Use the full library by default for an icon library URL.

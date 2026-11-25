@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import test, { before } from "node:test";
@@ -33,6 +33,23 @@ import {
   packPreviewExecutionModeText,
   packPreviewStatusText,
 } from "../src/renderer/pack-preview.js";
+
+test("renderer source does not create CSP-blocked inline style attributes", async () => {
+  const pending = ["src/renderer"];
+  const files: string[] = [];
+  while (pending.length) {
+    const directory = pending.pop()!;
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const item = path.join(directory, entry.name);
+      if (entry.isDirectory()) pending.push(item);
+      else if (entry.isFile() && entry.name.endsWith(".ts")) files.push(item);
+    }
+  }
+  for (const file of files) {
+    assert.doesNotMatch(await readFile(file, "utf8"),
+      /setAttribute\(["']style["']/u, file);
+  }
+});
 import { settingsRow, settingsSection } from "../src/renderer/settings-layout.js";
 import { packPreviewStateSchemaV1 } from "../src/shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../src/shared/pack-preview-settings.js";
@@ -2592,17 +2609,15 @@ test("choosing Stay for a running Pack task does not stop the task", async (t) =
   mounted.dispose();
 });
 
-test("the icon workspace shows its close decision and Stay keeps it open", async (t) => {
+test("a saved icon workspace leaves without a close prompt", async (t) => {
   const mounted = createMounted({ getPackIconCollection: async () => makeIconSnapshot() });
   t.after(mounted.dispose);
   await flushPromises();
 
   findButton(mounted.root, "Back to Packs").click();
-  assert.match(mounted.root.textContent, /Leave icon Pack draft\?/);
-  findButton(mounted.root, "Stay").click();
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /Icon Collection/);
+  assert.doesNotMatch(mounted.root.textContent, /Icon Collection/);
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack draft\?/);
 });
 
@@ -2613,7 +2628,6 @@ test("closing an icon Pack draft does not show a closed-draft banner", async () 
   await flushPromises();
 
   findButton(mounted.root, "Back to Packs").click();
-  findButton(mounted.root, "Leave saved draft").click();
   await flushPromises();
 
   assert.doesNotMatch(mounted.root.textContent, /Saved icon Pack draft closed/u);

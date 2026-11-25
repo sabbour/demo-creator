@@ -423,6 +423,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0025](./decisions/0025-pack-browser-viewport-images.md) | Send [shared Pack browser viewport images](../specs/sandboxed-pack-agent-tools.md#pack-46--read-the-shared-browser-viewport) to the active model request | Proposed; acceptance Planned |
 | [ADR 0026](./decisions/0026-pack-assets-record-source-only.md) | Make [prototype Packs](../specs/product-packs.md#simplified-pack-flow) ready after build | Proposed; acceptance Planned |
 | [ADR 0027](./decisions/0027-reusable-browser-session-and-canvas.md) | Use [one Browser session and canvas](../specs/live-capture-browser.md#cap-27-reusable-browser-session-and-canvas--proposed) across Packs, Projects, and future features | Proposed; acceptance Planned |
+| [ADR 0028](./decisions/0028-linked-file-icon-sources-and-byte-host-recording.md) | Download [linked-file icon sources](../specs/sandboxed-pack-agent-tools.md#linked-file-icon-sources) by learning the byte address from one file page; permit only byte hosts that an approved page loaded | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

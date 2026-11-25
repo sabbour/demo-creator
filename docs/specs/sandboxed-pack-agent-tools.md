@@ -16,6 +16,10 @@ and the [architecture overview](../architecture/overview.md#9-architecture-decis
 **Prototype Pack flow amendment:** Proposed. **Acceptance:** Planned.
 See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
+**Linked-file icon sources amendment:** Accepted. **Acceptance:** Planned.
+See [ADR 0028](../architecture/decisions/0028-linked-file-icon-sources-and-byte-host-recording.md)
+and [Linked-file icon sources](#linked-file-icon-sources).
+
 ## Problem and goals
 
 Pack authors need the agent to package collected icons and create templates.
@@ -286,7 +290,10 @@ categories and pages. Remove trailing count digits from category labels:
    acquisition, not permission to substitute a nearby grid.
 
 Key discovered items by `stableId`. Count all distinct tile identities in
-`totalCount`, even when multiple tiles share an SVG payload. Report the
+`totalCount`, even when multiple tiles share an SVG payload. Two tiles with
+different names are two icons, even when they share a source ID or the same
+SVG bytes. Remove only a true duplicate: a tile with the same source identity
+and the same name, such as one tile seen twice. Report the
 deduplicated payload count separately as `uniqueContentCount`. For a grid
 with 1,466 tiles, retain all 1,466 tile identities. Report the source total
 and gap as `expectedTotal` and `countGap`; use `null` when unknown. After
@@ -295,6 +302,54 @@ and set `partial` even when the tile count matches the source total. When
 no grid resolves, report the failure without offering a download. A readiness
 or identity failure during acquisition stops the import; keep the last
 saved draft and offer **Retry discovery** under the current site decision.
+
+### Linked-file icon sources
+
+**Product direction:** Accepted. **Acceptance:** Planned.
+
+Some sources list icon files as links, for example a file or folder listing,
+and draw no icon grid. Main supports these sources through the existing
+discovery and download tools. See
+[ADR 0028](../architecture/decisions/0028-linked-file-icon-sources-and-byte-host-recording.md).
+
+1. **Discovery.** `browser_discover_icon_inventory` with
+   `source: "linkedFiles"` reads `a[href]` links inside `containerSelector`.
+   It collects links whose file names end in a type from `fileTypes`
+   (default `svg`, `png`, `webp`, `jpg`, `jpeg`). With `followFolders: true`,
+   it opens same-origin folder links below the start page, up to 32 folder
+   pages, and returns to the start page. It fetches no bytes. Folders and
+   files named in `exclude` are skipped; excluded folders are not opened.
+2. **One variant per icon.** When the same file name is in several folders
+   named in `preferVariants`, main keeps the first variant in that list. When
+   the same icon exists as several file types, main keeps the first type in
+   `fileTypes`. The result reports `linkedFiles.repeatedNames` for file names
+   that are still in several folders, so the agent can choose a variant and
+   explain the choice.
+3. **Names and categories.** Main names each icon from its file name and
+   each category from its folder names: `disk_volume.svg` becomes
+   `Disk volume`, and `control_plane_components` becomes
+   `Control plane components`. Variant folder names stay out of categories.
+4. **Download.** `pack_download_icons` downloads linked files by address,
+   not by page replay. Main tries the first listing link directly. When that
+   fails, main opens the file page, waits for it to load, and tries the
+   addresses on the page that end in the same file name: images and embedded
+   objects first, then links with `download`, then other links. Main then
+   infers how a listing link maps to its byte address and applies the pattern
+   to the other files in batches of `acquisitionConcurrency` (4). A file whose
+   derived address fails falls back to its own file page, and a successful
+   fallback updates the pattern. The agent sees one progress line, not one
+   tool call per file.
+5. **Byte checks.** Every address, including each redirect hop, goes through
+   `fetchPermittedIconBytes`. A byte host is permitted only when it is the
+   approved site or a host that an approved page loaded a file from, as in
+   [Asset bytes](#host-tools-and-site-approval). Main checks file type and size
+   limits, and the workspace sanitizes SVG. Main does not show a second site
+   approval for the byte host. A file that fails every check stops the
+   download with the file name and the reason.
+
+A cached inventory is not a download request. When the agent ends an intake
+turn without calling `pack_download_icons`, main creates the workspace and
+downloads nothing. The agent's reply explains why.
 
 ## Contracts and boundaries
 
@@ -433,6 +488,10 @@ Windows tests cover OS enforcement.
 | Discovery and acquisition wait for the intended grid. | In `test/browser-agent-control.test.ts`, switch a controlled page across delayed categories and same-URL pages with equal tile counts, immediate control activation, and a grid that updates in stages after 100 ms. Include an already active category and a new grid with identical icons. Compare exact discovered and acquired identities. Assert bounded retry without skipping a page, partial coverage on a stuck grid, and cancellation or origin change before extraction. | Planned |
 | Discovery persists tile identity and coverage across handoff and restart. | Use a complete root grid and a fallback paged grid. Include 1,466 stable tile IDs with shared SVG payloads and a count suffix on a category. Compare tile counts, payload counts, normalized labels, and coverage gaps before and after reopening. Resume with fresh live bindings and the saved site decision. | Planned |
 | `pack_download_icons` uses the site decision and builds automatically. | Download from an approved site and from an undecided site after inline approval. Both paths build, save, and preview the Pack. Deny an undecided site and repeat with a saved denial; both stop immediately. Reject a replay or changed inventory. | Planned |
+| Linked-file discovery keeps one variant per icon and names icons from paths. | Use a controlled listing with nested folders, two variant folders that repeat file names, SVG and PNG copies, and folder glyphs. Compare names, categories, kept files, repeated names, and unopened excluded folders. | Planned; fixture test in `test/browser-agent-control.test.ts` |
+| Linked-file download learns the byte pattern and falls back per file. | Use a controlled listing whose file pages load the bytes from a second host through a redirect. Verify that only the first file and a file with a different location open their file pages, that other files go straight to the derived address, and that a byte host no approved page loaded is rejected. | Planned; fixture tests in `test/browser-agent-control.test.ts` |
+| Differently named icons with the same bytes stay separate. | Discover a grid with two names that share a source ID and SVG bytes, plus one repeated tile. Expect two icons after discovery and download. | Planned; fixture test in `test/browser-agent-control.test.ts` |
+| A cached inventory alone does not start a download. | End an intake turn with a cached inventory and no `pack_download_icons` call. Expect a workspace with no downloaded icons and the agent's reply in chat. | Planned; fixture test in `test/pack-creator-workspace.test.ts` |
 | Component capture links local evidence to the intended component. | Call `pack_capture_evidence` against a controlled shared page. Compare the IDs and receipt with the surface and profile. Build and preview locally. At a tenant sign-in prompt, stop without signing in. | Planned |
 | Tool guidance matches the current mode. | Exercise setup, icon acquisition, live component capture and build, and component preview with browsing disabled. Compare tool availability, scope decisions, and capture IDs with the current mode. | Planned |
 | Pack Chat stays active without progress and stops browser work on cancellation. | Advance a controlled clock past 120 seconds with a pending site card and with active browser work. Both requests stay active. Exercise **Stop**, task or session replacement, and window close. Browser work stops, the request's pending card becomes stale, and the active browser status clears. | Planned |

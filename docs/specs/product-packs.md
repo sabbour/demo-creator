@@ -1311,7 +1311,10 @@ In `pack-icon-target`, scope discovery to the icon library:
    to identify its CSS selector. Pass the selector as `containerSelector` to
    `browser_discover_icon_inventory`. Keep site interface icons out of scope:
    header, search, navigation, logos, social links, and buttons. If no grid
-   selector resolves, report the blocker instead of scanning the entire page.
+   selector resolves, check whether the page links to icon files. Report the
+   blocker only when the page has neither an icon grid nor linked icon files.
+   For linked files, follow
+   [Linked-file icon sources](./sandboxed-pack-agent-tools.md#linked-file-icon-sources).
 3. If the results include site interface icons, run discovery once more with
    a narrower `containerSelector`. Reuse the screenshot for that scope. If
    the retry still includes site interface icons, report the blocker before

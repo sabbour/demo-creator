@@ -1615,7 +1615,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function setNotice(message: string, isError = false): void {
-    notice = message;
+    notice = errorText(message, "");
     noticeIsError = isError;
   }
 
