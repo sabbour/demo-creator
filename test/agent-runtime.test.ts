@@ -687,12 +687,18 @@ test("production paths keep system, agent role, task instructions, and bound dat
 
 test("package.json copies agent-runtime outside app.asar and app.ts passes explicit runtime path", async () => {
   const pkg = JSON.parse(await readFile("package.json", "utf8")) as {
-    build: { extraResources?: Array<{ from: string; to: string }> };
+    build: {
+      extraResources?: Array<{ from: string; to: string }>;
+      win?: { icon?: string };
+    };
   };
   assert.deepEqual(pkg.build.extraResources, [
     { from: "resources/agent-runtime", to: "agent-runtime" },
+    { from: "resources/icon.png", to: "icon.png" },
   ]);
+  assert.equal(pkg.build.win?.icon, "resources/icon.ico");
   const appSource = await readFile("src/main/app.ts", "utf8");
   assert.match(appSource, /path\.join\(process\.resourcesPath, "agent-runtime"\)/);
   assert.match(appSource, /path\.join\(app\.getAppPath\(\), "resources", "agent-runtime"\)/);
+  assert.match(appSource, /app\.isPackaged \? process\.resourcesPath : path\.join\(__dirname, "\.\.", "\.\.", "resources"\)/);
 });

@@ -788,6 +788,48 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+  private async acquireAndBuildIconPack(
+    window: ReferenceBrowserWindow,
+    service: PackIconCollectionWorkspaceService,
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    download: {
+      sourceLabel: string;
+      pageUrl: string;
+      inventoryHash: string;
+      expectedCount: number;
+      inventory: PackBrowserIconInventorySummaryV2;
+    },
+    signal?: AbortSignal,
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    try {
+      let current = await service.startPackChatDownloadTask(
+        window,
+        iconWorkspaceBinding(snapshot),
+        "Downloading and checking the icon library.",
+      );
+      if (current.discoveredInventory?.inventoryHash !== download.inventoryHash ||
+          current.assets.length !== download.expectedCount) {
+        current = await service.addBrowserInventory(window, {
+          binding: iconWorkspaceBinding(current),
+          sourceLabel: download.sourceLabel,
+          pageUrl: download.pageUrl,
+          inventoryHash: download.inventoryHash,
+          expectedCount: download.expectedCount,
+        }, signal ? { signal } : undefined);
+        current = await service.setDiscoveredInventory(window, download.inventory);
+      }
+      return await service.buildForAgent(window, iconWorkspaceBinding(current), signal);
+    } catch (error) {
+      const task = service.currentSnapshot(window)?.creationTask;
+      await service.settlePackChatDownloadTask(
+        window,
+        task?.status === "failed" ? task.message : copilotErrorMessage(error),
+        signal?.aborted ? "stopped" : "failed",
+      );
+      throw error;
+    }
+  }
+
   startPackIntake(
     window: ReferenceBrowserWindow,
     intakeIdValue: unknown,
@@ -1334,16 +1376,13 @@ export class PackCreatorWorkspaceService {
           if (!icons) throw new Error("The icon Pack workspace is unavailable.");
           await this.withActivePackToolWrite(window, async () => {
             const inventory = active.requestedDownload!.inventory;
-            let acquired = await icons.addBrowserInventory(window, {
-              binding: iconWorkspaceBinding(workspaceSnapshot),
+            const built = await this.acquireAndBuildIconPack(window, icons, workspaceSnapshot, {
               sourceLabel: active.requestedDownload!.change.sourceLabel,
               pageUrl: inventory.pageUrl,
               inventoryHash: inventory.inventoryHash,
               expectedCount: inventory.totalCount,
-            }, { signal: active.controller.signal });
-            acquired = await icons.setDiscoveredInventory(window, inventory);
-            const built = await icons.buildForAgent(
-              window, iconWorkspaceBinding(acquired), active.controller.signal);
+              inventory,
+            }, active.controller.signal);
             const previewAsset = built.assets.find((asset) =>
               asset.selected && asset.safety.status === "passing");
             if (!previewAsset || !built.candidate) {
@@ -2535,23 +2574,20 @@ export class PackCreatorWorkspaceService {
               ? activeChat.workspace.service
               : null;
             if (!service) throw new Error("The icon Pack workspace changed.");
-            let snapshot = service.currentSnapshot(window);
+            const snapshot = service.currentSnapshot(window);
             if (!snapshot) throw new Error("The icon Pack workspace changed.");
-            snapshot = await service.addBrowserInventory(window, {
-              binding: iconWorkspaceBinding(snapshot),
+            const built = await this.acquireAndBuildIconPack(window, service, snapshot, {
               sourceLabel: change.sourceLabel,
               pageUrl: inventory.pageUrl,
               inventoryHash: inventory.inventoryHash,
               expectedCount: inventory.totalCount,
-            }, signal ? { signal } : undefined);
-            snapshot = await service.setDiscoveredInventory(window, inventory);
-            snapshot = await service.buildForAgent(
-              window, iconWorkspaceBinding(snapshot), signal);
+              inventory,
+            }, signal);
             return JSON.stringify({
               status: "downloaded_and_built",
-              acquiredCount: snapshot.assets.length,
+              acquiredCount: built.assets.length,
               built: true,
-              packageContentHash: snapshot.candidate?.packageContentHash ?? null,
+              packageContentHash: built.candidate?.packageContentHash ?? null,
             });
           });
         },
@@ -3598,6 +3634,7 @@ export class PackCreatorWorkspaceService {
       stage: update.stage,
       pauseReason: update.pauseReason,
       message: update.message,
+      updatedAt: new Date().toISOString(),
       lastSaved: update.lastSaved ?? previous?.lastSaved ?? null,
     }).creationTask!;
   }
@@ -4713,15 +4750,7 @@ export class PackCreatorWorkspaceService {
     ): Promise<void> {
       const icons = this.options.getIconCollections?.();
       if (!icons) throw new Error("The icon Pack workspace is unavailable.");
-      if (change.change.kind === "acquire-browser-inventory") {
-        await icons.addBrowserInventory(window, {
-          binding,
-          sourceLabel: change.change.sourceLabel,
-          pageUrl: change.change.pageUrl,
-          inventoryHash: change.change.inventoryHash,
-          expectedCount: change.change.expectedCount,
-        }, { signal });
-      } else {
+      if (change.change.kind !== "acquire-browser-inventory") {
         await icons.addBrowserAssets(window, {
           binding,
           sourceLabel: change.change.sourceLabel,
@@ -4732,17 +4761,21 @@ export class PackCreatorWorkspaceService {
         ? await this.options.getDiscoveredInventory?.(
           window, change.change.inventoryHash, `pack:${binding.workspaceId}`)
         : null;
-      if (inventory) await icons.setDiscoveredInventory(window, inventory);
-      this.advanceActiveChoiceBinding(window, icons.currentSnapshot(window));
-      if (change.change.kind === "acquire-browser-inventory" &&
-          change.change.autoBuildAfterAcquire) {
+      if (change.change.kind === "acquire-browser-inventory") {
+        if (!inventory) throw new Error("No discovered icon inventory is available.");
         const snapshot = icons.currentSnapshot(window);
         if (!snapshot) throw new Error("The icon Pack workspace changed.");
-        await icons.buildForAgent(window, iconWorkspaceBinding(snapshot), signal);
-        const afterBuild = icons.currentSnapshot(window);
-        if (!afterBuild?.candidate) throw new Error("The icon Pack draft did not build.");
-        this.advanceActiveChoiceBinding(window, afterBuild);
+        await this.acquireAndBuildIconPack(window, icons, snapshot, {
+          sourceLabel: change.change.sourceLabel,
+          pageUrl: change.change.pageUrl,
+          inventoryHash: change.change.inventoryHash,
+          expectedCount: change.change.expectedCount,
+          inventory,
+        }, signal);
+        this.advanceActiveChoiceBinding(window, icons.currentSnapshot(window));
+        return;
       }
+      this.advanceActiveChoiceBinding(window, icons.currentSnapshot(window));
     }
 
     private async acceptPackChatChangeSetForChoice(
@@ -4754,15 +4787,7 @@ export class PackCreatorWorkspaceService {
       if (!("change" in changeSet)) throw new Error("The Pack operation is invalid.");
       const workspace = this.requirePackChatWorkspace(window, binding);
       if (workspace.kind !== "icons") throw new Error("The Pack operation has the wrong owner.");
-      if (changeSet.change.kind === "acquire-browser-inventory") {
-        await workspace.service.addBrowserInventory(window, {
-          binding,
-          sourceLabel: changeSet.change.sourceLabel,
-          pageUrl: changeSet.change.pageUrl,
-          inventoryHash: changeSet.change.inventoryHash,
-          expectedCount: changeSet.change.expectedCount,
-        }, { signal });
-      } else if (changeSet.change.kind === "acquire-browser-assets") {
+      if (changeSet.change.kind === "acquire-browser-assets") {
         await workspace.service.addBrowserAssets(window, {
           binding,
           sourceLabel: changeSet.change.sourceLabel,
@@ -4772,17 +4797,21 @@ export class PackCreatorWorkspaceService {
       if (changeSet.change.kind === "acquire-browser-inventory") {
         const inventory = await this.options.getDiscoveredInventory?.(
           window, changeSet.change.inventoryHash, `pack:${binding.workspaceId}`);
-        if (inventory) await workspace.service.setDiscoveredInventory(window, inventory);
+        if (!inventory) throw new Error("No discovered icon inventory is available.");
+        const snapshot = workspace.service.currentSnapshot(window);
+        if (!snapshot) throw new Error("The icon Pack workspace changed.");
+        await this.acquireAndBuildIconPack(window, workspace.service, snapshot, {
+          sourceLabel: changeSet.change.sourceLabel,
+          pageUrl: changeSet.change.pageUrl,
+          inventoryHash: changeSet.change.inventoryHash,
+          expectedCount: changeSet.change.expectedCount,
+          inventory,
+        }, signal);
+        this.advanceActiveChoiceBinding(window, workspace.service.currentSnapshot(window));
+        return;
       }
 
       this.advanceActiveChoiceBinding(window, workspace.service.currentSnapshot(window));
-      if (changeSet.change.kind === "acquire-browser-inventory" &&
-          changeSet.change.autoBuildAfterAcquire) {
-        const snapshot = workspace.service.currentSnapshot(window);
-        if (!snapshot) throw new Error("The icon Pack workspace changed.");
-        await workspace.service.buildForAgent(window, iconWorkspaceBinding(snapshot), signal);
-        this.advanceActiveChoiceBinding(window, workspace.service.currentSnapshot(window));
-      }
     }
 
     private advanceActiveChoiceBinding(
@@ -5243,7 +5272,7 @@ export class PackCreatorWorkspaceService {
     } catch (error) {
       const stopped = active.controller.signal.aborted;
       const message = stopped ? "Pack Chat request stopped."
-        : error instanceof Error ? error.message : "Pack Chat request failed.";
+        : copilotErrorMessage(error);
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       return this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
         ...state,

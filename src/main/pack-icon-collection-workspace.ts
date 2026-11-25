@@ -20,6 +20,7 @@ import {
   type PackIconPreviewHandleV2,
 } from "../shared/pack-icon-collection.js";
 import { packWorkspaceBindingSchemaV1, type PackWorkspaceBindingV1 } from "../shared/pack-creator.js";
+import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import {
   packAssetFormatCompatibilityV2,
   packIconCollectionValidationChecksV2,
@@ -198,6 +199,7 @@ function taskUpdate(
       stage: patch.stage ?? task.stage,
       pauseReason: patch.pauseReason === undefined ? task.pauseReason : patch.pauseReason,
       message: patch.message ?? task.message,
+      updatedAt: new Date().toISOString(),
     },
   });
 }
@@ -1004,7 +1006,7 @@ export class PackIconCollectionWorkspaceService {
         }],
         assets: [...workspace.snapshot.assets, ...additions.map((item) => item.metadata)],
         candidate: null,
-        creationTask: null,
+        creationTask: workspace.snapshot.creationTask,
         intakeProgress: null,
         findings: [],
       });
@@ -1094,6 +1096,7 @@ export class PackIconCollectionWorkspaceService {
         stage: "preparing-icons",
         pauseReason: null,
         message: "Preparing selected original icon files.",
+        updatedAt: new Date().toISOString(),
         lastSaved: null,
       },
     });
@@ -1140,6 +1143,61 @@ export class PackIconCollectionWorkspaceService {
       throw new Error("The icon Pack build did not produce a candidate.");
     }
     return current;
+  }
+
+  async startPackChatDownloadTask(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    message: string,
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const workspace = this.requireWorkspace(window, bindingValue);
+    if (this.tasks.has(window)) {
+      throw new Error("Wait for the current icon Pack task to finish.");
+    }
+    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...workspace.snapshot,
+      creationTask: {
+        schemaVersion: 1,
+        taskId: `task-${randomUUID()}`,
+        sequence: 0,
+        binding: workspaceBinding(workspace.snapshot),
+        status: "running",
+        stage: "preparing-icons",
+        pauseReason: null,
+        message,
+        updatedAt: new Date().toISOString(),
+        lastSaved: null,
+      },
+    });
+    await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    return next;
+  }
+
+  async settlePackChatDownloadTask(
+    window: ReferenceBrowserWindow,
+    message: string,
+    status: "failed" | "stopped",
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2 | null> {
+    const workspace = this.open.get(window);
+    if (!workspace || window.isDestroyed()) return null;
+    const previous = workspace.snapshot.creationTask;
+    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...workspace.snapshot,
+      creationTask: {
+        schemaVersion: 1,
+        taskId: previous?.taskId ?? `task-${randomUUID()}`,
+        sequence: previous ? previous.sequence + 1 : 0,
+        binding: workspaceBinding(workspace.snapshot),
+        status,
+        stage: "review",
+        pauseReason: null,
+        message,
+        updatedAt: new Date().toISOString(),
+        lastSaved: previous?.lastSaved ?? null,
+      },
+    });
+    await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    return next;
   }
 
   async stopCreationTask(
@@ -1346,7 +1404,7 @@ export class PackIconCollectionWorkspaceService {
             status: stopped ? "stopped" : "failed",
             stage: "review",
             pauseReason: stopped ? null : "author-input",
-            message: error instanceof Error ? error.message : "Icon Pack creation failed.",
+            message: copilotErrorMessage(error),
           }).creationTask,
         });
         current.snapshot = next;

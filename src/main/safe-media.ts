@@ -249,7 +249,7 @@ function sanitizeSafeSvg(source: Buffer): string {
   }
   const root = doc.documentElement;
   if (!root || root.localName !== "svg" ||
-      (root.namespaceURI !== null && root.namespaceURI !== svgNamespace)) {
+      (root.namespaceURI && root.namespaceURI !== svgNamespace)) {
     throw new Error("This SVG could not be rendered safely.");
   }
 
@@ -308,7 +308,7 @@ function serializeSafeSvgElement(
     let canonicalName = rawName;
     let value = attr.value;
     if (attrLocal === "href") {
-      if (attr.namespaceURI !== null && attr.namespaceURI !== xlinkNamespace) {
+      if (attr.namespaceURI && attr.namespaceURI !== xlinkNamespace) {
         throw new UnsafeSvgContentError();
       }
       const trimmed = value.trim();
@@ -364,7 +364,7 @@ function serializeSafeSvgElement(
     // Comments (nodeType === 8) are dropped.
   }
 
-  const isAllowedElement = (element.namespaceURI === null || element.namespaceURI === svgNamespace) &&
+  const isAllowedElement = (!element.namespaceURI || element.namespaceURI === svgNamespace) &&
     safeSvgElements.has(localName);
   if (!isAllowedElement) {
     return "";

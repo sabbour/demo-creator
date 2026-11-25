@@ -4977,7 +4977,7 @@ export class BrowserAgentControl {
     return [
       ...(origins ?? []),
       ...(assets ?? []),
-    ].filter((origin) => !this.isSiteDeniedForScope(resolved, origin));
+    ];
   }
 
   private isSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
@@ -5328,7 +5328,6 @@ export class BrowserAgentControl {
     ) => {
       try {
         if (!res) return;
-        if (typeof req.isNavigationRequest === "function" && req.isNavigationRequest()) return;
         if (typeof req.failure === "function" && req.failure()) return;
         if (typeof req.serviceWorker === "function" && req.serviceWorker()) return;
 
@@ -5342,21 +5341,6 @@ export class BrowserAgentControl {
         const pageOrigin = safeOrigin(page.url());
         if (!pageOrigin || !this.isOriginApprovedForPack(pageOrigin, scopeKey)) return;
 
-        // Allow only the main frame or a same-origin iframe, never third-party iframes.
-        if (typeof page.mainFrame === "function") {
-          const mainFrame = page.mainFrame();
-          if (typeof req.frame !== "function") return;
-          const frame = req.frame();
-          if (!frame) return;
-          if (frame !== mainFrame) {
-            const frameUrl = typeof (frame as { url?: () => string }).url === "function"
-              ? (frame as { url: () => string }).url()
-              : "";
-            const frameOrigin = safeOrigin(frameUrl);
-            if (!frameOrigin || frameOrigin !== pageOrigin) return;
-          }
-        }
-
         const resourceType = typeof req.resourceType === "function"
           ? req.resourceType().toLowerCase()
           : "";
@@ -5364,12 +5348,44 @@ export class BrowserAgentControl {
           resourceType === "font" || resourceType === "stylesheet";
         const isContentTypedAsset = resourceType === "document" || resourceType === "other";
         if (!isDirectAssetType && !isContentTypedAsset) return;
+
+        let contentType = "";
         if (isContentTypedAsset) {
           const headers = typeof res.headers === "function" ? res.headers() : {};
           const rawContentType = Object.entries(headers)
             .find(([key]) => key.toLowerCase() === "content-type")?.[1];
-          const contentType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+          contentType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
           if (!contentType.startsWith("image/")) return;
+        }
+
+        const isNavigation = typeof req.isNavigationRequest === "function" && req.isNavigationRequest();
+        // Allow only the main frame or a same-origin frame, never third-party iframes.
+        if (typeof page.mainFrame === "function") {
+          const mainFrame = page.mainFrame();
+          if (typeof req.frame !== "function") return;
+          const frame = req.frame() as {
+            url?: () => string;
+            parentFrame?: () => { url?: () => string } | null;
+          } | null;
+          if (!frame) return;
+          if (frame === mainFrame) {
+            if (isNavigation) return;
+          } else {
+            const frameOrigin = safeOrigin(typeof frame.url === "function" ? frame.url() : "");
+            const isSameOriginFrame = Boolean(frameOrigin && frameOrigin === pageOrigin);
+            if (!isSameOriginFrame) {
+              // For embedded <object>/<embed> image/SVG documents, verify the embedding parent is same-origin.
+              const parent = isContentTypedAsset && typeof frame.parentFrame === "function"
+                ? frame.parentFrame()
+                : null;
+              const parentOrigin = parent && typeof parent.url === "function"
+                ? safeOrigin(parent.url())
+                : null;
+              if (!parent || (parent !== mainFrame && parentOrigin !== pageOrigin)) return;
+            }
+          }
+        } else if (isNavigation) {
+          return;
         }
 
         const assetUrl = req.url();
@@ -5506,14 +5522,6 @@ export class BrowserAgentControl {
           this.deniedOriginsByScope.set(resolvedScope, set);
         }
         set.add(origin);
-        const assetSet = this.approvedAssetOriginsByScope.get(resolvedScope);
-        if (assetSet) {
-          for (const candidate of [...assetSet]) {
-            if (candidate === origin || isSameApprovedSite(origin, candidate)) {
-              assetSet.delete(candidate);
-            }
-          }
-        }
         await this.persistPackDenial(resolvedScope, origin).catch(() => undefined);
       }
     };

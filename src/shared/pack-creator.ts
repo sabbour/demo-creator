@@ -76,6 +76,7 @@ export const packCreationTaskSchemaV1 = z.strictObject({
     "evidence", "send-review", "candidate-review", "preview-review", "capability", "author-input", "save",
   ]).nullable(),
   message: packTextSchema,
+  updatedAt: z.iso.datetime({ offset: true }).optional(),
   lastSaved: packSaveAcknowledgementSchemaV1.nullable(),
 });
 export type PackCreationTaskV1 = z.infer<typeof packCreationTaskSchemaV1>;

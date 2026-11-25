@@ -2267,7 +2267,7 @@ test("one icon-intent turn changes the intake kind and preserves its owner and d
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
 });
 
-test("failed first icon download reports the failure in the migrated chat without rejecting", async (t) => {
+test("failed first icon download persists and retry clears the failure and runs again", async (t) => {
   const root = await makeTestDirectory();
   t.after(() => root.cleanup());
   const inventory = {
@@ -2295,12 +2295,15 @@ test("failed first icon download reports the failure in the migrated chat withou
     const library = new PackLibraryStore(path.join(root.path, "user-data", failure.name));
     let iconService!: PackIconCollectionWorkspaceService;
     let harness!: ReturnType<typeof createHarness>;
+    let attempts = 0;
+    let failBuild = true;
     iconService = new PackIconCollectionWorkspaceService({
       store,
       library,
       chooseSourceFiles: async () => [],
       acquireBrowserInventory: async () => {
-        if (failure.name === "identity") throw new Error(failure.error);
+        attempts++;
+        if (failure.name === "identity" && attempts === 1) throw new Error(failure.error);
         return [{
           stableId: "icon-one",
           name: "Icon One",
@@ -2314,8 +2317,10 @@ test("failed first icon download reports the failure in the migrated chat withou
       decodeImage: () => ({ width: 32, height: 32 }),
       onSnapshot: () => {},
     });
-    iconService.buildForAgent = async () => {
-      throw new Error(failure.error);
+    const buildForAgent = iconService.buildForAgent.bind(iconService);
+    iconService.buildForAgent = async (...args) => {
+      if (failBuild) throw new Error(failure.error);
+      return buildForAgent(...args);
     };
     harness = createHarness(
       async () => null,
@@ -2324,7 +2329,17 @@ test("failed first icon download reports the failure in the migrated chat withou
       realpathSync("."),
       undefined,
       undefined,
-      undefined,
+      async () => {
+        const tool = harness.service.acquisitionTools(harness.window)
+          .find((item) => item.name === "pack_download_icons")!;
+        await tool.handler!({ inventoryHash: inventory.inventoryHash }, {
+          sessionId: "session",
+          toolCallId: "retry-download",
+          toolName: "pack_download_icons",
+          arguments: { inventoryHash: inventory.inventoryHash },
+        });
+        return { message: "Retrying the icon download.", changeSet: null, a2uiMessages: [] };
+      },
       () => iconService,
       async () => {
         const tool = harness.service.acquisitionTools(harness.window)
@@ -2387,9 +2402,44 @@ test("failed first icon download reports the failure in the migrated chat withou
     assert.ok(snapshot);
     const reply = harness.chatStates.get(snapshot.workspaceId)?.messages.at(-1);
     assert.equal(reply?.status, "failed");
-    assert.equal(reply?.text, `The icon download failed: ${failure.error}`);
+    assert.equal(reply?.text, failure.error);
+    assert.equal(snapshot.creationTask?.status, "failed");
+    assert.equal(snapshot.creationTask?.message, failure.error);
+    assert.ok(snapshot.creationTask?.updatedAt);
+    assert.equal((await store.load(snapshot.workspaceId))?.snapshot.creationTask?.status, "failed");
+
+    await iconService.close(harness.window, iconWorkspaceBindingForTest(snapshot));
+    const reloaded = await iconService.load(harness.window, snapshot.workspaceId);
+    assert.equal(reloaded?.creationTask?.status, "failed");
+    assert.equal(reloaded?.creationTask?.message, failure.error);
+
+    failBuild = false;
+    const retryReview = await harness.service.preparePackChat(harness.window, {
+      binding: iconWorkspaceBindingForTest(reloaded!),
+      message: "Try the icon download again.",
+      modelId: "model-live",
+    });
+    await harness.service.sendPackChat(harness.window, {
+      binding: iconWorkspaceBindingForTest(reloaded!),
+      reviewId: retryReview.reviewId,
+    });
+    const runningOrCompleted = iconService.currentSnapshot(harness.window)?.creationTask;
+    assert.notEqual(runningOrCompleted?.status, "failed");
+    assert.equal(attempts >= (failure.name === "identity" ? 2 : 1), true);
   }
 });
+
+function iconWorkspaceBindingForTest(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
+  return {
+    workspaceId: snapshot.workspaceId,
+    expectedWorkspaceRevision: snapshot.revision,
+    requestId: null,
+    candidateId: snapshot.candidate?.candidateId ?? null,
+    expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+    candidateHash: snapshot.candidate?.contentHash ?? null,
+    browserEpoch: null,
+  };
+}
 
 test("icon intake does not download a cached inventory that the agent did not request", async (t) => {
   const root = await makeTestDirectory();

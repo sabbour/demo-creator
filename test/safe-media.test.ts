@@ -105,12 +105,10 @@ test("SVG preview rasterizes inert content and rejects active or external conten
     );
     await assert.rejects(() => readMedia(cssEscapeStyleAttr, "screenshot"), /active or external content/i);
 
-    const entityDoctypeFile = path.join(testDirectory.path, "doctype.svg");
-    await writeFile(
-      entityDoctypeFile,
-      '<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
+    assert.throws(
+      () => renderSafeSvg(Buffer.from('<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>')),
+      /active or external content/i,
     );
-    await assert.rejects(() => readMedia(entityDoctypeFile, "screenshot"), /active or external content/i);
   } finally {
     await testDirectory.cleanup();
   }

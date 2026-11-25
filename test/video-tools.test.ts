@@ -423,6 +423,9 @@ test("Windows package inputs do not include external decoders; build copies the 
   assert.deepEqual(packageConfig.build.extraResources, [{
     from: "resources/agent-runtime",
     to: "agent-runtime",
+  }, {
+    from: "resources/icon.png",
+    to: "icon.png",
   }]);
   assert.ok(packageConfig.build.asarUnpack.includes("dist/native/video-tools-paths.node"));
   assert.ok(packageConfig.devDependencies["node-gyp"]);

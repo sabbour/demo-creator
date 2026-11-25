@@ -4836,7 +4836,7 @@ test("linked-file download resolves one file page, learns the byte pattern, and 
   const page = await realBrowser.newPage();
   // File c is stored in another folder, so the learned pattern misses it.
   const fixture = linkedFileByteFixture((name) =>
-    `<main><img src="/raw/${name === "c.svg" ? "other" : "set"}/${name}"></main>`);
+    `<main><img src="/raw/${name === "c.svg" ? "other" : "set"}/${name}"><img alt="" src="https://bytes.test/store/preview.svg"></main>`);
   await fixture.route(page);
   const openedViewers: string[] = [];
   page.on("framenavigated", (frame) => {
@@ -4974,6 +4974,9 @@ test("observePageSubresources requires completed asset responses from same-origi
         `,
       });
     }
+    if (url === "https://denied-cdn.test/blocked") {
+      return route.fulfill({ contentType: "text/html", body: "<main><p>Denied</p></main>" });
+    }
     if (url === "https://icons.test/same-origin-frame.html") {
       return route.fulfill({
         contentType: "text/html",
@@ -4983,7 +4986,7 @@ test("observePageSubresources requires completed asset responses from same-origi
     if (url === "https://thirdparty.test/embed.html") {
       return route.fulfill({
         contentType: "text/html",
-        body: '<img src="https://thirdparty-cdn.test/from-thirdparty-frame.png">',
+        body: '<img src="https://thirdparty-cdn.test/from-thirdparty-frame.png"><object data="https://thirdparty-object.test/icon.svg" type="image/svg+xml"></object>',
       });
     }
     if (url === "https://cdn-ok.test/icon.png" ||
@@ -5001,7 +5004,7 @@ test("observePageSubresources requires completed asset responses from same-origi
     if (url === "https://fetch-only.test/data.json") {
       return route.fulfill({ contentType: "application/json", body: "{}" });
     }
-    if (url === "https://object-svg.test/icon.svg") {
+    if (url === "https://object-svg.test/icon.svg" || url === "https://thirdparty-object.test/icon.svg") {
       return route.fulfill({
         contentType: "image/svg+xml",
         body: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>',
@@ -5023,14 +5026,13 @@ test("observePageSubresources requires completed asset responses from same-origi
     generation: 1,
     packScopeKey: "pack:ws-subresource-hardening",
   };
-  let allowPrompt = false;
   const control = new BrowserAgentControl({
     userDataDirectory: userData,
     getTarget: () => ({ browserId, port: 43210 }),
     getOwnerToken: () => owner,
     onStateChanged: () => {},
     connect: async () => makeBrowser([page]).browser,
-    requestOriginApproval: async () => allowPrompt,
+    requestOriginApproval: async () => false,
     dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
     iconHopTransport: async ({ url }) => {
       if (url.href === "http://http-cdn.test/icon.png" || url.href === "http://http-site.test/icon.png") {
@@ -5040,37 +5042,44 @@ test("observePageSubresources requires completed asset responses from same-origi
     },
   });
 
-  // Pre-deny https://denied-cdn.test so recordPackAssetOrigin refuses to record it.
-  await page.goto("https://denied-cdn.test/blocked");
-  await control.share(browserId, true);
-  await assert.rejects(
-    control.packTools(owner).find((item) => item.name === "browser_snapshot")!.handler({}),
-    /declined/i,
-  );
-  await control.stop();
-
-  // Navigate to approved https://icons.test and attach subresource observer.
+  // Share approved https://icons.test, attach subresource observer via snapshot,
+  // then deny https://denied-cdn.test via navigation prompt, then load gallery subresources.
+  await page.goto("https://icons.test/gallery");
   await control.approvePackOrigin("https://icons.test");
-  await page.goto("about:blank");
   await control.share(browserId, true);
-  allowPrompt = true;
+  const snapTool = control.packTools(owner).find((item) => item.name === "browser_snapshot")!;
+  await (snapTool.handler as (value: unknown) => Promise<unknown>)({});
+
   const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
-  await (navTool.handler as (value: unknown) => Promise<unknown>)({ url: "https://icons.test/gallery" });
+  const deniedNavOutcome = await (navTool.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://denied-cdn.test/blocked",
+  }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(deniedNavOutcome.resultType, "failure");
+  assert.match(deniedNavOutcome.textResultForLlm ?? "", /did not approve/i);
+
+  await (navTool.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://icons.test/gallery",
+  });
   await page.waitForLoadState("networkidle");
 
-  // Also simulate a denied-cdn subresource arriving on the approved page.
-  page.emit("requestfinished", {
-    isNavigationRequest: () => false,
-    failure: () => null,
-    serviceWorker: () => null,
-    frame: () => page.mainFrame(),
-    resourceType: () => "image",
-    url: () => "https://denied-cdn.test/icon.png",
-    existingResponse: () => ({
-      status: () => 200,
-      headers: () => ({ "content-type": "image/png" }),
-    }),
-  } as never);
+  // Also simulate a denied-cdn subresource and a plaintext http:// subresource arriving on the approved page.
+  for (const url of ["https://denied-cdn.test/icon.png", "http://http-cdn.test/icon.png"]) {
+    (page as unknown as EventEmitter).emit("requestfinished", {
+      isNavigationRequest: () => false,
+      failure: () => null,
+      serviceWorker: () => null,
+      frame: () => page.mainFrame(),
+      resourceType: () => "image",
+      url: () => url,
+      existingResponse: () => ({
+        status: () => 200,
+        headers: () => ({ "content-type": "image/png" }),
+      }),
+    });
+  }
 
   const approvalsFile = path.join(userData, "permissions", "pack-source-approvals.json");
   let entry: { origins: string[]; assetOrigins: string[]; deniedOrigins?: string[] } | undefined;
@@ -5088,6 +5097,7 @@ test("observePageSubresources requires completed asset responses from same-origi
     ["https://cdn-ok.test", "https://object-svg.test", "https://same-frame-cdn.test"],
   );
   assert.equal(entry?.assetOrigins?.includes("https://thirdparty-cdn.test"), false);
+  assert.equal(entry?.assetOrigins?.includes("https://thirdparty-object.test"), false);
   assert.equal(entry?.assetOrigins?.includes("https://cdn-fail.test"), false);
   assert.equal(entry?.assetOrigins?.includes("https://script-only.test"), false);
   assert.equal(entry?.assetOrigins?.includes("https://fetch-only.test"), false);
@@ -5097,12 +5107,36 @@ test("observePageSubresources requires completed asset responses from same-origi
 
   // fetchPermittedIconBytes rejects initial http:// fetch when approved page is https://,
   // even if the http:// origin is explicitly passed in permittedOrigins.
-  const candidatesTool = control.packTools(owner).find((item) => item.name === "browser_icon_candidates")!;
-  await (candidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+  await page.route("https://files-http-check.test/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/tree") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: linkedFileListingHtml(["/view/a.svg"]),
+      });
+    }
+    if (pathname === "/view/a.svg") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<main><a href="http://http-cdn.test/a.svg">Download</a></main>',
+      });
+    }
+    return route.fulfill({ status: 404, body: "" });
+  });
+  await page.goto("https://files-http-check.test/tree");
+  await control.approvePackOrigin("https://files-http-check.test");
+  const discoveredHttpCheck = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+  });
   await assert.rejects(
-    control.acquireIconAssets(
+    control.acquireIconInventory(
       browserId,
-      [{ name: "PlainHTTP", selector: "#http-img" }],
+      {
+        pageUrl: discoveredHttpCheck.pageUrl,
+        inventoryHash: discoveredHttpCheck.inventoryHash,
+        expectedCount: discoveredHttpCheck.totalCount,
+      },
       { permittedOrigins: ["http://http-cdn.test"] },
     ),
     /HTTP, which is not allowed for an HTTPS site/u,

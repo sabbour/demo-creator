@@ -1369,6 +1369,10 @@ function createWindow(): void {
     height,
     minWidth,
     minHeight,
+    icon: path.join(
+      app.isPackaged ? process.resourcesPath : path.join(__dirname, "..", "..", "resources"),
+      "icon.png"
+    ),
     backgroundColor: "#f4f6f8",
     frame: true,
     title: "Demo Creator",
