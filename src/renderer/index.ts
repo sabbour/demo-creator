@@ -80,6 +80,7 @@ import type {
 import { composePackAnswerDraft } from "../shared/pack-intake.js";
 import {
   applyPackChatActivityEvent,
+  endsAdoptedPackChatRequest,
   createPackChatActivityState,
   finalizePackChatActivity,
   type PackChatActivityState,
@@ -832,6 +833,7 @@ window.demoCreator.onPackChatToolStatusChanged((status) => {
     const binding = packChatWorkspaceBinding(packChatWorkspaceSnapshot);
     if (packChoiceResolutionInFlight) packChoiceActiveRequestId = status.taskId;
     markPackChoiceResultActive({ kind: "pack-workspace", binding }, status.taskId);
+    if (!packChoiceResolutionInFlight) packChatAdoptedRequestId = status.taskId;
   }
   renderPackChatToolStatus();
   renderChatPanel();
@@ -1057,6 +1059,8 @@ let packChatRequestId: string | null = null;
 let packChatRequestBinding: PackWorkspaceBindingV1 | null = null;
 let packChatWorkspaceSnapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null = null;
 let packChatRequestActive = false;
+/** The Pack Chat request that main started and the renderer adopted from a tool status update. */
+let packChatAdoptedRequestId: string | null = null;
 let packChatBusy = false;
 let packChatNotice = "";
 let packChatActivityState: PackChatActivityState | null = null;
@@ -5884,24 +5888,48 @@ function startPackChatActivityTracking(
     agent: "Pack",
   };
   packChatActivityUnsubscribe = window.demoCreator.onChatStream((event) => {
+    // A request adopted from a tool status keeps the binding that it started with, which can be
+    // older than the current workspace revision, so its events match by request ID only.
+    const adopted = packChatAdoptedRequestId !== null && event.requestId === packChatAdoptedRequestId;
     if (event.agent !== "Pack" || !packChatActivityState ||
         event.requestId !== packChatActivityState.requestId ||
-        !sameChatTaskBinding(event.binding, scope)) return;
+        (!adopted && !sameChatTaskBinding(event.binding, scope))) return;
     const next = applyPackChatActivityEvent(packChatActivityState, event);
-    if (next === packChatActivityState) return;
-    markPackChatMessageAccepted(event.requestId);
-    packChatActivityState = next;
-    if (event.type === "start") chatRequestStatus.textContent = "Pack agent working";
-    if (event.type === "delta") {
-      packChatStreamText = (packChatStreamText + event.delta).slice(0, 16_384);
-    } else if (event.type === "complete") {
-      packChatStreamText = event.message.slice(0, 16_384);
-      chatRequestStatus.textContent = "Response complete";
-    } else if (event.type === "cancelled") {
-      chatRequestStatus.textContent = "Response stopped";
+    if (next !== packChatActivityState) {
+      markPackChatMessageAccepted(event.requestId);
+      packChatActivityState = next;
+      if (event.type === "start") chatRequestStatus.textContent = "Pack agent working";
+      if (event.type === "delta") {
+        packChatStreamText = (packChatStreamText + event.delta).slice(0, 16_384);
+      } else if (event.type === "complete") {
+        packChatStreamText = event.message.slice(0, 16_384);
+        chatRequestStatus.textContent = "Response complete";
+      } else if (event.type === "cancelled") {
+        chatRequestStatus.textContent = "Response stopped";
+      }
+      updatePackChatStreamNode();
+      if (!packChatStreamNode?.node.isConnected) renderChatPanel();
     }
-    updatePackChatStreamNode();
-    if (!packChatStreamNode?.node.isConnected) renderChatPanel();
+    if (endsAdoptedPackChatRequest(packChatAdoptedRequestId, event)) settleAdoptedPackChatRequest();
+  });
+}
+
+/** Ends the busy state of a Pack Chat request that main started, once its stream ends. */
+function settleAdoptedPackChatRequest(): void {
+  const binding = packChatRequestBinding;
+  packChatAdoptedRequestId = null;
+  packChatRequestActive = false;
+  packChatRequestId = null;
+  packChatRequestBinding = null;
+  stopPackChatActivityTracking();
+  renderChatPanel();
+  if (!binding) return;
+  void window.demoCreator.loadPackChat(binding).then((state) => {
+    if (packChatWorkspaceSnapshot?.workspaceId !== state.workspaceId) return;
+    replacePackChatState(state);
+    renderChatPanel();
+  }).catch((error: unknown) => {
+    console.error("Could not reload Pack Chat after the request ended:", error);
   });
 }
 
@@ -6206,6 +6234,7 @@ async function sendReviewedPackChat(
   }
   packChatBusy = true;
   packChatRequestActive = true;
+  packChatAdoptedRequestId = null;
   packChatRequestId = review.reviewId;
   packChatToolTaskId = review.reviewId;
   packChatToolStatus = null;
@@ -6520,6 +6549,7 @@ async function resolvePackChoice(
     return;
   }
   packChoiceResolutionInFlight = true;
+  packChatAdoptedRequestId = null;
   packChoiceActiveRequestId = choice.requestId;
   packChoiceFocusId = choice.choiceId;
   if (owner.kind === "pack-intake") {

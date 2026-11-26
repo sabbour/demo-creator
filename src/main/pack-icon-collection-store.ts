@@ -305,7 +305,7 @@ export class PackIconCollectionStore {
         if (!verified || verified.byteLength !== bytes.byteLength || hash(verified) !== sha) {
           throw new Error("A staged icon Pack blob did not verify.");
         }
-        await rename(temporaryBlob, targetBlob);
+        await renameWithRetry(temporaryBlob, targetBlob);
       } catch (error) {
         await unlink(temporaryBlob).catch(() => undefined);
         throw error;
@@ -318,7 +318,7 @@ export class PackIconCollectionStore {
     try {
       const staged = await this.readRegularFile(temporary);
       if (!staged?.equals(data)) throw new Error("The staged icon Pack save did not verify.");
-      await rename(temporary, target);
+      await renameWithRetry(temporary, target);
     } catch (error) {
       await unlink(temporary).catch(() => undefined);
       throw error;
@@ -432,6 +432,29 @@ export class PackIconCollectionStore {
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
+    }
+  }
+}
+
+/**
+ * Replaces `target` with `temporary`. On Windows, a rename fails with EPERM, EACCES, or EBUSY
+ * while another handle, such as a virus scanner or a concurrent read, holds the target open.
+ * Those errors are brief, so the rename retries a few times before it fails.
+ */
+export async function renameWithRetry(
+  temporary: string,
+  target: string,
+  renameFile: (from: string, to: string) => Promise<void> = rename,
+  attempts = 6,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await renameFile(temporary, target);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code ?? "";
+      if (!["EPERM", "EACCES", "EBUSY"].includes(code) || attempt >= attempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
     }
   }
 }

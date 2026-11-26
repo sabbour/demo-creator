@@ -1227,6 +1227,9 @@ test("late Pack Chat activity rerenders instead of updating a detached root", as
     sameChatTaskBinding: (left: unknown, right: unknown) =>
       JSON.stringify(left) === JSON.stringify(right),
     markPackChatMessageAccepted: () => {},
+    endsAdoptedPackChatRequest: () => false,
+    packChatAdoptedRequestId: null,
+    settleAdoptedPackChatRequest: () => {},
     renderChatPanel: () => { renders += 1; },
     updatePackChatStreamNode: () => {},
     window: {
@@ -1472,6 +1475,9 @@ test("Pack intake and workspace live text updates one stable response and reject
       sameChatTaskBinding: (left: unknown, right: unknown) =>
         JSON.stringify(left) === JSON.stringify(right),
       markPackChatMessageAccepted: () => {},
+      endsAdoptedPackChatRequest: () => false,
+      packChatAdoptedRequestId: null,
+      settleAdoptedPackChatRequest: () => {},
       fluentPackChatActivity: (state: unknown) => ({
         host: new FakeElement("activity"),
         state,
@@ -2807,4 +2813,48 @@ test("late reference results cannot replace a newer workspace", async () => {
   await loading;
   assert.equal(h.context.packSnapshot, null);
   assert.equal(h.context.packReferences.length, 0);
+});
+
+test("a Pack Chat request adopted from a tool status settles on its terminal stream event", async () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "startPackChatActivityTracking");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const { endsAdoptedPackChatRequest } = await import("../src/shared/pack-chat-activity.js");
+  const scope = { kind: "pack-workspace", workspaceKind: "icons", binding: { workspaceId: "workspace", expectedWorkspaceRevision: 3 } };
+  // Main started the request at an older workspace revision than the one the renderer adopted it at.
+  const requestBinding = { ...scope, binding: { workspaceId: "workspace", expectedWorkspaceRevision: 1 } };
+  let listener: ((event: Record<string, unknown>) => void) | null = null;
+  let settled = 0;
+  const context = {
+    document: { createElement: () => ({ className: "", dataset: {}, parentElement: null, append() {}, prepend() {} }) },
+    stopPackChatActivityTracking: () => {},
+    chatRequestStatus: { textContent: "" },
+    packChatStreamText: "",
+    packChatActivityState: null,
+    packChatStreamNode: null,
+    packChatActivityUnsubscribe: null,
+    packChatAdoptedRequestId: "request-main",
+    createPackChatActivityState: (requestId: string) => ({ requestId, status: "running", lastSequence: 0, tools: [] }),
+    // A terminal event that the activity state ignores must still end the adopted request.
+    applyPackChatActivityEvent: (state: Record<string, unknown>) => state,
+    endsAdoptedPackChatRequest,
+    settleAdoptedPackChatRequest: () => { settled += 1; },
+    sameChatTaskBinding: (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right),
+    markPackChatMessageAccepted: () => {},
+    renderChatPanel: () => {},
+    updatePackChatStreamNode: () => {},
+    window: { demoCreator: { onChatStream: (next: typeof listener) => { listener = next; return () => {}; } } },
+  };
+  const start = runInNewContext(`${code}; startPackChatActivityTracking`, context) as
+    (requestId: string, requestScope: unknown) => void;
+  start("request-main", scope);
+  listener!({ agent: "Pack", requestId: "request-main", sequence: 5, binding: requestBinding, type: "delta", delta: "x" });
+  assert.equal(settled, 0);
+  listener!({ agent: "Pack", requestId: "request-main", sequence: 6, binding: requestBinding, type: "complete", message: "Done." });
+  assert.equal(settled, 1);
 });

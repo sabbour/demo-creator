@@ -23,6 +23,7 @@ win-unpacked/
 /.pack-runtime-*/
 /.resource-layout-*/
 /.dc-slice-recovery/
+/.scratch*/
 
 # Generated review output
 /artifacts/pack-ux-check/

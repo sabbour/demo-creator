@@ -391,3 +391,16 @@ export function summarizePackChatActivity(state: PackChatActivityState): string 
   }
   return count > 0 ? `Failed (${countText})` : "Failed";
 }
+
+/**
+ * Returns true when `event` ends a Pack Chat request that the renderer adopted from a tool status
+ * update. Main starts such a request itself, for example when Pack setup continues in the Pack
+ * stage, so no renderer call settles it; its terminal stream event must end the busy state.
+ */
+export function endsAdoptedPackChatRequest(
+  adoptedRequestId: string | null,
+  event: Pick<ChatStreamEvent, "type" | "requestId">,
+): boolean {
+  return adoptedRequestId !== null && event.requestId === adoptedRequestId &&
+    (event.type === "complete" || event.type === "error" || event.type === "cancelled");
+}

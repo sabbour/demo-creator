@@ -524,3 +524,13 @@ test("a failed host tool shows its short reason as secondary text and on hover",
   assert.match(markup, /title="The browser did not become visible and ready for agent control\."/u);
   assert.match(markup, /class="pack-chat-activity-tool-reason">The browser did not become visible/u);
 });
+
+test("an adopted Pack Chat request ends only on its own terminal stream event", async () => {
+  const { endsAdoptedPackChatRequest } = await import("../src/shared/pack-chat-activity.js");
+  assert.equal(endsAdoptedPackChatRequest("request-1", { type: "complete", requestId: "request-1" }), true);
+  assert.equal(endsAdoptedPackChatRequest("request-1", { type: "error", requestId: "request-1" }), true);
+  assert.equal(endsAdoptedPackChatRequest("request-1", { type: "cancelled", requestId: "request-1" }), true);
+  assert.equal(endsAdoptedPackChatRequest("request-1", { type: "delta", requestId: "request-1" }), false);
+  assert.equal(endsAdoptedPackChatRequest("request-1", { type: "complete", requestId: "request-2" }), false);
+  assert.equal(endsAdoptedPackChatRequest(null, { type: "complete", requestId: "request-1" }), false);
+});

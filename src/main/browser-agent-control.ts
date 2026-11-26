@@ -1112,6 +1112,46 @@ export class BrowserAgentControl {
     if (options?.source === "linkedFiles") {
       return this.discoverLinkedFileInventory(generation, browserId, tabId, page, address, options);
     }
+    const containerSelector = options?.containerSelector?.trim();
+    if (containerSelector && !await page.locator(containerSelector).count().catch(() => 0)) {
+      throw new Error(
+        `The container selector "${containerSelector.slice(0, 200)}" matched no element on this page, so no ` +
+          "category was opened. browser_snapshot shows ARIA roles, such as list and listitem, not HTML tag " +
+          "names. Use browser_icon_candidates to find the icon grid container.",
+      );
+    }
+    try {
+      return await this.discoverRenderedIconInventory(generation, browserId, tabId, page, address, options);
+    } catch (error) {
+      // A failed discovery can stop on another category page; return the shared page to where it started.
+      await this.restoreDiscoveryStartPage(generation, browserId, tabId, address);
+      throw error;
+    }
+  }
+
+  private async restoreDiscoveryStartPage(
+    generation: number,
+    browserId: string,
+    tabId: string,
+    address: string,
+  ): Promise<void> {
+    try {
+      const current = this.currentPage(generation, browserId, tabId);
+      if (current.address === address || new URL(current.address).origin !== new URL(address).origin) return;
+      await current.page.goto(address, { waitUntil: "domcontentloaded", timeout: actionTimeoutMs });
+    } catch {
+      // The original error explains the failure; a page that cannot return stays where it is.
+    }
+  }
+
+  private async discoverRenderedIconInventory(
+    generation: number,
+    browserId: string,
+    tabId: string,
+    page: Page,
+    address: string,
+    options: Parameters<BrowserAgentControl["discoverIconInventory"]>[1],
+  ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
     const startUrl = new URL(rootUrl.origin);
@@ -1216,8 +1256,9 @@ export class BrowserAgentControl {
             (element instanceof HTMLOptionElement && element.selected) ||
             (element instanceof HTMLInputElement &&
               ["checkbox", "radio"].includes(element.type) && element.checked));
-          if (categoryIndex > 0 || page.url() !== initialCategoryAddress) {
-            await this.waitForSettledIconGrid({
+          // Open every category from the category list, including the first one: the shared page
+          // can start on any category, so the starting grid is not assumed to be the first category.
+          await this.waitForSettledIconGrid({
             page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
             generation, browserId, tabId,
             ...(categoryActive
@@ -1226,8 +1267,7 @@ export class BrowserAgentControl {
                   previousFingerprint: beforeCategory.fingerprint,
                   click: () => this.clickWithCursor(category, actionTimeoutMs),
                 }),
-            });
-          }
+          });
         } catch (error) {
           unresolvedTargets.push({
             kind: "category",
@@ -1302,13 +1342,16 @@ export class BrowserAgentControl {
             const end = Math.min(elements.length, range.offset + range.limit);
             for (let index = range.offset; index < end; index++) {
               const element = elements[index]!;
-              if (!range.hasCustomContainer) {
-                if (element.closest('nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) {
-                  continue;
-                }
-                if (hasMain && !element.closest('main, [role="main"]')) {
-                  continue;
-                }
+              // Page chrome, such as navigation, a search box, or a toolbar, is not a library icon.
+              // With a container, skip only chrome inside that container, so a container that is
+              // itself inside a navigation region still works.
+              const chrome = element.closest(range.chromeSelector);
+              if (chrome && (!range.hasCustomContainer ||
+                  (!chrome.matches(range.containerSelector!) && chrome.closest(range.containerSelector!)))) {
+                continue;
+              }
+              if (hasMain && !element.closest('main, [role="main"]')) {
+                continue;
               }
               const style = globalThis.getComputedStyle(element);
               const bounds = element.getBoundingClientRect();
@@ -1472,6 +1515,9 @@ export class BrowserAgentControl {
             offset,
             limit: packLimitsIconCollectionV2.discoveryPageSize,
             hasCustomContainer,
+            containerSelector: gridSelector,
+            chromeSelector: 'nav, aside, header, footer, search, [role="search"], [role="navigation"], ' +
+              '[role="banner"], [role="contentinfo"], [role="toolbar"], [role="menubar"]',
             maxIdentitySvgChars: 256 * 1024,
             nameSelector: options?.nameSelector?.trim() || null,
             nameAttribute: options?.nameAttribute?.trim() || null,
@@ -3959,6 +4005,7 @@ export class BrowserAgentControl {
       ((globalThis as unknown as Record<string, {
         state: { replacements: number };
       }>)[key]?.state.replacements ?? 0), observer) : 0;
+    const addressBeforeClick = typeof input.page.url === "function" ? input.page.url() : "";
     if (input.click) {
       await input.click();
     }
@@ -4013,12 +4060,17 @@ export class BrowserAgentControl {
         last = current;
         lastMutationCount = mutationCount;
         lastReplacementCount = replacementCount;
+        // A click that opens another address is the requested target even when that page shows
+        // the same icons, for example a category page that matches the page it started from.
+        // The grid must then stay unchanged for the longer quiet period before it counts.
+        const navigated = Boolean(input.click) && typeof input.page.url === "function" &&
+          input.page.url() !== addressBeforeClick;
         const contentChanged = input.previousFingerprint === undefined ||
           current.fingerprint !== input.previousFingerprint ||
           current.observationId !== before.observationId ||
           replacementCount > 0;
         const requiredQuietMs = contentChanged ? 250 : 1500;
-        const activated = contentChanged || relevantMutationObserved;
+        const activated = contentChanged || relevantMutationObserved || navigated;
         if (!observer && activated && !current.busy) {
           if (Date.now() - quietSince < requiredQuietMs) {
             await new Promise((resolve) => setTimeout(resolve, 25));

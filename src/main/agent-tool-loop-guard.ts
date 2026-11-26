@@ -4,10 +4,18 @@ import { trustedPackChatToolLabel } from "../shared/pack-chat-activity.js";
 
 /** Repeats of one tool call without new information before the guard tells the agent to change approach. */
 export const repeatedCallWarningLimit = 3;
-/** Repeats of one tool call without new information before the guard ends the turn. */
+/** Repeats of one tool call without new information before the guard blocks that call. */
 export const repeatedCallStopLimit = 5;
-/** Failures in a row of one tool with the same error, with any arguments, before the guard ends the turn. */
+/** Repeats of one failing tool call, with the same arguments and error, before the guard blocks that call. */
 export const repeatedFailureStopLimit = 3;
+/** Failures with the same error code and message, across any tools and targets, before the guard warns. */
+export const repeatedWallWarningLimit = 3;
+/** Failures with the same error code and message, across any tools and targets, before the guard ends the turn. */
+export const repeatedWallStopLimit = 5;
+/** Calls to blocked steps before the guard ends the turn. */
+export const blockedCallStopLimit = 3;
+/** The number of recent outcomes per tool, and recent failures per turn, that the guard compares. */
+export const loopGuardHistorySize = 10;
 
 export interface AgentToolLoopGuardOptions {
   /** Ends the current agent turn and shows `message` to the author. */
@@ -79,10 +87,33 @@ function parsedError(text: string): { code: string; message: string; detail: str
     : null;
 }
 
-/** The repeat key of a failure: its error code and message, without per-call details such as a file path. */
-function failureKey(text: string): string {
+/** The signature of a failure: its error code and message, without per-call details such as a file path. */
+function failureSignature(text: string): string {
   const parsed = parsedError(text);
-  return parsed ? `failure\n${parsed.code}\n${parsed.message}` : `failure\n${text}`;
+  return parsed ? `${parsed.code}\n${parsed.message}` : text;
+}
+
+/** The outcome of one call: a failure with its target detail, or a success with its result. */
+function outcomeKey(view: ResultView, result: unknown): string {
+  if (!view.failed) return `success\n${digest(result)}`;
+  const detail = parsedError(view.text)?.detail ?? "";
+  return `failure\n${failureSignature(view.text)}\n${detail}`;
+}
+
+/** A digest of the call arguments that does not depend on object key order. */
+function argumentsDigest(value: unknown): string {
+  const normalize = (item: unknown): unknown => Array.isArray(item)
+    ? item.map(normalize)
+    : item && typeof item === "object"
+      ? Object.fromEntries(Object.keys(item as Record<string, unknown>).sort()
+        .map((key) => [key, normalize((item as Record<string, unknown>)[key])]))
+      : item;
+  return digest(normalize(value));
+}
+
+function remember<T>(history: T[], value: T): void {
+  history.push(value);
+  if (history.length > loopGuardHistorySize) history.shift();
 }
 
 function failure(text: string) {
@@ -111,20 +142,33 @@ function withNote(result: unknown, view: ResultView, note: string): unknown {
 }
 
 /**
- * Wraps one request's agent tools so the agent cannot repeat a call that brings no new
- * information. A repeat is a call of the same tool that returns the same result as its
- * previous call with the same arguments, or that fails with the same error code and message
- * as its previous call with any arguments. Per-call details in an error, such as a file path,
- * do not make a failure new. Calls of other tools in between do not reset the count. The
- * guard warns on the third repeated success and stops on the fifth; it warns on the second
- * identical failure in a row and stops on the third.
+ * Wraps one request's agent tools so the agent cannot repeat calls that bring no new
+ * information. The guard compares the last outcomes of each tool, so calls in between,
+ * including alternating calls, do not reset a count.
+ *
+ * - A repeated call is the same tool with the same arguments and the same outcome. The guard
+ *   warns on the third repeated success and blocks that call on the fifth. It warns on the
+ *   second identical failure and blocks that call on the third. A blocked call returns a
+ *   failure and does not reach the tool; other calls of the tool and other tools still run.
+ * - A wall is one error code and message that fails any calls, with any arguments or targets.
+ *   The guard warns on the third such failure and ends the turn on the fifth.
+ * - The guard also ends the turn when the agent calls blocked steps three times.
  */
 export function guardAgentToolLoops(
   tools: readonly Tool[],
   options: AgentToolLoopGuardOptions = {},
 ): Tool[] {
-  const lastCalls = new Map<string, { key: string; count: number }>();
+  const historyByTool = new Map<string, string[]>();
+  const recentFailures: string[] = [];
+  const blockedCalls = new Map<string, string>();
+  let blockedAttempts = 0;
   let stopped: string | null = null;
+
+  const endTurn = (agentText: string, authorMessage: string) => {
+    stopped = agentText;
+    options.onLoopStop?.(authorMessage);
+    return failure(stopped);
+  };
 
   return tools.map((tool) => {
     const handler = tool.handler;
@@ -133,41 +177,72 @@ export function guardAgentToolLoops(
       ...tool,
       handler: async (args: unknown, invocation: ToolInvocation) => {
         if (stopped) return failure(stopped);
+        const label = trustedPackChatToolLabel(tool.name);
+        const callKey = `${tool.name}\n${argumentsDigest(args)}`;
+        const blocked = blockedCalls.get(callKey);
+        if (blocked) {
+          blockedAttempts++;
+          if (blockedAttempts >= blockedCallStopLimit) {
+            return endTurn(
+              `Stopped: the agent called blocked steps ${blockedAttempts} times. ` +
+                "Return your final answer now and tell the author what blocked you.",
+              `The agent stopped because it kept repeating "${label}" after the step was blocked. ` +
+                "Send a new message to try a different approach.",
+            );
+          }
+          return failure(blocked);
+        }
         const result = await handler(args, invocation);
         const view = viewResult(result);
         if (!view.failed && pageActionTools.has(tool.name)) {
-          lastCalls.delete(tool.name);
+          historyByTool.delete(tool.name);
           return result;
         }
-        const key = view.failed
-          ? failureKey(view.text)
-          : `success\n${digest(args)}\n${digest(result)}`;
-        const previous = lastCalls.get(tool.name);
-        const count = previous?.key === key ? previous.count + 1 : 1;
-        lastCalls.set(tool.name, { key, count });
-        const label = trustedPackChatToolLabel(tool.name);
         if (view.failed) {
           options.onToolFailure?.({ toolName: tool.name, label, reason: readableError(view.text) });
         }
-        const warningLimit = view.failed ? repeatedFailureStopLimit - 1 : repeatedCallWarningLimit;
-        const stopLimit = view.failed ? repeatedFailureStopLimit : repeatedCallStopLimit;
-        if (count < warningLimit) return result;
-
+        const history = historyByTool.get(tool.name) ?? [];
+        historyByTool.set(tool.name, history);
+        const entry = `${callKey}\n${outcomeKey(view, result)}`;
+        remember(history, entry);
+        const count = history.filter((item) => item === entry).length;
+        let wallCount = 0;
+        if (view.failed) {
+          const signature = failureSignature(view.text);
+          remember(recentFailures, signature);
+          wallCount = recentFailures.filter((item) => item === signature).length;
+        }
         const outcome = view.failed
           ? `failed with the same error: ${readableError(view.text)}`
           : "returned the same result";
-        if (count >= stopLimit) {
-          stopped = `Stopped: ${tool.name} repeated ${count} times without new information. ` +
-            "Return your final answer now and tell the author what blocked you.";
-          options.onLoopStop?.(
-            `The agent stopped because "${label}" ${outcome} ${count} times in a row. ` +
-            "Send a new message to try a different approach.",
+        if (wallCount >= repeatedWallStopLimit) {
+          return endTurn(
+            `Stopped: the same error repeated ${wallCount} times across steps. ` +
+              "Return your final answer now and tell the author what blocked you.",
+            `The agent stopped because "${label}" ${outcome} ${wallCount} times. ` +
+              "Send a new message to try a different approach.",
           );
-          return failure(stopped);
         }
-        return withNote(result, view,
-          `Loop guard: ${tool.name} repeated ${count} times without new information. ` +
-          "Do not repeat this call. Change approach, or stop and tell the author what blocked you.");
+        const warningLimit = view.failed ? repeatedFailureStopLimit - 1 : repeatedCallWarningLimit;
+        const stopLimit = view.failed ? repeatedFailureStopLimit : repeatedCallStopLimit;
+        if (count >= stopLimit) {
+          const block = `Stopped: ${tool.name} repeated ${count} times without new information. ` +
+            `Do not call ${tool.name} with these arguments again in this turn. ` +
+            "Change approach, or return your final answer and tell the author what blocked you.";
+          blockedCalls.set(callKey, block);
+          return failure(view.failed ? `${block} Last error: ${readableError(view.text)}` : block);
+        }
+        if (count >= warningLimit) {
+          return withNote(result, view,
+            `Loop guard: ${tool.name} repeated ${count} times without new information. ` +
+            "Do not repeat this call. Change approach, or stop and tell the author what blocked you.");
+        }
+        if (wallCount >= repeatedWallWarningLimit) {
+          return withNote(result, view,
+            `Loop guard: this error repeated ${wallCount} times across steps. ` +
+            "Do not retry the same way. Change approach, or stop and tell the author what blocked you.");
+        }
+        return result;
       },
     };
   });

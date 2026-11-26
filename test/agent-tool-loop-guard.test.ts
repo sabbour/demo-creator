@@ -18,7 +18,7 @@ function fakeTool(name: string, run: (args: unknown) => unknown): Tool & { calls
   return tool;
 }
 
-test("loop guard warns on the 3rd identical browser_list_tabs call and ends the turn on the 5th", async () => {
+test("loop guard warns on the 3rd identical browser_list_tabs call, blocks it on the 5th, and ends the turn when the agent keeps calling it", async () => {
   const listTabs = fakeTool("browser_list_tabs", () =>
     JSON.stringify({ activeTabId: "tab-1", tabs: [{ tabId: "tab-1", address: "https://cloud.google.com" }], limit: 4 }));
   const stops: string[] = [];
@@ -30,44 +30,52 @@ test("loop guard warns on the 3rd identical browser_list_tabs call and ends the 
   assert.doesNotMatch(String(results[1]), /Loop guard/u);
   assert.match(String(results[2]), /Loop guard: browser_list_tabs repeated 3 times without new information/u);
   assert.match(String(results[3]), /repeated 4 times/u);
-  assert.deepEqual(results[4], {
-    textResultForLlm: "Stopped: browser_list_tabs repeated 5 times without new information. " +
-      "Return your final answer now and tell the author what blocked you.",
-    resultType: "failure",
-  });
+  assert.match((results[4] as { textResultForLlm: string }).textResultForLlm,
+    /^Stopped: browser_list_tabs repeated 5 times without new information\. Do not call browser_list_tabs with these arguments again/u);
+  assert.deepEqual(stops.slice(0, 0), []);
+  assert.equal((results[5] as { textResultForLlm: string }).textResultForLlm,
+    (results[4] as { textResultForLlm: string }).textResultForLlm, "a blocked call returns the block reason");
   assert.deepEqual(stops, [
-    "The agent stopped because \"Listing target tabs\" returned the same result 5 times in a row. " +
+    "The agent stopped because it kept repeating \"Listing target tabs\" after the step was blocked. " +
       "Send a new message to try a different approach.",
   ]);
-  assert.equal(listTabs.calls, 5, "calls after the stop do not reach the tool");
+  assert.match((results[7] as { textResultForLlm: string }).textResultForLlm, /^Stopped: the agent called blocked steps 3 times/u);
+  assert.equal(listTabs.calls, 5, "blocked calls do not reach the tool");
   assert.equal((results[29] as { resultType: string }).resultType, "failure");
 });
 
-test("loop guard counts the same failure of one tool even when other tools run in between", async () => {
+test("loop guard blocks the same failing call even when other tools run in between, and other tools keep running", async () => {
   const openTab = fakeTool("browser_open_tab", () => ({
     textResultForLlm: "The browser action failed: The browser did not become visible and ready for agent control.",
     resultType: "failure",
   }));
-  const listTabs = fakeTool("browser_list_tabs", () => JSON.stringify({ activeTabId: null, tabs: [], limit: 4 }));
+  let snapshots = 0;
+  const snapshot = fakeTool("browser_snapshot", () => `Page ${snapshots++}`);
   const stops: string[] = [];
-  const [guardedOpen, guardedList] = guardAgentToolLoops([openTab, listTabs], {
+  const [guardedOpen, guardedSnapshot] = guardAgentToolLoops([openTab, snapshot], {
     onLoopStop: (message) => stops.push(message),
   });
   const openResults: Array<{ textResultForLlm: string; resultType: string }> = [];
-  for (let call = 1; call <= 5; call++) {
+  for (let call = 1; call <= 4; call++) {
     openResults.push(await guardedOpen!.handler!({ url: "https://github.com/kubernetes/community" }, invocation) as
       { textResultForLlm: string; resultType: string });
-    await guardedList!.handler!({}, invocation);
+    assert.match(String(await guardedSnapshot!.handler!({}, invocation)), /^Page \d+$/u);
   }
   assert.equal(openResults[0]!.textResultForLlm.startsWith("The browser action failed"), true);
   assert.match(openResults[1]!.textResultForLlm,
     /^Loop guard: browser_open_tab repeated 2 times without new information\. .*Last error: The browser did not become visible/u);
   assert.match(openResults[2]!.textResultForLlm, /^Stopped: browser_open_tab repeated 3 times/u);
-  assert.equal(openTab.calls, 3, "calls after the stop do not reach the tool");
-  assert.match(stops[0]!, /"Opening target tab" failed with the same error: The browser did not become visible/u);
+  assert.match(openResults[3]!.textResultForLlm, /^Stopped: browser_open_tab repeated 3 times/u);
+  assert.equal(openTab.calls, 3, "the blocked call does not reach the tool");
+  assert.equal(snapshot.calls, 4, "other tools still run after one call is blocked");
+  const other = await guardedOpen!.handler!({ url: "https://example.test/" }, invocation) as { textResultForLlm: string };
+  assert.match(other.textResultForLlm, /^Loop guard: this error repeated 4 times across steps/u,
+    "the same tool with other arguments still runs");
+  assert.equal(openTab.calls, 4);
+  assert.deepEqual(stops, []);
 });
 
-test("loop guard stops the third identical import failure even when arguments and file paths differ", async () => {
+test("loop guard does not block failures on distinct targets, but ends the turn on the fifth failure with the same error", async () => {
   let call = 0;
   const importIcons = fakeTool("pack_import_source_icons", () => JSON.stringify({
     ok: false,
@@ -77,37 +85,57 @@ test("loop guard stops the third identical import failure even when arguments an
       entryPath: `Category Icons/Icon ${++call}/SVG/icon-${call}.svg`,
     },
   }));
+  const listArchive = fakeTool("pack_list_archive_entries", () => JSON.stringify({ ok: true, entryCount: 3 }));
   const stops: string[] = [];
   const failures: string[] = [];
-  const [guarded] = guardAgentToolLoops([importIcons], {
+  const [guarded, guardedList] = guardAgentToolLoops([importIcons, listArchive], {
     onLoopStop: (message) => stops.push(message),
     onToolFailure: ({ reason }) => failures.push(reason),
   });
-  const results: unknown[] = [];
+  const results: Array<{ textResultForLlm: string }> = [];
   for (const planId of ["plan-1", "plan-2", "plan-3", "plan-4"]) {
-    results.push(await guarded!.handler!({ action: "commit", planId }, invocation));
+    results.push(await guarded!.handler!({ action: "commit", planId }, invocation) as { textResultForLlm: string });
   }
-  assert.match((results[1] as { textResultForLlm: string }).textResultForLlm, /^Loop guard: .* repeated 2 times/u);
-  assert.match((results[2] as { textResultForLlm: string }).textResultForLlm, /^Stopped: pack_import_source_icons repeated 3 times/u);
-  assert.equal(importIcons.calls, 3);
+  assert.doesNotMatch(JSON.stringify(results[1]), /Loop guard|Stopped/u, "distinct targets are not repeats");
+  assert.match(results[2]!.textResultForLlm, /^Loop guard: this error repeated 3 times across steps/u);
+  assert.equal(importIcons.calls, 4, "no call is blocked");
+  assert.deepEqual(stops, []);
+  assert.match(String(await guardedList!.handler!({ fileId: "file-1" }, invocation)), /entryCount/u,
+    "other tools still run");
+  const fifth = await guarded!.handler!({ action: "commit", planId: "plan-5" }, invocation) as { textResultForLlm: string };
+  assert.match(fifth.textResultForLlm, /^Stopped: the same error repeated 5 times across steps/u);
   assert.equal(stops.length, 1);
-  assert.match(stops[0]!, /failed with the same error: This SVG has active or external content.*3 times in a row/u);
+  assert.match(stops[0]!, /failed with the same error: This SVG has active or external content.*5 times/u);
   assert.equal(failures[0],
     "This SVG has active or external content and cannot be previewed safely. (Category Icons/Icon 1/SVG/icon-1.svg)");
 });
 
-test("a different error code from the same tool starts a new failure count", async () => {
-  let call = 0;
-  const importIcons = fakeTool("pack_import_source_icons", () => JSON.stringify({
+test("loop guard counts repeats when the agent alternates two failing calls or two no-op calls", async () => {
+  const failing = fakeTool("pack_import_source_icons", (args) => JSON.stringify({
     ok: false,
-    error: { code: ++call % 2 ? "ICON_INVALID" : "SELECTION_AMBIGUOUS", message: "Failed." },
+    error: { code: (args as { planId: string }).planId === "a" ? "STALE_HANDLE" : "SELECTION_AMBIGUOUS", message: "Failed." },
   }));
-  const stops: string[] = [];
-  const [guarded] = guardAgentToolLoops([importIcons], { onLoopStop: (message) => stops.push(message) });
-  for (let attempt = 0; attempt < 6; attempt++) await guarded!.handler!({ action: "commit" }, invocation);
-  assert.deepEqual(stops, []);
-});
+  const [guardedFailing] = guardAgentToolLoops([failing]);
+  const failed: string[] = [];
+  for (const planId of ["a", "b", "a", "b", "a", "b"]) {
+    failed.push((await guardedFailing!.handler!({ action: "commit", planId }, invocation) as { textResultForLlm: string })
+      .textResultForLlm);
+  }
+  assert.match(failed[2]!, /^Loop guard: pack_import_source_icons repeated 2 times/u);
+  assert.match(failed[4]!, /^Stopped: pack_import_source_icons repeated 3 times/u);
+  assert.match(failed[5]!, /^Stopped: pack_import_source_icons repeated 3 times/u);
+  assert.equal(failing.calls, 6);
 
+  const noOp = fakeTool("browser_list_tabs", (args) => `Tabs ${(args as { tabId: string }).tabId}`);
+  const [guardedNoOp] = guardAgentToolLoops([noOp]);
+  const listed: unknown[] = [];
+  for (let call = 0; call < 10; call++) {
+    listed.push(await guardedNoOp!.handler!({ tabId: call % 2 ? "b" : "a" }, invocation));
+  }
+  assert.match(String(listed[4]), /Loop guard: browser_list_tabs repeated 3 times/u);
+  assert.match((listed[8] as { textResultForLlm: string }).textResultForLlm, /^Stopped: browser_list_tabs repeated 5 times/u);
+  assert.match((listed[9] as { textResultForLlm: string }).textResultForLlm, /^Stopped: browser_list_tabs repeated 5 times/u);
+});
 test("loop guard ignores repeated successful page actions whose page can still change", async () => {
   const scroll = fakeTool("browser_scroll", () => "Scrolled down.");
   const stops: string[] = [];

@@ -5464,3 +5464,82 @@ test("browser_discover_icon_inventory says when it replaced an inventory from an
   assert.match(storage.note, /categorySelector/u);
   await control.stop();
 });
+
+test("discoverIconInventory opens every listed category when it starts on a later category and skips search chrome", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const iconsByCategory: Record<string, string[]> = {
+    compute: ["Virtual Machines", "Batch"],
+    storage: ["Blob Storage"],
+  };
+  await page.route("https://example.test/**", (route) => {
+    const category = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    const tiles = (iconsByCategory[category] ?? []).map((name, index) =>
+      `<li><button data-icon-id="${category}-${index}" aria-label="${name}">` +
+      `<svg width="24" height="24"><rect width="${10 + index}" height="${category.length}"/></svg></button></li>`).join("");
+    return route.fulfill({
+      contentType: "text/html",
+      body: `
+        <nav>
+          <a href="/browse/azure-icons/compute">Compute</a>
+          <a href="/browse/azure-icons/storage">Storage</a>
+        </nav>
+        <main id="main">
+          <h1>${category}</h1>
+          <search><input aria-label="Search"><button aria-label="Search">
+            <svg width="16" height="16"><circle cx="8" cy="8" r="6"/></svg></button></search>
+          <ul>${tiles}</ul>
+        </main>
+      `,
+    });
+  });
+  await page.goto("https://example.test/browse/azure-icons/storage");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#main",
+    categorySelector: 'nav a[href="/browse/azure-icons/compute"], nav a[href="/browse/azure-icons/storage"]',
+    expectedTotal: 3,
+  });
+  assert.deepEqual(inventory.items.map((item) => [item.name, item.categoryPath]), [
+    ["Virtual Machines", ["Compute"]],
+    ["Batch", ["Compute"]],
+    ["Blob Storage", ["Storage"]],
+  ], JSON.stringify(inventory.items.map((item) => item.name)));
+  assert.equal(inventory.totalCount, 3);
+  assert.equal(inventory.countGap, 0);
+  await control.stop();
+});
+
+test("a failed category discovery returns the shared page to its start, and a container that matches nothing fails before any click", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <nav>
+        <a href="/browse/azure-icons/compute">Compute</a>
+        <a href="/browse/azure-icons/storage">Storage</a>
+      </nav>
+      <main id="main"><div role="list"><div role="listitem"><span>No icons here</span></div></div></main>
+    `,
+  }));
+  await page.goto("https://example.test/browse/azure-icons/compute");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const categorySelector = 'nav a[href="/browse/azure-icons/compute"], nav a[href="/browse/azure-icons/storage"]';
+
+  await assert.rejects(control.discoverIconInventory(browserId, { containerSelector: "main ul", categorySelector }),
+    /matched no element on this page, so no category was opened\. .*browser_icon_candidates/u);
+  assert.equal(new URL(page.url()).pathname, "/browse/azure-icons/compute");
+
+  await assert.rejects(control.discoverIconInventory(browserId, { containerSelector: "#main", categorySelector }),
+    /did not expose any icon elements/u);
+  assert.equal(new URL(page.url()).pathname, "/browse/azure-icons/compute",
+    "the walk opened Storage, then returned to the start page");
+  await control.stop();
+});

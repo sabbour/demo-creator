@@ -937,3 +937,20 @@ function createPipePair(): {
 function createQueue(): PipeQueue {
   return { items: [], waiters: [], ended: false };
 }
+
+test("icon Pack saves retry a rename that Windows briefly blocks", async () => {
+  const { renameWithRetry } = await import("../src/main/pack-icon-collection-store.js");
+  const busy = (code: string) => Object.assign(new Error(code), { code });
+  let calls = 0;
+  await renameWithRetry("a.tmp", "a", async () => {
+    calls += 1;
+    if (calls < 3) throw busy("EPERM");
+  });
+  assert.equal(calls, 3);
+  let denied = 0;
+  await assert.rejects(renameWithRetry("b.tmp", "b", async () => { denied += 1; throw busy("ENOENT"); }), /ENOENT/u);
+  assert.equal(denied, 1, "other errors fail at once");
+  let always = 0;
+  await assert.rejects(renameWithRetry("c.tmp", "c", async () => { always += 1; throw busy("EBUSY"); }, 3), /EBUSY/u);
+  assert.equal(always, 3);
+});
