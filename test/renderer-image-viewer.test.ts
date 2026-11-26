@@ -316,7 +316,38 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
     loadFunction(source, "syncReferenceImageSelectionButtons", context);
   }
   if (name === "createM1dReferenceBrowserPanel") {
-    loadFunction(source, "createM1dBrowserEmptyState", context);
+    context.packChatRequestId ??= null;
+    context.packIntakeRequestId ??= null;
+    context.chatRequestActive ??= false;
+    context.activeChatMessageId ??= "";
+    context.packChatToolStatus ??= null;
+    context.packChatToolTaskId ??= null;
+    context.submitM1dBrowserAddress ??= async () => {};
+    context.navigateM1dBrowserHistory ??= async () => {};
+    context.shareBrowserWithAgent ??= async () => {};
+    context.stopSharingBrowserAgent ??= async () => {};
+    context.handoffM1dBrowser ??= async () => {};
+    context.closeM1dPopup ??= async () => {};
+    context.browserSafetyDialog ??= { showModal: () => {} };
+    const canvasSource = context.__browserCanvasSource;
+    if (typeof canvasSource !== "string") throw new Error("BrowserCanvas source is unavailable.");
+    for (const dependency of [
+      "safeHost",
+      "emptyBrowserState",
+      "createBrowserAddressBar",
+      "createBrowserTabs",
+      "createViewportMenu",
+      "browserAgentActionStatus",
+      "browserAgentIsDriving",
+      "createBrowserEmptyState",
+      "appendBrowserCanvasControls",
+      "BrowserCanvas",
+    ]) loadFunction(canvasSource, dependency, context);
+    for (const dependency of [
+      "m1dBrowserSourceUrl",
+      "activeCanvasTurnId",
+      "emptyState",
+    ]) loadFunction(source, dependency, context);
   }
   const declaration = findFunction(source, name);
   const functionText = declaration.getText().replace(/^export\s+/, "");
@@ -1018,6 +1049,10 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   let attempts = 0;
   let closes = 0;
   const context: TestContext = {
+    __browserCanvasSource: await readFile(
+      path.join(process.cwd(), "src", "renderer", "browser-canvas.ts"),
+      "utf8",
+    ),
     project: { references: [makeReference("page")] },
     activeProjectFilePath: "C:\\project\\demo.yaml",
     version: projectVersion,
@@ -1100,8 +1135,6 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     } } }
   };
   loadFunction(source, "browserIconButton", context);
-  loadFunction(source, "appendBrowserAgentControls", context);
-  loadFunction(source, "createM1dReferenceBrowserAddressBar", context);
   const createPanel = loadFunction(source, "createM1dReferenceBrowserPanel", context);
   context.render = () => { panel = createPanel() as MockNode; };
   context.readM1dPage = loadFunction(source, "readM1dPage", context);

@@ -1,7 +1,7 @@
 import type {
   ReferenceBrowserStateV3,
 } from "../shared/reference-browser.js";
-import type { BrowserAgentTarget } from "./browser-agent-control.js";
+import type { BrowserAgentTarget } from "./browser-session.js";
 
 export interface AgentBrowserTargetLifecycle {
   navigate(address: string): Promise<unknown>;

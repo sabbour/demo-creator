@@ -55,9 +55,11 @@ Protocol (MCP) tools excluded through `excludedTools` and configuration
 discovery disabled through `enableConfigDiscovery: false`. Register workspace
 tools only for Pack sessions alongside the existing approved custom tools.
 
-Keep the [browser tool controller](../../src/main/browser-agent-control.ts) and
+Keep the [browser tool controller](../../src/main/browser-agent-control.ts),
+the [shared tool binding](../../src/main/browser-tools.ts), and
 [Pack canvas tools](../../src/main/pack-creator-workspace.ts) on the host.
-The browser uses the host's WebView2 control for Windows SSO.
+The shared [Browser session](../../src/main/browser-session.ts) uses owner
+adapters and the host's WebView2 control for Windows SSO.
 
 - **One approval per site per Pack.** Before opening an undecided external
   site for the agent, Main shows the normalized source address in a Pack Chat
@@ -157,20 +159,26 @@ step budget.
 
 ### Tool loop guard
 
-The host wraps every Pack task tool. A call repeats when the same tool returns
-the same result for the same arguments, or fails with the same error code and
-message with any arguments. Details that change per call, such as the file
-path in an import error, do not make a failure new. Calls of other tools in
-between do not reset the count. Successful page actions, such as click, type,
-press, and scroll, do not count because the page can change without a
-different result text.
+The host wraps every Pack task tool and compares the last 10 outcomes of each
+tool, so calls in between, including alternating calls, do not reset a count.
+Successful page actions, such as click, type, press, and scroll, do not count
+because the page can change without a different result text.
 
-1. On the third repeated result, or the second identical failure in a row,
+1. A repeated call is the same tool with the same arguments and the same
+   outcome. On the third repeated result, or the second identical failure,
    the tool result tells the agent that the call brought no new information
    and that it must change approach or stop and explain.
-2. On the fifth repeated result, or the third identical failure in a row, the
-   host ends the turn and shows the author a plain message that names the
-   step. Later calls in that request return a failure and do not reach the
+2. On the fifth repeated result, or the third identical failure, the host
+   blocks that call for the rest of the turn. A blocked call returns a failure
+   and does not reach the tool. The same tool with other arguments, and all
+   other tools, still run.
+3. A wall is one error code and message that fails calls with any tools,
+   arguments, or targets, such as the same import error for different files.
+   On the third such failure the tool result warns the agent. On the fifth,
+   the host ends the turn and shows the author a plain message that names the
+   step.
+4. When the agent calls blocked steps three times, the host also ends the
+   turn. Later calls in that request return a failure and do not reach the
    tool.
 
 When a request fails for a reason that Copilot does not explain, the chat

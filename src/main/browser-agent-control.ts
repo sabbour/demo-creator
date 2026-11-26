@@ -28,15 +28,18 @@ import type {
   PackWorkspaceBrowserOwnerBinding,
 } from "./pack-creator-owner.js";
 import { PackSiteApprovalStore, type PermissionService } from "./permissions.js";
+import {
+  normalizePackScopeKey,
+  packScopeKeyForBrowserOwner,
+  sameBrowserOwner,
+  type BrowserOwnerToken,
+} from "./browser-owner-adapters.js";
+import type { BrowserAgentTarget } from "./browser-session.js";
 
 const requireFromMain = createRequire(__filename);
 
-export interface BrowserAgentTarget {
-  browserId: string;
-  port: number;
-  reused?: boolean;
-  cancel?(): Promise<void>;
-}
+export type { BrowserAgentTarget } from "./browser-session.js";
+export type { BrowserOwnerToken } from "./browser-owner-adapters.js";
 
 export interface BrowserAgentControlOptions {
   /** Returns the open browser in this window that the agent can control, if any. */
@@ -90,14 +93,6 @@ export interface BrowserAgentControlOptions {
   packApprovalsFilePath?: string;
   packInventoryDirectory?: string;
   encodeViewportImage?(png: Uint8Array, maxWidth: number): Uint8Array;
-}
-
-export interface BrowserOwnerToken {
-  kind: "pack" | "project";
-  id: string;
-  generation: number;
-  projectVersion?: string | undefined;
-  packScopeKey?: string | undefined;
 }
 
 export interface PackBrowserIconAssetRequestV1 {
@@ -5129,13 +5124,8 @@ export class BrowserAgentControl {
   }
 
   private packScopeKeyForOwner(owner: BrowserOwnerToken | null): string | null {
-    if (!owner || owner.kind !== "pack") return null;
-    const raw = owner.packScopeKey
-      ? normalizePackScopeKey(owner.packScopeKey)
-      : owner.id.startsWith("intake-")
-        ? `intake:${owner.id}`
-        : `pack:${owner.id}`;
-    return this.resolvePromotedScopeKey(raw);
+    const scope = packScopeKeyForBrowserOwner(owner);
+    return scope ? this.resolvePromotedScopeKey(scope) : null;
   }
 
   private sessionKey(owner: BrowserOwnerToken | null): string {
@@ -6087,17 +6077,6 @@ function requireWebAddress(value: unknown): string {
   return url.href;
 }
 
-function sameBrowserOwner(
-  left: BrowserOwnerToken,
-  right: BrowserOwnerToken | null,
-): boolean {
-  return Boolean(right &&
-    left.kind === right.kind &&
-    left.id === right.id &&
-    left.generation === right.generation &&
-    left.projectVersion === right.projectVersion);
-}
-
 function safePageAddress(address: string): string {
   return new URL(address).origin;
 }
@@ -6113,21 +6092,6 @@ export function safeOrigin(address: string): string | null {
   } catch {
     return null;
   }
-}
-
-function normalizePackScopeKey(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") ||
-      !/^[a-zA-Z0-9:._-]{1,160}$/u.test(trimmed)) {
-    throw new Error("The Pack scope key is invalid.");
-  }
-  if (trimmed.startsWith("pack:") || trimmed.startsWith("intake:")) {
-    return trimmed;
-  }
-  if (trimmed.startsWith("intake-")) {
-    return `intake:${trimmed}`;
-  }
-  return `pack:${trimmed}`;
 }
 
 function scopeOwnerId(scopeKey: string): string {

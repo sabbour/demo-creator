@@ -133,13 +133,13 @@ test("browser-origin approval dialog has no automatic close timer", async () => 
 });
 
 test("the author can stop sharing while the browser is loading", async () => {
-  const source = await readFile("src/renderer/index.ts", "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const file = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = [
-    "activeCanvasTurnId",
     "browserAgentIsDriving",
-    "browserIconButton",
-    "appendBrowserAgentControls",
+    "browserAgentActionStatus",
+    "createViewportMenu",
+    "appendBrowserCanvasControls",
   ].map(name => {
     const declaration = file.statements.find(item =>
       ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -153,44 +153,57 @@ test("the author can stop sharing while the browser is loading", async () => {
     label: string; onClick: () => void; disabled?: boolean; attributes: Map<string, string>
   }> = [];
   const stops: string[] = [];
-  const appendBrowserAgentControls = runInNewContext(
-    `${code}; appendBrowserAgentControls`,
+  const dependencies = {
+    iconButton: (text: string, _icon: string, onClick: () => void, disabled: boolean) => {
+      const attributes = new Map<string, string>();
+      const value = {
+        disabled, label: text, onClick, attributes,
+        setAttribute: (name: string, value: string) => { attributes.set(name, value); }
+      };
+      buttons.push(value);
+      return value;
+    },
+    button: (text: string, onClick: () => void, options?: { disabled?: boolean; ariaLabel?: string }) => {
+      const attributes = new Map<string, string>();
+      const value = {
+        ...options, label: options?.ariaLabel ?? text, onClick, attributes,
+        setAttribute: (name: string, value: string) => { attributes.set(name, value); }
+      };
+      buttons.push(value);
+      return value;
+    },
+    textElement: () => ({ setAttribute: () => {} }),
+    fluentIcon: () => ({ setAttribute: () => {} }),
+    errorText: (value: string) => value,
+    emptyState: () => ({ setAttribute: () => {} }),
+  };
+  const viewportPresets = [
+    { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
+  ];
+  const appendBrowserCanvasControls = runInNewContext(
+    `${code}; appendBrowserCanvasControls`,
     {
-      m1dBrowserAgentState: { sharing: true, browserId: "browser" },
-      m1dBrowserOperationPending: false,
-      packScreen: false,
-      packOwner: null,
-      packIntakeState: null,
-      packChatRequestId: "request",
-      packIntakeRequestId: null,
-      chatRequestActive: false,
-      activeChatMessageId: "",
-      packChatToolStatus: null,
-      packChatToolTaskId: null,
       document: { createElement: () => ({ append() {}, setAttribute() {}, addEventListener() {} }) },
-      button: (text: string, onClick: () => void, options?: { disabled?: boolean; ariaLabel?: string }) => {
-        const attributes = new Map<string, string>();
-        const value = {
-          ...options, label: options?.ariaLabel ?? text, onClick, attributes,
-          setAttribute: (name: string, value: string) => { attributes.set(name, value); }
-        };
-        buttons.push(value);
-        return value;
-      },
-      textElement: () => ({ setAttribute: () => {} }),
-      fluentIcon: () => ({ setAttribute: () => {} }),
-      browserViewportPresets: [
-        { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
-      ],
-      runM1dBrowserOperation: async () => {},
-      layoutM1dReferenceBrowser: async () => {},
-      stopSharingBrowserAgent: (browserId: string) => { stops.push(browserId); }
+      exports: {},
     }
   ) as (panel: { append(...elements: unknown[]): void },
     toolbar: { append(...elements: unknown[]): void },
-    state: { browserId: string; kind: string; navigationStatus: string }) => void;
-  appendBrowserAgentControls({ append: () => {} }, { append: () => {} }, {
-    browserId: "browser", kind: "ready", navigationStatus: "loading"
+    props: Record<string, unknown>) => void;
+  appendBrowserCanvasControls({ append: () => {} }, { append: () => {} }, {
+    state: { browserId: "browser", kind: "ready", navigationStatus: "loading" },
+    agentState: { sharing: true, browserId: "browser", error: null },
+    operationPending: false,
+    packShareEligible: true,
+    activeTurn: true,
+    dependencies,
+    viewportPresets,
+    onStopSharing: (browserId: string) => { stops.push(browserId); },
+    onShare: async () => {},
+    onHandoff: async () => {},
+    onClosePopup: async () => {},
+    onCloseBrowser: async () => {},
+    onShowAccessInformation: async () => {},
+    onSelectViewport: async () => {},
   });
   const share = buttons.find(({ label }) => label === "Shared");
   assert.ok(share);

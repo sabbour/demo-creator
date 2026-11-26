@@ -13,6 +13,7 @@ import {
 } from "../src/renderer/reference-browser-layout.js";
 import { toPhysicalBounds } from "../src/main/reference-browser.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
+import { createBrowserEmptyState } from "../src/renderer/browser-canvas.js";
 
 test("fitted browser lays the page out at exactly the preset size at any pane and display scale", () => {
   const panes = [
@@ -105,7 +106,8 @@ test("browser fit centers the snapped page with equal gutters of at least 20 CSS
 });
 
 test("page-load notices overlay the viewport and never move the fitted page box", async () => {
-  const renderer = await readFile("src/renderer/index.ts", "utf8");
+  const renderer = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const shell = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
   // The notice row lives inside the viewport, so showing it does not resize the viewport.
   assert.match(renderer, /statusRow\.append\(status\);\s*viewport\.prepend\(statusRow\);/);
@@ -113,7 +115,7 @@ test("page-load notices overlay the viewport and never move the fitted page box"
   const row = styles.match(/\.reference-browser-status-row\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(row, /position:\s*absolute/);
   assert.match(row, new RegExp(`height:\\s*${browserStatusRowHeight}px`));
-  assert.match(renderer, /fitBrowserViewport\(browserPageArea\(bounds\)/);
+  assert.match(shell, /fitBrowserViewport\(browserPageArea\(bounds\)/);
   for (const pane of [
     { x: 266, y: 183, width: 768, height: 706 },
     { x: 266, y: 183, width: 1400, height: 520 },
@@ -159,7 +161,8 @@ test("browser state messages render once per animation frame", async () => {
 });
 
 test("browser address fills the toolbar and risk details stay in the access dialog", async () => {
-  const renderer = await readFile("src/renderer/index.ts", "utf8");
+  const renderer = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const shell = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
   assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*140px;[^}]*flex:\s*1 1 0;[^}]*border-radius:[^}]*background:/s);
   assert.doesNotMatch(renderer, /m1d-reference-browser-go|reference-browser-address-go/);
@@ -167,10 +170,10 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(renderer, /text: sharedHere \? "Shared" : "Share"/);
   assert.match(renderer, /THESIS: One quiet bar tells who drives; the toolbar only navigates\./);
   assert.doesNotMatch(renderer, /toolbar\.append\(viewportSelect\)/);
-  assert.match(renderer, /statusBar\.append\(viewportMenu\)/);
+  assert.match(renderer, /statusBar\.append\(createViewportMenu\(props\)\)/);
   assert.match(styles, /\.reference-browser-status-bar\s*\{[^}]*height:\s*32px;[^}]*min-height:\s*32px/s);
   assert.match(styles, /\.reference-browser-status-bar\.is-agent-driving\s*\{[^}]*background:\s*var\(--colorBrandBackground2\)/s);
-  assert.match(renderer, /\(m1dBrowserAgentState\.tabs\?\.length \?\? 0\) > 1/);
+  assert.match(renderer, /\(props\.agentState\.tabs\?\.length \?\? 0\) > 1/);
   assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*display:\s*flex;[^}]*height:\s*24px/s);
   assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
   assert.match(styles, /\.canvas-tabs\s*\{[^}]*overflow:\s*hidden/s);
@@ -180,9 +183,9 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /\.browser-agent-tab\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/s);
   assert.match(styles, /\.browser-agent-context-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center[^}]*overflow:\s*hidden/s);
   assert.doesNotMatch(styles, /\.browser-agent-action-indicator\s*\{/);
-  assert.match(renderer, /actionStatusRow\.append\(tabs\)/);
+  assert.match(renderer, /actionStatusRow\.append\(createBrowserTabs\(props\)\)/);
   assert.match(renderer, /actionStatusRow\.hidden = actionStatusRow\.childElementCount === 0/);
-  assert.ok(renderer.indexOf("actionStatusRow.append(tabs)") <
+  assert.ok(renderer.indexOf("actionStatusRow.append(createBrowserTabs(props))") <
     renderer.indexOf('viewport.id = "m1d-reference-browser-viewport"'));
   assert.match(styles, /\.reference-browser-address:focus-within\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
   assert.match(styles, /\.reference-browser-address input:focus-visible\s*\{[^}]*outline:\s*0/s);
@@ -191,7 +194,7 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /\.reference-browser-address input\s*\{[^}]*margin:\s*0;[^}]*padding:\s*0;[^}]*font-size:\s*var\(--fontSizeBody\)/s);
   assert.doesNotMatch(renderer, /reference-browser-safety-line/);
   assert.doesNotMatch(styles, /reference-browser-safety-line/);
-  assert.match(renderer, /<dialog id="browser-safety-dialog"[\s\S]*?<h2 id="browser-safety-title">Browser access information<\/h2>[\s\S]*?Other local processes that can reach the port can control the page\./);
+  assert.match(shell, /<dialog id="browser-safety-dialog"[\s\S]*?<h2 id="browser-safety-title">Browser access information<\/h2>[\s\S]*?Other local processes that can reach the port can control the page\./);
 });
 
 test("browser success status is hidden while loading and failure feedback remains visible", async () => {
@@ -257,14 +260,6 @@ test("browser success status is hidden while loading and failure feedback remain
 });
 
 test("closed Browser uses a Pack source empty state and remains generic without one", async () => {
-  const source = await readFile("src/renderer/index.ts", "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "createM1dBrowserEmptyState");
-  assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
   type TestNode = {
     text: string;
     children: TestNode[];
@@ -280,56 +275,36 @@ test("closed Browser uses a Pack source empty state and remains generic without 
     action: undefined,
   });
   let submitted = "";
-  const context = {
-    packScreen: true,
-    packChatWorkspaceSnapshot: {
-      kind: "icon-collection",
-      references: [{ referenceId: "ref", url: "https://iconcloud.design/azure/" }],
-      sources: [],
-      assets: [],
-    } as {
-      kind: string;
-      references: Array<{ referenceId: string; url: string }>;
-      sources: never[];
-      assets: never[];
-    } | null,
-    packIntakeState: null as { scope: { references: string[] } } | null,
-    packReferences: [],
-    m1dAddressValue: "",
-    URL,
-    emptyState: (_icon: string, title: string, description: string) =>
+  const props = {
+    sourceUrl: "https://iconcloud.design/azure/" as string | null,
+    dependencies: {
+      emptyState: (_icon: string, title: string, description: string) =>
       makeNode(`${title} ${description}`),
-    button: (label: string, action: () => unknown) => {
-      const node = makeNode(label);
-      node.action = action;
-      return node;
+      button: (label: string, action: () => unknown) => {
+        const node = makeNode(label);
+        node.action = action;
+        return node;
+      },
     },
-    submitM1dBrowserAddress: async (url: string) => { submitted = url; },
+    onAddressChange: (value: string) => { props.addressValue = value; },
+    onSubmitAddress: async (url: string) => { submitted = url; },
+    addressValue: "",
   };
-  const create = runInNewContext(`${code}; createM1dBrowserEmptyState`, context) as
-    () => TestNode;
+  const create = () => createBrowserEmptyState(props as never) as unknown as TestNode;
   const packEmpty = create();
   assert.match(packEmpty.textContent, /The browser is closed/u);
   assert.match(packEmpty.textContent, /Reopen iconcloud\.design/u);
   packEmpty.children[0]?.action?.();
-  assert.equal(context.m1dAddressValue, "https://iconcloud.design/azure/");
+  assert.equal(props.addressValue, "https://iconcloud.design/azure/");
   await Promise.resolve();
-  assert.equal(submitted, context.m1dAddressValue);
+  assert.equal(submitted, props.addressValue);
 
-  context.packChatWorkspaceSnapshot = {
-    kind: "icon-collection",
-    references: [],
-    sources: [],
-    assets: [],
-  };
+  props.sourceUrl = null;
   const genericEmpty = create();
   assert.match(genericEmpty.textContent, /Open a website/u);
   assert.doesNotMatch(genericEmpty.textContent, /Reopen/u);
 
-  context.packChatWorkspaceSnapshot = null;
-  context.packIntakeState = {
-    scope: { references: ["https://iconcloud.design/azure/"] },
-  } as typeof context.packIntakeState;
+  props.sourceUrl = "https://iconcloud.design/azure/";
   const intakeEmpty = create();
   assert.match(intakeEmpty.textContent, /Reopen iconcloud\.design/u);
 });
@@ -745,12 +720,12 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
 });
 
 test("the browser status bar exposes the driver and share action", async () => {
-  const source = await readFile("src/renderer/index.ts", "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const file = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    ["activeCanvasTurnId", "appendBrowserAgentControls", "browserAgentActionStatus",
-      "browserAgentIsDriving"].includes(item.name.text));
+    ["appendBrowserCanvasControls", "browserAgentActionStatus",
+      "browserAgentIsDriving", "createViewportMenu"].includes(item.name.text));
   assert.equal(declarations.length, 4);
   class Element {
     children: Element[] = [];
@@ -781,49 +756,47 @@ test("the browser status bar exposes the driver and share action", async () => {
     addEventListener() {}
   }
   const context = {
-    m1dBrowserAgentState: {
+    agentState: {
       browserId: "browser",
       sharing: false,
       error: null,
       action: null as { label: string } | null,
     },
-    packScreen: false,
-    packOwner: null as { workspaceId: string; revision: number; ownerGeneration: number } | null,
-    packIntakeState: null as { intakeId: string; revision: number } | null,
-    m1dBrowserOperationPending: false,
-    packChatRequestId: "turn-1" as string | null,
-    packIntakeRequestId: null as string | null,
-    chatRequestActive: false,
-    activeChatMessageId: "",
-    packChatToolStatus: null,
-    packChatToolTaskId: null,
+    activeTurn: true,
+    packShareEligible: true,
     document: { createElement: () => new Element() },
-    browserSafetyDialog: { showModal: () => {} },
-    browserIconButton: (label: string, _icon: string, action: () => void,
+    dependencies: {
+      iconButton: (label: string, _icon: string, action: () => void,
       disabled = false, id?: string) => Object.assign(new Element(), {
         label, disabled, id: id ?? "", action
       }),
-    button: (label: string, action: () => void, options: { disabled?: boolean } = {}) =>
-      Object.assign(new Element(), { label, disabled: options.disabled ?? false, action }),
-    updateFluentButton: () => {},
-    fluentIcon: () => new Element(),
-    fluentTextElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
-    textElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
-    browserViewportPresets: [
+      button: (label: string, action: () => void, options: { disabled?: boolean } = {}) =>
+        Object.assign(new Element(), { label, disabled: options.disabled ?? false, action }),
+      fluentIcon: () => new Element(),
+      textElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
+      errorText: (value: string) => value,
+      emptyState: () => new Element(),
+    },
+    viewportPresets: [
       { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
     ],
-    runM1dBrowserOperation: async () => {},
-    layoutM1dReferenceBrowser: async () => {},
-    shareBrowserWithAgent: async (browserId: string) => {
+    operationPending: false,
+    onShare: async (browserId: string) => {
       assert.equal(browserId, "browser");
     },
-    stopSharingBrowserAgent: async () => {},
+    onStopSharing: async () => {},
+    onHandoff: async () => {},
+    onClosePopup: async () => {},
+    onCloseBrowser: async () => {},
+    onShowAccessInformation: async () => {},
+    onSelectViewport: async () => {},
+    exports: {},
   };
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
-  const render = runInNewContext(`${code}; appendBrowserAgentControls`, context) as (
-    panel: Element, toolbar: Element, state: Record<string, unknown>
+  const render = runInNewContext(`${code}; appendBrowserCanvasControls`, context) as (
+    panel: Element, toolbar: Element, props: Record<string, unknown>
   ) => void;
   const state = {
     kind: "ready", browserId: "browser", controlState: "app", visible: true,
@@ -832,7 +805,10 @@ test("the browser status bar exposes the driver and share action", async () => {
   const renderState = () => {
     const toolbar = new Element();
     const panel = new Element();
-    render(panel, toolbar, state);
+    render(panel, toolbar, {
+      state,
+      ...context,
+    });
     const statusBar = panel.children.find((child) =>
       child.className.includes("reference-browser-status-bar"));
     const controls = toolbar.children[0];
@@ -846,8 +822,8 @@ test("the browser status bar exposes the driver and share action", async () => {
   assert.equal(renderState().share?.attributes.get("aria-pressed"), "false");
   renderState().share?.action?.();
   assert.doesNotMatch(renderState().statusBar?.className ?? "", /is-agent-driving/);
-  context.m1dBrowserAgentState.sharing = true;
-  context.m1dBrowserAgentState.action = {
+  context.agentState.sharing = true;
+  context.agentState.action = {
     label: "Discovering icons 1,064 of 1,466",
   };
   assert.equal(renderState().share?.label, "Shared");
@@ -865,11 +841,11 @@ test("the browser status bar exposes the driver and share action", async () => {
     .find((child) => child.attributes.get("role") === "progressbar");
   assert.equal(progress?.attributes.get("aria-valuenow"), "1064");
   assert.equal(progress?.attributes.get("aria-valuemax"), "1466");
-  context.m1dBrowserAgentState.action = null;
+  context.agentState.action = null;
   assert.match(renderState().statusBar?.className ?? "", /is-agent-driving/);
   assert.equal(renderState().takeOver?.hidden, false);
-  context.m1dBrowserAgentState.action = { label: "Agent is using the browser" };
-  context.packChatRequestId = null;
+  context.agentState.action = { label: "Agent is using the browser" };
+  context.activeTurn = false;
   const ended = renderState();
   assert.doesNotMatch(ended.statusBar?.className ?? "", /is-agent-driving/);
   const endedLabels = ended.statusBar?.children
@@ -877,13 +853,12 @@ test("the browser status bar exposes the driver and share action", async () => {
     .map((child) => child.label) ?? [];
   assert.match(endedLabels.join(" "), /You are browsing/u);
   assert.equal(ended.takeOver, undefined);
-  context.packScreen = true;
-  context.packOwner = null;
-  context.packIntakeState = null;
+  context.packShareEligible = false;
   const packShare = renderState();
   assert.equal(packShare.share?.disabled, true);
   assert.equal(packShare.share?.label, "Share");
-  context.packOwner = { workspaceId: "pack-1", revision: 4, ownerGeneration: 7 };
+  context.packShareEligible = true;
+  context.activeTurn = true;
   const eligiblePackShare = renderState();
   assert.equal(eligiblePackShare.share?.disabled, false);
   assert.equal(eligiblePackShare.share?.label, "Shared");

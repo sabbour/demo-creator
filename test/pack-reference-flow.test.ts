@@ -628,13 +628,13 @@ test("sending from Packs Chat starts one intake before the first real Send", asy
 });
 
 test("Pack browser sharing controls are enabled for a ready owned page", async () => {
-  const source = readFileSync("src/renderer/index.ts", "utf8");
-  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = readFileSync("src/renderer/browser-canvas.ts", "utf8");
+  const parsed = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
   const names = [
-    "activeCanvasTurnId",
     "browserAgentIsDriving",
-    "appendBrowserAgentControls",
-    "updateM1dReferenceBrowserPanel",
+    "browserAgentActionStatus",
+    "createViewportMenu",
+    "appendBrowserCanvasControls",
   ];
   const code = ts.transpileModule(names.map((name) => {
     const declaration = parsed.statements.find((item) =>
@@ -679,23 +679,8 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
   };
   const panel = new Element();
   const toolbar = new Element();
-  const context = {
-    packScreen: true,
-    packOwner: { workspaceId: "workspace", revision: 1, ownerGeneration: 7 },
-    packIntakeState: null,
-    packChatRequestId: null,
-    packIntakeRequestId: null,
-    chatRequestActive: false,
-    activeChatMessageId: "",
-    packChatToolStatus: null,
-    packChatToolTaskId: null,
-    m1dBrowserAgentState: sharedState,
-    m1dBrowserOperationPending: false,
-    document: {
-      createElement: () => new Element(),
-      querySelector: () => null,
-    },
-    browserIconButton: (label: string, _icon: string, _action: () => unknown, disabled: boolean, id?: string) => {
+  const dependencies = {
+    iconButton: (label: string, _icon: string, _action: () => unknown, disabled: boolean, id?: string) => {
       const item = new Element();
       item.disabled = disabled;
       item.id = id ?? label;
@@ -704,29 +689,39 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     },
     button,
     textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
-    stopSharingBrowserAgent: async () => {},
-    shareBrowserWithAgent: async () => {},
-    handoffM1dBrowser: async () => {},
-    browserSafetyDialog: { showModal() {} },
-    closeM1dPopup: async () => {},
-    closeM1dReferenceBrowser: async () => {},
     fluentIcon: () => new Element(),
-    browserViewportPresets: [
-      { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
-    ],
-    runM1dBrowserOperation: async () => {},
-    layoutM1dReferenceBrowser: async () => {},
+    errorText: (value: string) => value,
+    emptyState: () => new Element(),
+  };
+  const context = {
+    document: {
+      createElement: () => new Element(),
+      querySelector: () => null,
+    },
     HTMLElement: Element,
     HTMLButtonElement: Element,
-    m1dReferenceBrowserState: browserState,
-    m1dBrowserCleanup: {},
-    m1dPageAcquisitionRequest: null,
-    m1dCancelledPageRequestId: null,
-    updateFluentButton: (item: Element, options: { disabled: boolean }) => { item.disabled = options.disabled; },
+    exports: {},
   };
-  const append = runInNewContext(`${code}; appendBrowserAgentControls`, context) as
-    (panel: Element, toolbar: Element, state: typeof browserState) => void;
-  append(panel, toolbar, browserState);
+  const append = runInNewContext(`${code}; appendBrowserCanvasControls`, context) as
+    (panel: Element, toolbar: Element, props: Record<string, unknown>) => void;
+  append(panel, toolbar, {
+    state: browserState,
+    agentState: sharedState,
+    operationPending: false,
+    packShareEligible: true,
+    activeTurn: true,
+    dependencies,
+    viewportPresets: [
+      { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 }
+    ],
+    onStopSharing: async () => {},
+    onShare: async () => {},
+    onHandoff: async () => {},
+    onClosePopup: async () => {},
+    onCloseBrowser: async () => {},
+    onShowAccessInformation: async () => {},
+    onSelectViewport: async () => {},
+  });
 
   const share = buttons.get("m1d-browser-share");
   assert.equal(share?.disabled, false);

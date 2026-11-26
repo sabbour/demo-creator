@@ -32,7 +32,6 @@ test("loop guard warns on the 3rd identical browser_list_tabs call, blocks it on
   assert.match(String(results[3]), /repeated 4 times/u);
   assert.match((results[4] as { textResultForLlm: string }).textResultForLlm,
     /^Stopped: browser_list_tabs repeated 5 times without new information\. Do not call browser_list_tabs with these arguments again/u);
-  assert.deepEqual(stops.slice(0, 0), []);
   assert.equal((results[5] as { textResultForLlm: string }).textResultForLlm,
     (results[4] as { textResultForLlm: string }).textResultForLlm, "a blocked call returns the block reason");
   assert.deepEqual(stops, [

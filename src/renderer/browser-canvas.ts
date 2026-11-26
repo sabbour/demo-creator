@@ -1,0 +1,504 @@
+import type {
+  BrowserAgentState,
+  BrowserViewportPreset,
+} from "../shared/browser-agent.js";
+import type { ReferenceBrowserStateV3 } from "../shared/reference-browser.js";
+
+export interface BrowserCanvasButtonOptions {
+  className?: string;
+  ariaLabel?: string;
+  title?: string;
+  iconName?: string;
+  disabled?: boolean;
+}
+
+export interface BrowserCanvasDependencies {
+  button(
+    label: string,
+    action: () => void | Promise<void>,
+    options?: BrowserCanvasButtonOptions,
+  ): HTMLButtonElement;
+  iconButton(
+    label: string,
+    iconName: string,
+    action: () => void | Promise<void>,
+    disabled?: boolean,
+    id?: string,
+    options?: { title?: string; text?: string; className?: string },
+  ): HTMLButtonElement;
+  textElement(tag: string, text: string, className?: string): HTMLElement;
+  fluentIcon(name: string, className?: string): HTMLElement;
+  emptyState(icon: string, title: string, description: string): HTMLElement;
+  errorText(value: string): string;
+}
+
+export interface BrowserCanvasProps {
+  state: ReferenceBrowserStateV3 | null;
+  agentState: BrowserAgentState;
+  addressValue: string;
+  opening: boolean;
+  operationPending: boolean;
+  notice: string;
+  packShareEligible: boolean;
+  activeTurn: boolean;
+  viewportPresets: readonly BrowserViewportPreset[];
+  dependencies: BrowserCanvasDependencies;
+  sourceUrl: string | null;
+  observeViewport(viewport: HTMLElement): void;
+  onAddressChange(value: string): void;
+  onSubmitAddress(value: string): void | Promise<void>;
+  onNavigateHistory(direction: "back" | "forward" | "reload"): void | Promise<void>;
+  onSelectTab(tabId: string): void | Promise<void>;
+  onShare(browserId: string): void | Promise<void>;
+  onStopSharing(browserId: string): void | Promise<void>;
+  onHandoff(takingControl: boolean): void | Promise<void>;
+  onClosePopup(browserId: string, generation: string): void | Promise<void>;
+  onCloseBrowser(): void | Promise<void>;
+  onShowAccessInformation(): void | Promise<void>;
+  onSelectViewport(presetId: string): void | Promise<void>;
+  appendOverflowActions?(menu: HTMLElement, toolbar: HTMLElement): void;
+}
+
+export function BrowserCanvas(props: BrowserCanvasProps): HTMLElement {
+  const { state, dependencies } = props;
+  const panel = document.createElement("section");
+  panel.id = "shared-browser-panel";
+  panel.className = "reference-browser-panel";
+  panel.setAttribute("aria-label", "Shared browser");
+  const direction = typeof document.createComment === "function"
+    ? document.createComment(
+      "THESIS: One quiet bar tells who drives; the toolbar only navigates. " +
+      "OWN-WORLD: DESIGN.md Fluent 2 light; brand tint only while the agent drives. " +
+      "STORY: The author sees the whole page, knows control, and switches in one click. " +
+      "FIRST VIEWPORT: One-row toolbar, scaled page, bottom status bar. " +
+      "FORM: Comp C status bar, no inset, plus the original Share button."
+    )
+    : null;
+  if (direction) panel.append(direction);
+  const status = dependencies.textElement("p", "", "reference-browser-status");
+  status.id = "m1d-reference-browser-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const toolbar = document.createElement("div");
+  toolbar.className = "reference-browser-toolbar";
+  toolbar.setAttribute("role", "group");
+  toolbar.setAttribute("aria-label", "Browser controls");
+  const history = document.createElement("div");
+  history.className = "reference-browser-history";
+  history.setAttribute("role", "group");
+  history.setAttribute("aria-label", "Page history");
+  const navigationDisabled = state?.kind !== "ready" ||
+    state.navigationStatus === "loading" || props.operationPending;
+  history.append(
+    dependencies.iconButton(
+      "Back",
+      "arrow-left",
+      () => props.onNavigateHistory("back"),
+      navigationDisabled || !state?.canGoBack,
+      "m1d-browser-back",
+      { title: "Back to the previous page." },
+    ),
+    dependencies.iconButton(
+      "Forward",
+      "arrow-right",
+      () => props.onNavigateHistory("forward"),
+      navigationDisabled || !state?.canGoForward,
+      "m1d-browser-forward",
+      { title: "Forward to the next page." },
+    ),
+    dependencies.iconButton(
+      "Reload",
+      "sync",
+      () => props.onNavigateHistory("reload"),
+      state?.kind !== "ready" || state.navigationStatus !== "loaded" || props.operationPending,
+      "m1d-browser-reload",
+      { title: "Reload this page." },
+    ),
+  );
+  toolbar.append(history, createBrowserAddressBar(props));
+  const actionStatusRow = document.createElement("div");
+  actionStatusRow.className = "browser-agent-context-row";
+  panel.append(toolbar, actionStatusRow);
+  if ((props.agentState.tabs?.length ?? 0) > 1) {
+    actionStatusRow.append(createBrowserTabs(props));
+  }
+  actionStatusRow.hidden = actionStatusRow.childElementCount === 0;
+
+  const viewport = document.createElement("div");
+  viewport.id = "m1d-reference-browser-viewport";
+  viewport.className = "reference-browser-viewport";
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "Website viewport");
+  const pageFrame = document.createElement("div");
+  pageFrame.className = "reference-browser-page-frame";
+  pageFrame.setAttribute("aria-hidden", "true");
+  pageFrame.hidden = true;
+  viewport.append(pageFrame);
+  if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
+    viewport.append(createBrowserEmptyState(props));
+  }
+  panel.append(viewport);
+  props.observeViewport(viewport);
+  appendBrowserCanvasControls(panel, toolbar, props);
+
+  status.textContent = props.opening
+    ? "Opening the app browser…"
+    : state?.kind === "ready"
+      ? props.notice || (state.navigationStatus === "loaded"
+        ? "Page content stays local until you add a snapshot to Chat."
+        : "Enter a URL above and press Enter to open it.")
+      : /^(Browser closed\.|The reference browser stopped\.)$/u.test(props.notice)
+        ? ""
+        : dependencies.errorText(props.notice);
+  const statusRow = document.createElement("div");
+  statusRow.className = "reference-browser-status-row";
+  statusRow.hidden = !status.textContent;
+  statusRow.append(status);
+  viewport.prepend(statusRow);
+  return panel;
+}
+
+export function createBrowserEmptyState(props: BrowserCanvasProps): HTMLElement {
+  const { sourceUrl, dependencies } = props;
+  const sourceHost = sourceUrl ? safeHost(sourceUrl) : "";
+  const empty = sourceUrl
+    ? emptyBrowserState(
+      dependencies,
+      "The browser is closed",
+      `Reopen ${sourceHost} to keep working on this Pack, or enter another address.`,
+    )
+    : emptyBrowserState(
+      dependencies,
+      "Open a website",
+      "Enter a URL above to inspect a source page in this workspace.",
+    );
+  if (sourceUrl) {
+    empty.append(dependencies.button(`Reopen ${sourceHost}`, () => {
+      props.onAddressChange(sourceUrl);
+      void props.onSubmitAddress(sourceUrl);
+    }, { className: "button button-primary" }));
+  }
+  return empty;
+}
+
+export function appendBrowserCanvasControls(
+  panel: HTMLElement,
+  toolbar: HTMLElement,
+  props: BrowserCanvasProps,
+): void {
+  const { browserState: state, agentState } = {
+    browserState: props.state,
+    agentState: props.agentState,
+  };
+  const sharedHere = props.packShareEligible && agentState.sharing &&
+    agentState.browserId === state?.browserId;
+  const controls = document.createElement("div");
+  controls.className = "reference-browser-controls";
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", "Browser access");
+  const share = props.dependencies.iconButton(
+    sharedHere ? "Shared" : "Share",
+    "share-screen",
+    () => {
+      if (!state || !props.packShareEligible) return;
+      if (sharedHere) void props.onStopSharing(state.browserId);
+      else if (state.kind === "ready") void props.onShare(state.browserId);
+    },
+    props.operationPending || !props.packShareEligible || !state ||
+      (!sharedHere && (state.kind !== "ready" || state.navigationStatus === "loading")),
+    "m1d-browser-share",
+    {
+      text: sharedHere ? "Shared" : "Share",
+      className: `reference-browser-share-button${sharedHere ? " is-shared" : ""}`,
+    },
+  );
+  share.setAttribute("aria-pressed", String(sharedHere));
+  controls.append(share);
+
+  const overflow = document.createElement("div");
+  overflow.className = "reference-browser-overflow";
+  const menu = document.createElement("div");
+  menu.id = "m1d-browser-overflow-menu";
+  menu.className = "reference-browser-overflow-menu";
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "More browser actions");
+  menu.hidden = true;
+  const more = props.dependencies.iconButton("More browser actions", "more", () => {
+    menu.hidden = !menu.hidden;
+    more.setAttribute("aria-expanded", String(!menu.hidden));
+    if (!menu.hidden) menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }, false, "m1d-browser-more");
+  more.setAttribute("aria-haspopup", "true");
+  more.setAttribute("aria-expanded", "false");
+  more.setAttribute("aria-controls", menu.id);
+  menu.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    menu.hidden = true;
+    more.setAttribute("aria-expanded", "false");
+    more.focus();
+  });
+  const addMenuAction = (
+    label: string,
+    action: () => void | Promise<void>,
+    disabled: boolean,
+    id: string,
+  ): void => {
+    const item = props.dependencies.button(label, () => {
+      menu.hidden = true;
+      more.setAttribute("aria-expanded", "false");
+      void action();
+    }, { className: "button button-quiet reference-browser-overflow-item", disabled });
+    item.id = id;
+    menu.append(item);
+  };
+  if (state && sharedHere) {
+    addMenuAction(
+      "Take control",
+      () => props.onStopSharing(state.browserId),
+      props.operationPending,
+      "m1d-browser-take-control",
+    );
+  } else if (state && (state.controlState === "app" || state.controlState === "manual")) {
+    const takingControl = state.controlState === "app";
+    addMenuAction(
+      takingControl ? "Take control" : "Return control",
+      () => props.onHandoff(takingControl),
+      state.kind !== "ready" || !state.visible || state.overlayHidden || props.operationPending,
+      takingControl ? "m1d-browser-take-control" : "m1d-browser-return-control",
+    );
+  }
+  addMenuAction(
+    "Browser access information",
+    props.onShowAccessInformation,
+    false,
+    "m1d-browser-safety",
+  );
+  if (state?.popupStatus && state.popupStatus !== "none") {
+    addMenuAction(
+      "Close sign-in window",
+      () => props.onClosePopup(state.browserId, state.popupGeneration ?? ""),
+      props.operationPending || !state.popupGeneration,
+      "m1d-browser-close-popup",
+    );
+  }
+  addMenuAction("Close browser", props.onCloseBrowser, props.operationPending, "m1d-browser-close");
+  props.appendOverflowActions?.(menu, toolbar);
+  overflow.append(more, menu);
+  controls.append(overflow);
+  toolbar.append(controls);
+
+  const notice = props.dependencies.textElement(
+    "p",
+    (agentState.error ? props.dependencies.errorText(agentState.error) : "") ||
+      (sharedHere
+        ? "The agent can read and act on this page without asking while sharing is on."
+        : "Sharing is off. The agent cannot read or control this page."),
+    `reference-browser-agent-status${agentState.error ? "" : " visually-hidden"}`,
+  );
+  notice.setAttribute("role", "status");
+  notice.setAttribute("aria-live", "polite");
+  panel.append(notice);
+
+  const agentDriving = browserAgentIsDriving(props);
+  const statusBar = document.createElement("div");
+  statusBar.className = `reference-browser-status-bar${agentDriving ? " is-agent-driving" : ""}`;
+  statusBar.hidden = state?.kind !== "ready";
+  const driver = document.createElement("div");
+  driver.className = "reference-browser-driver";
+  driver.append(props.dependencies.fluentIcon(
+    agentDriving ? "sparkle" : "globe",
+    "reference-browser-driver-icon",
+  ));
+  const action = agentDriving && agentState.action
+    ? browserAgentActionStatus(agentState.action.label)
+    : null;
+  const activity = props.dependencies.textElement(
+    "span",
+    agentDriving
+      ? action
+        ? `Agent is ${action.label.charAt(0).toLowerCase()}${action.label.slice(1)}`
+        : "Agent is using this tab"
+      : "You are browsing",
+    "reference-browser-driver-label reference-browser-driver-label-full",
+  );
+  activity.setAttribute("aria-live", "polite");
+  driver.append(activity);
+  if (action && action.completed !== null && action.total !== null) {
+    const progress = document.createElement("span");
+    progress.className = "reference-browser-progress";
+    progress.setAttribute("role", "progressbar");
+    progress.setAttribute("aria-valuemin", "0");
+    progress.setAttribute("aria-valuemax", String(action.total));
+    progress.setAttribute("aria-valuenow", String(action.completed));
+    const fill = document.createElement("span");
+    fill.style.width = `${Math.min(100, action.completed / action.total * 100)}%`;
+    progress.append(fill);
+    driver.append(progress);
+  }
+  statusBar.append(driver);
+  if (agentDriving) {
+    const takeover = props.dependencies.button("Take over", () => {
+      if (state) void props.onStopSharing(state.browserId);
+    }, {
+      className: "button button-quiet reference-browser-driver-action",
+      disabled: props.operationPending || !state,
+    });
+    takeover.id = "m1d-browser-takeover";
+    statusBar.append(takeover);
+  }
+  const divider = document.createElement("span");
+  divider.className = "reference-browser-status-divider";
+  divider.setAttribute("aria-hidden", "true");
+  statusBar.append(divider);
+  statusBar.append(createViewportMenu(props));
+  panel.append(statusBar);
+}
+
+export function browserAgentIsDriving(props: Pick<
+  BrowserCanvasProps,
+  "state" | "agentState" | "packShareEligible" | "activeTurn"
+>): boolean {
+  return props.packShareEligible &&
+    Boolean(props.activeTurn) &&
+    props.state?.kind === "ready" &&
+    props.agentState.sharing &&
+    props.agentState.browserId === props.state.browserId &&
+    props.agentState.error === null;
+}
+
+export function browserAgentActionStatus(label: string): {
+  label: string;
+  completed: number | null;
+  total: number | null;
+} {
+  const text = label.replace(/^Agent is\s+/u, "");
+  const match = /^(.*?)(?:\s+)([\d,]+)\s+of\s+([\d,]+)$/u.exec(text);
+  if (!match) return { label: text, completed: null, total: null };
+  const completed = Number(match[2]!.replaceAll(",", ""));
+  const total = Number(match[3]!.replaceAll(",", ""));
+  if (!Number.isFinite(completed) || !Number.isFinite(total) || total <= 0) {
+    return { label: text, completed: null, total: null };
+  }
+  return { label: match[1]!, completed, total };
+}
+
+export function createBrowserAddressBar(props: BrowserCanvasProps): HTMLFormElement {
+  const form = document.createElement("form");
+  form.className = "reference-browser-address";
+  form.setAttribute("role", "group");
+  form.setAttribute("aria-label", "Address and navigation");
+  const address = document.createElement("input");
+  address.type = "text";
+  address.value = props.addressValue || props.state?.address || "";
+  address.placeholder = "Enter a URL";
+  address.id = "m1d-reference-browser-address";
+  address.setAttribute("aria-label", "Website address");
+  address.disabled = props.operationPending;
+  address.addEventListener("input", () => props.onAddressChange(address.value));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void props.onSubmitAddress(address.value);
+  });
+  address.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    address.value = props.state?.address ?? "";
+    props.onAddressChange(address.value);
+    address.setSelectionRange(address.value.length, address.value.length);
+  });
+  form.append(props.dependencies.fluentIcon(
+    "globe",
+    "reference-browser-address-icon",
+  ), address);
+  return form;
+}
+
+function createBrowserTabs(props: BrowserCanvasProps): HTMLElement {
+  const tabs = document.createElement("div");
+  tabs.className = "browser-agent-tabs";
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "Workspace browser tabs");
+  for (const tab of props.agentState.tabs ?? []) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = `browser-agent-tab${tab.active ? " active" : ""}`;
+    item.setAttribute("role", "tab");
+    item.setAttribute("aria-selected", String(tab.active));
+    item.tabIndex = tab.active ? 0 : -1;
+    item.textContent = safeHost(tab.address);
+    item.title = tab.address;
+    item.addEventListener("click", () => { void props.onSelectTab(tab.tabId); });
+    item.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const siblings = Array.from(tabs.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const index = siblings.indexOf(item);
+      const next = siblings[(index + (event.key === "ArrowRight" ? 1 : -1) + siblings.length) %
+        siblings.length];
+      next?.focus();
+      next?.click();
+    });
+    tabs.append(item);
+  }
+  return tabs;
+}
+
+function createViewportMenu(props: BrowserCanvasProps): HTMLDetailsElement {
+  const viewportMenu = document.createElement("details");
+  viewportMenu.id = "m1d-browser-viewport";
+  viewportMenu.className = "reference-browser-viewport-menu";
+  const viewportTrigger = document.createElement("summary");
+  viewportTrigger.className = "reference-browser-viewport-select";
+  viewportTrigger.setAttribute("aria-label", "Page viewport");
+  viewportTrigger.append(
+    props.dependencies.textElement("span", "", "reference-browser-viewport-name"),
+    props.dependencies.textElement("span", "", "reference-browser-viewport-size"),
+    props.dependencies.textElement("span", "", "reference-browser-viewport-scale"),
+    props.dependencies.fluentIcon("chevron-down", "reference-browser-viewport-chevron"),
+  );
+  const viewportOptions = document.createElement("div");
+  viewportOptions.className = "reference-browser-viewport-options";
+  viewportOptions.setAttribute("role", "menu");
+  viewportOptions.setAttribute("aria-label", "Viewport presets");
+  for (const preset of props.viewportPresets) {
+    const option = props.dependencies.button(preset.label, () => {
+      viewportMenu.open = false;
+      void props.onSelectViewport(preset.id);
+    }, {
+      className: "button button-quiet reference-browser-viewport-option",
+      disabled: props.state?.kind !== "ready",
+    });
+    option.setAttribute("role", "menuitemradio");
+    option.setAttribute("aria-checked", String(preset.id === props.agentState.viewport?.id));
+    viewportOptions.append(option);
+  }
+  viewportMenu.append(viewportTrigger, viewportOptions);
+  if (props.state?.kind !== "ready") {
+    viewportTrigger.setAttribute("aria-disabled", "true");
+    viewportMenu.addEventListener("click", (event) => event.preventDefault());
+  }
+  viewportMenu.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !viewportMenu.open) return;
+    event.preventDefault();
+    viewportMenu.open = false;
+    viewportTrigger.focus();
+  });
+  return viewportMenu;
+}
+
+function emptyBrowserState(
+  dependencies: BrowserCanvasDependencies,
+  title: string,
+  description: string,
+): HTMLElement {
+  return dependencies.emptyState("globe", title, description);
+}
+
+function safeHost(address: string): string {
+  try {
+    return new URL(address).hostname || address;
+  } catch {
+    return address;
+  }
+}

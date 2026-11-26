@@ -92,3 +92,13 @@ test("float32 display ratios keep the fitted page at full size", () => {
     assert.ok(Math.abs(left - (pane.x + pane.width - fit.x - fit.width)) < 1e-9, String(noisy));
   }
 });
+
+test("1440 by 900 viewport uses the exact page size and equal 20 pixel or larger gutters", () => {
+  const pane = { x: 0, y: 0, width: 1600, height: 1000 };
+  const fit = fitBrowserViewport(pane, browserViewportPresets[0], 1);
+  assert.deepEqual(fit, { x: 80, y: 50, width: 1440, height: 900, scale: 1 });
+  assert.equal(fit.x - pane.x, pane.x + pane.width - fit.x - fit.width);
+  assert.equal(fit.y - pane.y, pane.y + pane.height - fit.y - fit.height);
+  assert.ok(fit.x - pane.x >= browserViewportGutter);
+  assert.ok(fit.y - pane.y >= browserViewportGutter);
+});

@@ -41,16 +41,14 @@ import {
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
-import {
-  completeAgentBrowserTargetOpen,
-  restoreReusedAgentBrowserTarget,
-} from "./browser-agent-target.js";
+import { BrowserSession } from "./browser-session.js";
+import { bindBrowserTools } from "./browser-tools.js";
+import { browserOwnerToken as browserOwnerTokenFromBinding } from "./browser-owner-adapters.js";
 import {
   BrowserOriginApprovalManager,
   registerBrowserAgentIpc
 } from "./browser-agent-ipc.js";
 import { browserAgentChannels } from "../shared/browser-agent.js";
-import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
@@ -476,11 +474,7 @@ copilot.setBrowserToolsProvider((taskName) => {
   const packOwner = packOwners.getBrowserBinding(referenceWindow);
   const project = projectStore.hasOpenProject() ? projectStore.getOpenProjectContext() : null;
   const owner = taskName?.startsWith("pack-")
-    ? packOwner ? {
-        kind: "pack" as const,
-        id: packOwner.kind === "pack-intake" ? packOwner.intakeId : packOwner.workspaceId,
-        generation: packOwner.ownerGeneration,
-      } : null
+    ? packOwner ? browserOwnerTokenFromBinding(packOwner) : null
     : project ? {
         kind: "project" as const,
         id: project.project.id,
@@ -495,7 +489,9 @@ copilot.setBrowserToolsProvider((taskName) => {
   if (taskName?.startsWith("pack-")) {
     return mainWindow
       ? packWorkspaces.guardQueuedDownloadTools(referenceWindow, [
-          ...(browserAgentControls.get(mainWindow.id)?.packTools(owner) ?? []),
+          ...(browserAgentControls.has(mainWindow.id)
+            ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "pack" })
+            : []),
           ...canvasTools,
           ...packWorkspaces.acquisitionTools(referenceWindow),
           ...packWorkspaces.componentEvidenceTools(referenceWindow),
@@ -505,7 +501,12 @@ copilot.setBrowserToolsProvider((taskName) => {
       : [];
   }
   return mainWindow
-    ? [...(browserAgentControls.get(mainWindow.id)?.demoTools(owner) ?? []), ...canvasTools]
+    ? [
+        ...(browserAgentControls.has(mainWindow.id)
+          ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "project" })
+          : []),
+        ...canvasTools,
+      ]
     : [];
 });
 copilot.setBrowserRequestLifecycleListener((active) => {
@@ -1452,11 +1453,7 @@ function createWindow(): void {
   const browserOwnerToken = () => {
     const referenceWindow = window as ReferenceBrowserWindow;
     const packOwner = packOwners.getBrowserBinding(referenceWindow);
-    if (packOwner) return {
-      kind: "pack" as const,
-      id: packOwner.kind === "pack-intake" ? packOwner.intakeId : packOwner.workspaceId,
-      generation: packOwner.ownerGeneration,
-    };
+    if (packOwner) return browserOwnerTokenFromBinding(packOwner);
     if (!projectStore.hasOpenProject()) return null;
     const project = projectStore.getOpenProjectContext();
     return {
@@ -1466,7 +1463,15 @@ function createWindow(): void {
       projectVersion: project.version,
     };
   };
-  const browserAgentControl: BrowserAgentControl = new BrowserAgentControl({
+  let browserAgentControl!: BrowserAgentControl;
+  const browserSession = new BrowserSession({
+    controller: referenceBrowser,
+    window: window as ReferenceBrowserWindow,
+    packOwners,
+    projectOwners: projectReferenceOwners,
+    isSharing: () => browserAgentControl.state().sharing,
+  });
+  browserAgentControl = new BrowserAgentControl({
     onCursorEvent: (event) => agentCursorOverlays.get(window.id)?.show(event),
     getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
     getTargetUrl: (browserId) =>
@@ -1503,227 +1508,12 @@ function createWindow(): void {
     onPackTabNavigated: (ownerId, tabId) => {
       void packDownloadSources.onTabNavigated(ownerId, tabId).catch(() => undefined);
     },
-    openTarget: async (
-      address,
-      expectedOwner,
-      isCurrent,
-      onNavigationOrigin,
-    ): Promise<import("./browser-agent-control.js").BrowserAgentTarget> => {
-      if (!isAllowedPublicReferenceUrl(address)) {
-        throw new Error("Use a public HTTP or HTTPS website address.");
-      }
-      const referenceWindow = window as ReferenceBrowserWindow;
-      if (expectedOwner.kind === "pack") {
-        const owner = packOwners.getBrowserBinding(referenceWindow);
-        if (!owner || owner.ownerGeneration !== expectedOwner.generation ||
-            (owner.kind === "pack-intake" ? owner.intakeId : owner.workspaceId) !== expectedOwner.id) {
-          throw new Error("The Pack browser owner changed.");
-        }
-      } else {
-        const resolution = await projectReferenceOwners.resolve(referenceWindow);
-        if (resolution.kind !== "ready" ||
-            resolution.binding.projectId !== expectedOwner.id ||
-            resolution.binding.projectVersion !== expectedOwner.projectVersion) {
-          throw new Error("The project browser owner changed.");
-        }
-      }
-      const openOwnedTab = async () => {
-        if (expectedOwner.kind === "pack") {
-          const owner = packOwners.getBrowserBinding(referenceWindow);
-          if (!owner || owner.ownerGeneration !== expectedOwner.generation ||
-              (owner.kind === "pack-intake" ? owner.intakeId : owner.workspaceId) !== expectedOwner.id) {
-            throw new Error("The Pack browser owner changed.");
-          }
-          const additional = referenceBrowser.listOwnedTabs(referenceWindow).length > 0;
-          return additional
-            ? referenceBrowser.openAdditionalOwned(referenceWindow, {
-                kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
-                expectedRevision: owner.revision,
-                expectedOwnerGeneration: owner.ownerGeneration,
-              })
-            : referenceBrowser.openOwned(referenceWindow, {
-                kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
-                expectedRevision: owner.revision,
-                expectedOwnerGeneration: owner.ownerGeneration,
-              });
-        }
-        const resolution = await projectReferenceOwners.resolve(referenceWindow);
-        if (resolution.kind !== "ready" ||
-            resolution.binding.projectId !== expectedOwner.id ||
-            resolution.binding.projectVersion !== expectedOwner.projectVersion) {
-          throw new Error("The project browser owner changed.");
-        }
-        const additional = referenceBrowser.listOwnedTabs(referenceWindow).length > 0;
-        return additional
-          ? referenceBrowser.openAdditionalOwned(referenceWindow, {
-              kind: "project",
-              expectedOwnerVersion: resolution.binding.projectVersion,
-              expectedOwnerGeneration: resolution.binding.ownerGeneration,
-            })
-          : referenceBrowser.openOwned(referenceWindow, {
-              kind: "project",
-              expectedOwnerVersion: resolution.binding.projectVersion,
-              expectedOwnerGeneration: resolution.binding.ownerGeneration,
-            });
-      };
-      const existingTarget = !browserAgentControl.state().sharing
-        ? referenceBrowser.ownedControlTarget(referenceWindow)
-        : null;
-      const existingAddress = existingTarget
-        ? referenceBrowser.ownedControlTargetAddress(referenceWindow, existingTarget.browserId)
-        : null;
-      const requestedUrl = new URL(address);
-      const existingUrl = (() => {
-        if (!existingAddress) return null;
-        try { return new URL(existingAddress); } catch { return null; }
-      })();
-      if (existingTarget &&
-          (existingAddress === "about:blank" ||
-            (existingUrl && existingUrl.origin === requestedUrl.origin))) {
-        const reusedId = existingTarget.browserId;
-        const alreadyAtTarget = Boolean(
-          existingUrl &&
-          existingUrl.origin === requestedUrl.origin &&
-          (existingUrl.href === requestedUrl.href ||
-            (requestedUrl.pathname === "/" && !requestedUrl.search && !requestedUrl.hash)),
-        );
-        const restoreExistingManual = async () => {
-          const state = await referenceBrowser.stateV3(referenceWindow, reusedId);
-          if (state.kind === "ready" && state.controlState === "app") {
-            await referenceBrowser.takeOver(
-              referenceWindow,
-              reusedId,
-              state.controlEpoch,
-            );
-          }
-        };
-        const restoreExistingTarget = () => restoreReusedAgentBrowserTarget({
-          priorAddress: existingAddress,
-          currentAddress: () =>
-            referenceBrowser.ownedControlTargetAddress(referenceWindow, reusedId),
-          navigate: (value) =>
-            referenceBrowser.navigateReference(referenceWindow, reusedId, value),
-          waitSettled: () => referenceBrowser.waitForAgentHandoff(
-            referenceWindow,
-            reusedId,
-            undefined,
-            () => true,
-          ),
-          restoreBlank: async () => {
-            await referenceBrowser.close(referenceWindow, reusedId);
-            const reopened = await openOwnedTab();
-            if (reopened.kind === "cleanup-pending") {
-              throw new Error("The browser tab could not open. Try again.");
-            }
-          },
-          restoreManual: restoreExistingManual,
-          closeTarget: () => referenceBrowser.close(referenceWindow, reusedId),
-        });
-        return completeAgentBrowserTargetOpen(address, isCurrent, {
-          navigate: alreadyAtTarget
-            ? async () => {}
-            : (value) => referenceBrowser.navigateReference(referenceWindow, reusedId, value),
-          wait: (current) => referenceBrowser.waitForAgentHandoff(
-            referenceWindow,
-            reusedId,
-            undefined,
-            current,
-          ),
-          returnControl: (approvedOrigin) => referenceBrowser.returnControlForAgent(
-            referenceWindow, reusedId, undefined, isCurrent, approvedOrigin),
-          state: () => referenceBrowser.stateV3(referenceWindow, reusedId),
-          restoreManual: (expectedControlEpoch) =>
-            referenceBrowser.takeOver(
-              referenceWindow,
-              reusedId,
-              expectedControlEpoch,
-            ),
-          cancel: restoreExistingTarget,
-          currentAddress: () =>
-            referenceBrowser.ownedControlTargetAddress(referenceWindow, reusedId),
-          navigationPending: () =>
-            referenceBrowser.ownedControlTargetNavigationPending(referenceWindow, reusedId),
-          ...(onNavigationOrigin ? { onNavigationOrigin } : {}),
-          target: () => {
-            const target = referenceBrowser.agentControlTarget(referenceWindow, reusedId);
-            if (!target) return null;
-            return {
-              ...target,
-              reused: true,
-              cancel: restoreExistingTarget,
-            };
-          },
-        }, onNavigationOrigin);
-      }
-      const opened = await openOwnedTab();
-      if (opened.kind === "cleanup-pending") {
-        throw new Error("Earlier browser tabs are still closing, so a new tab could not open. " +
-          "Use browser_navigate on an open tab, or wait a few seconds and try once more.");
-      }
-      return completeAgentBrowserTargetOpen(address, isCurrent, {
-        navigate: (value) =>
-          referenceBrowser.navigateReference(referenceWindow, opened.browserId, value),
-        wait: (current) => referenceBrowser.waitForAgentHandoff(
-          referenceWindow,
-          opened.browserId,
-          undefined,
-          current,
-        ),
-        returnControl: (approvedOrigin) => referenceBrowser.returnControlForAgent(
-          referenceWindow, opened.browserId, undefined, isCurrent, approvedOrigin),
-        state: () => referenceBrowser.stateV3(referenceWindow, opened.browserId),
-        restoreManual: (expectedControlEpoch) =>
-          referenceBrowser.takeOver(
-            referenceWindow,
-            opened.browserId,
-            expectedControlEpoch,
-          ),
-        cancel: () => referenceBrowser.close(referenceWindow, opened.browserId),
-        currentAddress: () =>
-          referenceBrowser.ownedControlTargetAddress(referenceWindow, opened.browserId),
-        navigationPending: () =>
-          referenceBrowser.ownedControlTargetNavigationPending(referenceWindow, opened.browserId),
-        ...(onNavigationOrigin ? { onNavigationOrigin } : {}),
-        target: () => {
-          const target = referenceBrowser.agentControlTarget(referenceWindow, opened.browserId);
-          if (!target) return null;
-          return {
-            ...target,
-            cancel: async () => {
-              const state = await referenceBrowser.stateV3(referenceWindow, opened.browserId);
-              if (state.kind === "ready" && state.controlState === "app") {
-                await referenceBrowser.takeOver(
-                  referenceWindow,
-                  opened.browserId,
-                  state.controlEpoch,
-                );
-              }
-            },
-          };
-        },
-      }, onNavigationOrigin);
-    },
-    switchTarget: async (browserId, expectedOwner) => {
-      const current = browserOwnerToken();
-      if (!current || current.kind !== expectedOwner.kind ||
-          current.id !== expectedOwner.id ||
-          current.generation !== expectedOwner.generation ||
-          current.projectVersion !== expectedOwner.projectVersion) {
-        throw new Error("The browser workspace owner changed.");
-      }
-      const referenceWindow = window as ReferenceBrowserWindow;
-      await referenceBrowser.switchOwnedTab(referenceWindow, browserId);
-    },
-    closeTarget: async (browserId, expectedOwner) => {
-      const current = browserOwnerToken();
-      if (!current || current.kind !== expectedOwner.kind ||
-          current.id !== expectedOwner.id ||
-          current.generation !== expectedOwner.generation ||
-          current.projectVersion !== expectedOwner.projectVersion) {
-        throw new Error("The browser workspace owner changed.");
-      }
-      await referenceBrowser.close(window as ReferenceBrowserWindow, browserId);
-    },
+    openTarget: (address, expectedOwner, isCurrent, onNavigationOrigin) =>
+      browserSession.openTarget(address, expectedOwner, isCurrent, onNavigationOrigin),
+    switchTarget: (browserId, expectedOwner) =>
+      browserSession.switchTarget(browserId, expectedOwner),
+    closeTarget: (browserId, expectedOwner) =>
+      browserSession.closeTarget(browserId, expectedOwner),
     onStateChanged: (state) => {
       if (!state.sharing || !state.browserId) agentCursorOverlays.get(window.id)?.hide();
       else agentCursorOverlays.get(window.id)?.sync(state.browserId);

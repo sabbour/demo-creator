@@ -12,6 +12,7 @@ import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
 import { navigationNotice } from "./reference-browser-navigation.js";
 import { normalizeBrowserAddress } from "./browser-address.js";
 import { rendererErrorText } from "./renderer-error-text.js";
+import { BrowserCanvas, browserAgentActionStatus } from "./browser-canvas.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { permissionsSettings } from "./permissions-settings.js";
@@ -13397,250 +13398,133 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   }
 }
 
-function createM1dBrowserEmptyState(): HTMLElement {
-  const sourceUrl = packScreen ? (() => {
-    const snapshot = packChatWorkspaceSnapshot;
-    if (!snapshot) return packIntakeState?.scope.references.find((url) =>
-      /^https?:/u.test(url)) ?? null;
-    if ("kind" in snapshot) {
-      return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
-        snapshot.sources.find((source) =>
-          source.locator.kind === "public-url" && /^https?:/u.test(source.locator.value))?.locator.value ??
-        snapshot.assets.find((asset) => asset.sourceUrl)?.sourceUrl ??
-        null;
-    }
-    return packReferences.find((reference) => /^https?:/u.test(reference.url))?.url ?? null;
-  })() : null;
-  const sourceHost = sourceUrl ? (() => {
-    try { return new URL(sourceUrl).hostname; } catch { return sourceUrl; }
-  })() : "";
-  const empty = sourceUrl
-    ? emptyState(
-      "globe",
-      "The browser is closed",
-      `Reopen ${sourceHost} to keep working on this Pack, or enter another address.`,
-    )
-    : emptyState(
-      "globe",
-      "Open a website",
-      "Enter a URL above to inspect a source page in this workspace.",
-    );
-  if (sourceUrl) {
-    empty.append(button(`Reopen ${sourceHost}`, () => {
-      m1dAddressValue = sourceUrl;
-      void submitM1dBrowserAddress(sourceUrl);
-    }, { className: "button button-primary" }));
+function m1dBrowserSourceUrl(): string | null {
+  if (!packScreen) return null;
+  const snapshot = packChatWorkspaceSnapshot;
+  if (!snapshot) return packIntakeState?.scope.references.find((url) => /^https?:/u.test(url)) ?? null;
+  if ("kind" in snapshot) {
+    return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
+      snapshot.sources.find((source) =>
+        source.locator.kind === "public-url" && /^https?:/u.test(source.locator.value))?.locator.value ??
+      snapshot.assets.find((asset) => asset.sourceUrl)?.sourceUrl ??
+      null;
   }
-  return empty;
+  return packReferences.find((reference) => /^https?:/u.test(reference.url))?.url ?? null;
 }
 
 function createM1dReferenceBrowserPanel(): HTMLElement {
   const state = m1dReferenceBrowserState;
-  const panel = document.createElement("section");
-  panel.id = "shared-browser-panel";
-  panel.className = "reference-browser-panel";
-  panel.setAttribute("aria-label", "Shared browser");
-  const direction = typeof document.createComment === "function"
-    ? document.createComment(
-      "THESIS: One quiet bar tells who drives; the toolbar only navigates. " +
-      "OWN-WORLD: DESIGN.md Fluent 2 light; brand tint only while the agent drives. " +
-      "STORY: The author sees the whole page, knows control, and switches in one click. " +
-      "FIRST VIEWPORT: One-row toolbar, scaled page, bottom status bar. " +
-      "FORM: Comp C status bar, no inset, plus the original Share button."
-    )
-    : null;
-  if (direction) panel.append(direction);
-  const status = textElement("p", "", "reference-browser-status");
-  status.id = "m1d-reference-browser-status";
-  status.setAttribute("role", "status");
-  status.setAttribute("aria-live", "polite");
-  const toolbar = document.createElement("div");
-  toolbar.className = "reference-browser-toolbar";
-  toolbar.setAttribute("role", "group");
-  toolbar.setAttribute("aria-label", "Browser controls");
-
-  const history = document.createElement("div");
-  history.className = "reference-browser-history";
-  history.setAttribute("role", "group");
-  history.setAttribute("aria-label", "Page history");
-  const navigationDisabled = state?.kind !== "ready" ||
-    state.navigationStatus === "loading" || m1dBrowserOperationPending;
-  history.append(
-    browserIconButton("Back", "arrow-left", () => { void navigateM1dBrowserHistory("back"); },
-      navigationDisabled || !state?.canGoBack, "m1d-browser-back", { title: "Back to the previous page." }),
-    browserIconButton("Forward", "arrow-right", () => { void navigateM1dBrowserHistory("forward"); },
-      navigationDisabled || !state?.canGoForward, "m1d-browser-forward", { title: "Forward to the next page." }),
-    browserIconButton("Reload", "sync", () => { void navigateM1dBrowserHistory("reload"); },
-      state?.kind !== "ready" || state.navigationStatus !== "loaded" || m1dBrowserOperationPending,
-      "m1d-browser-reload", { title: "Reload this page." })
-  );
-  toolbar.append(history);
-  toolbar.append(createM1dReferenceBrowserAddressBar(state));
-  const actionStatusRow = document.createElement("div");
-  actionStatusRow.className = "browser-agent-context-row";
-  panel.append(toolbar, actionStatusRow);
-  if ((m1dBrowserAgentState.tabs?.length ?? 0) > 1) {
-    const tabs = document.createElement("div");
-    tabs.className = "browser-agent-tabs";
-    tabs.setAttribute("role", "tablist");
-    tabs.setAttribute("aria-label", "Workspace browser tabs");
-    for (const tab of m1dBrowserAgentState.tabs ?? []) {
-      const item = document.createElement("button");
-      item.type = "button";
-      item.className = `browser-agent-tab${tab.active ? " active" : ""}`;
-      item.setAttribute("role", "tab");
-      item.setAttribute("aria-selected", String(tab.active));
-      item.tabIndex = tab.active ? 0 : -1;
-      item.textContent = new URL(tab.address).hostname || tab.address;
-      item.title = tab.address;
-      item.addEventListener("click", () => {
-        void runM1dBrowserOperation(async () => {
-          m1dBrowserAgentState = await window.demoCreator.browserAgent.selectTab(tab.tabId);
-          m1dBrowserNotice = `Switched to ${item.textContent}.`;
+  const panel = BrowserCanvas({
+    state,
+    agentState: m1dBrowserAgentState,
+    addressValue: m1dAddressValue,
+    opening: Boolean(m1dBrowserOpening),
+    operationPending: m1dBrowserOperationPending,
+    notice: m1dBrowserNotice,
+    packShareEligible: !packScreen || Boolean(packOwner) || Boolean(packIntakeState),
+    activeTurn: Boolean(activeCanvasTurnId()),
+    viewportPresets: browserViewportPresets,
+    sourceUrl: m1dBrowserSourceUrl(),
+    dependencies: {
+      button: (label, action, options) => {
+        const { iconName, ...rest } = options ?? {};
+        return button(label, action, {
+          ...rest,
+          ...(iconName ? { iconName: iconName as FluentIconName } : {}),
         });
+      },
+      iconButton: (label, iconName, action, disabled, id, options) =>
+        browserIconButton(label, iconName as FluentIconName, action, disabled, id, options),
+      textElement: (tag, text, className) =>
+        textElement(tag as keyof HTMLElementTagNameMap, text, className),
+      fluentIcon: (name, className) => fluentIcon(name as FluentIconName, className),
+      emptyState: (icon, title, description) =>
+        emptyState(icon as FluentIconName, title, description),
+      errorText: (value) => rendererErrorText(value, ""),
+    },
+    observeViewport: (viewport) => {
+      if (typeof ResizeObserver === "undefined") return;
+      m1dBrowserViewportObserver?.disconnect();
+      m1dBrowserViewportObserver = new ResizeObserver(() => {
+        void layoutM1dReferenceBrowser();
       });
-      item.addEventListener("keydown", (event) => {
-        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-        event.preventDefault();
-        const siblings = Array.from(tabs.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        const index = siblings.indexOf(item);
-        const next = siblings[(index + (event.key === "ArrowRight" ? 1 : -1) + siblings.length) %
-          siblings.length];
-        next?.focus();
-        next?.click();
-      });
-      tabs.append(item);
-    }
-    actionStatusRow.append(tabs);
-  }
-  actionStatusRow.hidden = actionStatusRow.childElementCount === 0;
-
-  const viewport = document.createElement("div");
-  viewport.id = "m1d-reference-browser-viewport";
-  viewport.className = "reference-browser-viewport";
-  viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "Website viewport");
-  const pageFrame = document.createElement("div");
-  pageFrame.className = "reference-browser-page-frame";
-  pageFrame.setAttribute("aria-hidden", "true");
-  pageFrame.hidden = true;
-  viewport.append(pageFrame);
-  if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
-    viewport.append(createM1dBrowserEmptyState());
-  }
-  panel.append(viewport);
-  if (typeof ResizeObserver !== "undefined") {
-    m1dBrowserViewportObserver?.disconnect();
-    m1dBrowserViewportObserver = new ResizeObserver(() => {
-      void layoutM1dReferenceBrowser();
-    });
-    m1dBrowserViewportObserver.observe(viewport);
-  }
-  appendBrowserAgentControls(panel, toolbar, state);
-
-  if (m1dReferenceId && !packScreen) {
-    const addPageMenu = document.createElement("details");
-    addPageMenu.className = "reference-browser-add-page";
-    const addSummary = document.createElement("summary");
-    addSummary.setAttribute("aria-label", "Add page to Chat");
-    addSummary.title = "Choose a page representation to add a local snapshot to Chat.";
-    addSummary.append(fluentIcon("add"), textElement("span", "Add page to Chat", "visually-hidden"));
-    addPageMenu.append(
-      addSummary,
-      textElement("p", "Choose what to capture. The snapshot stays local until you use Chat Send.")
-    );
-    const representations = document.createElement("div");
-    representations.className = "reference-browser-representations";
-    representations.setAttribute("role", "group");
-    representations.setAttribute("aria-label", "Page content to add to Chat");
-    const availableToAdd = state?.kind === "ready" && state.visible && !state.overlayHidden &&
-      !m1dBrowserOperationPending && !isWorkspaceBusy();
-    for (const [value, label] of [
-      ["text-and-viewport", "Visible text and viewport"],
-      ["text", "Visible text"],
-      ["viewport", "Viewport image"]
-    ] as const) {
-      const textAvailable = state?.kind === "ready" &&
-        state.collectorCapabilities.textVisibility === "supported";
-      const imageAvailable = state?.kind === "ready" &&
-        state.collectorCapabilities.viewportRevision === "supported";
-      const representationAvailable = value === "text"
-        ? textAvailable
-        : value === "viewport"
-          ? imageAvailable
-          : textAvailable && imageAvailable;
-      const option = button(label, () => {
-        m1dPageRepresentation = value;
-        addPageMenu.open = false;
-        const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
-        const more = document.getElementById("m1d-browser-more");
-        if (moreMenu instanceof HTMLElement && more instanceof HTMLButtonElement) {
-          moreMenu.hidden = true;
-          more.setAttribute("aria-expanded", "false");
-          more.focus();
-        }
-        void readM1dPage();
-      }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
-      option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
-      option.title = representationAvailable
-        ? `Add the page as ${label.toLowerCase()}.`
-        : "This host does not support this page representation.";
-      representations.append(option);
-    }
-    addPageMenu.append(representations);
-    const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
-    moreMenu?.append(addPageMenu);
-  }
-  status.textContent = m1dBrowserOpening
-    ? "Opening the app browser…"
-    : state?.kind === "ready"
-    ? m1dBrowserNotice || (state.navigationStatus === "loaded"
-      ? "Page content stays local until you add a snapshot to Chat."
-      : "Enter a URL above and press Enter to open it.")
-    : /^(Browser closed\.|The reference browser stopped\.)$/u.test(m1dBrowserNotice)
-      ? ""
-      : rendererErrorText(m1dBrowserNotice, "");
-  const statusRow = document.createElement("div");
-  statusRow.className = "reference-browser-status-row";
-  statusRow.hidden = !status.textContent;
-  statusRow.append(status);
-  viewport.prepend(statusRow);
+      m1dBrowserViewportObserver.observe(viewport);
+    },
+    onAddressChange: (value) => { m1dAddressValue = value; },
+    onSubmitAddress: submitM1dBrowserAddress,
+    onNavigateHistory: navigateM1dBrowserHistory,
+    onSelectTab: (tabId) => runM1dBrowserOperation(async () => {
+      const tab = m1dBrowserAgentState.tabs?.find((item) => item.tabId === tabId);
+      m1dBrowserAgentState = await window.demoCreator.browserAgent.selectTab(tabId);
+      m1dBrowserNotice = `Switched to ${tab?.address ? new URL(tab.address).hostname || tab.address : tabId}.`;
+    }),
+    onShare: shareBrowserWithAgent,
+    onStopSharing: stopSharingBrowserAgent,
+    onHandoff: handoffM1dBrowser,
+    onClosePopup: closeM1dPopup,
+    onCloseBrowser: closeM1dReferenceBrowser,
+    onShowAccessInformation: () => browserSafetyDialog.showModal(),
+    onSelectViewport: (presetId) => runM1dBrowserOperation(async () => {
+      m1dBrowserAgentState = await window.demoCreator.browserAgent.selectViewport(presetId);
+      await layoutM1dReferenceBrowser();
+    }),
+    appendOverflowActions: (menu, toolbar) => {
+      if (!m1dReferenceId || packScreen) return;
+      const addPageMenu = document.createElement("details");
+      addPageMenu.className = "reference-browser-add-page";
+      const addSummary = document.createElement("summary");
+      addSummary.setAttribute("aria-label", "Add page to Chat");
+      addSummary.title = "Choose a page representation to add a local snapshot to Chat.";
+      addSummary.append(fluentIcon("add"), textElement("span", "Add page to Chat", "visually-hidden"));
+      addPageMenu.append(
+        addSummary,
+        textElement("p", "Choose what to capture. The snapshot stays local until you use Chat Send."),
+      );
+      const representations = document.createElement("div");
+      representations.className = "reference-browser-representations";
+      representations.setAttribute("role", "group");
+      representations.setAttribute("aria-label", "Page content to add to Chat");
+      const availableToAdd = state?.kind === "ready" && state.visible && !state.overlayHidden &&
+        !m1dBrowserOperationPending && !isWorkspaceBusy();
+      for (const [value, label] of [
+        ["text-and-viewport", "Visible text and viewport"],
+        ["text", "Visible text"],
+        ["viewport", "Viewport image"],
+      ] as const) {
+        const textAvailable = state?.kind === "ready" &&
+          state.collectorCapabilities.textVisibility === "supported";
+        const imageAvailable = state?.kind === "ready" &&
+          state.collectorCapabilities.viewportRevision === "supported";
+        const representationAvailable = value === "text"
+          ? textAvailable
+          : value === "viewport"
+            ? imageAvailable
+            : textAvailable && imageAvailable;
+        const option = button(label, () => {
+          m1dPageRepresentation = value;
+          addPageMenu.open = false;
+          const more = document.getElementById("m1d-browser-more");
+          if (more instanceof HTMLButtonElement) {
+            menu.hidden = true;
+            more.setAttribute("aria-expanded", "false");
+            more.focus();
+          }
+          void readM1dPage();
+        }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
+        option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
+        option.title = representationAvailable
+          ? `Add the page as ${label.toLowerCase()}.`
+          : "This host does not support this page representation.";
+        representations.append(option);
+      }
+      addPageMenu.append(representations);
+      menu.append(addPageMenu);
+      void toolbar;
+    },
+  });
   updateM1dReferenceBrowserPanel();
   return panel;
 }
-
-function createM1dReferenceBrowserAddressBar(
-  state: ReferenceBrowserStateV3 | null
-): HTMLFormElement {
-  const addressForm = document.createElement("form");
-  addressForm.className = "reference-browser-address";
-  addressForm.setAttribute("role", "group");
-  addressForm.setAttribute("aria-label", "Address and navigation");
-  const address = document.createElement("input");
-  address.type = "text";
-  address.value = m1dAddressValue || state?.address || "";
-  address.placeholder = "Enter a URL";
-  address.id = "m1d-reference-browser-address";
-  address.setAttribute("aria-label", "Website address");
-  address.disabled = m1dBrowserOperationPending;
-  address.addEventListener("input", () => {
-    m1dAddressValue = address.value;
-  });
-  addressForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void submitM1dBrowserAddress(address.value);
-  });
-  address.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    m1dAddressValue = state?.address ?? "";
-    address.value = m1dAddressValue;
-    address.setSelectionRange(address.value.length, address.value.length);
-  });
-  addressForm.append(fluentIcon("globe", "reference-browser-address-icon"), address);
-  return addressForm;
-}
-
 function browserIconButton(
   label: string,
   iconName: FluentIconName,
@@ -13660,231 +13544,6 @@ function browserIconButton(
   return control;
 }
 
-function appendBrowserAgentControls(
-  panel: HTMLElement,
-  toolbar: HTMLElement,
-  browserState: ReferenceBrowserStateV3 | null
-): void {
-  const packShareEligible = !packScreen || Boolean(packOwner) || Boolean(packIntakeState);
-  const sharedHere = packShareEligible && m1dBrowserAgentState.sharing &&
-    m1dBrowserAgentState.browserId === browserState?.browserId;
-  const controls = document.createElement("div");
-  controls.className = "reference-browser-controls";
-  controls.setAttribute("role", "group");
-  controls.setAttribute("aria-label", "Browser access");
-  const share = browserIconButton(
-    sharedHere ? "Shared" : "Share",
-    "share-screen",
-    () => {
-      if (!browserState || !packShareEligible) return;
-      if (sharedHere) void stopSharingBrowserAgent(browserState.browserId);
-      else if (browserState.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
-    },
-    m1dBrowserOperationPending || !packShareEligible || !browserState ||
-      (!sharedHere && (browserState.kind !== "ready" ||
-        browserState.navigationStatus === "loading")),
-    "m1d-browser-share",
-    {
-      text: sharedHere ? "Shared" : "Share",
-      className: `reference-browser-share-button${sharedHere ? " is-shared" : ""}`,
-    }
-  );
-  share.setAttribute("aria-pressed", String(sharedHere));
-  controls.append(share);
-
-  const overflow = document.createElement("div");
-  overflow.className = "reference-browser-overflow";
-  const more = browserIconButton("More browser actions", "more", () => {
-    menu.hidden = !menu.hidden;
-    more.setAttribute("aria-expanded", String(!menu.hidden));
-    if (!menu.hidden) {
-      menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-    }
-  }, false, "m1d-browser-more");
-  more.setAttribute("aria-haspopup", "true");
-  more.setAttribute("aria-expanded", "false");
-  more.setAttribute("aria-controls", "m1d-browser-overflow-menu");
-  const menu = document.createElement("div");
-  menu.id = "m1d-browser-overflow-menu";
-  menu.className = "reference-browser-overflow-menu";
-  menu.setAttribute("role", "group");
-  menu.setAttribute("aria-label", "More browser actions");
-  menu.hidden = true;
-  menu.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    menu.hidden = true;
-    more.setAttribute("aria-expanded", "false");
-    more.focus();
-  });
-  const addMenuAction = (
-    label: string,
-    action: () => void | Promise<void>,
-    disabled: boolean,
-    id: string
-  ): void => {
-    const item = button(label, () => {
-      menu.hidden = true;
-      more.setAttribute("aria-expanded", "false");
-      void action();
-    }, { className: "button button-quiet reference-browser-overflow-item", disabled });
-    item.id = id;
-    menu.append(item);
-  };
-  if (browserState && sharedHere) {
-    addMenuAction(
-      "Take control",
-      () => stopSharingBrowserAgent(browserState.browserId),
-      m1dBrowserOperationPending,
-      "m1d-browser-take-control"
-    );
-  } else if (browserState &&
-      (browserState.controlState === "app" || browserState.controlState === "manual")) {
-    const takingControl = browserState.controlState === "app";
-    addMenuAction(
-      takingControl ? "Take control" : "Return control",
-      () => handoffM1dBrowser(takingControl),
-      browserState.kind !== "ready" || !browserState.visible || browserState.overlayHidden ||
-        m1dBrowserOperationPending,
-      takingControl ? "m1d-browser-take-control" : "m1d-browser-return-control"
-    );
-  }
-  addMenuAction("Browser access information", () => browserSafetyDialog.showModal(), false, "m1d-browser-safety");
-  if (browserState?.popupStatus && browserState.popupStatus !== "none") {
-    addMenuAction(
-      "Close sign-in window",
-      () => closeM1dPopup(browserState.browserId, browserState.popupGeneration),
-      m1dBrowserOperationPending || !browserState.popupGeneration,
-      "m1d-browser-close-popup"
-    );
-  }
-  addMenuAction(
-    "Close browser",
-    () => closeM1dReferenceBrowser(),
-    m1dBrowserOperationPending,
-    "m1d-browser-close"
-  );
-  overflow.append(more, menu);
-  controls.append(overflow);
-  toolbar.append(controls);
-
-  const notice = textElement(
-    "p",
-    (m1dBrowserAgentState.error
-      ? rendererErrorText(m1dBrowserAgentState.error, "")
-      : "") ||
-      (sharedHere
-        ? "The agent can read and act on this page without asking while sharing is on."
-        : "Sharing is off. The agent cannot read or control this page."),
-    `reference-browser-agent-status${m1dBrowserAgentState.error ? "" : " visually-hidden"}`
-  );
-  notice.setAttribute("role", "status");
-  notice.setAttribute("aria-live", "polite");
-  panel.append(notice);
-
-  const agentDriving = browserAgentIsDriving(browserState, sharedHere);
-  const statusBar = document.createElement("div");
-  statusBar.className = `reference-browser-status-bar${agentDriving ? " is-agent-driving" : ""}`;
-  statusBar.hidden = browserState?.kind !== "ready";
-  const driver = document.createElement("div");
-  driver.className = "reference-browser-driver";
-  driver.append(fluentIcon(agentDriving ? "sparkle" : "globe", "reference-browser-driver-icon"));
-  const action = agentDriving && m1dBrowserAgentState.action
-    ? browserAgentActionStatus(m1dBrowserAgentState.action.label)
-    : null;
-  const activity = textElement(
-    "span",
-    agentDriving
-      ? action ? `Agent is ${action.label.charAt(0).toLowerCase()}${action.label.slice(1)}`
-        : "Agent is using this tab"
-      : "You are browsing",
-    "reference-browser-driver-label reference-browser-driver-label-full",
-  );
-  activity.setAttribute("aria-live", "polite");
-  driver.append(activity);
-  if (action) {
-    if (action.completed !== null && action.total !== null) {
-      const progress = document.createElement("span");
-      progress.className = "reference-browser-progress";
-      progress.setAttribute("role", "progressbar");
-      progress.setAttribute("aria-valuemin", "0");
-      progress.setAttribute("aria-valuemax", String(action.total));
-      progress.setAttribute("aria-valuenow", String(action.completed));
-      const fill = document.createElement("span");
-      fill.style.width = `${Math.min(100, action.completed / action.total * 100)}%`;
-      progress.append(fill);
-      driver.append(progress);
-    }
-  }
-  statusBar.append(driver);
-
-  const driverAction = agentDriving ? button("Take over", () => {
-    if (browserState) void stopSharingBrowserAgent(browserState.browserId);
-  }, {
-    className: "button button-quiet reference-browser-driver-action",
-    disabled: m1dBrowserOperationPending || !browserState,
-  }) : null;
-  if (driverAction) {
-    driverAction.id = "m1d-browser-takeover";
-    statusBar.append(driverAction);
-  }
-
-  const divider = document.createElement("span");
-  divider.className = "reference-browser-status-divider";
-  divider.setAttribute("aria-hidden", "true");
-  statusBar.append(divider);
-
-  const viewportMenu = document.createElement("details");
-  viewportMenu.id = "m1d-browser-viewport";
-  viewportMenu.className = "reference-browser-viewport-menu";
-  const viewportTrigger = document.createElement("summary");
-  viewportTrigger.className = "reference-browser-viewport-select";
-  viewportTrigger.setAttribute("aria-label", "Page viewport");
-  const presetName = textElement("span", "", "reference-browser-viewport-name");
-  const presetSize = textElement("span", "", "reference-browser-viewport-size");
-  const presetScale = textElement("span", "", "reference-browser-viewport-scale");
-  viewportTrigger.append(
-    presetName,
-    presetSize,
-    presetScale,
-    fluentIcon("chevron-down", "reference-browser-viewport-chevron")
-  );
-  const viewportOptions = document.createElement("div");
-  viewportOptions.className = "reference-browser-viewport-options";
-  viewportOptions.setAttribute("role", "menu");
-  viewportOptions.setAttribute("aria-label", "Viewport presets");
-  for (const preset of browserViewportPresets) {
-    const option = button(preset.label, () => {
-      viewportMenu.open = false;
-      void runM1dBrowserOperation(async () => {
-        m1dBrowserAgentState = await window.demoCreator.browserAgent.selectViewport(preset.id);
-        await layoutM1dReferenceBrowser();
-      });
-    }, {
-      className: "button button-quiet reference-browser-viewport-option",
-      disabled: browserState?.kind !== "ready",
-    });
-    option.setAttribute("role", "menuitemradio");
-    option.setAttribute("aria-checked", String(
-      preset.id === m1dBrowserAgentState.viewport?.id
-    ));
-    viewportOptions.append(option);
-  }
-  viewportMenu.append(viewportTrigger, viewportOptions);
-  if (browserState?.kind !== "ready") {
-    viewportTrigger.setAttribute("aria-disabled", "true");
-    viewportMenu.addEventListener("click", (event) => event.preventDefault());
-  }
-  viewportMenu.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !viewportMenu.open) return;
-    event.preventDefault();
-    viewportMenu.open = false;
-    viewportTrigger.focus();
-  });
-  statusBar.append(viewportMenu);
-  panel.append(statusBar);
-}
-
 function browserAgentIsDriving(
   browserState: ReferenceBrowserStateV3 | null,
   sharedHere: boolean,
@@ -13892,22 +13551,6 @@ function browserAgentIsDriving(
   return sharedHere && browserState?.kind === "ready" &&
     m1dBrowserAgentState.error === null &&
     Boolean(activeCanvasTurnId());
-}
-
-function browserAgentActionStatus(label: string): {
-  label: string;
-  completed: number | null;
-  total: number | null;
-} {
-  const text = label.replace(/^Agent is\s+/u, "");
-  const match = /^(.*?)(?:\s+)([\d,]+)\s+of\s+([\d,]+)$/u.exec(text);
-  if (!match) return { label: text, completed: null, total: null };
-  const completed = Number(match[2]!.replaceAll(",", ""));
-  const total = Number(match[3]!.replaceAll(",", ""));
-  if (!Number.isFinite(completed) || !Number.isFinite(total) || total <= 0) {
-    return { label: text, completed: null, total: null };
-  }
-  return { label: match[1]!, completed, total };
 }
 
 async function shareBrowserWithAgent(browserId: string): Promise<void> {

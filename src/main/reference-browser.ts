@@ -107,7 +107,7 @@ function fixtureTaskIdentity(
 
 function matchesFixtureTaskIdentity(
   task: ReferenceBrowserFixtureTaskBinding,
-  identity: BrowserSession["taskIdentity"]
+  identity: BrowserSessionRecord["taskIdentity"]
 ): boolean {
   return identity !== null &&
     task.taskId === identity.taskId &&
@@ -275,7 +275,7 @@ export interface ReferenceBrowserFixtureTaskBinding {
   reevaluateCurrentViewport(png: Uint8Array): Promise<"ready" | "no-longer-valid">;
 }
 
-interface BrowserSession {
+interface BrowserSessionRecord {
   browserId: string;
   sourceKind: "fixture" | "project" | "pack";
   window: ReferenceBrowserWindow;
@@ -391,8 +391,8 @@ export interface ReferenceBrowserControllerOptions {
 
 export class ReferenceBrowserController {
   private readonly additionalOwnedOpens = new WeakSet<ReferenceBrowserWindow>();
-  private readonly sessions = new Map<string, BrowserSession>();
-  private readonly pendingProfileCleanup = new Map<string, BrowserSession>();
+  private readonly sessions = new Map<string, BrowserSessionRecord>();
+  private readonly pendingProfileCleanup = new Map<string, BrowserSessionRecord>();
   private readonly windows = new Map<number, string>();
   private readonly closeResults = new Map<string, Promise<ReferenceBrowserCloseResult>>();
   private readonly terminalStates = new Map<string, {
@@ -417,34 +417,34 @@ export class ReferenceBrowserController {
     input: ReferenceSiteActionV3;
     binding: ProjectBrowserOwnerBindingV3;
     url: string;
-    session: BrowserSession | undefined;
+    session: BrowserSessionRecord | undefined;
   }>();
   private readonly pendingPackOpens = new WeakMap<ReferenceBrowserWindow, {
     input: { referenceId: string };
     binding: PackWorkspaceBrowserOwnerBinding;
     url: string;
-    session: BrowserSession | undefined;
+    session: BrowserSessionRecord | undefined;
   }>();
   private readonly pendingOwnedOpens = new WeakMap<ReferenceBrowserWindow, {
     binding: ProjectBrowserOwnerBindingV3 | PackBrowserOwnerBinding;
-    session: BrowserSession | undefined;
+    session: BrowserSessionRecord | undefined;
   }>();
   private readonly ownerSubscriptions: Array<() => void> = [];
   private readonly profileProvider: ReferenceProfileProviderV3;
   private readonly pageRequests = new Map<string, {
-    session: BrowserSession;
+    session: BrowserSessionRecord;
     frozen: FrozenPageRequestV3;
     stamp: import("../shared/reference-browser.js").PageStampV3;
     representation?: import("../shared/reference-browser.js").PageReadRepresentationV3;
   }>();
   private readonly pageEvidence = new Map<string, {
-    session: BrowserSession;
+    session: BrowserSessionRecord;
     request: FrozenPageRequestV3;
     evidence: ReferencePageEvidenceV3;
     payload: ReviewedPagePayloadV3;
   }>();
   private readonly pageReviews = new Map<string, {
-    session: BrowserSession;
+    session: BrowserSessionRecord;
     request: FrozenPageRequestV3;
     evidence: ReferencePageEvidenceV3;
     preview: PageReviewPreviewV3;
@@ -625,7 +625,7 @@ export class ReferenceBrowserController {
     approvedOrigin?: string,
   ): Promise<void> {
     const deadline = performance.now() + timeoutMs;
-    const ensureUsableOrClose = async (session: BrowserSession): Promise<void> => {
+    const ensureUsableOrClose = async (session: BrowserSessionRecord): Promise<void> => {
       if (session.closed || !this.isCurrent(session)) return;
       const host = session.host;
       const nativeState = host?.state();
@@ -797,7 +797,7 @@ export class ReferenceBrowserController {
     }
 
     const browserId = randomUUID();
-    const session: BrowserSession = {
+    const session: BrowserSessionRecord = {
       browserId,
       sourceKind: projectOpen || (ownedOpen?.binding.kind === "project")
         ? "project"
@@ -1255,7 +1255,7 @@ export class ReferenceBrowserController {
     }
     if (this.pendingCleanupLimitReached(window)) throw new Error(pendingCleanupLimitMessage);
 
-    const pending = { binding, session: undefined as BrowserSession | undefined };
+    const pending = { binding, session: undefined as BrowserSessionRecord | undefined };
     this.pendingOwnedOpens.set(window, pending);
     this.additionalOwnedOpens.add(window);
     let result: ReferenceBrowserOpenResult;
@@ -1392,7 +1392,7 @@ export class ReferenceBrowserController {
         this.pendingOwnedOpens.has(window)) {
       throw new Error("A browser is already opening in this window.");
     }
-    const projectOpen = { input, binding, url: url.toString(), session: undefined as BrowserSession | undefined };
+    const projectOpen = { input, binding, url: url.toString(), session: undefined as BrowserSessionRecord | undefined };
     this.pendingProjectOpens.set(window, projectOpen);
     let result: ReferenceBrowserOpenResult;
     try {
@@ -1476,7 +1476,7 @@ export class ReferenceBrowserController {
         this.pendingOwnedOpens.has(window)) {
       throw new Error("A browser is already opening in this window.");
     }
-    const pending = { input, binding, url: url.toString(), session: undefined as BrowserSession | undefined };
+    const pending = { input, binding, url: url.toString(), session: undefined as BrowserSessionRecord | undefined };
     this.pendingPackOpens.set(window, pending);
     let result: ReferenceBrowserOpenResult;
     try {
@@ -1501,7 +1501,7 @@ export class ReferenceBrowserController {
   }
 
   private async navigateOwnedReference(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     referenceId: string,
     url: string,
     binding: ProjectBrowserOwnerBindingV3 | PackBrowserOwnerBinding
@@ -2421,7 +2421,7 @@ export class ReferenceBrowserController {
   private requireLayoutSession(
     window: ReferenceBrowserWindow,
     browserId: string
-  ): BrowserSession {
+  ): BrowserSessionRecord {
     const requested = this.sessions.get(browserId);
     if (requested && requested.window === window && !requested.closed) return requested;
     if (requested && requested.window !== window) {
@@ -2441,7 +2441,7 @@ export class ReferenceBrowserController {
     throw new Error("This fixture browser is not available to this window.");
   }
 
-  private async applyLayout(session: BrowserSession, layout: ReferenceBrowserLayout): Promise<void> {
+  private async applyLayout(session: BrowserSessionRecord, layout: ReferenceBrowserLayout): Promise<void> {
     const [contentWidth, contentHeight] = session.window.getContentSize();
     const scaleFactor = this.options.getScaleFactor(session.window, layout);
     const bounds = toPhysicalBounds(layout, contentWidth, contentHeight,
@@ -2701,7 +2701,7 @@ export class ReferenceBrowserController {
   }
 
   private async captureToResult(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     pending: Promise<Uint8Array>,
     generation: number,
     controlEpoch: number,
@@ -3021,7 +3021,7 @@ export class ReferenceBrowserController {
   }
 
   private async takeOverProject(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     this.assertCurrent(session);
@@ -3061,7 +3061,7 @@ export class ReferenceBrowserController {
   }
 
   private async returnProject(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     expectedControlEpoch: number,
     retryOnNavigation = false,
     deadline = performance.now() + operationDeadlineMs,
@@ -3198,7 +3198,7 @@ export class ReferenceBrowserController {
     return null;
   }
 
-  private requireSession(window: ReferenceBrowserWindow, browserId: string): BrowserSession {
+  private requireSession(window: ReferenceBrowserWindow, browserId: string): BrowserSessionRecord {
     const session = this.sessions.get(browserId);
     if (!session || session.window !== window || session.closed) {
       throw new Error("This fixture browser is not available to this window.");
@@ -3207,7 +3207,7 @@ export class ReferenceBrowserController {
   }
 
   private async observeWithDriver(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     driver: ReferenceBrowserFixtureObservationDriver,
     generation: number,
     controlEpoch: number,
@@ -3231,7 +3231,7 @@ export class ReferenceBrowserController {
   }
 
   private async assertFixtureDriverBinding(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     expectedIdentity?: ReferenceBrowserFixtureDebugIdentity
   ): Promise<void> {
     const host = requireHost(session);
@@ -3251,10 +3251,10 @@ export class ReferenceBrowserController {
   }
 
   private assertTransitionCurrent(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     generation: number,
     controlEpoch?: number,
-    controlState?: BrowserSession["controlState"],
+    controlState?: BrowserSessionRecord["controlState"],
     overlayEpoch?: number
   ): void {
     const failure = this.bindingFailureReason(session);
@@ -3277,7 +3277,7 @@ export class ReferenceBrowserController {
   }
 
   private isCaptureCurrent(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     generation: number,
     controlEpoch: number,
     overlayEpoch: number
@@ -3293,7 +3293,7 @@ export class ReferenceBrowserController {
   }
 
   private assertCaptureCurrent(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     generation: number,
     controlEpoch: number,
     overlayEpoch: number
@@ -3306,13 +3306,13 @@ export class ReferenceBrowserController {
     assertNativeReady(requireHost(session).state());
   }
 
-  private async drainPendingCaptures(session: BrowserSession): Promise<void> {
+  private async drainPendingCaptures(session: BrowserSessionRecord): Promise<void> {
     await Promise.all([...session.pendingCaptures].map((capture) =>
       capture.then(() => undefined, () => undefined)
     ));
   }
 
-  private assertCurrent(session: BrowserSession): void {
+  private assertCurrent(session: BrowserSessionRecord): void {
     const failure = this.bindingFailureReason(session);
     if (failure) {
       void this.closeSession(session, failure);
@@ -3334,7 +3334,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private isCurrent(session: BrowserSession): boolean {
+  private isCurrent(session: BrowserSessionRecord): boolean {
     return this.bindingFailureReason(session) === null;
   }
 
@@ -3349,7 +3349,7 @@ export class ReferenceBrowserController {
   private requireProjectSession(
     window: ReferenceBrowserWindow,
     input: ReferenceSiteActionV3
-  ): BrowserSession {
+  ): BrowserSessionRecord {
     validateProjectAction(input);
     const browserId = this.windows.get(window.id);
     const session = browserId ? this.sessions.get(browserId) : undefined;
@@ -3367,7 +3367,7 @@ export class ReferenceBrowserController {
   private requireProjectSessionById(
     window: ReferenceBrowserWindow,
     browserId: string
-  ): BrowserSession {
+  ): BrowserSessionRecord {
     const session = this.requireOwnedSessionById(window, browserId);
     if (!session.projectReference) {
       throw new Error("The saved-reference browser is not available to this window.");
@@ -3378,7 +3378,7 @@ export class ReferenceBrowserController {
   private requireOwnedSessionById(
     window: ReferenceBrowserWindow,
     browserId: string
-  ): BrowserSession {
+  ): BrowserSessionRecord {
     const session = this.sessions.get(browserId);
     if (!session || session.window !== window || (!session.projectOwnerBinding && !session.packOwnerBinding) ||
         (!session.projectReference && !session.referenceFreePage) || session.closed) {
@@ -3390,7 +3390,7 @@ export class ReferenceBrowserController {
   private requireConnectionSession(
     window: ReferenceBrowserWindow,
     input: { protocolVersion: 3; connectionId: string; expectedConnectionRevision: number }
-  ): BrowserSession {
+  ): BrowserSessionRecord {
     if (!input || input.protocolVersion !== 3 ||
         typeof input.connectionId !== "string" ||
         !Number.isSafeInteger(input.expectedConnectionRevision) ||
@@ -3409,7 +3409,7 @@ export class ReferenceBrowserController {
     return session;
   }
 
-  private async assertProjectBindingCurrent(session: BrowserSession): Promise<void> {
+  private async assertProjectBindingCurrent(session: BrowserSessionRecord): Promise<void> {
     if (session.packOwnerBinding) {
       this.assertCurrent(session);
       const registry = this.options.packOwners;
@@ -3429,7 +3429,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private async assertConnectedPageSession(session: BrowserSession): Promise<void> {
+  private async assertConnectedPageSession(session: BrowserSessionRecord): Promise<void> {
     await this.assertProjectBindingCurrent(session);
     if (!this.hasCurrentPageAccess(session)) {
       throw new Error("Finish the optional site sign-in before reading this page.");
@@ -3444,7 +3444,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private hasCurrentPageAccess(session: BrowserSession): boolean {
+  private hasCurrentPageAccess(session: BrowserSessionRecord): boolean {
     const reference = session.projectReference;
     if (reference?.pageMode === "public") return !reference.connection;
     const lease = reference?.profileLease;
@@ -3453,7 +3453,7 @@ export class ReferenceBrowserController {
       Boolean(lease && this.profileProvider.isCurrent(lease));
   }
 
-  private pageStamp(session: BrowserSession): PageStampV3 {
+  private pageStamp(session: BrowserSessionRecord): PageStampV3 {
     const reference = session.projectReference;
     if (!reference) throw new Error("The saved-reference browser is unavailable.");
     return {
@@ -3466,7 +3466,7 @@ export class ReferenceBrowserController {
     };
   }
 
-  private async syncPageRevision(session: BrowserSession): Promise<void> {
+  private async syncPageRevision(session: BrowserSessionRecord): Promise<void> {
     const reference = session.projectReference;
     const host = requireHost(session);
     if (!reference) {
@@ -3501,7 +3501,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private startPageRevisionPolling(session: BrowserSession): void {
+  private startPageRevisionPolling(session: BrowserSessionRecord): void {
     if (session.pageRevisionPoll ||
         this.pageCollectorCapabilities(session.host).viewportRevision !== "supported" ||
         !session.host?.pageRevision) return;
@@ -3520,7 +3520,7 @@ export class ReferenceBrowserController {
 
   // CAP-23: a sealed snapshot survives page, navigation, control and popup changes; only authority changes revoke it.
   private async assertCurrentPageEvidence(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     evidence: ReferencePageEvidenceV3
   ): Promise<void> {
     await this.assertProjectBindingCurrent(session);
@@ -3537,7 +3537,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private invalidateUnsealedPageWork(session: BrowserSession): void {
+  private invalidateUnsealedPageWork(session: BrowserSessionRecord): void {
     for (const requestId of [...(session.projectReference?.pageRequestIds ?? [])]) {
       if (this.pageEvidence.has(requestId)) continue;
       this.pageRequests.delete(requestId);
@@ -3547,7 +3547,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private clearEvidenceForSession(session: BrowserSession): void {
+  private clearEvidenceForSession(session: BrowserSessionRecord): void {
     for (const [requestId, evidence] of this.pageEvidence) {
       if (evidence.session === session) {
         evidence.payload.representations.png?.data.fill(0);
@@ -3562,7 +3562,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private invalidatePageEvidence(session: BrowserSession, onlyRequestId?: string): void {
+  private invalidatePageEvidence(session: BrowserSessionRecord, onlyRequestId?: string): void {
     if (onlyRequestId) {
       const request = this.pageRequests.get(onlyRequestId);
       if (request?.session === session) this.pageRequests.delete(onlyRequestId);
@@ -3593,7 +3593,7 @@ export class ReferenceBrowserController {
   }
 
   private emitPageEvidence(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     requestId: string,
     evidenceId: string | undefined,
     state: import("../shared/reference-browser.js").PageEvidenceStateChangedV3["state"],
@@ -3615,7 +3615,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private toStateV3(session: BrowserSession): ReferenceBrowserStateV3 {
+  private toStateV3(session: BrowserSessionRecord): ReferenceBrowserStateV3 {
     const reference = session.projectReference;
     const pageState = reference ?? session.referenceFreePage;
     if (!pageState) throw new Error("The browser page is unavailable.");
@@ -3700,7 +3700,7 @@ export class ReferenceBrowserController {
   }
 
   private bindingFailureReason(
-    session: BrowserSession
+    session: BrowserSessionRecord
   ): "context-changed" | "task-ended" | null {
     if (session.closed || this.sessions.get(session.browserId) !== session) return "context-changed";
     try {
@@ -3728,7 +3728,7 @@ export class ReferenceBrowserController {
     }
   }
 
-  private toState(session: BrowserSession): ReferenceBrowserState {
+  private toState(session: BrowserSessionRecord): ReferenceBrowserState {
     return {
       kind: "ready",
       protocolVersion: 2,
@@ -3738,7 +3738,7 @@ export class ReferenceBrowserController {
       visible: session.visible,
       supplyState: "unreviewed",
       maySend: false,
-      controlState: session.controlState as Exclude<BrowserSession["controlState"], "stopped">,
+      controlState: session.controlState as Exclude<BrowserSessionRecord["controlState"], "stopped">,
       controlEpoch: session.controlEpoch,
       driverKind: session.driverKind,
       taskBound: Boolean(session.driver && session.task),
@@ -3747,7 +3747,7 @@ export class ReferenceBrowserController {
     };
   }
 
-  private terminalState(session: BrowserSession): ReferenceBrowserState {
+  private terminalState(session: BrowserSessionRecord): ReferenceBrowserState {
     const current = this.terminalStates.get(session.browserId);
     if (current) return current.state;
     return {
@@ -3769,7 +3769,7 @@ export class ReferenceBrowserController {
     };
   }
 
-  private emitState(session: BrowserSession): void {
+  private emitState(session: BrowserSessionRecord): void {
     const state = this.toState(session);
     for (const listener of this.stateChangedListeners) {
       try { listener(session.window, state); } catch { /* State observers cannot change ownership. */ }
@@ -3795,8 +3795,8 @@ export class ReferenceBrowserController {
   }
 
   private closeSession(
-    session: BrowserSession,
-    reason: BrowserSession["closeReason"] = session.closeReason
+    session: BrowserSessionRecord,
+    reason: BrowserSessionRecord["closeReason"] = session.closeReason
   ): Promise<ReferenceBrowserCloseResult> {
     if (session.closePromise) return session.closePromise;
     if (session.closed) {
@@ -3849,7 +3849,7 @@ export class ReferenceBrowserController {
     return closing;
   }
 
-  private trackClose(session: BrowserSession): Promise<ReferenceBrowserCloseResult> {
+  private trackClose(session: BrowserSessionRecord): Promise<ReferenceBrowserCloseResult> {
     const closing = Promise.resolve().then(() => this.finishClose(session)).then((result) => {
       if (result.kind === "cleanup-pending") {
         this.pendingProfileCleanup.set(session.browserId, session);
@@ -3880,7 +3880,7 @@ export class ReferenceBrowserController {
     return closing;
   }
 
-  private scheduleCleanupRetry(session: BrowserSession): void {
+  private scheduleCleanupRetry(session: BrowserSessionRecord): void {
     const retry = this.options.cleanupRetry ?? { delayMs: 1_000, attempts: 5 };
     if (this.disposed || session.cleanupRetryTimer ||
         session.cleanupRetryAttempts >= retry.attempts) return;
@@ -3894,7 +3894,7 @@ export class ReferenceBrowserController {
     session.cleanupRetryTimer.unref?.();
   }
 
-  private clearCleanupRetry(session: BrowserSession): void {
+  private clearCleanupRetry(session: BrowserSessionRecord): void {
     if (session.cleanupRetryTimer) clearTimeout(session.cleanupRetryTimer);
     session.cleanupRetryTimer = null;
   }
@@ -3906,7 +3906,7 @@ export class ReferenceBrowserController {
     return pending.length >= maxPendingCleanupsPerWindow ? pending[0]!.browserId : null;
   }
 
-  private async finishClose(session: BrowserSession): Promise<ReferenceBrowserCloseResult> {
+  private async finishClose(session: BrowserSessionRecord): Promise<ReferenceBrowserCloseResult> {
     this.invalidatePageEvidence(session);
     if (session.profileAllocation) {
       try {
@@ -4002,7 +4002,7 @@ export class ReferenceBrowserController {
   }
 
   private closeFixtureDriver(
-    session: BrowserSession,
+    session: BrowserSessionRecord,
     driver: ReferenceBrowserFixtureObservationDriver
   ): Promise<void> {
     if (!session.driverClosePromise) {
@@ -4077,7 +4077,7 @@ function assertPageReadBinding(
   request: PageReadRequestV3,
   expected: PageStampV3,
   prepared: PageStampV3,
-  session: BrowserSession
+  session: BrowserSessionRecord
 ): void {
   if (request.protocolVersion !== 3 ||
       request.browserId !== expected.browserId ||
@@ -4501,7 +4501,7 @@ export function toPhysicalBounds(
   };
 }
 
-function requireHost(session: BrowserSession): NativeWebView {
+function requireHost(session: BrowserSessionRecord): NativeWebView {
   if (!session.host) throw new Error("The fixture browser is not ready.");
   return session.host;
 }
@@ -4580,7 +4580,7 @@ const browserNotOnScreenMessage =
   "The browser did not become visible and ready for agent control: the Browser tab is not on screen. " +
   "Do not call browser_open_tab again. Ask the author to select the Browser tab, then continue.";
 
-function agentHandoffDeadlineMessage(session: BrowserSession): string {
+function agentHandoffDeadlineMessage(session: BrowserSessionRecord): string {
   const state = session.host?.state();
   if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
       session.overlayHidden || session.overlayLatchHeld) {

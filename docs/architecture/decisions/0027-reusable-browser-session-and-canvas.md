@@ -1,6 +1,6 @@
 # ADR 0027: Share one Browser session and canvas across Demo Creator
 
-**Status:** Proposed.
+**Status:** Accepted.
 
 ## Context
 
@@ -183,6 +183,25 @@ approved panel after the current UI work lands. Reuse the fit math, styles,
 and existing preload bridge. The workspace shell keeps placement, empty
 states before an owner exists, and feature-specific Chat actions. The canvas
 uses typed availability rather than a feature name.
+
+## Implementation evidence
+
+The main process now exposes `src/main/browser-session.ts` for guarded owner
+resolution, open and reuse, tab switching, close, and viewport capture.
+`src/main/browser-owner-adapters.ts` defines the Pack and Project owner
+adapters. `src/main/browser-tools.ts` binds the unchanged browser tool names
+through owner and task allowlists.
+
+The renderer now mounts `src/renderer/browser-canvas.ts` for the toolbar,
+address field, tabs, page slot, status bar, closed state, and agent controls.
+`src/renderer/index.ts` keeps feature placement, navigation callbacks, and
+Project capture actions.
+
+Offline Browser and Pack tests cover the 1440 by 900 layout, equal gutters,
+page-load notices, closed state, active-turn status, tab follow, cursor bounds,
+capture exclusion, hidden screenshot failure, open-tab handoff, Pack approval
+persistence, byte-host grants, and native navigation and download abort hooks.
+The packaged Windows and live-site acceptance criteria remain **Planned**.
 
 ## Consequences
 

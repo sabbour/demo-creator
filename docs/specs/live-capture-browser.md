@@ -1112,15 +1112,23 @@ values are rejected. These checks cannot identify every possible secret field.
   open, even when sharing is off.
 - `src\main\reference-browser.ts` allocates the port and binds it to the owned
   browser ID. `agentControlTarget` returns it only to the main process.
+- `src\main\browser-session.ts` resolves Pack or Project owner adapters and
+  routes open, reuse, tab switch, close, and viewport capture through the
+  native controller. `src\main\browser-owner-adapters.ts` keeps live owner
+  identity separate from approval scope.
 - `src\main\browser-agent-control.ts` owns the Playwright connection, sharing
   generation, one-page and HTTP/HTTPS checks, and credential-field checks.
   A CDP disconnect does not close the WebView2 page.
+- `src\main\browser-tools.ts` binds the unchanged tool catalog against owner
+  and task tool allowlists.
 - `src\main\copilot.ts` gives the browser tools only to chat and chat-batch
   requests. Other request types remain tool-free.
 - `src\main\browser-agent-ipc.ts` validates trusted-window requests and cancels
   chat work when the author stops sharing.
-- `src\renderer\index.ts` shows the sharing control, browser access dialog, and
-  **Take control** button. Stop sharing and **Take control** cancel agent work.
+- `src\renderer\browser-canvas.ts` renders the shared toolbar, page slot, tabs,
+  status bar, and **Take control** action. The shell in
+  `src\renderer\index.ts` supplies navigation and feature-specific capture
+  actions. Stop sharing and **Take control** cancel agent work.
 - `test\browser-agent-control.test.ts` and `test\copilot.test.ts` cover the
   controller and SDK wiring. These tests do not establish packaged GUI or
   live-site acceptance.

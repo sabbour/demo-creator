@@ -158,6 +158,78 @@ test("native navigation can recover after a page load fails but not after proces
   assert.match(method, /webView_->Navigate/);
 });
 
+test("shared Browser modules own engine, tool binding, and canvas presentation", async () => {
+  const [
+    appSource,
+    controlSource,
+    sessionSource,
+    ownerSource,
+    toolsSource,
+    shellSource,
+    canvasSource,
+  ] = await Promise.all([
+    readFile("src/main/app.ts", "utf8"),
+    readFile("src/main/browser-agent-control.ts", "utf8"),
+    readFile("src/main/browser-session.ts", "utf8"),
+    readFile("src/main/browser-owner-adapters.ts", "utf8"),
+    readFile("src/main/browser-tools.ts", "utf8"),
+    readFile("src/renderer/index.ts", "utf8"),
+    readFile("src/renderer/browser-canvas.ts", "utf8"),
+  ]);
+
+  assert.match(appSource, /new BrowserSession\(/);
+  assert.match(appSource, /browserSession\.openTarget/);
+  assert.match(appSource, /browserSession\.switchTarget/);
+  assert.match(appSource, /bindBrowserTools\(/);
+  assert.match(sessionSource, /resolveBrowserOwnerAdapter/);
+  assert.match(sessionSource, /completeAgentBrowserTargetOpen/);
+  assert.match(ownerSource, /class PackBrowserOwnerAdapter/);
+  assert.match(ownerSource, /class ProjectBrowserOwnerAdapter/);
+  assert.match(toolsSource, /browser_open_tab/);
+  assert.match(toolsSource, /browser_navigate/);
+  assert.doesNotMatch(controlSource, /^function sameBrowserOwner/um);
+  assert.doesNotMatch(controlSource, /^function normalizePackScopeKey/um);
+  assert.match(shellSource, /BrowserCanvas\(\{/);
+  assert.match(canvasSource, /export function BrowserCanvas/);
+  assert.doesNotMatch(shellSource, /function appendBrowserAgentControls/);
+
+  const { bindBrowserTools } = await import("../src/main/browser-tools.js");
+  const called: string[] = [];
+  const catalog = {
+    tools: () => { called.push("shared"); return []; },
+    packTools: () => { called.push("pack"); return []; },
+    demoTools: () => { called.push("project"); return []; },
+  };
+  assert.deepEqual(bindBrowserTools(catalog, { owner: null, mode: "pack" }), []);
+  assert.deepEqual(bindBrowserTools(catalog, { owner: null, mode: "project" }), []);
+  assert.deepEqual(called, ["pack", "project"]);
+});
+
+test("native Browser aborts unsupported navigations, external launches, and downloads", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const mainNavigation = source.slice(
+    source.indexOf('failureStep_ = "register-navigation-starting";'),
+    source.indexOf('failureStep_ = "register-navigation-completed";')
+  );
+  const mainDownloads = source.slice(
+    source.indexOf('failureStep_ = "register-download-starting";'),
+    source.indexOf('failureStep_ = "query-certificate-api";')
+  );
+  const popupPolicy = source.slice(
+    source.indexOf("HRESULT InstallPopupPolicy()"),
+    source.indexOf("HRESULT ClosePopupNative(", source.indexOf("HRESULT InstallPopupPolicy()"))
+  );
+
+  assert.match(mainNavigation, /args->put_Cancel\(TRUE\)/);
+  assert.match(mainNavigation, /cancel-navigation/);
+  assert.match(mainNavigation, /cancel-frame-navigation/);
+  assert.match(mainDownloads, /add_DownloadStarting/);
+  assert.match(mainDownloads, /args->put_Cancel\(TRUE\)/);
+  assert.match(source, /add_LaunchingExternalUriScheme/);
+  assert.match(popupPolicy, /add_DownloadStarting/);
+  assert.match(popupPolicy, /event->put_Cancel\(TRUE\)/);
+});
+
 test("native startup enables documented OS SSO for author browsing alongside loopback automation", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const startup = source.slice(source.indexOf("auto options = Make<CoreWebView2EnvironmentOptions>()"),

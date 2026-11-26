@@ -27,10 +27,10 @@ test("loaded pages use a neutral success notice and stale snapshots keep review 
 });
 
 test("the address bar combines the current URL, page icon, and editable field", async () => {
-  const source = await readFile("src/renderer/index.ts", "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const file = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "createM1dReferenceBrowserAddressBar");
+    ts.isFunctionDeclaration(item) && item.name?.text === "createBrowserAddressBar");
   assert.ok(declaration);
   const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -77,16 +77,25 @@ test("the address bar combines the current URL, page icon, and editable field", 
   const submittedAddresses: string[] = [];
   const context = {
     document: { createElement: (tag: string) => new Element(tag) },
-    m1dAddressValue: "",
-    m1dBrowserOperationPending: false,
-    fluentIcon: (_name: string, className: string) => Object.assign(new Element("span"), { className }),
-    submitM1dBrowserAddress: async (value: string) => { submittedAddresses.push(value); }
+    exports: {},
   };
   const create = runInNewContext(
-    `${code}; createM1dReferenceBrowserAddressBar`,
+    `${code}; createBrowserAddressBar`,
     context
-  ) as (state: ReferenceBrowserStateV3) => Element;
-  const form = create({
+  ) as (props: Record<string, unknown>) => Element;
+  let addressValue = "";
+  const props = (state: ReferenceBrowserStateV3, operationPending = false) => ({
+    state,
+    addressValue,
+    operationPending,
+    dependencies: {
+      fluentIcon: (_name: string, className: string) =>
+        Object.assign(new Element("span"), { className }),
+    },
+    onAddressChange: (value: string) => { addressValue = value; },
+    onSubmitAddress: async (value: string) => { submittedAddresses.push(value); },
+  });
+  const form = create(props({
     kind: "ready",
     browserId: "browser",
     ownerGeneration: 1,
@@ -94,7 +103,7 @@ test("the address bar combines the current URL, page icon, and editable field", 
     pageRevision: 2,
     address: "https://contoso.com/final",
     navigationStatus: "loaded"
-  } as ReferenceBrowserStateV3);
+  } as ReferenceBrowserStateV3));
   const [icon, address] = form.children;
   assert.equal(form.getAttribute("aria-label"), "Address and navigation");
   assert.deepEqual(form.children.map((child) => child.tagName), ["span", "input"]);
@@ -110,7 +119,7 @@ test("the address bar combines the current URL, page icon, and editable field", 
   address!.pressEnter();
   assert.deepEqual(submittedAddresses, ["https://example.test/go", "https://example.test/enter"]);
 
-  const emptyForm = create({
+  const emptyForm = create(props({
     kind: "ready",
     browserId: "browser",
     ownerGeneration: 1,
@@ -118,13 +127,12 @@ test("the address bar combines the current URL, page icon, and editable field", 
     pageRevision: 3,
     address: "",
     navigationStatus: "loaded"
-  } as ReferenceBrowserStateV3);
+  } as ReferenceBrowserStateV3));
   assert.equal(emptyForm.children[1]?.value, "");
   assert.equal(emptyForm.children[1]?.placeholder, "Enter a URL");
   assert.equal(emptyForm.children.length, 2);
 
-  context.m1dBrowserOperationPending = true;
-  const pendingForm = create({
+  const pendingForm = create(props({
     kind: "ready",
     browserId: "browser",
     ownerGeneration: 1,
@@ -132,7 +140,7 @@ test("the address bar combines the current URL, page icon, and editable field", 
     pageRevision: 4,
     address: "https://contoso.com/pending",
     navigationStatus: "loaded"
-  } as ReferenceBrowserStateV3);
+  } as ReferenceBrowserStateV3, true));
   assert.equal(pendingForm.children[1]?.disabled, true);
   assert.equal(pendingForm.children.length, 2);
 });
