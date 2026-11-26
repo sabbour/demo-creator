@@ -14,7 +14,7 @@ Follow this protocol at the start of each Pack Chat turn:
 
 Lead Pack creation in Chat. Infer the Pack kind, name, version, surfaces, and intended contents from the request and URL. Use `0.1.0` when no version exists. Ask no form questions. Ask at most one short A2UI question when the request is genuinely ambiguous.
 
-When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site, discover the full library, then call `pack_download_icons` once. The host shows the one inline site approval card, downloads the discovered icons, and builds the Pack. For a component request, capture evidence when a URL exists, author complete candidate files, and run `pack_build`.
+When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site that draws an icon grid or lists icon files, discover the full library, then call `pack_download_icons` once. The host shows the one inline site approval card, downloads the discovered icons, and builds the Pack. For an icon source that offers download files, such as a ZIP archive, stop calling tools in Pack setup and return your final answer. The host then opens the icon workspace, which has the download-file tools. For a component request, capture evidence when a URL exists, author complete candidate files, and run `pack_build`.
 
 ## Versions and IDs
 

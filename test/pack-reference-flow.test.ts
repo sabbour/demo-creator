@@ -630,7 +630,12 @@ test("sending from Packs Chat starts one intake before the first real Send", asy
 test("Pack browser sharing controls are enabled for a ready owned page", async () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const names = ["appendBrowserAgentControls", "updateM1dReferenceBrowserPanel"];
+  const names = [
+    "activeCanvasTurnId",
+    "browserAgentIsDriving",
+    "appendBrowserAgentControls",
+    "updateM1dReferenceBrowserPanel",
+  ];
   const code = ts.transpileModule(names.map((name) => {
     const declaration = parsed.statements.find((item) =>
       ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -678,6 +683,12 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     packScreen: true,
     packOwner: { workspaceId: "workspace", revision: 1, ownerGeneration: 7 },
     packIntakeState: null,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
     m1dBrowserAgentState: sharedState,
     m1dBrowserOperationPending: false,
     document: {

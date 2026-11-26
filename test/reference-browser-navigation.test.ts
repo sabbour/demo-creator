@@ -268,6 +268,8 @@ test("renderer lays out the active Demo and Pack browser tabs and ignores hidden
     updateM1dReferenceBrowserPanel: () => {},
     render: () => renders.push(context.m1dReferenceBrowserState?.browserId ?? "none"),
     continuePackIntakeInWorkspace: async () => {},
+    beginCanvasAutoFollowTurn: () => {},
+    activeCanvasTurnId: () => "",
   };
   const receive = runInNewContext(
     `${code}; receiveM1dReferenceBrowserState`,

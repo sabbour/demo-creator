@@ -21,7 +21,8 @@ export interface BrowserAgentState {
   sharing: boolean;
   error: string | null;
   viewport?: BrowserViewportPreset;
-  action?: { label: string; sequence: number } | null;
+  /** `requiresVisibleBrowser` is set while the agent needs the Browser tab on screen, for example to open a tab. */
+  action?: { label: string; sequence: number; requiresVisibleBrowser?: true } | null;
   tabs?: Array<{
     tabId: string;
     address: string;

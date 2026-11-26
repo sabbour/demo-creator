@@ -47,6 +47,10 @@ import {
 } from "../shared/pack-chat.js";
 import type { PackChatActivityUpdate } from "../shared/pack-chat-activity.js";
 import {
+  PackDownloadSourceService,
+  type PackDownloadWorkspaceContext,
+} from "./pack-download-sources.js";
+import {
   packChatToolStatusSchemaV1,
   type PackChatToolStatusV1,
 } from "../shared/pack-chat-tool-status.js";
@@ -679,6 +683,7 @@ export interface PackCreatorWorkspaceOptions {
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
   forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
   countPackProjectUses?(packId: string): number;
+  downloadSources?: PackDownloadSourceService;
 }
 
 export class PackCreatorWorkspaceService {
@@ -1568,7 +1573,8 @@ export class PackCreatorWorkspaceService {
       if (!inventory && state.scope.references.length) {
         await this.continuePromotedPackChat(
           window, binding, active.review.modelId,
-          "Discover and download the full icon library, then build the Pack.",
+          "Get the full icon library from the source and build the Pack. If the source offers the icons " +
+            "as download files, such as a ZIP archive, use those files.",
           active.controller.signal);
       }
     } else {
@@ -2345,8 +2351,11 @@ export class PackCreatorWorkspaceService {
         }
       },
     };
+    const downloadTools = this.options.downloadSources
+      ? this.options.downloadSources.toolsForWindow(window)
+      : [];
     if (!this.options.workspaceAgent?.operateIconWorkspace) {
-      return [buildTool];
+      return [...downloadTools, buildTool];
     }
     const runTools: Tool[] = this.options.workspaceAgent.runIconWorkspace
       ? [
@@ -2473,8 +2482,66 @@ export class PackCreatorWorkspaceService {
         },
       ),
       ...runTools,
+      ...downloadTools,
       buildTool,
     ];
+  }
+
+  resolveDownloadSourceContext(window: ReferenceBrowserWindow): PackDownloadWorkspaceContext | null {
+    const active = this.activePackChatRequests.get(window);
+    if (!active || active.workspace.kind !== "icons") return null;
+    const service = active.workspace.service;
+    const snapshot = service.currentSnapshot(window);
+    const owner = this.options.browserOwners.getBrowserBinding(window);
+    if (!snapshot || !owner || owner.kind !== "pack-workspace" ||
+        owner.workspaceId !== snapshot.workspaceId) {
+      return null;
+    }
+    const existingBytes = snapshot.assets.reduce(
+      (sum, asset) => sum + asset.receipt.byteCount,
+      0,
+    );
+    const existingNames = new Set(snapshot.assets.map((asset) => asset.name.toLowerCase()));
+    return {
+      workspaceId: snapshot.workspaceId,
+      ownerGeneration: owner.ownerGeneration,
+      requestId: active.review.reviewId,
+      draftRevision: snapshot.revision,
+      existingAssetCount: snapshot.assets.length,
+      existingAssetBytes: existingBytes,
+      existingAssetNames: existingNames,
+      signal: active.controller.signal,
+      onStatusMessage: (message) => {
+        service.publishDownloadStatus(window, message);
+      },
+      ...(this.options.onToolProgress
+        ? {
+            onToolProgress: (toolCallId: string, completed: number, total: number) =>
+              this.options.onToolProgress?.(toolCallId, completed, total),
+          }
+        : {}),
+      importIcons: async (items, pageUrl, sourceLabel, signal) =>
+        this.withActivePackToolWrite(window, async () => {
+          const latest = service.currentSnapshot(window);
+          if (!latest || latest.workspaceId !== snapshot.workspaceId) {
+            throw new Error("The icon Pack workspace changed.");
+          }
+          const result = await service.addDownloadedAssets(
+            window,
+            {
+              binding: iconWorkspaceBinding(latest),
+              sourceLabel,
+              pageUrl,
+              items,
+            },
+            signal,
+          );
+          return {
+            addedCount: result.addedCount,
+            inventoryCount: result.snapshot.assets.length,
+          };
+        }),
+    };
   }
 
   acquisitionTools(window: ReferenceBrowserWindow): Tool[] {
@@ -3206,11 +3273,13 @@ export class PackCreatorWorkspaceService {
     if (componentOpen) this.close(componentOpen.window);
     const active = this.activePackChatRequests.get(window);
     if (active?.review.binding.workspaceId === id) active.controller.abort();
+    this.options.downloadSources?.cancelActiveForPack(id);
     const iconCollections = this.options.getIconCollections?.();
     const [componentDeleted, iconDeleted, libraryDeleted] = await Promise.all([
       this.options.store.delete(id),
       iconCollections?.delete(window, id) ?? Promise.resolve(false),
       this.options.library?.delete(id) ?? Promise.resolve(0),
+      this.options.downloadSources?.deletePack(id) ?? Promise.resolve(),
     ]);
     await Promise.all([
       this.options.forgetPackSiteApprovals?.(`pack:${id}`),
@@ -4008,6 +4077,7 @@ export class PackCreatorWorkspaceService {
         !samePackChatBinding(active.review.binding, request.binding)) {
       throw new Error("The Pack Chat request changed before it could stop.");
     }
+    this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
     active.controller.abort();
     if (active.completion) await active.completion;
     return this.options.store.loadChat(
@@ -4027,6 +4097,7 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackChatRequests.get(window);
     if (!active || !samePackChatBinding(active.review.binding, binding)) return;
+    this.options.downloadSources?.cancelActiveForPack(binding.workspaceId);
     active.controller.abort();
     if (active.completion) await active.completion;
   }
@@ -5296,6 +5367,12 @@ export class PackCreatorWorkspaceService {
         ].slice(-200),
       }));
     } finally {
+      if (workspace.kind === "icons") {
+        await this.options.downloadSources?.endRequest(
+          review.binding.workspaceId,
+          review.reviewId,
+        ).catch(() => undefined);
+      }
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
       this.clearPreparedPackChat(active);
     }
@@ -5988,6 +6065,7 @@ export class PackCreatorWorkspaceService {
       if (active.selfCommitDepth) {
         this.refreshActivePackChatBinding(window, { kind: "icons", service: active.workspace.service });
       } else {
+        this.options.downloadSources?.cancelActiveForPack(snapshot.workspaceId);
         active.controller.abort();
       }
     }
@@ -5999,6 +6077,7 @@ export class PackCreatorWorkspaceService {
     if (owner?.workspaceId === binding.workspaceId &&
         owner.revision === binding.expectedWorkspaceRevision) {
       this.clearPackChatToolStatus(window);
+      void this.options.downloadSources?.closePack(binding.workspaceId).catch(() => undefined);
       this.options.browserOwners.clear(window);
     }
   }

@@ -384,6 +384,7 @@ export interface ReferenceBrowserControllerOptions {
   cleanupRetry?: { delayMs: number; attempts: number };
   onCloseResult?(result: ReferenceBrowserCloseResult): void;
   onDiagnostic?(diagnostic: ReferenceBrowserDiagnostic): void;
+  onCursorOverlayLayoutChanged?(window: ReferenceBrowserWindow, browserId: string): void;
 }
 
 export class ReferenceBrowserController {
@@ -587,6 +588,11 @@ export class ReferenceBrowserController {
     return session.host.currentUri?.() ?? null;
   }
 
+  ownedControlTargetVisible(window: ReferenceBrowserWindow, browserId: string): boolean {
+    const session = this.sessions.get(browserId);
+    return Boolean(session && !session.closed && session.window === window && session.visible);
+  }
+
   ownedControlTargetNavigationPending(
     window: ReferenceBrowserWindow,
     selectedBrowserId = this.windows.get(window.id),
@@ -594,6 +600,18 @@ export class ReferenceBrowserController {
     const session = selectedBrowserId ? this.sessions.get(selectedBrowserId) : undefined;
     return Boolean(session && !session.closed && session.window === window &&
       session.host?.state().navigationPending);
+  }
+
+  agentCursorViewBounds(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+  ): (ReferenceBrowserLayout & { zoom: number }) | null {
+    const session = this.sessions.get(browserId);
+    if (!session || session.window !== window || session.closed || !session.lastLayout ||
+        !session.visible || session.overlayHidden || session.overlayLatchHeld) {
+      return null;
+    }
+    return { ...session.lastLayout, zoom: session.lastLayout.zoom ?? 1 };
   }
 
   /** Returns a manually controlled owned project browser to app control before sharing. */
@@ -638,6 +656,17 @@ export class ReferenceBrowserController {
       if (session.controlState === "agent") return;
       if (session.controlState !== "manual" ||
           (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
+      if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
+          session.overlayHidden || session.overlayLatchHeld || session.overlayTransition) {
+        // The author can switch canvas tabs while a tab opens; wait for the browser to return on screen.
+        try {
+          await this.waitForAgentHandoff(window, browserId, deadline - performance.now(), isCurrent);
+        } catch (waitError) {
+          await ensureUsableOrClose(session);
+          throw waitError;
+        }
+        continue;
+      }
       try {
         const state = session.projectReference || session.referenceFreePage
           ? await this.returnProject(session, session.controlEpoch, true, deadline, approvedOrigin)
@@ -694,7 +723,7 @@ export class ReferenceBrowserController {
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    throw new DeadlineError("The browser did not become visible and ready for agent control.");
+    throw new DeadlineError(agentHandoffDeadlineMessage(initial));
   }
 
   async open(
@@ -2491,6 +2520,7 @@ export class ReferenceBrowserController {
     session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
     session.scaleFactor = scaleFactor;
     session.visible = shouldShow;
+    this.options.onCursorOverlayLayoutChanged?.(session.window, session.browserId);
     if (shouldShow && session.driverPausedForOverlay && session.driver &&
         session.controlState === "agent") {
       await this.assertFixtureDriverBinding(session);
@@ -4536,6 +4566,27 @@ function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string
 }
 
 class DeadlineError extends Error {}
+
+const browserNotOnScreenMessage =
+  "The browser did not become visible and ready for agent control: the Browser tab is not on screen. " +
+  "Do not call browser_open_tab again. Ask the author to select the Browser tab, then continue.";
+
+function agentHandoffDeadlineMessage(session: BrowserSession): string {
+  const state = session.host?.state();
+  if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
+      session.overlayHidden || session.overlayLatchHeld) {
+    return browserNotOnScreenMessage;
+  }
+  if (state && (!state.loaded || state.navigationPending)) {
+    return "The browser did not become visible and ready for agent control: the page did not finish loading in time. " +
+      "Try browser_open_tab once more. If it fails again, tell the author.";
+  }
+  if (state?.popupStatus && state.popupStatus !== "none") {
+    return "The browser did not become visible and ready for agent control: a sign-in window is open. " +
+      "Ask the author to finish or close it.";
+  }
+  return "The browser did not become visible and ready for agent control.";
+}
 
 function isDeadlineError(error: unknown): boolean {
   return error instanceof DeadlineError;

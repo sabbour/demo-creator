@@ -1,0 +1,84 @@
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+#agent-cursor {
+  position: absolute;
+  width: 24px;
+  height: 40px;
+  opacity: 0;
+  transform: translate(-2px, -2px);
+  transition-property: left, top, opacity;
+  transition-duration: 320ms, 320ms, 120ms;
+  transition-timing-function: ease-out;
+  will-change: left, top, opacity;
+}
+
+#agent-cursor.visible {
+  opacity: 1;
+}
+
+#agent-cursor.first-position {
+  transition-duration: 0ms, 0ms, 120ms;
+}
+
+#agent-cursor.instant {
+  transition: none;
+}
+
+#agent-cursor svg {
+  position: relative;
+  display: block;
+  width: 24px;
+  height: 40px;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 32%));
+}
+
+#agent-cursor path {
+  fill: #4a1f6b;
+  stroke: #fff;
+  stroke-linejoin: round;
+  stroke-width: 1.1;
+}
+
+.agent-cursor-ripple {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #6f2b9c;
+  border-radius: 50%;
+  opacity: 0;
+}
+
+#agent-cursor.rippling .agent-cursor-ripple {
+  animation: agent-cursor-ripple 360ms ease-out;
+}
+
+@keyframes agent-cursor-ripple {
+  from {
+    opacity: 0.75;
+    transform: scale(0.35);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #agent-cursor {
+    transition: none;
+  }
+
+  #agent-cursor.rippling .agent-cursor-ripple {
+    animation: none;
+  }
+}

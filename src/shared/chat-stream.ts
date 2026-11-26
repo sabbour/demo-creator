@@ -54,6 +54,7 @@ export const chatStreamPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-complete"),
     toolCallId: z.string().min(1).max(128),
     success: z.boolean(),
+    reason: z.string().min(1).max(160).optional(),
   }),
   z.strictObject({
     type: z.literal("skill-invoked"),

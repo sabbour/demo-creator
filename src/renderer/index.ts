@@ -1,7 +1,11 @@
 import { resetReviewState } from "../shared/drafts.js";
 import { restoreChatModelSelection } from "./chat-model-selection.js";
 import type { ChatModelPreference } from "../shared/app-settings.js";
-import { fitBrowserViewport, type BrowserRect } from "./reference-browser-layout.js";
+import {
+  browserPageArea,
+  fitBrowserViewport,
+  type BrowserRect,
+} from "./reference-browser-layout.js";
 import { browserViewportPresets } from "../shared/browser-agent.js";
 import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
@@ -1225,6 +1229,8 @@ let browserAgentRenderFrame: number | null = null;
 let canvasAutoFollowTurn = "";
 let canvasAutoFollowSuppressed = false;
 let canvasAutoFollowLastBrowserAction = "";
+const canvasAutoFollowPackStates = new Map<string, string>();
+const canvasAutoFollowCompletedTasks = new Set<string>();
 
 function activeCanvasTurnId(): string {
   return (packChatRequestId ?? packIntakeRequestId ??
@@ -1275,14 +1281,44 @@ function showAgentBrowserCanvasWhenActive(): void {
 
 function showBuiltPackCanvas(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void {
   if (!packScreen) return;
-  const completed = "kind" in snapshot
-    ? snapshot.creationTask?.status === "completed"
-    : snapshot.build?.status === "succeeded" || snapshot.preview.status === "ready" ||
-      snapshot.creationTask?.status === "completed";
-  if (!completed || canvasAutoFollowSuppressed) return;
+  const taskState = snapshot.creationTask
+    ? `task:${snapshot.creationTask.taskId}:${snapshot.creationTask.sequence}:${snapshot.creationTask.status}`
+    : "task:none";
+  const buildState = "kind" in snapshot
+    ? "build:none"
+    : `build:${snapshot.build?.status ?? "none"}:preview:${snapshot.preview.status}`;
+  const state = `${taskState}:${buildState}`;
+  const previousState = canvasAutoFollowPackStates.get(snapshot.workspaceId);
+  canvasAutoFollowPackStates.set(snapshot.workspaceId, state);
+  const completed = snapshot.creationTask
+    ? snapshot.creationTask.status === "completed"
+    : !("kind" in snapshot) && snapshot.build?.status === "succeeded";
+  if (!completed || previousState === state) return;
+  const completionKey = snapshot.creationTask
+    ? `${snapshot.workspaceId}:${snapshot.creationTask.taskId}`
+    : snapshot.workspaceId;
+  if (canvasAutoFollowCompletedTasks.has(completionKey)) return;
+  canvasAutoFollowCompletedTasks.add(completionKey);
+  if (canvasAutoFollowSuppressed) return;
   m1dBrowserTabActive = false;
   packView = "editor";
   render();
+}
+
+let handledVisibleBrowserActionSequence = 0;
+
+// Opening a tab needs the Browser tab on screen; an explicit agent tab open overrides auto-follow suppression once per action.
+function showBrowserForAgentTabOpen(): void {
+  const action = m1dBrowserAgentState.action;
+  if (!action?.requiresVisibleBrowser ||
+      action.sequence === handledVisibleBrowserActionSequence ||
+      m1dReferenceBrowserState?.kind !== "ready") return;
+  handledVisibleBrowserActionSequence = action.sequence;
+  if (m1dBrowserPaneOpen && m1dBrowserTabActive) return;
+  m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
+  render();
+  requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
 }
 
 function receiveBrowserAgentState(state: BrowserAgentState): void {
@@ -1290,6 +1326,7 @@ function receiveBrowserAgentState(state: BrowserAgentState): void {
   if (typeof showAgentBrowserCanvasWhenActive === "function") {
     showAgentBrowserCanvasWhenActive();
   }
+  showBrowserForAgentTabOpen();
   if (!m1dBrowserPaneOpen || browserAgentRenderFrame !== null) return;
   browserAgentRenderFrame = requestAnimationFrame(() => {
     browserAgentRenderFrame = null;
@@ -1544,7 +1581,11 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     }
     m1dReferenceBrowserState = state;
     m1dBrowserPaneOpen = true;
-    m1dBrowserTabActive = true;
+    beginCanvasAutoFollowTurn();
+    if (!activeCanvasTurnId() || !canvasAutoFollowSuppressed ||
+        m1dBrowserAgentState.action?.requiresVisibleBrowser) {
+      m1dBrowserTabActive = true;
+    }
     m1dAddressValue = state.address ?? "";
     if (typeof m1dBrowserAgentState !== "undefined" &&
         m1dBrowserAgentState.error && !m1dBrowserAgentState.sharing) {
@@ -4117,6 +4158,7 @@ function chatAgentLabel(isPackWorkspace: boolean): "Pack agent" | "Demo agent" {
 function renderChatPanel(): void {
   const isWelcome = isHomeDestination();
   const isPackChat = packScreen;
+  updateM1dReferenceBrowserPanel();
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat);
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
@@ -13313,7 +13355,8 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
 function createM1dBrowserEmptyState(): HTMLElement {
   const sourceUrl = packScreen ? (() => {
     const snapshot = packChatWorkspaceSnapshot;
-    if (!snapshot) return null;
+    if (!snapshot) return packIntakeState?.scope.references.find((url) =>
+      /^https?:/u.test(url)) ?? null;
     if ("kind" in snapshot) {
       return snapshot.references.find((item) => /^https?:/u.test(item.url))?.url ??
         snapshot.sources.find((source) =>
@@ -13515,7 +13558,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   statusRow.className = "reference-browser-status-row";
   statusRow.hidden = !status.textContent;
   statusRow.append(status);
-  viewport.before(statusRow);
+  viewport.prepend(statusRow);
   updateM1dReferenceBrowserPanel();
   return panel;
 }
@@ -13693,9 +13736,7 @@ function appendBrowserAgentControls(
   notice.setAttribute("aria-live", "polite");
   panel.append(notice);
 
-  const agentDriving = sharedHere && Boolean(
-    m1dBrowserAgentState.action || browserState?.controlState === "app"
-  );
+  const agentDriving = browserAgentIsDriving(browserState, sharedHere);
   const statusBar = document.createElement("div");
   statusBar.className = `reference-browser-status-bar${agentDriving ? " is-agent-driving" : ""}`;
   statusBar.hidden = browserState?.kind !== "ready";
@@ -13714,13 +13755,7 @@ function appendBrowserAgentControls(
     "reference-browser-driver-label reference-browser-driver-label-full",
   );
   activity.setAttribute("aria-live", "polite");
-  const compactActivity = textElement(
-    "span",
-    agentDriving ? "Agent" : "You",
-    "reference-browser-driver-label reference-browser-driver-label-compact"
-  );
-  compactActivity.setAttribute("aria-hidden", "true");
-  driver.append(activity, compactActivity);
+  driver.append(activity);
   if (action) {
     if (action.completed !== null && action.total !== null) {
       const progress = document.createElement("span");
@@ -13802,6 +13837,15 @@ function appendBrowserAgentControls(
   });
   statusBar.append(viewportMenu);
   panel.append(statusBar);
+}
+
+function browserAgentIsDriving(
+  browserState: ReferenceBrowserStateV3 | null,
+  sharedHere: boolean,
+): boolean {
+  return sharedHere && browserState?.kind === "ready" &&
+    m1dBrowserAgentState.error === null &&
+    Boolean(activeCanvasTurnId());
 }
 
 function browserAgentActionStatus(label: string): {
@@ -14027,7 +14071,29 @@ function updateM1dReferenceBrowserPanel(): void {
     m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.error === null &&
     m1dBrowserAgentState.browserId === state.browserId &&
-    Boolean(m1dBrowserAgentState.action);
+    browserAgentIsDriving(state, true);
+  const statusBarDriving = Boolean(
+    state?.kind === "ready" &&
+    packShareEligible &&
+    m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.browserId === state.browserId &&
+    m1dBrowserAgentState.error === null &&
+    browserAgentIsDriving(state, true)
+  );
+  statusBar?.classList.toggle("is-agent-driving", statusBarDriving);
+  const statusLabel = statusBar?.querySelector<HTMLElement>(".reference-browser-driver-label-full");
+  if (statusLabel) {
+    const action = statusBarDriving && m1dBrowserAgentState.action
+      ? browserAgentActionStatus(m1dBrowserAgentState.action.label).label
+      : "";
+    statusLabel.textContent = statusBarDriving
+      ? action
+        ? `Agent is ${action.charAt(0).toLowerCase()}${action.slice(1)}`
+        : "Agent is using this tab"
+      : "You are browsing";
+  }
+  const takeover = statusBar?.querySelector<HTMLElement>("#m1d-browser-takeover");
+  if (takeover) takeover.hidden = !statusBarDriving;
   document.querySelector<HTMLElement>("#m1d-reference-browser-viewport")
     ?.classList.toggle("is-agent-controlled", Boolean(agentControlsBrowser));
   if (status) {
@@ -14042,11 +14108,13 @@ function updateM1dReferenceBrowserPanel(): void {
       ? ""
       : rendererErrorText(statusText, "");
     status.textContent = visibleStatus;
+    status.title = visibleStatus;
     status.hidden = !visibleStatus;
     if (status.parentElement) {
       status.parentElement.hidden = !visibleStatus;
     }
   }
+
   const address = document.querySelector<HTMLInputElement>("#m1d-reference-browser-address");
   if (address) address.disabled = m1dBrowserOperationPending;
   if (!state) return;
@@ -14097,7 +14165,7 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
     m1dBrowserViewportBounds = { ...bounds };
   }
-  const fit = fitBrowserViewport(bounds, m1dBrowserAgentState.viewport ?? null,
+  const fit = fitBrowserViewport(browserPageArea(bounds), m1dBrowserAgentState.viewport ?? null,
     window.devicePixelRatio);
   bounds = { x: fit.x, y: fit.y, width: fit.width, height: fit.height };
   const viewportMenu = document.querySelector<HTMLDetailsElement>("#m1d-browser-viewport");
@@ -14660,8 +14728,6 @@ async function closeM1dReferenceBrowser(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
     if (!state) {
-      m1dBrowserPaneOpen = false;
-      m1dBrowserTabActive = false;
       return;
     }
     m1dBrowserCleanup.remember(state.browserId);
@@ -14677,8 +14743,7 @@ async function closeM1dReferenceBrowser(): Promise<void> {
     }
     m1dBrowserNotice = "Browser closed.";
     if (closedCurrentBrowser) {
-      m1dBrowserPaneOpen = false;
-      m1dBrowserTabActive = false;
+      m1dBrowserPaneOpen = Boolean(packScreen && packChatWorkspaceSnapshot);
     }
     render();
   });

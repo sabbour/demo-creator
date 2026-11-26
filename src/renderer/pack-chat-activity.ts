@@ -121,6 +121,7 @@ export function PackChatActivity({ state }: { state: PackChatActivityState }): R
                       key: tool.toolCallId,
                       className: `pack-chat-activity-tool pack-chat-activity-tool-${tool.status}`,
                       "data-tool-call-id": tool.toolCallId,
+                      ...(tool.failureReason ? { title: tool.failureReason } : {}),
                     },
                     statusIcon(tool.status),
                     h("span", { className: "pack-chat-activity-tool-label" }, tool.label),
@@ -129,6 +130,9 @@ export function PackChatActivity({ state }: { state: PackChatActivityState }): R
                       : null,
                     tool.progressMessage
                       ? h("span", { className: "pack-chat-activity-tool-progress" }, tool.progressMessage)
+                      : null,
+                    tool.status === "failed" && tool.failureReason
+                      ? h("span", { className: "pack-chat-activity-tool-reason" }, tool.failureReason)
                       : null,
                   ),
                 ),

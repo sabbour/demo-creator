@@ -1315,6 +1315,12 @@ summary:focus-visible {
   color: var(--colorNeutralForeground3);
 }
 
+.pack-chat-activity-tool-reason {
+  grid-column: 2;
+  color: var(--colorNeutralForeground3);
+  overflow-wrap: anywhere;
+}
+
 .pack-chat-activity-icon-unknown {
   color: var(--colorNeutralForeground3);
 }
@@ -3292,10 +3298,6 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
-.reference-browser-driver-label-compact {
-  display: none;
-}
-
 .reference-browser-activity {
   min-width: 0;
   max-width: 260px;
@@ -3349,11 +3351,16 @@ summary:focus-visible {
 }
 
 .reference-browser-status-row {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: 0;
+  left: 0;
   display: flex;
-  min-height: 30px;
-  flex: 0 0 auto;
+  height: 32px;
   align-items: center;
   gap: var(--size80);
+  overflow: hidden;
   border-bottom: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
 }
@@ -3361,6 +3368,9 @@ summary:focus-visible {
 .reference-browser-status-row .reference-browser-status {
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .reference-browser-agent-status,
@@ -3419,8 +3429,7 @@ summary:focus-visible {
   border-color: var(--colorBrandStroke1);
   box-shadow:
     0 8px 24px rgb(0 0 0 / 12%),
-    0 0 0 1px var(--colorBrandStroke1),
-    0 0 16px 3px color-mix(in srgb, var(--colorBrandStroke1) 34%, transparent);
+    inset 0 0 16px 3px color-mix(in srgb, var(--colorBrandStroke1) 34%, transparent);
 }
 
 .reference-browser-page-frame {
@@ -6300,14 +6309,6 @@ svg.empty-state-icon {
 }
 
 @container browser-status (max-width: 560px) {
-  .reference-browser-driver-label-full {
-    display: none;
-  }
-
-  .reference-browser-driver-label-compact {
-    display: inline;
-  }
-
   .reference-browser-activity,
   .reference-browser-progress {
     display: none;

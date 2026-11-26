@@ -156,11 +156,12 @@ class MockElement {
     return this.children.at(-1) ?? null;
   }
 
-  get classList(): { add: (...tokens: string[]) => void } {
+  get classList(): { add: (...tokens: string[]) => void; contains: (token: string) => boolean } {
     return {
       add: (...tokens) => {
         this.className = [...new Set([...this.className.split(/\s+/u).filter(Boolean), ...tokens])].join(" ");
       },
+      contains: (token) => this.className.split(/\s+/u).includes(token),
     };
   }
 
@@ -1642,6 +1643,44 @@ test("a 10,000-icon contact sheet renders a window and can focus the last icon",
     .filter((element) => element.getAttribute("role") === "checkbox").length < 300);
 });
 
+test("icon contact sheet keeps its scroll position and keyboard focus across virtual re-renders", async (t) => {
+  const snapshot = makeIconSnapshot("icon-workspace-scroll");
+  addIconAssets(snapshot, 2_000);
+  const mounted = createMounted({ getPackIconCollection: async () => snapshot });
+  t.after(mounted.dispose);
+  await flushPromises();
+  const root = mounted.root;
+  const scrollHost = activeDocument.createElement("div");
+  scrollHost.className = "pack-creator-host";
+  scrollHost.append(root);
+  // Model browser layout: reading scrollTop clamps it to the current content height,
+  // and only the icon canvas makes the sheet tall.
+  const contentHeight = () => Math.max(
+    root.children.some((child) => child.className === "pack-contact-sheet-canvas") ? 40_000 : 200,
+    Number.parseFloat(root.style.minHeight ?? "") || 0,
+  );
+  let offset = 0;
+  Object.defineProperty(root, "offsetHeight", { get: contentHeight });
+  Object.defineProperty(scrollHost, "clientHeight", { value: 720 });
+  Object.defineProperty(scrollHost, "scrollTop", {
+    get: () => (offset = Math.min(offset, Math.max(0, contentHeight() - 720))),
+    set: (value: number) => { offset = value; },
+  });
+  root.dispatch("scroll");
+  root.descendants().find((element) => element.getAttribute("role") === "checkbox")!.focus();
+
+  scrollHost.scrollTop = 20_000;
+  scrollHost.dispatch("scroll");
+
+  assert.equal(scrollHost.scrollTop, 20_000);
+  const renderedIds = root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox")
+    .map((element) => element.dataset.assetId);
+  assert.equal(renderedIds.includes("asset-workbench-0"), false);
+  assert.ok(renderedIds.includes("asset-workbench-1320"), `Rendered ${renderedIds.join(", ")}.`);
+  assert.ok(root.contains(activeDocument.activeElement), "Keyboard focus left the icon contact sheet.");
+});
+
 test("workspace bindings use the current workspace and request revision", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(packCreatorUi.packWorkspaceBinding(makeSnapshot()))), {
     workspaceId: "workspace-ui",
@@ -1929,6 +1968,38 @@ test("Pack starter prefills Chat without sending", async () => {
 
   assert.equal(chatContext, "Create an icon Pack from ");
   assert.equal(submit, false);
+  mounted.dispose();
+});
+
+test("the Pack scope Canvas replaces the starter after the first message", async () => {
+  const intake = createPackIntakeState("intake-sent");
+  intake.messages.push({
+    messageId: "message-sent",
+    requestId: "request-sent",
+    role: "user",
+    text: "Create an icon Pack from https://iconcloud.design",
+    status: "sending",
+    createdAt: "2026-11-25T21:35:00.000Z",
+  });
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => intake,
+  });
+  await flushPromises();
+
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+
+  assert.doesNotMatch(mounted.root.textContent, /What do you want to build/u);
+  assert.match(mounted.root.textContent, /Untitled Pack/u);
+  assert.match(mounted.root.textContent, /Waiting for Pack Chat/u);
   mounted.dispose();
 });
 

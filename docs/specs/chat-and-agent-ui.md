@@ -3101,6 +3101,29 @@ validated actions.
   is separate from zero external egress. Native policy and the accepted
   handoff gates remain unchanged, and proof remains Planned.
 
+### Agent cursor
+
+When an agent drives the Capture browser, the Browser view shows a small purple
+pointer that moves to the element used by click, hover, fill, select, and
+scroll-to-element tools. The pointer glides to a new target in 320 milliseconds,
+then clicks show a 360 millisecond ripple. Typing leaves the pointer over the
+field. Reduced-motion mode jumps to the target and suppresses the ripple.
+
+The cursor is visible only while the agent drives the active shared tab. It
+hides when the author takes over, the agent turn ends, browser sharing stops, or
+the browser becomes hidden. It fades after 2 seconds without an action. The
+cursor is a separate transparent, click-through view above the native browser.
+It does not change the website DOM. Page screenshots, Pack evidence, demo
+captures, and video captures exclude the overlay because they read the page
+view directly.
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Agent actions show the pointer at the target (Agent cursor). | Exercise click, hover, fill, select, and scroll-to-element tools at different viewport zoom factors. Expect the pointer to finish at each target center and a ripple after click. | Planned |
+| Cursor lifetime follows browser control (Agent cursor). | Start and stop an agent turn, take control as the author, hide the Browser, and stop sharing. Expect the pointer to hide; leave it idle and expect it to fade after 2 seconds. | Planned |
+| Reduced motion removes cursor animation (Agent cursor). | Enable the operating-system reduced-motion preference and run click, hover, and fill. Expect a jump with no glide or ripple. | Planned |
+| Captures exclude the cursor (Agent cursor). | Capture a page screenshot, Pack evidence, demo image, and video while the overlay is visible. Expect none of the outputs to contain the cursor. | Planned |
+
 - **CHAT-16:** Each registered canvas type declares its provider, input
   schema, actions, open behavior, and close behavior. Discover and manage
   instances through the owning session's declared canvas RPCs. Validate each

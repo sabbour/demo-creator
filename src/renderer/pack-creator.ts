@@ -3393,8 +3393,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       ...scope,
       ...Object.fromEntries([...draft.fields].map((field) => [field, draft.scope[field]])),
     } as PackIntakeScopeV1 : scope;
+    const intakeStarted = Boolean(intake?.messages.some((message) => message.role === "user"));
     const hasScope = Boolean(visibleScope.productName || visibleScope.surfaces.length ||
-      visibleScope.references.length || visibleScope.intendedContents);
+      visibleScope.references.length || visibleScope.intendedContents || intakeStarted);
     if (!hasScope) {
       const empty = node("section", undefined, "pack-scope-empty");
       empty.append(
@@ -3536,6 +3537,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function renderIconWorkspace(host: HTMLElement): void {
+    if (!iconSnapshot) return;
+    // The rebuild empties the host first. Keep its height until the new content is in place;
+    // otherwise a layout read during the rebuild clamps the Pack scroll position back to the top.
+    const lockedHeight = host.offsetHeight;
+    if (lockedHeight > 0) host.style.minHeight = `${lockedHeight}px`;
+    const active = document.activeElement as HTMLElement | null;
+    const focusKey = active && active !== host && host.contains(active)
+      ? active.dataset?.packFocus ?? "icon-canvas"
+      : null;
+    try {
+      renderIconWorkspaceContent(host);
+    } finally {
+      if (lockedHeight > 0) host.style.minHeight = "";
+    }
+    // Keep keyboard scrolling (PageDown, arrows) working when the virtual window replaces the focused tile.
+    if (focusKey && !host.contains(document.activeElement)) {
+      const next = Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+        .find((element) => element.dataset.packFocus === focusKey) ??
+        host.querySelector<HTMLElement>(".pack-contact-sheet-canvas");
+      next?.focus({ preventScroll: true });
+    }
+  }
+
+  function renderIconWorkspaceContent(host: HTMLElement): void {
     const snapshot = iconSnapshot;
     if (!snapshot) return;
     host.className = "pack-creator pack-contact-sheet";
@@ -3647,6 +3672,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const sortedCategories = [...categories].sort(([left], [right]) => left.localeCompare(right));
     const allVisibleAssets = sortedCategories.flatMap(([, assets]) => assets);
     const canvas = node("main", undefined, "pack-contact-sheet-canvas");
+    canvas.tabIndex = -1;
+    canvas.dataset.packFocus = "icon-canvas";
     canvas.setAttribute("aria-label", `${snapshot.brief.product.name} icons`);
     const scrollHost = host.parentElement?.classList.contains("pack-creator-host")
       ? host.parentElement

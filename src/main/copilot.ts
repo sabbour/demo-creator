@@ -52,6 +52,7 @@ import {
   sanitizePackChatActivityText,
   sanitizePackChatSkillName,
   sanitizePackChatToolCallId,
+  packChatToolFailureReason,
   trustedPackChatToolLabel,
   type PackChatActivityUpdate,
 } from "../shared/pack-chat-activity.js";
@@ -408,6 +409,7 @@ export class CopilotService {
   private activeRequestController: AbortController | undefined;
   private activePackActivity?: (update: PackChatActivityUpdate) => void;
   private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
+  private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
 
   constructor(
     private readonly userDataDirectory: string,
@@ -502,11 +504,16 @@ export class CopilotService {
                   if (event.agentId || event.data.parentToolCallId) return;
                   const toolCallId = sanitizePackChatToolCallId(event.data.toolCallId);
                   if (!toolCallId) return;
+                  const toolName = toolNamesByCallId.get(toolCallId);
                   toolNamesByCallId.delete(toolCallId);
+                  const success = Boolean(event.data.success);
+                  const reason = success ? undefined
+                    : packChatToolFailureReason(toolName, event.data.error?.message);
                   listener({
                     type: "tool-complete",
                     toolCallId,
-                    success: Boolean(event.data.success),
+                    success,
+                    ...(reason ? { reason } : {}),
                   });
                 }),
                 session.on("skill.invoked", (event) => {
@@ -574,6 +581,10 @@ export class CopilotService {
 
   setBrowserToolsProvider(provider: (taskName?: AgentTaskName) => Tool[]): void {
     this.browserToolsProvider = provider;
+  }
+
+  setBrowserRequestLifecycleListener(listener: (active: boolean) => void): void {
+    this.browserRequestLifecycleListener = listener;
   }
 
   recordBrowserOriginApproval(
@@ -2001,6 +2012,7 @@ export class CopilotService {
       ? formatAgentTaskSendPrompt(agentRuntime.taskInstructions, prompt)
       : prompt;
     this.requestInFlight = true;
+    this.browserRequestLifecycleListener?.(true);
     this.abortRequested = false;
     this.activeRequestUsesBrowserTools = browserTools.length > 0;
 
@@ -2269,6 +2281,7 @@ export class CopilotService {
         }
       }
       this.requestInFlight = false;
+      this.browserRequestLifecycleListener?.(false);
       this.activeRequestUsesBrowserTools = false;
       if (requestPackActivity &&
           this.activePackActivity === requestPackActivity) {

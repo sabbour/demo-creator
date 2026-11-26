@@ -46,6 +46,7 @@ function makePage(initialUrl = "https://example.test/") {
   let inputType: string | null = null;
   let autocomplete: string | null = null;
   let inputValue = "";
+  let box = { x: 100, y: 80, width: 40, height: 20 };
   const page = {
     url: () => address,
     isClosed: () => closed,
@@ -53,6 +54,10 @@ function makePage(initialUrl = "https://example.test/") {
     title: async () => "Example",
     locator: () => ({
       getAttribute: async (name: string) => name === "type" ? inputType : name === "autocomplete" ? autocomplete : null,
+      boundingBox: async () => box,
+      hover: async () => {},
+      selectOption: async () => {},
+      scrollIntoViewIfNeeded: async () => {},
       ariaSnapshot: async () => { snapshots += 1; return "- heading \"Example\""; },
       click: async () => { clicks += 1; },
       fill: async (value: string) => { fills += 1; inputValue = value; }
@@ -143,7 +148,7 @@ test("browser tools are absent until the author shares a valid single web page",
   assert.deepEqual(control.tools(), []);
   await control.share(browserId, true);
   assert.equal(control.state().sharing, true);
-  assert.equal(control.tools().length, 15);
+  assert.equal(control.tools().length, 18);
   await control.share(browserId, false);
   assert.equal(control.state().sharing, false);
   assert.equal(browser.closeCount, 1);
@@ -336,6 +341,53 @@ test("Pack viewport screenshots require approval and return a capped JPEG image"
     mimeType: "image/jpeg",
     data: Buffer.from("jpeg").toString("base64"),
   }]);
+});
+
+test("Pack viewport screenshots fail fast while the shared browser is hidden", async () => {
+  const page = makePage("https://icons.test/library");
+  const browser = makeBrowser([page.page]);
+  const owner = {
+    kind: "pack" as const,
+    id: "pack-hidden-screenshot",
+    generation: 1,
+    packScopeKey: "intake:pack-hidden-screenshot",
+  };
+  let visible = false;
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async () => true,
+    isTargetVisible: (id) => {
+      assert.equal(id, browserId);
+      return visible;
+    },
+    encodeViewportImage: () => new Uint8Array(Buffer.from("jpeg")),
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin(page.address, owner.packScopeKey);
+  const screenshot = getPackTool(control, "browser_screenshot");
+
+  const hidden = await screenshot({}) as { resultType: string; textResultForLlm: string };
+  assert.equal(hidden.resultType, "failure");
+  assert.match(hidden.textResultForLlm, /hidden.*browser_snapshot/su);
+  assert.equal(page.screenshots, 0);
+
+  visible = true;
+  (page.page as unknown as { screenshot: () => Promise<Buffer> }).screenshot = async () => {
+    throw Object.assign(new Error("page.screenshot: Timeout 8000ms exceeded."), { name: "TimeoutError" });
+  };
+  const stalled = await screenshot({}) as { resultType: string; textResultForLlm: string };
+  assert.equal(stalled.resultType, "failure");
+  assert.match(stalled.textResultForLlm, /not ready within 8 seconds.*browser_snapshot/su);
+
+  (page.page as unknown as { screenshot: () => Promise<Buffer> }).screenshot = async () => {
+    visible = false;
+    throw Object.assign(new Error("page.screenshot: Timeout 8000ms exceeded."), { name: "TimeoutError" });
+  };
+  const hiddenDuringCapture = await screenshot({}) as { resultType: string; textResultForLlm: string };
+  assert.match(hiddenDuringCapture.textResultForLlm, /hidden.*browser_snapshot/su);
 });
 
 test("cancelling a lazy tab open prevents late attach and sharing", async () => {
@@ -816,6 +868,38 @@ test("shared browser actions run without prompts and keep working across origins
   assert.equal(control.state().sharing, true);
 });
 
+test("element browser actions report target-center cursor events", async () => {
+  const page = makePage();
+  const browser = makeBrowser([page.page]);
+  const events: Array<{
+    browserId: string;
+    action: string;
+    point: { x: number; y: number };
+    sequence: number;
+  }> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    onCursorEvent: (event) => events.push(event),
+    connect: async () => browser.browser,
+  });
+  await control.share(browserId, true);
+  await getTool(control, "browser_click")({ target: "button" });
+  await getTool(control, "browser_type")({ target: "input", text: "hello" });
+  await getTool(control, "browser_hover")({ target: "button" });
+  await getTool(control, "browser_select")({ target: "select", value: "one" });
+  await getTool(control, "browser_scroll_to_element")({ target: "footer" });
+  assert.deepEqual(events.map(({ action, point }) => ({ action, point })), [
+    { action: "click", point: { x: 120, y: 90 } },
+    { action: "type", point: { x: 120, y: 90 } },
+    { action: "move", point: { x: 120, y: 90 } },
+    { action: "select", point: { x: 120, y: 90 } },
+    { action: "move", point: { x: 120, y: 90 } },
+    { action: "move", point: { x: 120, y: 90 } },
+  ]);
+  assert.deepEqual(events.map((event) => event.sequence), [1, 2, 3, 4, 5, 6]);
+});
+
 test("browser state keeps the full URL for local display", async () => {
   const page = makePage("https://example.test/library/icons?filter=outline#selected");
   const browser = makeBrowser([page.page]);
@@ -1039,6 +1123,7 @@ test("viewport capture keeps the preset size independent of renderer fit scale",
         fullPage: false,
         animations: "disabled",
         caret: "hide",
+        timeout: 8_000,
       });
     }
     assert.deepEqual(page.viewport, { width: 0, height: 0 });
@@ -4886,12 +4971,168 @@ test("linked-file download resolves one file page, learns the byte pattern, and 
   await control.stop();
 });
 
-test("linked-file download rejects a byte host that no approved page loaded", async (t) => {
+// Playwright routes do not intercept redirect targets, so the target fails to
+// resolve. Report it as the byte host's 200 image answer, keeping Chromium's
+// real frame, resource type, and redirect chain.
+function answerRedirectTargets(page: Page, hosts: string[]) {
+  page.on("requestfailed", (request) => {
+    if (!hosts.includes(new URL(request.url()).hostname) || !request.redirectedFrom()) return;
+    (page as unknown as EventEmitter).emit("requestfinished", {
+      url: () => request.url(),
+      isNavigationRequest: () => request.isNavigationRequest(),
+      resourceType: () => request.resourceType(),
+      frame: () => request.frame(),
+      serviceWorker: () => null,
+      failure: () => null,
+      redirectedFrom: () => request.redirectedFrom(),
+      existingResponse: () => ({ status: () => 200, headers: () => ({ "content-type": "image/svg+xml" }) }),
+    });
+  });
+}
+async function readPersistedAssetOrigins(userData: string, scopeKey: string, expected: string) {
+  const approvalsFile = path.join(userData, "permissions", "pack-source-approvals.json");
+  let assetOrigins: string[] = [];
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      const persisted = JSON.parse(await fs.readFile(approvalsFile, "utf8")) as {
+        approvals: Record<string, { assetOrigins?: string[] }>;
+      };
+      assetOrigins = persisted.approvals[scopeKey]?.assetOrigins ?? [];
+      if (assetOrigins.includes(expected)) break;
+    } catch {
+      // The approvals file is written asynchronously.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return assetOrigins;
+}
+
+test("observePageSubresources records the final host of a main-frame image redirect, but not from a cross-origin frame", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
-  const fixture = linkedFileByteFixture((name) => `<main><a href="/raw/set/${name}">Raw</a></main>`);
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.href === "https://icons.test/start") {
+      return route.fulfill({ contentType: "text/html", body: "<main>Start</main>" });
+    }
+    if (url.href === "https://icons.test/gallery") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<main>
+          <img alt="A" src="https://icons.test/raw/a.svg">
+          <iframe src="https://frame.test/embed.html"></iframe>
+        </main>`,
+      });
+    }
+    if (url.href === "https://frame.test/embed.html") {
+      return route.fulfill({ contentType: "text/html", body: '<img alt="B" src="https://icons.test/raw/b.svg">' });
+    }
+    if (url.href === "https://icons.test/raw/a.svg") {
+      return route.fulfill({ status: 302, headers: { location: "https://redirect-bytes.test/a.svg" } });
+    }
+    if (url.href === "https://icons.test/raw/b.svg") {
+      return route.fulfill({ status: 302, headers: { location: "https://frame-bytes.test/b.svg" } });
+    }
+    return route.abort();
+  });
+  answerRedirectTargets(page, ["redirect-bytes.test", "frame-bytes.test"]);
+  const userData = path.join(process.cwd(), `.pack-subresource-redirect-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const owner = { kind: "pack" as const, id: "ws-redirect", generation: 1, packScopeKey: "pack:ws-redirect" };
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    requestOriginApproval: async () => false,
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  await page.goto("https://icons.test/start");
+  await control.approvePackOrigin("https://icons.test");
+  await control.share(browserId, true);
+  const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  await (navTool.handler as (value: unknown) => Promise<unknown>)({ url: "https://icons.test/gallery" });
+  await page.waitForLoadState("networkidle");
+  // Wait until the frame's image has loaded too, so its exclusion is real.
+  await page.frames().find((frame) => frame.url() === "https://frame.test/embed.html")!
+    .waitForFunction(() => Array.from(document.images).every((image) => image.complete));
+
+  const assetOrigins = await readPersistedAssetOrigins(userData, "pack:ws-redirect", "https://redirect-bytes.test");
+  assert.deepEqual(assetOrigins, ["https://redirect-bytes.test"]);
+  await control.stop();
+});
+
+function framedFileRoutes(page: Page, frameBody: (name: string) => string) {
+  return page.route("https://viewer.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: frameBody(new URL(route.request().url()).pathname.split("/").at(-1)!),
+  }));
+}
+
+test("linked-file download loads the approved page's own file link when the file shows only in a cross-origin frame", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  // The frame loads the file from its own host; the main document only links to it.
+  const fixture = linkedFileByteFixture((name) =>
+    `<main><iframe src="https://viewer.test/frame/${name}"></iframe>` +
+    `<a href="/history/set/${name}">History</a>` +
+    `<a href="/raw/${name === "c.svg" ? "other" : "set"}/${name}">Raw</a></main>`);
   await fixture.route(page);
+  await framedFileRoutes(page, (name) => `<img src="https://viewer-bytes.test/${name}">`);
+  await page.route("https://viewer-bytes.test/**", (route) => route.fulfill({
+    contentType: "image/svg+xml",
+    body: '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h16v16z"/></svg>',
+  }));
+  answerRedirectTargets(page, ["bytes.test"]);
+  await page.goto("https://files.test/tree/set");
+  const userData = path.join(process.cwd(), `.pack-linked-frame-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const owner = { kind: "pack" as const, id: "ws-linked-frame", generation: 1, packScopeKey: "pack:ws-linked-frame" };
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    iconHopTransport: fixture.iconHopTransport,
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin("https://files.test");
+  const discovered = await control.discoverIconInventory(browserId, {
+    source: "linkedFiles",
+    containerSelector: "#listing",
+  });
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(assets.map((asset) => asset.sourceUrl), [
+    "https://bytes.test/store/set/a.svg",
+    "https://bytes.test/store/set/b.svg",
+    "https://bytes.test/store/other/c.svg",
+  ]);
+  const assetOrigins = await readPersistedAssetOrigins(userData, "pack:ws-linked-frame", "https://bytes.test");
+  assert.equal(assetOrigins.includes("https://bytes.test"), true);
+  assert.equal(assetOrigins.includes("https://viewer.test"), false);
+  assert.equal(assetOrigins.includes("https://viewer-bytes.test"), false);
+  await control.stop();
+});
+
+test("linked-file download rejects a byte host that only a cross-origin frame loaded", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  // The frame requests the approved-site address, which redirects to the byte host.
+  const fixture = linkedFileByteFixture((name) => `<main><iframe src="https://viewer.test/frame/${name}"></iframe></main>`);
+  await fixture.route(page);
+  await framedFileRoutes(page, (name) => `<img src="https://files.test/raw/set/${name}">`);
+  answerRedirectTargets(page, ["bytes.test"]);
   await page.goto("https://files.test/tree/set");
   const owner = { kind: "pack" as const, id: "ws-linked-unloaded", generation: 1, packScopeKey: "pack:ws-linked-unloaded" };
   const control = new BrowserAgentControl({
@@ -4912,9 +5153,11 @@ test("linked-file download rejects a byte host that no approved page loaded", as
       pageUrl: discovered.pageUrl,
       inventoryHash: discovered.inventoryHash,
       expectedCount: discovered.totalCount,
-    }),
-    /linked file "A" could not be downloaded\. No byte address .*redirected outside the permitted origins/u,
+    }, { permittedOrigins: [] }),
+    /linked file "A" could not be downloaded\. No byte address on the file page of "A" passed the safety checks/u,
   );
+  // A derived address on the byte host still fails: the host was never recorded.
+  assert.equal(fixture.hops.some((hop) => hop.startsWith("https://bytes.test/")), false);
   await control.stop();
 });
 

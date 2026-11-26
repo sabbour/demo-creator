@@ -1547,6 +1547,11 @@
   padding-bottom: var(--size320);
 }
 
+/* The canvas takes focus only to keep keyboard scrolling when the virtual window drops the focused tile. */
+.pack-contact-sheet-canvas:focus {
+  outline: none;
+}
+
 .pack-icon-section + .pack-icon-section {
   margin-top: var(--size120);
 }

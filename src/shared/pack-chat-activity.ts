@@ -34,6 +34,9 @@ const trustedToolLabels: Record<string, string> = {
   browser_press: "Pressing key on page",
   browser_scroll: "Scrolling shared page",
   browser_navigate: "Opening page in browser",
+  pack_fetch_source_file: "Downloading icon source",
+  pack_list_archive_entries: "Checking icon archive",
+  pack_import_source_icons: "Importing selected icons",
 };
 
 const secretReplacementPatterns: RegExp[] = [
@@ -54,6 +57,22 @@ export function trustedPackChatToolLabel(toolName: unknown): string {
 export function isKnownPackChatHostTool(toolName: unknown): boolean {
   if (typeof toolName !== "string") return false;
   return Object.hasOwn(trustedToolLabels, toolName.trim());
+}
+
+/** Returns the short, sanitized failure reason from a known host tool, or undefined. */
+export function packChatToolFailureReason(toolName: unknown, failure: unknown): string | undefined {
+  if (!isKnownPackChatHostTool(toolName) || typeof failure !== "string") return undefined;
+  let text = failure.trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: unknown } };
+      if (typeof parsed.error?.message === "string") text = parsed.error.message;
+    } catch {
+      // Keep the plain text.
+    }
+  }
+  text = text.replace(/^The browser action failed:\s*/u, "");
+  return sanitizePackChatActivityText(text);
 }
 
 export function extractStructuredPackChatToolProgress(
@@ -152,6 +171,7 @@ export const packChatActivityPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-complete"),
     toolCallId: boundedToolCallIdSchema,
     success: z.boolean(),
+    reason: boundedActivityTextSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("skill-invoked"),
@@ -167,7 +187,7 @@ export type PackChatActivityUpdate =
   | { type: "intent"; intent: string }
   | { type: "tool-start"; toolCallId: string; label: string }
   | { type: "tool-progress"; toolCallId: string; completed: number; total: number }
-  | { type: "tool-complete"; toolCallId: string; success: boolean }
+  | { type: "tool-complete"; toolCallId: string; success: boolean; reason?: string }
   | { type: "skill-invoked"; skillName: string };
 
 export const packChatActivityEventSchema = z.intersection(
@@ -185,6 +205,8 @@ export interface PackChatActivityToolItem {
   label: string;
   status: "running" | "complete" | "failed" | "stopped" | "unknown";
   progressMessage?: string;
+  /** Short reason that a host tool returned for a failed call. */
+  failureReason?: string;
 }
 
 export interface PackChatActivityState {
@@ -321,10 +343,12 @@ export function applyPackChatActivityEvent(
       const tools = base.tools.map((tool) => {
         if (tool.toolCallId !== toolCallId) return tool;
         changed = true;
+        const failureReason = event.success ? undefined : sanitizePackChatActivityText(event.reason);
         return {
           toolCallId: tool.toolCallId,
           label: tool.label,
           status: event.success ? ("complete" as const) : ("failed" as const),
+          ...(failureReason ? { failureReason } : {}),
         };
       });
       return changed ? { ...base, tools } : base;

@@ -20,6 +20,10 @@ See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md)
 See [ADR 0028](../architecture/decisions/0028-linked-file-icon-sources-and-byte-host-recording.md)
 and [Linked-file icon sources](#linked-file-icon-sources).
 
+**Download-based icon sources amendment:** Accepted. **Acceptance:** Planned.
+See [ADR 0029](../architecture/decisions/0029-bounded-tools-for-download-based-icon-sources.md)
+and [Download-based icon sources](#download-based-icon-sources).
+
 ## Problem and goals
 
 Pack authors need the agent to package collected icons and create templates.
@@ -346,10 +350,267 @@ discovery and download tools. See
    limits, and the workspace sanitizes SVG. Main does not show a second site
    approval for the byte host. A file that fails every check stops the
    download with the file name and the reason.
+6. **Files shown in an embedded frame.** An image that loads inside a frame
+   from another host does not record that host, even when the frame requests
+   an address on the approved site. When a same-origin address on the file
+   page fails only because it redirects to a host that is not permitted, main
+   loads that address as an image in the approved page and tries it once
+   more. The subresource observer records the final host only when the
+   approved page's main frame loaded the address and the final response is a
+   2xx image. This lets a file page that shows the file in a frame and gives a
+   direct file link on the approved site, such as a raw link, resolve with one
+   site approval.
 
 A cached inventory is not a download request. When the agent ends an intake
 turn without calling `pack_download_icons`, main creates the workspace and
 downloads nothing. The agent's reply explains why.
+
+### Download-based icon sources
+
+An icon site can publish original icons in a downloadable file instead of
+showing a grid or listing individual icons. Grid and linked-file discovery
+do not fetch bundles. A prompt can tell the agent to recognize a bundle, but
+it cannot give the agent a tool to open it.
+
+Keep the rendered and linked-file paths unchanged. This proposal adds a
+third path to [PACK-43](./product-packs.md#pack-43--standalone-icon-only-collections):
+before reporting the [PACK-47](./product-packs.md#pack-47--scope-icon-discovery-to-the-library-grid)
+blocker, check for downloads. When intake finds a download, continue the
+same request in the icon workspace once the minimum scope is known. Carry
+the shared tab and saved site decisions across the handoff. Register the
+three tools below in active Icon Pack workspace Chat, not in Component Pack
+Chat. Do not queue a `pack_download_icons` call for this path.
+
+Add one rule to `pack-icon-target`: **If a source offers the requested icons
+as a download, get the file through the approved source, inspect what it
+contains, and choose one variant per icon. Tell the author what you chose
+and why.** Use the author's scope and the listed files to make that choice.
+Do not add rules for specific sites. After importing the complete requested
+selection, call `pack_build` once to save and preview the Pack. If a source
+fails, report the missing scope. Do not build a partial selection as the
+complete request.
+
+#### Tool contracts
+
+The examples show JSON inputs and successful results. Reject unknown fields.
+Main supplies the Pack, window, active request, browser share, source, and
+workspace revision. The agent supplies only the values below.
+
+**`pack_fetch_source_file`** downloads one file linked from the approved
+page on `tabId`. Main matches `url` to a link in the page's main document.
+`tabId`, `url`, and `format` are required strings. `format` is `zip`, `svg`,
+`png`, `webp`, or `jpeg` (`.jpg` and `.jpeg`). Main checks the response
+type and bytes against the chosen format. For ZIP, it
+accepts `application/zip`, `application/x-zip-compressed`, or
+`application/octet-stream`. It requires a ZIP signature for each of these
+types. For icons, use the existing image types and check that the bytes
+match. Run full image validation at import.
+
+```json
+{"tabId":"tab-1","url":"https://example.com/icons.zip","format":"zip"}
+```
+
+```json
+{"ok":true,"fileId":"file-1","name":"icons.zip","format":"zip","sizeBytes":8800}
+```
+
+Main reuses the permitted-origin and redirect checks behind
+`fetchPermittedIconBytes`: check each hop before making the request, connect
+only to a verified public address, block protocol downgrades, and send no
+browser cookies or credentials. Existing byte-host grants count only for
+the approved source that earned them. A link, archive request, or redirect
+does not record a byte host under [option A](../architecture/decisions/0028-linked-file-icon-sources-and-byte-host-recording.md#decision).
+
+When the approved page links directly to a separate publishing site, the
+agent can set the optional Boolean `requestLinkedSiteApproval` to `true`.
+It defaults to `false`. If the site has no saved decision and no byte-host
+grant for this source, Main shows the existing **Allow for this Pack** card.
+After approval, Main uses the linked site as the byte source for that
+exact link without opening the file in the Browser. Keep the referring
+page binding and both site decisions current. A saved denial stops the
+fetch. The flag never applies to a redirect target. A blocked redirect
+returns an error without an approval card. Do
+not show a second permission card for an already approved site or a
+permitted byte host. Discovery, Browser actions, and Pack handoff do not
+start a Pack scratch download. Only this explicit tool call starts one.
+
+**`pack_list_archive_entries`** opens a ZIP and lists entries. Main checks
+the entire archive index before returning any entries. Later calls use
+the cached index. The required string `fileId` identifies the downloaded
+file. To open an embedded ZIP explicitly, set `fileId` to its parent
+`archiveId` and pass the embedded member's `entryId`.
+Check the embedded file's streamed size and checksum before indexing it.
+Do not expand other members during listing. Use the optional string
+`pathPrefix` to match whole directory segments. Omit the optional
+string `cursor` for the first page. Pass `nextCursor` for the next page
+with the same inputs; `null` marks the last page. Main orders entries
+by validated path. `entryCount` counts the whole archive; `matches`
+counts entries that match the prefix. Future format readers use the same
+entry contract.
+
+```json
+{"fileId":"file-1"}
+```
+
+```json
+{
+  "ok":true,
+  "archiveId":"archive-1",
+  "entryCount":3,
+  "matches":3,
+  "entries":[
+    {"entryId":"entry-1","path":"compute/","sizeBytes":0,"type":"directory"},
+    {"entryId":"entry-2","path":"compute/virtual_machine.svg","sizeBytes":1940,"type":"svg"},
+    {"entryId":"entry-3","path":"compute/virtual_machine.png","sizeBytes":4108,"type":"png"}
+  ],
+  "nextCursor":null
+}
+```
+
+Entry `type` is `directory`, `zip`, `svg`, `png`, `webp`, `jpeg`, or `other`.
+The listing type comes from the file name; it is not a safety result.
+Main rejects the archive for unsafe paths, duplicate paths, links, special
+files, encrypted entries, unsupported compression, or exceeded limits.
+Regular non-icon files can appear as `other`; they cannot be imported.
+
+**`pack_import_source_icons`** uses a `plan` call to resolve the selection
+without changing the draft. Set `sourceId` to the returned `archiveId` for
+an archive or `fileId` for a standalone icon. For an archive,
+provide one `selection` object. In exact mode, pass `entryIds` (up to 256
+unique IDs) or `entryPaths` (up to 256 unique archive paths) and optional
+`preferVariantFolders`. In rule mode, pass optional `includePrefixes`,
+`excludePrefixes`, `includeGlobs`, `excludeGlobs`, `preferFormats`, and
+`preferVariantFolders` arrays. When provided, `preferFormats` must contain
+at least one supported icon format (defaulting to `["svg","png","webp","jpeg"]`
+when omitted). Prefixes match whole path segments; globs match relative
+archive paths (`**`, `*`, `?`). An empty include list means the whole
+archive; an empty exclude list excludes nothing. Exclusion takes
+precedence. `preferVariantFolders` matches whole folder names; an empty
+list keeps all folders in category paths. For a standalone icon, omit
+`selection`. Tool responses include `downloadedFiles` or `openArchives`
+handle lists so multi-archive sessions can reference each source handle.
+
+```json
+{
+  "action":"plan",
+  "sourceId":"archive-1",
+  "selection":{
+    "includePrefixes":[],
+    "excludePrefixes":[],
+    "preferFormats":["svg","png"],
+    "preferVariantFolders":[]
+  }
+}
+```
+
+```json
+{"ok":true,"planId":"plan-1","selectedCount":1,"omittedVariants":1,"categories":[{"name":"Compute","count":1}]}
+```
+
+For each category, group identical file stems across formats and named
+variant folders. Compare stems and paths after case folding and Unicode
+normalization. Use the format order first, then the variant folder order;
+unlisted formats are out of scope and unlisted folders rank after named
+variants. If the choices still tie, return `SELECTION_AMBIGUOUS`; the
+agent must refine the rules or select exact entries. Exact selection must
+also contain one file per icon key. Do not infer that two different stems
+are variants. Derive names and categories from file names and folder paths
+using the linked-file naming rules. Omit named variant folders. For example,
+`compute/virtual_machine.svg` becomes **Virtual machine** in **Compute**.
+
+```json
+{"action":"commit","planId":"plan-1"}
+```
+
+```json
+{"ok":true,"addedCount":1,"inventoryCount":1}
+```
+
+Main binds the plan to the exact selected entries, source bytes, live share,
+and draft revision. On commit, stream only the selected entries. Reject a
+size or checksum mismatch. Run the existing XML allowlist and safe render
+for SVG, and the existing format, dimensions, and decode checks for rasters.
+Use the existing workspace import, original-byte hashes, and source
+receipts. Use the actual download link's selector in the browser receipt,
+not an archive path. Record the sanitized referring page URL and final
+download URL. Keep the plan's archive paths and hashes in scratch.
+Apply the same limits to the resulting collection. Publish the selection
+as one draft update after every icon passes and the binding is still
+current. Refresh the active request's draft binding after a successful
+commit so the agent can import from another source and then build.
+A validation failure leaves the previous draft and ready Pack unchanged.
+A successful import does not build or accept the Pack.
+
+#### Limits and scratch lifecycle
+
+| Resource | Limit and enforcement |
+| --- | --- |
+| Network | 5 redirects, 10 seconds without data, 120 seconds total per download. Require an identity-encoded response. Check the declared length before writing and count actual bytes as they arrive. |
+| Download and scratch storage | 128 MiB per ZIP and 32 MiB per standalone icon. MiB means 1,048,576 bytes. Cap scratch at 512 MiB per Pack and 1 GiB across all Packs, including incomplete writes and staged icons, with up to 4 top-level downloads and 1 active fetch, archive operation, or import per Pack (concurrent calls serialize in a 60-second queue before returning `BUSY`). Reject over-budget operations rather than evicting a file during use. |
+| Archive expansion | At most 10,000 entries and 256 MiB expanded bytes across a top-level archive and all its opened descendants. At most 32 MiB expanded bytes per entry. Before listing, check declared sizes and a maximum 200:1 expanded-to-compressed ratio per entry and for each archive. A nonempty entry with zero compressed bytes fails. Check actual output during reads. Do not reset the tree budget for each embedded archive. |
+| Nesting and paths | 2 archive levels: a downloaded ZIP and its embedded ZIP files. Refuse to open any deeper ZIP. Allow at most 16 directory levels and 240 characters per relative path. Reject absolute, drive, or network paths; `.` or `..` segments; backslashes; Windows device names and invalid characters; trailing dots or spaces; and paths that collide after case folding and Unicode normalization. Reject file-directory conflicts, symbolic links, and all entries other than regular files and directories. |
+| Tool input and output | Return at most 64 entries per list page and 16 categories per plan summary, with the highest counts first. Allow at most 256 exact entry IDs or paths, or 32 entries per prefix, glob, or variant-folder list. A rule-based plan can select up to the collection limit without sending one ID per icon. |
+| Inventory | Use the existing limits: 10,000 icons, 32 MiB per icon, and 256 MiB total. Count icons and bytes already in the draft. |
+
+Main keeps scratch under the app's private local data directory
+(`userData\pack-download-scratch`), with one randomly named directory per
+open Pack. Only Main uses the scratch paths. Archive paths remain data: no
+entry name becomes a disk destination. Scratch is outside the Pack store,
+Browser downloads, and the Microsoft eXecution Containers (MXC) workspace.
+The agent and workspace programs get no scratch paths, raw bytes, arbitrary
+file reads, or network access. Main returns bounded names, paths, counts,
+and opaque IDs as data, not as instructions. Keep URL credentials, query
+strings, and fragments out of saved provenance and progress messages.
+
+Main scopes scratch IDs to the open Pack, request, and source binding.
+Cancel affected operations on **Stop**, source navigation, share loss, site
+revocation, or Pack close or deletion. Discard partial output and invalidate
+affected IDs. Remove the request's scratch files when the request ends.
+Closing or deleting the Pack removes its scratch directory.
+At app start, clear leftover scratch before enabling these tools. If deletion
+fails, disable reuse of the affected scratch, report cleanup pending, and
+retry. Clean only the app-owned directory. Do not follow links or junctions.
+Reopening a Pack restores its committed icons and site decisions, not its
+downloads or plans.
+
+#### Progress and recovery
+
+Show one live progress line in the Pack Canvas and Chat tool status. Keep
+**Stop** available. Do not emit one Chat message per file or entry.
+
+| Stage | Plain text |
+| --- | --- |
+| Fetch, size known | Downloading icons.zip: 6 of 12 MiB. |
+| Fetch, size unknown | Downloading icons.zip: 6 MiB received. |
+| List | Checking the archive: 640 entries checked. |
+| Import | Checking icon 32 of 120. |
+| Import result | Added 120 icons. |
+| Cleanup retry | Download cleanup is pending. The files will not be reused. |
+
+In Chat, explain the selected variants once (for example, “I chose SVG
+where it was available and used PNG for the rest. SVG stays sharp at any
+size.”). After build, report the saved Pack and its icon count. If the
+request stops or fails, report the reason and a reachable next action
+instead of promising a complete Pack.
+
+Return failures as `{"ok":false,"error":{"code":"DOWNLOAD_TOO_LARGE",
+"message":"The download exceeds the 128 MiB limit.","limitBytes":134217728}}`.
+Include the safe host or entry path when it helps identify the failure.
+Use optional strings `host` and `entryPath` for those details. Include
+the number `limitBytes` for byte limits and `limit` for count, ratio,
+or depth limits. For ambiguous selections, return up to 16 paths in
+`conflictingPaths`. Do not return raw URLs, response bodies, system
+paths, or stack traces.
+
+| Code | Message or meaning | Agent next step |
+| --- | --- | --- |
+| `SOURCE_NOT_APPROVED`, `SITE_DENIED` | This site is not allowed for this Pack. | For a direct publishing link, use the Pack site decision. After denial, use another approved source or save the draft. |
+| `REDIRECT_BLOCKED`, `LINK_NOT_FOUND` | The download left the permitted sites, or the link is no longer on the shared page. | Find another published link. Do not request approval for a redirect target. |
+| `DOWNLOAD_FAILED`, `TIMEOUT` | The file could not be downloaded, or the transfer ran out of time. | Retry the same link once if it is still current. |
+| `DOWNLOAD_TOO_LARGE`, `SCRATCH_LIMIT`, `FILE_TYPE_UNSUPPORTED` | The file exceeds a limit or is not a supported download. | Try a smaller supported download. If scratch is full, report it and resume in a new request. |
+| `ARCHIVE_INVALID`, `ARCHIVE_UNSAFE_PATH`, `ARCHIVE_DUPLICATE_PATH`, `ARCHIVE_ENCRYPTED`, `ARCHIVE_LIMIT`, `ARCHIVE_DEPTH_LIMIT` | The archive is invalid, contains an unsafe or encrypted entry, or exceeds an archive limit. | Use another published archive or a direct icon source. Do not bypass the archive check. |
+| `SELECTION_EMPTY`, `SELECTION_AMBIGUOUS`, `ICON_INVALID`, `COLLECTION_LIMIT` | No files match, variant choices tie, an icon failed its checks, or the collection would exceed its limits. | Refine the selection or find a valid variant. Ask to narrow the requested scope if it cannot be completed. |
+| `INVALID_INPUT`, `STALE_HANDLE`, `BUSY`, `CANCELLED`, `CLEANUP_PENDING` | The arguments are invalid, the binding changed, another operation is active, the request stopped, or scratch cleanup is pending. | Correct the request, get fresh handles, or wait for the active operation to finish. After Stop, wait for the author. Do not reuse scratch marked for cleanup. |
 
 ## Contracts and boundaries
 
@@ -489,7 +750,13 @@ Windows tests cover OS enforcement.
 | Discovery persists tile identity and coverage across handoff and restart. | Use a complete root grid and a fallback paged grid. Include 1,466 stable tile IDs with shared SVG payloads and a count suffix on a category. Compare tile counts, payload counts, normalized labels, and coverage gaps before and after reopening. Resume with fresh live bindings and the saved site decision. | Planned |
 | `pack_download_icons` uses the site decision and builds automatically. | Download from an approved site and from an undecided site after inline approval. Both paths build, save, and preview the Pack. Deny an undecided site and repeat with a saved denial; both stop immediately. Reject a replay or changed inventory. | Planned |
 | Linked-file discovery keeps one variant per icon and names icons from paths. | Use a controlled listing with nested folders, two variant folders that repeat file names, SVG and PNG copies, and folder glyphs. Compare names, categories, kept files, repeated names, and unopened excluded folders. | Planned; fixture test in `test/browser-agent-control.test.ts` |
-| Linked-file download learns the byte pattern and falls back per file. | Use a controlled listing whose file pages load the bytes from a second host through a redirect. Verify that only the first file and a file with a different location open their file pages, that other files go straight to the derived address, and that a byte host no approved page loaded is rejected. | Planned; fixture tests in `test/browser-agent-control.test.ts` |
+| Linked-file download learns the byte pattern and falls back per file. | Use a controlled listing whose file pages load the bytes from a second host through a redirect. Verify that only the first file and a file with a different location open their file pages, that other files go straight to the derived address, and that a byte host no approved page loaded is rejected. Verify that a file page that shows the file only in a cross-origin frame resolves through its same-origin file link, and that a byte host that only the frame loaded is rejected. | Planned; fixture tests in `test/browser-agent-control.test.ts` |
+| The agent builds a Pack from official downloads without a site recipe. | In the Windows app, enter “Create an icon pack for the official Google Cloud Platform icons”. Start at the [official Google Cloud icon library](https://cloud.google.com/icons). Inspect the current core product and category bundles, choose one variant per icon in the requested scope, and explain the choice. Count no more than one approval per site, including the separate direct publishing site if needed. Build and reopen the saved Pack offline. A blocked download does not pass this live test. | Planned |
+| A nested ZIP preserves categories and one variant per icon. | Use an outer ZIP with one embedded ZIP. In nested category folders, include the same icon as SVG and PNG, plus a PNG-only icon. List in pages, open the embedded ZIP explicitly, plan with SVG first, and verify the exact imported names, categories, counts, and hashes. Check a standalone PNG through the same tools. Reject a third archive level. | Planned; fixture test in `test/pack-download-sources.test.ts` |
+| Archive limits reject excess expansion and unsafe entries. | Use small controlled fixtures for excessive declared count, total size, compression ratio, and output that exceeds a declared size. Test a traversal entry, absolute path, symbolic link, case-folded duplicate path, and encrypted entry. Expect the matching error and no listing from a rejected archive index or draft update from a failed import. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
+| Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and a redirect to an unapproved or private host. Assert no request to a blocked host, no redirect approval card, no new byte-host grant, and no complete scratch file on failure. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
+| Scratch and draft changes respect the Pack boundary. | Pass IDs to another Pack, stop a fetch and an import, revoke the site after planning, and change the draft before commit. Keep the previous draft and ready Pack. Verify that close, delete, and restart clear scratch, and failed cleanup prevents reuse. End discovery without a fetch call and verify that the app makes no Pack download. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
+| Archive members pass the normal icon checks. | Select a valid icon with an SVG that contains a script or a raster with mismatched bytes. Expect `ICON_INVALID` and no partial batch update. Select only the valid entry and verify that the normal safe preview and Pack build work. | Planned; fixture test in `test/pack-download-sources.test.ts` |
 | Differently named icons with the same bytes stay separate. | Discover a grid with two names that share a source ID and SVG bytes, plus one repeated tile. Expect two icons after discovery and download. | Planned; fixture test in `test/browser-agent-control.test.ts` |
 | A cached inventory alone does not start a download. | End an intake turn with a cached inventory and no `pack_download_icons` call. Expect a workspace with no downloaded icons and the agent's reply in chat. | Planned; fixture test in `test/pack-creator-workspace.test.ts` |
 | Component capture links local evidence to the intended component. | Call `pack_capture_evidence` against a controlled shared page. Compare the IDs and receipt with the surface and profile. Build and preview locally. At a tenant sign-in prompt, stop without signing in. | Planned |

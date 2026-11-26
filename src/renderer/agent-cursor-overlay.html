@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'"
+    >
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Agent cursor</title>
+    <link rel="stylesheet" href="./agent-cursor-overlay.css">
+  </head>
+  <body>
+    <div id="agent-cursor" aria-hidden="true">
+      <div class="agent-cursor-ripple"></div>
+      <svg viewBox="0 0 12 20" focusable="false">
+        <path d="M0 0 0 16 4 12.5 6.8 19 9.4 17.9 6.7 11.5 11.5 11.5Z"></path>
+      </svg>
+    </div>
+    <script src="./agent-cursor-overlay.js"></script>
+  </body>
+</html>

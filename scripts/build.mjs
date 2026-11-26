@@ -220,8 +220,19 @@ await build({
   outfile: "dist/renderer/index.js"
 });
 
+await build({
+  entryPoints: ["src/renderer/agent-cursor-overlay.ts"],
+  bundle: true,
+  platform: "browser",
+  format: "iife",
+  target: ["chrome132"],
+  outfile: "dist/renderer/agent-cursor-overlay.js"
+});
+
 await mkdir(resolve(output, "renderer"), { recursive: true });
 await cp("src/renderer/index.html", "dist/renderer/index.html");
+await cp("src/renderer/agent-cursor-overlay.html", "dist/renderer/agent-cursor-overlay.html");
+await cp("src/renderer/agent-cursor-overlay.css", "dist/renderer/agent-cursor-overlay.css");
 await cp("src/renderer/styles.css", "dist/renderer/styles.css");
 await cp("src/renderer/pack-creator.css", "dist/renderer/pack-creator.css");
 await cp("src/renderer/icon-licenses.txt", "dist/renderer/icon-licenses.txt");

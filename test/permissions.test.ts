@@ -542,4 +542,21 @@ test("PackSiteApprovalStore works across ancestor junctions, rejects symlinked p
   await symlink(outsidePermissions, path.join(symlinkRoot, "permissions"), linkType);
   const badStore = PackSiteApprovalStore.forUserData(symlinkRoot);
   await assert.rejects(badStore.approve("pack:ws-bad", "https://example.test", "origin"), /regular folder/i);
+
+  // Source-scoped assetOriginsBySource persists, survives promote, and clears on deny.
+  await reloaded.approve("intake:src-scope", "https://source-a.test", "origin");
+  await reloaded.approve("intake:src-scope", "https://source-b.test", "origin");
+  await reloaded.approve("intake:src-scope", "https://cdn-a.test", "asset", "https://source-a.test");
+  await reloaded.approve("intake:src-scope", "https://cdn-b.test", "asset", "https://source-b.test");
+  await reloaded.promote("intake:src-scope", "pack:src-scope");
+  const reloadedDoc = reloaded.readDocumentSync().approvals["pack:src-scope"];
+  assert.deepEqual(reloadedDoc?.assetOriginsBySource, {
+    "https://source-a.test": ["https://cdn-a.test"],
+    "https://source-b.test": ["https://cdn-b.test"],
+  });
+  await reloaded.deny("pack:src-scope", "https://cdn-a.test");
+  const afterDeny = reloaded.readDocumentSync().approvals["pack:src-scope"];
+  assert.deepEqual(afterDeny?.assetOriginsBySource, {
+    "https://source-b.test": ["https://cdn-b.test"],
+  });
 });

@@ -424,6 +424,8 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0026](./decisions/0026-pack-assets-record-source-only.md) | Make [prototype Packs](../specs/product-packs.md#simplified-pack-flow) ready after build | Proposed; acceptance Planned |
 | [ADR 0027](./decisions/0027-reusable-browser-session-and-canvas.md) | Use [one Browser session and canvas](../specs/live-capture-browser.md#cap-27-reusable-browser-session-and-canvas--proposed) across Packs, Projects, and future features | Proposed; acceptance Planned |
 | [ADR 0028](./decisions/0028-linked-file-icon-sources-and-byte-host-recording.md) | Download [linked-file icon sources](../specs/sandboxed-pack-agent-tools.md#linked-file-icon-sources) by learning the byte address from one file page; permit only byte hosts that an approved page loaded | Accepted; acceptance Planned |
+| [ADR 0029](./decisions/0029-bounded-tools-for-download-based-icon-sources.md) | Use bounded tools to fetch, inspect, and import [download-based icon sources](../specs/sandboxed-pack-agent-tools.md#download-based-icon-sources) | Proposed; acceptance Planned |
+| [ADR 0030](./decisions/0030-separate-component-pack-agent-with-shared-tools.md) | Give the [Component Pack agent](../specs/product-packs.md#component-pack-agent) dedicated instructions and skills while sharing host tools | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

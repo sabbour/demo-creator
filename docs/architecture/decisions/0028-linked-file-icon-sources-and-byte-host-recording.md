@@ -64,9 +64,18 @@ The behavior is in
   go straight to the derived byte address, which skips the redirect hop.
 - The agent chooses the variant and explains it. Main applies the choice
   with `preferVariants`, `fileTypes`, and `exclude`.
-- A source whose file pages load no file and whose byte host differs from
-  the approved site stops with a reason. Revisit option B or C only if real
-  sources need it.
+- A source whose file pages load no file and give no direct file link on the
+  approved site, and whose byte host differs from the approved site, stops
+  with a reason. Revisit option B or C only if real sources need it.
+- Some file pages show the file only inside a frame from another host. Main
+  never trusts that frame's host or the hosts the frame loads from. Instead,
+  when a same-origin file link on the file page redirects to a host that is
+  not permitted, main loads that link as an image in the approved page. The
+  final host is recorded only when the approved page's main frame loaded it
+  and the final response is a 2xx image. This stays inside option A: the
+  approved page itself loaded the file. It differs from option B because a
+  server redirect alone records nothing; the browser must load the file as
+  an image in the approved page.
 - The discovered inventory keeps the same persisted schema. Linked-file
   items add an optional file address field, so older inventories still load.
 

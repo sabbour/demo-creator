@@ -35,6 +35,6 @@ If the browser access prompt fails to open or the request ends before approval,
 report that failure directly. Do not claim the author denied access.
 
 Report sign-in blockers directly in `message`.
-One approved site covers browse, discovery, `pack_download_icons`, and `pack_build` for this Pack. Do not create a second download approval card or use `pack_present_choice` for site permission.
+One approved site covers browse, discovery, `pack_download_icons`, and `pack_build` for this Pack. Do not create a second download approval card or a choice card for site permission.
 Never ask the author to type “Approved.” Never ask the author to fill a form.
 Keep the Pack response schema.

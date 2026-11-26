@@ -105,6 +105,7 @@ export interface PermissionGrant {
 export interface PackSiteApprovalEntry {
   origins: string[];
   assetOrigins: string[];
+  assetOriginsBySource?: Record<string, string[]>;
   deniedOrigins?: string[];
   updatedAt: string;
 }

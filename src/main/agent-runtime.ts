@@ -3,6 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { a2uiCatalogId, welcomeProjectSetupTemplate } from "../shared/a2ui.js";
+import { guardAgentToolLoops } from "./agent-tool-loop-guard.js";
 
 export type AgentProfileName = "pack" | "demo";
 
@@ -29,6 +30,8 @@ interface AgentTaskDefinition {
   baseSkills: readonly AgentSkillName[];
   browserSkill: AgentSkillName | null;
   allowedBrowserTools: readonly string[];
+  /** Explains when tools that this task's text names, but that the task does not have, become available. */
+  laterToolsNote?: string;
 }
 
 const commonBrowserTools = [
@@ -40,9 +43,12 @@ const commonBrowserTools = [
   "browser_close_tab",
   "browser_snapshot",
   "browser_click",
+  "browser_hover",
   "browser_type",
+  "browser_select",
   "browser_press",
   "browser_scroll",
+  "browser_scroll_to_element",
   "browser_navigate",
   "canvas_list_capabilities",
   "canvas_get_state",
@@ -81,6 +87,9 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     baseSkills: ["pack-canvas-protocol", "pack-icon-target", "pack-website-target"],
     browserSkill: "pack-shared-browser",
     allowedBrowserTools: packIconBrowserTools,
+    laterToolsNote: "After you return your final answer with the minimum scope, the host opens the Pack " +
+      "workspace and continues there. The workspace has `pack_build`. An icon workspace also has " +
+      "`pack_fetch_source_file`, `pack_list_archive_entries`, and `pack_import_source_icons` for download files.",
   },
   "pack-components-chat": {
     agent: "pack",
@@ -94,7 +103,14 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     taskFile: "pack-icons-chat.md",
     baseSkills: ["pack-canvas-protocol", "pack-icon-target"],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: [...packIconBrowserTools, ...packWorkspaceTools, "pack_workspace_run"],
+    allowedBrowserTools: [
+      ...packIconBrowserTools,
+      ...packWorkspaceTools,
+      "pack_workspace_run",
+      "pack_fetch_source_file",
+      "pack_list_archive_entries",
+      "pack_import_source_icons",
+    ],
   },
   "pack-candidate": {
     agent: "pack",
@@ -329,6 +345,8 @@ export function assembleAgentTaskRuntime(
   options: {
     agentRuntimeDirectory: string;
     browserTools?: readonly Tool[];
+    /** Ends the request with a message for the author when a Pack tool call repeats without progress. */
+    onToolLoopStop?: (message: string) => void;
   },
 ): AssembledAgentTaskRuntime {
   const definition = AGENT_TASK_DEFINITIONS[taskName];
@@ -359,15 +377,39 @@ export function assembleAgentTaskRuntime(
     validateAndResolveSkillDirectory(root, skillName),
   );
   const profile = loadAgentProfile(root, definition.agent, skillNames);
+  const namedTools = namedAgentTools([
+    taskInstructions,
+    ...skillNames.map((skillName) =>
+      readRealTextFile(root, ["skills", skillName, "SKILL.md"], `skill (${skillName})`)),
+  ].join("\n"));
+  const unavailableTools = namedTools.filter((name) => !allowedTools.has(name));
+  const availabilityNote = unavailableTools.length
+    ? [
+        `Tool availability: this task does not have ${unavailableTools.map((name) => `\`${name}\``).join(", ")}. ` +
+          "Do not call them in this task.",
+        ...(definition.laterToolsNote ? [definition.laterToolsNote] : []),
+      ].join(" ")
+    : "";
 
   return {
     agentName: definition.agent,
     profile,
     systemInstructions,
-    taskInstructions,
+    taskInstructions: availabilityNote ? `${taskInstructions}\n${availabilityNote}` : taskInstructions,
     enableSkills: skillNames.length > 0,
     skillNames,
     skillDirectories,
-    tools: authorizedTools,
+    tools: definition.agent === "pack"
+      ? guardAgentToolLoops(authorizedTools, options.onToolLoopStop ? { onLoopStop: options.onToolLoopStop } : {})
+      : authorizedTools,
   };
+}
+
+/** Returns the host tool names that agent instructions mention, in first-mention order. */
+export function namedAgentTools(text: string): string[] {
+  return [...new Set(Array.from(text.matchAll(/\b(?:browser|canvas|pack)_[a-z_]+\b/gu), ([name]) => name))];
+}
+
+export function agentTaskAllowedTools(taskName: AgentTaskName): readonly string[] {
+  return AGENT_TASK_DEFINITIONS[taskName].allowedBrowserTools;
 }

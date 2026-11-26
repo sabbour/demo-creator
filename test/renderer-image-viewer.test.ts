@@ -302,6 +302,16 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
   context.rendererErrorText = rendererErrorText;
+  if (name === "appendBrowserAgentControls") {
+    context.packChatRequestId ??= null;
+    context.packIntakeRequestId ??= null;
+    context.chatRequestActive ??= false;
+    context.activeChatMessageId ??= "";
+    context.packChatToolStatus ??= null;
+    context.packChatToolTaskId ??= null;
+    loadFunction(source, "activeCanvasTurnId", context);
+    loadFunction(source, "browserAgentIsDriving", context);
+  }
   if (name === "referenceRow" || name === "removeReferenceFromChat") {
     loadFunction(source, "syncReferenceImageSelectionButtons", context);
   }

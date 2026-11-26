@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import {
+  browserPageArea,
+  browserStatusRowHeight,
   browserViewportGutter,
   fitBrowserBounds,
   fitBrowserViewport,
@@ -42,7 +44,8 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
         assert.ok(fit.width <= pane.width + 1e-9 && fit.height <= pane.height + 1e-9, label);
         assert.ok(fit.width <= pane.width - browserViewportGutter * 2 + 1e-9, label);
         assert.ok(fit.height <= pane.height - browserViewportGutter * 2 + 1e-9, label);
-        assert.ok(Math.abs((fit.x - pane.x) * 2 + fit.width - pane.width) < 1e-6, label);
+        assert.ok(fit.x - pane.x >= browserViewportGutter - 1e-9, label);
+        assert.ok(pane.x + pane.width - fit.x - fit.width >= browserViewportGutter - 1e-9, label);
         assert.ok(Math.abs((fit.y - pane.y) * 2 + fit.height - pane.height) < 1e-6, label);
       }
     }
@@ -80,6 +83,35 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
     { x: 20, y: 10, width: 1800, height: 1200 },
     { width: 1440, height: 900 },
   ), { x: 200, y: 160, width: 1440, height: 900, scale: 1 });
+});
+
+test("browser fit keeps the constrained page edge 20 CSS pixels from the pane", () => {
+  for (const dpr of [1, 1.25, 1.5, 1.75, 2]) {
+    const pane = { x: 266, y: 175.33334350585938, width: 768, height: 714 };
+    const fit = fitBrowserViewport(pane, { width: 1440, height: 900 }, dpr);
+    assert.equal(fit.x - pane.x, browserViewportGutter);
+    assert.ok(pane.x + pane.width - fit.x - fit.width >= browserViewportGutter);
+  }
+});
+
+test("page-load notices overlay the viewport and never move the fitted page box", async () => {
+  const renderer = await readFile("src/renderer/index.ts", "utf8");
+  const styles = await readFile("src/renderer/styles.css", "utf8");
+  // The notice row lives inside the viewport, so showing it does not resize the viewport.
+  assert.match(renderer, /statusRow\.append\(status\);\s*viewport\.prepend\(statusRow\);/);
+  assert.doesNotMatch(renderer, /viewport\.before\(statusRow\)/);
+  const row = styles.match(/\.reference-browser-status-row\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(row, /position:\s*absolute/);
+  assert.match(row, new RegExp(`height:\\s*${browserStatusRowHeight}px`));
+  assert.match(renderer, /fitBrowserViewport\(browserPageArea\(bounds\)/);
+  for (const pane of [
+    { x: 266, y: 183, width: 768, height: 706 },
+    { x: 266, y: 183, width: 1400, height: 520 },
+  ]) {
+    const fit = fitBrowserViewport(browserPageArea(pane), { width: 1440, height: 900 }, 1.5);
+    assert.ok(fit.y >= pane.y + browserStatusRowHeight, JSON.stringify(pane));
+    assert.ok(fit.y + fit.height <= pane.y + pane.height, JSON.stringify(pane));
+  }
 });
 
 test("browser state messages render once per animation frame", async () => {
@@ -132,7 +164,7 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /html,\s*body\s*\{[^}]*overflow:\s*hidden/s);
   assert.match(styles, /\.canvas-tabs\s*\{[^}]*overflow:\s*hidden/s);
   assert.match(styles, /@container browser-toolbar \(max-width:\s*520px\)[\s\S]*?reference-browser-share-button[\s\S]*?font-size:\s*0/s);
-  assert.match(styles, /@container browser-status \(max-width:\s*560px\)[\s\S]*?reference-browser-driver-label-compact[\s\S]*?display:\s*inline/s);
+  assert.doesNotMatch(styles, /\.reference-browser-driver-label-compact/u);
   assert.match(styles, /\.browser-agent-tabs\s*\{[^}]*min-height:\s*36px;[^}]*overflow-x:\s*auto/s);
   assert.match(styles, /\.browser-agent-tab\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/s);
   assert.match(styles, /\.browser-agent-context-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center[^}]*overflow:\s*hidden/s);
@@ -154,9 +186,10 @@ test("browser address fills the toolbar and risk details stay in the access dial
 test("browser success status is hidden while loading and failure feedback remains visible", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "updateM1dReferenceBrowserPanel");
-  assert.ok(declaration);
+  const names = new Set(["activeCanvasTurnId", "browserAgentIsDriving", "updateM1dReferenceBrowserPanel"]);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name && names.has(item.name.text));
+  assert.equal(declarations.length, names.size);
   const status = { textContent: "", hidden: false, parentElement: null };
   const context = {
     document: { querySelector: (selector: string) => selector ===
@@ -177,6 +210,12 @@ test("browser success status is hidden while loading and failure feedback remain
     packScreen: false,
     packOwner: null,
     packIntakeState: null,
+    packChatRequestId: null as string | null,
+    packIntakeRequestId: null as string | null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
     m1dBrowserAgentState: { sharing: false, browserId: null },
     m1dBrowserOperationPending: false,
     updateFluentButton: () => {},
@@ -184,7 +223,7 @@ test("browser success status is hidden while loading and failure feedback remain
     HTMLInputElement: class {},
     rendererErrorText,
   };
-  const code = ts.transpileModule(declaration.getText(), {
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const update = runInNewContext(`${code}; updateM1dReferenceBrowserPanel`, context) as () => void;
@@ -237,7 +276,13 @@ test("closed Browser uses a Pack source empty state and remains generic without 
       references: [{ referenceId: "ref", url: "https://iconcloud.design/azure/" }],
       sources: [],
       assets: [],
-    },
+    } as {
+      kind: string;
+      references: Array<{ referenceId: string; url: string }>;
+      sources: never[];
+      assets: never[];
+    } | null,
+    packIntakeState: null as { scope: { references: string[] } } | null,
     packReferences: [],
     m1dAddressValue: "",
     URL,
@@ -269,15 +314,121 @@ test("closed Browser uses a Pack source empty state and remains generic without 
   const genericEmpty = create();
   assert.match(genericEmpty.textContent, /Open a website/u);
   assert.doesNotMatch(genericEmpty.textContent, /Reopen/u);
+
+  context.packChatWorkspaceSnapshot = null;
+  context.packIntakeState = {
+    scope: { references: ["https://iconcloud.design/azure/"] },
+  } as typeof context.packIntakeState;
+  const intakeEmpty = create();
+  assert.match(intakeEmpty.textContent, /Reopen iconcloud\.design/u);
+});
+
+test("closing the active Browser tab preserves the tab for its closed state", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "closeM1dReferenceBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  for (const initiallyActive of [true, false]) {
+    const state = { kind: "ready", browserId: "browser-1" };
+    let renders = 0;
+    const context = {
+      m1dReferenceBrowserState: state as Record<string, unknown> | null,
+      m1dBrowserPaneOpen: true,
+      m1dBrowserTabActive: initiallyActive,
+      packScreen: true,
+      packChatWorkspaceSnapshot: { workspaceId: "pack-1" },
+      m1dBrowserCleanup: { remember: () => {}, complete: () => {} },
+      updateM1dCleanupButton: () => {},
+      clearM1dPageData: () => {},
+      m1dBrowserNotice: "",
+      render: () => { renders++; },
+      runM1dBrowserOperation: async (operation: () => Promise<void>) => operation(),
+      window: { demoCreator: { referenceBrowser: { close: async () => ({ closed: true }) } } },
+      canvasTabs: { querySelector: () => null },
+      canvasTitle: { tabIndex: 0, focus: () => {} },
+    };
+    const close = runInNewContext(`${code}; closeM1dReferenceBrowser`, context) as
+      () => Promise<void>;
+    await close();
+    assert.equal(context.m1dReferenceBrowserState, null);
+    assert.equal(context.m1dBrowserPaneOpen, true);
+    assert.equal(context.m1dBrowserTabActive, initiallyActive);
+    assert.equal(renders, 1);
+    assert.equal(context.m1dBrowserNotice, "Browser closed.");
+  }
+});
+
+test("an agent-closed Browser keeps the current canvas selected", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "receiveM1dReferenceBrowserState");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  for (const browserActive of [true, false]) {
+    const ready = {
+      kind: "ready",
+      browserId: "browser-1",
+      ownerGeneration: 1,
+      navigationGeneration: 1,
+      pageRevision: 1,
+      controlEpoch: 1,
+      overlayEpoch: 1,
+      navigationStatus: "loaded",
+      active: true,
+      visible: true,
+      overlayHidden: false,
+      connection: null,
+      popupStatus: "none",
+      popupGeneration: "",
+      address: "https://iconcloud.design/azure/",
+    };
+    const context = {
+      m1dReferenceBrowserState: ready,
+      m1dBrowserAgentState: { browserId: null, sharing: false, action: null },
+      m1dBrowserTabActive: browserActive,
+      m1dBrowserPaneOpen: true,
+      m1dBrowserNotice: "",
+      m1dBrowserCleanup: { remember: () => {} },
+      updateM1dCleanupButton: () => {},
+      clearM1dPageData: () => {},
+      navigationNotice: () => null,
+      updateM1dReferenceBrowserPanel: () => {},
+      render: () => {},
+      beginCanvasAutoFollowTurn: () => {},
+      activeCanvasTurnId: () => "",
+    };
+    const receive = runInNewContext(
+      `${code}; receiveM1dReferenceBrowserState`,
+      context,
+    ) as (state: Record<string, unknown>) => void;
+    receive({
+      ...ready,
+      kind: "stopped",
+      navigationGeneration: 2,
+      pageRevision: 2,
+      active: false,
+      visible: false,
+    });
+    assert.equal(context.m1dBrowserTabActive, browserActive);
+    assert.equal(context.m1dReferenceBrowserState.kind, "stopped");
+  }
 });
 
 test("shared browser glows only while the agent controls that browser", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const styles = await readFile("src/renderer/styles.css", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "updateM1dReferenceBrowserPanel");
-  assert.ok(declaration);
+  const names = new Set(["activeCanvasTurnId", "browserAgentIsDriving", "updateM1dReferenceBrowserPanel"]);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name && names.has(item.name.text));
+  assert.equal(declarations.length, names.size);
   let glow = false;
   const viewport = {
     classList: {
@@ -316,17 +467,28 @@ test("shared browser glows only while the agent controls that browser", async ()
     packScreen: false,
     packOwner: null,
     packIntakeState: null,
+    packChatRequestId: "turn-1" as string | null,
+    packIntakeRequestId: null as string | null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
     updateFluentButton: () => {},
     HTMLButtonElement: class {},
     HTMLInputElement: class {},
   };
-  const code = ts.transpileModule(declaration.getText(), {
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
   const update = runInNewContext(`${code}; updateM1dReferenceBrowserPanel`, context) as () => void;
 
   update();
   assert.equal(glow, true);
+
+  context.packChatRequestId = null;
+  update();
+  assert.equal(glow, false);
+  context.packChatRequestId = "turn-1";
 
   context.m1dBrowserAgentState.sharing = false;
   update();
@@ -340,7 +502,7 @@ test("shared browser glows only while the agent controls that browser", async ()
   context.m1dBrowserAgentState.error = null;
   context.m1dBrowserAgentState.action = null;
   update();
-  assert.equal(glow, false);
+  assert.equal(glow, true);
   context.m1dBrowserAgentState.action = { label: "Inspecting page" };
   context.m1dBrowserAgentState.sharing = true;
   context.m1dBrowserAgentState.browserId = "other-browser";
@@ -359,7 +521,7 @@ test("shared browser glows only while the agent controls that browser", async ()
   assert.equal(glow, false);
 
   assert.match(styles, /\.reference-browser-page-frame\s*\{[^}]*box-shadow:\s*0 8px 24px/s);
-  assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled \.reference-browser-page-frame\s*\{[^}]*0 0 16px 3px/s);
+  assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled \.reference-browser-page-frame\s*\{[^}]*inset 0 0 16px 3px/s);
 });
 
 test("browser cleanup never creates user-facing controls or messages", async () => {
@@ -439,6 +601,7 @@ test("layout follows scroll and view changes without exposing a hidden surface",
     m1dBrowserViewportBounds: null as { x: number; y: number; width: number; height: number } | null,
     visibleBrowserBounds,
     fitBrowserViewport,
+    browserPageArea,
     document: { querySelector: (selector: string) =>
       selector === "#m1d-reference-browser-viewport" ? viewport : null },
     content: {
@@ -575,8 +738,9 @@ test("the browser status bar exposes the driver and share action", async () => {
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    ["appendBrowserAgentControls", "browserAgentActionStatus"].includes(item.name.text));
-  assert.equal(declarations.length, 2);
+    ["activeCanvasTurnId", "appendBrowserAgentControls", "browserAgentActionStatus",
+      "browserAgentIsDriving"].includes(item.name.text));
+  assert.equal(declarations.length, 4);
   class Element {
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -616,6 +780,12 @@ test("the browser status bar exposes the driver and share action", async () => {
     packOwner: null as { workspaceId: string; revision: number; ownerGeneration: number } | null,
     packIntakeState: null as { intakeId: string; revision: number } | null,
     m1dBrowserOperationPending: false,
+    packChatRequestId: "turn-1" as string | null,
+    packIntakeRequestId: null as string | null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
     document: { createElement: () => new Element() },
     browserSafetyDialog: { showModal: () => {} },
     browserIconButton: (label: string, _icon: string, action: () => void,
@@ -678,11 +848,24 @@ test("the browser status bar exposes the driver and share action", async () => {
     .map((child) => child.label) ?? [];
   assert.match(activityLabels.join(" "), /Agent is discovering icons/u);
   assert.doesNotMatch(activityLabels.join(" "), /Agent is using this tab/u);
+  assert.equal(activityLabels.filter((label) => label === "Agent").length, 0);
   const progress = renderState().statusBar?.children
     .flatMap((child) => child.children)
     .find((child) => child.attributes.get("role") === "progressbar");
   assert.equal(progress?.attributes.get("aria-valuenow"), "1064");
   assert.equal(progress?.attributes.get("aria-valuemax"), "1466");
+  context.m1dBrowserAgentState.action = null;
+  assert.match(renderState().statusBar?.className ?? "", /is-agent-driving/);
+  assert.equal(renderState().takeOver?.hidden, false);
+  context.m1dBrowserAgentState.action = { label: "Agent is using the browser" };
+  context.packChatRequestId = null;
+  const ended = renderState();
+  assert.doesNotMatch(ended.statusBar?.className ?? "", /is-agent-driving/);
+  const endedLabels = ended.statusBar?.children
+    .flatMap((child) => child.children)
+    .map((child) => child.label) ?? [];
+  assert.match(endedLabels.join(" "), /You are browsing/u);
+  assert.equal(ended.takeOver, undefined);
   context.packScreen = true;
   context.packOwner = null;
   context.packIntakeState = null;
@@ -721,6 +904,8 @@ test("browser and Pack canvases follow the agent until the author chooses a tab"
     canvasAutoFollowTurn: "",
     canvasAutoFollowSuppressed: false,
     canvasAutoFollowLastBrowserAction: "",
+    canvasAutoFollowPackStates: new Map<string, string>(),
+    canvasAutoFollowCompletedTasks: new Set<string>(),
     m1dReferenceBrowserState: {
       kind: "ready",
       browserId: "browser-1",
@@ -755,13 +940,165 @@ test("browser and Pack canvases follow the agent until the author chooses a tab"
   assert.equal(context.m1dBrowserTabActive, true);
   assert.equal(context.m1dBrowserPaneOpen, true);
 
-  api.showBuiltPackCanvas({ creationTask: { status: "completed" }, kind: "icon-collection" });
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-1",
+    creationTask: { taskId: "task-1", sequence: 0, status: "running" },
+    kind: "icon-collection",
+  });
+  const firstBuild = {
+    workspaceId: "pack-1",
+    creationTask: { taskId: "task-1", sequence: 1, status: "completed" },
+    kind: "icon-collection",
+  };
+  assert.equal(context.m1dBrowserTabActive, true);
+  context.m1dBrowserAgentState.action = { label: "Inspecting shared page", sequence: 4 };
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  api.showBuiltPackCanvas(firstBuild);
   assert.equal(context.m1dBrowserTabActive, false);
   assert.equal(context.packView, "editor");
+  assert.equal(context.renders, 3);
 
-  context.m1dBrowserTabActive = false;
-  context.m1dBrowserAgentState.action = { label: "Inspecting icons", sequence: 4 };
+  context.m1dBrowserAgentState.action = { label: "Opening target tab", sequence: 5 };
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  api.showBuiltPackCanvas(firstBuild);
+  assert.equal(context.m1dBrowserTabActive, true);
+  assert.equal(context.renders, 4);
+  api.showBuiltPackCanvas({
+    ...firstBuild,
+    creationTask: { ...firstBuild.creationTask, sequence: 2 },
+  });
+  assert.equal(context.m1dBrowserTabActive, true);
+  assert.equal(context.renders, 4);
+  context.m1dBrowserAgentState.action = { label: "Inspecting icons", sequence: 6 };
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-1",
+    creationTask: { taskId: "task-2", sequence: 0, status: "running" },
+    kind: "icon-collection",
+  });
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-1",
+    creationTask: { taskId: "task-2", sequence: 1, status: "completed" },
+    kind: "icon-collection",
+  });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.packView, "editor");
+  assert.equal(context.renders, 6);
+
+  context.m1dBrowserAgentState.action = { label: "Opening another tab", sequence: 7 };
   api.suppressCanvasAutoFollow();
   api.showAgentBrowserCanvasWhenActive();
   assert.equal(context.m1dBrowserTabActive, false);
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-1",
+    creationTask: { taskId: "task-3", sequence: 1, status: "completed" },
+    kind: "icon-collection",
+  });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.renders, 6);
+});
+
+test("intake promotion and build updates preserve an active agent browser", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "activeCanvasTurnId",
+    "beginCanvasAutoFollowTurn",
+    "suppressCanvasAutoFollow",
+    "showAgentBrowserCanvasWhenActive",
+    "showBuiltPackCanvas",
+  ]);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name && names.has(item.name.text));
+  assert.equal(declarations.length, names.size);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const context = {
+    packChatRequestId: null as string | null,
+    packIntakeRequestId: "intake-turn" as string | null,
+    chatRequestActive: false,
+    activeChatMessageId: "",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    canvasAutoFollowTurn: "",
+    canvasAutoFollowSuppressed: false,
+    canvasAutoFollowLastBrowserAction: "",
+    canvasAutoFollowPackStates: new Map<string, string>(),
+    canvasAutoFollowCompletedTasks: new Set<string>(),
+    m1dReferenceBrowserState: { kind: "ready", browserId: "browser-1" },
+    m1dBrowserAgentState: {
+      sharing: true,
+      error: null as string | null,
+      browserId: "browser-1",
+      action: { label: "Opening target tab", sequence: 10 },
+    },
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    packScreen: true,
+    packView: "editor",
+    renders: 0,
+    render: () => { context.renders++; },
+  };
+  const api = runInNewContext(
+    `${code}; ({
+      showAgentBrowserCanvasWhenActive,
+      showBuiltPackCanvas
+    })`,
+    context,
+  ) as {
+    showAgentBrowserCanvasWhenActive(): void;
+    showBuiltPackCanvas(snapshot: Record<string, unknown>): void;
+  };
+
+  api.showAgentBrowserCanvasWhenActive();
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  context.packIntakeRequestId = null;
+  context.packChatRequestId = "intake-turn";
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-promoted",
+    kind: "icon-collection",
+    creationTask: { taskId: "download", sequence: 0, status: "running", stage: "preparing-icons" },
+  });
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-promoted",
+    kind: "icon-collection",
+    creationTask: { taskId: "download", sequence: 1, status: "running", stage: "building" },
+  });
+  assert.equal(context.m1dBrowserTabActive, true);
+
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-promoted",
+    kind: "icon-collection",
+    creationTask: { taskId: "download", sequence: 2, status: "failed", stage: "review" },
+    build: { status: "succeeded" },
+  });
+  assert.equal(context.m1dBrowserTabActive, true);
+  assert.equal(context.packView, "editor");
+
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-promoted",
+    kind: "icon-collection",
+    creationTask: { taskId: "download", sequence: 3, status: "completed", stage: "review" },
+  });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.packView, "editor");
+  assert.equal(context.renders, 2);
+  api.showBuiltPackCanvas({
+    workspaceId: "pack-promoted",
+    kind: "icon-collection",
+    creationTask: { taskId: "download", sequence: 3, status: "completed", stage: "review" },
+  });
+  assert.equal(context.renders, 2);
 });

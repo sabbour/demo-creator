@@ -17,6 +17,7 @@ import { createServer } from "node:net";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
 import { CopilotService } from "./copilot.js";
 import { reportDiagnosticLoggingFailure } from "./copilot-diagnostics.js";
 import { z } from "zod";
@@ -53,6 +54,7 @@ import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
+import { PackDownloadSourceService } from "./pack-download-sources.js";
 import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
 import { PackIconCollectionStore } from "./pack-icon-collection-store.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
@@ -466,6 +468,7 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
 const browserAgentControls = new Map<number, BrowserAgentControl>();
+const agentCursorOverlays = new Map<number, AgentCursorOverlay>();
 const browserOriginApprovals = new BrowserOriginApprovalManager();
 copilot.setBrowserToolsProvider((taskName) => {
   if (!mainWindow) return [];
@@ -504,6 +507,11 @@ copilot.setBrowserToolsProvider((taskName) => {
   return mainWindow
     ? [...(browserAgentControls.get(mainWindow.id)?.demoTools(owner) ?? []), ...canvasTools]
     : [];
+});
+copilot.setBrowserRequestLifecycleListener((active) => {
+  if (!active) {
+    for (const overlay of agentCursorOverlays.values()) overlay.hide();
+  }
 });
 
 function getBrowserAgentControl(window: BrowserWindow): BrowserAgentControl {
@@ -671,7 +679,42 @@ const packPreviewHost: PackPreviewHost = new PackPreviewHost({
 });
 let packIconCollections!: PackIconCollectionWorkspaceService;
 const packIconCollectionStore = new PackIconCollectionStore(app.getPath("userData"));
-const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceService({
+let packWorkspaces!: PackCreatorWorkspaceService;
+const packDownloadSources = new PackDownloadSourceService({
+  userDataDirectory: app.getPath("userData"),
+  browserHost: {
+    getPackDownloadPageContext: (window, tabId) =>
+      getBrowserAgentControl(window as BrowserWindow).getPackDownloadPageContext(tabId),
+    findPackDownloadLink: (window, tabId, targetUrl) =>
+      getBrowserAgentControl(window as BrowserWindow).findPackDownloadLink(tabId, targetUrl),
+    isOriginApprovedForPack: (window, urlOrOrigin, scopeKey) =>
+      getBrowserAgentControl(window as BrowserWindow).isOriginApprovedForPack(urlOrOrigin, scopeKey),
+    isSiteDeniedForPack: (window, scopeKey, urlOrOrigin) =>
+      getBrowserAgentControl(window as BrowserWindow).isSiteDeniedForPack(scopeKey, urlOrOrigin),
+    isPackDownloadOriginPermitted: (window, scopeKey, referringOrigin, targetUrl) =>
+      getBrowserAgentControl(window as BrowserWindow)
+        .isPackDownloadOriginPermitted(scopeKey, referringOrigin, targetUrl),
+    getPackDownloadPermittedOrigins: (window, scopeKey, referringOrigin) =>
+      getBrowserAgentControl(window as BrowserWindow)
+        .getPackDownloadPermittedOrigins(scopeKey, referringOrigin),
+    ensurePackOriginApproved: (window, targetOrigin, scopeKey) =>
+      getBrowserAgentControl(window as BrowserWindow).ensurePackOriginApproved(targetOrigin, scopeKey),
+    getDownloadTransportOptions: (window) =>
+      getBrowserAgentControl(window as BrowserWindow).getDownloadTransportOptions(),
+  },
+  resolveWorkspaceContext: (window) => packWorkspaces.resolveDownloadSourceContext(window),
+  decodeImage: (bytes) => {
+    try {
+      const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+      if (image.isEmpty()) return null;
+      const { width, height } = image.getSize();
+      return { width, height };
+    } catch {
+      return null;
+    }
+  },
+});
+packWorkspaces = new PackCreatorWorkspaceService({
   store: packStore,
   model: copilot,
   isCopilotReady: () => copilot.isReady(),
@@ -694,7 +737,14 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   promotePackScope: async (window, fromScopeKey, toScopeKey) => {
     await getBrowserAgentControl(window as BrowserWindow).promotePackScope(fromScopeKey, toScopeKey);
   },
-  forgetPackSiteApprovals: (scopeKey) => permissions.forgetPackSiteApprovals(scopeKey),
+  forgetPackSiteApprovals: async (scopeKey) => {
+    await permissions.forgetPackSiteApprovals(scopeKey);
+    for (const control of browserAgentControls.values()) {
+      control.forgetPackScope(scopeKey);
+    }
+    await packDownloadSources.onSiteRevoked(scopeKey);
+  },
+  downloadSources: packDownloadSources,
   countPackProjectUses: (packId) => {
     if (!projectStore.hasOpenProject()) return 0;
     const project = projectStore.getSavedProject();
@@ -860,7 +910,10 @@ const referenceBrowser = new ReferenceBrowserController({
     chat.cancelReviewedPageRequest(requestId);
   },
   getScaleFactor: (window) => screen.getDisplayMatching(window.getBounds()).scaleFactor,
-  allocateAgentControlPort: allocateLoopbackPort
+  allocateAgentControlPort: allocateLoopbackPort,
+  onCursorOverlayLayoutChanged: (window, browserId) => {
+    agentCursorOverlays.get(window.id)?.sync(browserId);
+  },
 });
 registerReferenceBrowserIpc({
   ipcMain,
@@ -890,6 +943,10 @@ registerBrowserAgentIpc({
 });
 referenceBrowser.onStateChangedV3((window, state) => {
   const control = browserAgentControls.get(window.id);
+  if (state.kind === "stopped" || state.controlState !== "app" ||
+      !state.active || !state.visible || state.overlayHidden) {
+    agentCursorOverlays.get(window.id)?.hide();
+  }
   if (!control?.state().sharing || control.state().browserId !== state.browserId) return;
   if (state.kind === "stopped" || state.controlState === "taking-over") {
     void Promise.all([
@@ -1410,9 +1467,12 @@ function createWindow(): void {
     };
   };
   const browserAgentControl: BrowserAgentControl = new BrowserAgentControl({
+    onCursorEvent: (event) => agentCursorOverlays.get(window.id)?.show(event),
     getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
     getTargetUrl: (browserId) =>
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
+    isTargetVisible: (browserId) =>
+      referenceBrowser.ownedControlTargetVisible(window as ReferenceBrowserWindow, browserId),
     getOwnerToken: browserOwnerToken,
     userDataDirectory: app.getPath("userData"),
     permissionService: permissions,
@@ -1440,6 +1500,9 @@ function createWindow(): void {
     },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
+    onPackTabNavigated: (ownerId, tabId) => {
+      void packDownloadSources.onTabNavigated(ownerId, tabId).catch(() => undefined);
+    },
     openTarget: async (
       address,
       expectedOwner,
@@ -1594,7 +1657,8 @@ function createWindow(): void {
       }
       const opened = await openOwnedTab();
       if (opened.kind === "cleanup-pending") {
-        throw new Error("The browser tab could not open. Try again.");
+        throw new Error("Earlier browser tabs are still closing, so a new tab could not open. " +
+          "Use browser_navigate on an open tab, or wait a few seconds and try once more.");
       }
       return completeAgentBrowserTargetOpen(address, isCurrent, {
         navigate: (value) =>
@@ -1661,7 +1725,13 @@ function createWindow(): void {
       await referenceBrowser.close(window as ReferenceBrowserWindow, browserId);
     },
     onStateChanged: (state) => {
+      if (!state.sharing || !state.browserId) agentCursorOverlays.get(window.id)?.hide();
+      else agentCursorOverlays.get(window.id)?.sync(state.browserId);
       if (browserWasShared && !state.sharing) {
+        const owner = packOwners.getBrowserBinding(window as ReferenceBrowserWindow);
+        if (owner?.kind === "pack-workspace") {
+          void packDownloadSources.onShareChanged(owner.workspaceId).catch(() => undefined);
+        }
         void copilot.abortBrowserToolRequest().catch((error: unknown) =>
           console.error("Browser agent request cleanup failed:", error)
         );
@@ -1673,6 +1743,29 @@ function createWindow(): void {
     }
   });
   browserAgentControls.set(window.id, browserAgentControl);
+  const cursorOverlay = new AgentCursorOverlay(window, {
+    createWindow: () => new BrowserWindow({
+      parent: window,
+      transparent: true,
+      frame: false,
+      show: false,
+      movable: false,
+      resizable: false,
+      focusable: false,
+      skipTaskbar: true,
+      hasShadow: false,
+      webPreferences: {
+        sandbox: true,
+        nodeIntegration: false,
+        contextIsolation: true,
+      },
+    }),
+    getBounds: (browserId) => referenceBrowser.agentCursorViewBounds(
+      window as ReferenceBrowserWindow,
+      browserId,
+    ),
+  });
+  agentCursorOverlays.set(window.id, cursorOverlay);
   if (projectStore.hasOpenProject()) {
     projectReferenceOwners.associate(window as ReferenceBrowserWindow, projectStore.getOpenProjectContext());
   } else {
@@ -1735,6 +1828,8 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    agentCursorOverlays.get(window.id)?.dispose();
+    agentCursorOverlays.delete(window.id);
     void packPreviewHost.close("closed").catch((error: unknown) =>
       console.error("Pack preview cleanup after window close failed:", error)
     );
@@ -2459,7 +2554,12 @@ if (hasSingleInstanceLock) {
     mainWindow.show();
     mainWindow.focus();
   });
-  app.whenReady().then(createWindow);
+  app.whenReady().then(async () => {
+    await packDownloadSources.cleanupAtStartup().catch((error: unknown) => {
+      console.error("Download scratch startup cleanup failed:", error);
+    });
+    createWindow();
+  });
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();

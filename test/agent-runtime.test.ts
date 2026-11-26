@@ -149,9 +149,12 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_download_icons",
       "pack_capture_evidence",
       "browser_click",
+      "browser_hover",
       "browser_type",
+      "browser_select",
       "browser_press",
       "browser_scroll",
+      "browser_scroll_to_element",
       "browser_navigate",
       "canvas_list_capabilities",
       "canvas_get_state",
@@ -161,6 +164,9 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_workspace_write",
       "pack_build",
       "pack_workspace_run",
+      "pack_fetch_source_file",
+      "pack_list_archive_entries",
+      "pack_import_source_icons",
     ].map(fakeTool);
 
     const demoSingle = assembleAgentTaskRuntime("demo-story-single", {
@@ -178,9 +184,12 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "browser_close_tab",
       "browser_snapshot",
       "browser_click",
+      "browser_hover",
       "browser_type",
+      "browser_select",
       "browser_press",
       "browser_scroll",
+      "browser_scroll_to_element",
       "browser_navigate",
       "canvas_list_capabilities",
       "canvas_get_state",
@@ -206,13 +215,16 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-shared-browser",
     ]);
-    assert.equal(packIcons.tools.length, 25);
-    assert.deepEqual(packIcons.tools.map((tool) => tool.name).slice(-5), [
+    assert.equal(packIcons.tools.length, 31);
+    assert.deepEqual(packIcons.tools.map((tool) => tool.name).slice(-8), [
       "pack_workspace_list",
       "pack_workspace_read",
       "pack_workspace_write",
       "pack_build",
       "pack_workspace_run",
+      "pack_fetch_source_file",
+      "pack_list_archive_entries",
+      "pack_import_source_icons",
     ]);
     const iconSkill = await readFile(
       path.join(runtimeDir, "skills", "pack-icon-target", "SKILL.md"),
@@ -270,6 +282,20 @@ test("ignores profile front matter configuration and scopes tools and skills per
       );
     }
     assert.ok(packComponents.tools.some((tool) => tool.name === "pack_capture_evidence"));
+    assert.equal(packComponents.tools.some((tool) => tool.name === "pack_fetch_source_file"), false);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "pack_list_archive_entries"), false);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "pack_import_source_icons"), false);
+    const packIntake = assembleAgentTaskRuntime("pack-intake", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: allBrowserTools,
+    });
+    assert.equal(packIntake.tools.some((tool) => tool.name === "pack_fetch_source_file"), false);
+    assert.equal(packIntake.tools.some((tool) => tool.name === "pack_list_archive_entries"), false);
+    assert.equal(packIntake.tools.some((tool) => tool.name === "pack_import_source_icons"), false);
+    assert.doesNotMatch(iconSkill, /google|github/iu);
+    assert.match(iconSkill, /offers the requested icons as a download/u);
+    assert.match(iconSkill, /not page chrome/u);
+    assert.match(iconSkill, /only one variant, say so in chat/u);
   } finally {
     await dir.cleanup();
   }

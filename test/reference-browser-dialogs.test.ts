@@ -135,7 +135,12 @@ test("browser-origin approval dialog has no automatic close timer", async () => 
 test("the author can stop sharing while the browser is loading", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declarations = ["browserIconButton", "appendBrowserAgentControls"].map(name => {
+  const declarations = [
+    "activeCanvasTurnId",
+    "browserAgentIsDriving",
+    "browserIconButton",
+    "appendBrowserAgentControls",
+  ].map(name => {
     const declaration = file.statements.find(item =>
       ts.isFunctionDeclaration(item) && item.name?.text === name);
     assert.ok(declaration, `Missing ${name}.`);
@@ -154,6 +159,14 @@ test("the author can stop sharing while the browser is loading", async () => {
       m1dBrowserAgentState: { sharing: true, browserId: "browser" },
       m1dBrowserOperationPending: false,
       packScreen: false,
+      packOwner: null,
+      packIntakeState: null,
+      packChatRequestId: "request",
+      packIntakeRequestId: null,
+      chatRequestActive: false,
+      activeChatMessageId: "",
+      packChatToolStatus: null,
+      packChatToolTaskId: null,
       document: { createElement: () => ({ append() {}, setAttribute() {}, addEventListener() {} }) },
       button: (text: string, onClick: () => void, options?: { disabled?: boolean; ariaLabel?: string }) => {
         const attributes = new Map<string, string>();

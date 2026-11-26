@@ -11,6 +11,15 @@ export interface BrowserFit extends BrowserRect {
 
 export const browserViewportGutter = 20;
 
+// The status row overlays the top of the viewport. The page box always stays below it,
+// so a notice that appears or disappears during a page load does not move the box.
+export const browserStatusRowHeight = 32;
+
+export function browserPageArea(viewport: BrowserRect): BrowserRect {
+  const top = Math.min(Math.max(0, viewport.height), browserStatusRowHeight);
+  return { x: viewport.x, y: viewport.y + top, width: viewport.width, height: viewport.height - top };
+}
+
 export function visibleBrowserBounds(viewport: BrowserRect | null, clip: BrowserRect | null): BrowserRect {
   if (!viewport || !clip) return { x: 0, y: 0, width: 0, height: 0 };
   const x = Math.max(viewport.x, clip.x, 0);
@@ -70,8 +79,13 @@ export function fitBrowserViewport(
   }
   const width = viewport.width * scale;
   const height = viewport.height * scale;
+  const widthLimited = availableWidth / viewport.width <= availableHeight / viewport.height &&
+    availableWidth / viewport.width < 1;
+  const x = widthLimited
+    ? Math.min(browserViewportGutter, Math.max(0, bounds.width - width))
+    : (bounds.width - width) / 2;
   return {
-    x: bounds.x + (bounds.width - width) / 2,
+    x: bounds.x + x,
     y: bounds.y + (bounds.height - height) / 2,
     width,
     height,
