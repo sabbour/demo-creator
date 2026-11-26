@@ -2706,11 +2706,13 @@ test("failed Pack Chat message shows warning and retries its saved text", () => 
   render(0, true);
   const failed = chatHistory.children[0]!;
   assert.match(failed.className, /chat-message-failed/u);
-  assert.match(failed.textContent, /Failed/u);
-  assert.ok(failed.find("Retry"));
-  failed.find("Retry")?.action?.();
+  assert.doesNotMatch(failed.textContent, /Failed/u, "the user message does not repeat the failure");
+  assert.equal(failed.find("Retry"), undefined);
+  const reply = chatHistory.children[1]!;
+  assert.match(reply.textContent, /Copilot runtime could not complete.*Failed/su);
+  assert.ok(reply.find("Retry"));
+  reply.find("Retry")?.action?.();
   assert.deepEqual(retried, [["Retry this exact request", true]]);
-  assert.match(chatHistory.textContent, /Copilot runtime could not complete/u);
 });
 
 test("Save and return flushes intake text before the debounce timer", async () => {

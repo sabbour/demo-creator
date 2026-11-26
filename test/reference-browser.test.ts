@@ -1184,6 +1184,28 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
 });
 
+test("Pack browser that opened empty stays open while its source site loads", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  // Like the native host, report no page revision because the empty page started no tracker.
+  h.host.collectorSupported = true;
+  h.host.pageRevision = () => { throw new Error("The native page revision is unavailable."); };
+  const navigated = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(navigated.kind, "ready");
+  h.host.navigationPending = true;
+  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).kind, "ready");
+  h.host.navigationPending = false;
+  const loaded = await h.controller.stateV3(h.window, opened.browserId);
+  assert.equal(loaded.kind, "ready");
+  assert.equal(loaded.address, "https://author.example.test/");
+});
+
 test("Pack browser can hand control to the agent and remains navigable", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {
@@ -5864,4 +5886,41 @@ test("page source accepts a local HTTP server and rejects credentials and other 
   });
   assert.throws(() => safePageSource("http://user:pass@localhost:3000/"), /without credentials/);
   assert.throws(() => safePageSource("file:///C:/page.html"), /HTTP or HTTPS/);
+});
+
+test("agent tab handoff waits while the author views another canvas tab, then completes on screen", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0,
+  });
+  const handoff = h.controller.returnControlForAgent(h.window, opened.browserId, 2_000);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 3, overlayEpoch: 0,
+  });
+  await handoff;
+  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "app");
+});
+
+test("agent tab handoff that never comes on screen tells the agent the next step", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await assert.rejects(
+    h.controller.waitForAgentHandoff(h.window, opened.browserId, 40),
+    /the Browser tab is not on screen\. Do not call browser_open_tab again\. Ask the author to select the Browser tab/u,
+  );
 });

@@ -87,8 +87,9 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     baseSkills: ["pack-canvas-protocol", "pack-icon-target", "pack-website-target"],
     browserSkill: "pack-shared-browser",
     allowedBrowserTools: packIconBrowserTools,
-    laterToolsNote: "After you return your final answer with the minimum scope, the host opens the Pack " +
-      "workspace and continues there. The workspace has `pack_build`. An icon workspace also has " +
+    laterToolsNote: "When `set-scope` saves a complete icon scope before any icon inventory discovery, or after you " +
+      "return your final answer, the host " +
+      "opens the Pack workspace and continues there. The workspace has `pack_build`. An icon workspace also has " +
       "`pack_fetch_source_file`, `pack_list_archive_entries`, and `pack_import_source_icons` for download files.",
   },
   "pack-components-chat": {
@@ -347,6 +348,8 @@ export function assembleAgentTaskRuntime(
     browserTools?: readonly Tool[];
     /** Ends the request with a message for the author when a Pack tool call repeats without progress. */
     onToolLoopStop?: (message: string) => void;
+    /** Receives each failed Pack tool call. */
+    onToolFailure?: (failure: { toolName: string; label: string; reason: string }) => void;
   },
 ): AssembledAgentTaskRuntime {
   const definition = AGENT_TASK_DEFINITIONS[taskName];
@@ -400,7 +403,10 @@ export function assembleAgentTaskRuntime(
     skillNames,
     skillDirectories,
     tools: definition.agent === "pack"
-      ? guardAgentToolLoops(authorizedTools, options.onToolLoopStop ? { onLoopStop: options.onToolLoopStop } : {})
+      ? guardAgentToolLoops(authorizedTools, {
+          ...(options.onToolLoopStop ? { onLoopStop: options.onToolLoopStop } : {}),
+          ...(options.onToolFailure ? { onToolFailure: options.onToolFailure } : {}),
+        })
       : authorizedTools,
   };
 }

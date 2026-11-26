@@ -55,7 +55,7 @@ export const packSendDisclosureSchemaV1 = z.strictObject({
   briefHash: packHashSchema,
   modelId: packIdSchema,
   selectedEvidenceIds: z.array(packIdSchema).max(128),
-  instructions: z.string().min(1).max(4096),
+  instructions: z.string().min(1).max(8192),
   responseSchema: z.record(z.string(), z.unknown()),
   prompt: z.string().max(8 * 1024 * 1024),
   evidence: z.array(packEvidenceDisclosureSchemaV1).max(128),

@@ -17,6 +17,7 @@ import {
   createPackChatActivityState,
   finalizePackChatActivity,
   packChatActivityEventSchema,
+  packChatToolFailureReason,
   sanitizePackChatActivityText,
   summarizePackChatActivity,
   trustedPackChatToolLabel,
@@ -401,7 +402,7 @@ test("default SDK client maps tool/intent events safely and never subscribes to 
       data: {
         toolCallId: "t1",
         success: false,
-        error: { message: "SECRET_ERROR_STRING" },
+        error: { message: "The browser action failed: The tab limit is reached. token=SECRET_TOKEN" },
         result: { content: "SECRET_RESULT" },
       },
     });
@@ -437,7 +438,7 @@ test("default SDK client maps tool/intent events safely and never subscribes to 
     { type: "tool-start", toolCallId: "t1", label: "Inspecting shared page" },
     { type: "tool-start", toolCallId: "t-unknown", label: "Running tool" },
     { type: "tool-progress", toolCallId: "t1", completed: 2, total: 5 },
-    { type: "tool-complete", toolCallId: "t1", success: false },
+    { type: "tool-complete", toolCallId: "t1", success: false, reason: "The tab limit is reached. token=[redacted]" },
     { type: "skill-invoked", skillName: "pack-canvas-protocol" },
   ]);
 
@@ -499,3 +500,27 @@ test("Pack Chat tool status ignores stale workspace and task updates", () => {
 });
 
 test.after(() => mock.restoreAll());
+
+test("a failed host tool shows its short reason as secondary text and on hover", () => {
+  const reason = packChatToolFailureReason(
+    "browser_open_tab",
+    "The browser action failed: The browser did not become visible and ready for agent control.",
+  );
+  assert.equal(reason, "The browser did not become visible and ready for agent control.");
+  assert.equal(packChatToolFailureReason("pack_import_source_icons",
+    JSON.stringify({ ok: false, error: { code: "BUSY", message: "Wait for the current download to finish." } })),
+  "Wait for the current download to finish.");
+  assert.equal(packChatToolFailureReason("unknown_tool", "secret detail"), undefined);
+
+  let state = createPackChatActivityState("req-reason", intakeScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, {
+    type: "tool-start", toolCallId: "call-open", label: "Opening target tab",
+  }, { requestId: "req-reason" }));
+  state = applyPackChatActivityEvent(state, makeEvent(2, {
+    type: "tool-complete", toolCallId: "call-open", success: false, reason: reason!,
+  }, { requestId: "req-reason" }));
+  assert.equal(state.tools[0]?.failureReason, reason);
+  const markup = renderToStaticMarkup(React.createElement(PackChatActivity, { state }));
+  assert.match(markup, /title="The browser did not become visible and ready for agent control\."/u);
+  assert.match(markup, /class="pack-chat-activity-tool-reason">The browser did not become visible/u);
+});

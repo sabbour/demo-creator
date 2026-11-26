@@ -1609,6 +1609,30 @@ test("failed icon thumbnails show a Fluent image-off placeholder", async (t) => 
     .find((element) => element.className === "pack-icon-art")?.hidden, true);
 });
 
+test("every mounted icon tile loads its thumbnail even when the scroll host clips it", async (t) => {
+  const snapshot = makeIconSnapshot("icon-thumbnail-preload");
+  addIconAssets(snapshot, 3);
+  // Chromium reports no intersection for mounted rows that the scroll host clips.
+  rendererContext.IntersectionObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  t.after(() => { delete rendererContext.IntersectionObserver; });
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    previewPackIcon: async (request) => ({ handleId: request.assetId }) as never,
+    readPackIconPreview: async () => ({ mime: "image/png", bytes: new Uint8Array([1]) }),
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const images = mounted.root.descendants().filter((element) => element.className === "pack-icon-art");
+  assert.equal(images.length, 3);
+  assert.ok(images.every((image) =>
+    String((image as unknown as { src?: string }).src).startsWith("data:image/png;base64,")));
+});
+
 test("icon contact sheet uses a full-pane 112px track grid at 1100px", async () => {
   const css = await readFile(path.join(process.cwd(), "src", "renderer", "pack-creator.css"), "utf8");
   const appCss = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");

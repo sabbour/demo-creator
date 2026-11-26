@@ -61,6 +61,10 @@ import {
   type ChatTaskBinding,
 } from "../shared/chat-stream.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
+import { agentStopMessage, isAgentStopCause } from "../shared/agent-stop-reasons.js";
+import { isToolLoopStopError } from "./agent-tool-loop-guard.js";
+
+const packScopeHandoffMessage = "Scope saved. The Pack stage continues with download tools.";
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
@@ -226,6 +230,10 @@ interface ActivePackIntakeRequest extends PendingPackIntakeReview {
   };
   autoPromotion?: boolean;
   selfCommitDepth?: number;
+  /** Set when an icon scope became complete; Main ends setup and continues in the Pack stage. */
+  scopeHandoff?: boolean;
+  /** Set when the setup agent called `pack_download_icons`; setup then finishes the download itself. */
+  downloadCalled?: boolean;
 }
 
 interface PendingPackIntakeWorkspace {
@@ -908,7 +916,7 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackIntakeRequests.get(window);
     if (active) {
-      active.controller.abort();
+      active.controller.abort("setup-edited");
       if (active.completion) await active.completion;
       state = this.requirePackIntake(window, request.intakeId);
       if (JSON.stringify(normalizedScope) === JSON.stringify(state.scope)) {
@@ -942,7 +950,7 @@ export class PackCreatorWorkspaceService {
     this.assertPackIntakeEditable(window);
     const state = this.requirePackIntake(window, intakeId);
     if (draft === state.draft) return structuredClone(state);
-    this.activePackIntakeRequests.get(window)?.controller.abort();
+    this.activePackIntakeRequests.get(window)?.controller.abort("setup-edited");
     const updated = packIntakeStateSchemaV1.parse({
       ...state,
       revision: state.revision + 1,
@@ -982,10 +990,12 @@ export class PackCreatorWorkspaceService {
         ]).join("\n");
     const discoveredInventory = await this.options.getDiscoveredInventory?.(
       window, undefined, `intake:${state.intakeId}`);
+    const previousAttempt = previousFailedAttempt(state.messages);
     const prompt = JSON.stringify({
       kind: state.kind,
       conversation: state.messages.filter((message) => message.status === "complete").slice(-40)
         .map(({ role, text }) => ({ role, text })),
+      ...(previousAttempt ? { previousAttempt } : {}),
       currentScope: state.scope,
       discoveredInventory,
       message: request.message,
@@ -1073,7 +1083,7 @@ export class PackCreatorWorkspaceService {
         active.review.reviewId !== request.requestId) {
       throw new Error("The Pack Chat request changed before it could stop.");
     }
-    active.controller.abort();
+    active.controller.abort("user");
     return active.completion ? active.completion : this.requirePackIntake(window, request.intakeId);
   }
 
@@ -1367,57 +1377,7 @@ export class PackCreatorWorkspaceService {
           this.options.model.generateIconPackChatResponse)
         : Boolean(this.options.model.generatePackChatResponse);
       if (active.requestedDownload) {
-        active.autoPromotion = true;
-        this.autoPromotingPackIntakes.add(window);
-        try {
-          const workspaceSnapshot = await this.createPackWorkspaceFromIntake(window, {
-            intakeId: updated.intakeId,
-            revision: updated.revision,
-          });
-          if (!("assets" in workspaceSnapshot)) {
-            throw new Error("The icon Pack workspace is unavailable.");
-          }
-          const icons = this.options.getIconCollections?.();
-          if (!icons) throw new Error("The icon Pack workspace is unavailable.");
-          await this.withActivePackToolWrite(window, async () => {
-            const inventory = active.requestedDownload!.inventory;
-            const built = await this.acquireAndBuildIconPack(window, icons, workspaceSnapshot, {
-              sourceLabel: active.requestedDownload!.change.sourceLabel,
-              pageUrl: inventory.pageUrl,
-              inventoryHash: inventory.inventoryHash,
-              expectedCount: inventory.totalCount,
-              inventory,
-            }, active.controller.signal);
-            const previewAsset = built.assets.find((asset) =>
-              asset.selected && asset.safety.status === "passing");
-            if (!previewAsset || !built.candidate) {
-              throw new Error("The icon Pack preview is unavailable.");
-            }
-            const binding = iconWorkspaceBinding(built);
-            const preview = await icons.preview(window, {
-              binding,
-              assetId: previewAsset.assetId,
-              variant: "packaged",
-            });
-            icons.readPreview(window, { binding, handleId: preview.handleId });
-            await this.mutatePackChat(window, built.workspaceId, (state) => ({
-              ...state,
-              messages: state.messages.map((message) =>
-                message.requestId === review.reviewId &&
-                  message.role === "assistant" && message.status === "sending"
-                  ? {
-                      ...message,
-                      text: `Downloaded and built ${built.assets.length.toLocaleString()} icons. They are on the Editor canvas.`,
-                      status: "complete" as const,
-                    }
-                  : message,
-              ).slice(-200),
-            }));
-          });
-        } finally {
-          active.autoPromotion = false;
-          this.autoPromotingPackIntakes.delete(window);
-        }
+        await this.runRequestedIntakeDownload(window, active, updated);
       } else if (this.packIntakeReadyForWorkspace(updated) &&
           canContinueWorkspace && !a2uiSurface) {
         active.autoPromotion = true;
@@ -1432,6 +1392,13 @@ export class PackCreatorWorkspaceService {
       activity.emitTerminal("complete", updated.messages.at(-1)?.text);
       return structuredClone(updated);
     } catch (error) {
+      const handoffState = this.packIntakes.get(window);
+      const handoffReason = active.controller.signal.aborted ? active.controller.signal.reason : null;
+      if (!promotedIntake && handoffState?.intakeId === review.intakeId &&
+          (handoffReason === "scope-complete" || (!handoffReason && isToolLoopStopError(error))) &&
+          this.intakeScopeReadyForHandoff(handoffState)) {
+        return await this.handOffIntakeToPackStage(window, active, messageId, handoffState, activity);
+      }
       const stopped = active.controller.signal.aborted;
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       const current = this.packIntakes.get(window);
@@ -1475,7 +1442,9 @@ export class PackCreatorWorkspaceService {
         }
         throw error;
       }
-      const message = stopped ? "Pack Chat request stopped."
+      const message = stopped
+        ? agentStopMessage(isAgentStopCause(active.controller.signal.reason)
+          ? active.controller.signal.reason : "user")
         : error instanceof Error ? error.message : "Pack Chat request failed.";
       const updated = packIntakeStateSchemaV1.parse({
         ...current,
@@ -1556,6 +1525,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     state: PackIntakeStateV1,
     active: ActivePackIntakeRequest,
+    forceContinue = false,
   ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2> {
     const snapshot = await this.createPackWorkspaceFromIntake(window, {
       intakeId: state.intakeId,
@@ -1570,11 +1540,13 @@ export class PackCreatorWorkspaceService {
       // A cached inventory is not a download request. The agent calls
       // pack_download_icons when it accepts the inventory; when it does not,
       // its reply already explains why, so the host must not download anyway.
-      if (!inventory && state.scope.references.length) {
+      // A scope handoff ends setup before the agent replies, so the Pack stage always continues.
+      if ((!inventory || forceContinue) && state.scope.references.length) {
         await this.continuePromotedPackChat(
           window, binding, active.review.modelId,
           "Get the full icon library from the source and build the Pack. If the source offers the icons " +
-            "as download files, such as a ZIP archive, use those files.",
+            "as download files, such as a ZIP archive, use those files." +
+            (inventory ? " A discovered inventory exists; check it with pack_inventory_status." : ""),
           active.controller.signal);
       }
     } else {
@@ -1613,6 +1585,133 @@ export class PackCreatorWorkspaceService {
     return current.kind === "icons"
       ? current.service.currentSnapshot(window)!
       : current.workspace.service.currentSnapshot();
+  }
+
+  /** Promotes the intake and downloads and builds the inventory that the setup agent queued. */
+  private async runRequestedIntakeDownload(
+    window: ReferenceBrowserWindow,
+    active: ActivePackIntakeRequest,
+    updated: PackIntakeStateV1,
+  ): Promise<void> {
+    const requested = active.requestedDownload;
+    if (!requested) throw new Error("No icon download is queued.");
+    const review = active.review;
+    active.autoPromotion = true;
+    this.autoPromotingPackIntakes.add(window);
+    try {
+      const workspaceSnapshot = await this.createPackWorkspaceFromIntake(window, {
+        intakeId: updated.intakeId,
+        revision: updated.revision,
+      });
+      if (!("assets" in workspaceSnapshot)) {
+        throw new Error("The icon Pack workspace is unavailable.");
+      }
+      const icons = this.options.getIconCollections?.();
+      if (!icons) throw new Error("The icon Pack workspace is unavailable.");
+      await this.withActivePackToolWrite(window, async () => {
+        const inventory = requested.inventory;
+        const built = await this.acquireAndBuildIconPack(window, icons, workspaceSnapshot, {
+          sourceLabel: requested.change.sourceLabel,
+          pageUrl: inventory.pageUrl,
+          inventoryHash: inventory.inventoryHash,
+          expectedCount: inventory.totalCount,
+          inventory,
+        }, active.controller.signal);
+        const previewAsset = built.assets.find((asset) =>
+          asset.selected && asset.safety.status === "passing");
+        if (!previewAsset || !built.candidate) {
+          throw new Error("The icon Pack preview is unavailable.");
+        }
+        const binding = iconWorkspaceBinding(built);
+        const preview = await icons.preview(window, {
+          binding,
+          assetId: previewAsset.assetId,
+          variant: "packaged",
+        });
+        icons.readPreview(window, { binding, handleId: preview.handleId });
+        await this.mutatePackChat(window, built.workspaceId, (state) => ({
+          ...state,
+          messages: state.messages.map((message) =>
+            message.requestId === review.reviewId &&
+              message.role === "assistant" && message.status === "sending"
+              ? {
+                  ...message,
+                  text: `Downloaded and built ${built.assets.length.toLocaleString()} icons. They are on the Editor canvas.`,
+                  status: "complete" as const,
+                }
+              : message,
+          ).slice(-200),
+        }));
+      });
+    } finally {
+      active.autoPromotion = false;
+      this.autoPromotingPackIntakes.delete(window);
+    }
+  }
+
+  /** Completes setup without an agent reply and continues in the Pack stage, which has the download tools. */
+  private async handOffIntakeToPackStage(
+    window: ReferenceBrowserWindow,
+    active: ActivePackIntakeRequest,
+    messageId: string,
+    current: PackIntakeStateV1,
+    activity: { emitTerminal(type: "complete" | "error" | "stopped", message?: string): void },
+  ): Promise<PackIntakeStateV1> {
+    const queuedDownload = Boolean(active.requestedDownload);
+    const handoffText = queuedDownload
+      ? "Scope saved. Downloading the discovered icons and building the Pack."
+      : packScopeHandoffMessage;
+    const updated = packIntakeStateSchemaV1.parse({
+      ...current,
+      revision: current.revision + 1,
+      draft: active.preserveDraft ? current.draft : "",
+      messages: [
+        ...current.messages.map((message) => message.messageId === messageId
+          ? { ...message, status: "complete" as const }
+          : message),
+        {
+          messageId: `message-${randomUUID()}`,
+          requestId: active.review.reviewId,
+          role: "assistant" as const,
+          text: handoffText,
+          status: queuedDownload ? "sending" as const : "complete" as const,
+          createdAt: new Date().toISOString(),
+        },
+      ].slice(-200),
+    });
+    this.setPackIntake(window, updated);
+    active.controller = new AbortController();
+    active.autoPromotion = true;
+    this.autoPromotingPackIntakes.add(window);
+    try {
+      if (queuedDownload) {
+        await this.runRequestedIntakeDownload(window, active, updated);
+      } else {
+        await this.promoteAndContinuePackIntake(window, updated, active, true);
+      }
+      activity.emitTerminal("complete", handoffText);
+    } catch (error) {
+      const stopped = active.controller.signal.aborted;
+      activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
+      const workspace = this.currentPackChatWorkspace(window);
+      const snapshot = workspace?.kind === "icons" ? workspace.service.currentSnapshot(window) : null;
+      if (!snapshot) throw error;
+      await this.mutatePackChat(window, snapshot.workspaceId, (state) => ({
+        ...state,
+        messages: [...state.messages, {
+          messageId: `message-${randomUUID()}`,
+          requestId: active.review.reviewId,
+          role: "assistant" as const,
+          text: stopped ? agentStopMessage("user") : copilotErrorMessage(error),
+          status: stopped ? "stopped" as const : "failed" as const,
+          createdAt: new Date().toISOString(),
+        }].slice(-200),
+      }));
+    } finally {
+      active.autoPromotion = false;
+      this.autoPromotingPackIntakes.delete(window);
+    }
+    return structuredClone(updated);
   }
 
   private async continuePromotedPackChat(
@@ -2594,6 +2693,11 @@ export class PackCreatorWorkspaceService {
         async (raw, signal) => {
           if (signal?.aborted) throw new Error("The Pack request stopped.");
           const input = z.strictObject({ inventoryHash: z.string().optional() }).parse(raw);
+          const activeChat = this.activePackChatRequests.get(window);
+          // Pack Chat that continues from setup runs while the setup request is still registered.
+          // The Pack stage runs its own download, so only a setup turn without Pack Chat queues one.
+          const activeIntake = activeChat ? undefined : this.activePackIntakeRequests.get(window);
+          if (activeIntake) activeIntake.downloadCalled = true;
           const owner = this.options.browserOwners.getBrowserBinding(window);
           const scopeKey = owner?.packScopeKey ??
             (owner?.kind === "pack-intake"
@@ -2604,8 +2708,6 @@ export class PackCreatorWorkspaceService {
           const inventory = await this.options.getDiscoveredInventory?.(
             window, input.inventoryHash, scopeKey);
           if (!inventory) throw new Error("No discovered icon inventory is available.");
-          const activeIntake = this.activePackIntakeRequests.get(window);
-          const activeChat = this.activePackChatRequests.get(window);
           if (!this.isPackOriginApproved(window, inventory.pageUrl, scopeKey)) {
             if (!this.options.ensureOriginApprovedForPack) {
               throw new Error("Allow this site for the Pack before downloading icons.");
@@ -2695,7 +2797,8 @@ export class PackCreatorWorkspaceService {
       return {
         ...tool,
         handler: async (args, invocation) => {
-          if (this.activePackIntakeRequests.get(window)?.requestedDownload) {
+          if (!this.activePackChatRequests.get(window) &&
+              this.activePackIntakeRequests.get(window)?.requestedDownload) {
             return {
               textResultForLlm: queuedIconDownloadToolError,
               resultType: "failure" as const,
@@ -2998,7 +3101,12 @@ export class PackCreatorWorkspaceService {
         }).strict().parse(request.input);
         const { kind, ...scope } = parsed;
         await this.updatePackIntakeScopeForAgent(window, intake.intakeId, scope, kind);
-        return JSON.stringify({ status: "applied", state: await read() });
+        const handoff = await this.scheduleIntakeScopeHandoff(window);
+        return JSON.stringify({
+          status: "applied",
+          state: await read(),
+          ...(handoff ? { next: packScopeHandoffMessage } : {}),
+        });
       }
       const workspace = this.currentPackChatWorkspace(window);
       if (!workspace) throw new Error("The Pack Canvas is unavailable.");
@@ -3140,6 +3248,35 @@ export class PackCreatorWorkspaceService {
       active.review.revision = updated.revision;
       active.canvasToolUpdated = true;
     }
+  }
+
+  /**
+   * Ends the setup turn once an icon scope is complete, so the Pack stage with download tools continues.
+   * A setup turn that already discovered an icon inventory, or called `pack_download_icons`, has every
+   * tool it needs to finish, so main lets it finish.
+   */
+  private async scheduleIntakeScopeHandoff(window: ReferenceBrowserWindow): Promise<boolean> {
+    const active = this.activePackIntakeRequests.get(window);
+    const state = this.packIntakes.get(window);
+    if (!active || active.requestedDownload || active.downloadCalled || active.scopeHandoff || !state ||
+        !this.intakeScopeReadyForHandoff(state)) return false;
+    const inventory = await this.options.getDiscoveredInventory?.(
+      window, undefined, `intake:${state.intakeId}`);
+    if (inventory || active.requestedDownload || active.downloadCalled || active.scopeHandoff) return false;
+    active.scopeHandoff = true;
+    setImmediate(() => {
+      if (this.activePackIntakeRequests.get(window) === active && !active.autoPromotion &&
+          !active.requestedDownload && !active.downloadCalled && !active.controller.signal.aborted) {
+        active.controller.abort("scope-complete");
+      }
+    });
+    return true;
+  }
+
+  private intakeScopeReadyForHandoff(state: PackIntakeStateV1): boolean {
+    return state.kind === "icons" && state.scope.references.length > 0 &&
+      this.packIntakeReadyForWorkspace(state) &&
+      Boolean(this.options.getIconCollections?.() && this.options.model.generateIconPackChatResponse);
   }
 
   private refreshActivePackChatBinding(
@@ -3893,6 +4030,7 @@ export class PackCreatorWorkspaceService {
         canvasChanges: canvasChanges.map(({ summary, change }) => ({ summary, change })),
         history: state.messages.filter((message) => message.status === "complete").slice(-40)
           .map(({ role, text }) => ({ role, text })),
+        ...(previousFailedAttempt(state.messages) ? { previousAttempt: previousFailedAttempt(state.messages) } : {}),
         message: request.message,
       });
     } else {
@@ -6362,4 +6500,13 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack workspace load was cancelled.");
     }
   }
+}
+
+/** Gives a retried request the reason that the previous attempt failed or stopped, so the agent changes approach. */
+function previousFailedAttempt(
+  messages: readonly { role: string; text: string; status: string }[],
+): { outcome: "failed" | "stopped"; reason: string } | null {
+  const last = messages.at(-1);
+  if (!last || last.role !== "assistant" || (last.status !== "failed" && last.status !== "stopped")) return null;
+  return { outcome: last.status, reason: last.text };
 }

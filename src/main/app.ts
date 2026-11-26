@@ -933,7 +933,7 @@ registerBrowserAgentIpc({
   requireTrustedWindow: requireTrustedAppWindow,
   getControl: getBrowserAgentControl,
   cancelChatWork: async (window) => {
-    if (mainWindow === window) await copilot.abortBrowserToolRequest();
+    if (mainWindow === window) await copilot.abortBrowserToolRequest("user");
   },
   prepareShare: (window, browserId) =>
     referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId),
@@ -951,7 +951,7 @@ referenceBrowser.onStateChangedV3((window, state) => {
   if (state.kind === "stopped" || state.controlState === "taking-over") {
     void Promise.all([
       control.stop(state.kind === "stopped" ? "The browser closed." : "The author took control."),
-      copilot.abortBrowserToolRequest()
+      copilot.abortBrowserToolRequest(state.kind === "stopped" ? "browser-closed" : "browser-taken-over")
     ]).catch((error: unknown) =>
       console.error("Browser agent cleanup after browser state change failed:", error)
     );
@@ -1732,7 +1732,7 @@ function createWindow(): void {
         if (owner?.kind === "pack-workspace") {
           void packDownloadSources.onShareChanged(owner.workspaceId).catch(() => undefined);
         }
-        void copilot.abortBrowserToolRequest().catch((error: unknown) =>
+        void copilot.abortBrowserToolRequest("browser-share-ended").catch((error: unknown) =>
           console.error("Browser agent request cleanup failed:", error)
         );
       }
@@ -1836,7 +1836,7 @@ function createWindow(): void {
     browserAgentControls.delete(window.id);
     void Promise.all([
       browserAgentControl.stop("The browser window closed."),
-      copilot.abortBrowserToolRequest()
+      copilot.abortBrowserToolRequest("window-closed")
     ]).catch((error: unknown) =>
       console.error("Browser agent cleanup after window close failed:", error)
     );

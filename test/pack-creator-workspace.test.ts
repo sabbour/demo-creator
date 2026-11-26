@@ -5919,3 +5919,260 @@ test("Pack intake and workspace accept 16,001 and 16,384 character replies when 
     }
   }
 });
+
+async function scopeHandoffHarness(
+  t: import("node:test").TestContext,
+  setupAgent: (
+    harness: ReturnType<typeof createHarness>,
+    signal: AbortSignal,
+  ) => Promise<unknown>,
+) {
+  const directory = await makeTestDirectory();
+  const library = new PackLibraryStore(directory.path);
+  const iconStore = new PackIconCollectionStore(directory.path);
+  let harness!: ReturnType<typeof createHarness>;
+  const iconService = new PackIconCollectionWorkspaceService({
+    store: iconStore,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserAssets: async () => { throw new Error("No browser assets in this test."); },
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
+  });
+  const packStagePrompts: string[] = [];
+  harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async (prompt) => {
+      packStagePrompts.push(prompt);
+      return { message: "Fetched the ZIP files and built the Pack.", changeSet: null, a2uiMessages: [] };
+    },
+    () => iconService,
+    async (_prompt, _modelId, signal) => setupAgent(harness, signal),
+    (workspaceId) => iconStore.workspaceDirectory(workspaceId),
+  );
+  t.after(async () => {
+    harness.destroy();
+    await directory.cleanup();
+  });
+  const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+  t.after(registerPackCreatorIpc({
+    ipcMain: {
+      handle: (channel, handler) => {
+        handlers.set(channel, handler as (event: unknown, ...args: unknown[]) => Promise<unknown>);
+      },
+      removeHandler: () => {},
+    },
+    workspaces: harness.service,
+    iconCollections: iconService,
+    requireTrustedWindow: () => harness.window as never,
+  }));
+  const invoke = async (channel: string, ...args: unknown[]) => handlers.get(channel)!("trusted", ...args);
+  const intakeId = `intake-${randomUUID()}`;
+  const state = await invoke(packCreatorIpcChannels.intakeStart, intakeId, "icons") as PackIntakeStateV1;
+  const review = await invoke(packCreatorIpcChannels.intakePrepare, {
+    intakeId,
+    revision: state.revision,
+    message: "Create an icon pack for the official Google Cloud Platform icons",
+    modelId: "model-live",
+  }) as { reviewId: string };
+  const send = invoke(packCreatorIpcChannels.intakeSend, { intakeId, reviewId: review.reviewId }) as
+    Promise<PackIntakeStateV1>;
+  return { harness, send, packStagePrompts };
+}
+
+const completeIconScope = {
+  kind: "icons",
+  productName: "Google Cloud Platform Icons",
+  surfaces: [],
+  references: ["https://cloud.google.com/icons"],
+  version: "1.0.0",
+  intendedContents: "Official Google Cloud product icons from the ZIP downloads.",
+};
+
+test("a complete icon scope hands off to the Pack stage even when the setup agent never returns", async (t) => {
+  const toolResults: string[] = [];
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
+    const invokeAction = h.service.canvasTools(h.window).find((tool) => tool.name === "canvas_invoke_action")!;
+    const revision = (await h.service.canvasTools(h.window)
+      .find((tool) => tool.name === "canvas_get_state")!.handler!({}, {} as never) as string);
+    toolResults.push(await invokeAction.handler!({
+      action: "set-scope",
+      expectedRevision: JSON.parse(revision).revision,
+      input: completeIconScope,
+    }, {} as never) as string);
+    // The setup agent keeps going and never returns a final answer.
+    await new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
+    });
+    return null;
+  });
+
+  const state = await send;
+  assert.equal(JSON.parse(toolResults[0]!).next, "Scope saved. The Pack stage continues with download tools.");
+  assert.equal(state.messages.at(-1)?.text, "Scope saved. The Pack stage continues with download tools.");
+  assert.equal(state.messages.at(-1)?.status, "complete");
+  assert.equal(packStagePrompts.length, 1);
+  assert.match(packStagePrompts[0]!, /download files, such as a ZIP archive/u);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
+});
+
+test("a loop-guard stop after a complete icon scope still continues to the Pack stage", async (t) => {
+  const { ToolLoopStopError } = await import("../src/main/agent-tool-loop-guard.js");
+  const { send, packStagePrompts } = await scopeHandoffHarness(t, async (h) => {
+    const live = h.service.canvasTools(h.window);
+    const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
+      .handler!({}, {} as never) as string).revision;
+    await live.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+      action: "set-scope", expectedRevision: revision, input: completeIconScope,
+    }, {} as never);
+    throw new ToolLoopStopError(
+      "The agent stopped because \"Listing target tabs\" returned the same result 5 times in a row.");
+  });
+  const state = await send;
+  assert.equal(state.messages.at(-1)?.text, "Scope saved. The Pack stage continues with download tools.");
+  assert.equal(packStagePrompts.length, 1);
+});
+
+async function inventoryDownloadHarness(
+  t: import("node:test").TestContext,
+  options: {
+    inventoryForKey: (scopeKey: string | undefined) => boolean;
+    setupAgent: (harness: ReturnType<typeof createHarness>) => Promise<unknown>;
+    packStage?: (harness: ReturnType<typeof createHarness>) => Promise<unknown>;
+  },
+) {
+  const directory = await makeTestDirectory();
+  const store = new PackIconCollectionStore(directory.path);
+  const library = new PackLibraryStore(directory.path);
+  const inventory = {
+    pageUrl: "https://icons.example.test/gallery",
+    inventoryHash: "b".repeat(64),
+    totalCount: 1,
+    uniqueContentCount: 1,
+    expectedTotal: 1,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-26T10:00:00.000Z",
+  };
+  let harness!: ReturnType<typeof createHarness>;
+  const iconService = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async () => [{
+      stableId: "icon-one",
+      name: "Icon One",
+      selector: "svg",
+      pageUrl: inventory.pageUrl,
+      sourceUrl: null,
+      mime: "image/svg+xml",
+      bytes: new TextEncoder().encode(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\"/></svg>"),
+    }],
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
+  });
+  const packStageCalls: unknown[] = [];
+  harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => {
+      packStageCalls.push(options.packStage ? await options.packStage(harness) : null);
+      return { message: "The Pack stage finished.", changeSet: null, a2uiMessages: [] };
+    },
+    () => iconService,
+    async () => options.setupAgent(harness),
+    (workspaceId) => store.workspaceDirectory(workspaceId),
+    undefined,
+    async (_window, _hash, scopeKey) => options.inventoryForKey(scopeKey) ? structuredClone(inventory) : null,
+    undefined,
+    { isOriginApprovedForPack: () => true, ensureOriginApprovedForPack: async () => {} },
+  );
+  t.after(async () => {
+    harness.destroy();
+    await directory.cleanup();
+  });
+  const intake = harness.service.startPackIntake(harness.window, `intake-${randomUUID()}`, "icons");
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    message: "Create an icon pack from https://icons.example.test/gallery",
+    modelId: "model-live",
+  });
+  const send = harness.service.sendPackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    reviewId: review.reviewId,
+  });
+  return { harness, iconService, inventory, send, packStageCalls };
+}
+
+const inventoryScope = {
+  kind: "icons",
+  productName: "Gallery Icons",
+  surfaces: [],
+  references: ["https://icons.example.test/gallery"],
+  version: "1.0.0",
+  intendedContents: "Every icon in the gallery.",
+};
+
+async function setScope(harness: ReturnType<typeof createHarness>): Promise<Record<string, unknown>> {
+  const tools = harness.service.canvasTools(harness.window);
+  const revision = JSON.parse(await tools.find((tool) => tool.name === "canvas_get_state")!
+    .handler!({}, {} as never) as string).revision;
+  return JSON.parse(await tools.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+    action: "set-scope", expectedRevision: revision, input: inventoryScope,
+  }, {} as never) as string);
+}
+
+async function downloadIcons(harness: ReturnType<typeof createHarness>, inventoryHash: string): Promise<unknown> {
+  return harness.service.acquisitionTools(harness.window)
+    .find((tool) => tool.name === "pack_download_icons")!
+    .handler!({ inventoryHash }, {
+      sessionId: "session", toolCallId: "download", toolName: "pack_download_icons", arguments: { inventoryHash },
+    });
+}
+
+test("a setup turn that already discovered an inventory keeps running after set-scope and downloads it", async (t) => {
+  let scopeResult: Record<string, unknown> | undefined;
+  const { harness, iconService, send, packStageCalls } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    setupAgent: async (h) => {
+      scopeResult = await setScope(h);
+      // The agent keeps working, for example a combined discovery, before it downloads.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await downloadIcons(h, "b".repeat(64));
+      return { message: "Downloading every gallery icon.", scope: { ...inventoryScope, surfaces: null }, a2uiMessages: [] };
+    },
+  });
+  await send;
+  assert.equal(scopeResult?.status, "applied");
+  assert.equal(scopeResult?.next, undefined, "set-scope must not end a setup turn that has an inventory");
+  assert.equal(packStageCalls.length, 0);
+  assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+});
+
+test("pack_download_icons in the Pack stage after a scope handoff downloads instead of queueing", async (t) => {
+  const { harness, iconService, send, packStageCalls } = await inventoryDownloadHarness(t, {
+    inventoryForKey: (scopeKey) => !scopeKey?.startsWith("intake:"),
+    setupAgent: async (h) => {
+      await setScope(h);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      throw new Error("The Copilot request was stopped.");
+    },
+    packStage: async (h) => downloadIcons(h, "b".repeat(64)),
+  });
+  await send;
+  assert.equal(packStageCalls.length, 1);
+  assert.equal(JSON.parse(packStageCalls[0] as string).status, "downloaded_and_built");
+  assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+});

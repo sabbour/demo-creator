@@ -11,7 +11,9 @@ import type {
 import {
   assembleAgentTaskRuntime,
   formatAgentDisclosure,
+  agentTaskAllowedTools,
   formatAgentTaskSendPrompt,
+  namedAgentTools,
   resolveAgentRuntimeDirectory
 } from "../src/main/agent-runtime.js";
 import { ChatService } from "../src/main/chat-service.js";
@@ -727,4 +729,38 @@ test("package.json copies agent-runtime outside app.asar and app.ts passes expli
   assert.match(appSource, /path\.join\(process\.resourcesPath, "agent-runtime"\)/);
   assert.match(appSource, /path\.join\(app\.getAppPath\(\), "resources", "agent-runtime"\)/);
   assert.match(appSource, /app\.isPackaged \? process\.resourcesPath : path\.join\(__dirname, "\.\.", "\.\.", "resources"\)/);
+});
+
+test("every tool named in a task's instructions or skills is available to that task or stated as unavailable", async () => {
+  const runtimeDirectory = resolveAgentRuntimeDirectory();
+  const tasks = [
+    "pack-intake", "pack-components-chat", "pack-icons-chat", "pack-candidate",
+    "demo-welcome-setup", "demo-story-single", "demo-story-batch",
+  ] as const;
+  const knownTools = new Set(tasks.flatMap((task) => [...agentTaskAllowedTools(task)]));
+  for (const task of tasks) {
+    const allowed = new Set(agentTaskAllowedTools(task));
+    const runtime = assembleAgentTaskRuntime(task, {
+      agentRuntimeDirectory: runtimeDirectory,
+      browserTools: [...allowed].map(fakeTool),
+    });
+    const skillText = await Promise.all(runtime.skillNames.map((skill) =>
+      readFile(path.join(runtimeDirectory, "skills", skill, "SKILL.md"), "utf8")));
+    const named = namedAgentTools([runtime.taskInstructions, ...skillText].join("\n"));
+    const availability = runtime.taskInstructions.split("\n")
+      .find((line) => line.startsWith("Tool availability:")) ?? "";
+    for (const name of named) {
+      assert.ok(knownTools.has(name), `${task} names unknown tool ${name}`);
+      if (!allowed.has(name)) {
+        assert.ok(availability.includes(`\`${name}\``), `${task} names ${name} without saying it is unavailable`);
+      }
+    }
+  }
+  const intake = assembleAgentTaskRuntime("pack-intake", {
+    agentRuntimeDirectory: runtimeDirectory,
+    browserTools: [...agentTaskAllowedTools("pack-intake")].map(fakeTool),
+  });
+  assert.match(intake.taskInstructions,
+    /Tool availability: this task does not have .*`pack_fetch_source_file`.*When `set-scope` saves a complete icon scope.*the host opens the Pack workspace/u);
+  assert.match(intake.taskInstructions, /download.*When `set-scope` saves a complete icon scope.*the host ends this setup turn/u);
 });

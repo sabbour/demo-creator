@@ -3453,6 +3453,10 @@ summary:focus-visible {
   pointer-events: none;
 }
 
+.reference-browser-viewport > .empty-state button {
+  pointer-events: auto;
+}
+
 .reference-page-snapshot {
   flex: 0 0 auto;
 }

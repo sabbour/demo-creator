@@ -5430,3 +5430,37 @@ test("observePageSubresources requires completed asset responses from same-origi
   assert.equal(httpAssets[0]?.sourceUrl, "http://http-site.test/icon.png");
   await httpControl.stop();
 });
+test("browser_discover_icon_inventory says when it replaced an inventory from another page", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => {
+    const category = new URL(route.request().url()).pathname.split("/").at(-1);
+    const icons = category === "storage" ? ["Disk", "Blob"] : ["VM", "Scale Set", "Batch"];
+    return route.fulfill({
+      contentType: "text/html",
+      body: `<html><body><main><div id="grid">${icons.map((name, index) =>
+        `<button data-icon-id="${category}-${index}" aria-label="${name}"><svg width="24" height="24"><rect width="${20 + index}" height="24"/></svg></button>`
+      ).join("")}</div></main></body></html>`,
+    });
+  });
+  await page.goto("https://example.test/browse/compute");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const discoverTool = getTool(control, "browser_discover_icon_inventory");
+
+  const compute = JSON.parse(await discoverTool({ containerSelector: "#grid" }) as string);
+  assert.equal(compute.totalCount, 3);
+  assert.equal(compute.replacedInventory, undefined);
+  const again = JSON.parse(await discoverTool({ containerSelector: "#grid" }) as string);
+  assert.equal(again.replacedInventory, undefined, "a refined discovery of the same page is not a replacement");
+
+  await page.goto("https://example.test/browse/storage");
+  const storage = JSON.parse(await discoverTool({ containerSelector: "#grid" }) as string);
+  assert.equal(storage.totalCount, 2);
+  assert.deepEqual(storage.replacedInventory, { pageUrl: "https://example.test/browse/compute", totalCount: 3 });
+  assert.match(storage.note, /replaced the cached inventory from https:\/\/example\.test\/browse\/compute \(3 icons\)/u);
+  assert.match(storage.note, /categorySelector/u);
+  await control.stop();
+});

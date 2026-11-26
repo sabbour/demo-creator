@@ -64,8 +64,9 @@ export function fitBrowserViewport(
   if (devicePixelRatio && Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 && step) {
     // WebView2 rounds the view size up to whole DIPs and then to whole device pixels.
     // Pick a scale where both sides are whole in both units, so the page lays out at
-    // exactly the preset size.
-    const whole = (value: number) => Math.abs(value - Math.round(value)) < 1e-6;
+    // exactly the preset size. Chromium reports the ratio as a float32, for example
+    // 1.0000000298, so allow that rounding noise instead of falling back to a tiny scale.
+    const whole = (value: number) => Math.abs(value - Math.round(value)) < 1e-3;
     const largest = Math.max(1, Math.floor(scale * step + 1e-9));
     let units = largest;
     for (let candidate = largest; candidate >= Math.max(1, largest - step); candidate--) {
@@ -79,13 +80,10 @@ export function fitBrowserViewport(
   }
   const width = viewport.width * scale;
   const height = viewport.height * scale;
-  const widthLimited = availableWidth / viewport.width <= availableHeight / viewport.height &&
-    availableWidth / viewport.width < 1;
-  const x = widthLimited
-    ? Math.min(browserViewportGutter, Math.max(0, bounds.width - width))
-    : (bounds.width - width) / 2;
+  // Center the page box. The whole-pixel snap leaves extra space; split it equally
+  // so the gutters on opposite sides match and each stays at least 20 px.
   return {
-    x: bounds.x + x,
+    x: bounds.x + (bounds.width - width) / 2,
     y: bounds.y + (bounds.height - height) / 2,
     width,
     height,

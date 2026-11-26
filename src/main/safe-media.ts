@@ -11,8 +11,12 @@ const documentExtensions = new Set([".docx", ".md", ".markdown", ".txt"]);
 const svgNamespace = "http://www.w3.org/2000/svg";
 const xlinkNamespace = "http://www.w3.org/1999/xlink";
 const xhtmlNamespace = "http://www.w3.org/1999/xhtml";
-const svgFragmentPattern = /^#[A-Za-z0-9_][A-Za-z0-9_.:-]*$/u;
+const svgFragmentPattern = /^#[^\r\n\t"'<>\\`\u0000-\u001f\u007f]+$/u;
 const activeOrExternalSvgMessage = "This SVG has active or external content and cannot be previewed safely.";
+const definitionSvgElements = new Set([
+  "linearGradient", "radialGradient", "pattern", "clipPath", "mask", "filter", "marker",
+]);
+const idRefListAttributes = new Set(["aria-labelledby", "aria-describedby"]);
 
 const disallowedSvgElements = new Set([
   "script", "foreignobject", "iframe", "object", "embed", "audio", "video",
@@ -71,6 +75,30 @@ const safeSvgAttributes = new Set([
   "role", "aria-hidden", "aria-label", "aria-labelledby", "aria-describedby", "focusable",
   "data-icon-id", "data-icon-name", "data-id",
 ]);
+
+// CSS properties that a class rule in a <style> element may set. Each one is also an
+// SVG presentation attribute, so the rule renders the same when it moves to a style attribute.
+const safeSvgStyleProperties = new Set([
+  "fill", "fill-opacity", "fill-rule",
+  "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+  "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+  "opacity", "color", "display", "visibility", "overflow",
+  "clip-path", "clip-rule", "mask", "mask-type", "filter", "mix-blend-mode", "isolation",
+  "marker-start", "marker-mid", "marker-end", "paint-order",
+  "shape-rendering", "image-rendering", "text-rendering", "vector-effect",
+  "stop-color", "stop-opacity", "flood-color", "flood-opacity", "lighting-color",
+  "font-family", "font-size", "font-style", "font-variant", "font-weight", "font-stretch",
+  "letter-spacing", "word-spacing", "text-anchor", "text-decoration",
+  "dominant-baseline", "alignment-baseline", "baseline-shift",
+]);
+const unsafeStyleValuePattern =
+  /\\|\/\*|\bimport\b|@import|expression|behavior|-moz-binding|javascript:|vbscript:|data:|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/iu;
+const classSelectorPattern = /^\.([A-Za-z_-][A-Za-z0-9_-]*)$/u;
+
+interface SvgClassRule {
+  className: string;
+  declarations: string[];
+}
 
 class UnsafeSvgContentError extends Error {
   constructor() {
@@ -159,36 +187,10 @@ export function renderSafeSvg(source: Buffer, displaySize?: number, pixelRatio =
 }
 
 export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
-  safeSvgRenderer(source);
   if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(prefix)) {
     throw new Error("The SVG asset prefix is invalid.");
   }
-  const svg = new TextDecoder("utf-8", { fatal: true }).decode(source);
-  const ids = [...svg.matchAll(/(?:^|\s)id=(["'])([^"']+)\1/gu)].map((match) => match[2]!);
-  const idPattern = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/u;
-  if (new Set(ids).size !== ids.length || ids.some((id) => !idPattern.test(id))) {
-    throw new Error("This SVG has invalid or duplicate IDs.");
-  }
-  const idMap = new Map(ids.map((id) => [id, `${prefix}-${id}`]));
-  const rewrite = (id: string): string => {
-    const mapped = idMap.get(id);
-    if (!mapped) throw new Error(`This SVG refers to an unknown ID "${id}".`);
-    return mapped;
-  };
-  for (const match of svg.matchAll(/url\(([^)]*)\)/giu)) {
-    const reference = /^\s*(["']?)#([A-Za-z0-9_][A-Za-z0-9_.:-]*)\1\s*$/u.exec(match[1]!);
-    if (!reference) throw new Error("This SVG has an unsupported URL reference.");
-    rewrite(reference[2]!);
-  }
-  const transformed = svg
-    .replace(/(\s)id=(["'])([^"']+)\2/gu,
-      (_match, whitespace: string, quote: string, id: string) =>
-        `${whitespace}id=${quote}${rewrite(id)}${quote}`)
-    .replace(/url\((\s*)(["']?)#([A-Za-z0-9_][A-Za-z0-9_.:-]*)\2(\s*)\)/gu,
-      (_match, before: string, quote: string, id: string, after: string) =>
-        `url(${before}${quote}#${rewrite(id)}${quote}${after})`)
-    .replace(/\b((?:[\w.-]+:)?href)=(["'])#([^"']+)\2/gu,
-      (_match, attribute: string, quote: string, id: string) => `${attribute}=${quote}#${rewrite(id)}${quote}`);
+  const transformed = sanitizeSafeSvg(source, prefix);
   const result = Buffer.from(transformed, "utf8");
   safeSvgRenderer(result);
   return result;
@@ -212,7 +214,54 @@ export function safeSvgRenderer(source: Buffer, targetWidth?: number): Resvg {
   }
 }
 
-function sanitizeSafeSvg(source: Buffer): string {
+interface SvgIdRewriteContext {
+  firstIdMap: Map<string, string>;
+  defIdMap: Map<string, string>;
+  elementNewId: Map<Element, string>;
+}
+
+function buildSvgIdRewriteContext(root: Element, prefix: string): SvgIdRewriteContext {
+  const firstIdMap = new Map<string, string>();
+  const defIdMap = new Map<string, string>();
+  const elementNewId = new Map<Element, string>();
+  const assignedIds = new Set<string>();
+
+  const visit = (element: Element) => {
+    const localName = element.localName || element.nodeName;
+    const isAllowedElement = (!element.namespaceURI || element.namespaceURI === svgNamespace) &&
+      safeSvgElements.has(localName);
+    if (isAllowedElement) {
+      const rawId = element.getAttribute("id");
+      if (rawId !== null) {
+        const sanitizedBase = rawId.trim()
+          .replace(/[^A-Za-z0-9_.:-]+/gu, "_")
+          .replace(/^[^A-Za-z0-9_]+/u, "") || "el";
+        let candidate = `${prefix}-${sanitizedBase}`;
+        let suffix = 2;
+        while (assignedIds.has(candidate)) {
+          candidate = `${prefix}-${sanitizedBase}-${suffix++}`;
+        }
+        assignedIds.add(candidate);
+        elementNewId.set(element, candidate);
+        if (!firstIdMap.has(rawId)) {
+          firstIdMap.set(rawId, candidate);
+        }
+        if (definitionSvgElements.has(localName)) {
+          defIdMap.set(rawId, candidate);
+        }
+      }
+    }
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) {
+        visit(child as Element);
+      }
+    }
+  };
+  visit(root);
+  return { firstIdMap, defIdMap, elementNewId };
+}
+
+function sanitizeSafeSvg(source: Buffer, idPrefix?: string): string {
   let rawText: string;
   try {
     rawText = new TextDecoder("utf-8", { fatal: true }).decode(source);
@@ -244,7 +293,7 @@ function sanitizeSafeSvg(source: Buffer): string {
   if (parseErrors.some((entry) => /entity not found|doctype/iu.test(entry.message))) {
     throw new UnsafeSvgContentError();
   }
-  if (parseErrors.length > 0) {
+  if (parseErrors.some((entry) => entry.level === "error" || entry.level === "fatalError")) {
     throw new Error("This SVG could not be rendered safely.");
   }
   const root = doc.documentElement;
@@ -253,10 +302,12 @@ function sanitizeSafeSvg(source: Buffer): string {
     throw new Error("This SVG could not be rendered safely.");
   }
 
+  const rewriteContext = idPrefix !== undefined ? buildSvgIdRewriteContext(root, idPrefix) : undefined;
+  const classRules = readSvgStyleRules(root);
   let usesXlink = false;
   const serializedRoot = serializeSafeSvgElement(root, true, () => {
     usesXlink = true;
-  });
+  }, rewriteContext, classRules);
   if (!serializedRoot) {
     throw new Error("This SVG could not be rendered safely.");
   }
@@ -266,12 +317,168 @@ function sanitizeSafeSvg(source: Buffer): string {
   return serializedRoot;
 }
 
+function readSvgStyleRules(root: Element): SvgClassRule[] {
+  const rules: SvgClassRule[] = [];
+  const visit = (element: Element) => {
+    const localName = element.localName || element.nodeName;
+    if (localName.toLowerCase() === "style" &&
+        (!element.namespaceURI || element.namespaceURI === svgNamespace)) {
+      rules.push(...parseSvgStyleElement(element));
+    }
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) visit(child as Element);
+    }
+  };
+  visit(root);
+  return rules;
+}
+
+/**
+ * Accepts only plain class rules, such as `.st1 { fill: #4285f4; }`, that set presentation
+ * properties. At-rules, other selectors, escapes, and external URLs make the SVG unsafe.
+ */
+function parseSvgStyleElement(element: Element): SvgClassRule[] {
+  for (let index = 0; index < element.attributes.length; index++) {
+    const attr = element.attributes.item(index);
+    if (!attr) continue;
+    const name = attr.name.toLowerCase();
+    if (name === "type" && attr.value.trim().toLowerCase() === "text/css") continue;
+    if (name === "id" || name === "xml:space") continue;
+    throw new UnsafeSvgContentError();
+  }
+  let css = "";
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 || child.nodeType === 4) {
+      css += child.nodeValue ?? "";
+    } else if (child.nodeType !== 8) {
+      throw new UnsafeSvgContentError();
+    }
+  }
+  css = css.replace(/\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\//gu, " ");
+  if (/[@\\<>]|\/\*|\*\/|!\s*important/iu.test(css)) {
+    throw new UnsafeSvgContentError();
+  }
+  const rules: SvgClassRule[] = [];
+  const rulePattern = /\s*([^{}]+?)\s*\{([^{}]*)\}\s*/uy;
+  let offset = 0;
+  while (offset < css.length) {
+    if (!css.slice(offset).trim()) break;
+    rulePattern.lastIndex = offset;
+    const match = rulePattern.exec(css);
+    if (!match) throw new UnsafeSvgContentError();
+    offset = rulePattern.lastIndex;
+    const classNames = match[1]!.split(",").map((selector) => {
+      const className = classSelectorPattern.exec(selector.trim())?.[1];
+      if (!className) throw new UnsafeSvgContentError();
+      return className;
+    });
+    const declarations: string[] = [];
+    for (const part of match[2]!.split(";")) {
+      if (!part.trim()) continue;
+      const colon = part.indexOf(":");
+      if (colon <= 0) throw new UnsafeSvgContentError();
+      const property = part.slice(0, colon).trim().toLowerCase();
+      const value = part.slice(colon + 1).trim();
+      if (!value || unsafeStyleValuePattern.test(value)) throw new UnsafeSvgContentError();
+      validateSafeUrlReferences(value);
+      // A property that is not a presentation property cannot change how the icon renders here.
+      if (safeSvgStyleProperties.has(property)) declarations.push(`${property}:${value}`);
+    }
+    for (const className of classNames) rules.push({ className, declarations });
+  }
+  return rules;
+}
+
+/** Returns the class rule declarations for `element` in CSS cascade order, or null when none match. */
+function classStyleFor(element: Element, rules: readonly SvgClassRule[]): string | null {
+  if (!rules.length) return null;
+  const classes = new Set((element.getAttribute("class") ?? "").trim().split(/\s+/u).filter(Boolean));
+  if (!classes.size) return null;
+  const declarations = rules
+    .filter((rule) => classes.has(rule.className))
+    .flatMap((rule) => rule.declarations);
+  return declarations.length ? declarations.join(";") : null;
+}
+
+function validateSafeUrlReferences(value: string): void {
+  if (/url/iu.test(value) && /\\|\/\*/u.test(value)) {
+    throw new UnsafeSvgContentError();
+  }
+  const urlOpenMatches = value.match(/url\s*\(/giu);
+  if (!urlOpenMatches) return;
+  const closedUrlMatches = [...value.matchAll(/url\(([^)]*)\)/giu)];
+  if (closedUrlMatches.length !== urlOpenMatches.length) {
+    throw new UnsafeSvgContentError();
+  }
+  for (const match of closedUrlMatches) {
+    const inner = /^\s*(["']?)(.*?)\1\s*$/u.exec(match[1] ?? "");
+    if (!inner || !svgFragmentPattern.test(inner[2]!.trim())) {
+      throw new UnsafeSvgContentError();
+    }
+  }
+}
+
+function rewriteUrlReferences(
+  value: string,
+  rewriteContext: SvgIdRewriteContext,
+): string | null {
+  let hadUrl = false;
+  let allDropped = true;
+  const rewritten = value.replace(/url\(\s*(["']?)#([^)"']+)\1\s*\)/giu, (_match, quote: string, rawId: string) => {
+    hadUrl = true;
+    const id = rawId.trim();
+    const mapped = rewriteContext.defIdMap.get(id) ?? rewriteContext.firstIdMap.get(id);
+    if (!mapped) return "";
+    allDropped = false;
+    return `url(${quote}#${mapped}${quote})`;
+  });
+  if (!hadUrl) return value;
+  const normalized = rewritten.replace(/\s+/gu, " ").trim();
+  if (!normalized || allDropped) {
+    return normalized || null;
+  }
+  return normalized;
+}
+
+function rewriteStyleAttribute(
+  value: string,
+  rewriteContext: SvgIdRewriteContext,
+): string | null {
+  const kept: string[] = [];
+  for (const part of value.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) {
+      kept.push(trimmed);
+      continue;
+    }
+    const prop = trimmed.slice(0, colon).trim();
+    const propValue = trimmed.slice(colon + 1).trim();
+    if (/url\s*\(/iu.test(propValue)) {
+      const updated = rewriteUrlReferences(propValue, rewriteContext);
+      if (updated === null) continue;
+      kept.push(`${prop}:${updated}`);
+    } else {
+      kept.push(`${prop}:${propValue}`);
+    }
+  }
+  return kept.length ? kept.join(";") : null;
+}
+
 function serializeSafeSvgElement(
   element: Element,
   isRoot: boolean,
   onXlink: () => void,
+  rewriteContext?: SvgIdRewriteContext,
+  classRules: readonly SvgClassRule[] = [],
 ): string {
   const localName = element.localName || element.nodeName;
+  if (localName.toLowerCase() === "style" && !isRoot &&
+      (!element.namespaceURI || element.namespaceURI === svgNamespace)) {
+    // readSvgStyleRules already checked this element; its rules move to style attributes.
+    return "";
+  }
   if (disallowedSvgElements.has(localName.toLowerCase()) ||
       element.namespaceURI === xhtmlNamespace) {
     throw new UnsafeSvgContentError();
@@ -281,6 +488,15 @@ function serializeSafeSvgElement(
   if (isRoot) {
     serializedAttrs.push(`xmlns="${svgNamespace}"`);
   }
+  const classStyle = classStyleFor(element, classRules);
+  let wroteStyle = false;
+  const safeStyleValue = (raw: string): string | null => {
+    if (unsafeStyleValuePattern.test(raw)) {
+      throw new UnsafeSvgContentError();
+    }
+    validateSafeUrlReferences(raw);
+    return rewriteContext ? rewriteStyleAttribute(raw, rewriteContext) : raw;
+  };
 
   for (let index = 0; index < element.attributes.length; index++) {
     const attr = element.attributes.item(index);
@@ -306,7 +522,7 @@ function serializeSafeSvgElement(
     }
 
     let canonicalName = rawName;
-    let value = attr.value;
+    let value: string | null = attr.value;
     if (attrLocal === "href") {
       if (attr.namespaceURI && attr.namespaceURI !== xlinkNamespace) {
         throw new UnsafeSvgContentError();
@@ -315,45 +531,62 @@ function serializeSafeSvgElement(
       if (!svgFragmentPattern.test(trimmed)) {
         throw new UnsafeSvgContentError();
       }
-      value = trimmed;
-      if (attr.prefix === "xlink" || attr.namespaceURI === xlinkNamespace) {
-        canonicalName = "xlink:href";
-        onXlink();
+      const targetId = trimmed.slice(1);
+      if (rewriteContext) {
+        const mapped = definitionSvgElements.has(localName)
+          ? rewriteContext.defIdMap.get(targetId) ?? rewriteContext.firstIdMap.get(targetId)
+          : rewriteContext.firstIdMap.get(targetId);
+        if (!mapped) {
+          value = null;
+        } else {
+          value = `#${mapped}`;
+        }
       } else {
-        canonicalName = "href";
+        value = trimmed;
+      }
+      if (value !== null) {
+        if (attr.prefix === "xlink" || attr.namespaceURI === xlinkNamespace) {
+          canonicalName = "xlink:href";
+          onXlink();
+        } else {
+          canonicalName = "href";
+        }
       }
     } else if (attrLocal === "style") {
-      if (/\\|\/\*|url\s*\(|import|expression|behavior|-moz-binding|javascript:|vbscript:|data:|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/iu.test(value)) {
-        throw new UnsafeSvgContentError();
-      }
+      // Inline declarations follow the class declarations so that they win, as in CSS.
+      value = safeStyleValue(classStyle ? `${classStyle};${value}` : value);
       canonicalName = "style";
+      wroteStyle = true;
     } else {
-      if (/url/iu.test(value) && /\\|\/\*/u.test(value)) {
-        throw new UnsafeSvgContentError();
-      }
-      const urlOpenMatches = value.match(/url\s*\(/giu);
-      if (urlOpenMatches) {
-        const closedUrlMatches = [...value.matchAll(/url\(([^)]*)\)/giu)];
-        if (closedUrlMatches.length !== urlOpenMatches.length) {
-          throw new UnsafeSvgContentError();
-        }
-        for (const match of closedUrlMatches) {
-          if (!/^\s*(["']?)#([A-Za-z0-9_][A-Za-z0-9_.:-]*)\1\s*$/u.test(match[1]!)) {
-            throw new UnsafeSvgContentError();
-          }
+      validateSafeUrlReferences(value);
+      if (rewriteContext) {
+        if (canonicalName === "id") {
+          value = rewriteContext.elementNewId.get(element) ?? value;
+        } else if (idRefListAttributes.has(canonicalName)) {
+          const mappedTokens = value.trim().split(/\s+/u)
+            .map((token) => rewriteContext.firstIdMap.get(token))
+            .filter((token): token is string => Boolean(token));
+          value = mappedTokens.length ? mappedTokens.join(" ") : null;
+        } else if (/url\s*\(/iu.test(value)) {
+          value = rewriteUrlReferences(value, rewriteContext);
         }
       }
     }
 
-    if (safeSvgAttributes.has(canonicalName)) {
+    if (value !== null && safeSvgAttributes.has(canonicalName)) {
       serializedAttrs.push(`${canonicalName}="${escapeXmlAttribute(value)}"`);
     }
+  }
+  if (classStyle && !wroteStyle) {
+    const value = safeStyleValue(classStyle);
+    if (value !== null) serializedAttrs.push(`style="${escapeXmlAttribute(value)}"`);
   }
 
   const children: string[] = [];
   for (let child = element.firstChild; child; child = child.nextSibling) {
     if (child.nodeType === 1) {
-      const serializedChild = serializeSafeSvgElement(child as Element, false, onXlink);
+      const serializedChild = serializeSafeSvgElement(
+        child as Element, false, onXlink, rewriteContext, classRules);
       if (serializedChild) children.push(serializedChild);
     } else if (child.nodeType === 3 || child.nodeType === 4) {
       const text = child.nodeValue ?? "";

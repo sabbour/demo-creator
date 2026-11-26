@@ -8,6 +8,74 @@ import {
   isAgentCursorIncludedInCapture,
   isAgentCursorVisible,
 } from "../src/shared/agent-cursor.js";
+import { AgentCursorOverlay } from "../src/main/agent-cursor-overlay.js";
+
+function fakeOverlayWindows() {
+  const calls: string[] = [];
+  const scripts: string[] = [];
+  const overlay = {
+    setBackgroundColor: () => undefined,
+    setIgnoreMouseEvents: () => undefined,
+    loadFile: async () => undefined,
+    setParentWindow: (parent: unknown) => { calls.push(parent ? "parent" : "unparent"); },
+    setBounds: (bounds: unknown) => { calls.push(`bounds ${JSON.stringify(bounds)}`); },
+    showInactive: () => { calls.push("showInactive"); },
+    moveTop: () => { calls.push("moveTop"); },
+    hide: () => { calls.push("hide"); },
+    isDestroyed: () => false,
+    close: () => undefined,
+    webContents: {
+      on: () => undefined,
+      isDestroyed: () => false,
+      executeJavaScript: async (script: string) => { scripts.push(script); },
+    },
+  };
+  const main = {
+    isDestroyed: () => false,
+    getContentBounds: () => ({ x: 100, y: 50, width: 1400, height: 900 }),
+  };
+  return { calls, scripts, overlay, main };
+}
+
+test("agent cursor overlay window covers the visible page and hides with it", async () => {
+  const { calls, scripts, overlay, main } = fakeOverlayWindows();
+  let bounds: { x: number; y: number; width: number; height: number; zoom: number } | null =
+    { x: 240, y: 80, width: 720, height: 450, zoom: 0.5 };
+  const cursor = new AgentCursorOverlay(main as never, {
+    createWindow: () => overlay as never,
+    getBounds: () => bounds,
+  });
+  cursor.show({ browserId: "b1", action: "click", point: { x: 200, y: 120 }, sequence: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [
+    "parent",
+    `bounds ${JSON.stringify({ x: 340, y: 130, width: 720, height: 450 })}`,
+    "showInactive",
+    "moveTop",
+  ]);
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0]!, /"show", \{"action":"click","point":\{"x":100,"y":60\}\}/u);
+
+  // The browser pane is hidden, for example when another tab is active.
+  calls.length = 0;
+  bounds = null;
+  cursor.sync("b1");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["hide"]);
+  assert.match(scripts.at(-1)!, /"hide"/u);
+});
+
+test("agent cursor overlay stays hidden while the browser pane is not shown", async () => {
+  const { calls, scripts, overlay, main } = fakeOverlayWindows();
+  const cursor = new AgentCursorOverlay(main as never, {
+    createWindow: () => overlay as never,
+    getBounds: () => null,
+  });
+  cursor.show({ browserId: "b1", action: "click", point: { x: 10, y: 10 }, sequence: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(scripts, []);
+});
 
 test("agent cursor converts page CSS coordinates through zoom and view offset", () => {
   const view = { x: 240, y: 80, width: 720, height: 450, zoom: 0.5 };

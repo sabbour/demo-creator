@@ -310,6 +310,8 @@ interface BrowserSession {
   profileAllocationUncertain: boolean;
   pageRevisionPoll: ReturnType<typeof setInterval> | null;
   pageRevisionPollPending: boolean;
+  /** The native page revision is readable only after initializePageTracker succeeds. */
+  pageTrackerStarted: boolean;
   popupTimer: ReturnType<typeof setTimeout> | null;
   popupApproval: string | null;
   generation: number;
@@ -844,6 +846,7 @@ export class ReferenceBrowserController {
       profileAllocationUncertain: false,
       pageRevisionPoll: null,
       pageRevisionPollPending: false,
+      pageTrackerStarted: false,
       popupTimer: null,
       popupApproval: null,
       generation: this.generation,
@@ -1065,6 +1068,7 @@ export class ReferenceBrowserController {
           session.host.initializePageTracker) {
         await withDeadline(session.host.initializePageTracker(), operationDeadlineMs,
           "The page revision tracker could not be started.");
+        session.pageTrackerStarted = true;
         const nativeRevision = await readHostPageRevision(session.host);
         const navigationGeneration = session.host.state().navigationGeneration;
         if (!Number.isSafeInteger(navigationGeneration) || navigationGeneration! < 1) {
@@ -1899,7 +1903,10 @@ export class ReferenceBrowserController {
   async stateV3(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserStateV3> {
     const session = this.requireOwnedSessionById(window, browserId);
     await this.assertProjectBindingCurrent(session);
-    if (session.projectReference) await this.syncPageRevision(session);
+    // A state read must not fail while a page loads. The revision syncs after the load.
+    if (session.projectReference && !session.host?.state().navigationPending) {
+      await this.syncPageRevision(session);
+    }
     return this.toStateV3(session);
   }
 
@@ -3465,7 +3472,9 @@ export class ReferenceBrowserController {
     if (!reference) {
       throw new Error("The native page revision is unavailable.");
     }
-    if (this.pageCollectorCapabilities(host).viewportRevision !== "supported" ||
+    // An owned browser that opened empty and then navigated has no page tracker.
+    if (!session.pageTrackerStarted ||
+        this.pageCollectorCapabilities(host).viewportRevision !== "supported" ||
         !host.pageRevision) return;
     const [nativeRevision, nativeState] = await Promise.all([
       readHostPageRevision(host, true),

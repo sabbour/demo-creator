@@ -2931,7 +2931,8 @@ test("Pack Chat receives browser tools only after the author shares a page", asy
       "model-live",
       new AbortController().signal,
     );
-    assert.deepEqual(fake.sessionConfig?.tools, [browserTool]);
+    assert.deepEqual(fake.sessionConfig?.tools?.map((tool) => tool.name), [browserTool.name]);
+    assert.equal(fake.sessionConfig?.tools?.[0]?.description, browserTool.description);
     assert.deepEqual(fake.sessionConfig?.availableTools, ["custom:browser_snapshot"]);
     assert.deepEqual(fake.sessionConfig?.customAgents?.[0]?.skills, [
       "pack-canvas-protocol",

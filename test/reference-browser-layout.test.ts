@@ -46,6 +46,7 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
         assert.ok(fit.height <= pane.height - browserViewportGutter * 2 + 1e-9, label);
         assert.ok(fit.x - pane.x >= browserViewportGutter - 1e-9, label);
         assert.ok(pane.x + pane.width - fit.x - fit.width >= browserViewportGutter - 1e-9, label);
+        assert.ok(Math.abs((fit.x - pane.x) * 2 + fit.width - pane.width) < 1e-6, label);
         assert.ok(Math.abs((fit.y - pane.y) * 2 + fit.height - pane.height) < 1e-6, label);
       }
     }
@@ -85,13 +86,22 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
   ), { x: 200, y: 160, width: 1440, height: 900, scale: 1 });
 });
 
-test("browser fit keeps the constrained page edge 20 CSS pixels from the pane", () => {
+test("browser fit centers the snapped page with equal gutters of at least 20 CSS pixels", () => {
   for (const dpr of [1, 1.25, 1.5, 1.75, 2]) {
     const pane = { x: 266, y: 175.33334350585938, width: 768, height: 714 };
     const fit = fitBrowserViewport(pane, { width: 1440, height: 900 }, dpr);
-    assert.equal(fit.x - pane.x, browserViewportGutter);
-    assert.ok(pane.x + pane.width - fit.x - fit.width >= browserViewportGutter);
+    const left = fit.x - pane.x;
+    const right = pane.x + pane.width - fit.x - fit.width;
+    const top = fit.y - pane.y;
+    const bottom = pane.y + pane.height - fit.y - fit.height;
+    assert.ok(Math.abs(left - right) < 1e-9, `${dpr}: ${left} ${right}`);
+    assert.ok(Math.abs(top - bottom) < 1e-9, `${dpr}: ${top} ${bottom}`);
+    assert.ok(Math.min(left, top) >= browserViewportGutter, String(dpr));
   }
+  // At 150%, a 50% scale is the largest whole-pixel scale: 8 px of snap goes 4 px to each side.
+  const fit = fitBrowserViewport({ x: 266, y: 183, width: 768, height: 706 }, { width: 1440, height: 900 }, 1.5);
+  assert.equal(fit.scale, 0.5);
+  assert.equal(fit.x - 266, 24);
 });
 
 test("page-load notices overlay the viewport and never move the fitted page box", async () => {
@@ -131,6 +141,7 @@ test("browser state messages render once per animation frame", async () => {
       return 1;
     },
     render: () => { renders++; },
+    showBrowserForAgentTabOpen: () => {},
   };
   const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }

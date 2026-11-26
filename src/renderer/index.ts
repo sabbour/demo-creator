@@ -6817,17 +6817,32 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           message.requestId === entry.requestId &&
           message.status !== "sending"));
     if (entry.status !== "complete" && !acceptedWhileSending) {
-      if (entry.role === "user" && entry.status === "failed") {
+      const failedUserMessage = entry.role === "assistant" &&
+        (entry.status === "failed" || entry.status === "stopped")
+        ? messages.find((message) => message.role === "user" &&
+          message.requestId === entry.requestId && message.status === "failed")
+        : undefined;
+      const replyShowsFailure = entry.role === "user" && entry.status === "failed" &&
+        messages.some((message) => message.role === "assistant" &&
+          message.requestId === entry.requestId &&
+          (message.status === "failed" || message.status === "stopped"));
+      const retryTarget = entry.role === "user" && entry.status === "failed" && !replyShowsFailure
+        ? entry
+        : failedUserMessage;
+      if (replyShowsFailure) {
+        // The assistant reply shows the reason and the one Retry action.
+      } else if (retryTarget) {
         const status = document.createElement("div");
         status.className = "pack-chat-failure-status";
         const warning = fluentIcon("warning", "pack-chat-failure-icon");
-        warning.setAttribute("aria-label", "Failed");
+        const outcome = entry.status === "stopped" ? "Stopped" : "Failed";
+        warning.setAttribute("aria-label", outcome);
         status.append(
           warning,
-          textElement("span", "Failed", "chat-message-outcome"),
+          textElement("span", outcome, "chat-message-outcome"),
           button("Retry", () => void run(() => snapshot
-            ? preparePackChatMessage(entry.text, true)
-            : preparePackIntakeMessage(entry.text, true)), {
+            ? preparePackChatMessage(retryTarget.text, true)
+            : preparePackIntakeMessage(retryTarget.text, true)), {
             className: "button button-quiet",
             disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
             ariaLabel: "Retry failed Pack Chat message",
@@ -13478,6 +13493,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   const pageFrame = document.createElement("div");
   pageFrame.className = "reference-browser-page-frame";
   pageFrame.setAttribute("aria-hidden", "true");
+  pageFrame.hidden = true;
   viewport.append(pageFrame);
   if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
     viewport.append(createM1dBrowserEmptyState());
@@ -14147,7 +14163,11 @@ function updateM1dReferenceBrowserPanel(): void {
 async function layoutM1dReferenceBrowser(): Promise<void> {
   const state = m1dReferenceBrowserState;
   const viewport = document.querySelector<HTMLElement>("#m1d-reference-browser-viewport");
-  if (!state || state.kind !== "ready") return;
+  const frame = viewport?.querySelector?.<HTMLElement>(".reference-browser-page-frame") ?? null;
+  if (!state || state.kind !== "ready") {
+    if (frame) frame.hidden = true;
+    return;
+  }
   const viewportRect = viewport && viewport.getClientRects().length
     ? viewport.getBoundingClientRect()
     : null;
@@ -14165,12 +14185,13 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
     m1dBrowserViewportBounds = { ...bounds };
   }
-  const fit = fitBrowserViewport(browserPageArea(bounds), m1dBrowserAgentState.viewport ?? null,
-    window.devicePixelRatio);
+  // The agent state omits the preset while no browser is open, and a reopened browser can
+  // lay out before the main process reports it. The main process uses the first preset then.
+  const preset = m1dBrowserAgentState.viewport ?? browserViewportPresets[0];
+  const fit = fitBrowserViewport(browserPageArea(bounds), preset, window.devicePixelRatio);
   bounds = { x: fit.x, y: fit.y, width: fit.width, height: fit.height };
   const viewportMenu = document.querySelector<HTMLDetailsElement>("#m1d-browser-viewport");
-  const preset = m1dBrowserAgentState.viewport;
-  if (viewportMenu && preset) {
+  if (viewportMenu) {
     const scale = Math.round(fit.scale * 100);
     viewportMenu.querySelector<HTMLElement>(".reference-browser-viewport-name")!.textContent =
       `${preset.label.split(" ")[0]} `;
@@ -14178,13 +14199,14 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
       `${preset.width} × ${preset.height} `;
     viewportMenu.querySelector<HTMLElement>(".reference-browser-viewport-scale")!.textContent =
       `· ${scale}%`;
-    const frame = viewport?.querySelector<HTMLElement>(".reference-browser-page-frame");
-    if (frame) {
-      frame.style.left = `${fit.x - (viewportRect?.x ?? fit.x)}px`;
-      frame.style.top = `${fit.y - (viewportRect?.y ?? fit.y)}px`;
-      frame.style.width = `${fit.width}px`;
-      frame.style.height = `${fit.height}px`;
-    }
+  }
+  if (frame) {
+    frame.hidden = fit.width <= 0 || fit.height <= 0 ||
+      !state.address || state.address === "about:blank";
+    frame.style.left = `${fit.x - (viewportRect?.x ?? fit.x)}px`;
+    frame.style.top = `${fit.y - (viewportRect?.y ?? fit.y)}px`;
+    frame.style.width = `${fit.width}px`;
+    frame.style.height = `${fit.height}px`;
   }
   try {
     await window.demoCreator.referenceBrowser.layout(state.browserId, {

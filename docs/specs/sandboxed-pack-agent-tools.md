@@ -146,6 +146,46 @@ approval card stale, and clear the active browser status. Keep saved site
 decisions and the last saved draft. When the author commits a changed
 Canvas value, follow CHAT-70 and pause affected work for a fresh Send.
 
+When the host ends a request, the failure card shows one plain reason and one
+**Retry** action. The reasons are: the author stopped the request, the Pack
+setup changed, the shared browser closed, the author took control of the
+browser, browser sharing ended, the app window closed, the request timed out,
+or the loop guard stopped a repeating step. A retried request receives the
+previous reason as `previousAttempt` so the agent changes its approach. The
+activity list counts at most 50 tools; that number is a display limit, not a
+step budget.
+
+### Tool loop guard
+
+The host wraps every Pack task tool. A call repeats when the same tool returns
+the same result for the same arguments, or fails with the same error code and
+message with any arguments. Details that change per call, such as the file
+path in an import error, do not make a failure new. Calls of other tools in
+between do not reset the count. Successful page actions, such as click, type,
+press, and scroll, do not count because the page can change without a
+different result text.
+
+1. On the third repeated result, or the second identical failure in a row,
+   the tool result tells the agent that the call brought no new information
+   and that it must change approach or stop and explain.
+2. On the fifth repeated result, or the third identical failure in a row, the
+   host ends the turn and shows the author a plain message that names the
+   step. Later calls in that request return a failure and do not reach the
+   tool.
+
+When a request fails for a reason that Copilot does not explain, the chat
+names the last failed step and its reason instead of a generic failure.
+
+A failed host tool shows its short, sanitized reason under its activity row
+and on hover.
+
+Opening an agent tab needs the Browser tab on screen. An explicit
+`browser_open_tab` call shows the Browser tab once per call, even when the
+author chose another canvas tab during the turn. When the author switches
+away while the tab opens, the host waits until the Browser tab returns or the
+open deadline passes. The error then tells the agent not to call
+`browser_open_tab` again and to ask the author to select the Browser tab.
+
 ### Mode-aware tool guidance
 
 **ADR 0024 amendment:** Proposed. **Acceptance:** Planned.
@@ -186,6 +226,11 @@ workspace. Main reuses a saved approval and shows the inline site approval
 card when the site is undecided. On denial, stop immediately and leave the
 draft intact. Never show a separate download permission card. Reject a
 duplicate acquisition for the same request and selection.
+Each `browser_discover_icon_inventory` call replaces the cached inventory for
+the Pack. When the replaced inventory came from another page, the result
+includes `replacedInventory` (its page URL and icon count) and a note that
+only the latest discovery is downloaded. To combine several categories, the
+agent runs one discovery with a `categorySelector` that matches each one.
 After successful acquisition, run `pack_build` automatically for Pack
 creation and workspace requests that include build or preview.
 Record each downloaded asset's source site and sanitized page URL. Save
@@ -365,6 +410,22 @@ A cached inventory is not a download request. When the agent ends an intake
 turn without calling `pack_download_icons`, main creates the workspace and
 downloads nothing. The agent's reply explains why.
 
+Pack setup does not have the download-file tools. When the setup agent's
+`set-scope` call saves a complete icon scope (name, version, intended contents,
+and source URL) and the setup turn has not discovered an icon inventory or
+called `pack_download_icons`, main ends the setup turn itself and returns
+`next: "Scope saved. The Pack stage continues with download tools."` in the
+tool result. A setup turn that already discovered an inventory has the tools
+to finish, so main lets it finish. Main then creates the icon workspace and
+starts icon Pack Chat, which has `pack_fetch_source_file`,
+`pack_list_archive_entries`, and `pack_import_source_icons`. The handoff does
+not wait for the agent to return. When the loop guard stops a setup turn after
+the scope is complete, main also continues to the Pack stage; if the setup
+turn queued a download, main runs that download instead. In the Pack stage,
+`pack_download_icons` downloads and builds directly. The host appends a
+tool-availability line to each task's instructions that names the tools the
+task text mentions but the task does not have.
+
 ### Download-based icon sources
 
 An icon site can publish original icons in a downloadable file instead of
@@ -530,6 +591,13 @@ Main binds the plan to the exact selected entries, source bytes, live share,
 and draft revision. On commit, stream only the selected entries. Reject a
 size or checksum mismatch. Run the existing XML allowlist and safe render
 for SVG, and the existing format, dimensions, and decode checks for rasters.
+The XML allowlist accepts a `<style>` element only when it holds plain class
+rules, such as `.st1 { fill: #4285f4; }`, whose values pass the same checks as
+a `style` attribute. It moves each rule to the `style` attribute of the
+elements with that class, before their own inline declarations, and drops the
+`<style>` element. The rendered icon is the same. An at-rule, such as
+`@import` or `@font-face`, any other selector, a CSS escape, `!important`, or a
+`url()` that is not a same-document fragment rejects the SVG.
 Use the existing workspace import, original-byte hashes, and source
 receipts. Use the actual download link's selector in the browser receipt,
 not an archive path. Record the sanitized referring page URL and final

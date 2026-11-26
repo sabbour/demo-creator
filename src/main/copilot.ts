@@ -57,6 +57,8 @@ import {
   type PackChatActivityUpdate,
 } from "../shared/pack-chat-activity.js";
 import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import { agentStopMessage, type AgentStopCause } from "../shared/agent-stop-reasons.js";
+import { ToolLoopStopError } from "./agent-tool-loop-guard.js";
 import {
   assembleAgentTaskRuntime,
   formatAgentDisclosure,
@@ -65,7 +67,7 @@ import {
   type AgentTaskName,
   type AssembledAgentTaskRuntime
 } from "./agent-runtime.js";
-import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
+import { copilotErrorMessage, copilotRequestFailedMessage, copilotRuntimeFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import {
   CopilotDiagnostics,
@@ -393,7 +395,7 @@ export class CopilotService {
     event: (fact) => this.sessionEventListener?.(fact)
   });
   private abortRequested = false;
-  private rejectActiveRequest: (() => void) | undefined;
+  private rejectActiveRequest: ((message?: string) => void) | undefined;
   private requestInFlightValue = false;
   private get requestInFlight(): boolean {
     return this.requestInFlightValue;
@@ -698,9 +700,10 @@ export class CopilotService {
     ];
   }
 
-  async abortBrowserToolRequest(): Promise<void> {
+  /** Ends a request that uses browser tools; `cause` says why so the chat can show it. */
+  async abortBrowserToolRequest(cause?: AgentStopCause): Promise<void> {
     if (this.activeRequestUsesBrowserTools && !this.abortRequested) {
-      await this.abortCurrentRequest();
+      await this.abortCurrentRequest(cause ? agentStopMessage(cause) : undefined);
     }
   }
 
@@ -1926,7 +1929,7 @@ export class CopilotService {
     return choice ? structuredClone(choice) : undefined;
   }
 
-  async abortCurrentRequest(): Promise<void> {
+  async abortCurrentRequest(message?: string): Promise<void> {
     this.activeRequestController?.abort();
     if (this.canvasOwner) {
       this.canvasOwner.registration.invalidate();
@@ -1934,7 +1937,7 @@ export class CopilotService {
       this.canvasAdapter.invalidate();
     }
     this.abortRequested = true;
-    this.rejectActiveRequest?.();
+    this.rejectActiveRequest?.(message);
     if (this.activeSession?.abort) {
       await this.activeSession.abort();
       return;
@@ -1997,10 +2000,14 @@ export class CopilotService {
     const requestController = new AbortController();
     this.activeRequestController = requestController;
     const rawBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
+    let stopForToolLoop: ((message: string) => void) | undefined;
+    let lastToolFailure: { label: string; reason: string } | undefined;
     const agentRuntime = taskName
       ? assembleAgentTaskRuntime(taskName, {
           agentRuntimeDirectory: this.agentRuntimeDirectory,
           browserTools: rawBrowserTools,
+          onToolLoopStop: (message) => stopForToolLoop?.(message),
+          onToolFailure: ({ label, reason }) => { lastToolFailure = { label, reason }; },
         })
       : undefined;
     if (expectedDisclosure !== undefined && (!agentRuntime || formatAgentDisclosure(agentRuntime) !== expectedDisclosure)) {
@@ -2051,11 +2058,19 @@ export class CopilotService {
       packChatTask;
     try {
       const interrupted = new Promise<never>((_resolve, reject) => {
-        this.rejectActiveRequest = () => {
+        this.rejectActiveRequest = (message = "The Copilot request was stopped.") => {
           acceptingDeltas = false;
           reject(logging.pending
-            ? new DiagnosticLoggingError("The Copilot request was stopped.", "pending")
-            : new Error("The Copilot request was stopped."));
+            ? new DiagnosticLoggingError(message, "pending")
+            : new Error(message));
+        };
+        stopForToolLoop = (message) => {
+          acceptingDeltas = false;
+          reject(new ToolLoopStopError(message));
+          requestController.abort();
+          void Promise.resolve().then(() => session?.abort?.()).catch(() =>
+            console.error("Copilot loop-guard stop failed:", { requestId: runId })
+          );
         };
         if (!chatRequest) {
           deadline = setTimeout(() => {
@@ -2246,9 +2261,10 @@ export class CopilotService {
       }
       return normalized;
     } catch (error) {
-      generationError = error;
       generationFailed = true;
-      throw error;
+      const explained = explainFailureWithLastToolError(error, lastToolFailure);
+      generationError = explained;
+      throw explained;
     } finally {
       const cleanupErrors: unknown[] = [];
       acceptingDeltas = false;
@@ -2665,6 +2681,23 @@ function assertReviewedPagePayload(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Replaces a generic request failure with the last failed agent step, so the author learns what
+ * went wrong instead of only "Copilot could not complete the request".
+ */
+export function explainFailureWithLastToolError(
+  error: unknown,
+  lastToolFailure: { label: string; reason: string } | undefined,
+): unknown {
+  if (!lastToolFailure || error instanceof DiagnosticLoggingError || !(error instanceof Error)) return error;
+  if (error.message !== copilotRequestFailedMessage && error.message !== copilotRuntimeFailedMessage) return error;
+  return new Error(
+    `The agent stopped before it finished. The last failed step was "${lastToolFailure.label}": ` +
+      `${lastToolFailure.reason.replace(/[.\s]+$/u, "")}. Send a new message to try again.`,
+    { cause: error },
+  );
 }
 
 class RuntimeStartError extends Error {

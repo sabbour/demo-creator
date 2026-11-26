@@ -431,16 +431,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   const iconTileNodes = new Map<string, HTMLElement>();
   const iconThumbnailLimit = PACK_ICON_THUMBNAIL_CACHE_LIMIT;
   let iconThumbnailGeneration = 0;
-  let iconThumbnailObserver: IntersectionObserver | null = null;
-  const iconVisibleThumbnailKeys = new Set<string>();
+  const iconMountedThumbnailKeys = new Set<string>();
   const iconVirtualBoundScrollHosts = new WeakSet<HTMLElement>();
   let iconVirtualScrollTop = 0;
   let iconVirtualFocusAssetId: string | null = null;
   const iconVirtualPositions = new Map<string, number>();
-  const iconThumbnailTargets = new WeakMap<HTMLImageElement, {
-    snapshot: PackIconCollectionWorkspaceSnapshotV2;
-    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
-  }>();
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
   let iconDraftsLoading = false;
   let iconDraftsError = "";
@@ -656,9 +651,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     iconVirtualFocusAssetId = null;
     iconVirtualPositions.clear();
     iconPreviewQueue.length = 0;
-    iconThumbnailObserver?.disconnect();
-    iconThumbnailObserver = null;
-    iconVisibleThumbnailKeys.clear();
+    iconMountedThumbnailKeys.clear();
     for (const url of iconThumbnailUrls.values()) {
       if (url.startsWith("blob:")) URL.revokeObjectURL(url);
     }
@@ -2426,7 +2419,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
               generation !== iconThumbnailGeneration) throw new Error("The icon Pack workspace changed.");
           const evicted = [...iconThumbnailUrls.entries()]
-            .find(([candidate]) => !iconVisibleThumbnailKeys.has(candidate))?.[0];
+            .find(([candidate]) => !iconMountedThumbnailKeys.has(candidate))?.[0];
           const revoked = evicted && iconThumbnailUrls.size >= iconThumbnailLimit
             ? iconThumbnailUrls.get(evicted)
             : null;
@@ -2435,7 +2428,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             key,
             url,
             iconThumbnailLimit,
-            (candidate) => iconVisibleThumbnailKeys.has(candidate),
+            (candidate) => iconMountedThumbnailKeys.has(candidate),
           );
           if (evicted && revoked && !iconThumbnailUrls.has(evicted)) {
             if (revoked.startsWith("blob:")) URL.revokeObjectURL(revoked);
@@ -2519,32 +2512,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
     image: HTMLImageElement,
   ): void {
-    const key = thumbnailKey(snapshot, asset);
-    image.dataset.thumbnailKey = key;
-    iconThumbnailTargets.set(image, { snapshot, asset });
-    if (typeof IntersectionObserver !== "function") {
-      loadIconThumbnail(snapshot, asset, image);
-      return;
-    }
-    if (!iconThumbnailObserver) {
-      iconThumbnailObserver = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          const target = entry.target as HTMLImageElement;
-          const key = target.dataset.thumbnailKey;
-          if (entry.isIntersecting) {
-            if (key) iconVisibleThumbnailKeys.add(key);
-          } else if (key) {
-            iconVisibleThumbnailKeys.delete(key);
-            continue;
-          }
-          if (!entry.isIntersecting) continue;
-          const pending = iconThumbnailTargets.get(target);
-          if (pending) loadIconThumbnail(pending.snapshot, pending.asset, target);
-          iconThumbnailObserver?.unobserve(target);
-        }
-      }, { rootMargin: "160px" });
-    }
-    iconThumbnailObserver.observe(image);
+    // The virtual window already limits the mounted tiles, so each one loads now. A window
+    // visibility observer never fired for mounted rows that the scroll host clipped.
+    iconMountedThumbnailKeys.add(thumbnailKey(snapshot, asset));
+    loadIconThumbnail(snapshot, asset, image);
   }
 
   async function previewIcon(assetId: string, variant: "original" | "packaged"): Promise<void> {
@@ -3703,6 +3674,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const headingHeight = 48;
     const sectionGap = 12;
     iconVirtualPositions.clear();
+    iconMountedThumbnailKeys.clear();
     let categoryTop = 0;
     let priorEnd = 0;
     for (const [category, assets] of sortedCategories) {

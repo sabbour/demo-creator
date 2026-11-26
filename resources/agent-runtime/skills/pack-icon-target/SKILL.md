@@ -25,7 +25,7 @@ Before discovery, call `browser_screenshot` once for the category scope, or once
 
 For each category scope, call `browser_discover_icon_inventory` once with the grid, category, loading, and pagination controls. Pass `expectedTotal` when shown. If the result includes site interface icons, rerun discovery once with a narrower `containerSelector`; reuse the screenshot and do not take another. If the retry still includes interface icons, report the blocker before download. Otherwise continue with the nonempty inventory.
 
-Treat the left navigation or grid section heading as the source category. Do not use an ID attribute, GUID, hash, or per-icon container as a category. Pass `categorySelector` when the page exposes category controls. For a full library on one grid, inspect one icon by opening its details once when names are still IDs. Use the details view to identify the name element, then pass that selector as `nameSelector` and its attribute as `nameAttribute`. Do not open every tile.
+Treat the left navigation or grid section heading as the source category. Do not use an ID attribute, GUID, hash, or per-icon container as a category. Pass `categorySelector` when the page exposes category controls. Each discovery replaces the previous inventory, so discover several requested categories in one call with a `categorySelector` that matches each of them. For a full library on one grid, inspect one icon by opening its details once when names are still IDs. Use the details view to identify the name element, then pass that selector as `nameSelector` and its attribute as `nameAttribute`. Do not open every tile.
 
 Use the host's source evidence and unique Pack names. Report duplicates, category counts, the source total, and exact gaps. Two icons with different names stay two icons, even when their images are the same.
 
@@ -48,7 +48,7 @@ A host counts only when the approved page itself loaded the file. A file that a 
 
 If a source offers the requested icons as a download, get the file through the approved source, inspect what it contains, and choose one variant per icon. Tell the author what you chose and why; if a folder offers only one variant, say so in chat. Use the author's scope and the listed files to make that choice.
 
-Pack setup does not have the download-file tools. In Pack setup, set the minimum scope with Canvas tools, then stop calling tools and return your final answer. Do not call `pack_download_icons` and do not inspect the page again. The host opens the icon workspace and continues there. In the icon workspace:
+Pack setup does not have the download-file tools. In Pack setup, fill the scope with Canvas tools. When `set-scope` saves a complete icon scope before any icon inventory discovery, the host ends setup and continues in the icon workspace. Do not call `pack_download_icons` and do not inspect the page again. In the icon workspace:
 
 1. Call `pack_fetch_source_file` with `tabId`, `url` matching a link in the approved page, and `format` (`zip`, `svg`, `png`, `webp`, or `jpeg`). Set `requestLinkedSiteApproval: true` only when the approved page links directly to a separate publishing site. Do not request approval for a redirect target.
 2. For a ZIP archive, call `pack_list_archive_entries` to inspect its folders and files. Open an embedded ZIP only when needed by passing the parent `archiveId` as `fileId` and the embedded member's `entryId`.

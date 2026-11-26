@@ -4578,6 +4578,8 @@ export class BrowserAgentControl {
             description: "Optional attribute on nameSelector, the icon, or its tile that contains the human name.",
           },
         }, async (_page, args, invocation) => {
+          const scopeKey = this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null) ?? "default";
+          const previous = this.discoveredInventoriesByScope.get(scopeKey)?.summary ?? null;
           const inventory = await this.discoverIconInventory(this.browserId!, {
             ...(typeof args.tabId === "string" ? { tabId: args.tabId } : {}),
             ...(args.containerSelector !== undefined ? { containerSelector: args.containerSelector as string } : {}),
@@ -4601,6 +4603,11 @@ export class BrowserAgentControl {
               this.options.onToolProgress?.(invocation.toolCallId, completed, total);
             },
           });
+          // Each discovery replaces the cached inventory. Say so when it came from another page,
+          // so the agent does not download one category while it believes it combined several.
+          const replaced = previous && previous.pageUrl !== inventory.pageUrl
+            ? { pageUrl: previous.pageUrl, totalCount: previous.totalCount }
+            : null;
           return JSON.stringify({
             pageUrl: inventory.pageUrl,
             inventoryHash: inventory.inventoryHash,
@@ -4614,9 +4621,19 @@ export class BrowserAgentControl {
             categories: inventory.categories,
             sampleNames: inventory.items.slice(0, 12).map((item) => item.name),
             ...(inventory.linkedFiles ? { linkedFiles: inventory.linkedFiles } : {}),
-            note: inventory.linkedFiles
-              ? "The host listed linked files and downloaded nothing. If repeatedNames shows the same icon in several folders, run discovery again with preferVariants or exclude and explain the choice to the author. Then call pack_download_icons once with this inventoryHash."
-              : "The host cached the discovered inventory. After retrying any missing scope, call pack_download_icons with this inventoryHash.",
+            ...(replaced ? { replacedInventory: replaced } : {}),
+            note: [
+              ...(replaced ? [
+                `This discovery replaced the cached inventory from ${replaced.pageUrl} ` +
+                  `(${replaced.totalCount} icons). The host keeps only the latest discovery, and ` +
+                  "pack_download_icons downloads only it. To combine several categories in one Pack, run one " +
+                  "discovery from a page that shows the category controls, with a categorySelector that matches " +
+                  "every wanted category.",
+              ] : []),
+              inventory.linkedFiles
+                ? "The host listed linked files and downloaded nothing. If repeatedNames shows the same icon in several folders, run discovery again with preferVariants or exclude and explain the choice to the author. Then call pack_download_icons once with this inventoryHash."
+                : "The host cached the discovered inventory. After retrying any missing scope, call pack_download_icons with this inventoryHash.",
+            ].join(" "),
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
