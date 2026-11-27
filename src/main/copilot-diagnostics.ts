@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
-import { copilotRuntimeReason } from "../shared/copilot-errors.js";
+import { copilotRuntimeReason, responseFormatProblem } from "../shared/copilot-errors.js";
 import { sanitizePackChatActivityText } from "../shared/pack-chat-activity.js";
 import { sanitizePageText } from "./reference-page.js";
 
@@ -118,6 +118,18 @@ function sanitizeDiagnosticIdentifier(value: unknown): string | undefined {
   return cleaned;
 }
 
+function errorTypeName(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const name = ownValue(error, "name");
+  if (typeof name === "string") return name === "Error" ? undefined : name;
+  try {
+    const constructorName = error.constructor?.name;
+    return typeof constructorName === "string" && constructorName !== "Error" ? constructorName : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function copilotDiagnostic(
   error: unknown,
   requestId: string,
@@ -129,10 +141,13 @@ export function copilotDiagnostic(
   const httpStatus = status(ownValue(error, "status")) ?? status(ownValue(error, "statusCode")) ??
     status(ownValue(response, "status"));
   const runtime = copilotRuntimeReason(error);
-  const upstreamMessage = sanitizeCopilotUpstreamMessage(error);
+  const formatProblem = responseFormatProblem(error);
+  const upstreamMessage = sanitizeCopilotUpstreamMessage(error) ??
+    (formatProblem ? sanitizePackChatActivityText(`Response format: ${formatProblem}`, 300) : undefined);
   const upstreamRequestId = extractCopilotUpstreamRequestId(error);
   const taskName = sanitizeDiagnosticIdentifier(metadata.taskName);
   const modelId = sanitizeDiagnosticIdentifier(metadata.modelId);
+  const errorName = sanitizeDiagnosticIdentifier(errorTypeName(error));
   return {
     timestamp: new Date().toISOString(),
     event: "copilot-request-failed",
@@ -145,6 +160,8 @@ export function copilotDiagnostic(
       ? { rpcCode: code }
       : runtime ? { rpcCode: runtime.code } : {}),
     ...(runtime ? { runtimeReason: runtime.category } : {}),
+    ...(formatProblem ? { responseFormatInvalid: true } : {}),
+    ...(errorName ? { errorName } : {}),
     ...(upstreamMessage ? { upstreamMessage } : {}),
     ...(upstreamRequestId ? { upstreamRequestId } : {}),
     ...(taskName ? { taskName } : {}),

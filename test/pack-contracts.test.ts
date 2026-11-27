@@ -831,3 +831,18 @@ test("reset restores declared initial state and local JSON values have an explic
   };
   assert.throws(() => validatePackLocalValue(arraySchema, Array.from({ length: 64 }, () => Array(128).fill(true))), /JSON limit/);
 });
+
+test("an invalid Pack record names each problem, so one rewrite can fix all of them", async () => {
+  const { validatePatternsRecord } = await import("../src/shared/pack-validation.js");
+  assert.throws(() => validatePatternsRecord({
+    schemaVersion: 1,
+    patterns: [{
+      patternId: "home", name: "Home", type: "dashboard", evidence: [], componentIds: [], tokenIds: [],
+      layouts: [{ regions: [], placements: [], form: null }],
+    }],
+  }), (error: Error) => {
+    assert.match(error.message, /^patterns\.0\.layouts\.0\.profileId: /u);
+    assert.match(error.message, /Also: patterns\.0\.layouts\.0\.stateId: [^;]+; patterns\.0\.layouts\.0\.breakpoint: /u);
+    return true;
+  });
+});

@@ -260,6 +260,12 @@ test("Pack open tab lazily creates an owner-bound browser and rejects non-http t
     activeTabId: string;
   };
   assert.match(listed.activeTabId, /^tab-/u);
+  const onlyTab = await get("browser_close_tab")({ tabId: listed.activeTabId }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(onlyTab.resultType, "failure", "the last open tab stays open");
+  assert.match(onlyTab.textResultForLlm ?? "", /is the only open tab[\s\S]*call browser_navigate/u);
   const snapshot = await get("browser_snapshot")({}) as string;
   assert.match(snapshot, /Address: https:\/\/target\.test/u);
   const second = await get("browser_open_tab")({ url: "https://docs.target.test/" }) as string;

@@ -880,13 +880,18 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
 });
 
 
-test("gates Component Pack preview and completion against the current reviewed evidence", async () => {
+for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component Pack preview and completion against the current ${review} evidence`, async () => {
   const profile = makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!;
   const capture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==";
   const sources = new Map(["evidence-primary", "evidence-second"].map((id, index) =>
     [id, Buffer.concat([Buffer.from(capture, "base64"), Buffer.from([index])])]));
   const evidence = [...sources].map(([id, bytes], index) => ({
     ...makeReceipt(id),
+    review,
+    ...(review === "auto-masked" ? { autoMask: {
+      version: 1 as const, status: "masked" as const, reason: null, framesChecked: 1,
+      masks: [{ x: 0, y: 0, width: 1, height: 1, kind: "account-control" as const }],
+    } } : {}),
     representation: "screenshot" as const,
     filePath: `references/${id}.png`,
     sha256: sha256(bytes),
@@ -987,8 +992,21 @@ test("gates Component Pack preview and completion against the current reviewed e
       }),
     }),
   });
-  service.start({ binding: makeBinding(workspace), review: makeReview(workspace, evidence) });
-  const draft = await waitFor(service);
+  let draft: PackWorkspaceSnapshotV1;
+  if (review === "reviewed") {
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace, evidence) });
+    draft = await waitFor(service);
+  } else {
+    // Auto-masked captures cannot be sent to a model, so the agent path saves the candidate.
+    assert.throws(() => service.start({ binding: makeBinding(workspace), review: makeReview(workspace, evidence) }),
+      /reviewed model-context evidence/u);
+    let current = service.currentSnapshot();
+    for (const receipt of evidence) {
+      current = service.attachDraftEvidence(receipt, { bytes: sources.get(receipt.evidenceId)!, mimeType: "image/png" },
+        makeBinding(current));
+    }
+    draft = service.replaceCandidate(candidate, makeBinding(current));
+  }
   await assert.rejects(service.buildForComponentAgent(makeBinding(draft), false), /Save a Component Pack coverage plan first/u);
   const planned = service.updateCoveragePlan(plan, makeBinding(draft));
   const incomplete = structuredClone(planned);
@@ -1055,6 +1073,15 @@ test("gates Component Pack preview and completion against the current reviewed e
   const preview = await reopened.requestPreview(makeBinding(reopened.currentSnapshot()), "overview", profile.profileId, "default");
   assert.equal(preview.preview.status, "blocked");
   assert.equal(preview.preview.binding?.requestId, stored.snapshot.candidate!.candidateId);
+  if (review !== "auto-masked") return;
+  const unmasked = structuredClone(complete);
+  unmasked.selectedEvidence = unmasked.selectedEvidence.map(({ autoMask: _autoMask, ...receipt }) => receipt);
+  assert.ok(componentPackCoverage(unmasked).blockers.some((gap) => gap.includes("reviewed")),
+    "auto-masked evidence without a masked record does not count");
+  const rejected = service.setDraftEvidenceReview("evidence-second", "rejected", makeBinding(service.currentSnapshot()));
+  assert.equal(rejected.selectedEvidence.find((item) => item.evidenceId === "evidence-second")?.review, "rejected");
+  assert.equal(rejected.patternFidelity?.some((item) => item.evidenceId === "evidence-second"), false);
+  assert.ok(componentPackCoverage(rejected).blockers.some((gap) => gap.includes("distinct reviewed examples")));
 });
 
 test("failed replacement keeps the last saved Pack candidate available after reload", async () => {

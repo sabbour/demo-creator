@@ -509,3 +509,26 @@ test("copies selected receipt-owned assets into the draft with main-derived file
   assert.deepEqual([...assetBytes], [...image]);
   assert.equal(draft.manifest.files.find((file) => file.path === asset.filePath)?.sha256, sha256(image));
 });
+
+test("an empty Component Pack draft saves, reports the save, and the build gate refuses it", async () => {
+  const { componentPackStarterCandidate } = await import("../src/main/pack-creator-workspace.js");
+  const workspace = makeWorkspace([]);
+  const store = { async saveDraft() {} } as unknown as PackStore;
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, async generatePackCandidate() { throw new Error("Not used."); } },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+  });
+  const persisted: number[] = [];
+  service.onPersisted((snapshot) => persisted.push(snapshot.revision));
+  const draft = service.replaceCandidate(componentPackStarterCandidate(workspace), makeBinding(workspace));
+  assert.deepEqual(draft.candidate?.output.components, []);
+  assert.equal(service.isPersisted(), false, "a new revision is not saved yet");
+  await service.saveDraft(makeBinding(draft));
+  assert.equal(service.isPersisted(), true);
+  assert.deepEqual(persisted, [draft.revision]);
+  const { componentPackCoverage } = await import("../src/shared/pack-component-coverage.js");
+  assert.ok(componentPackCoverage(draft).blockers.includes("Save a candidate with at least one reusable component."));
+  await assert.rejects(service.buildForComponentAgent(makeBinding(draft), true),
+    /Component Pack coverage is incomplete/u);
+});

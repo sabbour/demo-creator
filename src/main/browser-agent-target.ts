@@ -31,6 +31,62 @@ export interface ReusedAgentBrowserTargetRestore {
 
 const settledQuietPeriodMs = 1500;
 const openSettleDeadlineMs = 10_000;
+const maxHandoffAttempts = 3;
+
+/** The name of the error that `returnControl` throws when the page moves to another site during handoff. */
+export const leftApprovedSiteErrorName = "BrowserLeftApprovedSiteError";
+
+function isLeftApprovedSiteError(error: unknown): boolean {
+  return error instanceof Error && error.name === leftApprovedSiteErrorName;
+}
+
+async function settleAndReturnControl(
+  isCurrent: () => boolean,
+  lifecycle: AgentBrowserTargetLifecycle,
+  checkNavigationOrigin: ((landedAddress: string) => Promise<void>) | undefined,
+): Promise<void> {
+  await lifecycle.wait(isCurrent, checkNavigationOrigin);
+  if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+  let settledAddress: string | null = null;
+  let approvedOrigin: string | undefined;
+  if (lifecycle.currentAddress) {
+    settledAddress = await lifecycle.currentAddress();
+    const overallDeadline = Date.now() + openSettleDeadlineMs;
+    let quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+    while (Date.now() < quietUntil) {
+      if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+      const delayMs = Math.min(25, Math.max(0, quietUntil - Date.now()));
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+      const observed = await lifecycle.currentAddress();
+      // A sign-in page that posts back to the site keeps its address until the
+      // site answers, so a pending navigation is not a quiet page.
+      if (observed !== settledAddress || lifecycle.navigationPending?.()) {
+        settledAddress = observed;
+        await lifecycle.wait(isCurrent, checkNavigationOrigin);
+        if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+        settledAddress = await lifecycle.currentAddress();
+        quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
+      }
+    }
+    if (!settledAddress || !isHttpAddress(settledAddress)) {
+      throw new Error("The browser did not open an HTTP or HTTPS page.");
+    }
+    await checkNavigationOrigin?.(settledAddress);
+    approvedOrigin = new URL(settledAddress).origin;
+  }
+  if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+  await lifecycle.returnControl(approvedOrigin);
+  if (isCurrent() && lifecycle.currentAddress) {
+    const handedOffAddress = await lifecycle.currentAddress();
+    if (!handedOffAddress || !isHttpAddress(handedOffAddress)) {
+      throw new Error("The browser did not open an HTTP or HTTPS page.");
+    }
+    if (handedOffAddress !== settledAddress) {
+      await checkNavigationOrigin?.(handedOffAddress);
+    }
+  }
+}
 
 function isHttpAddress(address: string): boolean {
   try {
@@ -83,45 +139,15 @@ export async function completeAgentBrowserTargetOpen(
   if (!isCurrent()) throw new Error("The browser open request is no longer current.");
   try {
     await lifecycle.navigate(address);
-    await lifecycle.wait(isCurrent, checkNavigationOrigin);
-    if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-    let settledAddress: string | null = null;
-    let approvedOrigin: string | undefined;
-    if (lifecycle.currentAddress) {
-      settledAddress = await lifecycle.currentAddress();
-      const overallDeadline = Date.now() + openSettleDeadlineMs;
-      let quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
-      while (Date.now() < quietUntil) {
-        if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-        const delayMs = Math.min(25, Math.max(0, quietUntil - Date.now()));
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-        if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-        const observed = await lifecycle.currentAddress();
-        // A sign-in page that posts back to the site keeps its address until the
-        // site answers, so a pending navigation is not a quiet page.
-        if (observed !== settledAddress || lifecycle.navigationPending?.()) {
-          settledAddress = observed;
-          await lifecycle.wait(isCurrent, checkNavigationOrigin);
-          if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-          settledAddress = await lifecycle.currentAddress();
-          quietUntil = Math.min(overallDeadline, Date.now() + settledQuietPeriodMs);
-        }
-      }
-      if (!settledAddress || !isHttpAddress(settledAddress)) {
-        throw new Error("The browser did not open an HTTP or HTTPS page.");
-      }
-      await checkNavigationOrigin?.(settledAddress);
-      approvedOrigin = new URL(settledAddress).origin;
-    }
-    if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-    await lifecycle.returnControl(approvedOrigin);
-    if (isCurrent() && lifecycle.currentAddress) {
-      const handedOffAddress = await lifecycle.currentAddress();
-      if (!handedOffAddress || !isHttpAddress(handedOffAddress)) {
-        throw new Error("The browser did not open an HTTP or HTTPS page.");
-      }
-      if (handedOffAddress !== settledAddress) {
-        await checkNavigationOrigin?.(handedOffAddress);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await settleAndReturnControl(isCurrent, lifecycle, checkNavigationOrigin);
+        break;
+      } catch (error) {
+        // A sign-in redirect chain can pause longer than the quiet period and then move on.
+        // The browser stays in manual control, so settle on the new page, check its
+        // origin again, and hand off again.
+        if (attempt >= maxHandoffAttempts || !isLeftApprovedSiteError(error)) throw error;
       }
     }
   } catch (error) {

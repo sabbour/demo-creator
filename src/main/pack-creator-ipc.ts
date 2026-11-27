@@ -90,6 +90,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.discardBrowserCapture(window, args[0]));
   handle(packCreatorIpcChannels.reviewBrowserEvidence, 1, (window, args) =>
     options.workspaces.reviewBrowserEvidence(window, args[0]));
+  handle(packCreatorIpcChannels.decideAgentEvidence, 1, (window, args) =>
+    options.workspaces.decideAgentEvidence(window, args[0]));
   handle(packCreatorIpcChannels.sendDisclosure, 1, (window, args) =>
     options.workspaces.getSendDisclosure(window, packIdSchema.parse(args[0])));
   handle(packCreatorIpcChannels.acceptanceData, 1, (window, args) =>

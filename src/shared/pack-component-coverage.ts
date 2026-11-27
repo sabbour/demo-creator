@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { packCoveragePageTypes, packCoverageStates, type PackWorkspaceSnapshotV1 } from "./pack-creator.js";
-import { packIdSchema, packPatternsSchemaV1, packTextSchema } from "./packs.js";
+import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema } from "./packs.js";
 
 export const packDesignCategories = {
   "color-neutrals": "Neutral colors",
@@ -21,7 +21,8 @@ export const packDesignCategories = {
   density: "Density",
 } as const;
 
-const designValuesSchema = z.strictObject({
+/** The record in design/values.json. */
+export const packDesignValuesSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   categories: z.partialRecord(z.enum(Object.keys(packDesignCategories) as
     Array<keyof typeof packDesignCategories>), z.array(z.strictObject({
@@ -45,9 +46,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const output = snapshot.candidate?.output;
   const file = (path: string) => readJson(output?.files.find((item) => item.path === path)?.content);
   const patterns = packPatternsSchemaV1.safeParse(file("design/patterns.json")).data?.patterns ?? [];
-  const values = designValuesSchema.safeParse(file("design/values.json")).data?.categories;
+  const values = packDesignValuesSchemaV1.safeParse(file("design/values.json")).data?.categories;
   const reviewed = new Map(snapshot.selectedEvidence
-    .filter((item) => item.review === "reviewed" && snapshot.brief.sourceIds.includes(item.sourceId))
+    .filter((item) => isAcceptedPackEvidenceReview(item) && snapshot.brief.sourceIds.includes(item.sourceId))
     .map((item) => [item.evidenceId, item]));
   const selected = new Set(output?.selectedEvidenceIds);
   const blockers: string[] = [];

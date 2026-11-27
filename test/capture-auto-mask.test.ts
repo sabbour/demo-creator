@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { chromium, type Page } from "playwright-core";
+import {
+  applyCaptureMasks,
+  planCaptureMasks,
+  scanPageForCaptureMasks,
+  type CaptureMaskScan,
+} from "../src/main/capture-auto-mask.js";
+import { decodeRgbaPng } from "../src/main/component-capture-tools.js";
+
+const pages: Record<string, string> = {
+  "https://app.example/": `<!doctype html><body style="margin:0;font:14px sans-serif;background:#fff;color:#111">
+    <header role="banner" style="height:48px;display:flex;align-items:center;padding:0 8px">
+      <h1 id="title" style="font-size:16px;margin:0">Resource groups</h1>
+      <button id="account" class="account-manager" style="margin-left:auto;width:240px;height:40px;background:#fff;border:0;text-align:left">
+        <span>jordan.rivera@fabrikam.com</span><br><span>FABRIKAM INC</span>
+      </button>
+    </header>
+    <p id="tenant-line" style="margin:8px">Directory: fabrikam.onmicrosoft.com</p>
+    <p style="margin:8px"><a id="alias-resource" href="#">rivera-inference</a> <a id="other-resource" href="#">gpu-auto</a></p>
+    <iframe id="blade" src="https://content.app.example/blade" style="position:absolute;left:40px;top:120px;width:500px;height:300px;border:0"></iframe>
+    PLACEHOLDER
+  </body>`,
+  "https://content.app.example/blade": `<!doctype html><body style="margin:0;font:14px sans-serif;background:#fff;color:#111">
+    <p id="owner" style="margin:8px">Owner: casey.lee@fabrikam.com</p>
+    <input id="name" value="rg-casey-prod" style="margin:8px;width:200px">
+    <p id="plain" style="margin:8px">Create a resource group</p>
+  </body>`,
+  "https://ads.other.example/ad": `<!doctype html><body><p>Third-party offer</p></body>`,
+};
+
+const isFrameAllowed = (origin: string) => origin === "https://content.app.example";
+
+async function withPage(extra: string, run: (page: Page) => Promise<void>) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 600 }, deviceScaleFactor: 1 });
+    await context.route("**/*", (route) => {
+      const url = route.request().url();
+      const body = url === "https://app.example/" ? pages[url]!.replace("PLACEHOLDER", extra) : pages[url];
+      return body
+        ? route.fulfill({ status: 200, contentType: "text/html", body })
+        : route.fulfill({ status: 404, body: "" });
+    });
+    const page = await context.newPage();
+    await page.goto("https://app.example/");
+    await page.frameLocator("#blade").locator("#plain").waitFor();
+    await run(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+type Box = { x: number; y: number; width: number; height: number };
+const covers = (mask: Box, box: Box) =>
+  mask.x <= box.x && mask.y <= box.y &&
+  mask.x + mask.width >= box.x + box.width && mask.y + mask.height >= box.y + box.height;
+const overlaps = (mask: Box, box: Box) =>
+  mask.x < box.x + box.width && box.x < mask.x + mask.width &&
+  mask.y < box.y + box.height && box.y < mask.y + mask.height;
+
+async function textBox(page: Page, selector: string, frame = false): Promise<Box> {
+  const root = frame ? page.frameLocator("#blade") : page;
+  const box = await root.locator(selector).evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const rect = range.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+  const offset = frame ? (await page.locator("#blade").boundingBox())! : { x: 0, y: 0 };
+  return { ...box, x: box.x + offset.x, y: box.y + offset.y };
+}
+
+test("auto masks cover account, email, tenant, and form text in the top page and a readable frame", async () => {
+  await withPage("", async (page) => {
+    const before = await scanPageForCaptureMasks(page, isFrameAllowed);
+    const png = new Uint8Array(await page.screenshot({ type: "png" }));
+    const after = await scanPageForCaptureMasks(page, isFrameAllowed);
+    assert.equal(before.failure, null);
+    assert.equal(before.framesChecked, 2);
+    const plan = planCaptureMasks([before, after], { width: 900, height: 600, address: page.url() });
+    assert.equal(plan.status, "masked", JSON.stringify(plan));
+    if (plan.status !== "masked") return;
+
+    const account = (await page.locator("#account").boundingBox())!;
+    const blade = (await page.locator("#blade").boundingBox())!;
+    const nameBox = (await page.frameLocator("#blade").locator("#name").boundingBox())!;
+    const sensitive = [
+      ["account button", account],
+      ["tenant line", await textBox(page, "#tenant-line")],
+      ["frame owner email", await textBox(page, "#owner", true)],
+      ["frame form value", { ...nameBox, x: nameBox.x, y: nameBox.y }],
+      ["resource name with the signed-in alias", await textBox(page, "#alias-resource")],
+    ] as const;
+    for (const [label, box] of sensitive) {
+      assert.ok(plan.masks.some((mask) => covers(mask, box)), `${label} is masked`);
+    }
+    assert.ok(blade.x > 0);
+    for (const box of [await textBox(page, "#title"), await textBox(page, "#other-resource"), await textBox(page, "#plain", true)]) {
+      assert.equal(plan.masks.some((mask) => overlaps(mask, box)), false, "generic labels stay visible");
+    }
+
+    const masked = decodeRgbaPng(applyCaptureMasks(png, plan.masks));
+    const original = decodeRgbaPng(png);
+    const colors = (image: typeof masked, box: Box) => {
+      const seen = new Set<string>();
+      for (let y = Math.ceil(box.y); y < Math.floor(box.y + box.height); y++) {
+        for (let x = Math.ceil(box.x); x < Math.floor(box.x + box.width); x++) {
+          const offset = (y * image.width + x) * 4;
+          seen.add(`${image.rgba[offset]},${image.rgba[offset + 1]},${image.rgba[offset + 2]},${image.rgba[offset + 3]}`);
+        }
+      }
+      return seen;
+    };
+    for (const [label, box] of sensitive) {
+      assert.ok(colors(original, box).size > 1, `${label} has visible content before masking`);
+      assert.equal(colors(masked, box).size, 1, `${label} is one opaque color after masking`);
+    }
+  });
+});
+
+test("captures stay pending when a visible frame cannot be read", async () => {
+  await withPage(
+    `<iframe id="ad" src="https://ads.other.example/ad" style="position:absolute;left:600px;top:120px;width:200px;height:200px;border:0"></iframe>`,
+    async (page) => {
+      await page.frameLocator("#ad").locator("p").waitFor();
+      const scan = await scanPageForCaptureMasks(page, isFrameAllowed);
+      const plan = planCaptureMasks([scan, scan], { width: 900, height: 600, address: page.url() });
+      assert.equal(plan.status, "pending");
+      assert.match(plan.status === "pending" ? plan.reason : "", /another site/u);
+    },
+  );
+});
+
+test("captures stay pending when detection fails or the page moves", async () => {
+  const failing = {
+    url: () => "https://app.example/",
+    mainFrame: () => ({
+      url: () => "https://app.example/",
+      childFrames: () => [],
+      evaluate: async () => { throw new Error("Execution context was destroyed."); },
+    }),
+  } as unknown as Page;
+  const failed = await scanPageForCaptureMasks(failing, isFrameAllowed);
+  const failedPlan = planCaptureMasks([failed, failed], { width: 900, height: 600, address: "https://app.example/" });
+  assert.deepEqual(failedPlan.status === "pending" && failedPlan.reason,
+    "The page could not be checked for sensitive content.");
+
+  const scan: CaptureMaskScan = {
+    address: "https://app.example/", viewport: { width: 900, height: 600 }, scroll: { x: 0, y: 0 },
+    framesChecked: 1, candidates: [], failure: null,
+  };
+  const moved = planCaptureMasks([scan, { ...scan, scroll: { x: 0, y: 120 } }],
+    { width: 900, height: 600, address: scan.address });
+  assert.match(moved.status === "pending" ? moved.reason : "", /moved or changed/u);
+  const missing = planCaptureMasks([], { width: 900, height: 600, address: scan.address });
+  assert.equal(missing.status, "pending");
+});

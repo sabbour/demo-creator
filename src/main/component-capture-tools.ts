@@ -1802,13 +1802,13 @@ function makeMask(
   return output;
 }
 
-interface DecodedRgba {
+export interface DecodedRgba {
   width: number;
   height: number;
   rgba: Uint8Array;
 }
 
-function decodeRgbaPng(input: Uint8Array): DecodedRgba {
+export function decodeRgbaPng(input: Uint8Array): DecodedRgba {
   if (input.byteLength > componentCaptureLimits.pngBytes ||
       input.byteLength < 33 ||
       input[0] !== 0x89 || input[1] !== 0x50 || input[2] !== 0x4e || input[3] !== 0x47) {
@@ -1884,7 +1884,7 @@ function decodeRgbaPng(input: Uint8Array): DecodedRgba {
   return { width, height, rgba };
 }
 
-function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Array {
+export function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Array {
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);

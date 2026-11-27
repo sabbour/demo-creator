@@ -180,3 +180,36 @@ test("explainFailureWithLastToolError names the last failed step instead of a ge
   const generic = new Error(copilotRequestFailedMessage);
   assert.equal(explainFailureWithLastToolError(generic, undefined), generic);
 });
+
+test("a successful step after a failed step is reported, so an old failure does not explain a later stop", async () => {
+  const events: string[] = [];
+  const closeTab = fakeTool("browser_close_tab", () => ({
+    textResultForLlm: "tab-1 is the only open tab, so it was not closed.",
+    resultType: "failure",
+  }));
+  const listTabs = fakeTool("browser_list_tabs", () => JSON.stringify({ activeTabId: "tab-1" }));
+  const [guardedClose, guardedList] = guardAgentToolLoops([closeTab, listTabs], {
+    onToolFailure: ({ toolName }) => events.push(`failure:${toolName}`),
+    onToolSuccess: (toolName) => events.push(`success:${toolName}`),
+  });
+  await guardedClose!.handler!({ tabId: "tab-1" }, invocation);
+  await guardedList!.handler!({}, invocation);
+  assert.deepEqual(events, ["failure:browser_close_tab", "success:browser_list_tabs"]);
+});
+
+test("a tool result over the readable limit is shortened with a hint to narrow the scope", async () => {
+  const { toolResultByteLimit } = await import("../src/main/agent-tool-loop-guard.js");
+  const large = JSON.stringify({ nodes: Array.from({ length: 2000 }, (_, index) => ({ id: `node-${index}`, role: "region" })) });
+  const small = "{\"nodes\":[]}";
+  const snapshot = fakeTool("browser_component_snapshot", (args) => (args as { small?: boolean }).small ? small : large);
+  const failing = fakeTool("pack_workspace_read", () => ({ textResultForLlm: large, resultType: "failure" }));
+  const [guardedSnapshot, guardedRead] = guardAgentToolLoops([snapshot, failing]);
+  const capped = String(await guardedSnapshot!.handler!({}, invocation));
+  assert.ok(Buffer.byteLength(large) > toolResultByteLimit);
+  assert.ok(Buffer.byteLength(capped) <= toolResultByteLimit);
+  assert.match(capped, /\[Truncated by Demo Creator: this browser_component_snapshot result has \d+ KB[\s\S]*Narrow the scope/u);
+  assert.equal(await guardedSnapshot!.handler!({ small: true }, invocation), small, "a small result is unchanged");
+  const failed = await guardedRead!.handler!({}, invocation) as { textResultForLlm: string; resultType: string };
+  assert.equal(failed.resultType, "failure");
+  assert.ok(Buffer.byteLength(failed.textResultForLlm) <= toolResultByteLimit);
+});

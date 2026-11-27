@@ -288,7 +288,12 @@ test("mid-stream SDK errors and final validation errors never publish a candidat
       context.client.lateListener?.("late");
       assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "error"]);
       const last = context.events.at(-1)!;
-      assert.equal(last.type === "error" && last.message, copilotRequestFailedMessage);
+      if (invalidFinal) {
+        assert.match(last.type === "error" ? last.message : "",
+          /^The agent's reply did not match the required response format \(story\.cues\[0\]\.id: /u);
+      } else {
+        assert.equal(last.type === "error" && last.message, copilotRequestFailedMessage);
+      }
       assert.equal(JSON.stringify(context.events).includes("private-id"), false);
       assert.deepEqual(context.store.getSavedProject(), context.project);
     } finally { await context.copilot.stop(); await context.directory.cleanup(); }

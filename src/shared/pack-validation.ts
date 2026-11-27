@@ -12,7 +12,7 @@ import {
   type PackLocalSchemaV1, type PackJsonValue, type PackComponentV1, type PackFileV1,
   type PackBuildResultV1, type PackEvidenceReceiptV1,
   packValidationArtifactSchemaV1, type PackValidationInputHashesV1,
-  packVersionSchema,
+  packVersionSchema, isAcceptedPackEvidenceReview,
 } from "./packs.js";
 import {
   packWorkspaceSnapshotSchemaV1, packCreatorWorkflowOutputSchemaV1, packSendReviewSchemaV1,
@@ -89,8 +89,12 @@ function parse<T>(
   assertBoundedJson(value, false, maxNodes, maxDepth);
   const result = schema.safeParse(value);
   if (!result.success) {
-    const issue = result.error.issues[0];
-    throw new PackContractError(issue?.path.join(".") || "$", issue?.message ?? "Invalid Pack record.");
+    const [issue, ...others] = result.error.issues;
+    // Name every problem, up to a bound, so an author or agent can fix the record in one pass.
+    const more = others.slice(0, 9).map((item) => `${item.path.join(".") || "$"}: ${item.message}`);
+    const remaining = others.length - more.length;
+    throw new PackContractError(issue?.path.join(".") || "$", (issue?.message ?? "Invalid Pack record.") +
+      (more.length ? ` Also: ${more.join("; ")}${remaining > 0 ? `; ${remaining} more` : ""}.` : ""));
   }
   return result.data;
 }
@@ -558,7 +562,7 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
       if (record.check === "fidelity") requireThat(record.fidelityThreshold !== null && record.scope === "product-capture", "validation.fidelityThreshold", "A fidelity threshold and product evidence are required.");
       if (record.check === "isolation") requireThat(record.scope === "native", "validation.scope", "Offline schemas do not prove isolation.");
       if (record.check === "evidence") requireThat(manifest.productBuild.status === "captured" && manifest.references.length > 0 &&
-        manifest.components.every((c) => c.evidenceIds.length > 0) && manifest.references.every((r) => r.review === "reviewed"), "validation.evidence", "Required reviewed evidence is missing.");
+        manifest.components.every((c) => c.evidenceIds.length > 0) && manifest.references.every(isAcceptedPackEvidenceReview), "validation.evidence", "Required reviewed evidence is missing.");
       if (record.check === "build") requireThat(build.status === "succeeded", "validation.build", "An unbuilt draft cannot pass build validation.");
     }
     requireThat(record.inputHashes.runtime === manifest.runtimeManifestHash, "validation.inputHashes.runtime", "Stale runtime validation.");
@@ -577,7 +581,7 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     requireThat(build.status === "succeeded", "status", "Executable candidates require a successful build.");
     requireThat(manifest.productBuild.status === "captured" &&
       manifest.components.every((c) => c.evidenceIds.length > 0) &&
-      manifest.references.every((r) => r.review === "reviewed") &&
+      manifest.references.every(isAcceptedPackEvidenceReview) &&
       manifest.validation.filter((record) => record.check !== "rights").every((record) => record.status === "passing") &&
       manifest.validation.filter((record) => record.check !== "rights").every((record) => record.inputHashes.candidate &&
         record.inputHashes.build), "status", "Every current evidence, rights, build, fidelity, and isolation check must pass.");
@@ -612,7 +616,8 @@ export function validatePackManifestV2IconCollection(
     requireThat(receipt.assetId !== null && receipt.representation === "icon" &&
       (receipt.schemaVersion === 2 || receipt.renderProfile === null),
       "references", "An icon receipt with no screen profile is required.");
-    requireThat(receipt.review !== "rejected" && receipt.provenance?.kind !== "synthetic-browser-fixture",
+    requireThat(receipt.review !== "rejected" && receipt.review !== "auto-masked" &&
+      receipt.provenance?.kind !== "synthetic-browser-fixture",
       "references.review", "Synthetic or rejected evidence cannot supply an original icon.");
     if (receipt.schemaVersion === 2) {
       requireThat(["source-file", "shared-browser"].includes(receipt.provenance.kind),
@@ -801,14 +806,14 @@ export function packEvidenceGapsV1(
       productReceipts.some((receipt) => receipt.productBuild.trim() !== build)) {
     gaps.push("Capture product evidence with one recorded product build.");
   }
-  if (manifest.references.some((receipt) => receipt.review !== "reviewed")) {
+  if (manifest.references.some((receipt) => !isAcceptedPackEvidenceReview(receipt))) {
     gaps.push("Review every selected product evidence receipt.");
   }
   if (manifest.components.some((component) => component.evidenceIds.length === 0)) {
     gaps.push("Link reviewed product evidence to every component.");
   }
   for (const profile of manifest.compatibility.renderProfiles) {
-    const matching = manifest.references.filter((receipt) => receipt.review === "reviewed" &&
+    const matching = manifest.references.filter((receipt) => isAcceptedPackEvidenceReview(receipt) &&
       receipt.provenance?.kind === "public-web" && receipt.productBuild.trim() === build &&
       receipt.renderProfile !== null && equalJson(receipt.renderProfile, profile));
     for (const representation of ["screenshot", "dom", "styles"] as const) {
@@ -880,7 +885,7 @@ function validatePackValidationArtifacts(
       const expectedProfiles = manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
       const capturedProfiles = manifest.references
         .filter((receipt) => receipt.representation === "screenshot" && receipt.renderProfile !== null &&
-          receipt.review === "reviewed" && receipt.provenance?.kind === "public-web")
+          isAcceptedPackEvidenceReview(receipt) && receipt.provenance?.kind === "public-web")
         .map((receipt) => receipt.renderProfile!.profileId);
       requireThat(packEvidenceGapsV1(manifest).length === 0 &&
         expectedProfiles.every((profileId) => capturedProfiles.includes(profileId)) &&

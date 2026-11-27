@@ -27,6 +27,31 @@ test("Component Pack editor keeps comparison failures below the pixel limit", ()
   assert.equal(pattern.structureDifferences.length, 1);
 });
 
+test("Component Pack editor lists planned components that the draft does not contain yet", () => {
+  const fixture = componentPackEditorFixture();
+  const savedId = fixture.candidate!.output.components[0]!.componentId;
+  const plan = (componentId: string) => ({
+    componentId,
+    states: {
+      default: { status: "capture" as const, stateId: "default" },
+      disabled: { status: "not-applicable" as const, reason: "No disabled state.", evidenceIds: [] },
+    },
+  });
+  const coveragePlan = { schemaVersion: 1 as const, pages: {}, components: [plan("planned-widget"), plan(savedId)] };
+  const empty = {
+    ...fixture,
+    candidate: { ...fixture.candidate!, output: { ...fixture.candidate!.output, components: [] } },
+    coveragePlan,
+  };
+  const model = componentPackEditorModel(empty);
+  assert.deepEqual(model.plannedComponents.map((item) => item.componentId), ["planned-widget", savedId]);
+  assert.equal(model.plannedComponents[0]!.states.get("default"), "capture");
+  assert.equal(model.plannedComponents[0]!.states.get("disabled"), "not-applicable");
+  assert.equal(createComponentPackEditorState(empty).componentId, "planned-widget");
+  assert.deepEqual(componentPackEditorModel({ ...fixture, coveragePlan }).plannedComponents
+    .map((item) => item.componentId), ["planned-widget"], "a saved component is not listed as planned");
+});
+
 test("Component Pack editor actions and views are present without inline site markup", async () => {
   const source = await readFile("src/renderer/component-pack-editor/editor.ts", "utf8");
   for (const view of ["Overview", "Design values", "Components", "Pages and forms", "Coverage"]) {

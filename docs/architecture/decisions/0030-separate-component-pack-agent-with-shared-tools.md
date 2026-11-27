@@ -87,6 +87,62 @@ defines the layout artifact and applies the original 1% limit to each
 page-level case. Add coverage for layout bounds, privacy, and evidence
 binding without expanding browser permissions.
 
+<a id="amendment-automatic-masking-of-agent-captures"></a>
+
+## Amendment: Automatic masking of agent captures
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date:** 2026-11-27.
+
+Screenshots that the agent captures with `pack_capture_evidence` stayed
+pending, and the app gave the author no way to review them. The coverage
+gate and fidelity comparison count only reviewed evidence, so an
+unattended run could never finish. On 2026-11-27 the user chose to count
+agent captures that pass automatic masking as reviewed.
+
+| Option | Trade-off |
+| --- | --- |
+| Add an author review step for each agent capture. | A person checks every image. Unattended runs stop until the author reviews. |
+| Count captures that pass automatic masking as reviewed. | Runs reach coverage and fidelity without a person. Detection decides what is hidden, so the author can still re-review or reject each capture. |
+
+**Decision.** Main masks each agent capture before it saves the image:
+
+1. Immediately before and after the screenshot, Main reads the visible
+   text, form fields, and account controls of the top page and of each
+   frame that the capture tools are allowed to read. The read uses the same
+   detection as the text redaction in `capture-redaction.ts`.
+2. Main paints an opaque fill over every element that the text redaction
+   would replace: account, persona, and tenant controls, email addresses,
+   names, IDs, tokens, and form values. Main also masks text that contains
+   the email alias or name words shown in the account control, such as a
+   resource named after the user. The receipt records each mask
+   rectangle and its kind, with no source text.
+3. The receipt gets the review value `auto-masked`. The coverage gate and
+   fidelity comparison accept it. Comparisons ignore the masked pixels.
+4. The capture stays `pending`, with the reason in the receipt and the
+   tool result, when Main cannot place the masks safely. This applies when
+   detection fails, a visible frame cannot be read, the page moves or
+   changes during capture, the page has too much content to check, the
+   capture size does not match the viewport, or more than 512 regions need
+   masks.
+5. The editor review queue lists agent captures. The author can accept or
+   reject each one. A rejected capture no longer counts. A decision clears
+   the comparison results that used the capture.
+
+Model Send consent keeps its rules: Send requires an author review
+and an explicit model-use approval. Auto-masked captures stay local.
+
+**Consequences.**
+
+- Unattended runs can reach coverage and fidelity.
+- Detection gaps become pixel leaks rather than pending reviews. Text drawn
+  on a canvas, text in closed shadow roots, and content that the page hides
+  from the document model are not detected. The author review queue and the
+  pending fallback limit this risk.
+- Masks reduce the pixels that fidelity compares. A comparison with masks
+  over more than 5% of the image reports missing evidence.
+
 ## Related decisions
 
 - [ADR 0017](./0017-isolated-pack-preview-helper.md): isolated Pack preview.

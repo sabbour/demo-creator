@@ -86,8 +86,52 @@ export function copilotErrorMessage(error: unknown, sdkError = false): string {
   if (/unsupported model|model is not supported|model.{0,30}not supported/i.test(message)) {
     return unsupportedModelMessage;
   }
+  const format = responseFormatProblem(error);
+  if (format) {
+    return `The agent's reply did not match the required response format (${format}). ` +
+      "Send a new message to try again.";
+  }
   if (sdkError || /execution failed|HTTP \d{3}|request[- _]?id\s*[:=]/i.test(message)) {
     return copilotRequestFailedMessage;
   }
   return message;
+}
+
+/**
+ * Describes why a model reply failed to parse or validate, using only field paths and schema
+ * messages. Returns undefined for other errors. Zod keeps `message` in a getter, so a generic
+ * reader of own `message` values sees nothing.
+ */
+export function responseFormatProblem(error: unknown, depth = 0): string | undefined {
+  if (depth > 3 || ((typeof error !== "object" || error === null) && typeof error !== "function")) {
+    return undefined;
+  }
+  const issues = ownValue(error, "issues");
+  if (Array.isArray(issues) && issues.length) {
+    const described = issues.slice(0, 3).map((issue: unknown) => {
+      const path = ownValue(issue, "path");
+      const text = ownValue(issue, "message");
+      const where = Array.isArray(path) && path.length
+        ? path.map((part) => typeof part === "number" ? `[${part}]`
+          : typeof part === "string" && /^[A-Za-z0-9_$-]{1,64}$/u.test(part) ? `.${part}` : ".[key]")
+          .join("").replace(/^\./u, "")
+        : "reply";
+      const reason = typeof text === "string"
+        ? text.replace(/[\u0000-\u001f\u007f]+/gu, " ").trim().slice(0, 120)
+        : "invalid value";
+      return `${where}: ${reason}`;
+    });
+    return described.join("; ") + (issues.length > 3 ? `; ${issues.length - 3} more` : "");
+  }
+  if (error instanceof SyntaxError && /JSON/u.test(error.message)) {
+    return "the reply was not complete JSON";
+  }
+  for (const key of ["cause", "error"]) {
+    const child = ownValue(error, key);
+    if (child !== undefined && child !== error) {
+      const nested = responseFormatProblem(child, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
 }

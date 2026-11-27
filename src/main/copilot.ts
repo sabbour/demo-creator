@@ -440,7 +440,7 @@ export class CopilotService {
                     durationMs: start ? Date.now() - start.at : -1,
                     success: Boolean(event.data.success),
                     errorCode: event.data.error?.code,
-                    resultChars: event.data.result?.content?.length ?? 0,
+                    resultChars: event.data.result?.content?.length ?? event.data.error?.message?.length ?? 0,
                   });
                 }),
               ];
@@ -2008,6 +2008,7 @@ export class CopilotService {
           browserTools: rawBrowserTools,
           onToolLoopStop: (message) => stopForToolLoop?.(message),
           onToolFailure: ({ label, reason }) => { lastToolFailure = { label, reason }; },
+          onToolSuccess: () => { lastToolFailure = undefined; },
         })
       : undefined;
     if (expectedDisclosure !== undefined && (!agentRuntime || formatAgentDisclosure(agentRuntime) !== expectedDisclosure)) {

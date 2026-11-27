@@ -1508,7 +1508,8 @@ test("a different origin leaves the Pack browser in manual control during handof
       wait: (current) => h.controller.waitForAgentHandoff(h.window, opened.browserId, 500, current),
       currentAddress: () => h.controller.ownedControlTargetAddress(h.window, opened.browserId),
       onNavigationOrigin: async (address) => {
-        assert.equal(address, approvedPage);
+        // The page moved to another site during handoff; the retry asks again and the author denies it.
+        if (address !== approvedPage) throw new Error(`The user did not approve access to ${address}`);
         if (phase === "approval" && ++checks === 1) {
           notifyApprovalStarted();
           await approvalFinished;
@@ -1521,7 +1522,7 @@ test("a different origin leaves the Pack browser in manual control during handof
       cancel: async () => {},
       target: () => h.controller.agentControlTarget(h.window, opened.browserId),
     });
-    const rejected = assert.rejects(attempt, /left the approved site before sharing/u);
+    const rejected = assert.rejects(attempt, /left the approved site before sharing|did not approve access/u);
     if (phase === "approval") {
       await Promise.race([approvalStarted, attempt]);
       h.host.uri = otherPage;

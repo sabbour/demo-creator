@@ -443,6 +443,62 @@ test("navigation away from approved page during returnControl rejects and cancel
   assert.equal(cancelled, true);
 });
 
+test("a sign-in redirect that moves the page during handoff settles again, checks the new origin, and hands off", async () => {
+  const { leftApprovedSiteErrorName } = await import("../src/main/browser-agent-target.js");
+  let address = "https://portal.example.test/";
+  let handoffs = 0;
+  const checked: string[] = [];
+  const target = await completeAgentBrowserTargetOpen(
+    "https://portal.example.test/",
+    () => true,
+    {
+      navigate: async () => {},
+      wait: async () => {},
+      returnControl: async () => {
+        handoffs++;
+        if (handoffs === 1) {
+          address = "https://regional.portal.example.test/home";
+          throw Object.assign(new Error("The browser left the approved site before sharing."),
+            { name: leftApprovedSiteErrorName });
+        }
+      },
+      state: async () => { throw new Error("State should not be read."); },
+      restoreManual: async () => {},
+      cancel: async () => { throw new Error("A successful retry does not cancel."); },
+      target: () => ({ browserId: "browser-sso", port: 43210 }),
+      currentAddress: () => address,
+    },
+    async (landed) => { checked.push(landed); },
+  );
+  assert.equal(target.browserId, "browser-sso");
+  assert.equal(handoffs, 2);
+  assert.deepEqual([...new Set(checked)],
+    ["https://portal.example.test/", "https://regional.portal.example.test/home"]);
+});
+
+test("a denied origin after a moved handoff still rejects and cancels", async () => {
+  const { leftApprovedSiteErrorName } = await import("../src/main/browser-agent-target.js");
+  let address = "https://approved.test/";
+  let cancelled = false;
+  await assert.rejects(completeAgentBrowserTargetOpen("https://approved.test/", () => true, {
+    navigate: async () => {},
+    wait: async () => {},
+    returnControl: async () => {
+      address = "https://other.test/";
+      throw Object.assign(new Error("The browser left the approved site before sharing."),
+        { name: leftApprovedSiteErrorName });
+    },
+    state: async () => { throw new Error("State should not be read."); },
+    restoreManual: async () => {},
+    cancel: async () => { cancelled = true; },
+    target: () => null,
+    currentAddress: () => address,
+  }, async (landed) => {
+    if (landed !== "https://approved.test/") throw new Error(`The user did not approve access to ${landed}`);
+  }), /did not approve access to https:\/\/other\.test/u);
+  assert.equal(cancelled, true);
+});
+
 test("settling on an approved page after passing through an unapproved redirect checks only the settled origin before returnControl", async () => {
   let address = "about:blank";
   const checked: string[] = [];

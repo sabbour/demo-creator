@@ -34,9 +34,16 @@ export interface ComponentPackDesignValue {
   evidenceId: string | null;
 }
 
+export interface ComponentPackPlannedComponent {
+  componentId: string;
+  states: Map<string, "capture" | "not-applicable" | "blocked">;
+}
+
 export interface ComponentPackEditorModel {
   snapshot: PackWorkspaceSnapshotV1;
   components: PackComponentV1[];
+  /** Components in the coverage plan that the draft does not contain yet. */
+  plannedComponents: ComponentPackPlannedComponent[];
   patterns: PackPatternsV1["patterns"];
   values: Record<string, ComponentPackDesignValue[]>;
   coverage: ReturnType<typeof componentPackCoverage>;
@@ -82,7 +89,7 @@ export function createComponentPackEditorState(
     query: "",
     result: "all",
     category: "all",
-    componentId: component?.componentId ?? "",
+    componentId: component?.componentId ?? snapshot.coveragePlan?.components[0]?.componentId ?? "",
     stateId: component?.supportedStates.find((item) => item.stateId === "open")?.stateId
       ?? component?.supportedStates[0]?.stateId ?? "",
     profileId: snapshot.candidate?.output.compatibility.renderProfiles[0]?.profileId ?? "",
@@ -115,9 +122,18 @@ export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): Com
       result,
     ]),
   );
+  const components = snapshot.candidate?.output.components ?? [];
+  const savedIds = new Set(components.map((component) => component.componentId));
   return {
     snapshot,
-    components: snapshot.candidate?.output.components ?? [],
+    components,
+    plannedComponents: (snapshot.coveragePlan?.components ?? [])
+      .filter((item) => !savedIds.has(item.componentId))
+      .map((item) => ({
+        componentId: item.componentId,
+        states: new Map(Object.entries(item.states).flatMap(([state, entry]) =>
+          entry ? [[state, entry.status] as const] : [])),
+      })),
     patterns,
     values: parsedValues?.categories ?? {},
     coverage: componentPackCoverage(snapshot),

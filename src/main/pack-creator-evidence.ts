@@ -103,6 +103,14 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     this.evidence.delete(evidenceId);
   }
 
+  updateReview(evidenceId: string, review: "reviewed" | "rejected"): PackEvidenceReceiptV1 {
+    const stored = this.evidence.get(evidenceId);
+    if (!stored) throw new Error("The Pack capture is not available.");
+    const receipt = packEvidenceReceiptSchemaV1.parse({ ...stored.receipt, review });
+    this.evidence.set(evidenceId, { ...stored, receipt });
+    return structuredClone(receipt);
+  }
+
   clear(): void {
     this.evidence.clear();
   }

@@ -4794,15 +4794,25 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     assert.match(JSON.stringify(refused), /0 of 2 distinct reviewed examples/u);
     assert.match(JSON.stringify(refused), /"resultType":"failure"/u);
   }
+  const savedEvidence: string[][] = [];
+  const saveDraft = harness.store.saveDraft.bind(harness.store);
+  harness.store.saveDraft = (async (...args: Parameters<typeof saveDraft>) => {
+    savedEvidence.push(args[0].selectedEvidence.map((item) => item.evidenceId));
+    return saveDraft(...args);
+  }) as typeof saveDraft;
   const capturedRaw = await tool.handler!(captureInput, {
     ...captureCall, toolCallId: "capture-after-plan",
   });
   assert.equal(typeof capturedRaw, "string", JSON.stringify(capturedRaw));
   const capturedResult = JSON.parse(capturedRaw as string) as { evidenceId: string };
+  assert.deepEqual(savedEvidence.at(-1), [capturedResult.evidenceId],
+    "the capture is saved, so app exit finds no unsaved agent work");
   const evidence = harness.service.listEvidence(harness.window)[0]!;
   assert.equal(evidence.receipt.evidenceId, capturedResult.evidenceId);
   assert.equal(evidence.receipt.redaction, "not-required");
   assert.equal(evidence.receipt.review, "pending");
+  assert.equal(evidence.receipt.autoMask?.status, "pending");
+  assert.match(JSON.parse(capturedRaw as string).reviewNote, /Saved for author review: Synthetic fixture/u);
   assert.equal(evidence.receipt.provenance?.captureContext?.stateId, "default");
   assert.equal(evidence.receipt.rights, undefined);
   const linkedDuringCapture = harness.service.currentSnapshot(harness.window)!;
@@ -4819,6 +4829,24 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   false);
   modelGate.resolve();
   assert.ok(await sending);
+  const beforeReject = harness.service.currentSnapshot(harness.window)!;
+  const rejected = await harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(beforeReject),
+    evidenceId: capturedResult.evidenceId,
+    sha256: evidence.receipt.sha256,
+    decision: "reject",
+  });
+  assert.equal(rejected.selectedEvidence.find((item) =>
+    item.evidenceId === capturedResult.evidenceId)?.review, "rejected");
+  assert.equal(harness.service.listEvidence(harness.window)[0]!.receipt.review, "rejected");
+  await assert.rejects(harness.service.decideAgentEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(rejected),
+    evidenceId: capturedResult.evidenceId,
+    sha256: evidence.receipt.sha256,
+    decision: "accept",
+  }), /cannot take that review decision/u);
   harness.destroy();
 });
 
@@ -5993,6 +6021,7 @@ async function scopeHandoffHarness(
   ) => Promise<unknown>,
   kind: "icons" | "components" = "icons",
   componentStage?: (prompt: string, harness: ReturnType<typeof createHarness>) => Promise<unknown>,
+  workspaceAgent?: PackCreatorWorkspaceOptions["workspaceAgent"],
 ) {
   const directory = await makeTestDirectory();
   const library = new PackLibraryStore(directory.path);
@@ -6023,6 +6052,10 @@ async function scopeHandoffHarness(
     () => iconService,
     async (_prompt, _modelId, signal) => setupAgent(harness, signal),
     (workspaceId) => iconStore.workspaceDirectory(workspaceId),
+    workspaceAgent,
+    undefined,
+    undefined,
+    workspaceAgent ? { builder: { async build() { throw new Error("No build in this test."); } } as never } : undefined,
   );
   t.after(async () => {
     harness.destroy();
@@ -6191,6 +6224,190 @@ test("an initial component candidate continues once with the workspace tools, ev
   assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
   const chat = [...harness.chatStates.values()].at(-1);
   assert.equal(chat?.messages.at(-1)?.text, "Compared and repaired the components.");
+});
+
+/** A fake isolated worker that, like the real one, refuses a second call while one runs. */
+function fakeComponentWorkspaceAgent(): PackCreatorWorkspaceOptions["workspaceAgent"] {
+  let workerActive = false;
+  return {
+    async operateWorkspace(
+      snapshot: PackWorkspaceSnapshotV1,
+      operation: { kind: string; path?: string; role?: string; content?: string },
+    ) {
+      if (workerActive) throw new Error("A Pack build worker is already active.");
+      workerActive = true;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      workerActive = false;
+      const files = snapshot.candidate!.output.files;
+      if (operation.kind !== "write") {
+        return { schemaVersion: 1, operation: "list", files, result: { kind: "list", paths: files.map((f) => f.path) } };
+      }
+      return {
+        schemaVersion: 1,
+        operation: "write",
+        files: [...files.filter((f) => f.path !== operation.path),
+          { path: operation.path, role: operation.role, content: operation.content }],
+        result: { kind: "write", path: operation.path },
+      };
+    },
+  } as unknown as PackCreatorWorkspaceOptions["workspaceAgent"];
+}
+
+/** A setup agent that saves a complete component scope and then waits for the handoff to end it. */
+async function saveComponentScope(h: ReturnType<typeof createHarness>, signal: AbortSignal): Promise<never> {
+  const live = h.service.canvasTools(h.window);
+  const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
+    .handler!({}, {} as never) as string).revision;
+  await live.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+    action: "set-scope",
+    expectedRevision: revision,
+    input: {
+      kind: "components",
+      productName: "Example app",
+      surfaces: ["Resource list"],
+      references: ["https://app.example.test/"],
+    },
+  }, {} as never);
+  return new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
+  });
+}
+
+/** One agent turn that writes a new design note, which counts as measurable progress. */
+async function writeTurnNote(h: ReturnType<typeof createHarness>, turn: number): Promise<void> {
+  const write = h.service.workspaceTools(h.window).find((tool) => tool.name === "pack_workspace_write")!;
+  await write.handler!({ path: `notes/turn-${turn}.md`, role: "design", content: `Turn ${turn}.` }, {} as never);
+}
+
+test("a component scope opens an empty saved draft, so the agent writes files and components with tools from its first request", async (t) => {
+  const savedDrafts: number[] = [];
+  const toolNames: string[][] = [];
+  const results: string[] = [];
+  const failures: unknown[] = [];
+  const schemas: string[] = [];
+  const componentWorkspaceAgent = fakeComponentWorkspaceAgent();
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
+    const saveDraft = h.store.saveDraft.bind(h.store);
+    h.store.saveDraft = (async (...args: Parameters<typeof saveDraft>) => {
+      savedDrafts.push(args[0].candidate?.output.components.length ?? -1);
+      return saveDraft(...args);
+    }) as typeof saveDraft;
+    const live = h.service.canvasTools(h.window);
+    const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
+      .handler!({}, {} as never) as string).revision;
+    await live.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+      action: "set-scope",
+      expectedRevision: revision,
+      input: {
+        kind: "components",
+        productName: "Example app",
+        surfaces: ["Resource list"],
+        references: ["https://app.example.test/"],
+      },
+    }, {} as never);
+    await new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
+    });
+  }, "components", async (_prompt, h) => {
+    if (toolNames.length) {
+      return { message: "Nothing else changed.", changeSet: null, a2uiMessages: [] };
+    }
+    const draft = h.service.currentSnapshot(h.window)!.candidate!.output;
+    assert.deepEqual(draft.components, [], "the starter draft has no components");
+    assert.deepEqual(draft.files.map((file) => file.path), ["DESIGN.md"]);
+    const tools = h.service.workspaceTools(h.window);
+    toolNames.push(tools.map((tool) => tool.name));
+    const call = async (name: string, args: unknown) =>
+      await tools.find((tool) => tool.name === name)!.handler!(args, {} as never);
+    const component = makeCandidate(h.service.currentSnapshot(h.window)!).components[0]!;
+    component.evidenceIds = [];
+    failures.push(await call("pack_component_write", { component }));
+    failures.push(await call("pack_component_write", { component: { ...component, targets: [], initialState: undefined } }));
+    schemas.push(String(await call("pack_record_schema", { record: "patterns" })));
+    // The agent can call tools in parallel; the worker accepts one operation at a time.
+    await Promise.all([
+      call("pack_workspace_write", {
+        path: "src/Overview.tsx", role: "source", content: "export default function Overview() { return <main />; }",
+      }),
+      call("pack_workspace_write", { path: "src/overview.css", role: "style", content: "main { display: block; }" }),
+    ]);
+    results.push(String(await call("pack_component_write", { component })));
+    return { message: "Captured the overview component.", changeSet: null, a2uiMessages: [] };
+  }, componentWorkspaceAgent);
+
+  await send;
+  assert.equal(packStagePrompts.length, 2, "the first turn made progress, so the host continues once");
+  assert.match(packStagePrompts[1]!, /^Continuing \(1 of 3\)… Keep working through the coverage plan/u);
+  const chatMessages = [...harness.chatStates.values()].at(-1)!.messages;
+  assert.match(chatMessages.at(-1)!.text,
+    /^Automatic continuation stopped because the last turn made no measurable progress\. Remaining gaps: /u);
+  assert.ok(toolNames[0]!.includes("pack_component_write") && toolNames[0]!.includes("pack_workspace_write"));
+  const { toolGrammarSize } = await import("../src/main/strict-response-schema.js");
+  assert.ok(toolGrammarSize(harness.service.workspaceTools(harness.window)
+    .filter((tool) => tool.name.startsWith("pack_component_"))) < 400,
+  "the component tools leave the request grammar budget to the response schema");
+  assert.equal((failures[0] as { resultType?: string }).resultType, "failure",
+    "a component record needs its source and style files first");
+  assert.match((failures[1] as { textResultForLlm: string }).textResultForLlm,
+    /^The component record is invalid: component\.initialState: [^;]+; component\.targets: Too small.*pack_record_schema/u,
+    "an invalid record names each field in one readable line");
+  assert.ok(JSON.parse(schemas[0]!).schema.properties.patterns, "the agent can read the patterns record schema");
+  assert.equal(JSON.parse(results[0]!).status, "added");
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.candidate!.output.components
+    .map((item) => item.componentId), ["overview"]);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window)!.candidate!.output.findings
+    .map((item) => [item.code, item.componentId]), [["required-evidence", "overview"]],
+  "a record without linked evidence carries the finding that the candidate contract asks for");
+  assert.equal(savedDrafts[0], 0, "the empty draft is saved before the agent starts");
+  assert.equal(savedDrafts.at(-1), 1, "each component write saves the draft");
+});
+
+test("the host continues a progressing Component Pack request at most three times, then lists the gaps", async (t) => {
+  let turns = 0;
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      turns++;
+      await writeTurnNote(h, turns);
+      return { message: `Turn ${turns} wrote a note.`, changeSet: null, a2uiMessages: [] };
+    }, fakeComponentWorkspaceAgent());
+
+  await send;
+  assert.equal(packStagePrompts.length, 4, "the author's request and three continues");
+  assert.deepEqual(packStagePrompts.slice(1).map((prompt) => prompt.slice(0, 15)),
+    ["Continuing (1 o", "Continuing (2 o", "Continuing (3 o"]);
+  assert.match(packStagePrompts[3]!, /^Continuing \(3 of 3\)… /u);
+  const last = [...harness.chatStates.values()].at(-1)!.messages.at(-1)!;
+  assert.equal(last.role, "assistant");
+  assert.match(last.text, /^Automatic continuation stopped after 3 continues\. Remaining gaps: Save a Component Pack coverage plan first\. .* \d+ more gaps are listed in Coverage\.$/u);
+});
+
+test("the author's Stop ends host continuation of a Component Pack request", async (t) => {
+  let turns = 0;
+  let stopped: Promise<unknown> | undefined;
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      turns++;
+      await writeTurnNote(h, turns);
+      if (turns === 2) {
+        const chat = [...h.chatStates.values()].at(-1)!;
+        const firstRequestId = chat.messages.filter((message) =>
+          message.role === "user" && !message.text.startsWith("Continuing")).at(-1)!.requestId;
+        // The author stops the original request while its first continuation runs.
+        stopped = h.service.stopPackChat(h.window, {
+          binding: makeBinding(h.service.currentSnapshot(h.window)!),
+          requestId: firstRequestId,
+        });
+      }
+      return { message: `Turn ${turns} wrote a note.`, changeSet: null, a2uiMessages: [] };
+    }, fakeComponentWorkspaceAgent());
+
+  await send;
+  await stopped;
+  assert.equal(packStagePrompts.length, 2, "no continue starts after Stop");
+  assert.equal(turns, 2);
+  const texts = [...harness.chatStates.values()].at(-1)!.messages.map((message) => message.text);
+  assert.equal(texts.some((text) => /Automatic continuation stopped/u.test(text)), false,
+    "Stop ends continuation without the gap summary");
 });
 
 async function inventoryDownloadHarness(

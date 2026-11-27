@@ -569,7 +569,7 @@ function createMounted(options: {
   activeDocument = new MockDocument();
   rendererContext.document = activeDocument;
   const root = activeDocument.createElement("main");
-  let changeListener: ((snapshot: PackWorkspaceSnapshotV1) => void) | null = null;
+  let changeListener: ((snapshot: PackWorkspaceSnapshotV1, persisted?: boolean) => void) | null = null;
   let unsubscribeCount = 0;
   const commands: PackCreatorCommandV1[] = [];
   let iconChangeListener: ((snapshot: PackIconCollectionWorkspaceSnapshotV2) => void) | null = null;
@@ -769,8 +769,8 @@ function createMounted(options: {
     api,
     commands,
     dispose,
-    emit(snapshot: PackWorkspaceSnapshotV1) {
-      changeListener?.(snapshot);
+    emit(snapshot: PackWorkspaceSnapshotV1, persisted?: boolean) {
+      changeListener?.(snapshot, persisted);
     },
     get unsubscribeCount() {
       return unsubscribeCount;
@@ -2729,6 +2729,27 @@ test("closing an untouched workspace asks for a Save, Discard, or Stay decision"
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });
+
+test("a save event marks the workspace saved, and the app then exits without a prompt", async () => {
+  const initial = makeSnapshot("workspace-save-event", 2, null);
+  let exitGuard: ((appExit?: boolean) => Promise<boolean>) | null = null;
+  const mounted = createMounted({
+    getPackWorkspace: async () => initial,
+    registerExitGuard: (guard) => { exitGuard = guard; },
+  });
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Brief not saved\./);
+  const planned = { ...initial, revision: 3 };
+  mounted.emit(planned, false);
+  assert.match(mounted.root.textContent, /Brief not saved\./, "a new revision is unsaved until the save ends");
+  mounted.emit(planned, true);
+  assert.match(mounted.root.textContent, /Brief saved\./);
+  assert.equal(await exitGuard!(true), true, "a saved workspace does not block app exit");
+  assert.doesNotMatch(mounted.root.textContent, /Save changes before leaving\?/);
+  mounted.dispose();
+});
+
+
 
 test("choosing Stay for a running Pack task does not stop the task", async (t) => {
   const initial = makeSnapshot("workspace-stay-running", 3, "planning");

@@ -901,7 +901,7 @@ function sanitizeSnapshotUrl(rawUrl: string, extraTerms?: ReadonlyArray<DomSensi
   return scrubSnapshotText(trimmed, extraTerms ? { extraTerms } : {}).value;
 }
 
-function looksLikeStandalonePersonaOrOrg(text: string): "persona" | "tenant" | null {
+export function looksLikeStandalonePersonaOrOrg(text: string): "persona" | "tenant" | null {
   const trimmed = text.trim();
   if (!trimmed || isSyntheticValue(trimmed) || isGenericUiLabel(trimmed)) return null;
   // Two or more capitalized name words (e.g., "Jane Q. Example" or "Jane Doe") in a banner/avatar control.
@@ -1475,7 +1475,14 @@ export function redactErrorText(raw: string): string {
       return `${attr}=${quote}${val}${quote}`;
     },
   );
-  return scrubSnapshotText(updated, { preserveNumericIds: true }).value;
+  // Host-made Pack IDs such as "evidence-<uuid>" carry no source data and must stay usable.
+  const protectedIds: string[] = [];
+  updated = updated.replace(
+    /\b(?:evidence|reference|capture|workspace|candidate|request)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/giu,
+    (match) => `\u0000PACK_ID_${protectedIds.push(match) - 1}\u0000`,
+  );
+  return scrubSnapshotText(updated, { preserveNumericIds: true }).value
+    .replace(/\u0000PACK_ID_(\d+)\u0000/gu, (_match, index: string) => protectedIds[Number(index)] ?? "");
 }
 
 export function redactToolJsonValue<T>(

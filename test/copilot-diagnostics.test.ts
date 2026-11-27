@@ -225,3 +225,24 @@ test("a hard-linked diagnostic file is rejected without changing its target", as
     await directory.cleanup();
   }
 });
+
+test("a reply that fails the response schema names the invalid fields in the stop message and the diagnostics", async () => {
+  const { z } = await import("zod");
+  const { copilotErrorMessage, responseFormatProblem } = await import("../src/shared/copilot-errors.js");
+  const { copilotDiagnostic } = await import("../src/main/copilot-diagnostics.js");
+  const parsed = z.object({ changeSet: z.object({ summary: z.string().max(3) }) })
+    .safeParse({ changeSet: { summary: "private-value-that-is-long" } });
+  assert.equal(parsed.success, false);
+  const error = parsed.error;
+  assert.equal(responseFormatProblem(error), "changeSet.summary: Too big: expected string to have <=3 characters");
+  assert.equal(copilotErrorMessage(error, true),
+    "The agent's reply did not match the required response format " +
+    "(changeSet.summary: Too big: expected string to have <=3 characters). Send a new message to try again.");
+  const diagnostic = copilotDiagnostic(error, "11111111-1111-4111-8111-111111111111", "send");
+  assert.equal(diagnostic.responseFormatInvalid, true);
+  assert.equal(diagnostic.errorName, "ZodError");
+  assert.match(String(diagnostic.upstreamMessage), /changeSet\.summary/u);
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private-value/u);
+  assert.equal(responseFormatProblem(new SyntaxError("Unexpected end of JSON input")),
+    "the reply was not complete JSON");
+});

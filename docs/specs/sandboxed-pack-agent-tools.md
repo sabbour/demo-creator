@@ -127,7 +127,30 @@ host under the browser and Pack owner boundaries.
 The host keeps the component candidate between calls. Each list, read, or
 write call stages that candidate's bounded file inventory in fresh scratch
 space through the anonymous worker pipe. After validation, a write updates
-the host-owned candidate for the next call.
+the host-owned candidate for the next call and saves the draft.
+
+When a component scope is saved, the host opens the Component Pack with an
+empty saved draft: a starter `DESIGN.md` and no components. The agent then
+writes the draft file by file from its first request. It saves each
+component record with `pack_component_write`, removes one with
+`pack_component_remove`, and reads the exact record shapes with
+`pack_record_schema`. These host tools validate each record against the
+candidate and save the draft. The completeness gate refuses a build while the
+draft has no component. Workspace tool calls in one window run in call order,
+because the worker accepts one call at a time.
+
+When a Component Pack request ends while the Pack is incomplete, the host
+continues it up to three times. Each continue shows "Continuing (n of 3)…" in
+Chat and lists the remaining gaps for the agent. The host continues only
+after a turn that changed the files, component records, captured states,
+measured design categories, or fidelity results. A turn without such a change,
+or the third continue, ends with a message that lists the remaining gaps. A
+failed or stopped turn, a question for the author, and the author's Stop end
+continuation at once.
+
+Pack tool results stay under 18,000 bytes, because the agent runtime moves a
+larger result to a file that the agent cannot open. The host shortens a longer
+result and tells the agent to narrow the scope.
 
 Icon Pack Chat creates or updates task-specific files at runtime. For each
 call, the host stages the task's validated file inventory in a fresh MXC

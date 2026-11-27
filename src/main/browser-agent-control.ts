@@ -41,6 +41,7 @@ import {
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
 import { listReadableFrames } from "./capture-frames.js";
+import { scanPageForCaptureMasks, type CaptureMaskScan } from "./capture-auto-mask.js";
 import {
   redactAccessibilitySnapshot,
   redactErrorText,
@@ -4418,7 +4419,7 @@ export class BrowserAgentControl {
           return `Switched to ${requested}. Address: ${safePageAddress(selected.address)}`;
         }, undefined, undefined, ownerGuard),
       this.tool("browser_close_tab",
-        "Close one tab that the Pack agent opened. The original author tab stays open.",
+        "Close one tab that the Pack agent opened. The original author tab and the last open tab stay open.",
         { tabId: { type: "string", description: "The agent-opened tab ID from browser_list_tabs." } },
         async (_page, args) => {
           const requested = requireText(args.tabId, "tabId");
@@ -4427,7 +4428,8 @@ export class BrowserAgentControl {
             throw new Error("Only a tab opened by the Pack agent can be closed.");
           }
           if (this.logicalTabs.size === 1) {
-            throw new Error("The Pack workspace needs one open browser tab.");
+            throw new Error(`${requested} is the only open tab, and the Pack workspace keeps one tab open, ` +
+              "so it was not closed. Keep working in this tab: call browser_navigate to open the next page.");
           }
           if (!expectedOwner) {
             const page = tabPages().find((item) => this.tabId(item) === requested);
@@ -5460,6 +5462,16 @@ export class BrowserAgentControl {
       ...(this.options.dnsLookup ? { dnsLookup: this.options.dnsLookup } : {}),
       ...(this.options.iconHopTransport ? { iconHopTransport: this.options.iconHopTransport } : {}),
     };
+  }
+
+  /** Reads mask regions from the active shared Pack tab for automatic capture masking. */
+  async scanCaptureMasks(): Promise<CaptureMaskScan> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const { page } = this.currentPage(this.generation, this.browserId);
+    return scanPageForCaptureMasks(page, (frameOrigin, topOrigin) =>
+      this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin));
   }
 
   getPackDownloadPageContext(tabId: string): {

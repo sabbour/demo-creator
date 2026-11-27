@@ -122,7 +122,13 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
       "pack-component-fidelity-audit",
     ],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: [...packComponentBrowserTools, ...packWorkspaceTools],
+    allowedBrowserTools: [
+      ...packComponentBrowserTools,
+      ...packWorkspaceTools,
+      "pack_component_write",
+      "pack_component_remove",
+      "pack_record_schema",
+    ],
     laterToolsNote: "Use `browser_component_snapshot` for scrubbed component structure and `pack_capture_evidence` for reviewed image evidence.",
   },
   "pack-icons-chat": {
@@ -382,6 +388,8 @@ export function assembleAgentTaskRuntime(
     onToolLoopStop?: (message: string) => void;
     /** Receives each failed Pack tool call. */
     onToolFailure?: (failure: { toolName: string; label: string; reason: string }) => void;
+    /** Receives each successful Pack tool call. */
+    onToolSuccess?: (toolName: string) => void;
   },
 ): AssembledAgentTaskRuntime {
   const definition = AGENT_TASK_DEFINITIONS[taskName];
@@ -438,6 +446,7 @@ export function assembleAgentTaskRuntime(
       ? guardAgentToolLoops(authorizedTools, {
           ...(options.onToolLoopStop ? { onLoopStop: options.onToolLoopStop } : {}),
           ...(options.onToolFailure ? { onToolFailure: options.onToolFailure } : {}),
+          ...(options.onToolSuccess ? { onToolSuccess: options.onToolSuccess } : {}),
         })
       : authorizedTools,
   };

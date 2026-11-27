@@ -22,6 +22,7 @@ import {
   packRuntimeProfileV1,
   packValidationArtifactSchemaV1,
   packValidationChecksV1,
+  isAcceptedPackEvidenceReview,
   type PackComponentV1,
   type PackCandidateOutputV1,
   type PackEvidenceReceiptV1,
@@ -314,7 +315,7 @@ function productBuildFromEvidence(
   references: readonly PackEvidenceReceiptV1[],
 ): PackManifestV1["productBuild"] {
   const builds = references.filter((receipt) =>
-    receipt.representation === "screenshot" && receipt.review === "reviewed" &&
+    receipt.representation === "screenshot" && isAcceptedPackEvidenceReview(receipt) &&
     receipt.provenance?.kind === "public-web").map((receipt) => receipt.productBuild.trim());
   if (builds.length > 0 && builds[0] &&
       builds[0] !== "Product build not recorded." &&
@@ -619,6 +620,7 @@ export class PackCreatorService {
   private workspaceSaved: boolean;
   private readonly sha256: PackSha256V1;
   private readonly snapshotListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
+  private readonly persistedListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
 
   constructor(
     initialSnapshot: PackWorkspaceSnapshotV1,
@@ -649,6 +651,22 @@ export class PackCreatorService {
   onSnapshot(listener: (snapshot: PackWorkspaceSnapshotV1) => void): () => void {
     this.snapshotListeners.add(listener);
     return () => this.snapshotListeners.delete(listener);
+  }
+
+  /** Notifies after a save writes the current revision to disk. Saves do not change the snapshot. */
+  onPersisted(listener: (snapshot: PackWorkspaceSnapshotV1) => void): () => void {
+    this.persistedListeners.add(listener);
+    return () => this.persistedListeners.delete(listener);
+  }
+
+  /** True when the saved workspace on disk matches the current revision. */
+  isPersisted(): boolean {
+    return this.workspaceSaved && this.persisted.workspaceRevision === this.snapshot.revision;
+  }
+
+  private notifyPersisted(): void {
+    if (!this.isPersisted()) return;
+    for (const listener of this.persistedListeners) listener(this.currentSnapshot());
   }
 
   start(input: PackCreatorStartV1): string {
@@ -739,6 +757,57 @@ export class PackCreatorService {
       return this.replaceCandidate(selected.candidate.output, this.currentBinding());
     }
     return selected;
+  }
+
+  /**
+   * Records the author's decision on an agent capture. A changed review invalidates comparison
+   * results that use the capture, because they were measured against the previous decision.
+   */
+  setDraftEvidenceReview(
+    evidenceId: string,
+    review: "reviewed" | "rejected",
+    binding: PackWorkspaceBindingV1,
+  ): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before reviewing evidence.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before reviewing evidence.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before reviewing evidence.");
+    }
+    const prepared = this.evidenceMaterials.get(evidenceId);
+    const selectedIndex = this.snapshot.selectedEvidence.findIndex((item) => item.evidenceId === evidenceId);
+    const current = prepared?.receipt;
+    if (!prepared || !current || selectedIndex < 0 || current.representation !== "screenshot" ||
+        current.review === "rejected" || (review === "reviewed" && current.review === "reviewed")) {
+      throw new PackCreatorError("required-evidence", "This Pack capture cannot take that review decision.");
+    }
+    const receipt = packEvidenceReceiptSchemaV1.parse({ ...current, review });
+    this.evidenceMaterials.set(evidenceId, { ...prepared, receipt });
+    const selectedEvidence = this.snapshot.selectedEvidence.map((item, index) =>
+      index === selectedIndex ? receipt : item);
+    const fidelity = (this.snapshot.fidelity ?? []).filter((item) => item.evidenceId !== evidenceId);
+    const patternFidelity = (this.snapshot.patternFidelity ?? []).filter((item) => item.evidenceId !== evidenceId);
+    const candidate = this.snapshot.candidate;
+    if (candidate) {
+      this.draftPackage = buildDraftPackage(
+        candidate.output,
+        candidate.candidateId,
+        candidate.revision,
+        this.evidenceMaterials,
+        this.sha256,
+      );
+    }
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      selectedEvidence,
+      ...(candidate ? {
+        build: null,
+        preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+      } : {}),
+      fidelity,
+      patternFidelity,
+    });
+    return this.currentSnapshot();
   }
 
   updateCreationTask(taskValue: PackCreationTaskV1): PackWorkspaceSnapshotV1 {
@@ -883,6 +952,7 @@ export class PackCreatorService {
       candidateRevision: savedCandidate.revision,
       candidateHash: savedCandidate.contentHash,
     };
+    this.notifyPersisted();
     return packSaveAcknowledgementSchemaV1.parse({
       schemaVersion: 1,
       workspaceId: savedSnapshot.workspaceId,
@@ -945,6 +1015,7 @@ export class PackCreatorService {
       candidateRevision: null,
       candidateHash: null,
     };
+    this.notifyPersisted();
     return packSaveAcknowledgementSchemaV1.parse({
       schemaVersion: 1,
       workspaceId: savedSnapshot.workspaceId,
@@ -1007,6 +1078,7 @@ export class PackCreatorService {
         candidateHash: null,
       };
       this.setSnapshot(savedSnapshot);
+      this.notifyPersisted();
       return this.currentSnapshot();
     } finally {
       for (const item of evidence) {
@@ -1332,7 +1404,7 @@ export class PackCreatorService {
       const profileIds = manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
       const captureProfileIds = new Set(references.filter((receipt) =>
         receipt.representation === "screenshot" && receipt.renderProfile !== null &&
-        receipt.review === "reviewed" && receipt.provenance?.kind === "public-web")
+        isAcceptedPackEvidenceReview(receipt) && receipt.provenance?.kind === "public-web")
         .map((receipt) => receipt.renderProfile!.profileId));
       const evidenceGaps = packEvidenceGapsV1(manifest);
       const evidenceReason = evidenceGaps[0] ?? null;
@@ -1443,7 +1515,7 @@ export class PackCreatorService {
     const receipt = current.manifest.references.find((item) => item.evidenceId === input.evidenceId);
     const capture = receipt?.provenance?.captureContext;
     if (!receipt || receipt.representation !== "screenshot" ||
-        receipt.review !== "reviewed" || receipt.renderProfile?.profileId !== input.profileId ||
+        !isAcceptedPackEvidenceReview(receipt) || receipt.renderProfile?.profileId !== input.profileId ||
         !capture || (capture.surfaceId !== input.componentId && !component.targets.includes(capture.surfaceId)) ||
         (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
         !current.files.some((file) => file.path === receipt.filePath)) {
@@ -1666,7 +1738,7 @@ export class PackCreatorService {
     const receipt = this.draftPackage.manifest.references.find((item) =>
       item.evidenceId === input.evidenceId);
     const capturedState = receipt?.provenance?.captureContext?.stateId;
-    if (!receipt || receipt.review !== "reviewed" || receipt.representation !== "screenshot" ||
+    if (!receipt || !isAcceptedPackEvidenceReview(receipt) || receipt.representation !== "screenshot" ||
       receipt.renderProfile?.profileId !== input.profileId ||
       (capturedState !== undefined && capturedState !== input.stateId) ||
       !this.draftPackage.files.some((file) => file.path === receipt.filePath)) {

@@ -637,3 +637,12 @@ test("multi-line tenant labels, *.onmicrosoft.com domains, and same-site frame a
   assert.equal(designJsonOut.replaced, true);
   assertClean(designJsonOut.content, "design/values.json");
 });
+
+test("error text keeps host-made Pack IDs and still scrubs raw GUIDs", () => {
+  const text = redactErrorText(
+    'components.top-nav.evidenceIds: Unknown link "evidence-ccfadf85-4dcb-44c1-9d3e-cb757169202f" ' +
+    "for tenant 6f1c2a9e-1b2c-4d3e-8f90-123456789abc.",
+  );
+  assert.match(text, /evidence-ccfadf85-4dcb-44c1-9d3e-cb757169202f/u);
+  assert.doesNotMatch(text, /6f1c2a9e-1b2c-4d3e-8f90-123456789abc/u);
+});

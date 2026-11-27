@@ -14,14 +14,25 @@ Fidelity audit skills as one workflow.
    `browser_component_breakpoints` to measure structure, fonts, safe
    interaction states, and responsive changes. Never click live controls
    to create a layout state, enter data, or submit a form.
-3. Save measurements as they arrive. Use `pack_workspace_write` if a
-   candidate exists. Otherwise return the records in a complete candidate
-   change set. During initial creation, the host saves that first
-   candidate and continues this task with the workspace tools. Add the **Page and form patterns**
+3. Save measurements as they arrive. The host opens the Component Pack
+   with an empty saved draft, so write it file by file from the start.
+   Use `pack_workspace_write` for each file: `DESIGN.md` (role `design`),
+   `design/values.json` (role `tokens`), `design/components.json` and
+   `design/patterns.json` (role `layout`), React `.tsx` sources (role
+   `source`), and `.css` styles (role `style`). Before the first write of a
+   component, `design/patterns.json`, or `design/values.json`, read its exact
+   shape with `pack_record_schema`. After the source and style
+   files of a component exist, save its record with `pack_component_write`.
+   Remove a wrong record with `pack_component_remove`. Never return the
+   whole candidate in your reply; keep `changeSet` null. Add the **Page and form patterns**
    section to `DESIGN.md` before saving `design/patterns.json`. Do not wait
    for images before writing measured styles and structure. Use
    `pack_capture_evidence` for the matching surface, profile, and `stateId`.
-   Attach the evidence after review. Redaction and Send consent still apply.
+   The host masks account details and form values in each capture. A result
+   with `review: "auto-masked"` counts as reviewed evidence; use its
+   `evidenceId` in records and comparisons. A result with
+   `review: "pending"` waits for the author; its `reviewNote` says why.
+   Tell the author once and continue with other work. Send consent still applies.
    Do not describe pixels you cannot inspect.
 4. Build reusable React components and the page patterns from the saved
    records. Run `pack_build` with `previewOnly: true` to compile the
@@ -39,5 +50,5 @@ Fidelity audit skills as one workflow.
 Proceed without asking whether to continue between steps. Give one short
 line per milestone. Ask for the specific sign-in, approval, or safety
 decision that blocks progress, and continue independent capture or writing.
-Return only the requested response object with a complete change set when
-one is needed.
+Keep the browser tab that you work in open; navigate it to the next page.
+Return only the requested response object.

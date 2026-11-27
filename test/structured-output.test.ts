@@ -371,3 +371,15 @@ test("strict intake decode preserves full validation and round-trips icon acquis
     },
   }));
 });
+
+test("a JSON text field that the model returns as a JSON value decodes back to text", () => {
+  const schema = z.object({ message: z.string(), a2uiMessages: z.array(z.string()) }).strict();
+  const message = { version: "v0.9", createSurface: { surfaceId: "choice" } };
+  for (const budget of [3500, 20]) {
+    const strict = strictResponseSchema(schema, budget);
+    const decoded = strict.parse(budget === 20
+      ? { message: "Sign in.", a2uiMessages: JSON.stringify([message]) }
+      : { message: "Sign in.", a2uiMessages: [message] }) as { a2uiMessages: string[] };
+    assert.deepEqual(decoded.a2uiMessages.map((item) => JSON.parse(item) as unknown), [message], `budget ${budget}`);
+  }
+});

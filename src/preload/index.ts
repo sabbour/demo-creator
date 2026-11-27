@@ -106,6 +106,7 @@ const api: DesktopApi = {
   capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
   discardPackBrowserCapture: (request) => ipcRenderer.invoke(packChannels.discardBrowserCapture, request),
   reviewPackBrowserEvidence: (review) => ipcRenderer.invoke(packChannels.reviewBrowserEvidence, review),
+  decidePackAgentEvidence: (decision) => ipcRenderer.invoke(packChannels.decideAgentEvidence, decision),
   getPackSendDisclosure: (modelId) => ipcRenderer.invoke(packChannels.sendDisclosure, modelId),
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
   acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),
@@ -150,7 +151,8 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(packChannels.intakeChanged, handler);
   },
   onPackWorkspaceChanged: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1) => listener(snapshot);
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1, persisted?: unknown) =>
+      listener(snapshot, persisted === true);
     ipcRenderer.on(packChannels.changed, handler);
     return () => ipcRenderer.removeListener(packChannels.changed, handler);
   },

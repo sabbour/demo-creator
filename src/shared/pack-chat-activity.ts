@@ -37,6 +37,14 @@ const trustedToolLabels: Record<string, string> = {
   pack_fetch_source_file: "Downloading icon source",
   pack_list_archive_entries: "Checking icon archive",
   pack_import_source_icons: "Importing selected icons",
+  pack_workspace_list: "Listing Pack files",
+  pack_workspace_read: "Reading Pack file",
+  pack_workspace_write: "Writing Pack file",
+  pack_component_write: "Saving component record",
+  pack_component_remove: "Removing component record",
+  pack_record_schema: "Reading record schema",
+  pack_capture_evidence: "Capturing evidence",
+  pack_build: "Building Pack",
 };
 
 const secretReplacementPatterns: RegExp[] = [

@@ -25,6 +25,7 @@ export interface ComponentPackEditorOptions {
   onRetryPreview(): Promise<void>;
   onClosePreview?(): Promise<void>;
   loadEvidence(evidenceId: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
+  onReviewEvidence?(evidenceId: string, decision: "accept" | "reject"): Promise<void>;
   loadArtifact?(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   mountIsolatedPreview?(target: HTMLElement, item: {
     kind: "component" | "pattern";
@@ -184,6 +185,41 @@ function recaptureText(item: string, state: string, profile: string): string {
   return `Recapture ${item} in the ${state} state at the ${profile} profile.`;
 }
 
+const plannedCategory = "Planned";
+
+/** Shows a coverage-plan component that the draft does not contain yet, with its planned states. */
+function renderPlannedComponent(
+  page: HTMLElement,
+  planned: ComponentPackEditorModel["plannedComponents"][number],
+  model: ComponentPackEditorModel,
+  options: ComponentPackEditorOptions,
+): void {
+  const profileId = model.snapshot.brief.requestedCompatibility.renderProfiles[0]?.profileId ?? "";
+  const details = element("div", "component-pack-detail-heading");
+  const title = element("div");
+  title.append(element("h3", "", planned.componentId),
+    element("span", "component-pack-muted", "Planned · Not captured yet"));
+  details.append(title);
+  page.append(details);
+  const states = element("div", "component-pack-states");
+  states.setAttribute("aria-label", "Planned component states");
+  for (const stateName of fullComponentStates()) {
+    const label = componentPackStateLabels[stateName] ?? stateName;
+    const status = planned.states.get(stateName);
+    const control = button(label, () => {
+      options.onDraftChat(recaptureText(planned.componentId, label, profileId));
+    }, "component-pack-state");
+    control.replaceChildren(element("span", "component-pack-state-label", label),
+      element("span", "component-pack-state-missing",
+        status === "capture" ? "Not captured · Select to recapture"
+          : status === "not-applicable" ? "Not applicable"
+            : status === "blocked" ? "Blocked" : "Not planned"));
+    control.disabled = status !== "capture";
+    states.append(control);
+  }
+  page.append(states);
+}
+
 function renderNavigator(
   host: HTMLElement,
   model: ComponentPackEditorModel,
@@ -237,9 +273,11 @@ function renderNavigator(
   inventory.append(search);
 
   if (state.view === "components") {
+    const categories = [...new Set(model.components.map(componentCategory))];
+    if (model.plannedComponents.length) categories.push(plannedCategory);
     inventory.append(selectControl("Filter category", state.category, [
       ["all", "All categories"],
-      ...[...new Set(model.components.map(componentCategory))].map((value) => [value, value] as [string, string]),
+      ...categories.map((value) => [value, value] as [string, string]),
     ], (value) => { state.category = value; render(); }));
     inventory.append(selectControl("Filter fidelity result", state.result, [
       ["all", "All results"],
@@ -262,16 +300,26 @@ function renderNavigator(
         status: patternResultStatus(model, pattern.patternId),
         select: () => { state.patternId = pattern.patternId; state.view = "patterns"; },
       }))
-    : model.components.map((component) => ({
-        id: component.componentId,
-        label: component.name,
-        status: componentResultStatus(model, component.componentId),
-        select: () => { state.componentId = component.componentId; state.view = "components"; },
-      }));
+    : [
+        ...model.components.map((component) => ({
+          id: component.componentId,
+          label: component.name,
+          category: componentCategory(component),
+          status: componentResultStatus(model, component.componentId),
+          select: () => { state.componentId = component.componentId; state.view = "components"; },
+        })),
+        ...model.plannedComponents.map((component) => ({
+          id: component.componentId,
+          label: component.componentId,
+          category: plannedCategory,
+          status: "evidence-missing" as const,
+          select: () => { state.componentId = component.componentId; state.view = "components"; },
+        })),
+      ];
   const filtered = entries.filter((entry) =>
     entry.label.toLowerCase().includes(state.query.toLowerCase()) &&
     (state.view !== "components" || state.category === "all" ||
-      componentCategory(model.components.find((item) => item.componentId === entry.id)!) === state.category) &&
+      ("category" in entry && entry.category === state.category)) &&
     (state.view !== "components" || state.result === "all" || entry.status === state.result));
   for (const entry of filtered.slice(0, state.visibleLimit)) {
     const selected = state.view === "patterns"
@@ -394,6 +442,45 @@ function renderOverview(
     queue.append(row);
   }
   page.append(queue);
+
+  const captures = model.snapshot.selectedEvidence.filter((receipt) =>
+    receipt.representation === "screenshot" && (receipt.autoMask !== undefined || receipt.review === "pending"));
+  if (captures.length) {
+    const capturesHeading = element("div", "component-pack-section-heading");
+    capturesHeading.append(element("h3", "", "Agent captures"));
+    page.append(capturesHeading);
+    const list = element("div", "component-pack-queue");
+    for (const receipt of captures) {
+      const row = element("div", "component-pack-queue-row");
+      const masks = receipt.autoMask?.status === "masked" ? receipt.autoMask.masks.length : 0;
+      const [label, tone, detail] = receipt.review === "auto-masked"
+        ? [`Auto-masked`, "positive" as const,
+            `${masks} ${masks === 1 ? "region" : "regions"} masked. Counts as reviewed for coverage and fidelity.`]
+        : receipt.review === "reviewed"
+          ? ["Accepted", "positive" as const, "You accepted this capture."]
+          : receipt.review === "rejected"
+            ? ["Rejected", "danger" as const, "This capture does not count for coverage or fidelity."]
+            : ["Needs review", "warning" as const,
+                receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
+      const copy = element("div");
+      const surface = receipt.provenance?.captureContext?.surfaceId ?? receipt.evidenceId;
+      copy.append(element("strong", "", surface), element("span", "component-pack-muted", detail));
+      const thumbnail = element("div", "component-pack-thumbnail");
+      thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
+      const actions = element("div");
+      if (options.onReviewEvidence && receipt.review !== "rejected") {
+        if (receipt.review !== "reviewed") {
+          actions.append(button("Accept", () => { void options.onReviewEvidence!(receipt.evidenceId, "accept"); },
+            "component-pack-link"));
+        }
+        actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
+          "component-pack-link"));
+      }
+      row.append(badge(label, tone), copy, thumbnail, actions);
+      list.append(row);
+    }
+    page.append(list);
+  }
 
   const pagesHeading = element("div", "component-pack-section-heading");
   pagesHeading.append(
@@ -584,9 +671,22 @@ function renderComponents(
   render: () => void,
 ): { previewTarget: HTMLElement } {
   const page = element("section", "component-pack-page");
-  const component = model.components.find((item) => item.componentId === state.componentId) ?? model.components[0];
+  const planned = model.plannedComponents.find((item) => item.componentId === state.componentId);
+  const component = planned ? undefined
+    : model.components.find((item) => item.componentId === state.componentId) ?? model.components[0];
   if (!component) {
-    page.append(element("h2", "", "Components"), element("p", "component-pack-muted", "Save a candidate to inspect components."));
+    const shown = planned ?? model.plannedComponents[0];
+    const heading = element("div", "component-pack-heading-row");
+    heading.append(element("h2", "", "Components"), element("span", "component-pack-muted",
+      `${model.components.length} in Pack · ${model.plannedComponents.length} planned`));
+    page.append(heading);
+    if (shown) {
+      state.componentId = shown.componentId;
+      renderPlannedComponent(page, shown, model, options);
+    } else {
+      page.append(element("p", "component-pack-muted",
+        "No components yet. The agent adds each component after it captures the source."));
+    }
     host.append(page);
     return { previewTarget: element("div") };
   }

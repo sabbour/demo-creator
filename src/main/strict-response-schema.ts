@@ -203,6 +203,10 @@ class StrictSchemaConverter {
       }
       return decoded;
     }
+    if (node.type === "string" && value !== null && typeof value === "object") {
+      // Some models return a JSON text field, such as an A2UI message, as the JSON value itself.
+      return JSON.stringify(value);
+    }
     return value;
   }
 

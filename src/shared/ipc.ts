@@ -241,6 +241,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
   discardPackBrowserCapture(request: import("./pack-creator-api.js").PackBrowserCaptureDiscardV1): Promise<boolean>;
   reviewPackBrowserEvidence(review: import("./pack-creator-api.js").PackBrowserEvidenceReviewV1): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1>;
+  decidePackAgentEvidence(decision: import("./pack-creator-api.js").PackAgentEvidenceDecisionV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   getPackSendDisclosure(modelId: string): Promise<import("./pack-creator-api.js").PackSendDisclosureV1>;
   getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
   acceptPackLibrary(binding: import("./pack-creator.js").PackWorkspaceBindingV1, packageContentHash: string): Promise<import("./packs.js").PackLibraryRecordV1>;
@@ -296,7 +297,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     request: import("./pack-intake.js").PackIntakeCreateRequestV1,
   ): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 |
     import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
+  /** `persisted` is true when the saved workspace on disk matches the snapshot revision. */
+  onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1, persisted?: boolean) => void): () => void;
   onPackIntakeChanged(listener: (state: import("./pack-intake.js").PackIntakeStateV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;

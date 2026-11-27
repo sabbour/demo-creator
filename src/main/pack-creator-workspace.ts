@@ -17,7 +17,7 @@ import {
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
-import { componentCoverageMessage, componentPackCoverage } from "../shared/pack-component-coverage.js";
+import { componentCoverageMessage, componentPackCoverage, packDesignValuesSchemaV1 } from "../shared/pack-component-coverage.js";
 import {
   packChatChangeSetRequestSchemaV1,
   packChatCanvasEditRequestSchemaV1,
@@ -82,11 +82,16 @@ import {
   packLimitsV1,
   packPathSchema,
   packCandidateOutputJsonSchemaV1,
+  packComponentSchemaV1,
+  packPatternsSchemaV1,
   packRuntimeProfileV1,
+  type PackCandidateOutputV1,
   packVersionFieldError,
   packVersionSchema,
   packTextSchema,
   normalizePackVersion,
+  isAcceptedPackEvidenceReview,
+  type PackEvidenceAutoMaskV1,
   type PackLibraryRecordV1,
   type PackSourceFileV1,
 } from "../shared/packs.js";
@@ -95,6 +100,7 @@ import {
   packBrowserCaptureRequestSchemaV1,
   packBrowserCaptureDiscardSchemaV1,
   packBrowserEvidenceReviewSchemaV1,
+  packAgentEvidenceDecisionSchemaV1,
   acceptedPackBrowserItemSchemaV1,
   packSendDisclosureSchemaV1,
   packCreationTaskStartResultSchemaV1,
@@ -190,6 +196,11 @@ import {
   redactDesignFileContent,
   redactErrorText,
 } from "./capture-redaction.js";
+import {
+  applyCaptureMasks,
+  planCaptureMasks,
+  type CaptureMaskScan,
+} from "./capture-auto-mask.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -220,6 +231,8 @@ interface PendingPackChatReview {
   preserveDraft: boolean;
   attachments: import("../shared/resources.js").ResourceBlob[];
   evidence: Map<string, PreparedPackEvidenceV1>;
+  /** The request that this host-made continuation extends. Its Stop also stops the continuation. */
+  continuationOf?: string;
 }
 
 interface ActivePackChatRequest extends PendingPackChatReview {
@@ -282,6 +295,94 @@ const queuedIconDownloadNextStep =
 const queuedIconDownloadToolError =
   "The download is queued. Do not call any more tools. Return your final answer now.";
 const pngSignature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+
+/**
+ * Adds evidence that component records and design files link to the candidate's selected
+ * evidence, so a link to a saved capture is never refused as unknown.
+ */
+function withReferencedEvidence(
+  output: PackCandidateOutputV1,
+  snapshot: PackWorkspaceSnapshotV1,
+): PackCandidateOutputV1 {
+  const available = new Set(snapshot.selectedEvidence.map((receipt) => receipt.evidenceId));
+  const ids = new Set(output.selectedEvidenceIds);
+  const add = (value: unknown) => {
+    if (typeof value === "string" && available.has(value)) ids.add(value);
+  };
+  for (const component of output.components) component.evidenceIds.forEach(add);
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 32 || !value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      value.forEach((item) => visit(item, depth + 1));
+      return;
+    }
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "evidenceId") add(child);
+      else if (key === "evidenceIds" && Array.isArray(child)) child.forEach(add);
+      else visit(child, depth + 1);
+    }
+  };
+  for (const file of output.files) {
+    if (file.path !== "design/values.json" && file.path !== "design/patterns.json") continue;
+    try {
+      visit(JSON.parse(file.content), 0);
+    } catch {
+      // Schema validation reports malformed design records.
+    }
+  }
+  return ids.size === output.selectedEvidenceIds.length
+    ? output
+    : { ...output, selectedEvidenceIds: [...ids] };
+}
+
+interface CaptureMasking {
+  /** Masked PNG bytes, or null when the capture stays pending for author review. */
+  bytes: Uint8Array | null;
+  autoMask: PackEvidenceAutoMaskV1;
+}
+
+/** Masks an agent capture, or explains why it must wait for author review. */
+function autoMaskCapture(
+  capture: PackBrowserCapturePreviewV1,
+  scans: ReadonlyArray<CaptureMaskScan | null>,
+): CaptureMasking {
+  const pending = (reason: string, framesChecked = 0): CaptureMasking => ({
+    bytes: null,
+    autoMask: { version: 1, status: "pending", reason, framesChecked, masks: [] },
+  });
+  if (capture.provenance.kind !== "public-web") {
+    return pending("Synthetic fixture captures are not masked automatically.");
+  }
+  if (scans.some((scan) => scan === null)) {
+    return pending("Automatic masking is not available for this browser.");
+  }
+  let address: string;
+  try {
+    address = new URL(capture.provenance.url).href;
+  } catch {
+    return pending("The capture address could not be read.");
+  }
+  const normalized = (scans as CaptureMaskScan[]).map((scan) => {
+    try {
+      return { ...scan, address: scan.address ? new URL(scan.address).href : "" };
+    } catch {
+      return { ...scan, address: "" };
+    }
+  });
+  const plan = planCaptureMasks(normalized, { width: capture.width, height: capture.height, address });
+  if (plan.status === "pending") return pending(plan.reason, plan.framesChecked);
+  let bytes: Uint8Array;
+  try {
+    bytes = applyCaptureMasks(capture.bytes, plan.masks);
+    assertCapturePng(bytes, capture.width, capture.height);
+  } catch {
+    return pending("The capture image could not be masked.", plan.framesChecked);
+  }
+  return {
+    bytes,
+    autoMask: { version: 1, status: "masked", reason: null, framesChecked: plan.framesChecked, masks: plan.masks },
+  };
+}
 
 function assertCapturePng(
   bytes: Uint8Array,
@@ -571,12 +672,107 @@ function stateHasChangeSets(
   return Boolean(state.changeSets || changeSet);
 }
 
+// The full component JSON Schema is about 7,000 characters. Tool parameters share the request
+// grammar budget with the response schema, so the tool describes the record and the host validates it.
+const componentRecordParameter = {
+  type: "object",
+  description: "One PackComponentV1 record with these fields: componentId; name; sourceEntry (a .tsx path); " +
+    "stylePaths (.css paths); fixtureSchema and stateSchema (local object schemas: type, properties, required, " +
+    "additionalProperties false); initialState; testFixtures (fixtureId, purpose \"test-data\", values); " +
+    "controls (controlId, targetId, operation, payloadSchema, preconditions, assignments, visibleResult, " +
+    "semanticTags); targets (at least one ID); supportedStates (at least one: stateId, values); dependencies " +
+    "(shells, tokens, themes, layouts); evidenceIds; assetIds.",
+  additionalProperties: true,
+};
+
+/** Lists schema problems as `path: message`, so an agent can fix a record in one pass. */
+export function readableSchemaIssues(error: z.ZodError, limit = 10): string {
+  const describe = (issue: z.core.$ZodIssue): string => {
+    const where = issue.path.map(String).join(".") || "record";
+    if (issue.code === "invalid_union" && issue.errors.length) {
+      const closest = issue.errors.reduce((best, branch) => branch.length < best.length ? branch : best);
+      const nested = closest[0];
+      if (nested) {
+        const nestedWhere = [...issue.path, ...nested.path].map(String).join(".");
+        return `${where}: no allowed shape matches (closest: ${nestedWhere}: ${nested.message})`;
+      }
+    }
+    return `${where}: ${issue.message}`;
+  };
+  const listed = error.issues.slice(0, limit).map(describe);
+  const remaining = error.issues.length - listed.length;
+  return listed.join("; ") + (remaining > 0 ? `; ${remaining} more` : "");
+}
+
 function candidateSelection(snapshot: PackWorkspaceSnapshotV1): PackCandidateSelectionV1 {
   return {
     evidenceIds: snapshot.selectedEvidence.map((receipt) => receipt.evidenceId),
     assetIds: snapshot.selectedEvidence
       .filter((receipt) => receipt.assetId !== null && receipt.supplyPurposes.includes("pack-asset"))
       .map((receipt) => receipt.assetId!),
+  };
+}
+
+/** Automatic continues of one Component Pack request while each turn makes progress. */
+export const componentPackAutoContinueLimit = 3;
+
+/**
+ * A fingerprint of what a Component Pack turn can produce: files, component records, captured
+ * states, measured design categories, and fidelity results. A turn that leaves it unchanged made
+ * no measurable progress.
+ */
+export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): string {
+  const output = snapshot.candidate?.output;
+  const coverage = componentPackCoverage(snapshot);
+  return sha256(new TextEncoder().encode(JSON.stringify({
+    files: (output?.files ?? []).map((file) => [file.path, sha256(new TextEncoder().encode(file.content))]),
+    components: output?.components ?? [],
+    states: coverage.states.count,
+    design: coverage.design.map((item) => item.count),
+    fidelity: (snapshot.fidelity ?? []).map((item) =>
+      [item.componentId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
+    patternFidelity: (snapshot.patternFidelity ?? []).map((item) =>
+      [item.patternId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
+  })));
+}
+
+/** The gaps that keep a Component Pack from completion. Empty when the Pack is complete. */
+export function componentPackRemainingGaps(snapshot: PackWorkspaceSnapshotV1): string[] {
+  const coverage = componentPackCoverage(snapshot);
+  const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+  if (!gaps.length && snapshot.build?.status !== "succeeded") gaps.push("Run pack_build to complete the Pack.");
+  return gaps;
+}
+
+function listedGaps(gaps: readonly string[], limit: number): string {
+  const shown = gaps.slice(0, limit).join(" ");
+  return gaps.length > limit ? `${shown} ${gaps.length - limit} more gaps are listed in Coverage.` : shown;
+}
+
+/**
+ * The empty draft that the host saves when a Component Pack workspace opens. The agent then writes
+ * files and component records into it one at a time instead of returning one large candidate.
+ */
+export function componentPackStarterCandidate(snapshot: PackWorkspaceSnapshotV1): PackCandidateOutputV1 {
+  const product = snapshot.brief.product;
+  return {
+    schemaVersion: 1,
+    identity: {
+      packId: `${product.productId}-components`.slice(0, 128),
+      version: "0.1.0",
+      name: `${product.name} components`.slice(0, 4096),
+      product,
+    },
+    compatibility: snapshot.brief.requestedCompatibility,
+    components: [],
+    files: [{
+      path: "DESIGN.md",
+      role: "design",
+      content: `# ${product.name} design system\n\nThe Component Pack agent records the measured design system here.\n`,
+    }],
+    selectedEvidenceIds: [],
+    selectedAssetIds: [],
+    findings: [],
   };
 }
 
@@ -686,6 +882,8 @@ export interface PackCreatorWorkspaceOptions {
     packScopeKey?: string,
   ): Promise<void>;
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
+  /** Reads mask regions from the shared Pack page. Without it, agent captures stay pending. */
+  scanCaptureMasks?(window: ReferenceBrowserWindow): Promise<CaptureMaskScan>;
   capturePreview?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Uint8Array>;
   capturePreviewStructure?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Record<string, unknown>>;
   getSharedBrowserId?(window: ReferenceBrowserWindow): string | null;
@@ -710,7 +908,8 @@ export interface PackCreatorWorkspaceOptions {
       expectedAssetSelectors?: ReadonlyArray<{ selector: string; tabId?: string }>;
     },
   ): { ok: true } | { ok: false; reason: string };
-  onSnapshot(window: ReferenceBrowserWindow, snapshot: PackWorkspaceSnapshotV1): void;
+  /** `persisted` is true when the saved workspace on disk matches this revision. */
+  onSnapshot(window: ReferenceBrowserWindow, snapshot: PackWorkspaceSnapshotV1, persisted?: boolean): void;
   onPackChatToolStatus?(
     window: ReferenceBrowserWindow,
     status: PackChatToolStatusV1,
@@ -752,6 +951,12 @@ export class PackCreatorWorkspaceService {
     ReferenceBrowserWindow,
     PackChatToolStatusV1
   >();
+  private readonly workspaceToolQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
+  private readonly componentContinuations = new WeakMap<ReferenceBrowserWindow, {
+    requestId: string;
+    stopped: boolean;
+    done: Promise<void>;
+  }>();
   private readonly iconWorkspaceTaskFiles = new WeakMap<
     ReferenceBrowserWindow,
     { key: string; files: PackSourceFileV1[] }
@@ -1613,11 +1818,16 @@ export class PackCreatorWorkspaceService {
           active.controller.signal);
       }
     } else {
+      const opened = this.currentPackChatWorkspace(window);
+      if (opened?.kind === "component") {
+        await this.saveComponentStarterDraft(window, opened.workspace);
+        binding = this.bindingForPackChatWorkspace(window, opened);
+      }
       const continued = await this.continuePromotedPackChat(
         window, binding, active.review.modelId,
         active.review.message, active.controller.signal);
       const proposed = [...continued.changeSets].reverse()
-        .find((item) => item.status === "proposed");
+        .find((item) => item.status === "proposed" && "candidate" in item);
       if (proposed) {
         await this.acceptPackChatChangeSetCore(window, {
           binding: this.bindingForPackChatWorkspace(
@@ -1627,9 +1837,11 @@ export class PackCreatorWorkspaceService {
         });
       }
       const workspace = this.currentPackChatWorkspace(window);
-      if (workspace?.kind === "component") {
+      // The agent normally writes the draft with the workspace tools. When it returns a whole
+      // candidate instead, build that candidate and continue once with the workspace tools.
+      if (proposed && workspace?.kind === "component") {
         const current = workspace.workspace.service.currentSnapshot();
-        if (current.candidate) {
+        if (current.candidate?.output.components.length) {
           const buildPreview = this.withActivePackToolWrite(window, async () => {
               const built = await workspace.workspace.service.build(
                 workspaceBinding(current), active.controller.signal);
@@ -1640,25 +1852,18 @@ export class PackCreatorWorkspaceService {
                   workspaceBinding(built), component.componentId, profile.profileId);
               }
             });
-          // The first request cannot write, build, or compare because the
-          // workspace tools need a saved candidate. Continue once with them,
-          // so the agent can also repair a failed first build.
-          const next = proposed ? this.currentPackChatWorkspace(window) : undefined;
-          if (next?.kind !== "component") {
-            await buildPreview;
-          } else {
-            await buildPreview.catch((error: unknown) => {
-              if (active.controller.signal.aborted) throw error;
-            });
-            if (!active.controller.signal.aborted) {
-              await this.continuePromotedPackChat(
-                window,
-                this.bindingForPackChatWorkspace(window, next),
-                active.review.modelId,
-                componentCandidateContinuationMessage,
-                active.controller.signal,
-              );
-            }
+          await buildPreview.catch((error: unknown) => {
+            if (active.controller.signal.aborted) throw error;
+          });
+          const next = this.currentPackChatWorkspace(window);
+          if (!active.controller.signal.aborted && next?.kind === "component") {
+            await this.continuePromotedPackChat(
+              window,
+              this.bindingForPackChatWorkspace(window, next),
+              active.review.modelId,
+              componentCandidateContinuationMessage,
+              active.controller.signal,
+            );
           }
         }
       }
@@ -1812,7 +2017,7 @@ export class PackCreatorWorkspaceService {
     const operation = this.sendPackChat(window, {
       binding, reviewId: review.reviewId,
     });
-    const stop = () => this.activePackChatRequests.get(window)?.controller.abort();
+    const stop = () => this.stopActivePackChat(window);
     signal.addEventListener("abort", stop, { once: true });
     try {
       return await operation;
@@ -2225,10 +2430,10 @@ export class PackCreatorWorkspaceService {
         if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
         return { result, workspace: after.workspace };
       }
-      const output = validatePackCandidateOutput({
+      const output = validatePackCandidateOutput(withReferencedEvidence({
         ...after.snapshot.candidate!.output,
         files: redactCandidateDesignFiles(result.files),
-      }, candidateSelection(after.snapshot));
+      }, after.snapshot), candidateSelection(after.snapshot));
       await this.withActivePackToolWrite(window, async () => {
         after.workspace.service.replaceCandidate(output, after.binding);
         const chat = this.currentPackChatWorkspace(window);
@@ -2237,6 +2442,11 @@ export class PackCreatorWorkspaceService {
         }
       });
       return { result, workspace: after.workspace };
+    };
+    const saveDraft = async () => {
+      const { workspace, binding } = assertCurrent();
+      await this.withActivePackToolWrite(window, () => workspace.service.saveDraft(
+        binding, () => this.assertSaveOwnerCurrent(window, workspace, binding)));
     };
     const tool = (
       name: string,
@@ -2257,7 +2467,9 @@ export class PackCreatorWorkspaceService {
       skipPermission: true,
       handler: async (args, invocation) => {
         try {
-          return await handler(args, invocation.signal);
+          // The agent can call several tools at once. The isolated worker runs one operation at a
+          // time, and each write changes the draft revision, so workspace tools run in call order.
+          return await this.runWorkspaceToolInOrder(window, () => handler(args, invocation.signal));
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
@@ -2333,11 +2545,101 @@ export class PackCreatorWorkspaceService {
               role,
               content: safeContent,
             }, signal));
+          await saveDraft();
           return JSON.stringify({
             path: input.path,
             role,
             revision: assertCurrent().snapshot.revision,
             files: result.files.map((file) => file.path),
+          });
+        },
+      ),
+      tool(
+        "pack_component_write",
+        "Add or replace one component record in the current Component Pack draft. Write the files " +
+          "named in sourceEntry and stylePaths with pack_workspace_write first. The draft is saved after each write.",
+        { component: componentRecordParameter },
+        ["component"],
+        async (raw) => {
+          const parsed = z.strictObject({ component: packComponentSchemaV1 }).safeParse(raw);
+          if (!parsed.success) {
+            throw new Error(`The component record is invalid: ${readableSchemaIssues(parsed.error)}. ` +
+              "Call pack_record_schema with record \"component\" for the exact shape.");
+          }
+          const { component } = parsed.data;
+          const { workspace, snapshot, binding } = assertCurrent();
+          const output = snapshot.candidate!.output;
+          const exists = output.components.some((item) => item.componentId === component.componentId);
+          const components = exists
+            ? output.components.map((item) => item.componentId === component.componentId ? component : item)
+            : [...output.components, component];
+          // A record without linked evidence carries a required-evidence finding, as the
+          // candidate contract asks. Linking evidence later removes the finding.
+          const findings = [
+            ...output.findings.filter((item) =>
+              item.code !== "required-evidence" || item.componentId !== component.componentId),
+            ...(component.evidenceIds.length ? [] : [{
+              code: "required-evidence" as const,
+              severity: "warning" as const,
+              message: `Link reviewed evidence to the ${component.componentId} component.`,
+              componentId: component.componentId,
+              path: null,
+            }]),
+          ];
+          await this.withActivePackToolWrite(window, async () => {
+            workspace.service.replaceCandidate(
+              withReferencedEvidence({ ...output, components, findings }, snapshot), binding);
+          });
+          await saveDraft();
+          const after = assertCurrent().snapshot;
+          return JSON.stringify({
+            componentId: component.componentId,
+            status: exists ? "replaced" : "added",
+            revision: after.revision,
+            components: after.candidate!.output.components.map((item) => item.componentId),
+          });
+        },
+      ),
+      tool(
+        "pack_record_schema",
+        "Read the JSON Schema of one Component Pack record before you write it: \"component\" for " +
+          "pack_component_write, \"patterns\" for design/patterns.json, or \"values\" for design/values.json.",
+        { record: { type: "string", enum: ["component", "patterns", "values"] } },
+        ["record"],
+        async (raw) => {
+          const { record } = z.strictObject({ record: z.enum(["component", "patterns", "values"]) }).parse(raw);
+          const schema = record === "component" ? packComponentSchemaV1
+            : record === "patterns" ? packPatternsSchemaV1 : packDesignValuesSchemaV1;
+          return JSON.stringify({ record, schema: z.toJSONSchema(schema) });
+        },
+      ),
+      tool(
+        "pack_component_remove",
+        "Remove one component record from the current Component Pack draft. Its files stay in the workspace.",
+        { componentId: { type: "string" } },
+        ["componentId"],
+        async (raw) => {
+          const { componentId } = z.strictObject({ componentId: packIdSchema }).parse(raw);
+          const { workspace, snapshot, binding } = assertCurrent();
+          const output = snapshot.candidate!.output;
+          if (!output.components.some((item) => item.componentId === componentId)) {
+            throw new Error(`The draft has no component "${componentId}". Call pack_workspace_list or ` +
+              "read the Canvas coverage to see the saved components.");
+          }
+          await this.withActivePackToolWrite(window, async () => {
+            workspace.service.replaceCandidate({
+              ...output,
+              components: output.components.filter((item) => item.componentId !== componentId),
+              findings: output.findings.filter((item) => item.componentId !== componentId),
+            }, binding);
+          });
+          await saveDraft();
+          const after = assertCurrent().snapshot;
+          return JSON.stringify({
+            componentId,
+            status: "removed",
+            revision: after.revision,
+            components: after.candidate!.output.components.map((item) => item.componentId),
           });
         },
       ),
@@ -2370,6 +2672,8 @@ export class PackCreatorWorkspaceService {
           if (chat?.kind === "component" && chat.workspace === workspace) {
             this.refreshActivePackChatBinding(window, chat);
           }
+          // Keep the build result on disk for app exit and reopen. A save failure does not undo the build.
+          await saveDraft().catch(() => undefined);
           return JSON.stringify({
             status: snapshot.build?.status === "succeeded"
               ? (previewOnly ? "preview-built" : "complete")
@@ -2933,6 +3237,7 @@ export class PackCreatorWorkspaceService {
           if (!profileId) throw new Error("The Pack has no declared render profile.");
           const browserId = this.options.getSharedBrowserId?.(window) ?? null;
           if (!browserId) throw new Error("Open the reference in the shared Pack browser before capture.");
+          const scanBefore = await this.scanCaptureMasksSafely(window);
           const capture = await this.captureBrowserEvidence(window, {
             schemaVersion: 1,
             binding: workspaceBinding(snapshot),
@@ -2945,20 +3250,28 @@ export class PackCreatorWorkspaceService {
               : `Evidence for ${input.surfaceId} at ${profileId}.`,
             ...(input.stateId ? { stateId: input.stateId } : {}),
           });
+          const scanAfter = await this.scanCaptureMasksSafely(window);
+          const masking = autoMaskCapture(capture, [scanBefore, scanAfter]);
           const active = this.activePackChatRequests.get(window);
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
-            const evidence = this.synthesizeDraftEvidence(window, capture);
+            const evidence = this.synthesizeDraftEvidence(window, capture, masking);
             this.refreshActivePackChatBinding(window, {
               kind: "component",
               workspace,
             });
+            await this.saveComponentWorkspaceForAgent(window, workspace);
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
+              review: evidence.receipt.review,
+              ...(masking.autoMask.status === "masked"
+                ? { masksApplied: masking.autoMask.masks.length }
+                : { reviewNote: `Saved for author review: ${masking.autoMask.reason}` }),
             });
           } finally {
             if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
+            masking.bytes?.fill(0);
           }
 
         } catch (error) {
@@ -2989,7 +3302,7 @@ export class PackCreatorWorkspaceService {
       if (!receipt || !component || !component.evidenceIds.includes(args.evidenceId)) {
         throw new Error("The comparison evidence is not linked to the current component.");
       }
-      if (receipt.representation !== "screenshot" || receipt.review !== "reviewed") {
+      if (receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
         throw new Error("Review a source screenshot before comparing it with the preview.");
       }
       const previewBinding = await this.comparisonPreview(workspace, args.componentId, args.profileId, args.stateId);
@@ -3002,7 +3315,9 @@ export class PackCreatorWorkspaceService {
         throw new Error("Component screenshot comparison needs lossless PNG evidence.");
       }
       const previewPng = await this.options.capturePreview(window, previewBinding);
-      const comparison = compareComponentPngs(source.bytes, previewPng);
+      const comparison = compareComponentPngs(source.bytes, previewPng, {
+        masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
+      });
       const updated = await workspace.service.recordFidelityComparison(
         workspaceBinding(snapshot),
         { ...args, previewPng, comparison },
@@ -3049,7 +3364,7 @@ export class PackCreatorWorkspaceService {
         throw new Error("The comparison case is not linked to the saved page pattern.");
       }
       const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
-      if (!receipt || receipt.representation !== "screenshot" || receipt.review !== "reviewed") {
+      if (!receipt || receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
         throw new Error("Review the page-pattern screenshot before comparing it.");
       }
       const root = (layout.placements as Array<{ componentId: string; stateId: string | null }>)[0];
@@ -3067,7 +3382,9 @@ export class PackCreatorWorkspaceService {
       const source = await workspace.evidenceStore.read(receipt);
       const preview = await this.options.capturePreview(window, binding);
       const actualStructure = await this.options.capturePreviewStructure(window, binding);
-      const pixels = compareComponentPngs(source.bytes, preview);
+      const pixels = compareComponentPngs(source.bytes, preview, {
+        masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
+      });
       const structure = comparePatternStructure(layout, actualStructure);
       const status = pixels.status === "evidence-missing"
         ? "evidence-missing"
@@ -3112,13 +3429,31 @@ export class PackCreatorWorkspaceService {
     await service.requestPreview(workspaceBinding(closed), componentId, profileId, stateId);
     return service.currentPreviewBinding(componentId, profileId, stateId);
   }
+  private async scanCaptureMasksSafely(window: ReferenceBrowserWindow): Promise<CaptureMaskScan | null> {
+    if (!this.options.scanCaptureMasks) return null;
+    try {
+      return await this.options.scanCaptureMasks(window);
+    } catch {
+      return {
+        address: "",
+        viewport: { width: 0, height: 0 },
+        scroll: { x: 0, y: 0 },
+        framesChecked: 0,
+        candidates: [],
+        failure: "The page could not be checked for sensitive content.",
+      };
+    }
+  }
+
   private synthesizeDraftEvidence(
     window: ReferenceBrowserWindow,
     capture: PackBrowserCapturePreviewV1,
+    masking: CaptureMasking,
   ): PackEvidenceReviewItemV1 {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
     const evidenceId = `evidence-${randomUUID()}`;
+    const bytes = masking.bytes ?? capture.bytes;
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
@@ -3126,8 +3461,8 @@ export class PackCreatorWorkspaceService {
       assetId: null,
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
-      byteCount: capture.bytes.byteLength,
-      sha256: capture.sha256,
+      byteCount: bytes.byteLength,
+      sha256: masking.bytes ? sha256(bytes) : capture.sha256,
       sourceRevision: snapshot.revision,
       captureRevision: capture.provenance.navigationGeneration,
       locator: capture.provenance.kind === "public-web"
@@ -3138,16 +3473,17 @@ export class PackCreatorWorkspaceService {
       renderProfile: snapshot.brief.requestedCompatibility.renderProfiles
         .find((profile) => profile.profileId === capture.profileId) ?? null,
       redaction: "not-required",
-      review: "pending",
+      review: masking.autoMask.status === "masked" ? "auto-masked" : "pending",
       supplyPurposes: ["local-review"],
       provenance: capture.provenance,
+      autoMask: masking.autoMask,
     });
     workspace.evidenceStore.register(receipt, {
-      bytes: new Uint8Array(capture.bytes),
+      bytes: new Uint8Array(bytes),
       mimeType: "image/png",
     });
     workspace.service.attachDraftEvidence(receipt, {
-      bytes: new Uint8Array(capture.bytes),
+      bytes: new Uint8Array(bytes),
       mimeType: "image/png",
     }, workspaceBinding(snapshot));
     const selected = workspace.evidenceStore.reviewItems(
@@ -4455,7 +4791,15 @@ export class PackCreatorWorkspaceService {
       throw error;
     }
     if (this.pendingPackChatReviews.get(window) === pending) this.pendingPackChatReviews.delete(window);
+    const progressBefore = workspace.kind === "component"
+      ? componentPackProgress(workspace.workspace.service.currentSnapshot())
+      : null;
     active.completion = this.runPackChatRequest(window, active);
+    if (workspace.kind !== "component" || pending.continuationOf || progressBefore === null) {
+      return active.completion;
+    }
+    active.completion = this.continueComponentPackWhileProgressing(
+      window, workspace.workspace, review, active.completion, progressBefore);
     return active.completion;
   }
 
@@ -4473,6 +4817,17 @@ export class PackCreatorWorkspaceService {
       );
     }
     const active = this.activePackChatRequests.get(window);
+    const continuation = this.componentContinuations.get(window);
+    if (continuation?.requestId === request.requestId) {
+      // Stop wins over host continuation, also between turns.
+      continuation.stopped = true;
+      if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
+        this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
+        active.controller.abort();
+      }
+      await continuation.done;
+      return this.options.store.loadChat(request.binding.workspaceId, "components");
+    }
     if (!active || active.review.reviewId !== request.requestId ||
         !samePackChatBinding(active.review.binding, request.binding)) {
       throw new Error("The Pack Chat request changed before it could stop.");
@@ -5478,7 +5833,7 @@ export class PackCreatorWorkspaceService {
         binding: currentBinding,
         reviewId: requestId,
       });
-      const stop = () => this.activePackChatRequests.get(window)?.controller.abort();
+      const stop = () => this.stopActivePackChat(window);
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) stop();
       try {
@@ -6266,6 +6621,28 @@ export class PackCreatorWorkspaceService {
       .find((item) => item.receipt.evidenceId === evidenceId)!;
   }
 
+  /** Accepts or rejects an agent capture from the editor review queue. Send consent is unchanged. */
+  async decideAgentEvidence(window: ReferenceBrowserWindow, value: unknown): Promise<PackWorkspaceSnapshotV1> {
+    const decision = packAgentEvidenceDecisionSchemaV1.parse(value);
+    const workspace = this.requireWorkspace(window);
+    const snapshot = workspace.service.currentSnapshot();
+    if (!sameBinding(decision.binding, workspaceBinding(snapshot))) {
+      throw new Error("The Pack workspace changed before the capture review.");
+    }
+    const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === decision.evidenceId);
+    if (!receipt || receipt.sha256 !== decision.sha256 || receipt.representation !== "screenshot" ||
+        receipt.review === "rejected" ||
+        (decision.decision === "accept" && receipt.review === "reviewed")) {
+      throw new Error("This capture changed or cannot take that review decision.");
+    }
+    const review = decision.decision === "accept" ? "reviewed" : "rejected";
+    const updated = workspace.service.setDraftEvidenceReview(
+      decision.evidenceId, review, workspaceBinding(snapshot));
+    workspace.evidenceStore.updateReview(decision.evidenceId, review);
+    if (updated.candidate) await workspace.service.saveDraft(workspaceBinding(updated));
+    return workspace.service.currentSnapshot();
+  }
+
   async getSendDisclosure(
     window: ReferenceBrowserWindow,
     modelId: string,
@@ -6593,6 +6970,10 @@ export class PackCreatorWorkspaceService {
       }
       this.publish(window, next, service);
     });
+    const unsubscribePersisted = service.onPersisted((saved) => {
+      if (this.openWorkspaces.get(window)?.service !== service || window.isDestroyed()) return;
+      this.options.onSnapshot(window, saved, true);
+    });
     const close = () => this.close(window);
     const navigation = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
       if (mainFrame && !inPlace) close();
@@ -6614,6 +6995,7 @@ export class PackCreatorWorkspaceService {
     contents.on("did-start-navigation", navigation);
     const unsubscribe = () => {
       unsubscribeSnapshot();
+      unsubscribePersisted();
       unsubscribeOwner();
       window.removeListener("closed", close);
       contents.removeListener("destroyed", close);
@@ -6649,6 +7031,138 @@ export class PackCreatorWorkspaceService {
     }
     this.options.browserOwners.assertCurrent(owner);
     return workspace;
+  }
+
+  /** Saves agent-made workspace changes, so app exit and reopen do not find unsaved work. */
+  private async saveComponentWorkspaceForAgent(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+  ): Promise<void> {
+    const binding = workspaceBinding(workspace.service.currentSnapshot());
+    const assertCurrent = () => this.assertSaveOwnerCurrent(window, workspace, binding);
+    if (workspace.service.currentSnapshot().candidate) {
+      await workspace.service.saveDraft(binding, assertCurrent);
+    } else {
+      await workspace.service.saveBrief(binding, assertCurrent);
+    }
+  }
+
+  /** Runs one workspace tool call after the earlier calls for the same window finish. */
+  private runWorkspaceToolInOrder<T>(window: ReferenceBrowserWindow, operation: () => Promise<T>): Promise<T> {
+    const previous = this.workspaceToolQueues.get(window) ?? Promise.resolve();
+    const result = previous.then(operation, operation);
+    this.workspaceToolQueues.set(window, result.then(() => undefined, () => undefined));
+    return result;
+  }
+
+  /** Stops the active Pack Chat turn and any host continuation of it. */
+  private stopActivePackChat(window: ReferenceBrowserWindow): void {
+    const continuation = this.componentContinuations.get(window);
+    if (continuation) continuation.stopped = true;
+    this.activePackChatRequests.get(window)?.controller.abort();
+  }
+
+  /**
+   * Continues a Component Pack request up to three times while the Pack is incomplete and each turn
+   * makes measurable progress. A failed or stopped turn, a question for the author, or the author's
+   * Stop ends the loop. A turn without progress or the limit ends it with the remaining gaps.
+   */
+  private async continueComponentPackWhileProgressing(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    review: PackChatReviewV1,
+    first: Promise<PackChatStateV1>,
+    progressBefore: string,
+  ): Promise<PackChatStateV1> {
+    let finish!: () => void;
+    const loop = {
+      requestId: review.reviewId,
+      stopped: false,
+      done: new Promise<void>((resolve) => { finish = resolve; }),
+    };
+    this.componentContinuations.set(window, loop);
+    try {
+      let state = await first;
+      let turnId = review.reviewId;
+      let previous = progressBefore;
+      for (let count = 1; ; count++) {
+        if (loop.stopped || this.openWorkspaces.get(window) !== workspace) return state;
+        const reply = [...state.messages].reverse()
+          .find((message) => message.requestId === turnId && message.role === "assistant");
+        if (!reply || reply.status !== "complete" || reply.choice?.status === "pending") return state;
+        const snapshot = workspace.service.currentSnapshot();
+        const gaps = componentPackRemainingGaps(snapshot);
+        if (!gaps.length) return state;
+        const progress = componentPackProgress(snapshot);
+        // A turn without changes, such as an answer to a question, does not start continuation.
+        if (count === 1 && progress === previous) return state;
+        const stopReason = progress === previous
+          ? "Automatic continuation stopped because the last turn made no measurable progress."
+          : count > componentPackAutoContinueLimit
+            ? `Automatic continuation stopped after ${componentPackAutoContinueLimit} continues.`
+            : null;
+        if (stopReason) {
+          return await this.mutatePackChat(window, snapshot.workspaceId, (current) => ({
+            ...current,
+            messages: [...current.messages, {
+              messageId: `message-${randomUUID()}`,
+              requestId: turnId,
+              role: "assistant" as const,
+              text: `${stopReason} Remaining gaps: ${listedGaps(gaps, 10)}`,
+              status: "complete" as const,
+              createdAt: new Date().toISOString(),
+            }].slice(-200),
+          }));
+        }
+        previous = progress;
+        const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
+        try {
+          const next = await this.preparePackChat(window, {
+            binding,
+            message: `Continuing (${count} of ${componentPackAutoContinueLimit})… Keep working through the ` +
+              `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}`,
+            modelId: review.modelId,
+            preserveDraft: true,
+          });
+          const pending = this.pendingPackChatReviews.get(window);
+          if (pending?.review.reviewId === next.reviewId) pending.continuationOf = review.reviewId;
+          if (loop.stopped) return state;
+          turnId = next.reviewId;
+          state = await this.sendPackChat(window, { binding, reviewId: next.reviewId });
+        } catch (error) {
+          if (loop.stopped || this.openWorkspaces.get(window) !== workspace) return state;
+          return await this.mutatePackChat(window, snapshot.workspaceId, (current) => ({
+            ...current,
+            messages: [...current.messages, {
+              messageId: `message-${randomUUID()}`,
+              requestId: turnId,
+              role: "assistant" as const,
+              text: `Automatic continuation stopped: ${copilotErrorMessage(error)}`,
+              status: "failed" as const,
+              createdAt: new Date().toISOString(),
+            }].slice(-200),
+          }));
+        }
+      }
+    } finally {
+      if (this.componentContinuations.get(window) === loop) this.componentContinuations.delete(window);
+      finish();
+    }
+  }
+
+  /** Saves an empty draft so the agent can write the Pack file by file from its first step. */
+  private async saveComponentStarterDraft(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+  ): Promise<void> {
+    const snapshot = workspace.service.currentSnapshot();
+    if (snapshot.candidate) return;
+    await this.withActivePackToolWrite(window, async () => {
+      const updated = workspace.service.replaceCandidate(
+        componentPackStarterCandidate(snapshot), workspaceBinding(snapshot));
+      const binding = workspaceBinding(updated);
+      await workspace.service.saveDraft(binding, () => this.assertSaveOwnerCurrent(window, workspace, binding));
+    });
   }
 
   private assertSaveOwnerCurrent(
@@ -6730,7 +7244,7 @@ export class PackCreatorWorkspaceService {
     } finally {
       workspace.bindingOwner = false;
     }
-    this.options.onSnapshot(window, snapshot);
+    this.options.onSnapshot(window, snapshot, service.isPersisted());
     assertPublicationCurrent();
   }
 

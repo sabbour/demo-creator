@@ -22,6 +22,8 @@ export interface AgentToolLoopGuardOptions {
   onLoopStop?: (message: string) => void;
   /** Receives each failed tool call, so a later request failure can name the step that failed. */
   onToolFailure?: (failure: { toolName: string; label: string; reason: string }) => void;
+  /** Receives each successful tool call, so an earlier failure is not reported as the last failed step. */
+  onToolSuccess?: (toolName: string) => void;
 }
 
 /** The error that ends a request when the loop guard stops a repeating step. */
@@ -120,6 +122,34 @@ function failure(text: string) {
   return { textResultForLlm: text, resultType: "failure" as const };
 }
 
+/**
+ * The largest tool result the agent reads directly. The agent runtime moves a result over about
+ * 20 KB to a file that a Pack agent cannot open, so the host shortens longer results.
+ */
+export const toolResultByteLimit = 18_000;
+
+/** Shortens a tool result over the byte limit and tells the agent to narrow the scope. */
+export function capToolResult(result: unknown, toolName: string): unknown {
+  const cap = (text: string): string => {
+    const bytes = Buffer.byteLength(text);
+    if (bytes <= toolResultByteLimit) return text;
+    const note = `\n\n[Truncated by Demo Creator: this ${toolName} result has ${Math.ceil(bytes / 1024)} KB, ` +
+      `more than the ${toolResultByteLimit / 1000} KB that the agent can read. The text above is incomplete; ` +
+      "do not save it back as a whole file. Narrow the scope, for example with a more specific selector, " +
+      "one region, or a smaller part.]";
+    const kept = Buffer.from(text).subarray(0, toolResultByteLimit - Buffer.byteLength(note)).toString("utf8");
+    return kept.replace(/\uFFFD$/u, "") + note;
+  };
+  if (typeof result === "string") return cap(result);
+  if (result && typeof result === "object" && "textResultForLlm" in result) {
+    const record = result as { textResultForLlm?: unknown };
+    if (typeof record.textResultForLlm === "string") {
+      return { ...record, textResultForLlm: cap(record.textResultForLlm) };
+    }
+  }
+  return result;
+}
+
 // Page actions can succeed with the same text while the page moves on, so only their failures count as repeats.
 const pageActionTools = new Set([
   "browser_click",
@@ -192,8 +222,9 @@ export function guardAgentToolLoops(
           }
           return failure(blocked);
         }
-        const result = await handler(args, invocation);
+        const result = capToolResult(await handler(args, invocation), tool.name);
         const view = viewResult(result);
+        if (!view.failed) options.onToolSuccess?.(tool.name);
         if (!view.failed && pageActionTools.has(tool.name)) {
           historyByTool.delete(tool.name);
           return result;

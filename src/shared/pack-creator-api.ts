@@ -189,3 +189,12 @@ export const packBrowserEvidenceReviewSchemaV1 = z.strictObject({
   { message: "Reviewed redaction needs the redacted capture bytes.", path: ["redactedBytes"] },
 );
 export type PackBrowserEvidenceReviewV1 = z.infer<typeof packBrowserEvidenceReviewSchemaV1>;
+
+export const packAgentEvidenceDecisionSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  evidenceId: packIdSchema,
+  sha256: packHashSchema,
+  decision: z.enum(["accept", "reject"]),
+});
+export type PackAgentEvidenceDecisionV1 = z.infer<typeof packAgentEvidenceDecisionSchemaV1>;

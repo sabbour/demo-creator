@@ -1,3 +1,4 @@
+import { showInNormalState } from "./window-show.js";
 import {
   app,
   BrowserWindow,
@@ -729,6 +730,7 @@ packWorkspaces = new PackCreatorWorkspaceService({
     return existsSync(directory) ? directory : app.getPath("userData");
   },
   captureBrowser: (window, browserId) => referenceBrowser.capturePackEvidence(window, browserId),
+  scanCaptureMasks: (window) => getBrowserAgentControl(window as BrowserWindow).scanCaptureMasks(),
   capturePreview: (_window, binding) => packPreviewRendererHost.capturePng(binding),
   capturePreviewStructure: (_window, binding) =>
     packPreviewRendererHost.capturePatternStructure(binding),
@@ -781,9 +783,9 @@ packWorkspaces = new PackCreatorWorkspaceService({
   workspaceAgent: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
-  onSnapshot: (window, snapshot) => {
+  onSnapshot: (window, snapshot, persisted) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send(packCreatorIpcChannels.changed, snapshot);
+      window.webContents.send(packCreatorIpcChannels.changed, snapshot, persisted === true);
     }
   },
   onPackChatToolStatus: (window, status) => {
@@ -1592,7 +1594,7 @@ function createWindow(): void {
     void voiceModelInstaller.cancel(voiceOwner);
   });
   window.once("ready-to-show", () => {
-    window.show();
+    showInNormalState(window);
     publishWindowState(window);
     if (packagedEmbeddedPreviewTest) void runPackagedEmbeddedPreviewAcceptance(window);
   });

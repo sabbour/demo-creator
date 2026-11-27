@@ -1,3 +1,4 @@
+import { leftApprovedSiteErrorName } from "./browser-agent-target.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -653,7 +654,8 @@ export class ReferenceBrowserController {
         const settled = native?.loaded && !native.navigationPending;
         if ((settled || session.controlState === "agent") &&
             (!settled || !matchesApprovedHandoffOrigin(session.host, approvedOrigin))) {
-          throw new Error("The browser left the approved site before sharing.");
+          throw Object.assign(new Error("The browser left the approved site before sharing."),
+            { name: leftApprovedSiteErrorName });
         }
       }
       if (session.controlState === "agent") return;
@@ -2660,8 +2662,9 @@ export class ReferenceBrowserController {
   }
 
   /**
-   * Captures the shared Pack page for the reviewed `pack_capture_evidence` path only.
-   * The capture stays unreviewed until the author reviews it, applies masks, and consents to Send.
+   * Captures the shared Pack page for the `pack_capture_evidence` path only.
+   * The Pack workspace masks the capture automatically or keeps it pending for author review.
+   * Send consent stays a separate author decision.
    */
   async capturePackEvidence(
     window: ReferenceBrowserWindow,

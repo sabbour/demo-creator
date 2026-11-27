@@ -97,7 +97,7 @@ export interface PackCreatorOptions {
     | "getPackLibraryAcceptanceData"
     | "acceptPackLibrary"
     | "referenceBrowser"
-  >;
+  > & Partial<Pick<DesktopApi, "decidePackAgentEvidence">>;
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
   getPackChatState?(): PackChatStateV1 | null;
@@ -1726,7 +1726,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function requestExitWorkspaceDecision(): Promise<boolean> {
+  async function requestExitWorkspaceDecision(appExit = false): Promise<boolean> {
     if (busy) return false;
     if (!current && !iconSnapshot && !hasUnsavedWorkspaceChanges()) return true;
     if (iconMode) {
@@ -1743,6 +1743,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return exitDecision;
     }
     if (exitDecision) return exitDecision;
+    // On app exit, a saved component draft has nothing to lose, so the app closes without asking.
+    if (appExit && current && candidateSaved === "saved" &&
+        !hasUnsavedPackChatCanvasDrafts(current.workspaceId)) {
+      return true;
+    }
     closeConfirmation = true;
     exitDecision = new Promise((resolve) => { resolveExitDecision = resolve; });
     render();
@@ -1750,7 +1755,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function requestExitWorkspace(appExit = false): Promise<boolean> {
-    const allowed = await requestExitWorkspaceDecision();
+    const allowed = await requestExitWorkspaceDecision(appExit);
     if (allowed && appExit) await options.beforeCloseWorkspace?.(true);
     return allowed;
   }
@@ -1875,11 +1880,23 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     allowInitialSnapshot = false;
   }
 
-  function receiveSnapshot(snapshot: PackWorkspaceSnapshotV1): void {
+  function receiveSnapshot(snapshot: PackWorkspaceSnapshotV1, persisted?: boolean): void {
     if (!mounted || closedWorkspaceIds.has(snapshot.workspaceId)) return;
     if (!current && !allowInitialSnapshot) return;
+    if (persisted && current?.workspaceId === snapshot.workspaceId &&
+        current.revision === snapshot.revision) {
+      // A save writes the current revision without changing it.
+      if (candidateSaved !== "saved") {
+        candidateSaved = "saved";
+        render();
+      }
+      return;
+    }
     if (!canReplacePackWorkspaceSnapshot(current, snapshot)) return;
     installSnapshot(snapshot);
+    if (persisted !== undefined && current?.revision === snapshot.revision) {
+      candidateSaved = persisted ? "saved" : "unsaved";
+    }
     render();
   }
 
@@ -2626,6 +2643,39 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       installSnapshot(updated);
       await refreshEvidence();
       setNotice("Pack evidence selection saved.");
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function decideAgentEvidence(evidenceId: string, decision: "accept" | "reject"): Promise<void> {
+    const decide = options.api.decidePackAgentEvidence;
+    if (!current || busy || !decide) return;
+    const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId);
+    if (!receipt) return;
+    const token = operation();
+    busy = decision === "accept" ? "Accepting the capture…" : "Rejecting the capture…";
+    setNotice("");
+    render();
+    try {
+      const updated = await decide({
+        schemaVersion: 1,
+        binding: packWorkspaceBinding(current),
+        evidenceId,
+        sha256: receipt.sha256,
+        decision,
+      });
+      if (!operationIsCurrent(token)) return;
+      installSnapshot(updated);
+      await refreshEvidence();
+      setNotice(decision === "accept"
+        ? "Capture accepted. Run its comparisons again."
+        : "Capture rejected. It no longer counts for coverage or fidelity.");
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -3989,6 +4039,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       },
       onClosePreview: closeComponentPreview,
       loadEvidence: options.api.readPackEvidence,
+      ...(options.api.decidePackAgentEvidence ? { onReviewEvidence: decideAgentEvidence } : {}),
       loadArtifact: options.api.readPackArtifact,
     });
     componentEditorState = editor.state;

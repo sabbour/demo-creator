@@ -319,7 +319,8 @@ export type PackSourceFileV1 = z.infer<typeof packSourceFileSchemaV1>;
 export const packCandidateOutputSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
-  components: z.array(packComponentSchemaV1).min(1).max(64),
+  // A draft can start with no components; the agent adds them as it captures the source.
+  components: z.array(packComponentSchemaV1).max(64),
   files: z.array(packSourceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles),
   selectedEvidenceIds: z.array(packIdSchema).max(128),
   selectedAssetIds: z.array(packIdSchema).max(128),
@@ -459,6 +460,21 @@ export const packEvidenceProvenanceSchemaV1 = z.discriminatedUnion("kind", [
     url: z.string().url().refine(isAllowedPublicReferenceUrl, "The public capture URL is not allowed."),
   }),
 ]);
+export const packEvidenceAutoMaskKinds = ["form-value", "account-control", "sensitive-text", "placeholder"] as const;
+export const packEvidenceAutoMaskSchemaV1 = z.strictObject({
+  version: z.literal(1),
+  status: z.enum(["masked", "pending"]),
+  reason: packTextSchema.nullable(),
+  framesChecked: z.number().int().min(0).max(64),
+  masks: z.array(z.strictObject({
+    x: z.number().int().nonnegative().max(16_384),
+    y: z.number().int().nonnegative().max(16_384),
+    width: z.number().int().positive().max(16_384),
+    height: z.number().int().positive().max(16_384),
+    kind: z.enum(packEvidenceAutoMaskKinds),
+  })).max(512),
+});
+export type PackEvidenceAutoMaskV1 = z.infer<typeof packEvidenceAutoMaskSchemaV1>;
 export const packEvidenceReceiptSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), evidenceId: packIdSchema, sourceId: packIdSchema, assetId: packIdSchema.nullable(),
   representation: z.enum(["screenshot", "dom", "styles", "icon", "font", "source", "document"]),
@@ -467,11 +483,23 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
   locator: z.strictObject({ kind: z.enum(["opaque", "public-url"]), value: packTextSchema }),
   capturedAt: packTimeSchema, productBuild: packTextSchema,
   renderProfile: packRenderProfileSchemaV1.nullable(),
-  redaction: z.enum(["reviewed", "not-required"]), review: z.enum(["pending", "reviewed", "rejected"]),
+  redaction: z.enum(["reviewed", "not-required"]), review: z.enum(["pending", "reviewed", "auto-masked", "rejected"]),
   rights: packRightsSchemaV1.optional(), supplyPurposes: z.array(z.enum(["local-review", "model-context", "pack-asset"])).min(1).max(3),
   provenance: packEvidenceProvenanceSchemaV1.optional(),
+  autoMask: packEvidenceAutoMaskSchemaV1.optional(),
 });
 export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;
+
+/**
+ * Author-reviewed evidence, or agent evidence that the host masked automatically (ADR 0030 amendment).
+ * Model Send still requires `review: "reviewed"`.
+ */
+export function isAcceptedPackEvidenceReview(
+  receipt: Pick<PackEvidenceReceiptV1, "review" | "autoMask">,
+): boolean {
+  return receipt.review === "reviewed" ||
+    (receipt.review === "auto-masked" && receipt.autoMask?.status === "masked");
+}
 export const packIconSourceFileEvidenceReceiptSchemaV2 = z.strictObject({
   schemaVersion: z.literal(2),
   evidenceId: packIdSchema,
@@ -484,7 +512,7 @@ export const packIconSourceFileEvidenceReceiptSchemaV2 = z.strictObject({
   locator: packEvidenceReceiptSchemaV1.shape.locator,
   recordedAt: packTimeSchema,
   redaction: packEvidenceReceiptSchemaV1.shape.redaction,
-  review: packEvidenceReceiptSchemaV1.shape.review,
+  review: z.enum(["pending", "reviewed", "rejected"]),
   rights: packRightsSchemaV1.optional(),
   supplyPurposes: packEvidenceReceiptSchemaV1.shape.supplyPurposes,
   provenance: z.discriminatedUnion("kind", [
@@ -548,6 +576,9 @@ export const packValidationArtifactSchemaV1 = z.strictObject({
   details: packJsonValueSchema,
 });
 export type PackValidationArtifactV1 = z.infer<typeof packValidationArtifactSchemaV1>;
+const packManifestComponentSchemaV1 = packComponentSchemaV1.extend({
+  builtEntry: packPathSchema.nullable(), sourceHash: packHashSchema, buildHash: packHashSchema.nullable(),
+});
 const manifestFields = {
   schemaVersion: z.literal(1), identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
   runtimeManifestHash: packHashSchema,
@@ -555,9 +586,7 @@ const manifestFields = {
     z.strictObject({ status: z.literal("captured"), value: packTextSchema }),
     z.strictObject({ status: z.literal("missing"), reason: packTextSchema }),
   ]),
-  components: z.array(packComponentSchemaV1.extend({
-    builtEntry: packPathSchema.nullable(), sourceHash: packHashSchema, buildHash: packHashSchema.nullable(),
-  })).min(1).max(64),
+  components: z.array(packManifestComponentSchemaV1).max(64),
   files: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files),
   references: z.array(packEvidenceReceiptSchemaV1).max(128),
   assets: z.array(packAssetRecordSchemaV1).max(128),
@@ -567,7 +596,12 @@ const manifestFields = {
 };
 export const packManifestSchemaV1 = z.discriminatedUnion("status", [
   z.strictObject({ ...manifestFields, status: z.literal("draft"), blockedReasons: z.array(packTextSchema).min(1).max(128) }),
-  z.strictObject({ ...manifestFields, status: z.literal("executable-candidate"), blockedReasons: z.array(packTextSchema).max(0) }),
+  z.strictObject({
+    ...manifestFields,
+    components: z.array(packManifestComponentSchemaV1).min(1).max(64),
+    status: z.literal("executable-candidate"),
+    blockedReasons: z.array(packTextSchema).max(0),
+  }),
 ]);
 export type PackManifestV1 = z.infer<typeof packManifestSchemaV1>;
 const iconCollectionManifestFieldsV2 = {
