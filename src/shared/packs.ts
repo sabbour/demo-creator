@@ -210,7 +210,107 @@ export const packComponentSchemaV1 = z.strictObject({
   evidenceIds: z.array(packIdSchema).max(128), assetIds: z.array(packIdSchema).max(128),
 });
 export type PackComponentV1 = z.infer<typeof packComponentSchemaV1>;
-export const packAuthorableFileRoleSchemaV1 = z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture"]);
+export const packPatternExampleSchemaV1 = z.strictObject({
+  sourceUrl: z.string().url().max(2048).refine(isAllowedPublicReferenceUrl,
+    "The pattern source URL is not allowed.").refine((value) => {
+      const url = new URL(value);
+      return !url.search && !url.hash;
+    }, "The pattern source URL must not contain query or fragment data."),
+  evidenceId: packIdSchema,
+  profileId: packIdSchema,
+  stateId: packIdSchema,
+});
+export const packPatternPlacementSchemaV1 = z.strictObject({
+  placementId: packIdSchema,
+  componentId: packIdSchema,
+  regionId: packIdSchema,
+  variantId: packIdSchema.nullable(),
+  stateId: packIdSchema.nullable(),
+  order: z.number().int().nonnegative(),
+  bounds: z.strictObject({
+    x: z.number().finite(), y: z.number().finite(),
+    width: z.number().finite().nonnegative(), height: z.number().finite().nonnegative(),
+  }),
+});
+export const packPatternRegionSchemaV1 = z.strictObject({
+  regionId: packIdSchema,
+  role: packIdSchema,
+  parentRegionId: packIdSchema.nullable(),
+  order: z.number().int().nonnegative(),
+  bounds: packPatternPlacementSchemaV1.shape.bounds,
+  columns: z.union([z.number().int().positive(), z.array(z.number().finite().positive()).max(32)]).nullable(),
+  alignment: z.enum(["start", "center", "end", "stretch", "space-between", "space-around", "space-evenly"]),
+  density: z.enum(["compact", "comfortable", "spacious"]),
+  scroll: z.enum(["none", "horizontal", "vertical", "both"]),
+  sticky: z.boolean(),
+  spacingTokenIds: z.array(packIdSchema).max(32),
+  componentPlacementIds: z.array(packIdSchema).max(128),
+});
+export const packPatternFieldSchemaV1 = z.strictObject({
+  placementId: packIdSchema,
+  labelPlacement: z.enum(["top", "left", "inline"]),
+  requiredMarkerPosition: z.enum(["label-start", "label-end", "input"]).nullable(),
+  width: z.number().finite().positive(),
+  column: z.number().int().positive().nullable(),
+  helpPosition: z.enum(["top", "bottom", "left", "right", "inline"]).nullable(),
+  validationPosition: z.enum(["top", "bottom", "left", "right", "inline"]).nullable(),
+  spacingTokenIds: z.array(packIdSchema).max(32),
+  states: z.array(z.enum(["empty", "filled", "invalid", "disabled", "readonly"])).max(5),
+});
+export const packPatternGroupSchemaV1 = z.strictObject({
+  groupId: packIdSchema,
+  name: packTextSchema,
+  order: z.number().int().nonnegative(),
+  fieldPlacementIds: z.array(packIdSchema).max(128),
+});
+export const packPatternActionSchemaV1 = z.strictObject({
+  placementId: packIdSchema,
+  role: z.enum(["primary", "secondary"]),
+  order: z.number().int().nonnegative(),
+  placement: z.enum(["inline", "action-area", "fixed"]),
+});
+export const packPatternStepSchemaV1 = z.strictObject({
+  stepId: packIdSchema,
+  name: packTextSchema,
+  order: z.number().int().nonnegative(),
+  current: z.boolean(),
+  groupIds: z.array(packIdSchema).max(32),
+  navigationActionPlacementIds: z.array(packIdSchema).max(16),
+});
+export const packPatternLayoutSchemaV1 = z.strictObject({
+  profileId: packIdSchema,
+  stateId: packIdSchema,
+  breakpoint: z.strictObject({ minWidth: z.number().int().min(320).max(7680), maxWidth: z.number().int().min(320).max(7680) }),
+  regions: z.array(packPatternRegionSchemaV1).max(32),
+  placements: z.array(packPatternPlacementSchemaV1).max(128),
+  form: z.strictObject({
+    groups: z.array(packPatternGroupSchemaV1).max(32),
+    steps: z.array(packPatternStepSchemaV1).max(32),
+    fields: z.array(packPatternFieldSchemaV1).max(128),
+    actions: z.array(packPatternActionSchemaV1).max(64),
+  }).nullable(),
+});
+export const packPatternSchemaV1 = z.strictObject({
+  patternId: packIdSchema,
+  name: packTextSchema,
+  type: z.enum([
+    "list-browse", "detail-overview", "create-edit-form", "wizard",
+    "settings", "dashboard", "empty-state", "dialog-side-panel",
+    "dialog", "side-panel", "error-state",
+  ]),
+  evidence: z.array(packPatternExampleSchemaV1).max(32),
+  layouts: z.array(packPatternLayoutSchemaV1).min(1).max(128),
+  componentIds: z.array(packIdSchema).max(64),
+  tokenIds: z.array(packIdSchema).max(256),
+});
+export const packPatternsSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  patterns: z.array(packPatternSchemaV1).max(64),
+});
+export type PackPatternsV1 = z.infer<typeof packPatternsSchemaV1>;
+export const packAuthorableFileRoleSchemaV1 = z.enum([
+  "source", "style", "tokens", "theme", "layout", "test-fixture", "design",
+]);
 export const packSourceFileSchemaV1 = z.strictObject({
   path: packPathSchema, role: packAuthorableFileRoleSchemaV1,
   content: z.string().max(packLimitsV1.textBytes),
@@ -244,7 +344,7 @@ export type PackCandidateOutput = z.infer<typeof packCandidateOutputSchema>;
 
 export const packFileSchemaV1 = z.strictObject({
   path: packPathSchema,
-  role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "built-js", "built-css",
+  role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "design", "built-js", "built-css",
     "source-map", "font", "icon-original", "icon-transformed", "capture", "test-evidence", "license"]),
   mime: z.enum(["text/typescript", "text/css", "application/json", "text/javascript",
     "image/png", "image/jpeg", "image/webp", "image/svg+xml", "font/woff2", "text/plain"]),
@@ -344,6 +444,7 @@ const packBrowserEvidenceProvenanceBaseV1 = {
     surfaceId: packIdSchema,
     profileId: packIdSchema,
     stateDescription: packTextSchema,
+    stateId: packIdSchema.optional(),
   }).optional(),
 };
 export const packEvidenceProvenanceSchemaV1 = z.discriminatedUnion("kind", [
@@ -418,7 +519,7 @@ export const packValidationRecordSchemaV1 = z.strictObject({
   testId: packIdSchema, testVersion: packVersionSchema,
   status: z.enum(["passing", "failing", "blocked", "not-run"]),
   inputHashes: packValidationInputHashesSchemaV1,
-  evidencePaths: z.array(packPathSchema).max(128),
+  evidencePaths: z.array(packPathSchema).max(packLimitsV1.files),
   scope: z.enum(["offline", "native", "product-capture"]),
   fidelityThreshold: z.number().min(0).max(1).nullable(),
   reason: packTextSchema.nullable(), decisionRecordId: packIdSchema.nullable(),
@@ -438,7 +539,7 @@ export const packValidationArtifactSchemaV1 = z.strictObject({
   effectiveMode: z.enum(["sandboxed", "split-sandboxed", "non-sandboxed"]).nullable(),
   evidence: z.array(z.strictObject({
     path: packPathSchema,
-    role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "built-js", "built-css",
+    role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "design", "built-js", "built-css",
       "source-map", "font", "icon-original", "icon-transformed", "capture", "test-evidence", "license"]),
     mime: packFileSchemaV1.shape.mime,
     byteCount: z.number().int().positive().max(packLimitsV1.outputBytes),

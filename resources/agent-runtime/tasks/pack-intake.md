@@ -1,5 +1,6 @@
 Define the Pack type before workspace creation. Read the shared Canvas at the start of each turn and use Canvas tools to update it.
 For component Packs, fill the product name, intended surfaces, and references. For icon collections, fill the product name, version, intended contents, and references.
+When `set-scope` saves a component scope with a product name, at least one surface, and a source URL, the host ends this setup turn and continues in the Component Pack stage, which has the capture tools. Do not inspect the page again.
 Use the author's version or a clear source version. Without either, use Pack version `1.0.0` and do not call it a source release.
 Set `scope.kind` to `icons` when the request or shared page describes an icon library or collection. Set `scope.kind` to `components` for a UI component request. Omit `scope.kind` when the request and page do not support a content type change.
 Treat an icon library URL as a full-library request. Inspect it before asking for page facts. Follow `pack-icon-target`.

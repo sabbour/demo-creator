@@ -728,7 +728,10 @@ packWorkspaces = new PackCreatorWorkspaceService({
     const directory = packStore.workspaceDirectory(workspaceId);
     return existsSync(directory) ? directory : app.getPath("userData");
   },
-  captureBrowser: (window, browserId) => referenceBrowser.captureLocal(window, browserId),
+  captureBrowser: (window, browserId) => referenceBrowser.capturePackEvidence(window, browserId),
+  capturePreview: (_window, binding) => packPreviewRendererHost.capturePng(binding),
+  capturePreviewStructure: (_window, binding) =>
+    packPreviewRendererHost.capturePatternStructure(binding),
   getSharedBrowserId: (window) =>
     getBrowserAgentControl(window as BrowserWindow).state().browserId,
   getDiscoveredInventory: async (window, inventoryHash, packScopeKey) =>
@@ -1488,6 +1491,10 @@ function createWindow(): void {
         : packStore.inventoryDirectory(owner.id, owner.id.startsWith("intake-") ? "intake" : "workspace"),
     onViewportChanged: (browserId) =>
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
+    compareComponentScreenshots: (args) =>
+      packWorkspaces.compareComponentScreenshots(window as ReferenceBrowserWindow, args),
+    comparePatternScreenshots: (args) =>
+      packWorkspaces.comparePatternScreenshots(window as ReferenceBrowserWindow, args),
     requestOriginApproval: ({ origin, ownerKind, packScopeKey, signal }) =>
       browserOriginApprovals.requestApproval(
         window,

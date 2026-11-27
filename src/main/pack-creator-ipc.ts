@@ -1,6 +1,6 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
 import { ZodError } from "zod";
-import { packHashSchema, packIdSchema, packVersionSchema } from "../shared/packs.js";
+import { packHashSchema, packIdSchema, packPathSchema, packVersionSchema } from "../shared/packs.js";
 import { packIconCollectionIpcChannels as iconChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
 import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
@@ -78,6 +78,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.stopCreationTask(window, args[0], args[1]));
   handle(packCreatorIpcChannels.listEvidence, 0, (window) =>
     options.workspaces.listEvidence(window));
+  handle(packCreatorIpcChannels.readEvidence, 1, (window, args) =>
+    options.workspaces.readEvidence(window, packIdSchema.parse(args[0])));
+  handle(packCreatorIpcChannels.readArtifact, 1, (window, args) =>
+    options.workspaces.readArtifact(window, packPathSchema.parse(args[0])));
   handle(packCreatorIpcChannels.selectEvidence, 2, (window, args) =>
     options.workspaces.selectEvidence(window, args[0], args[1]));
   handle(packCreatorIpcChannels.captureBrowserEvidence, 1, (window, args) =>

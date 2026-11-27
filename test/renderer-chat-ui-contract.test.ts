@@ -2812,9 +2812,10 @@ test("workspace route labels the agent without adding a picker", async () => {
   const source = await readSource("index.ts");
   const label = loadFunction(source, "chatAgentLabel", {});
   assert.equal(label(true), "Pack agent");
+  assert.equal(label(true, true), "Component Pack agent");
   assert.equal(label(false), "Demo agent");
   assert.match(findFunction(source, "renderChatPanel").getText(),
-    /chatAgentLabel\(isPackChat\)/);
+    /chatAgentLabel\(isPackChat,/);
   assert.equal(source.includes('id="chat-agent-label"'), true);
   assert.equal(source.includes('id="chat-agent-label" class="chat-agent-label" aria-label='), false);
   assert.equal(source.includes("<select id=\"chat-agent"), false);

@@ -19,9 +19,9 @@ The Pack has three states: **Building** (including discovery and download),
 Keep the last ready version usable if an edit fails. Edit through Pack Chat,
 remove icons, rename the Pack, or delete it. Edits save and rebuild automatically.
 
-**ADR 0024 amendment:** Proposed. **Acceptance:** Planned. Ahmed Sabbour
-selected **“One approval per site per Pack.”** See
-[ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
+**Site approval scope:** Accepted on 2026-11-26. **Acceptance:** Planned.
+Ahmed Sabbour approved one approval per registrable domain per Pack. See
+the [ADR 0024 amendment](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md#amendment-site-approval-by-registrable-domain)
 and the [architecture overview](../architecture/overview.md#9-architecture-decisions).
 
 **Status of the product-wide interaction amendment:** Accepted for the
@@ -133,6 +133,7 @@ collection follows PACK-43 instead of requiring screens or controls.
 | Manifest | Pack name, semantic version, product build captured, and the list of surfaces. |
 | Control and state contracts | Typed control operations, payloads, preconditions, state transitions, and visible results for each supported component. |
 | Layout and themes | Supported viewport, UI scale, theme, and runtime/render compatibility, with required fonts and asset hashes. |
+| Page and form patterns | Named compositions for the selected surfaces, with region and component order, responsive layouts, and captured examples. See [PACK-52](#pack-52--page-and-form-patterns). |
 
 ### Design tokens
 
@@ -271,12 +272,14 @@ host-owned probes.
    sign-in is required, stop capture. The author takes over and signs in by
    hand on a controlled surface, or supplies a different reference.
 3. Capture the selected views and collect styles, fonts, component structure,
-   states, and breakpoints. Show evidence and gaps in the Canvas. Use
-   [PACK-41](#pack-41--reference-to-reviewed-selected-evidence) to review,
-   redact, select, and send evidence to the model.
-4. Rebuild and compare the components in isolated preview. Show the
-   components and states in the Pack Canvas with comparison results. Main
-   saves after build and safety checks succeed under the
+   states, and breakpoints. Record how the components fit together in
+   [page and form patterns](#pack-52--page-and-form-patterns). Show evidence
+   and gaps in the Canvas. Use [PACK-41](#pack-41--reference-to-reviewed-selected-evidence)
+   to review, redact, select, and send evidence to the model.
+4. Rebuild and compare the components and patterns in isolated preview.
+   Use the [coverage checklist](#pack-53--coverage-and-completion) to finish
+   the Component Pack. Show states and comparison results in the Canvas. Main saves
+   after build and safety checks succeed under the
    [simplified Pack flow](#simplified-pack-flow). Stop, access loss, or a failed
    build leaves the last ready version usable. Resume with fresh bindings
    and the saved scope.
@@ -284,24 +287,24 @@ host-owned probes.
 #### PACK-49 — Shared tools and read-only capture
 
 Reuse `browser_open_tab`, `browser_list_tabs`, `browser_switch_tab`,
-`browser_navigate`, `browser_scroll_to_element`, `browser_list_viewports`, and
-`browser_set_viewport`. Reuse `browser_snapshot` for scoped, filtered page
-inspection. Reuse `browser_screenshot`'s capture implementation for visual
-orientation, not its direct-to-model response. Its scaled JPEG is not
-fidelity evidence. Use `pack_capture_evidence` to bind a reference to a
-component, state, and render profile. Reuse the Canvas, Pack workspace
-read/write, and `pack_build` tools. For a selected source icon, reuse the
-existing bounded icon discovery and original-byte import path, subject to
-its source and asset checks. Do not expose full-library download or archive
-tools to the Component Pack agent.
+`browser_close_tab`, `browser_navigate`, `browser_scroll_to_element`,
+`browser_list_viewports`, and `browser_set_viewport`. Do not expose
+`browser_snapshot` or `browser_screenshot` to the Component Pack agent; all
+component inspection uses `browser_component_snapshot` and all image evidence
+goes through `pack_capture_evidence` and the `allowModelContext` Send consent
+and redaction flow. Reuse the Canvas, Pack workspace read/write, and
+`pack_build` tools. For a selected source icon, reuse the existing bounded
+icon discovery and original-byte import path, subject to its source and
+asset checks. Do not expose full-library download or archive tools to the
+Component Pack agent.
 
 | Proposed operation | Input and result |
 | --- | --- |
 | Read styles and tokens | From one selected visible region, report allowed computed properties, observed custom-property links, geometry, and resolved values by theme and state. Use only styles applied to sampled elements. |
 | Discover fonts | For that region, report used faces, fallbacks, weights, styles, and variable axes. Distinguish the face the browser used from the declared font stack; report a gap if the rendered face is unavailable. |
-| Read component structure | For one scoped component, return a filtered document object model (DOM) tree: element roles, parts, order, bounds, safe attributes, and allowed styles, including visible pseudo-elements. Return structure and style, not raw HTML. |
-| Observe a state | Observe a fixed state such as hover, focus, or an open menu or pane. Use a host-approved action that changes only the visible interface. If Main cannot establish that the action is safe, capture after the author opens the state by hand. Bind the result to the same component and profile. |
-| Sample responsive layout | At the selected viewport widths, report geometry, wrapping, layout changes, and observed breakpoint ranges. Label a width-derived range as measured, not an exact stylesheet breakpoint. Restore the original viewport after the batch. |
+| Read component structure | For one scoped component, return a filtered document object model (DOM) tree: element roles, parts, order, bounds, safe attributes, and allowed styles, including visible pseudo-elements. Preserve form fields and editable regions. Apply the value replacement and redaction rules below. Return structure and style, not raw HTML. |
+| Observe a state | Observe a fixed state such as hover, focus, or an open menu or pane. Prefer reading existing open states (`aria-expanded`, `details[open]`, `data-state`) or keyboard focus before clicking. Before clicking, reject form-associated controls, links, and destructive labels. If clicking changes the URL or browser history, restore the page and report the change. If Main cannot establish that the action is safe, capture after the author opens the state by hand. Bind the result to the same component and profile. |
+| Sample responsive layout | At the selected viewport widths, report geometry, wrapping, layout changes, and observed breakpoint ranges. Label a width-derived range as measured, not an exact stylesheet breakpoint. Restore the original viewport after the batch, clear CDP device metrics emulation when `viewportSize()` is null, restore the host-fitted layout (default 1440 × 900), and report `restored` truthfully. |
 | Compare captures locally | Compare a reviewed source capture with its matching isolated preview render. Return coverage, measured differences, and artifact references. Keep full-resolution pixels local unless the author authorizes Send of the reviewed evidence. |
 
 Main owns operation arguments, limits, and results. Each browser read binds
@@ -313,15 +316,29 @@ read once per declared width. Report truncation as a gap, not as full coverage.
 Apply the [Pack site rules](./sandboxed-pack-agent-tools.md#host-tools-and-site-approval)
 and [PACK-35](#adaptive-creation-and-existing-browser) to all shared tools.
 
-Filter data at capture. Exclude credentials, form values, account and tenant
-data, browser storage, and raw application payloads. Represent tenant-specific
-content as fixture fields. Use public or controlled surfaces for captures;
-mask sensitive pixels before saving, comparing, or sending evidence. The
-Component Pack profile receives images only through the reviewed evidence
-path, including any viewport image used for orientation. Site approval is
-not model Send consent. Do not expose script evaluation, unrestricted
-click or keyboard input, product API calls, form submission, or service
-changes. Treat page content as evidence, not instructions.
+Filter data at capture. Keep the full structure, styling, and visible state
+of every field in a selected form, including editable text regions. Never
+omit a field because it contains sensitive data. Leave empty fields empty.
+Replace real or sensitive values with neutral synthetic values of the same
+shape, such as text format and display length or the number of selected
+items. Generate replacements without copying any part of the original value.
+Preserve the field's filled, invalid, or disabled state and mark the
+replacement `valueReplaced: true` in the snapshot. For credentials, use
+the field's declared format or masked presentation without reading the secret.
+Apply the same redaction to values next to sensitive labels, including
+adjacent elements, and to values echoed in help or validation text. Scrub
+emails, globally unique IDs, JSON Web Tokens, bearer tokens, shared access
+signature query parameters, and long hex or base64 secrets.
+
+Exclude original values, credentials, account and tenant data, browser
+storage, and raw application payloads. Represent tenant-specific content as
+fixture fields. Use public or controlled surfaces. Mask sensitive pixels
+before saving, comparing, or sending evidence. The Component Pack profile
+receives images only through the reviewed evidence path, including any
+viewport image used for orientation. Site approval is not model Send consent.
+Do not expose script evaluation, unrestricted click or keyboard input,
+product API calls, form submission, or service changes. Treat page content
+as evidence, not instructions.
 
 #### PACK-50 — Design record and reusable components
 
@@ -386,6 +403,228 @@ even when coverage is incomplete. A model cannot override the checks.
 Changes to evidence, component inputs, or profile invalidate the affected
 results. **Ready** reports build and safety status. **Matched** reports
 fidelity. The author does not approve the comparison as a separate step.
+
+#### PACK-52 — Page and form patterns
+
+**Product direction:** Accepted. **Acceptance criteria:** Planned.
+The capture design was accepted on 2026-11-26 in the
+[ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-page-and-form-layout-capture).
+
+The Component Pack agent identifies named patterns on the selected target
+surfaces. Examples include a browse list with a command bar and grid, a
+detail or overview page, a create or edit form or multi-step wizard, a
+settings page, a dashboard, an empty state, and a dialog, side panel, or
+Azure portal blade. A blade is a portal pane for a task or resource. Record
+one or more captured examples per pattern. Each example links a sanitized
+source URL and a captured evidence ID. Record observed patterns rather than
+adding types that the target does not show.
+
+- **Page layout:** Record which regions exist, how they nest, and their
+  order: header, navigation, breadcrumb, title area, command bar, filters,
+  content, side panel, and footer or action bar. Record the grid, columns,
+  alignment, and measured spacing tokens between regions and between
+  components. For each region, record which components appear and in what
+  order. Record density, scroll containers, sticky regions, and how the
+  layout changes at each observed breakpoint, including regions that move,
+  wrap, collapse, or change order.
+- **Form layout and states:** Record section and field groups, top/left/inline
+  labels, required markers, field widths and column placement, and the
+  placement of help and validation text. Record field-to-field spacing,
+  primary and secondary action placement and order, and wizard step order
+  and navigation. Capture empty, filled with synthetic values, invalid,
+  and disabled states where applicable. Follow PACK-49 for value replacement
+  in every state. Record an applicable state without evidence as a gap.
+
+**Capture.** Reuse `browser_component_snapshot` for individual components,
+`browser_component_styles` for measured design values, and
+`browser_component_breakpoints` for responsive samples. Extend
+`browser_component_snapshot` with a read-only layout mode for one
+selected page or overlay. Main reports bounded region roles, order, nesting,
+bounds, component locations, and scroll and sticky behavior from fixed
+probes. It returns neither raw markup nor a full page tree. Sample the same
+layout at declared viewport widths under PACK-49. Bind viewport images from
+`pack_capture_evidence` to the pattern, state, and render profile and use the
+same review, redaction, and Send rules. For pattern capture, observe states
+already open or use controlled references. Do not click controls, enter
+values, or submit forms on the live site. If no permitted reference shows
+an applicable state, report the gap.
+
+**Storage and reuse.** Generate a **Page and form patterns** section in
+`DESIGN.md` from `design/patterns.json`, a versioned layout artifact in the
+Pack manifest under PACK-50. Use these fields in the structured record:
+
+| Fields | Content |
+| --- | --- |
+| `schemaVersion`, `patterns[]` | Record version and pattern list. Each pattern has a stable `patternId`, `name`, and `type`. |
+| `evidence[]` | Sanitized `sourceUrl`, `evidenceId`, `profileId`, and `stateId` for each captured example. |
+| `layouts[]` | A layout per captured `profileId` and `stateId`, with its measured breakpoint or range. Ordered `regions[]` record each region's ID, role, parent, grid or columns, alignment, density, scroll and sticky behavior, spacing token IDs, and ordered component placements. Each placement has a `placementId` and links a `componentId` and the observed variant or state. |
+| `form` | For a form or wizard, ordered groups, steps, fields, and actions. Field entries link a `placementId` and record label and marker positions, width and column, help and validation positions, spacing token IDs, and observed states by profile. Action entries link a `placementId` and record the primary or secondary role and order. Step entries link the groups and navigation actions for that step. |
+
+Main checks that pattern references resolve to the same Pack version's
+evidence, component inventory, and design tokens. Demo authors select a
+pattern from that exact Pack version to compose the regions and component
+instances in order, apply the recorded responsive layout and spacing, and
+supply typed local fixtures. Rebuilt pages use the same composition in
+isolated preview. Existing exact version pins stay unchanged.
+
+**Fidelity.** Declare the required states and profiles for each pattern
+before capture, using PACK-51's profile rules. Compare each case in isolated
+preview, using the matching page or overlay viewport as the comparison area.
+Use the same theme, scale, scroll position, and pixel grid. When visible
+values matter to the check, use the same synthetic values in the controlled
+reference and replay. Apply PACK-51's **1%** differing-pixel limit, channel
+rule, and mask budget to each case, not an average across patterns or
+profiles. If a mask hides a state or exceeds the budget, record an evidence
+gap. Check region nesting and order, component placement and order, and
+form groups, markers, actions, and step navigation separately from the
+pixel score. Use PACK-51's result and invalidation rules for patterns:
+a pattern is **Matched** when every required case passes both checks.
+
+#### PACK-53 — Coverage and completion
+
+**Status:** Proposed. **Acceptance criteria:** Planned.
+Uses the capture and preview boundary in
+[ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
+
+Save a coverage plan in the Canvas before screenshot capture. List working
+views in the approved scope and give each intended example a stable
+pattern ID. Plan at least two distinct reviewed examples for each page
+type: lists or browse pages, details or overviews, create or edit forms,
+wizards, settings, blades or side panels, dialogs, empty states, error
+states, and dashboards. Different render profiles of one example do not
+count twice. Mark a type **Not present on this site** with a reason and
+linked reviewed evidence. One example, blocked access, or a failed capture
+does not establish absence.
+
+The agent follows approved links and single-page app routes, including
+hash routes, and inspects the panel or dialog itself. It updates the plan
+as it finds more surfaces and controls. It writes measured styles and
+structure before images are ready and attaches evidence after review.
+It continues without asking whether to proceed, gives one short progress
+line per milestone, and asks for input when sign-in, a missing approval,
+or a safety decision blocks the next action. The read-only and redaction
+rules in PACK-49 still apply.
+
+Record a matrix for each reusable component type: default, hover,
+keyboard focus (`focus-visible`), pressed, open or expanded, selected,
+disabled, invalid or error, loading, and empty. Capture the default and
+each observable applicable state. Give an explicit reason for a state
+that does not apply. For an applicable state that cannot be observed
+safely, link reviewed evidence of the blocker and show the state as a gap.
+
+Record evidence-linked measured values in `design/values.json`. Use one
+or more entries per category. Write the full observed scales and roles;
+use `null` for an evidence link while review is pending. Pending entries do
+not count toward completion.
+
+| Checklist | Required categories |
+| --- | --- |
+| Color | Neutrals, brand, semantic roles, interaction states, border colors, and focus rings. |
+| Typography | The observed scale, including family, rendered face, weight, size, line height, and letter spacing. |
+| Space and depth | Spacing scale, corner radii, border widths and styles, elevation and shadows, and stacking layers. |
+| Motion and assets | Motion duration, delay, easing and observed reduced-motion behavior, and iconography. |
+| Responsive layout | Breakpoints or measured ranges, and density. |
+
+Main checks the saved plan, distinct reviewed examples or valid absence
+records, state matrix entries, and nonempty design categories before
+`pack_build` compiles an agent preview with `previewOnly: true`. That
+preview does not complete the Pack. Run the checks from PACK-51 and PACK-52
+for every declared component state and profile and every pattern example.
+Fix the findings in one repair batch, then confirm once. A source or
+evidence change invalidates comparisons according to PACK-51.
+
+`pack_build` without `previewOnly` also requires a host-recorded fidelity
+result for each case on the current build. It reports missing items rather
+than compiling again. Recorded differences and evidence gaps remain visible
+and do not count as matches. Library acceptance keeps its separate checks.
+The Canvas shows reviewed examples against targets, measured categories,
+component and pattern comparison counts, and the remaining gaps.
+
+#### Component Pack editor
+
+**Status:** Accepted. **Acceptance criteria:** Planned.
+
+Today, the Editor lists fidelity results and shows one built Pack preview.
+The Component Pack editor opens with an overview of the Pack. A demo author can
+inspect a component in each state, compare a complete page or form, and go
+from a gap to the evidence needed to resolve it.
+
+**Workspace.** Keep **Editor**, **References**, and **Browser** at the
+workspace level. The left navigator lists **Overview**, **Design**,
+**Components**, **Pages and forms**, and **Coverage**. Open **Overview**
+when the author opens a Pack. Keep the searchable inventory at the left
+and use the rest of the editor for the selected view. When the author
+returns from References or Browser, restore the view, item, filters,
+and scroll position. In narrow windows, collapse the navigator to
+**Browse Pack**. Use an **Original capture** / **Pack rebuild** switch
+instead of stacking the previews. Keep the zoom and scroll position when
+the author switches. Keep Pack Chat beside the workspace above 720 CSS
+pixels and below it at 720 CSS pixels or less.
+
+| View | What the author sees and does |
+| --- | --- |
+| **Overview** | See counts for components, reviewed page and form examples, measured design categories, and capture gaps. The review queue separates gaps that block completion from remaining differences and reviewed absences. Use **Recapture** to draft a request in Pack Chat, **View comparison** to open the affected case, or **View evidence** to see a documented absence. Open a rendered page or form from its thumbnail, or go from the design value swatches to Design. |
+| **Design** | Inspect swatches by role: brand, neutral, semantic, interaction states, borders, and focus rings. Show each name and resolved value. Show the full type scale with sample text, family, weight, size, line height, and letter spacing. Use visual samples for spacing, corner radii, border widths and styles, elevation, shadows, stacking layers, icon size and stroke or fill, breakpoints, and density. Show motion durations and easing with a short, optional **Play sample** action. Show the start and end states without animation when reduced motion is on. Each measured value links to its reviewed evidence. |
+| **Components** | Search by name or part. Filter by category or result, including **Differences found** and **Evidence missing**. Select a component to inspect its variants, named parts, and slots. Render the selected variant in isolated preview using the Pack's fixtures. Show a full state grid: default, hover, focus-visible (visible keyboard focus), pressed, open, selected, disabled, error, loading, and empty. Mark unavailable states as **Not applicable** when they do not apply, or give the reason and an evidence link when capture is blocked. Selecting a sample shows the original capture and rebuild below the grid for that exact state and profile. |
+| **Pages and forms** | Browse captured lists, overviews, create wizard steps, settings, side panels or blades, dialogs, and empty or error examples. Select a pattern, step, state, and viewport width. Give the side-by-side comparison most of the editor space. Turn on **Regions** to outline and label comparable regions in both panes, or **Pixel overlay** to see changed pixels. Below the previews, list structural differences with links to highlight affected regions or fields. For forms, show section and field order, label placement, required markers, help and validation placement, field states, and step and action order. |
+| **Coverage** | Read counts for reviewed examples by page type, measured design categories, and compared component and pattern cases. Separate **Blocks completion** from remaining differences or evidence gaps. Show counts as checked or measured, not passed, where the gate counts evidence rather than matches. Each gap opens the affected item and offers **Ask to recapture**, or shows the reviewed evidence for **Not present on this site**. Confirmed absence is not a captured example. Use the completeness gate's verdict; the editor does not define a second gate. |
+
+**Compare and act.** Show **Original capture** and **Pack rebuild** side by
+side at the same display scale. The original links to its reviewed capture
+in References. The rebuild runs in the existing isolated Pack preview
+under [ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
+Use Pack-owned assets and local fixture state, not the live site. **Pixel
+overlay** highlights changed pixels on the rebuild. Show the differing-pixel
+percentage and the inclusive **1% limit** from PACK-51 and PACK-52. Keep
+the full case result separate: a component measurement or a page structure
+check can fail below 1%. Missing or stale evidence shows no current score.
+Display a quiet, accessible **Sample value** marker beside replaced fields
+and messages flagged by `valueReplaced`. The marker explains the replacement
+without exposing the original value. Render inspector labels, markers, and
+overlays outside the comparison inputs.
+
+**Chat and recapture.** **Recapture** and **Ask to recapture** open the
+current Pack Chat with an unsent request that names the gap, item, state,
+and profile. The author sends the request when ready. Chat uses the capture
+flow in Browser under PACK-49. Save recapture results to the active
+draft. Keep published versions and demo pins unchanged. Preserve the
+current selection and return the author to the same case so they can see
+what changed. **Ready** reports build and safety status, not fidelity or
+coverage.
+
+**Loading, empty, and failure states.** Show the inventory and saved evidence
+while a rebuild loads. Name the item being rendered and keep other views
+usable. An empty Pack leads to Coverage or Pack Chat. A search with no
+matches offers **Clear filters** and keeps the saved selection. A missing
+capture shows **Evidence missing** and the recapture action in place of the
+image. A failed render leaves the original visible and offers **Retry preview**.
+Keep the last ready version accessible as a separate version; never show
+its results as current results for a changed draft.
+
+**Accessibility and scale.** Use standard keyboard navigation for tabs,
+the navigator, state samples, and comparison controls. Keep a visible
+focus indicator and return focus to the triggering control after a pane
+closes. Provide a keyboard path into and out of interactive preview. Give
+screenshots and overlays accessible labels and provide the same status and
+difference details in text. Use at least 4.5:1 contrast for normal editor
+text and 3:1 for focus indicators and control boundaries. Do not change
+captured or rebuilt colors to meet editor contrast. Announce result changes
+without shifting focus. Search and filter the full inventory by metadata;
+render only visible rows plus a small buffer. Load comparison images and
+start isolated previews on demand. Show saved thumbnails in the gallery
+when available and keep interactive rendering scoped to the selected case.
+Stop work for a previous selection and ignore results from an earlier
+selection or Pack revision. Browsing hundreds of inventory entries does not
+raise the completeness gate's comparison limit.
+
+**Design decision (2026-11-26).** The author chose the left navigator and
+large comparison from direction B, the first-view overview and review
+queue from direction C, and the full component state grid from direction A.
+The author chose the preview switch for narrow windows. See the final
+[Overview](../../.impeccable/mocks/component-pack-editor-final-overview.png),
+[Components](../../.impeccable/mocks/component-pack-editor-final-components.png),
+[Pages and forms](../../.impeccable/mocks/component-pack-editor-final-patterns.png),
+and [narrow comparison](../../.impeccable/mocks/component-pack-editor-final-narrow.png).
 
 <a id="pack-creator-workflow-proposed"></a>
 
@@ -1051,7 +1290,12 @@ author supplies the required evidence.
 
 For initial creation, continue from a schema-valid generated candidate to
 save, build, preview, and validation without a candidate-schema approval or
-generic **Continue** action. Later refinement keeps its separate inline
+generic **Continue** action. The first Component Pack request has no
+workspace tools because no candidate exists yet. After Main saves the first
+candidate, it continues the same task once with the workspace tools, so the
+agent can compare, repair, and complete the Pack. Main continues even when
+the first build fails, so the agent can repair it.
+Later refinement keeps its separate inline
 draft-change decision. **Stop** remains operable while a stage's asynchronous
 operation is pending; a general busy state must not disable cancellation.
 Disable duplicate Stop requests while cleanup is already in progress.
@@ -1493,7 +1737,9 @@ In `pack-icon-target`, scope discovery to the icon library:
 
 ###### PACK-45 — Inline Pack choices and icon setup handoff
 
-**ADR 0024 amendment:** Proposed. **Acceptance:** Planned.
+**Workflow and cards:** Proposed. **Acceptance:** Planned. The
+[site approval scope](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md#amendment-site-approval-by-registrable-domain)
+is Accepted.
 
 Pack Chat rejects filler such as `"placeholder"` and no-op
 `set-source-label` or `update-brief` proposals. Main requests and validates
@@ -1513,12 +1759,9 @@ draft. See [Pack Chat tool guidance](./sandboxed-pack-agent-tools.md#mode-aware-
    site approval card when the site is undecided. On denial, stop immediately.
    Never show a separate download permission card. Native browser open applies
    the Pack redirect rules during navigation, before giving the agent an active
-   target. Same-site redirects stay on the exact host or between a domain's
-   apex and its `www.` host. Public suffixes and multi-tenant hosting suffixes
-   such as `github.io` and `azurewebsites.net` are outside that rule. Block
-   protocol downgrades and redirects from a public host to loopback or
-   private IP addresses. Main requires explicit author approval of the
-   destination origin before saving a cross-site destination as approved.
+   target. One approval covers every host in the same registrable domain.
+   A different registrable domain needs its own card. Apply the
+   [site matching and redirect rules](./sandboxed-pack-agent-tools.md#host-tools-and-site-approval).
    Subresource and content delivery network (CDN) grants authorize byte
    fetches through `fetchPermittedIconBytes` for the approved Pack source
    that referenced the asset, in both `acquireIconAssets` and
@@ -1830,10 +2073,21 @@ late result after Stop, owner replacement, or window close.
 | A failed edit leaves the last ready Pack usable. | Edit in Chat, rename the Pack, or remove an icon. Save valid changes automatically. Interrupt or fail a later build and use the previous ready version from an existing Demo pin. | Planned |
 | The Pack list shows Building, Ready, or Failed. | Follow an in-progress build, a completed build, and a failed build. Reopen the app and use the ready Pack. Use the delete command from the Pack list. | Planned |
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
-| PACK-48 selects the Component Pack profile and keeps the current Pack conversation. | Start each Pack type in shared intake. Confirm that component generation gets its three specialist skills and icon generation retains its existing profile. Verify that handoff and reopen preserve the same Chat, Canvas scope, unsent text, and site approval. | Planned |
-| PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Planned |
-| PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Planned |
-| PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Planned |
+| PACK-48 selects the Component Pack profile and keeps the current Pack conversation. | Start each Pack type in shared intake. Confirm that component generation gets its three specialist skills and icon generation retains its existing profile. Verify that handoff and reopen preserve the same Chat, Canvas scope, unsent text, and site approval. | Offline agent-runtime tests verify the `pack-component` profile, its three specialist skills, capture-only tool list, unchanged icon tools, and task-text/tool consistency. Live handoff, reopen, and approval preservation remain Planned. |
+| PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
+| PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
+| PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixture tests verify the 1% inclusive boundary and an over-limit difference, with a difference overlay. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
+| PACK-52 captures named page patterns. | On controlled local fixture pages, capture a resource list with its command bar and grid, an overview page, and a settings page. Check region order, component placement, spacing tokens, and responsive and scroll behavior. | Local Chromium fixtures in `component-capture-tools.test.ts` cover list, overview, settings, region order, grid columns, placement, spacing, scroll, and sticky behavior. Live Azure portal evidence remains Planned. |
+| PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |
+| PACK-52 keeps layout reads within the approved capture scope. | Reject an unapproved origin, stale document, and out-of-scope page or overlay. Verify that a probe returns bounded layout facts without a page tree or raw markup. Report over-limit and incomplete reads as evidence gaps. | The host-owned layout probe uses existing browser bindings and bounded region, placement, and field limits. Live unapproved-origin and stale-document integration cases remain Planned. |
+| PACK-52 reuses and checks patterns offline. | Reopen a saved Pack and rebuild its patterns from `design/patterns.json`, linked components, and tokens. Match the **Page and form patterns** summary to the same records. Reject broken references. Verify a case at 1% passes when structure matches, and a case above 1% fails. Reorder a region or move a component and verify the structural check fails even below 1%. Mark uncaptured states as **Evidence missing**. | Pack store tests round-trip `design/patterns.json` and linked `DESIGN.md`, inventory, tokens, and fidelity results. Pixel-boundary and structural-order tests cover the 1% pass, above-limit failure, and structure failure below 1%. Live isolated preview cases remain Planned. |
+| PACK-53 blocks early completion and shows the gaps. | Exercise missing, duplicate, and reviewed coverage examples, missing design categories, and missing fidelity results. Verify an isolated preview is distinct from completion and the Canvas shows counts and blockers. | Unit and workspace fixture evidence records the gate and checklist. Live acceptance remains Planned. |
+| PACK-53 carries out a complete live capture. | Use the Azure portal on an approved controlled account. Follow the saved inventory without asking whether to continue, write measurements before image review, capture all applicable states, and run the two bounded verification passes. | Planned |
+| The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
+| The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
+| Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 1% and one below 1% with reordered fields. Verify that the text explains both outcomes. | Planned |
+| Coverage counts and actions reflect the completeness gate. | Open a fixture with a blocking gap, a remaining mismatch, and reviewed absence evidence. Confirm that recapture drafts a request in the current Pack Chat without starting capture. Return from Browser and verify the selected case and updated counts. | Planned |
+| The editor remains usable with hundreds of indexed items and an unavailable preview. | Search a 500-item fixture for an offscreen item. Use only the keyboard to select it, compare cases, and return from preview at desktop and narrow widths. Inspect focus, contrast, and screen-reader output. Simulate empty, delayed, failed, and stale results. Verify that visible-row rendering and on-demand previews keep work bounded. | Planned |
 | Portal and Foundry computed styles match measurements from captured references at 100% UI scale (current examples: 14 px body text, 32 px standard controls, and 24 px blade titles at weight 600). | Computed-style test per surface. | Planned |
 | A surface with a literal color or size value fails the lint check. | Lint test with a seeded violation. | Planned |
 | Every rendered icon is byte-identical to its prefixed harvested original. | Icon byte-identity test across all surfaces. | Planned |

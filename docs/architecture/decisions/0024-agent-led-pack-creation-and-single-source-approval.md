@@ -34,13 +34,8 @@ when the site is undecided, and stops immediately on denial. It never shows a
 separate download permission card.
 
 Native browser open applies the Pack redirect rules during navigation,
-before it hands over an active agent target. A same-site redirect keeps the
-exact host or moves between a domain's apex and its `www.` host. Neither
-match treats public suffixes or multi-tenant hosting suffixes such as
-`github.io` and `azurewebsites.net` as sites. Block protocol downgrades and
-redirects from public hosts to loopback or private IP addresses. Main requires
-explicit author approval of the destination origin before saving a cross-site
-destination as an approved Pack site.
+before it hands over an active agent target. Apply the
+[site definition below](#amendment-site-approval-by-registrable-domain).
 
 Asset and content delivery network (CDN) grants authorize byte fetches through
 `fetchPermittedIconBytes` for the approved Pack source that referenced the
@@ -69,6 +64,32 @@ and [Pack Chat card behavior](../../specs/chat-and-agent-ui.md#pack-choice-and-a
   recovery action for the current state.
 - Source rights remain an author decision on one card or chip per source.
   Draft preview and exact-version library acceptance stay separate.
+
+## Amendment: Site approval by registrable domain
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date recorded:** 2026-11-27.
+
+Ahmed Sabbour approved this amendment on 2026-11-26. It defines what
+counts as one site for each Pack. The other changes in this ADR remain
+Proposed.
+
+Use the registrable domain (eTLD+1, the public suffix plus one label) as
+the site key. Approving `portal.azure.com` also covers
+`ms.portal.azure.com`. Use the private entries in the Public Suffix List
+so tenants on shared hosting suffixes such as `github.io` and
+`azurewebsites.net` stay separate. A different registrable domain needs
+its own card, including on redirects. Block protocol downgrades and
+redirects from public hosts to loopback or private IP addresses.
+
+For capture, read an embedded frame only when its registrable domain is
+approved for the Pack or its exact host is a byte host the approved top
+page loaded a file from under [ADR 0028 Option A](./0028-linked-file-icon-sources-and-byte-host-recording.md#options-considered).
+Require the same checks for each ancestor frame. Denied sites, private
+hosts, and loopback hosts stay blocked. A byte-host grant does not
+authorize opening that host as a site or trusting hosts used by the frame.
+See the [capture rules](../../specs/sandboxed-pack-agent-tools.md#frames-in-capture-reads).
 
 ## Related decisions
 

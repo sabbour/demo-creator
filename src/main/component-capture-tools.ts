@@ -1,0 +1,1945 @@
+import { deflateSync, inflateSync } from "node:zlib";
+import type { Frame, Page } from "playwright-core";
+import {
+  redactCapturedComponentNodes,
+  redactComponentLayoutResult,
+  redactToolJsonValue,
+  type AccountControlKind,
+  type RawCapturedComponentNode,
+  type RawLayoutResult,
+} from "./capture-redaction.js";
+import {
+  frameOffset,
+  layoutChildFrames,
+  resolveCaptureScope,
+  withFrameCoordinates,
+  captureFrameLimits,
+  type CaptureFrameOptions,
+  type CaptureFrameOriginCheck,
+  type CaptureScope,
+} from "./capture-frames.js";
+
+export const componentCaptureToolNames = [
+  "browser_component_styles",
+  "browser_component_fonts",
+  "browser_component_snapshot",
+  "browser_component_state",
+  "browser_component_breakpoints",
+  "browser_compare_component_screenshots",
+  "browser_compare_pattern_screenshots",
+] as const;
+
+export type ComponentCaptureToolName = typeof componentCaptureToolNames[number];
+
+export const componentCaptureLimits = Object.freeze({
+  elements: 48,
+  regions: 24,
+  placements: 96,
+  fields: 96,
+  depth: 5,
+  textChars: 20_000,
+  stylesChars: 256_000,
+  outputBytes: 18_000,
+  widths: 8,
+  pngBytes: 8 * 1024 * 1024,
+  differingPixelRatio: 0.01,
+  channelDifference: 8,
+  maskRatio: 0.05,
+  positionToleranceCssPixels: 1,
+});
+
+const allowedProperties = [
+  "display", "position", "color", "background-color", "font-family", "font-size", "font-style",
+  "font-weight", "font-variation-settings", "line-height", "letter-spacing", "text-align",
+  "white-space", "width", "min-width", "max-width", "height", "min-height", "max-height",
+  "margin-top", "margin-right", "margin-bottom", "margin-left",
+  "padding-top", "padding-right", "padding-bottom", "padding-left",
+  "gap", "row-gap", "column-gap", "align-items", "justify-content", "flex-direction", "flex-wrap",
+  "grid-template-columns", "grid-template-rows", "overflow", "overflow-x", "overflow-y",
+  "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+  "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+  "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+  "border-radius", "box-shadow", "outline-color", "outline-width", "outline-style", "outline-offset",
+  "z-index", "fill", "stroke", "stroke-width", "opacity", "transform",
+  "transition-property", "transition-duration", "transition-delay", "transition-timing-function",
+  "animation-duration", "animation-delay", "animation-timing-function",
+] as const;
+
+export interface ComponentScreenshotComparison {
+  status: "matched" | "differences-found" | "evidence-missing";
+  threshold: number;
+  channelDifference: number;
+  width: number | null;
+  height: number | null;
+  comparedPixels: number;
+  differingPixels: number;
+  differingPixelRatio: number | null;
+  maskedPixels: number;
+  maskedPixelRatio: number | null;
+  dimensionDelta: { width: number | null; height: number | null };
+  gap: string | null;
+  overlayPng: Uint8Array | null;
+}
+
+export interface PatternStructureComparison {
+  status: "matched" | "differences-found";
+  differences: Array<{
+    field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step";
+    expected: string;
+    actual: string;
+  }>;
+}
+
+export function comparePatternStructure(
+  expected: Record<string, unknown>,
+  actual: Record<string, unknown>,
+): PatternStructureComparison {
+  const differences: PatternStructureComparison["differences"] = [];
+  const expectedRegions = Array.isArray(expected.regions) ? expected.regions : [];
+  const actualRegions = Array.isArray(actual.regions) ? actual.regions : [];
+  const sequence = (values: unknown[], keys: string[]) => values.map((value) => {
+    const item = value as Record<string, unknown>;
+    return keys.map((key) => String(item[key] ?? "")).join(":");
+  }).join("|");
+  const regionExpected = sequence(expectedRegions, ["regionId", "parentRegionId", "role"]);
+  const regionActual = sequence(actualRegions, ["regionId", "parentRegionId", "role"]);
+  if (regionExpected !== regionActual) {
+    differences.push({ field: "region-order", expected: regionExpected, actual: regionActual });
+  }
+  const expectedPlacements = Array.isArray(expected.placements) ? expected.placements : [];
+  const actualPlacements = Array.isArray(actual.placements) ? actual.placements : [];
+  const placementExpected = sequence(expectedPlacements, ["placementId", "componentId", "regionId", "order"]);
+  const placementActual = sequence(actualPlacements, ["placementId", "componentId", "regionId", "order"]);
+  if (placementExpected !== placementActual) {
+    differences.push({ field: "component-placement", expected: placementExpected, actual: placementActual });
+  }
+  const forms = [
+    ["groups", "form-group"],
+    ["actions", "form-action"],
+    ["steps", "wizard-step"],
+  ] as const;
+  for (const [key, field] of forms) {
+    const expectedForm = (expected.form ?? {}) as Record<string, unknown>;
+    const actualForm = (actual.form ?? {}) as Record<string, unknown>;
+    const expectedItems = Array.isArray(expectedForm[key]) ? expectedForm[key] : [];
+    const actualItems = Array.isArray(actualForm[key]) ? actualForm[key] : [];
+    const expectedSequence = sequence(expectedItems, key === "groups"
+      ? ["groupId", "fieldPlacementIds"] : key === "actions"
+        ? ["placementId", "role", "order"] : ["stepId", "groupIds", "navigationActionPlacementIds"]);
+    const actualSequence = sequence(actualItems, key === "groups"
+      ? ["groupId", "fieldPlacementIds"] : key === "actions"
+        ? ["placementId", "role", "order"] : ["stepId", "groupIds", "navigationActionPlacementIds"]);
+    if (expectedSequence !== actualSequence) {
+      differences.push({ field, expected: expectedSequence, actual: actualSequence });
+    }
+  }
+  return { status: differences.length ? "differences-found" : "matched", differences };
+}
+
+export interface ComponentCaptureToolOptions {
+  compare(
+    args: {
+      evidenceId: string;
+      componentId: string;
+      profileId: string;
+      stateId: string;
+    },
+  ): Promise<ComponentScreenshotComparison>;
+  restoreViewport?(): Promise<{ width: number; height: number } | null | void>;
+  expectedViewport?(): { width: number; height: number } | null;
+  comparePattern?(args: {
+    evidenceId: string;
+    patternId: string;
+    profileId: string;
+    stateId: string;
+  }): Promise<{
+    status: "matched" | "differences-found" | "evidence-missing";
+    differingPixelRatio: number | null;
+    structureDifferences: PatternStructureComparison["differences"];
+  }>;
+  /** Decides whether a frame on another origin is readable. Without it, only same-origin frames are read. */
+  isFrameAllowed?: CaptureFrameOriginCheck;
+}
+
+export interface ComponentCaptureToolDefinition {
+  name: ComponentCaptureToolName;
+  description: string;
+  properties: Record<string, unknown>;
+  required: string[];
+  run(page: Page, args: Record<string, unknown>): Promise<string | ComponentScreenshotComparison | {
+    status: "matched" | "differences-found" | "evidence-missing";
+    differingPixelRatio: number | null;
+    structureDifferences: PatternStructureComparison["differences"];
+  }>;
+}
+
+export function componentCaptureToolDefinitions(
+  options: ComponentCaptureToolOptions,
+): ComponentCaptureToolDefinition[] {
+  const frameProperty = {
+    type: "string",
+    description: "Optional frame id from a layout read, such as 1 or 1.2. Omit it to search the page and its readable frames.",
+  };
+  const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
+    ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
+    ...(options.isFrameAllowed ? { isFrameAllowed: options.isFrameAllowed } : {}),
+  });
+  return [
+    {
+      name: "browser_component_styles",
+      description: "Read bounded computed design values from one visible component region. No raw HTML or form values are returned.",
+      properties: {
+        selector: { type: "string" },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector"],
+      run: async (page, args) => captureComponentStyles(
+        page, requireText(args.selector, "selector"), frameOptions(args)),
+    },
+    {
+      name: "browser_component_fonts",
+      description: "Report loaded font faces and the declared and rendered font stacks used by one visible component region.",
+      properties: {
+        selector: { type: "string" },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector"],
+      run: async (page, args) => captureComponentFonts(
+        page, requireText(args.selector, "selector"), frameOptions(args)),
+    },
+    {
+      name: "browser_component_snapshot",
+      description: "Read one visible component, or bounded page/form layout facts in read-only layout mode. Layout mode also summarizes visible frames from approved sites and gives their frame ids. Bounds use top-page coordinates. Form values are replaced with same-shape synthetic values marked valueReplaced: true.",
+      properties: {
+        selector: { type: "string" },
+        mode: { type: "string", enum: ["component", "layout"], default: "component" },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector"],
+      run: async (page, args) => captureComponentSnapshot(
+        page,
+        requireText(args.selector, "selector"),
+        args.mode === "layout" ? "layout" : "component",
+        frameOptions(args),
+      ),
+    },
+    {
+      name: "browser_component_state",
+      description: "Observe one fixed hover, focus, or open state and restore the page. The host rejects form submission and navigation.",
+      properties: {
+        selector: { type: "string" },
+        actionSelector: { type: "string" },
+        state: { type: "string", enum: ["hover", "focus", "open"] },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector", "state"],
+      run: async (page, args) => captureComponentState(
+        page,
+        requireText(args.selector, "selector"),
+        args.state as "hover" | "focus" | "open",
+        typeof args.actionSelector === "string"
+          ? requireText(args.actionSelector, "actionSelector")
+          : undefined,
+        frameOptions(args),
+      ),
+    },
+    {
+      name: "browser_component_breakpoints",
+      description: "Sample one component at declared widths and restore the original viewport. Results are measured ranges, not stylesheet rules.",
+      properties: {
+        selector: { type: "string" },
+        widths: { type: "array", items: { type: "integer", minimum: 320, maximum: 2560 }, maxItems: componentCaptureLimits.widths },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector", "widths"],
+      run: async (page, args) => captureComponentBreakpoints(
+        page,
+        requireText(args.selector, "selector"),
+        Array.isArray(args.widths) ? args.widths : [],
+        {
+          ...(options.restoreViewport ? { restoreViewport: options.restoreViewport } : {}),
+          expectedViewport: options.expectedViewport?.() ?? null,
+          ...frameOptions(args),
+        },
+      ),
+    },
+    {
+      name: "browser_compare_component_screenshots",
+      description: "Compare reviewed source evidence with the matching isolated Pack preview. Full pixels remain local; return metrics and a stored artifact reference.",
+      properties: {
+        evidenceId: { type: "string" },
+        componentId: { type: "string" },
+        profileId: { type: "string" },
+        stateId: { type: "string" },
+      },
+      required: ["evidenceId", "componentId", "profileId", "stateId"],
+      run: async (_page, args) => options.compare({
+        evidenceId: requireText(args.evidenceId, "evidenceId"),
+        componentId: requireText(args.componentId, "componentId"),
+        profileId: requireText(args.profileId, "profileId"),
+        stateId: requireText(args.stateId, "stateId"),
+      }),
+    },
+    {
+      name: "browser_compare_pattern_screenshots",
+      description: "Compare one reviewed page-pattern capture with isolated preview pixels and fixed structural probes. The 1% pixel limit and structural order checks both apply.",
+      properties: {
+        evidenceId: { type: "string" },
+        patternId: { type: "string" },
+        profileId: { type: "string" },
+        stateId: { type: "string" },
+      },
+      required: ["evidenceId", "patternId", "profileId", "stateId"],
+      run: async (_page, args) => {
+        if (!options.comparePattern) throw new Error("Pattern screenshot comparison is unavailable.");
+        return options.comparePattern({
+          evidenceId: requireText(args.evidenceId, "evidenceId"),
+          patternId: requireText(args.patternId, "patternId"),
+          profileId: requireText(args.profileId, "profileId"),
+          stateId: requireText(args.stateId, "stateId"),
+        });
+      },
+    },
+  ];
+}
+
+export async function captureComponentStyles(
+  page: Page,
+  selector: string,
+  frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const target = scope.locator;
+  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const result = await target.evaluate((root, input) => {
+    const nodes = [root, ...Array.from(root.querySelectorAll("*"))].filter((element) => {
+      const style = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" &&
+        bounds.width > 0 && bounds.height > 0;
+    }).slice(0, input.limit);
+    const values = nodes.map((element, index) => {
+      const computed = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+      const properties: Record<string, string> = {};
+      for (const name of input.allowed as string[]) {
+        const value = computed.getPropertyValue(name).trim();
+        if (value) properties[name] = value;
+      }
+      return {
+        index,
+        tag: element.localName,
+        role: element.getAttribute("role"),
+        bounds: {
+          x: Math.round(bounds.x * 100) / 100, y: Math.round(bounds.y * 100) / 100,
+          width: Math.round(bounds.width * 100) / 100, height: Math.round(bounds.height * 100) / 100,
+        },
+        properties,
+      };
+    });
+    const customProperties = new Set<string>();
+    const allElements = [root, ...Array.from(root.querySelectorAll("*"))];
+    for (const element of allElements) {
+      for (const match of (element.getAttribute("style") ?? "")
+          .matchAll(/var\((--[A-Za-z0-9_-]+)/gu)) {
+        customProperties.add(match[1]!);
+      }
+    }
+    for (const sheet of Array.from(document.styleSheets)) {
+      let rules: CSSRuleList;
+      try { rules = sheet.cssRules; } catch { continue; }
+      for (const rule of Array.from(rules).slice(0, 2_000)) {
+        if (rule instanceof CSSStyleRule) {
+          try {
+            if (!allElements.some((element) => element.matches(rule.selectorText))) continue;
+          } catch { continue; }
+          for (const match of rule.cssText.matchAll(/var\((--[A-Za-z0-9_-]+)/gu)) {
+            customProperties.add(match[1]!);
+          }
+          for (let index = 0; index < rule.style.length; index++) {
+            const name = rule.style.item(index);
+            for (const match of rule.style.getPropertyValue(name)
+                .matchAll(/var\((--[A-Za-z0-9_-]+)/gu)) {
+              customProperties.add(match[1]!);
+            }
+          }
+        }
+      }
+    }
+    return {
+      selector: input.selector,
+      elementCount: values.length,
+      truncated: nodes.length >= input.limit,
+      prefersReducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      customPropertyLinks: [...customProperties].sort().slice(0, 256),
+      elements: values,
+    };
+  }, { allowed: [...allowedProperties], limit: componentCaptureLimits.elements, selector });
+  return boundedResult(redactToolJsonValue(withFrame(result, scope)), componentCaptureLimits.stylesChars);
+}
+
+export async function captureComponentFonts(
+  page: Page,
+  selector: string,
+  frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const target = scope.locator;
+  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  await (scope.target as Page).evaluate(async () => { await document.fonts.ready; });
+  const result = await target.evaluate((root, limit) => {
+    const allNodes = [root, ...Array.from(root.querySelectorAll("*"))];
+    const nodes = allNodes.filter((element) => {
+      const style = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" &&
+        bounds.width > 0 && bounds.height > 0;
+    }).slice(0, limit);
+    const declared = nodes.map((element, index) => {
+      const style = getComputedStyle(element);
+      const stack = style.fontFamily.split(",").map((face) => face.trim());
+      return {
+        index,
+        domIndex: allNodes.indexOf(element),
+        declaredStack: stack,
+        availableFace: stack.find((face) => document.fonts.check(`16px ${face}`)) ?? null,
+        weight: style.fontWeight,
+        style: style.fontStyle,
+        size: style.fontSize,
+        lineHeight: style.lineHeight,
+        variationAxes: style.fontVariationSettings === "normal" ? null : style.fontVariationSettings,
+      };
+    });
+    const declaredFamilies = new Set(declared.flatMap((entry) =>
+      entry.declaredStack.map((face) => face.replace(/^["']|["']$/gu, "").toLowerCase())));
+    const faces: Array<Record<string, string | null>> = [];
+    document.fonts.forEach((face) => {
+      if (faces.length >= 256) return;
+      if (!declaredFamilies.has(face.family.replace(/^["']|["']$/gu, "").toLowerCase())) return;
+      faces.push({
+        family: face.family,
+        weight: String(face.weight),
+        style: face.style,
+        status: face.status,
+        unicodeRange: face.unicodeRange || null,
+      });
+    });
+    return { selector: "", declared, faces, truncated: nodes.length >= limit };
+  }, componentCaptureLimits.elements);
+  const typed = result as {
+    selector: string;
+    declared: Array<Record<string, unknown> & { renderedFace?: string | null; usedFaces?: unknown[] }>;
+  };
+  const platformFaces = await capturePlatformFonts(page, selector, scope);
+  for (const sample of typed.declared) {
+    const usedFaces = platformFaces.get(Number(sample.domIndex)) ?? [];
+    sample.usedFaces = usedFaces;
+    sample.renderedFace = typeof usedFaces[0]?.familyName === "string"
+      ? usedFaces[0]!.familyName
+      : null;
+  }
+  typed.selector = selector;
+  (typed as Record<string, unknown>).fontEvidence = platformFaces.size
+    ? { source: "browser-platform-fonts", gap: null }
+    : {
+        source: "declared-font-stacks",
+        gap: "The browser did not expose the platform font used for the sampled nodes.",
+      };
+  return boundedResult(redactToolJsonValue(withFrame(result, scope)), componentCaptureLimits.textChars);
+}
+
+/** Adds the frame id and origin to a framed result and moves its bounds to top-page coordinates. */
+function withFrame<T>(value: T, scope: CaptureScope): T {
+  if (!scope.info || !value || typeof value !== "object") return value;
+  return { ...withFrameCoordinates(value, scope.info), frame: scope.info } as T;
+}
+
+export async function captureComponentSnapshot(
+  page: Page,
+  selector: string,
+  mode: "component" | "layout" = "component",
+  frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  if (mode !== "layout") return snapshotInScope(scope, selector);
+  if (await scope.locator.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const layout = withFrame(await captureComponentLayout(scope, selector), scope);
+  const { frames, inventory } = await layoutChildFrames(page, scope, frameOptions);
+  const frameLayouts: unknown[] = [];
+  for (const { entry, info } of frames) {
+    try {
+      const child = await captureComponentLayout(
+        { target: entry.frame, locator: entry.frame.locator("body"), info }, "body") as unknown as {
+        regions: unknown[];
+        componentPlacements: unknown[];
+        form: { present: boolean };
+        truncated: boolean;
+      };
+      const placed = withFrameCoordinates(child, info);
+      frameLayouts.push({
+        frame: info,
+        regions: placed.regions,
+        componentPlacements: placed.componentPlacements.slice(0, captureFrameLimits.layoutPlacementsPerFrame),
+        formPresent: placed.form.present,
+        truncated: placed.truncated ||
+          placed.componentPlacements.length > captureFrameLimits.layoutPlacementsPerFrame,
+      });
+    } catch {
+      frameLayouts.push({ frame: info, gap: "The frame changed while it was read." });
+    }
+  }
+  return boundedResult(redactToolJsonValue({
+    ...(frameLayouts.length ? {
+      frames: frameLayouts,
+      framesNote: "Read one frame in detail by passing its frame id with a body or component selector.",
+    } : {}),
+    ...(inventory.skipped.length ? { skippedFrameCount: inventory.skipped.length } : {}),
+    ...layout,
+  }), componentCaptureLimits.stylesChars);
+}
+
+async function snapshotInScope(scope: CaptureScope, selector: string): Promise<string> {
+  const target = scope.locator;
+  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const result = await target.evaluate((root, input) => {
+    (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
+      <T>(value: T) => value;
+    const labelTextRegex = /^(?:(?:current|default|primary|active|azure|selected)\s+)?(?:tenant|subscription|directory|account|signed\s+in\s+as|current\s+user|user|e-?mail)(?:\s+(?:id|name|address))?$/iu;
+    const interactiveSelector = "button, a, input, select, textarea, [role='button'], [role='link'], [role='menuitem'], [role='tab']";
+    const guidRegex = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+    const emailRegex = /^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$/u;
+    const numberRegex = /^-?\d+(?:[.,]\d+)?$/u;
+    const elements = [root, ...Array.from(root.querySelectorAll("*"))].slice(0, input.limit);
+    const redactedSubtrees = new Map<Element, string>();
+    const accountSignalRegex = /\b(account|profile|persona|avatar|user[-_ ]?(?:menu|info|profile|button|badge|card|name)|tenant|directory|subscription|signed[-_ ]?in|me[-_ ]?control|current[-_ ]?user)\b/iu;
+    const detectAccountControl = (element: Element, box: DOMRect): {
+      isAccountControl: boolean;
+      accountControlKind: AccountControlKind | null;
+    } => {
+      const inHeaderOrMenu = Boolean(
+        element.closest("header, [role='banner'], nav, [role='navigation'], [role='menubar'], [role='menu'], [role='toolbar']"),
+      ) || box.top <= 160;
+      const isControlOrLeaf = element.matches("button, a, img, [role='button'], [role='link'], [role='menuitem'], [role='img']") ||
+        element.children.length === 0;
+      if (!isControlOrLeaf) return { isAccountControl: false, accountControlKind: null };
+      const ownSignals = [
+        element.id,
+        typeof element.className === "string" ? element.className : "",
+        element.getAttribute("aria-label") ?? "",
+        element.getAttribute("title") ?? "",
+        element.getAttribute("alt") ?? "",
+        ...Array.from(element.attributes)
+          .filter((attr) => attr.name.startsWith("data-"))
+          .map((attr) => `${attr.name}=${attr.value}`),
+      ].join(" ");
+      let ancestorSignals = "";
+      let cursor: Element | null = element.parentElement;
+      for (let steps = 0; cursor && steps < 3; steps++, cursor = cursor.parentElement) {
+        const cursorLabel = `${cursor.id} ${typeof cursor.className === "string" ? cursor.className : ""} ${cursor.getAttribute("aria-label") ?? ""} ${Array.from(cursor.attributes).filter((a) => a.name.startsWith("data-")).map((a) => `${a.name}=${a.value}`).join(" ")}`;
+        if (inHeaderOrMenu || cursor.matches("button, a, [role='button'], [role='link'], [role='menuitem'], header, [role='banner'], [role='menu'], [role='menubar']") || accountSignalRegex.test(cursorLabel)) {
+          ancestorSignals += ` ${cursorLabel}`;
+        }
+      }
+      const combined = `${ownSignals} ${ancestorSignals}`;
+      const matched = accountSignalRegex.exec(combined);
+      if (!matched) {
+        return { isAccountControl: false, accountControlKind: null };
+      }
+      const token = matched[1]!.toLowerCase();
+      const accountControlKind: AccountControlKind = token.includes("tenant")
+        ? "tenant"
+        : token.includes("directory")
+          ? "directory"
+          : token.includes("subscription")
+            ? "subscription"
+            : token.includes("account")
+              ? "account"
+              : "persona";
+      return { isAccountControl: true, accountControlKind };
+    };
+    const nodes: Array<{
+      parentIndex: number | null;
+      tag: string;
+      attributes: Record<string, string>;
+      text: string;
+      fieldKind: "input" | "textarea" | "select" | "contenteditable" | null;
+      valueShape: "empty" | "password" | "email" | "guid" | "number" | "multiline" | "text";
+      valueLength: number;
+      redactedLabelKind: string | null;
+      isAccountControl: boolean;
+      accountControlKind: AccountControlKind | null;
+      bounds: { x: number; y: number; width: number; height: number };
+      properties: Record<string, string>;
+      pseudo?: Record<string, Record<string, string>>;
+    }> = [];
+    for (const element of elements) {
+      let depth = 0;
+      for (let parent = element.parentElement; parent && parent !== root; parent = parent.parentElement) depth++;
+      if (element !== root) depth++;
+      const style = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+
+      let inheritedLabelKind: string | null = null;
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const found = redactedSubtrees.get(parent);
+        if (found) {
+          inheritedLabelKind = found;
+          break;
+        }
+        if (parent === root) break;
+      }
+
+      let prevSibling: Element | null = element.previousElementSibling;
+      for (let steps = 0; prevSibling && steps < 3; steps++) {
+        const prevText = (prevSibling.textContent ?? "").replace(/\s+/gu, " ").trim();
+        const prevAria = (prevSibling.getAttribute("aria-label") ?? "").trim();
+        if (prevText || prevAria) break;
+        prevSibling = prevSibling.previousElementSibling;
+      }
+      let prevLabelKind: string | null = null;
+      if (prevSibling) {
+        const prevRaw = (prevSibling.textContent ?? "").replace(/\s+/gu, " ").trim();
+        const prevHasDelimiter = /[:=]\s*$/u.test(prevRaw);
+        const prevInteractive = prevSibling.matches(interactiveSelector);
+        if (!prevInteractive || prevHasDelimiter) {
+          const prevNormalized = prevRaw.replace(/[:=]+$/u, "").trim();
+          const prevAria = (prevSibling.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim().replace(/[:=]+$/u, "").trim();
+          const candidateText = (Boolean(prevNormalized) && prevNormalized.length <= 60 && labelTextRegex.test(prevNormalized))
+            ? prevNormalized
+            : (!prevRaw && Boolean(prevAria) && prevAria.length <= 60 && labelTextRegex.test(prevAria))
+              ? prevAria
+              : "";
+          if (candidateText) {
+            const lower = candidateText.toLowerCase();
+            prevLabelKind = lower.includes("tenant")
+              ? "tenant"
+              : lower.includes("subscription")
+                ? "subscription"
+                : lower.includes("directory")
+                  ? "directory"
+                  : lower.includes("account")
+                    ? "account"
+                    : lower.includes("mail")
+                      ? "email"
+                      : "user";
+          }
+        }
+      }
+
+      const selfAria = (element.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim().replace(/[:=]+$/u, "").trim();
+      let selfAriaKind: string | null = null;
+      if (!element.matches("button, a, [role='button'], [role='link']") &&
+          Boolean(selfAria) && selfAria.length <= 60 && labelTextRegex.test(selfAria)) {
+        const lower = selfAria.toLowerCase();
+        selfAriaKind = lower.includes("tenant")
+          ? "tenant"
+          : lower.includes("subscription")
+            ? "subscription"
+            : lower.includes("directory")
+              ? "directory"
+              : lower.includes("account")
+                ? "account"
+                : lower.includes("mail")
+                  ? "email"
+                  : "user";
+      }
+
+      const activeLabelKind = inheritedLabelKind ?? prevLabelKind ?? selfAriaKind;
+      if (style.display !== "none" && style.visibility !== "hidden" && activeLabelKind) {
+        redactedSubtrees.set(element, activeLabelKind);
+      }
+
+      if (depth > input.maxDepth || style.display === "none" || style.visibility === "hidden" ||
+          bounds.width <= 0 || bounds.height <= 0) continue;
+
+      const isEditable = (element as HTMLElement).isContentEditable ||
+        Boolean(element.closest("[contenteditable]"));
+      const isFormInput = element instanceof HTMLInputElement;
+      const isFormTextarea = element instanceof HTMLTextAreaElement;
+      const isFormSelect = element instanceof HTMLSelectElement;
+      const isOptionInSelect = Boolean(element.closest("select")) && !isFormSelect;
+
+      let fieldKind: "input" | "textarea" | "select" | "contenteditable" | null = null;
+      let valueShape: "empty" | "password" | "email" | "guid" | "number" | "multiline" | "text" = "empty";
+      let valueLength = 0;
+      let redactedLabelKind: string | null = null;
+      let text = "";
+
+      if (isFormInput) {
+        fieldKind = "input";
+        const rawVal = element.value ?? "";
+        valueLength = Math.min(rawVal.length, 500);
+        if (rawVal.length > 0) {
+          const t = element.type.toLowerCase();
+          if (t === "password") valueShape = "password";
+          else if (t === "email" || emailRegex.test(rawVal.trim())) valueShape = "email";
+          else if (guidRegex.test(rawVal.trim())) valueShape = "guid";
+          else if (t === "number" || numberRegex.test(rawVal.trim())) valueShape = "number";
+          else valueShape = "text";
+        }
+      } else if (isFormTextarea) {
+        fieldKind = "textarea";
+        const rawVal = element.value ?? "";
+        valueLength = Math.min(rawVal.length, 500);
+        if (rawVal.length > 0) {
+          valueShape = rawVal.includes("\n") || rawVal.length > 40 ? "multiline" : "text";
+        }
+      } else if (isFormSelect) {
+        fieldKind = "select";
+        const selectedText = Array.from(element.selectedOptions)
+          .map((opt) => (opt.textContent ?? "").trim())
+          .filter(Boolean)
+          .join(", ");
+        const rawVal = selectedText || element.value || "";
+        valueLength = Math.min(rawVal.length, 500);
+        if (rawVal.length > 0) {
+          if (guidRegex.test(rawVal.trim())) valueShape = "guid";
+          else if (emailRegex.test(rawVal.trim())) valueShape = "email";
+          else valueShape = "text";
+          redactedLabelKind = activeLabelKind ?? "select";
+        }
+      } else if (isEditable) {
+        fieldKind = "contenteditable";
+        const rawText = Array.from(element.childNodes)
+          .filter((node) => node.nodeType === Node.TEXT_NODE)
+          .map((node) => node.textContent ?? "")
+          .join(" ")
+          .replace(/\s+/gu, " ")
+          .trim();
+        valueLength = Math.min(rawText.length, 500);
+        if (rawText.length > 0) {
+          if (emailRegex.test(rawText)) valueShape = "email";
+          else if (guidRegex.test(rawText)) valueShape = "guid";
+          else if (numberRegex.test(rawText)) valueShape = "number";
+          else valueShape = "text";
+        }
+      } else if (isOptionInSelect) {
+        const rawText = (element.textContent ?? "").replace(/\s+/gu, " ").trim();
+        valueLength = Math.min(rawText.length, 500);
+        if (rawText.length > 0) {
+          valueShape = "text";
+          redactedLabelKind = "select";
+        }
+      } else if (activeLabelKind) {
+        const raw = Array.from(element.childNodes)
+          .filter((node) => node.nodeType === Node.TEXT_NODE)
+          .map((node) => node.textContent ?? "")
+          .join(" ")
+          .replace(/\s+/gu, " ")
+          .trim();
+        if (raw) {
+          valueLength = Math.min(raw.length, 500);
+          redactedLabelKind = activeLabelKind;
+          if (emailRegex.test(raw) || activeLabelKind === "email") valueShape = "email";
+          else if (guidRegex.test(raw)) valueShape = "guid";
+          else if (numberRegex.test(raw)) valueShape = "number";
+          else valueShape = "text";
+        }
+      } else {
+        const pieces: string[] = [];
+        let followingLabelKind: string | null = null;
+        for (const node of Array.from(element.childNodes)) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const child = node as Element;
+            const childRaw = (child.textContent ?? "").replace(/\s+/gu, " ").trim();
+            const childDelimiter = /[:=]\s*$/u.test(childRaw);
+            const childInteractive = child.matches(interactiveSelector);
+            const childNormalized = childRaw.replace(/[:=]+$/u, "").trim();
+            const childAria = (child.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim().replace(/[:=]+$/u, "").trim();
+            const matchedText = (!childInteractive || childDelimiter)
+              ? ((Boolean(childNormalized) && childNormalized.length <= 60 && labelTextRegex.test(childNormalized))
+                  ? childNormalized
+                  : (!childRaw && Boolean(childAria) && childAria.length <= 60 && labelTextRegex.test(childAria))
+                    ? childAria
+                    : "")
+              : "";
+            if (matchedText) {
+              const lower = matchedText.toLowerCase();
+              followingLabelKind = lower.includes("tenant")
+                ? "tenant"
+                : lower.includes("subscription")
+                  ? "subscription"
+                  : lower.includes("directory")
+                    ? "directory"
+                    : lower.includes("account")
+                      ? "account"
+                      : lower.includes("mail")
+                        ? "email"
+                        : "user";
+            } else {
+              followingLabelKind = null;
+            }
+          } else if (node.nodeType === Node.TEXT_NODE) {
+            const chunk = (node.textContent ?? "").replace(/\s+/gu, " ").trim();
+            if (chunk) {
+              if (followingLabelKind) {
+                pieces.push(
+                  followingLabelKind === "email"
+                    ? "name@example.com"
+                    : `Sample ${followingLabelKind}`,
+                );
+                redactedLabelKind = followingLabelKind;
+                valueShape = followingLabelKind === "email" ? "email" : "text";
+                valueLength = chunk.length;
+              } else {
+                pieces.push(chunk);
+              }
+            }
+          }
+        }
+        text = pieces.join(" ").replace(/\s+/gu, " ").trim();
+      }
+
+      const safeAttributes: Record<string, string> = {};
+      for (const name of [
+        "role",
+        "type",
+        "placeholder",
+        "contenteditable",
+        "aria-label",
+        "title",
+        "alt",
+        "aria-invalid",
+        "aria-required",
+        "aria-expanded",
+        "aria-selected",
+        "aria-checked",
+        "aria-disabled",
+        "data-demo-target",
+      ]) {
+        const value = element.getAttribute(name);
+        if (value !== null && (value !== "" || name === "contenteditable")) {
+          safeAttributes[name] = value === "" ? "true" : value.slice(0, 200);
+        }
+      }
+      const labelledByText = (element.getAttribute("aria-labelledby") ?? "")
+        .split(/\s+/u)
+        .filter(Boolean)
+        .map((id) => (document.getElementById(id)?.textContent ?? "").replace(/\s+/gu, " ").trim())
+        .filter(Boolean)
+        .join(" ")
+        .slice(0, 200);
+      if (labelledByText) safeAttributes["aria-labelledby-text"] = labelledByText;
+      const describedByText = (element.getAttribute("aria-describedby") ?? "")
+        .split(/\s+/u)
+        .filter(Boolean)
+        .map((id) => (document.getElementById(id)?.textContent ?? "").replace(/\s+/gu, " ").trim())
+        .filter(Boolean)
+        .join(" ")
+        .slice(0, 200);
+      if (describedByText) safeAttributes["aria-describedby-text"] = describedByText;
+      let dataCount = 0;
+      for (const attr of Array.from(element.attributes)) {
+        if (!attr.name.startsWith("data-") || attr.name === "data-demo-target") continue;
+        if (dataCount >= 8) break;
+        if (attr.value) {
+          safeAttributes[attr.name] = attr.value.slice(0, 200);
+          dataCount++;
+        }
+      }
+      if (element.hasAttribute("disabled") || (element as HTMLInputElement).disabled) {
+        safeAttributes.disabled = "true";
+      }
+      if (element.hasAttribute("readonly") || (element as HTMLInputElement).readOnly) {
+        safeAttributes.readonly = "true";
+      }
+      if (element.hasAttribute("required") || (element as HTMLInputElement).required) {
+        safeAttributes.required = "true";
+      }
+      if ((isFormInput || isFormTextarea || isFormSelect) && element.matches(":invalid") && !safeAttributes["aria-invalid"]) {
+        safeAttributes["aria-invalid"] = "true";
+      }
+      const accountInfo = detectAccountControl(element, bounds);
+
+      const properties: Record<string, string> = {};
+      for (const name of input.properties as string[]) {
+        const value = style.getPropertyValue(name).trim();
+        if (value) properties[name] = value;
+      }
+      const pseudo: Record<string, Record<string, string>> = {};
+      for (const name of ["::before", "::after"]) {
+        const resolved = getComputedStyle(element, name);
+        if (resolved.content && resolved.content !== "none" && resolved.content !== '""') {
+          pseudo[name] = {};
+          for (const property of input.properties as string[]) {
+            const value = resolved.getPropertyValue(property).trim();
+            if (value) pseudo[name]![property] = value;
+          }
+        }
+      }
+      nodes.push({
+        parentIndex: element === root ? null : elements.indexOf(element.parentElement!),
+        tag: element.localName,
+        attributes: safeAttributes,
+        text,
+        fieldKind,
+        valueShape,
+        valueLength,
+        redactedLabelKind,
+        isAccountControl: accountInfo.isAccountControl,
+        accountControlKind: accountInfo.accountControlKind,
+        bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
+        properties,
+        ...(Object.keys(pseudo).length ? { pseudo } : {}),
+      });
+    }
+    return {
+      selector: input.selector,
+      nodes,
+      truncated: [root, ...Array.from(root.querySelectorAll("*"))].length > input.limit,
+    };
+  }, {
+    selector,
+    limit: componentCaptureLimits.elements,
+    maxDepth: componentCaptureLimits.depth,
+    properties: [...allowedProperties],
+  });
+
+  const scrubbedNodes = redactCapturedComponentNodes(result.nodes as RawCapturedComponentNode[]);
+
+  return boundedResult(withFrame({
+    selector: result.selector,
+    nodes: scrubbedNodes,
+    truncated: result.truncated,
+  }, scope), componentCaptureLimits.stylesChars);
+}
+
+async function captureComponentLayout(scope: CaptureScope, selector: string) {
+  const result = await scope.locator.evaluate((root, input) => {
+    (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
+      <T>(value: T) => value;
+    const compact = (value: string | null) =>
+      (value ?? "").replace(/\s+/gu, " ").trim().slice(0, 500);
+    const allRegions = [root, ...Array.from(root.querySelectorAll(
+      "[data-region-role], [role='banner'], [role='navigation'], nav, header, main, aside, footer, " +
+      "[role='form'], form, [data-layout-region]",
+    ))].filter((item, index, list) => list.indexOf(item) === index);
+    const regions = allRegions.filter((element) => {
+      const style = getComputedStyle(element);
+      const bounds = element.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" &&
+        bounds.width > 0 && bounds.height > 0;
+    }).slice(0, input.regionLimit);
+    const regionIds = new Map<Element, string>();
+    for (const [index, element] of regions.entries()) {
+      regionIds.set(element, element.id || `region-${index + 1}`);
+    }
+    const bounds = (element: Element) => {
+      const box = element.getBoundingClientRect();
+      return {
+        x: Math.round(box.x * 100) / 100,
+        y: Math.round(box.y * 100) / 100,
+        width: Math.round(box.width * 100) / 100,
+        height: Math.round(box.height * 100) / 100,
+      };
+    };
+    const roleFor = (element: Element) => {
+      const explicit = element.getAttribute("data-region-role")?.trim();
+      if (explicit) return explicit;
+      const role = element.getAttribute("role")?.trim();
+      const semantic: Record<string, string> = {
+        HEADER: "header", NAV: "navigation", MAIN: "content", ASIDE: "side-panel",
+        FOOTER: "footer", FORM: "form",
+      };
+      return semantic[element.tagName] ?? role ?? (element === root ? "page" : "region");
+    };
+    const orderedRegions = regions
+      .map((element, order) => ({ element, order, box: element.getBoundingClientRect() }))
+      .sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x ||
+        left.order - right.order);
+    const parentId = (element: Element) => {
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const id = regionIds.get(parent);
+        if (id) return id;
+      }
+      return null;
+    };
+    const componentElements = Array.from(root.querySelectorAll(
+      "[data-component-id], [data-demo-target], button, [role='button'], input, select, textarea, " +
+      "[contenteditable], [role='grid'], [role='table'], [role='menu'], [role='tablist']",
+    )).filter((element, index, list) => list.indexOf(element) === index)
+      .filter((element) => {
+        const style = getComputedStyle(element);
+        const box = element.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" &&
+          box.width > 0 && box.height > 0;
+      }).slice(0, input.placementLimit);
+    const ownerRegion = (element: Element) => {
+      for (let current: Element | null = element; current; current = current.parentElement) {
+        if (regionIds.has(current)) return current;
+      }
+      return null;
+    };
+    const placementByRegion = new Map<string, number>();
+    const placements = componentElements
+      .map((element, order) => {
+        const box = element.getBoundingClientRect();
+        const region = ownerRegion(element);
+        const regionId = region ? regionIds.get(region)! : null;
+        const position = placementByRegion.get(regionId ?? "") ?? 0;
+        placementByRegion.set(regionId ?? "", position + 1);
+        return {
+          element, order, box, regionId,
+          placementId: `placement-${order + 1}`,
+          componentId: element.getAttribute("data-component-id") ||
+            element.getAttribute("data-demo-target") ||
+            `${element.localName}-${position + 1}`,
+          kind: element.matches("input, select, textarea, [contenteditable]") ? "field" :
+            element.matches("button, [role='button']") ? "action" : "component",
+          variant: element.getAttribute("data-variant"),
+          state: element.getAttribute("data-state") ||
+            (element.hasAttribute("disabled") ? "disabled" :
+              element.matches(":invalid") ? "invalid" : "default"),
+        };
+      })
+      .sort((left, right) => left.box.y - right.box.y || left.box.x - right.box.x ||
+        left.order - right.order);
+
+    const gap = (left: DOMRect, right: DOMRect) => {
+      const vertical = Math.max(0, right.top - left.bottom);
+      const horizontal = Math.max(0, right.left - left.right);
+      return Math.min(
+        vertical > 0 ? vertical : Number.POSITIVE_INFINITY,
+        horizontal > 0 ? horizontal : Number.POSITIVE_INFINITY,
+      );
+    };
+    const describeRegion = (element: Element, order: number) => {
+      const style = getComputedStyle(element);
+      const box = element.getBoundingClientRect();
+      const siblings = orderedRegions.filter((candidate) =>
+        candidate.element !== element && parentId(candidate.element) === parentId(element));
+      const nearest = siblings
+        .filter((candidate) => candidate.box.top >= box.bottom || candidate.box.left >= box.right)
+        .map((candidate) => ({ candidate, distance: gap(box, candidate.box) }))
+        .sort((left, right) => left.distance - right.distance)[0];
+      return {
+        regionId: regionIds.get(element)!,
+        role: roleFor(element),
+        parentRegionId: parentId(element),
+        order,
+        bounds: bounds(element),
+        display: style.display,
+        gridColumns: style.display.includes("grid") && style.gridTemplateColumns !== "none"
+          ? style.gridTemplateColumns : null,
+        flexDirection: style.display.includes("flex") ? style.flexDirection : null,
+        alignment: { alignItems: style.alignItems, justifyContent: style.justifyContent },
+        density: style.rowGap !== "normal" || style.gap !== "normal"
+          ? "spaced" : "compact",
+        scroll: {
+          overflowX: style.overflowX,
+          overflowY: style.overflowY,
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
+        },
+        sticky: style.position === "sticky" || style.position === "fixed",
+        spacingToNext: nearest && Number.isFinite(nearest.distance)
+          ? { regionId: regionIds.get(nearest.candidate.element)!, pixels: Math.round(nearest.distance * 100) / 100 }
+          : null,
+        spacingTokenIds: (style.gap && style.gap !== "normal" ? ["spacing-gap"] : [])
+          .concat(style.rowGap !== "normal" ? ["spacing-row-gap"] : [])
+          .concat(style.columnGap !== "normal" ? ["spacing-column-gap"] : []),
+      };
+    };
+    const regionEntries = orderedRegions.map(({ element }, order) =>
+      describeRegion(element, order));
+
+    const fields = placements
+      .filter((item) => item.kind === "field")
+      .slice(0, input.fieldLimit)
+      .map(({ element, placementId, box }) => {
+        const formElement = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+        const explicitLabels = "labels" in formElement
+          ? Array.from(formElement.labels ?? []).map((label) => compact(label.textContent)).filter(Boolean)
+          : [];
+        const labelledByLabels = explicitLabels.length ? [] : (element.getAttribute("aria-labelledby") ?? "")
+          .split(/\s+/u)
+          .filter(Boolean)
+          .map((id) => compact(document.getElementById(id)?.textContent ?? ""))
+          .filter(Boolean);
+        const labels = explicitLabels.length ? explicitLabels : labelledByLabels;
+        const fieldContainer = element.closest("[data-field], .field, .form-field") ?? element.parentElement;
+        const describedBy = (element.getAttribute("aria-describedby") ?? "")
+          .split(/\s+/u).filter(Boolean)
+          .map((id) => document.getElementById(id))
+          .filter((node): node is HTMLElement => Boolean(node));
+        const validation = describedBy.filter((node) =>
+          node.getAttribute("role") === "alert" ||
+          node.matches(".error, .validation, [aria-live]") ||
+          node.textContent?.match(/\b(error|invalid|required)\b/iu));
+        const help = describedBy.filter((node) => !validation.includes(node));
+        const rawValue = element instanceof HTMLSelectElement
+          ? Array.from(element.selectedOptions).map((option) => option.textContent ?? "").join(", ")
+          : element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
+            ? element.value
+            : compact(element.textContent);
+        return {
+          placementId,
+          type: element.localName,
+          labels,
+          labelPlacement: fieldContainer?.contains(element)
+            ? (Array.from(fieldContainer.querySelectorAll("label")).some((label) =>
+                label.getBoundingClientRect().left < box.left - 1) ? "left" :
+                Array.from(fieldContainer.querySelectorAll("label")).some((label) =>
+                  label.getBoundingClientRect().top < box.top - 1) ? "top" : "inline")
+            : "inline",
+          required: element.hasAttribute("required") ||
+            element.getAttribute("aria-required") === "true",
+          requiredMarker: fieldContainer?.textContent?.includes("*") ? "*" : null,
+          width: Math.round(box.width * 100) / 100,
+          properties: Object.fromEntries((input.properties as string[])
+            .map((name) => [name, getComputedStyle(element).getPropertyValue(name).trim()])
+            .filter(([, value]) => value)),
+          column: styleColumn(element),
+          help: help.map((node) => ({ text: compact(node.textContent), position: positionFrom(box, node.getBoundingClientRect()) })),
+          validation: validation.map((node) => ({ text: compact(node.textContent), position: positionFrom(box, node.getBoundingClientRect()) })),
+          valueShape: rawValue ? (element instanceof HTMLInputElement && element.type === "password"
+            ? "password" : /^[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$/u.test(rawValue) ? "email" :
+              /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(rawValue) ? "guid" :
+              /^-?\d+(?:[.,]\d+)?$/u.test(rawValue) ? "number" :
+              rawValue.includes("\n") || rawValue.length > 40 ? "multiline" : "text") : "empty",
+          valueLength: Math.min(rawValue.length, 500),
+          rawValue: rawValue.slice(0, 500),
+          states: [
+            element.hasAttribute("disabled") ? "disabled" : null,
+            element.hasAttribute("readonly") ? "readonly" : null,
+            element.matches(":invalid") ? "invalid" : null,
+            rawValue ? "filled" : "empty",
+          ].filter(Boolean),
+          spacing: fieldContainer ? Math.round(parseFloat(getComputedStyle(fieldContainer).rowGap || "0") * 100) / 100 : 0,
+        };
+      });
+    function styleColumn(element: Element): number | null {
+      const parent = element.parentElement;
+      if (!parent) return null;
+      const columns = getComputedStyle(parent).gridTemplateColumns;
+      if (!columns || columns === "none") return null;
+      const left = element.getBoundingClientRect().left;
+      return Array.from(parent.children).filter((child) =>
+        child.getBoundingClientRect().left < left).length + 1;
+    }
+    function positionFrom(field: DOMRect, note: DOMRect): "top" | "bottom" | "left" | "right" | "inline" {
+      if (note.top >= field.bottom) return "bottom";
+      if (note.bottom <= field.top) return "top";
+      if (note.right <= field.left) return "left";
+      if (note.left >= field.right) return "right";
+      return "inline";
+    }
+    const preserveLines = (value: string | null | undefined) =>
+      (value ?? "").split(/\r?\n/u).map((line) => line.replace(/[ \t]+/gu, " ").trim()).filter(Boolean).join("\n").slice(0, 500);
+    const accountSignalRegex = /\b(account|profile|persona|avatar|user[-_ ]?(?:menu|info|profile|button|badge|card|name)|tenant|directory|subscription|signed[-_ ]?in|me[-_ ]?control|current[-_ ]?user)\b/iu;
+    const actionPlacements = placements.filter((item) => item.kind === "action");
+    const actions = actionPlacements.map(({ element, placementId }, order) => {
+      const ariaLabel = preserveLines(element.getAttribute("aria-label"));
+      const title = preserveLines(element.getAttribute("title"));
+      const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
+        .split(/\s+/u)
+        .filter(Boolean)
+        .map((id) => preserveLines(document.getElementById(id)?.textContent ?? ""))
+        .filter(Boolean)
+        .join(" ");
+      const rawLabel = preserveLines((element as HTMLElement).innerText || element.textContent) || ariaLabel || labelledBy || title;
+      let ancestorSignals = "";
+      let cursor: Element | null = element.parentElement;
+      for (let steps = 0; cursor && steps < 3; steps++, cursor = cursor.parentElement) {
+        ancestorSignals += ` ${cursor.id} ${typeof cursor.className === "string" ? cursor.className : ""} ${cursor.getAttribute("aria-label") ?? ""}`;
+      }
+      const signalSource = [
+        element.id,
+        typeof element.className === "string" ? element.className : "",
+        ariaLabel,
+        title,
+        labelledBy,
+        ancestorSignals,
+        ...Array.from(element.attributes)
+          .filter((attr) => attr.name.startsWith("data-"))
+          .map((attr) => `${attr.name}=${attr.value}`),
+      ].join(" ");
+      const matched = accountSignalRegex.exec(signalSource);
+      const token = matched?.[1]?.toLowerCase() ?? "";
+      const accountControlKind: AccountControlKind | null = !matched
+        ? null
+        : token.includes("tenant")
+          ? "tenant"
+          : token.includes("directory")
+            ? "directory"
+            : token.includes("subscription")
+              ? "subscription"
+              : token.includes("account")
+                ? "account"
+                : "persona";
+      return {
+        placementId,
+        role: element.matches("[type='submit'], [data-primary='true']") ||
+          (element.textContent ?? "").match(/\b(create|save|next|apply|continue)\b/iu) ? "primary" : "secondary",
+        order,
+        label: rawLabel,
+        ...(ariaLabel ? { ariaLabel } : {}),
+        ...(title ? { title } : {}),
+        ...(matched ? { isAccountControl: true, accountControlKind } : {}),
+        placement: element.closest("footer, [data-actions], [role='toolbar']") ? "action-area" : "inline",
+      };
+    });
+    const groupElements = Array.from(root.querySelectorAll("fieldset, [data-form-group], section[aria-labelledby]"))
+      .filter((element) => getComputedStyle(element).display !== "none")
+      .slice(0, input.regionLimit);
+    const groups = groupElements.map((group, order) => ({
+      groupId: group.id || `group-${order + 1}`,
+      label: compact(group.getAttribute("aria-label") ??
+        group.querySelector("legend, h1, h2, h3")?.textContent ?? ""),
+      order,
+      fieldPlacementIds: placements.filter((item) =>
+        item.kind === "field" && group.contains(item.element)).map((item) => item.placementId),
+    }));
+    const stepElements = Array.from(root.querySelectorAll("[role='step'], [data-wizard-step], [aria-current='step']"))
+      .slice(0, input.regionLimit);
+    const steps = stepElements.map((step, order) => ({
+      stepId: step.id || `step-${order + 1}`,
+      label: compact(step.textContent),
+      order,
+      current: step.getAttribute("aria-current") === "step" ||
+        step.getAttribute("data-state") === "current",
+      groupIds: groups.filter((group) =>
+        step.contains(root.querySelector(`#${CSS.escape(group.groupId)}`))).map((group) => group.groupId),
+      navigationActionPlacementIds: actionPlacements
+        .filter((item) => step.contains(item.element) ||
+          item.element.getAttribute("data-step") === String(order + 1))
+        .map((item) => item.placementId),
+    }));
+
+    return {
+      selector: input.selector,
+      mode: "layout",
+      regions: regionEntries,
+      componentPlacements: placements.map((item, order) => ({
+        placementId: item.placementId,
+        componentId: item.componentId,
+        regionId: item.regionId,
+        order,
+        bounds: bounds(item.element),
+        variant: item.variant,
+        state: item.state,
+      })),
+      form: {
+        present: fields.length > 0,
+        groups,
+        steps,
+        fields,
+        actions,
+      },
+      density: regionEntries.every((region) => region.density === "compact")
+        ? "compact" : "spaced",
+      truncated: allRegions.length > input.regionLimit ||
+        componentElements.length >= input.placementLimit ||
+        fields.length >= input.fieldLimit,
+    };
+  }, {
+    selector,
+    regionLimit: componentCaptureLimits.regions,
+    placementLimit: componentCaptureLimits.placements,
+    fieldLimit: componentCaptureLimits.fields,
+    properties: [...allowedProperties],
+  });
+  return redactComponentLayoutResult(result as unknown as RawLayoutResult);
+}
+
+export async function captureComponentState(
+  page: Page,
+  selector: string,
+  state: "hover" | "focus" | "open",
+  actionSelector?: string,
+  frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  if (!["hover", "focus", "open"].includes(state)) throw new Error("The component state is not supported.");
+  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const target = scope.locator;
+  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible element.");
+  const action = actionSelector ? scope.target.locator(actionSelector) : target;
+  if (await action.count() !== 1) throw new Error("The state action selector must match exactly one visible element.");
+  const scopeFrame = scope.target === page ? null : scope.target as Frame;
+  const address = page.url();
+  const frameAddress = scopeFrame?.url() ?? null;
+  const initialHistoryLength = await page.evaluate(() => window.history.length);
+  const before = await snapshotInScope(scope, selector);
+  if (state === "open") {
+    const inspection = await action.evaluate((element, rootSelector) => {
+      const destructivePattern = /\b(delete|remove|stop|restart|create|save|submit|apply|purchase|sign\s*out|log\s*out)\b/iu;
+      const subtree = [element, ...Array.from(element.querySelectorAll("*"))];
+      let hasFormControl = Boolean(element.closest("form"));
+      let hasDestructiveLabel = false;
+      for (const candidate of subtree) {
+        const typeAttr = candidate.getAttribute("type")?.toLowerCase();
+        const propType = candidate instanceof HTMLInputElement ? candidate.type.toLowerCase() : "";
+        if (Boolean((candidate as { form?: unknown }).form) ||
+            candidate.hasAttribute("form") ||
+            typeAttr === "submit" || typeAttr === "reset" ||
+            propType === "submit" || propType === "reset" ||
+            candidate.matches("form, input, select, textarea")) {
+          hasFormControl = true;
+        }
+        const labelledBy = (candidate.getAttribute("aria-labelledby") ?? "")
+          .split(/\s+/u)
+          .map((id) => (id ? document.getElementById(id)?.textContent ?? "" : ""))
+          .join(" ");
+        const labelText = [
+          candidate.textContent ?? "",
+          candidate.getAttribute("aria-label") ?? "",
+          candidate.getAttribute("title") ?? "",
+          labelledBy,
+          candidate instanceof HTMLInputElement || candidate instanceof HTMLButtonElement ? candidate.value : "",
+        ].join(" ").replace(/\s+/gu, " ").trim();
+        if (destructivePattern.test(labelText)) {
+          hasDestructiveLabel = true;
+        }
+      }
+      const hasLink = Boolean(element.closest("a, [role='link']")) ||
+        Boolean(element.querySelector("a, [role='link']"));
+
+      const root = document.querySelector(rootSelector);
+      const isControl = element instanceof HTMLButtonElement ||
+        element.getAttribute("role") === "button";
+      const hasExpansion = element.hasAttribute("aria-expanded") ||
+        element.hasAttribute("aria-haspopup") ||
+        element.hasAttribute("aria-controls") ||
+        element.hasAttribute("data-state");
+      const alreadyOpen = element.getAttribute("aria-expanded") === "true" ||
+        element.getAttribute("data-state") === "open" ||
+        element.matches("details[open]") ||
+        Boolean(element.closest("details[open]")) ||
+        Boolean(root?.matches("details[open]"));
+
+      return {
+        alreadyOpen,
+        unsafe: hasFormControl ||
+          hasLink ||
+          hasDestructiveLabel ||
+          (!alreadyOpen && (!isControl || !hasExpansion)),
+      };
+    }, selector);
+    if (inspection.unsafe) {
+      throw new Error("The host cannot establish that this open action is safe. Open the state by hand, then capture again.");
+    }
+    if (inspection.alreadyOpen) {
+      return boundedResult(
+        redactToolJsonValue({ selector, state, before: JSON.parse(before), after: JSON.parse(before), source: "existing-open-state" }),
+        componentCaptureLimits.stylesChars,
+      );
+    }
+  }
+  let openedByFocus = false;
+  let clickedToOpen = false;
+  let navigationOrHistoryChanged = false;
+  try {
+    if (state === "hover") {
+      await action.hover({ timeout: 5_000 });
+    } else if (state === "focus") {
+      await action.focus();
+    } else {
+      await action.focus().catch(() => undefined);
+      await page.waitForTimeout(50);
+      openedByFocus = await action.evaluate((element) =>
+        element.getAttribute("aria-expanded") === "true" ||
+        element.getAttribute("data-state") === "open",
+      ).catch(() => false);
+      if (!openedByFocus) {
+        await action.click({ timeout: 5_000 });
+        clickedToOpen = true;
+        await page.waitForTimeout(100);
+        const currentUrl = page.url();
+        const currentHistoryLength = await page.evaluate(() => window.history.length).catch(() => initialHistoryLength);
+        const frameChanged = () => Boolean(scopeFrame &&
+          (scopeFrame.isDetached() || scopeFrame.url() !== frameAddress));
+        if (currentUrl !== address || currentHistoryLength !== initialHistoryLength || frameChanged()) {
+          navigationOrHistoryChanged = true;
+          let restored = false;
+          try {
+            if (currentHistoryLength !== initialHistoryLength) {
+              await page.goBack({ waitUntil: "domcontentloaded", timeout: 5_000 }).catch(() => undefined);
+            }
+            if (page.url() !== address) {
+              await page.goto(address, { waitUntil: "domcontentloaded", timeout: 5_000 });
+            }
+            restored = page.url() === address && !frameChanged();
+          } catch {
+            restored = page.url() === address && !frameChanged();
+          }
+          throw new Error(
+            restored
+              ? "The state action changed the page URL or history and was restored to the approved page."
+              : "The state action changed the page URL or history and could not be restored.",
+          );
+        }
+      }
+    }
+    const after = await snapshotInScope(scope, selector);
+    const focusVisible = state === "focus"
+      ? await action.evaluate((element) => element.matches(":focus-visible"))
+      : null;
+    return boundedResult(
+      redactToolJsonValue({
+        selector,
+        state,
+        before: JSON.parse(before),
+        after: JSON.parse(after),
+        ...(scope.info ? { frame: scope.info } : {}),
+        ...(focusVisible !== null ? { focusVisible } : {}),
+        ...(openedByFocus ? { source: "keyboard-focus" } : {}),
+      }),
+      componentCaptureLimits.stylesChars,
+    );
+  } finally {
+    if (state === "hover") await page.mouse.move(0, 0);
+    if (state === "focus" || openedByFocus) {
+      await action.evaluate((element) => (element as HTMLElement).blur?.()).catch(() => undefined);
+    }
+    if (state === "open" && clickedToOpen && !navigationOrHistoryChanged && page.url() === address) {
+      await action.click({ timeout: 5_000 }).catch(async () =>
+        page.keyboard.press("Escape").catch(() => undefined));
+      await page.waitForTimeout(50);
+    }
+  }
+}
+
+export async function captureComponentBreakpoints(
+  page: Page,
+  selector: string,
+  widths: unknown[],
+  options: {
+    restoreViewport?: (() => Promise<{ width: number; height: number } | null | void>) | undefined;
+    expectedViewport?: { width: number; height: number } | null | undefined;
+  } & CaptureFrameOptions = {},
+): Promise<string> {
+  const unique = [...new Set(widths)];
+  if (unique.length < 1 || unique.length > componentCaptureLimits.widths ||
+      unique.some((width) => !Number.isInteger(width) || Number(width) < 320 || Number(width) > 2560)) {
+    throw new Error(`Choose between one and ${componentCaptureLimits.widths} widths from 320 to 2560 pixels.`);
+  }
+  const scope = await resolveCaptureScope(page, selector, options);
+  const original = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+  const initialLayout = typeof page.evaluate === "function"
+    ? await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null)
+    : null;
+  const context = !original && typeof page.context === "function" ? page.context() : null;
+  const cdpSession = context && typeof context.newCDPSession === "function"
+    ? await context.newCDPSession(page).catch(() => null)
+    : null;
+  const samples: unknown[] = [];
+  let restored = false;
+  let restoredLayout: { width: number; height: number } | null = null;
+  try {
+    for (const widthValue of unique) {
+      const width = Number(widthValue);
+      const height = Math.max(200, original?.height ?? initialLayout?.height ?? options.expectedViewport?.height ?? 900);
+      if (original || !cdpSession) {
+        await page.setViewportSize({ width, height });
+      } else {
+        await cdpSession.send("Emulation.setDeviceMetricsOverride", {
+          width,
+          height,
+          deviceScaleFactor: 0,
+          mobile: false,
+        });
+      }
+      await page.waitForTimeout(50);
+      const target = scope.target.locator(selector);
+      if (await target.count() !== 1) throw new Error("The component selector changed during responsive capture.");
+      const geometry = await target.evaluate((element) => {
+        const style = getComputedStyle(element);
+        const bounds = element.getBoundingClientRect();
+        return {
+          bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
+          display: style.display,
+          wrapping: style.flexWrap === "wrap" || style.whiteSpace !== "nowrap" ? "wrap-allowed" : "single-line",
+          overflowX: style.overflowX,
+          overflowY: style.overflowY,
+          scrollWidth: element.scrollWidth,
+          clientWidth: element.clientWidth,
+        };
+      });
+      const placed = scope.info
+        ? withFrameCoordinates({ geometry }, { ...scope.info, offset: await frameOffset(scope.target as Frame) }).geometry
+        : geometry;
+      samples.push({ width, measuredRange: "width-derived", geometry: placed });
+    }
+  } finally {
+    if (original) {
+      try {
+        await page.setViewportSize(original);
+        const current = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+        restored = Boolean(current && current.width === original.width && current.height === original.height);
+        restoredLayout = current ?? null;
+      } catch {
+        restored = false;
+      }
+    } else {
+      let clearedCdp = false;
+      if (cdpSession) {
+        try {
+          await cdpSession.send("Emulation.clearDeviceMetricsOverride");
+          clearedCdp = true;
+        } catch {
+          clearedCdp = false;
+        } finally {
+          await cdpSession.detach().catch(() => undefined);
+        }
+      }
+      let hostViewport: { width: number; height: number } | null | void = null;
+      let hostRestored = false;
+      if (options.restoreViewport) {
+        try {
+          hostViewport = await options.restoreViewport();
+          hostRestored = true;
+        } catch {
+          hostRestored = false;
+        }
+      }
+      if (typeof page.waitForTimeout === "function") {
+        await page.waitForTimeout(50).catch(() => undefined);
+      }
+      restoredLayout = typeof page.evaluate === "function"
+        ? await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null)
+        : null;
+      const targetViewport = options.expectedViewport ??
+        (hostViewport && typeof hostViewport === "object" ? hostViewport : null) ??
+        initialLayout;
+      if (!clearedCdp && !hostRestored) {
+        restored = false;
+      } else if (targetViewport && restoredLayout) {
+        restored = Math.abs(restoredLayout.width - targetViewport.width) <= 1 &&
+          Math.abs(restoredLayout.height - targetViewport.height) <= 1;
+      } else {
+        restored = clearedCdp || hostRestored;
+      }
+    }
+  }
+  return boundedResult(
+    redactToolJsonValue({
+      selector,
+      ...(scope.info ? { frame: { id: scope.info.id, origin: scope.info.origin } } : {}),
+      samples,
+      originalViewport: original ?? initialLayout,
+      ...(restoredLayout ? { restoredViewport: restoredLayout } : {}),
+      restored,
+    }),
+    componentCaptureLimits.stylesChars,
+  );
+}
+
+export function compareComponentPngs(
+  sourcePng: Uint8Array,
+  previewPng: Uint8Array,
+  options: {
+    differingPixelRatio?: number;
+    channelDifference?: number;
+    masks?: Array<{ x: number; y: number; width: number; height: number }>;
+  } = {},
+): ComponentScreenshotComparison {
+  const threshold = options.differingPixelRatio ?? componentCaptureLimits.differingPixelRatio;
+  const channelDifference = options.channelDifference ?? componentCaptureLimits.channelDifference;
+  if (threshold < 0 || threshold > 1 || !Number.isInteger(channelDifference) || channelDifference < 0 || channelDifference > 255) {
+    throw new Error("The screenshot comparison limits are invalid.");
+  }
+  let source: DecodedRgba;
+  let preview: DecodedRgba;
+  try {
+    source = decodeRgbaPng(sourcePng);
+    preview = decodeRgbaPng(previewPng);
+  } catch (error) {
+    return {
+      status: "evidence-missing",
+      threshold, channelDifference,
+      width: null, height: null,
+      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+      maskedPixels: 0, maskedPixelRatio: null,
+      dimensionDelta: { width: null, height: null },
+      gap: error instanceof Error ? error.message : "The screenshot bytes could not be decoded.",
+      overlayPng: null,
+    };
+  }
+  if (source.width !== preview.width || source.height !== preview.height) {
+    return {
+      status: "evidence-missing",
+      threshold, channelDifference,
+      width: source.width, height: source.height,
+      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+      maskedPixels: 0, maskedPixelRatio: null,
+      dimensionDelta: {
+        width: Math.abs(source.width - preview.width),
+        height: Math.abs(source.height - preview.height),
+      },
+      gap: "The source and preview images use different pixel dimensions.",
+      overlayPng: null,
+    };
+  }
+  const mask = makeMask(source.width, source.height, options.masks ?? []);
+  const maskedPixels = mask.reduce((count, value) => count + (value ? 1 : 0), 0);
+  const maskRatio = source.width * source.height ? maskedPixels / (source.width * source.height) : 1;
+  if (maskRatio > componentCaptureLimits.maskRatio) {
+    return {
+      status: "evidence-missing",
+      threshold, channelDifference,
+      width: source.width, height: source.height,
+      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+      maskedPixels, maskedPixelRatio: maskRatio,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: "Reviewed masks cover more than 5% of the source component.",
+      overlayPng: null,
+    };
+  }
+  const overlay = new Uint8Array(preview.rgba);
+  let differingPixels = 0;
+  let comparedPixels = 0;
+  for (let pixel = 0; pixel < source.width * source.height; pixel++) {
+    if (mask[pixel]) continue;
+    comparedPixels++;
+    const offset = pixel * 4;
+    const different = Math.abs(source.rgba[offset]! - preview.rgba[offset]!) > channelDifference ||
+      Math.abs(source.rgba[offset + 1]! - preview.rgba[offset + 1]!) > channelDifference ||
+      Math.abs(source.rgba[offset + 2]! - preview.rgba[offset + 2]!) > channelDifference;
+    if (different) {
+      differingPixels++;
+      overlay[offset] = 255;
+      overlay[offset + 1] = 0;
+      overlay[offset + 2] = 255;
+      overlay[offset + 3] = 255;
+    }
+  }
+  const ratio = comparedPixels ? differingPixels / comparedPixels : 1;
+  return {
+    status: ratio <= threshold ? "matched" : "differences-found",
+    threshold, channelDifference,
+    width: source.width, height: source.height,
+    comparedPixels, differingPixels, differingPixelRatio: ratio,
+    maskedPixels, maskedPixelRatio: maskRatio,
+    dimensionDelta: { width: 0, height: 0 },
+    gap: comparedPixels ? null : "No unmasked pixels were available for comparison.",
+    overlayPng: encodeRgbaPng(source.width, source.height, overlay),
+  };
+}
+
+function boundedResult(value: unknown, maxChars: number): string {
+  // The agent runtime moves tool results over about 20 KB to a file the agent cannot
+  // read, so every capture result stays under that size as valid JSON.
+  const limit = Math.min(maxChars, componentCaptureLimits.outputBytes);
+  const text = JSON.stringify(value);
+  if (Buffer.byteLength(text) <= limit) return text;
+  const copy = JSON.parse(text) as unknown;
+  let omittedItems = 0;
+  // First drop computed values that equal the CSS initial value; they carry no design fact.
+  const initialValues = new Set([
+    "", "none", "normal", "auto", "0px", "0s", "visible", "static", "nowrap", "row",
+    "start", "ease", "all", "rgba(0, 0, 0, 0)",
+  ]);
+  const dropInitial = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) dropInitial(item);
+    } else if (node && typeof node === "object") {
+      for (const [key, item] of Object.entries(node)) {
+        if (key === "properties" && item && typeof item === "object" && !Array.isArray(item)) {
+          for (const [name, value] of Object.entries(item)) {
+            if (typeof value === "string" && initialValues.has(value)) {
+              delete (item as Record<string, unknown>)[name];
+            }
+          }
+        } else {
+          dropInitial(item);
+        }
+      }
+    }
+  };
+  dropInitial(copy);
+  const arrays = (node: unknown, found: unknown[][] = []): unknown[][] => {
+    if (Array.isArray(node)) {
+      found.push(node);
+      for (const item of node) arrays(item, found);
+    } else if (node && typeof node === "object") {
+      for (const item of Object.values(node)) arrays(item, found);
+    }
+    return found;
+  };
+  let stylesOmittedItems = 0;
+  const render = () => JSON.stringify(copy && typeof copy === "object" && !Array.isArray(copy)
+    ? {
+        ...copy,
+        initialValuesOmitted: true,
+        ...(stylesOmittedItems || omittedItems ? { truncated: true } : {}),
+        ...(stylesOmittedItems ? { stylesOmittedItems } : {}),
+        ...(omittedItems ? { omittedItems } : {}),
+      }
+    : copy);
+  let fitted = render();
+  // Items that share one style set point to the first item with it. This loses nothing.
+  if (Buffer.byteLength(fitted) > limit) {
+    for (const items of arrays(copy)) {
+      const firstWithStyles = new Map<string, number>();
+      for (const [index, item] of items.entries()) {
+        const properties = item && typeof item === "object"
+          ? (item as { properties?: unknown }).properties
+          : undefined;
+        if (!properties || typeof properties !== "object" || !Object.keys(properties).length) continue;
+        const key = JSON.stringify(properties);
+        const first = firstWithStyles.get(key);
+        if (first === undefined) {
+          firstWithStyles.set(key, index);
+        } else {
+          (item as { properties: object; stylesSameAsIndex?: number }).properties = {};
+          (item as { stylesSameAsIndex?: number }).stylesSameAsIndex = first;
+        }
+      }
+    }
+    fitted = render();
+  }
+  // Next, keep every item but drop the style values of later items, so structure,
+  // text, and states stay visible. Read those items again with a narrower selector.
+  for (let round = 0; round < 64 && Buffer.byteLength(fitted) > limit; round++) {
+    const styled = arrays(copy)
+      .map((items) => items.filter((item) => item && typeof item === "object" &&
+        Object.keys((item as { properties?: object }).properties ?? {}).length > 0) as
+        Array<{ properties?: object; propertiesOmitted?: boolean }>)
+      .filter((items) => items.length > 0)
+      .sort((left, right) => right.length - left.length)[0];
+    if (!styled) break;
+    for (const item of styled.slice(Math.floor(styled.length / 2))) {
+      item.properties = {};
+      item.propertiesOmitted = true;
+      stylesOmittedItems++;
+    }
+    fitted = render();
+  }
+  for (let round = 0; round < 200 && Buffer.byteLength(fitted) > limit; round++) {
+    // Trim the array with the most items first, so the frame list keeps its entries.
+    const longest = arrays(copy).filter((items) => items.length > 1)
+      .sort((left, right) => right.length - left.length ||
+        JSON.stringify(right).length - JSON.stringify(left).length)[0];
+    if (!longest) break;
+    const keep = Math.max(1, Math.floor(longest.length / 2));
+    omittedItems += longest.length - keep;
+    longest.splice(keep);
+    fitted = render();
+  }
+  if (Buffer.byteLength(fitted) <= limit) return fitted;
+  return JSON.stringify({
+    truncated: true,
+    result: text.slice(0, Math.floor(limit / 2)),
+    omittedChars: text.length - Math.floor(limit / 2),
+  });
+}
+
+async function capturePlatformFonts(
+  page: Page,
+  selector: string,
+  scope?: CaptureScope,
+): Promise<Map<number, Array<{ familyName: string; isCustomFont: boolean; glyphCount: number }>>> {
+  const output = new Map<number, Array<{
+    familyName: string; isCustomFont: boolean; glyphCount: number;
+  }>>();
+  // A CDP session can attach to an out-of-process frame. Same-process frames report a font gap.
+  const sessionTarget = scope && scope.target !== page ? scope.target as Frame : page;
+  const session = await page.context().newCDPSession(sessionTarget).catch(() => null);
+  if (!session) return output;
+  try {
+    await session.send("DOM.enable");
+    await session.send("CSS.enable");
+    await session.send("DOM.getDocument");
+    const quoted = JSON.stringify(selector);
+    for (let index = 0; index < componentCaptureLimits.elements; index++) {
+      const expression = index === 0
+        ? `document.querySelector(${quoted})`
+        : `document.querySelector(${quoted})?.querySelectorAll("*")[${index - 1}]`;
+      const evaluated = await session.send("Runtime.evaluate", { expression }) as {
+        result?: { objectId?: string; subtype?: string };
+      };
+      if (!evaluated.result?.objectId || evaluated.result.subtype === "null") break;
+      const requested = await session.send("DOM.requestNode", {
+        objectId: evaluated.result.objectId,
+      }) as { nodeId?: number };
+      if (requested.nodeId) {
+        const fonts = await session.send("CSS.getPlatformFontsForNode", {
+          nodeId: requested.nodeId,
+        }) as {
+          fonts?: Array<{ familyName: string; isCustomFont: boolean; glyphCount: number }>;
+        };
+        output.set(index, fonts.fonts ?? []);
+      }
+      await session.send("Runtime.releaseObject", {
+        objectId: evaluated.result.objectId,
+      }).catch(() => undefined);
+    }
+  } catch {
+    output.clear();
+  } finally {
+    await session.detach().catch(() => undefined);
+  }
+  return output;
+}
+
+function requireText(value: unknown, name: string): string {
+  if (typeof value !== "string" || value.length > 4_000 || !value.trim()) {
+    throw new Error(`The ${name} is invalid.`);
+  }
+  return value.trim();
+}
+
+function makeMask(
+  width: number,
+  height: number,
+  masks: Array<{ x: number; y: number; width: number; height: number }>,
+): Uint8Array {
+  const output = new Uint8Array(width * height);
+  for (const rectangle of masks) {
+    const left = Math.max(0, Math.floor(rectangle.x));
+    const top = Math.max(0, Math.floor(rectangle.y));
+    const right = Math.min(width, Math.ceil(rectangle.x + rectangle.width));
+    const bottom = Math.min(height, Math.ceil(rectangle.y + rectangle.height));
+    for (let y = top; y < bottom; y++) {
+      output.fill(1, y * width + left, y * width + right);
+    }
+  }
+  return output;
+}
+
+interface DecodedRgba {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
+function decodeRgbaPng(input: Uint8Array): DecodedRgba {
+  if (input.byteLength > componentCaptureLimits.pngBytes ||
+      input.byteLength < 33 ||
+      input[0] !== 0x89 || input[1] !== 0x50 || input[2] !== 0x4e || input[3] !== 0x47) {
+    throw new Error("The screenshot is not a supported PNG.");
+  }
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idat: Buffer[] = [];
+  let offset = 8;
+  while (offset + 12 <= input.byteLength) {
+    const length = readU32(input, offset);
+    const typeOffset = offset + 4;
+    const dataOffset = offset + 8;
+    const end = dataOffset + length;
+    if (length > componentCaptureLimits.pngBytes || end + 4 > input.byteLength) {
+      throw new Error("The screenshot PNG is invalid.");
+    }
+    const type = Buffer.from(input.subarray(typeOffset, typeOffset + 4)).toString("ascii");
+    if (type === "IHDR") {
+      if (length !== 13) throw new Error("The screenshot PNG header is invalid.");
+      width = readU32(input, dataOffset);
+      height = readU32(input, dataOffset + 4);
+      bitDepth = input[dataOffset + 8]!;
+      colorType = input[dataOffset + 9]!;
+      interlace = input[dataOffset + 12]!;
+    } else if (type === "IDAT") {
+      idat.push(Buffer.from(input.subarray(dataOffset, end)));
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = end + 4;
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  if (!width || !height || width > 16_384 || height > 16_384 ||
+      width * height > 16_777_216 || bitDepth !== 8 || interlace !== 0 || !channels || !idat.length) {
+    throw new Error("The screenshot PNG uses an unsupported format.");
+  }
+  const stride = width * channels;
+  const expected = (stride + 1) * height;
+  const filtered = inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+  if (filtered.byteLength !== expected) throw new Error("The screenshot PNG data is incomplete.");
+  const bytes = new Uint8Array(stride * height);
+  let outputOffset = 0;
+  let inputOffset = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = filtered[inputOffset++]!;
+    for (let x = 0; x < stride; x++) {
+      const raw = filtered[inputOffset++]!;
+      const left = x >= channels ? bytes[outputOffset - channels]! : 0;
+      const up = y > 0 ? bytes[outputOffset - stride]! : 0;
+      const upLeft = y > 0 && x >= channels ? bytes[outputOffset - stride - channels]! : 0;
+      let reconstructed = raw;
+      if (filter === 1) reconstructed += left;
+      else if (filter === 2) reconstructed += up;
+      else if (filter === 3) reconstructed += Math.floor((left + up) / 2);
+      else if (filter === 4) reconstructed += paeth(left, up, upLeft);
+      else if (filter !== 0) throw new Error("The screenshot PNG filter is invalid.");
+      bytes[outputOffset++] = reconstructed & 255;
+    }
+  }
+  const rgba = channels === 4 ? bytes : new Uint8Array(width * height * 4);
+  if (channels === 3) {
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      rgba[pixel * 4] = bytes[pixel * 3]!;
+      rgba[pixel * 4 + 1] = bytes[pixel * 3 + 1]!;
+      rgba[pixel * 4 + 2] = bytes[pixel * 3 + 2]!;
+      rgba[pixel * 4 + 3] = 255;
+    }
+  }
+  return { width, height, rgba };
+}
+
+function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Array {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const raw = Buffer.alloc(height * (width * 4 + 1));
+  for (let y = 0; y < height; y++) {
+    raw.set([0], y * (width * 4 + 1));
+    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * (width * 4 + 1) + 1);
+  }
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.alloc(data.byteLength + 12);
+  out.writeUInt32BE(data.byteLength, 0);
+  out.write(type, 4, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.byteLength)), 8 + data.byteLength);
+  return out;
+}
+
+function crc32(bytes: Uint8Array): number {
+  let value = 0xffffffff;
+  for (const byte of bytes) {
+    value ^= byte;
+    for (let bit = 0; bit < 8; bit++) {
+      value = (value >>> 1) ^ (0xedb88320 & -(value & 1));
+    }
+  }
+  return (value ^ 0xffffffff) >>> 0;
+}
+
+function readU32(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset]! * 2 ** 24) +
+    (bytes[offset + 1]! << 16) +
+    (bytes[offset + 2]! << 8) +
+    bytes[offset + 3]!) >>> 0;
+}
+
+function paeth(left: number, up: number, upperLeft: number): number {
+  const prediction = left + up - upperLeft;
+  const leftDistance = Math.abs(prediction - left);
+  const upDistance = Math.abs(prediction - up);
+  const upperLeftDistance = Math.abs(prediction - upperLeft);
+  return leftDistance <= upDistance && leftDistance <= upperLeftDistance
+    ? left
+    : upDistance <= upperLeftDistance ? up : upperLeft;
+}

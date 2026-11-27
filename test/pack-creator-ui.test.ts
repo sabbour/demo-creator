@@ -11,6 +11,7 @@ import type {
   PackWorkspaceSnapshotV1,
 } from "../src/shared/pack-creator.js";
 import { packBriefSchemaV1 } from "../src/shared/pack-creator.js";
+import { componentPackCoverage } from "../src/shared/pack-component-coverage.js";
 import {
   packIconCollectionIntakeSchemaV2,
   type PackIconCollectionWorkspaceSnapshotV2,
@@ -453,7 +454,55 @@ before(async () => {
           renderPackPreview: () => activeDocument.createElement("section"),
         };
       }
+      if (specifier === "./component-pack-editor/editor.js") {
+        return {
+          renderComponentPackEditor: (
+            host: MockElement,
+            snapshot: PackWorkspaceSnapshotV1,
+            editorOptions: { onClosePreview?(): Promise<void> },
+          ) => {
+            host.replaceChildren();
+            const editor = activeDocument.createElement("section");
+            editor.className = "component-pack-editor";
+            if (snapshot.fidelity?.length) {
+              const result = snapshot.fidelity[0]!;
+              editor.append(activeDocument.createElement("h2"));
+              editor.children.at(-1)!.textContent = "Component fidelity";
+              editor.append(activeDocument.createElement("p"));
+              editor.children.at(-1)!.textContent = `${result.status === "differences-found" ? "Differences found" : "Matched"} · ${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ`;
+            }
+            if (snapshot.patternFidelity?.length) {
+              const result = snapshot.patternFidelity[0]!;
+              editor.append(activeDocument.createElement("h2"));
+              editor.children.at(-1)!.textContent = "Page and form patterns";
+              editor.append(activeDocument.createElement("p"));
+              editor.children.at(-1)!.textContent = `${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ · ${result.structureDifferences.length} structural differences`;
+            }
+            if (snapshot.coveragePlan) {
+              editor.append(activeDocument.createElement("h2"));
+              editor.children.at(-1)!.textContent = "Component Pack coverage";
+              const coverage = componentPackCoverage(snapshot);
+              editor.append(activeDocument.createElement("p"));
+              editor.children.at(-1)!.textContent = `Settings pages: ${coverage.pages.find((page) => page.label === "Settings pages")?.count ?? 0} of 2 reviewed examples`;
+              editor.append(activeDocument.createElement("p"));
+              editor.children.at(-1)!.textContent = `${coverage.design.filter((item) => item.count > 0).length} of 16 categories measured · Gaps that block completion:`;
+            }
+            if (snapshot.preview.status === "ready" || snapshot.preview.status === "initializing") {
+              const close = activeDocument.createElement("button");
+              close.textContent = "Close preview";
+              close.addEventListener("click", () => { void editorOptions.onClosePreview?.(); });
+              editor.append(close);
+            }
+            host.append(editor);
+            return {
+              state: {},
+              previewTarget: activeDocument.createElement("div"),
+            };
+          },
+        };
+      }
       if (specifier === "./renderer-error-text.js") return { rendererErrorText };
+      if (specifier === "../shared/pack-component-coverage.js") return { componentPackCoverage };
       throw new Error(`Unexpected renderer import: ${specifier}`);
     },
   };
@@ -579,6 +628,8 @@ function createMounted(options: {
         : makeSnapshot(command.binding.workspaceId, command.binding.expectedWorkspaceRevision);
     },
     listPackEvidence: options.listPackEvidence ?? (async () => []),
+    readPackEvidence: async () => { throw new Error("Evidence bytes are not available in this test."); },
+    readPackArtifact: async () => { throw new Error("Preview bytes are not available in this test."); },
     listPackWorkspaces: options.listPackWorkspaces ?? (async () => []),
     listAcceptedPacks: options.listAcceptedPacks ?? (async () => []),
     loadAcceptedPack: options.loadAcceptedPack ?? (async () => null),
@@ -3674,5 +3725,79 @@ test("a stale Demo save error stays visible and does not report a saved referenc
 
   assert.match(mounted.root.textContent, /The Demo version changed/);
   assert.doesNotMatch(mounted.root.textContent, /Saved sample-pack@0\.1\.0\/overview to Demo UI/);
+  mounted.dispose();
+});
+
+test("Component Pack Canvas shows deterministic fidelity results", async () => {
+  const snapshot: PackWorkspaceSnapshotV1 = {
+    ...makeSnapshot("workspace-fidelity", 3, null),
+    fidelity: [{
+      componentId: "overview",
+      evidenceId: "evidence-overview",
+      profileId: "desktop",
+      stateId: "default",
+      status: "differences-found",
+      threshold: 0.01,
+      differingPixelRatio: 0.012,
+      differingPixels: 120,
+      comparedPixels: 10_000,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      evidencePaths: ["checks/fidelity.json"],
+      reason: "The source and isolated preview differ beyond the 1% pixel limit.",
+      comparedAt: "2026-11-26T14:00:00.000Z",
+    }],
+  };
+  const mounted = createMounted({ getPackWorkspace: async () => snapshot });
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Component fidelity/u);
+  assert.match(mounted.root.textContent, /Differences found/u);
+  assert.match(mounted.root.textContent, /1\.20% pixels differ/u);
+  mounted.dispose();
+});
+
+test("Component Pack Canvas shows reviewed coverage targets and what blocks completion", async () => {
+  const snapshot: PackWorkspaceSnapshotV1 = {
+    ...makeSnapshot("workspace-coverage", 3, null),
+    coveragePlan: {
+      schemaVersion: 1, components: [],
+      pages: { settings: { status: "planned", patternIds: ["preferences", "permissions"] } },
+    },
+  };
+  const mounted = createMounted({ getPackWorkspace: async () => snapshot });
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Component Pack coverage/u);
+  assert.match(mounted.root.textContent, /Settings pages: 0 of 2 reviewed examples/u);
+  assert.match(mounted.root.textContent, /0 of 16 categories measured/u);
+  assert.match(mounted.root.textContent, /Gaps that block completion:/u);
+  mounted.dispose();
+});
+
+test("Component Pack Canvas shows page-pattern structure and pixel results", async () => {
+  const snapshot: PackWorkspaceSnapshotV1 = {
+    ...makeSnapshot("workspace-pattern", 3, null),
+    patternFidelity: [{
+      patternId: "resource-wizard",
+      evidenceId: "evidence-wizard",
+      profileId: "desktop",
+      stateId: "invalid",
+      status: "differences-found",
+      threshold: 0.01,
+      differingPixelRatio: 0.005,
+      structureDifferences: [{
+        field: "component-placement",
+        expected: "placement-1:field",
+        actual: "placement-1:actions",
+      }],
+      evidencePaths: ["design/patterns.json"],
+      reason: "The page or form structure differs from the captured pattern.",
+      comparedAt: "2026-11-26T20:00:00.000Z",
+    }],
+  };
+  const mounted = createMounted({ getPackWorkspace: async () => snapshot });
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Page and form patterns/u);
+  assert.match(mounted.root.textContent, /0\.50% pixels differ/u);
+  assert.match(mounted.root.textContent, /1 structural differences/u);
   mounted.dispose();
 });

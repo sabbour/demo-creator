@@ -5,7 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { a2uiCatalogId, welcomeProjectSetupTemplate } from "../shared/a2ui.js";
 import { guardAgentToolLoops } from "./agent-tool-loop-guard.js";
 
-export type AgentProfileName = "pack" | "demo";
+export type AgentProfileName = "pack" | "pack-component" | "demo";
 
 export type AgentTaskName =
   | "pack-intake"
@@ -21,6 +21,9 @@ export type AgentSkillName =
   | "pack-shared-browser"
   | "pack-icon-target"
   | "pack-website-target"
+  | "pack-component-document"
+  | "pack-component-extract"
+  | "pack-component-fidelity-audit"
   | "demo-story-a2ui"
   | "demo-shared-browser";
 
@@ -69,8 +72,25 @@ const packIconBrowserTools = [
 ] as const;
 
 const packComponentBrowserTools = [
-  ...packBrowserTools,
+  "browser_open_tab",
+  "browser_list_tabs",
+  "browser_list_viewports",
+  "browser_set_viewport",
+  "browser_switch_tab",
+  "browser_close_tab",
+  "browser_scroll_to_element",
+  "browser_navigate",
+  "canvas_list_capabilities",
+  "canvas_get_state",
+  "canvas_invoke_action",
   "pack_capture_evidence",
+  "browser_component_styles",
+  "browser_component_fonts",
+  "browser_component_snapshot",
+  "browser_component_state",
+  "browser_component_breakpoints",
+  "browser_compare_component_screenshots",
+  "browser_compare_pattern_screenshots",
 ] as const;
 
 const packWorkspaceTools = [
@@ -93,11 +113,17 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
       "`pack_fetch_source_file`, `pack_list_archive_entries`, and `pack_import_source_icons` for download files.",
   },
   "pack-components-chat": {
-    agent: "pack",
-    taskFile: "pack-components-chat.md",
-    baseSkills: ["pack-canvas-protocol", "pack-website-target"],
+    agent: "pack-component",
+    taskFile: "pack-component-chat.md",
+    baseSkills: [
+      "pack-canvas-protocol",
+      "pack-component-document",
+      "pack-component-extract",
+      "pack-component-fidelity-audit",
+    ],
     browserSkill: "pack-shared-browser",
     allowedBrowserTools: [...packComponentBrowserTools, ...packWorkspaceTools],
+    laterToolsNote: "Use `browser_component_snapshot` for scrubbed component structure and `pack_capture_evidence` for reviewed image evidence.",
   },
   "pack-icons-chat": {
     agent: "pack",
@@ -114,11 +140,17 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     ],
   },
   "pack-candidate": {
-    agent: "pack",
-    taskFile: "pack-candidate.md",
-    baseSkills: ["pack-canvas-protocol", "pack-icon-target", "pack-website-target"],
+    agent: "pack-component",
+    taskFile: "pack-component-candidate.md",
+    baseSkills: [
+      "pack-canvas-protocol",
+      "pack-component-document",
+      "pack-component-extract",
+      "pack-component-fidelity-audit",
+    ],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: packIconBrowserTools.filter((name) => name !== "browser_screenshot"),
+    allowedBrowserTools: packComponentBrowserTools,
+    laterToolsNote: "Use `browser_component_snapshot` for scrubbed component structure and `pack_capture_evidence` for reviewed image evidence.",
   },
   "demo-welcome-setup": {
     agent: "demo",
@@ -297,7 +329,7 @@ function loadAgentProfile(
     throw new Error(`Agent profile "${agentName}.agent.md" declared mismatched name "${declaredName}".`);
   }
   const description = requireFrontMatterString(frontMatter, "description", `agent profile (${agentName})`);
-  let displayName = agentName === "pack" ? "Pack" : "Demo";
+  let displayName = agentName === "demo" ? "Demo" : agentName === "pack-component" ? "Component Pack" : "Pack";
   if (frontMatter.displayName !== undefined) {
     displayName = requireFrontMatterString(frontMatter, "displayName", `agent profile (${agentName})`);
   }
@@ -402,7 +434,7 @@ export function assembleAgentTaskRuntime(
     enableSkills: skillNames.length > 0,
     skillNames,
     skillDirectories,
-    tools: definition.agent === "pack"
+    tools: definition.agent.startsWith("pack")
       ? guardAgentToolLoops(authorizedTools, {
           ...(options.onToolLoopStop ? { onLoopStop: options.onToolLoopStop } : {}),
           ...(options.onToolFailure ? { onToolFailure: options.onToolFailure } : {}),

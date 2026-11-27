@@ -2,14 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   packBriefSchemaV1,
   packCreationTaskSchemaV1,
+  packCoveragePlanSchemaV1,
   packSaveAcknowledgementSchemaV1,
   type PackCreationTaskV1,
+  type PackCoveragePlanV1,
   type PackBriefV1,
   type PackSaveAcknowledgementV1,
   type PackSendReviewV1,
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
+  type PackComponentFidelityResultV1,
+  type PackPatternFidelityResultV1,
 } from "../shared/pack-creator.js";
+import { componentCoverageMessage, componentPackCoverage } from "../shared/pack-component-coverage.js";
 import {
   packFindingSchemaV1,
   packLimitsV1,
@@ -81,6 +86,11 @@ import {
   type PackPreviewHostOpenV1,
   type PackPreviewResourceV1,
 } from "./pack-preview-host.js";
+import {
+  componentCaptureLimits,
+  type ComponentScreenshotComparison,
+} from "./component-capture-tools.js";
+import { redactCandidateDesignFiles } from "./capture-redaction.js";
 
 export interface PackCreatorModel {
   isModelAvailable(modelId: string): boolean;
@@ -161,6 +171,15 @@ export interface PackCreatorServiceDependencies {
   sha256?: PackSha256V1;
 }
 
+export interface PackFidelityComparisonInputV1 {
+  evidenceId: string;
+  componentId: string;
+  profileId: string;
+  stateId: string;
+  previewPng: Uint8Array;
+  comparison: ComponentScreenshotComparison;
+}
+
 export class PackCreatorError extends Error {
   override name = "PackCreatorError";
   constructor(public readonly code: PackFindingV1["code"], message: string) {
@@ -199,6 +218,8 @@ interface ActiveValidation extends ActiveAcceptance {}
 interface ActivePreview {
   binding: PackPreviewBindingV1;
   component: PackComponentV1;
+  profileId: string;
+  stateId?: string;
   snapshot: PackSurfaceSnapshotV1;
   effectiveMode?: "sandboxed" | "split-sandboxed" | "non-sandboxed";
   preferenceRevision?: number;
@@ -255,6 +276,7 @@ function candidateSelection(
 function mimeForRole(role: PackCandidateOutputV1["files"][number]["role"]): PackFileV1["mime"] {
   if (role === "source") return "text/typescript";
   if (role === "style") return "text/css";
+  if (role === "design") return "text/plain";
   return "application/json";
 }
 
@@ -497,7 +519,25 @@ function addValidationReport(
     }
     const label = item.label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "result";
     const path = `checks/${check}/${sha256(item.bytes).slice(0, 16)}-${index}-${label}.${mimeExtension(item.mime)}`;
-    if (fileMap.has(path)) throw new PackCreatorError("schema-failure", "A Pack check returned a duplicate evidence path.");
+    const existingBytes = fileMap.get(path);
+    const existingRecord = inventory.find((file) => file.path === path);
+    if (existingBytes) {
+      if (existingRecord?.role !== "test-evidence" ||
+          existingRecord.mime !== item.mime ||
+          !Buffer.from(existingBytes).equals(Buffer.from(item.bytes))) {
+        throw new PackCreatorError("schema-failure", "A Pack check returned a conflicting evidence path.");
+      }
+      if (!evidence.some((entry) => entry.path === path)) {
+        evidence.push({
+          path,
+          role: existingRecord.role,
+          mime: existingRecord.mime as PackValidationArtifactV1["evidence"][number]["mime"],
+          byteCount: existingRecord.byteCount,
+          sha256: existingRecord.sha256,
+        });
+      }
+      continue;
+    }
     const bytes = new Uint8Array(item.bytes);
     const record = fileRecord(path, "test-evidence", item.mime, bytes, sha256);
     files.push({ path, bytes });
@@ -777,12 +817,27 @@ export class PackCreatorService {
       request: null,
       brief,
       plan: null,
+      coveragePlan: null,
       progress: [],
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: [],
       browser: null,
+      fidelity: [],
+      patternFidelity: [],
     });
+    return this.currentSnapshot();
+  }
+
+  updateCoveragePlan(planValue: PackCoveragePlanV1, binding: PackWorkspaceBindingV1): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before updating coverage.");
+    if (this.activeRequest || !same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed before the coverage update.");
+    }
+    const coveragePlan = packCoveragePlanSchemaV1.parse(planValue);
+    if (!same(coveragePlan, this.snapshot.coveragePlan)) {
+      this.setSnapshot({ ...this.snapshotAfterDraftRevision(), coveragePlan });
+    }
     return this.currentSnapshot();
   }
 
@@ -1035,8 +1090,9 @@ export class PackCreatorService {
         : component;
     });
     const linkedEvidenceIds = new Set(linkedComponents.flatMap((component) => component.evidenceIds));
-    output = {
+    output = validatePackCandidateOutput({
       ...output,
+      files: redactCandidateDesignFiles(output.files),
       components: linkedComponents,
       selectedEvidenceIds: [...new Set([...output.selectedEvidenceIds, ...linkedEvidenceIds])],
       findings: output.findings.filter((item) => item.code !== "required-evidence" ||
@@ -1044,7 +1100,10 @@ export class PackCreatorService {
           ? linkedComponents.some((component) => component.evidenceIds.length === 0)
           : !linkedComponents.some((component) =>
             component.componentId === item.componentId && component.evidenceIds.length > 0))),
-    };
+    }, {
+      evidenceIds: availableEvidence,
+      assetIds: availableAssets,
+    });
     if (output.findings.some((item) => item.severity === "error")) {
       throw new PackCreatorError("model-failure", "A candidate with blocking findings cannot be saved.");
     }
@@ -1070,6 +1129,8 @@ export class PackCreatorService {
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: output.findings,
+      fidelity: [],
+      patternFidelity: [],
     });
     return this.currentSnapshot();
   }
@@ -1124,6 +1185,8 @@ export class PackCreatorService {
         revision: this.snapshot.revision + 1,
         build: outcome.result,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+        fidelity: [],
+        patternFidelity: [],
         findings: outcome.result.status === "succeeded"
           ? priorFindings
           : [...priorFindings, finding("build-failure", outcome.result.reason)].slice(-packLimitsV1.diagnostics),
@@ -1133,6 +1196,26 @@ export class PackCreatorService {
       externalSignal?.removeEventListener("abort", cancelExternal);
       if (this.activeBuild === active) this.activeBuild = undefined;
     }
+  }
+
+  async buildForComponentAgent(
+    binding: PackWorkspaceBindingV1,
+    previewOnly: boolean,
+    signal?: AbortSignal,
+    onToolStatus?: PackChatToolWorkerStatusListenerV1,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    if (signal?.aborted || !same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Component Pack build stopped or the workspace changed.");
+    }
+    const coverage = componentPackCoverage(this.snapshot);
+    const gaps = previewOnly ? coverage.blockers : [...coverage.blockers, ...coverage.fidelityMissing];
+    if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
+    // The comparisons belong to this build. Recompiling would clear them.
+    if (this.snapshot.build?.status === "succeeded") return this.currentSnapshot();
+    if (!previewOnly) {
+      throw new PackCreatorError("build-failure", "Build the isolated preview and compare its fidelity before completing the Pack.");
+    }
+    return this.build(binding, signal, onToolStatus);
   }
 
   cancelBuild(): void {
@@ -1159,6 +1242,7 @@ export class PackCreatorService {
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack candidate changed before validation.");
     }
+
     const candidate = this.snapshot.candidate;
     const current = this.draftPackage;
     if (!candidate || !current) {
@@ -1323,11 +1407,416 @@ export class PackCreatorService {
       manifest.status = allPassing ? "executable-candidate" : "draft";
       manifest.blockedReasons = validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
       const draftPackage = finishDraftPackage(manifest, files, this.sha256);
-      this.publishDraftAndSnapshot(draftPackage, this.snapshotAfterDraftRevision());
+      this.publishDraftAndSnapshot(draftPackage, {
+        ...this.snapshotAfterDraftRevision(),
+        fidelity: [],
+        patternFidelity: [],
+      });
       return this.currentSnapshot();
     } finally {
       if (this.activeValidation === active) this.activeValidation = undefined;
     }
+  }
+
+  async recordFidelityComparison(
+    binding: PackWorkspaceBindingV1,
+    input: PackFidelityComparisonInputV1,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed before fidelity comparison.");
+    }
+    const current = this.draftPackage;
+    const candidate = this.snapshot.candidate;
+    if (!current || !candidate) {
+      throw new PackCreatorError("required-evidence", "Build a Pack candidate before fidelity comparison.");
+    }
+    const component = candidate.output.components.find((item) => item.componentId === input.componentId);
+    if (!component || !component.evidenceIds.includes(input.evidenceId)) {
+      throw new PackCreatorError("required-evidence", "The comparison evidence is not linked to this component.");
+    }
+    if (!candidate.output.compatibility.renderProfiles.some((profile) => profile.profileId === input.profileId)) {
+      throw new PackCreatorError("required-evidence", "The comparison profile is not declared by the Pack.");
+    }
+    if (!component.supportedStates.some((state) => state.stateId === input.stateId)) {
+      throw new PackCreatorError("required-evidence", "The comparison state is not declared by the component.");
+    }
+    const receipt = current.manifest.references.find((item) => item.evidenceId === input.evidenceId);
+    const capture = receipt?.provenance?.captureContext;
+    if (!receipt || receipt.representation !== "screenshot" ||
+        receipt.review !== "reviewed" || receipt.renderProfile?.profileId !== input.profileId ||
+        !capture || (capture.surfaceId !== input.componentId && !component.targets.includes(capture.surfaceId)) ||
+        (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
+        !current.files.some((file) => file.path === receipt.filePath)) {
+      throw new PackCreatorError("required-evidence", "Reviewed source evidence is missing for this fidelity case.");
+    }
+    if (!(input.previewPng instanceof Uint8Array) || !input.previewPng.byteLength ||
+        input.previewPng.byteLength > componentCaptureLimits.pngBytes) {
+      throw new PackCreatorError("required-evidence", "The isolated preview screenshot is invalid.");
+    }
+
+    const priorFidelity = current.manifest.validation.find((record) => record.check === "fidelity");
+    const priorEvidencePaths = priorFidelity?.evidencePaths.filter((filePath) =>
+      filePath !== "checks/fidelity.json") ?? [];
+    const files = current.files.filter((file) => file.path !== "checks/fidelity.json");
+    const manifest = structuredClone(current.manifest);
+    manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
+    manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
+    const comparisonResults = [
+      ...(this.snapshot.fidelity ?? []).filter((entry) =>
+        entry.componentId !== input.componentId ||
+        entry.profileId !== input.profileId ||
+        entry.stateId !== input.stateId),
+      {
+        status: input.comparison.status,
+        componentId: input.componentId,
+        profileId: input.profileId,
+        stateId: input.stateId,
+      },
+    ];
+    const declaredCases = candidate.output.components.flatMap((item) =>
+      candidate.output.compatibility.renderProfiles.flatMap((profile) =>
+        item.supportedStates.map((state) => ({
+          componentId: item.componentId,
+          profileId: profile.profileId,
+          stateId: state.stateId,
+        }))));
+    const recordedCaseKeys = new Set(comparisonResults.map((entry) =>
+      `${entry.componentId}\0${entry.profileId}\0${entry.stateId}`));
+    const missingCases = declaredCases.filter((entry) =>
+      !recordedCaseKeys.has(`${entry.componentId}\0${entry.profileId}\0${entry.stateId}`));
+    const patternsFile = candidate.output.files.find((file) => file.path === "design/patterns.json");
+    let missingPatternCases: Array<{ patternId: string; profileId: string; stateId: string; evidenceId: string }> = [];
+    const patternResults = this.snapshot.patternFidelity ?? [];
+    if (patternsFile) {
+      const patterns = JSON.parse(patternsFile.content) as {
+        patterns: Array<{
+          patternId: string;
+          evidence: Array<{ profileId: string; stateId: string; evidenceId: string }>;
+        }>;
+      };
+      const declared = patterns.patterns.flatMap((pattern) => pattern.evidence.map((example) => ({
+        patternId: pattern.patternId,
+        profileId: example.profileId,
+        stateId: example.stateId,
+        evidenceId: example.evidenceId,
+      })));
+      const recorded = new Set(patternResults.map((result) =>
+        `${result.patternId}\0${result.profileId}\0${result.stateId}\0${result.evidenceId}`));
+      missingPatternCases = declared.filter((item) =>
+        !recorded.has(`${item.patternId}\0${item.profileId}\0${item.stateId}\0${item.evidenceId}`));
+    }
+    const allResults = [...comparisonResults, ...patternResults];
+    const aggregateStatus = missingCases.length > 0 || missingPatternCases.length > 0 ||
+      allResults.some((entry) => entry.status === "evidence-missing")
+      ? "evidence-missing"
+      : allResults.some((entry) => entry.status === "differences-found")
+        ? "differences-found"
+        : "matched";
+    const status = aggregateStatus === "matched"
+      ? "passing"
+      : aggregateStatus === "differences-found" ? "failing" : "blocked";
+    const reason = status === "passing"
+      ? null
+      : input.comparison.gap ?? (status === "failing"
+        ? "The source and isolated preview differ beyond the 1% pixel limit."
+        : "The fidelity case is missing evidence.");
+    const evidence: PackAcceptanceCheckEvidenceV1[] = [
+      {
+        label: "preview",
+        mime: "image/png",
+        bytes: new Uint8Array(input.previewPng),
+      },
+      jsonEvidence("comparison", {
+        componentId: input.componentId,
+        evidenceId: input.evidenceId,
+        profileId: input.profileId,
+        stateId: input.stateId,
+        status: input.comparison.status,
+        threshold: input.comparison.threshold,
+        differingPixelRatio: input.comparison.differingPixelRatio,
+        differingPixels: input.comparison.differingPixels,
+        comparedPixels: input.comparison.comparedPixels,
+        maskedPixelRatio: input.comparison.maskedPixelRatio,
+        dimensionDelta: input.comparison.dimensionDelta,
+      }),
+    ];
+    if (input.comparison.overlayPng) {
+      evidence.push({
+        label: "difference-overlay",
+        mime: "image/png",
+        bytes: new Uint8Array(input.comparison.overlayPng),
+      });
+    }
+    const fidelityRecord = addValidationReport(manifest, files, "fidelity", {
+      status,
+      reason,
+      scope: "product-capture",
+      fidelityThreshold: componentCaptureLimits.differingPixelRatio,
+      effectiveMode: null,
+      evidence,
+      evidencePaths: [...new Set([receipt.filePath, ...priorEvidencePaths])],
+      details: {
+        componentId: input.componentId,
+        profileId: input.profileId,
+        stateId: input.stateId,
+        result: input.comparison.status,
+        profileIds: candidate!.output.compatibility.renderProfiles.map((profile) => profile.profileId),
+        differingPixelRatio: input.comparison.differingPixelRatio,
+        differingPixels: input.comparison.differingPixels,
+        comparedPixels: input.comparison.comparedPixels,
+        maskedPixelRatio: input.comparison.maskedPixelRatio,
+        dimensionDelta: input.comparison.dimensionDelta,
+        cases: comparisonResults,
+        missingCases,
+        missingPatternCases,
+      },
+    }, this.sha256);
+    manifest.validation = [...manifest.validation, fidelityRecord];
+    manifest.status = manifest.validation.every((record) => record.status === "passing")
+      ? "executable-candidate"
+      : "draft";
+    manifest.blockedReasons = manifest.validation
+      .filter((record) => record.status !== "passing")
+      .map((record) => record.reason!);
+    const draftPackage = finishDraftPackage(manifest, files, this.sha256);
+    const result: PackComponentFidelityResultV1 = {
+      componentId: input.componentId,
+      evidenceId: input.evidenceId,
+      profileId: input.profileId,
+      stateId: input.stateId,
+      status: input.comparison.status,
+      threshold: input.comparison.threshold,
+      differingPixelRatio: input.comparison.differingPixelRatio,
+      differingPixels: input.comparison.differingPixels,
+      comparedPixels: input.comparison.comparedPixels,
+      maskedPixelRatio: input.comparison.maskedPixelRatio,
+      dimensionDelta: input.comparison.dimensionDelta,
+      evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
+        path === receipt.filePath || !priorEvidencePaths.includes(path)),
+      reason: input.comparison.gap ?? (input.comparison.status === "differences-found"
+        ? "The source and isolated preview differ beyond the 1% pixel limit."
+        : null),
+      comparedAt: new Date().toISOString(),
+    };
+    const nextFidelity = [
+      ...(this.snapshot.fidelity ?? []).filter((entry) =>
+        entry.componentId !== input.componentId ||
+        entry.profileId !== input.profileId ||
+        entry.stateId !== input.stateId),
+      result,
+    ];
+    this.publishDraftAndSnapshot(draftPackage, {
+      ...this.snapshotAfterDraftRevision(),
+      fidelity: nextFidelity,
+    });
+    return this.currentSnapshot();
+  }
+
+  async recordPatternFidelityComparison(
+    binding: PackWorkspaceBindingV1,
+    input: {
+      evidenceId: string;
+      patternId: string;
+      profileId: string;
+      stateId: string;
+      status: "matched" | "differences-found" | "evidence-missing";
+      comparison: ComponentScreenshotComparison;
+      previewPng: Uint8Array;
+      structureDifferences: Array<{
+        field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step";
+        expected: string;
+        actual: string;
+      }>;
+    },
+  ): Promise<PackWorkspaceSnapshotV1> {
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed before pattern comparison.");
+    }
+    const candidate = this.snapshot.candidate;
+    const file = candidate?.output.files.find((item) => item.path === "design/patterns.json");
+    if (!file || !this.draftPackage) {
+      throw new PackCreatorError("required-evidence", "Save design/patterns.json before pattern comparison.");
+    }
+    const record = JSON.parse(file.content) as {
+      patterns: Array<{
+        patternId: string;
+        evidence: Array<{ evidenceId: string; profileId: string; stateId: string }>;
+      }>;
+    };
+    const pattern = record.patterns.find((item) => item.patternId === input.patternId);
+    if (!pattern?.evidence.some((item) =>
+      item.evidenceId === input.evidenceId && item.profileId === input.profileId &&
+      item.stateId === input.stateId)) {
+      throw new PackCreatorError("required-evidence", "The pattern comparison case is not declared.");
+    }
+    if (input.comparison.threshold !== componentCaptureLimits.differingPixelRatio) {
+      throw new PackCreatorError("fidelity-unverified", "Pattern comparison must use the 1% pixel limit.");
+    }
+    const derivedStatus = input.comparison.status === "evidence-missing"
+      ? "evidence-missing"
+      : input.comparison.status === "differences-found" || input.structureDifferences.length
+        ? "differences-found" : "matched";
+    if (input.status !== derivedStatus) {
+      throw new PackCreatorError("fidelity-unverified", "The pattern pixel and structure results are inconsistent.");
+    }
+    if (!(input.previewPng instanceof Uint8Array) || !input.previewPng.byteLength ||
+        input.previewPng.byteLength > componentCaptureLimits.pngBytes) {
+      throw new PackCreatorError("required-evidence", "The isolated page-pattern screenshot is invalid.");
+    }
+    const receipt = this.draftPackage.manifest.references.find((item) =>
+      item.evidenceId === input.evidenceId);
+    const capturedState = receipt?.provenance?.captureContext?.stateId;
+    if (!receipt || receipt.review !== "reviewed" || receipt.representation !== "screenshot" ||
+      receipt.renderProfile?.profileId !== input.profileId ||
+      (capturedState !== undefined && capturedState !== input.stateId) ||
+      !this.draftPackage.files.some((file) => file.path === receipt.filePath)) {
+      throw new PackCreatorError("required-evidence", "The page-pattern source screenshot is missing.");
+    }
+    const priorFidelity = this.draftPackage.manifest.validation.find((record) =>
+      record.check === "fidelity");
+    const priorEvidencePaths = priorFidelity?.evidencePaths.filter((path) =>
+      path !== "checks/fidelity.json") ?? [];
+    const manifest = structuredClone(this.draftPackage.manifest);
+    const files = this.draftPackage.files.filter((file) => file.path !== "checks/fidelity.json");
+    manifest.files = manifest.files.filter((file) => file.path !== "checks/fidelity.json");
+    manifest.validation = manifest.validation.filter((record) => record.check !== "fidelity");
+    const evidence: PackAcceptanceCheckEvidenceV1[] = [{
+      label: "pattern-preview",
+      mime: "image/png",
+      bytes: new Uint8Array(input.previewPng),
+    }, jsonEvidence("pattern-comparison", {
+      patternId: input.patternId,
+      evidenceId: input.evidenceId,
+      profileId: input.profileId,
+      stateId: input.stateId,
+      status: input.status,
+      differingPixelRatio: input.comparison.differingPixelRatio,
+      structureDifferences: input.structureDifferences,
+    })];
+    if (input.comparison.overlayPng) {
+      evidence.push({
+        label: "pattern-difference-overlay",
+        mime: "image/png",
+        bytes: new Uint8Array(input.comparison.overlayPng),
+      });
+    }
+    const patternResults = [
+      ...(this.snapshot.patternFidelity ?? []).filter((item) =>
+        item.patternId !== input.patternId || item.profileId !== input.profileId ||
+        item.stateId !== input.stateId || item.evidenceId !== input.evidenceId),
+      {
+        patternId: input.patternId,
+        profileId: input.profileId,
+        stateId: input.stateId,
+        evidenceId: input.evidenceId,
+        status: input.status,
+      },
+    ];
+    const declaredPatternCases = record.patterns.flatMap((item) =>
+      item.evidence.map((example) => ({
+        patternId: item.patternId,
+        profileId: example.profileId,
+        stateId: example.stateId,
+        evidenceId: example.evidenceId,
+      })));
+    const recordedPatternKeys = new Set(patternResults.map((item) =>
+      `${item.patternId}\0${item.profileId}\0${item.stateId}\0${item.evidenceId}`));
+    const missingPatternCases = declaredPatternCases.filter((item) =>
+      !recordedPatternKeys.has(`${item.patternId}\0${item.profileId}\0${item.stateId}\0${item.evidenceId}`));
+    const componentCases = candidate!.output.components.flatMap((component) =>
+      candidate!.output.compatibility.renderProfiles.flatMap((profile) =>
+        component.supportedStates.map((state) =>
+          `${component.componentId}\0${profile.profileId}\0${state.stateId}`)));
+    const recordedComponentCases = new Set((this.snapshot.fidelity ?? []).map((result) =>
+      `${result.componentId}\0${result.profileId}\0${result.stateId}`));
+    const missingComponentCases = componentCases.filter((key) => !recordedComponentCases.has(key));
+    const allResults = [...patternResults, ...(this.snapshot.fidelity ?? [])];
+    const aggregateStatus = missingPatternCases.length > 0 || missingComponentCases.length > 0 ||
+      allResults.some((item) => item.status === "evidence-missing")
+      ? "evidence-missing"
+      : allResults.some((item) => item.status === "differences-found")
+        ? "differences-found" : "matched";
+    const status = aggregateStatus === "matched" ? "passing"
+      : aggregateStatus === "differences-found" ? "failing" : "blocked";
+    const fidelityRecord = addValidationReport(manifest, files, "fidelity", {
+      status,
+      reason: status === "passing" ? null : input.comparison.gap ??
+        (status === "failing"
+          ? "The page or form pattern differs in pixels or structure."
+          : "The page-pattern fidelity case is missing evidence."),
+      scope: "product-capture",
+      fidelityThreshold: componentCaptureLimits.differingPixelRatio,
+      effectiveMode: null,
+      evidence,
+      evidencePaths: [...new Set([receipt.filePath, ...priorEvidencePaths])],
+      details: {
+        patternId: input.patternId,
+        profileId: input.profileId,
+        stateId: input.stateId,
+        result: input.status,
+        differingPixelRatio: input.comparison.differingPixelRatio,
+        structureDifferences: input.structureDifferences,
+        profileIds: candidate!.output.compatibility.renderProfiles.map((profile) => profile.profileId),
+        cases: patternResults,
+        missingCases: missingPatternCases,
+        missingComponentCases,
+      },
+    }, this.sha256);
+    manifest.validation = [...manifest.validation, fidelityRecord];
+    manifest.status = manifest.validation.every((record) => record.status === "passing")
+      ? "executable-candidate" : "draft";
+    manifest.blockedReasons = manifest.validation.filter((record) =>
+      record.status !== "passing").map((record) => record.reason!);
+    const draftPackage = finishDraftPackage(manifest, files, this.sha256);
+    const result: PackPatternFidelityResultV1 = {
+      patternId: input.patternId,
+      evidenceId: input.evidenceId,
+      profileId: input.profileId,
+      stateId: input.stateId,
+      status: input.status,
+      threshold: componentCaptureLimits.differingPixelRatio,
+      differingPixelRatio: input.comparison.differingPixelRatio,
+      structureDifferences: input.structureDifferences,
+      evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
+        path === receipt.filePath || !priorEvidencePaths.includes(path)),
+      reason: input.comparison.gap ?? (input.status === "differences-found"
+        ? (input.structureDifferences.length
+          ? "The page or form structure differs from the captured pattern."
+          : "The source and isolated preview differ beyond the 1% pixel limit.")
+        : null),
+      comparedAt: new Date().toISOString(),
+    };
+    this.publishDraftAndSnapshot(draftPackage, {
+      ...this.snapshotAfterDraftRevision(),
+      patternFidelity: [
+        ...(this.snapshot.patternFidelity ?? []).filter((item) =>
+          item.patternId !== input.patternId || item.profileId !== input.profileId ||
+          item.stateId !== input.stateId || item.evidenceId !== input.evidenceId),
+        result,
+      ],
+    });
+    return this.currentSnapshot();
+  }
+
+  currentPreviewBinding(componentId: string, profileId: string, stateId?: string): PackPreviewBindingV1 | null {
+    const active = this.activePreview;
+    if (!active || this.snapshot.preview.status !== "ready" ||
+        active.component.componentId !== componentId || active.profileId !== profileId ||
+        (stateId !== undefined && active.stateId !== stateId)) {
+      return null;
+    }
+
+    return structuredClone(active.binding);
+  }
+
+  readDraftArtifact(filePath: string): { mimeType: string; bytes: Uint8Array } {
+    const file = this.draftPackage?.manifest.files.find((item) =>
+      item.path === filePath && item.role === "test-evidence");
+    const bytes = this.draftPackage?.files.find((item) => item.path === filePath)?.bytes;
+    if (!file || !bytes || !["image/png", "image/jpeg", "image/webp"].includes(file.mime)) {
+      throw new PackCreatorError("required-evidence", "The saved Pack preview artifact is not available.");
+    }
+    return { mimeType: file.mime, bytes: new Uint8Array(bytes) };
   }
 
   libraryAcceptanceData(binding: PackWorkspaceBindingV1): PackLibraryAcceptancePreviewV1 {
@@ -1336,6 +1825,12 @@ export class PackCreatorService {
     }
     const candidate = this.snapshot.candidate;
     const blockers: string[] = [];
+    if (this.snapshot.coveragePlan) {
+      const coverage = componentPackCoverage(this.snapshot);
+      if (coverage.blockers.length || coverage.fidelityMissing.length) {
+        blockers.push("Complete the Component Pack coverage checklist before library acceptance.");
+      }
+    }
     let packageContentHash: string | null = null;
     if (!candidate || !this.draftPackage) {
       blockers.push("A materialized Pack candidate is required.");
@@ -1393,6 +1888,11 @@ export class PackCreatorService {
     const draftPackage = this.draftPackage;
     if (!candidate || !draftPackage) {
       throw new PackCreatorError("required-evidence", "A materialized Pack candidate is required before acceptance.");
+    }
+    if (this.snapshot.coveragePlan) {
+      const coverage = componentPackCoverage(this.snapshot);
+      const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+      if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
     }
     if (!this.dependencies.library) {
       throw new PackCreatorError("persistence-failure", "The local Pack library is not available in this app build.");
@@ -1458,6 +1958,7 @@ export class PackCreatorService {
     binding: PackWorkspaceBindingV1,
     componentId: string,
     profileId: string,
+    stateId?: string,
   ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before opening preview.");
     if (!same(binding, this.currentBinding())) {
@@ -1488,9 +1989,10 @@ export class PackCreatorService {
         componentId,
       );
     }
-    const requestId = this.snapshot.request?.requestId;
-    if (!requestId) {
-      throw new PackCreatorError("stale-identity", "The Pack request changed before preview.");
+    const requestId = this.snapshot.request?.requestId ?? candidate.candidateId;
+    const state = stateId === undefined ? undefined : component.supportedStates.find((item) => item.stateId === stateId);
+    if (stateId !== undefined && !state) {
+      throw new PackCreatorError("schema-failure", "The selected component does not support the requested preview state.");
     }
     const revision = this.snapshot.revision + 1;
     const previewBinding = packPreviewBindingSchemaV1.parse({
@@ -1515,7 +2017,7 @@ export class PackCreatorService {
 
     let input: PackPreviewHostOpenV1;
     try {
-      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage);
+      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage, state);
     } catch (error) {
       const code: PackFindingV1["code"] = error instanceof PackCreatorError
         ? error.code
@@ -1538,6 +2040,8 @@ export class PackCreatorService {
     const active: ActivePreview = {
       binding: previewBinding,
       component,
+      profileId: profile.profileId,
+      ...(stateId !== undefined ? { stateId } : {}),
       snapshot: input.snapshot,
     };
     this.activePreview = active;
@@ -1613,7 +2117,7 @@ export class PackCreatorService {
       (preview.status === "initializing" || preview.status === "ready") &&
       same(preview.binding, binding) &&
       this.snapshot.workspaceId === binding.workspaceId &&
-      this.snapshot.request?.requestId === binding.requestId &&
+      (this.snapshot.request?.requestId ?? candidate.candidateId) === binding.requestId &&
       candidate?.candidateId === binding.candidateId &&
       candidate.revision === binding.candidateRevision &&
       candidate.contentHash === binding.candidateHash &&
@@ -1671,6 +2175,9 @@ export class PackCreatorService {
           kind: "render",
           snapshot: active.snapshot,
         });
+        if (this.snapshot.fidelity?.length || this.snapshot.patternFidelity?.length) {
+          this.setSnapshot({ ...this.snapshot, fidelity: [], patternFidelity: [] });
+        }
       } catch {
         active.handle?.send({
           schemaVersion: 1,
@@ -1762,6 +2269,7 @@ export class PackCreatorService {
     profile: PackCandidateOutputV1["compatibility"]["renderProfiles"][number],
     build: Extract<PackWorkspaceSnapshotV1["build"], { status: "succeeded" }>,
     draftPackage: PackDraftPackageV1,
+    state?: PackComponentV1["supportedStates"][number],
   ): PackPreviewHostOpenV1 {
     const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
     const inspected = validatePackPackageBytes(
@@ -1837,7 +2345,7 @@ export class PackCreatorService {
       schemaVersion: 1,
       componentId: component.componentId,
       fixture: component.testFixtures[0]?.values ?? {},
-      state: component.initialState,
+      state: state ? state.values : component.initialState,
       assets: surfaceAssets,
     });
     validatePackPreviewCommand({
@@ -1979,7 +2487,12 @@ export class PackCreatorService {
         active.controller.signal,
       );
       if (!this.isCurrent(active)) return;
-      const output = validatePackCandidateOutput(raw, candidateSelection(active.review, this.snapshot.selectedEvidence));
+      const selection = candidateSelection(active.review, this.snapshot.selectedEvidence);
+      const parsedOutput = validatePackCandidateOutput(raw, selection);
+      const output = validatePackCandidateOutput({
+        ...parsedOutput,
+        files: redactCandidateDesignFiles(parsedOutput.files),
+      }, selection);
       if (output.findings.some((item) => item.severity === "error")) {
         throw new PackCreatorError("model-failure", "The model returned a candidate with blocking findings.");
       }

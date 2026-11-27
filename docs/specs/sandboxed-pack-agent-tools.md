@@ -9,8 +9,8 @@ system context. This specification builds on [Product Packs](product-packs.md),
 [Scoped permissions](scoped-permissions.md), and the
 [Live capture browser](live-capture-browser.md).
 
-**ADR 0024 amendment:** Proposed. **Acceptance:** Planned. See
-[ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
+**Site approval scope:** Accepted on 2026-11-26. **Acceptance:** Planned. See
+the [ADR 0024 amendment](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md#amendment-site-approval-by-registrable-domain)
 and the [architecture overview](../architecture/overview.md#9-architecture-decisions).
 
 **Prototype Pack flow amendment:** Proposed. **Acceptance:** Planned.
@@ -63,8 +63,12 @@ adapters and the host's WebView2 control for Windows SSO.
 
 - **One approval per site per Pack.** Before opening an undecided external
   site for the agent, Main shows the normalized source address in a Pack Chat
-  card with **Allow for this Pack** and **Do not allow**. Use the entry origin
-  (scheme, host, and port) as the site key. Main resolves the stored card
+  card with **Allow for this Pack** and **Do not allow**. Use the
+  registrable domain (eTLD+1, the public suffix plus one label) as the
+  site key. Approval of `portal.azure.com` covers `ms.portal.azure.com`.
+  Use the private entries in the Public Suffix List to keep tenants on
+  shared hosting suffixes such as `github.io` and `azurewebsites.net`
+  separate. Main resolves the stored card
   under the [Pack Chat card contract](./chat-and-agent-ui.md#pack-choice-and-approval-cards-proposed).
   Plain chat text and page content are not approval. Denial stops work on
   that site and leaves the draft intact. A later author request to allow
@@ -72,15 +76,11 @@ adapters and the host's WebView2 control for Windows SSO.
 - **Navigation.** The saved approval covers opening the site and discovering
   icons or components. Native browser open applies the Pack redirect rules
   at each step of navigation, before handing over an active agent target.
-  Match the exact host or a domain's apex and its `www.` host. Exclude
-  public suffixes and multi-tenant hosting suffixes such as `github.io` and
-  `azurewebsites.net` from same-site matching. Block protocol downgrades
-  and redirects from public hosts to loopback or private IP
-  addresses. An independent site needs its own approval. Main requires
-  explicit author approval of the destination origin before saving a
-  cross-site destination as an approved Pack site. Apply the browser
-  allowlist, sharing, control, redaction, and protected-action checks in
-  PACK-35.
+  A redirect within the same registrable domain uses the saved decision.
+  A different registrable domain needs its own card. Block protocol
+  downgrades and redirects from public hosts to loopback or private IP
+  addresses. Apply the browser allowlist, sharing, control, redaction, and
+  protected-action checks in PACK-35.
 - **Asset bytes.** Main binds each subresource or content delivery network
   (CDN) grant to the approved Pack source that referenced the asset.
   `fetchPermittedIconBytes` enforces that binding for both `acquireIconAssets`
@@ -196,7 +196,9 @@ open deadline passes. The error then tells the agent not to call
 
 ### Mode-aware tool guidance
 
-**ADR 0024 amendment:** Proposed. **Acceptance:** Planned.
+**Workflow guidance:** Proposed under
+[ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md).
+**Acceptance:** Planned.
 
 Main tells the agent which Pack Chat mode owns the request. Tool descriptions,
 discovery results, and the `pack-icon-target` skill use the same rules:
@@ -276,9 +278,14 @@ render profile. When omitted, the tool uses the first reference in the
 brief's `sourceIds` and the first declared render profile. A missing
 reference, render profile, or shared Pack browser produces a tool failure.
 Capture follows the current owner, site approval, browser, and surface
-bindings. Live-browsed component tasks enter the workspace before capture
-and continue to component authoring and build. When browsing is disabled,
-keep browser evidence empty.
+bindings. The tool captures the shared Pack page; no other path captures it.
+The capture matches the saved reference when the path matches and the
+origin is the same or is on another host in the same registrable domain
+approved for the Pack. Apply the same navigation checks. Fragment and
+query changes are routes of the same reference. The capture provenance
+records the full page address. Live-browsed component tasks enter the
+workspace before capture and continue to component authoring and build.
+When browsing is disabled, keep browser evidence empty.
 
 The host returns `evidenceId` and `captureId`. It records the screenshot,
 byte hash, and capture provenance, selects that evidence, and
@@ -288,6 +295,35 @@ matching `required-evidence` blocker for build and local preview. Follow
 for capture privacy and model disclosure.
 Use public or controlled surfaces. When a real Azure tenant prompts for
 sign-in, the agent stops and offers a public or controlled reference.
+
+### Frames in capture reads
+
+`browser_component_snapshot`, `browser_component_styles`,
+`browser_component_fonts`, `browser_component_state`, and
+`browser_component_breakpoints` read inside frames. The top page must have
+Pack site approval. Read an embedded frame when every ancestor frame is
+readable and the frame meets one of these rules:
+
+- The frame's registrable domain is approved for the Pack.
+- The frame's exact host is a byte host that the approved top page loaded a
+  file from under [ADR 0028 Option A](../architecture/decisions/0028-linked-file-icon-sources-and-byte-host-recording.md#options-considered).
+
+Do not read private or loopback hosts, denied sites, or other frames.
+Reading a frame grants neither site approval nor trust in hosts used by that
+frame.
+Layout mode adds a bounded summary of each visible readable frame inside the
+selected region, with its frame id, and counts the skipped frames. The other
+tools take an optional `frame` id. Without one, a selector that does not
+match the top page must match in exactly one readable frame. All `bounds`
+use top-page coordinates.
+
+Each capture result stays under 18,000 bytes of valid JSON, because the agent
+runtime moves larger tool results to a file that the agent cannot read. When a
+result is larger, the host drops style values that equal the CSS initial value,
+points items that share a style set to the first one (`stylesSameAsIndex`),
+drops style values of later items (`propertiesOmitted`), and then drops later
+items. The result reports `truncated` and the counts. Read a narrower selector
+or one frame to get the omitted detail.
 
 ### Icon grid readiness and replay
 
@@ -819,7 +855,8 @@ Windows tests cover OS enforcement.
 | Only validated output reaches the Pack store. | Accept a valid package after process-tree exit. Reject invalid, oversized, out-of-area, linked, failed, canceled, and stale output. Verify the store is unchanged on rejection and the host does not execute output. | Planned |
 | Per-call cleanup stops the whole process tree and removes the scratch directory. | Complete and cancel calls with test child processes. Verify all processes stop before deletion. Simulate termination and deletion failures; check that cleanup can retry without import or reuse. | Planned |
 | One Pack Chat decision gates each site and preserves SSO. | Approve a controlled site once. Exercise workspace handoff, restart, and reopen. Keep SSO available. Require a new decision for an independent site or a different Pack. Block access before approval and after denial or revocation; reject plain text and forged card clicks. | Planned |
-| Native browser open applies redirect rules before exposing the agent target. | Use controlled origins for exact-host and apex/`www.` redirects, shared hosting suffixes, protocol downgrades, and public-to-loopback or private redirects. Expect approved same-site navigation to continue and unsafe redirects to stop. Require an explicit decision before saving a cross-site destination as approved. | Planned |
+| Native browser open applies redirect rules before exposing the agent target. | Use controlled origins for same-registrable-domain redirects to another host, shared hosting suffixes, protocol downgrades, and public-to-loopback or private redirects. Expect approved same-site navigation to continue and unsafe redirects to stop. Require an explicit decision before saving a cross-site destination as approved. | Planned |
+| Capture reads only approved frames and exact byte hosts. | Read a frame on an approved domain and a frame on a host the approved top page loaded a file from. Reject an unapproved sibling of the byte host, a host used only by an embedded frame, and an otherwise readable frame beneath a blocked ancestor. Verify that a byte-host grant cannot open a new site. | Planned |
 | PACK-46 rejects screenshots of unapproved settled pages. | In a controlled browser, start from an approved page and settle on an unapproved destination. Call `browser_screenshot`. Expect a tool error and no image in the model request. | Planned |
 | Asset grants authorize byte fetches for the referring source. | Fetch a page-referenced CDN asset through named and inventory acquisition. Reject the grant for a different source, for opening the CDN host as a website, and for redirects to blocked network destinations. | Planned |
 | Discovery and acquisition wait for the intended grid. | In `test/browser-agent-control.test.ts`, switch a controlled page across delayed categories and same-URL pages with equal tile counts, immediate control activation, and a grid that updates in stages after 100 ms. Include an already active category and a new grid with identical icons. Compare exact discovered and acquired identities. Assert bounded retry without skipping a page, partial coverage on a stuck grid, and cancellation or origin change before extraction. | Planned |

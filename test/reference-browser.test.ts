@@ -1170,6 +1170,11 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   await assert.rejects(h.controller.captureLocal(h.window, opened.browserId),
     /Pack browser screenshots are not available/);
   assert.equal(h.host.nativeCalls.includes("captureLocal"), false);
+  (h.host as unknown as { uri: string }).uri = "https://author.example.test/#view/home";
+  const evidence = await h.controller.capturePackEvidence(h.window, opened.browserId);
+  assert.deepEqual(evidence.origin, { kind: "public-web", url: "https://author.example.test/#view/home" });
+  assert.equal(evidence.supplyState, "unreviewed");
+  assert.equal(evidence.maySend, false);
   assert.equal(opened.controlState, "manual");
   assert.deepEqual(h.controller.ownedControlTarget(h.window), {
     browserId: opened.browserId,
@@ -4763,6 +4768,27 @@ test("browser layout passes display zoom to the native host", async () => {
   assert.deepEqual(host.bounds, { x: 15, y: 30, width: 110, height: 69 });
   const capture = Buffer.from((await controller.captureLocal(window, browserId)).png);
   assert.deepEqual([capture.readUInt32BE(16), capture.readUInt32BE(20)], [110, 69]);
+  await controller.close(window, browserId);
+});
+
+test("hiding the browser for a tab switch keeps the session when focus release reports false", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  assert.equal(host.visible, true);
+  host.releaseFocus = () => false;
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0
+  });
+  assert.equal(host.closed, false);
+  assert.equal(host.visible, false);
+  assert.equal(host.manualInputEnabled, false);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 3, overlayEpoch: 0
+  });
+  assert.equal(host.visible, true);
   await controller.close(window, browserId);
 });
 

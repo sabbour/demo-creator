@@ -100,6 +100,8 @@ const api: DesktopApi = {
   stopPackCreationTask: (binding, taskId) =>
     ipcRenderer.invoke(packChannels.stopCreationTask, binding, taskId),
   listPackEvidence: () => ipcRenderer.invoke(packChannels.listEvidence),
+  readPackEvidence: (evidenceId) => ipcRenderer.invoke(packChannels.readEvidence, evidenceId),
+  readPackArtifact: (filePath) => ipcRenderer.invoke(packChannels.readArtifact, filePath),
   selectPackEvidence: (binding, ids) => ipcRenderer.invoke(packChannels.selectEvidence, binding, ids),
   capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
   discardPackBrowserCapture: (request) => ipcRenderer.invoke(packChannels.discardBrowserCapture, request),

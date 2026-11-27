@@ -235,6 +235,11 @@ await cp("src/renderer/agent-cursor-overlay.html", "dist/renderer/agent-cursor-o
 await cp("src/renderer/agent-cursor-overlay.css", "dist/renderer/agent-cursor-overlay.css");
 await cp("src/renderer/styles.css", "dist/renderer/styles.css");
 await cp("src/renderer/pack-creator.css", "dist/renderer/pack-creator.css");
+await mkdir(resolve(output, "renderer", "component-pack-editor"), { recursive: true });
+await cp(
+  "src/renderer/component-pack-editor/component-pack-editor.css",
+  "dist/renderer/component-pack-editor/component-pack-editor.css",
+);
 await cp("src/renderer/icon-licenses.txt", "dist/renderer/icon-licenses.txt");
 await cp("THIRD_PARTY_NOTICES.md", "dist/THIRD_PARTY_NOTICES.md");
 

@@ -131,6 +131,7 @@ function hash(bytes: Uint8Array): string {
 function candidateMime(role: PackFileV1["role"]): PackFileV1["mime"] {
   if (role === "source") return "text/typescript";
   if (role === "style") return "text/css";
+  if (role === "design") return "text/plain";
   return "application/json";
 }
 
@@ -802,6 +803,58 @@ export class PackStore {
           receipt.evidenceId === asset.evidenceId && receipt.assetId === assetId &&
           receipt.filePath === asset.filePath))) {
         throw new Error("A Pack asset is not backed by its selected receipt.");
+      }
+    }
+    const fidelityRecord = manifest.validation.find((record) => record.check === "fidelity");
+    for (const result of snapshot.fidelity ?? []) {
+      const component = candidate.output.components.find((item) =>
+        item.componentId === result.componentId);
+      if (!component || !component.evidenceIds.includes(result.evidenceId) ||
+          !candidate.output.compatibility.renderProfiles.some((profile) =>
+            profile.profileId === result.profileId) ||
+          !component.supportedStates.some((state) => state.stateId === result.stateId) ||
+          result.threshold !== 0.01 ||
+          !fidelityRecord ||
+          result.evidencePaths.some((filePath) => !listed.has(filePath))) {
+        throw new Error("The Pack fidelity result does not match its current candidate and package.");
+      }
+      if (result.status === "matched" &&
+          (result.differingPixelRatio === null || result.differingPixelRatio > result.threshold)) {
+        throw new Error("A Pack fidelity result exceeds its Matched threshold.");
+      }
+      if (result.status === "differences-found" &&
+          (result.differingPixelRatio === null || result.differingPixelRatio <= result.threshold)) {
+        throw new Error("A Pack fidelity result does not contain a measured difference.");
+      }
+    }
+    for (const result of snapshot.patternFidelity ?? []) {
+      const patternsFile = candidate.output.files.find((file) =>
+        file.path === "design/patterns.json");
+      if (!patternsFile || result.threshold !== 0.01 ||
+          result.evidencePaths.some((filePath) => !listed.has(filePath))) {
+        throw new Error("The Pack pattern fidelity result is not linked to its design record.");
+      }
+      const patterns = JSON.parse(patternsFile.content) as {
+        patterns: Array<{
+          patternId: string;
+          evidence: Array<{ evidenceId: string; profileId: string; stateId: string }>;
+        }>;
+      };
+      const pattern = patterns.patterns.find((item) => item.patternId === result.patternId);
+      if (!pattern?.evidence.some((item) =>
+        item.evidenceId === result.evidenceId &&
+        item.profileId === result.profileId &&
+        item.stateId === result.stateId)) {
+        throw new Error("The Pack pattern fidelity case is not declared by design/patterns.json.");
+      }
+      if (result.status === "matched" && (result.structureDifferences.length > 0 ||
+          result.differingPixelRatio === null || result.differingPixelRatio > result.threshold)) {
+        throw new Error("A Pack pattern fidelity result exceeds the Matched limits.");
+      }
+      if (result.status === "differences-found" &&
+          result.differingPixelRatio !== null && result.differingPixelRatio <= result.threshold &&
+          result.structureDifferences.length === 0) {
+        throw new Error("A Pack pattern fidelity result does not contain a measured difference.");
       }
     }
     const sourceHash = hash(new TextEncoder().encode(JSON.stringify(manifest.components.map((component) => [

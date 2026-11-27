@@ -1,0 +1,909 @@
+import type { PackWorkspaceSnapshotV1 } from "../../shared/pack-creator.js";
+import { packDesignCategories } from "../../shared/pack-component-coverage.js";
+import { fluentIcon, type FluentIconName } from "../fluent.js";
+import {
+  componentCategory,
+  componentPackEditorModel,
+  componentPackStateLabels,
+  componentResultStatus,
+  createComponentPackEditorState,
+  fullComponentStates,
+  pageTypeLabel,
+  patternResultStatus,
+  resultLabel,
+  type ComponentPackEditorModel,
+  type ComponentPackEditorState,
+  type ComponentPackEditorView,
+} from "./model.js";
+
+export interface ComponentPackEditorOptions {
+  state?: ComponentPackEditorState;
+  onDraftChat(text: string): void;
+  onOpenReferences(): void;
+  onOpenBrowser(): void;
+  onPreview(componentId: string, profileId: string, stateId: string): Promise<void>;
+  onRetryPreview(): Promise<void>;
+  onClosePreview?(): Promise<void>;
+  loadEvidence(evidenceId: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
+  loadArtifact?(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
+  mountIsolatedPreview?(target: HTMLElement, item: {
+    kind: "component" | "pattern";
+    componentId?: string;
+    patternId?: string;
+    stateId: string;
+    profileId: string;
+  }): void;
+}
+export interface ComponentPackEditorHandle {
+  state: ComponentPackEditorState;
+  previewTarget: HTMLElement | null;
+}
+
+const viewLabels: Array<[ComponentPackEditorView, string, string]> = [
+  ["overview", "Overview", "folder"],
+  ["design", "Design", "edit"],
+  ["components", "Components", "settings"],
+  ["patterns", "Pages and forms", "document"],
+  ["coverage", "Coverage", "check"],
+];
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className = "",
+  text = "",
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function button(
+  label: string,
+  action: () => void,
+  className = "component-pack-button",
+  iconName?: string,
+): HTMLButtonElement {
+  const control = element("button", className, label);
+  control.type = "button";
+  if (iconName) control.prepend(fluentIcon(iconName as FluentIconName, "component-pack-icon"));
+  control.addEventListener("click", action);
+  return control;
+}
+
+function badge(label: string, tone: "positive" | "warning" | "danger" | "neutral" = "neutral"): HTMLElement {
+  return element("span", `component-pack-badge ${tone}`, label);
+}
+
+function statusBadge(status: ReturnType<typeof componentResultStatus>): HTMLElement {
+  return badge(
+    resultLabel(status),
+    status === "matched" ? "positive" : status === "differences-found" ? "danger" : "warning",
+  );
+}
+
+function selectControl(
+  label: string,
+  value: string,
+  entries: Array<[string, string]>,
+  onChange: (value: string) => void,
+): HTMLLabelElement {
+  const labelNode = element("label", "component-pack-select");
+  labelNode.append(element("span", "visually-hidden", label));
+  const select = element("select");
+  select.setAttribute("aria-label", label);
+  for (const [entryValue, entryLabel] of entries) {
+    const option = element("option", "", entryLabel);
+    option.value = entryValue;
+    option.selected = entryValue === value;
+    select.append(option);
+  }
+  select.addEventListener("change", () => onChange(select.value));
+  labelNode.append(select);
+  return labelNode;
+}
+
+function loadImage(
+  frame: HTMLElement,
+  load: () => Promise<{ mimeType: string; bytes: Uint8Array }>,
+  alt: string,
+): void {
+  frame.replaceChildren(element("span", "component-pack-loading", "Loading preview…"));
+  queueMicrotask(() => {
+    void load().then((result) => {
+      let binary = "";
+      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
+      }
+      const image = element("img", "component-pack-state-image");
+      image.alt = alt;
+      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      frame.replaceChildren(image);
+    }).catch(() => {
+      frame.replaceChildren(element("span", "component-pack-state-missing",
+        "Not captured · Select to recapture"));
+    });
+  });
+}
+
+function evidenceImage(
+  evidenceId: string | undefined,
+  model: ComponentPackEditorModel,
+  options: ComponentPackEditorOptions,
+  alt: string,
+): HTMLElement {
+  const receipt = evidenceId ? model.evidenceById.get(evidenceId) : undefined;
+  const frame = element("div", "component-pack-evidence-frame");
+  if (!receipt || receipt.representation !== "screenshot") {
+    frame.append(
+      element("strong", "", "Evidence missing"),
+      element("p", "component-pack-muted", "No reviewed capture is saved for this case."),
+    );
+    return frame;
+  }
+
+  const image = element("img", "component-pack-evidence-image");
+  image.alt = alt;
+  image.loading = "lazy";
+  const load = async () => {
+    if (image.dataset.loading) return;
+    image.dataset.loading = "true";
+    try {
+      const result = await options.loadEvidence(evidenceId!);
+      let binary = "";
+      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
+      }
+      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      frame.replaceChildren(image);
+    } catch {
+      frame.replaceChildren(
+        element("strong", "", "Evidence unavailable"),
+        button("Retry image", () => {
+          image.dataset.loading = "";
+          void load();
+        }, "component-pack-link"),
+      );
+    }
+  };
+  frame.append(element("span", "component-pack-loading", "Loading reviewed capture…"));
+  if ("IntersectionObserver" in window) {
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      void load();
+    });
+    observer.observe(frame);
+  } else {
+    queueMicrotask(() => { void load(); });
+  }
+  return frame;
+}
+
+function recaptureText(item: string, state: string, profile: string): string {
+  return `Recapture ${item} in the ${state} state at the ${profile} profile.`;
+}
+
+function renderNavigator(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  render: () => void,
+): void {
+  const navigator = element("aside", "component-pack-navigator");
+  navigator.setAttribute("aria-label", "Browse Pack");
+  const title = element("p", "component-pack-navigator-title", "Browse Pack");
+  navigator.append(title);
+  const navigation = element("nav");
+  navigation.setAttribute("aria-label", "Component Pack views");
+  for (const [view, label, iconName] of viewLabels) {
+    const item = button(label, () => {
+      state.view = view;
+      state.navigatorOpen = false;
+      state.scrollTop = host.scrollTop;
+      render();
+    }, `component-pack-nav-item${state.view === view ? " active" : ""}`, iconName);
+    if (state.view === view) item.setAttribute("aria-current", "page");
+    navigation.append(item);
+  }
+  navigation.addEventListener("keydown", (event) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const controls = Array.from(navigation.querySelectorAll<HTMLButtonElement>("button"));
+    const index = controls.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? controls.length - 1
+        : event.key === "ArrowUp" ? Math.max(0, index - 1)
+          : Math.min(controls.length - 1, index + 1);
+    controls[next]?.focus();
+  });
+  navigator.append(navigation);
+
+  const inventory = element("div", "component-pack-inventory");
+  inventory.append(element("p", "component-pack-inventory-heading", "Search inventory"));
+  const search = element("label", "component-pack-search");
+  search.append(fluentIcon("search", "component-pack-icon"));
+  const input = element("input");
+  input.type = "search";
+  input.placeholder = state.view === "patterns" ? "Find a pattern" : "Find a component";
+  input.value = state.query;
+  input.setAttribute("aria-label", "Search Pack inventory");
+  input.addEventListener("input", () => {
+    state.query = input.value;
+    state.visibleLimit = 60;
+    render();
+  });
+  search.append(input);
+  inventory.append(search);
+
+  if (state.view === "components") {
+    inventory.append(selectControl("Filter category", state.category, [
+      ["all", "All categories"],
+      ...[...new Set(model.components.map(componentCategory))].map((value) => [value, value] as [string, string]),
+    ], (value) => { state.category = value; render(); }));
+    inventory.append(selectControl("Filter fidelity result", state.result, [
+      ["all", "All results"],
+      ["matched", "Matched"],
+      ["differences-found", "Differences found"],
+      ["evidence-missing", "Evidence missing"],
+    ], (value) => {
+      state.result = value as ComponentPackEditorState["result"];
+      render();
+    }));
+  }
+
+  const rows = element("div", "component-pack-inventory-results");
+  rows.setAttribute("aria-label", "Inventory results");
+  rows.tabIndex = 0;
+  const entries = state.view === "patterns"
+    ? model.patterns.map((pattern) => ({
+        id: pattern.patternId,
+        label: pattern.name,
+        status: patternResultStatus(model, pattern.patternId),
+        select: () => { state.patternId = pattern.patternId; state.view = "patterns"; },
+      }))
+    : model.components.map((component) => ({
+        id: component.componentId,
+        label: component.name,
+        status: componentResultStatus(model, component.componentId),
+        select: () => { state.componentId = component.componentId; state.view = "components"; },
+      }));
+  const filtered = entries.filter((entry) =>
+    entry.label.toLowerCase().includes(state.query.toLowerCase()) &&
+    (state.view !== "components" || state.category === "all" ||
+      componentCategory(model.components.find((item) => item.componentId === entry.id)!) === state.category) &&
+    (state.view !== "components" || state.result === "all" || entry.status === state.result));
+  for (const entry of filtered.slice(0, state.visibleLimit)) {
+    const selected = state.view === "patterns"
+      ? state.patternId === entry.id
+      : state.componentId === entry.id;
+    const item = button(entry.label, () => {
+      entry.select();
+      state.navigatorOpen = false;
+      render();
+    }, `component-pack-inventory-item${selected ? " active" : ""}`);
+    item.setAttribute("aria-label", `${entry.label} · ${resultLabel(entry.status)}`);
+    const dot = element("span", `component-pack-status-dot ${entry.status}`);
+    dot.setAttribute("aria-hidden", "true");
+    item.prepend(dot);
+    rows.append(item);
+  }
+  if (!filtered.length) {
+    rows.append(element("p", "component-pack-muted", "No matches."));
+    rows.append(button("Clear filters", () => {
+      state.query = "";
+      state.category = "all";
+      state.result = "all";
+      render();
+    }, "component-pack-link"));
+  } else if (filtered.length > state.visibleLimit) {
+    rows.append(button(`Load ${Math.min(60, filtered.length - state.visibleLimit)} more`, () => {
+      state.visibleLimit += 60;
+      render();
+    }, "component-pack-link"));
+  }
+  inventory.append(rows);
+  navigator.append(inventory);
+  host.append(navigator);
+}
+
+function renderOverview(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  render: () => void,
+): void {
+  const page = element("section", "component-pack-page");
+  const headingRow = element("div", "component-pack-heading-row");
+  const heading = element("div");
+  heading.append(
+    element("h2", "", "Overview"),
+    element("p", "component-pack-muted", "See what the Pack can render and what still needs evidence."),
+  );
+  headingRow.append(heading, button("Open coverage", () => {
+    state.view = "coverage";
+    render();
+  }));
+  page.append(headingRow);
+
+  const measured = model.coverage.design.filter((item) => item.count > 0).length;
+  const pageExamples = model.patterns.reduce((total, pattern) => total + pattern.evidence.length, 0);
+  const summary = element("div", "component-pack-summary");
+  summary.append(
+    element("span", "", `${model.components.length} components`),
+    element("span", "", `${pageExamples} page and form examples`),
+    element("span", "", `${measured} / ${model.coverage.design.length} design categories measured`),
+    badge(`${model.coverage.blockers.length} completion gaps`, model.coverage.blockers.length ? "warning" : "positive"),
+  );
+  page.append(summary);
+
+  page.append(element("h3", "", "Review queue"));
+  const queue = element("div", "component-pack-queue");
+  const items: Array<{
+    kind: string;
+    tone: "positive" | "warning" | "danger";
+    title: string;
+    detail: string;
+    action: string;
+    run(): void;
+  }> = [
+    ...model.coverage.blockers.slice(0, 2).map((gap) => ({
+      kind: "Blocks completion",
+      tone: "warning" as const,
+      title: gap,
+      detail: "Capture or evidence needed",
+      action: "Recapture",
+      run: () => options.onDraftChat(gap.startsWith("Recapture") ? gap : `Recapture evidence for: ${gap}`),
+    })),
+    ...model.coverage.residualGaps.slice(0, 1).map((gap) => ({
+      kind: "Difference",
+      tone: "danger" as const,
+      title: gap,
+      detail: "Review the affected comparison",
+      action: "View comparison",
+      run: () => { state.view = /Pattern/u.test(gap) ? "patterns" : "components"; render(); },
+    })),
+  ];
+  const reviewedAbsence = model.coverage.pages.find((item) => item.note?.startsWith("Not present"));
+  if (reviewedAbsence && items.length < 4) {
+    items.push({
+      kind: "Not present",
+      tone: "positive",
+      title: reviewedAbsence.label,
+      detail: reviewedAbsence.note!,
+      action: "View evidence",
+      run: options.onOpenReferences,
+    });
+  }
+  if (!items.length) {
+    items.push({
+      kind: "Complete",
+      tone: "positive" as const,
+      title: "No open capture gaps",
+      detail: "Reviewed evidence covers the current scope",
+      action: "Open coverage",
+      run: () => { state.view = "coverage"; render(); },
+    });
+  }
+  for (const item of items) {
+    const row = element("div", "component-pack-queue-row");
+    const copy = element("div");
+    copy.append(element("strong", "", item.title), element("span", "component-pack-muted", item.detail));
+    row.append(badge(item.kind, item.tone), copy, button(item.action, item.run, "component-pack-link"));
+    queue.append(row);
+  }
+  page.append(queue);
+
+  const pagesHeading = element("div", "component-pack-section-heading");
+  pagesHeading.append(
+    element("h3", "", "Pages and forms"),
+    button("Browse all patterns", () => { state.view = "patterns"; render(); }, "component-pack-link"),
+  );
+  page.append(pagesHeading);
+  const thumbnails = element("div", "component-pack-thumbnails");
+  for (const pattern of model.patterns.slice(0, 3)) {
+    const evidence = pattern.evidence[0];
+    const card = element("article", "component-pack-thumbnail");
+    const bar = element("div", "component-pack-thumbnail-bar");
+    bar.append(element("strong", "", pattern.name), button("View", () => {
+      state.patternId = pattern.patternId;
+      state.view = "patterns";
+      render();
+    }, "component-pack-link"));
+    card.append(bar, evidenceImage(evidence?.evidenceId, model, options, `${pattern.name} capture`));
+    thumbnails.append(card);
+  }
+  page.append(thumbnails);
+
+  const designHeading = element("div", "component-pack-section-heading");
+  designHeading.append(
+    element("h3", "", "Design values"),
+    button("Open design", () => { state.view = "design"; render(); }, "component-pack-link"),
+  );
+  page.append(designHeading);
+  const swatches = element("div", "component-pack-swatch-row");
+  for (const value of Object.values(model.values).flat().filter((item) =>
+    /^#[\da-f]{3,8}$/iu.test(item.value)).slice(0, 5)) {
+    const swatch = element("span", "component-pack-value-row");
+    const color = element("span", "component-pack-swatch");
+    color.style.backgroundColor = value.value;
+    swatch.append(color, element("span", "", value.role), element("code", "", value.value));
+    swatches.append(swatch);
+  }
+  page.append(swatches);
+  host.append(page);
+}
+
+function renderDesign(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  options: ComponentPackEditorOptions,
+): void {
+  const page = element("section", "component-pack-page");
+  const heading = element("div", "component-pack-heading-row");
+  const title = element("div");
+  title.append(element("h2", "", "Design values"),
+    element("p", "component-pack-muted", "Measured values from the captured interface."));
+  heading.append(title, button("View evidence", options.onOpenReferences, "component-pack-link"));
+  page.append(heading);
+  const grid = element("div", "component-pack-design-grid");
+  for (const [categoryId, label] of Object.entries(packDesignCategories)) {
+    const section = element("section", "component-pack-design-group");
+    section.append(element("h3", "", label));
+    const values = model.values[categoryId] ?? [];
+    if (!values.length) {
+      section.append(element("p", "component-pack-muted", "Evidence missing"));
+    } else {
+      for (const value of values) {
+        const row = element("div", "component-pack-value-row");
+        if (/^#[\da-f]{3,8}$/iu.test(value.value)) {
+          const color = element("span", "component-pack-swatch");
+          color.style.backgroundColor = value.value;
+          row.append(color);
+        } else if (categoryId === "spacing") {
+          const bar = element("span", "component-pack-spacing-sample");
+          const width = Number.parseFloat(value.value);
+          bar.style.width = Number.isFinite(width) ? `${Math.max(2, Math.min(80, width))}px` : "16px";
+          row.append(bar);
+        }
+        row.append(element("span", "", value.role), element("code", "", value.value));
+        if (value.evidenceId) {
+          row.append(button("Evidence", options.onOpenReferences, "component-pack-link"));
+        }
+        section.append(row);
+      }
+    }
+    grid.append(section);
+  }
+  const motion = element("section", "component-pack-design-group");
+  motion.append(element("h3", "", "Motion sample"));
+  const sample = element("span", "component-pack-motion-sample");
+  sample.setAttribute("aria-hidden", "true");
+  const play = button("Play sample", () => sample.classList.toggle("playing"));
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    play.textContent = "Show end state";
+    play.addEventListener("click", () => sample.classList.toggle("end-state"));
+  }
+  motion.append(play, sample);
+  grid.append(motion);
+  page.append(grid);
+  host.append(page);
+}
+
+function previewPanes(
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  kind: "component" | "pattern",
+): { host: HTMLElement; previewTarget: HTMLElement } {
+  const wrapper = element("div", "component-pack-comparison-wrap");
+  wrapper.classList.add(`component-pack-${kind}-comparison`);
+  const switcher = element("div", "component-pack-preview-switch");
+  switcher.setAttribute("aria-label", "Visible preview");
+  for (const side of ["rebuild", "original"] as const) {
+    const control = button(
+      side === "original" ? "Original capture" : "Pack rebuild",
+      () => {
+        state.previewSide = side;
+        const active = wrapper.querySelectorAll<HTMLElement>(".component-pack-comparison-pane");
+        active.forEach((pane) => pane.classList.toggle("visible", pane.dataset.side === side));
+        switcher.querySelectorAll("button").forEach((item) =>
+          item.setAttribute("aria-pressed", String(item.dataset.side === side)));
+      },
+      side === state.previewSide ? "component-pack-button primary" : "component-pack-button",
+    );
+    control.dataset.side = side;
+    control.setAttribute("aria-pressed", String(side === state.previewSide));
+    switcher.append(control);
+  }
+  wrapper.append(switcher);
+
+  const comparison = element("div", "component-pack-comparison");
+  const original = element("section", `component-pack-comparison-pane${state.previewSide === "original" ? " visible" : ""}`);
+  original.dataset.side = "original";
+  const originalBar = element("header", "component-pack-pane-bar");
+  originalBar.append(element("strong", "", "Original capture"),
+    button("View evidence", options.onOpenReferences, "component-pack-link"));
+  const evidenceId = kind === "component"
+    ? [...model.componentResults.values()].find((item) =>
+        item.componentId === state.componentId && item.profileId === state.profileId &&
+        item.stateId === state.stateId)?.evidenceId
+    : model.patterns.find((pattern) => pattern.patternId === state.patternId)?.evidence.find((item) =>
+        item.profileId === state.profileId && item.stateId === state.patternStateId)?.evidenceId;
+  original.append(originalBar, evidenceImage(evidenceId, model, options, "Reviewed source capture"));
+
+  const rebuild = element("section", `component-pack-comparison-pane rebuild${state.previewSide === "rebuild" ? " visible" : ""}`);
+  rebuild.dataset.side = "rebuild";
+  const rebuildBar = element("header", "component-pack-pane-bar");
+  rebuildBar.append(element("strong", "", "Pack rebuild"), element("span", "component-pack-muted", "Isolated preview"));
+  const target = element("div", "component-pack-rebuild-viewport");
+  target.setAttribute("role", "region");
+  target.setAttribute("aria-label", "Sandboxed Pack rebuild");
+  target.tabIndex = 0;
+  const previewItem = kind === "component" ? {
+    kind,
+    componentId: state.componentId,
+    stateId: state.stateId,
+    profileId: state.profileId,
+  } : {
+    kind,
+    patternId: state.patternId,
+    stateId: state.patternStateId,
+    profileId: state.profileId,
+  };
+  if (options.mountIsolatedPreview) {
+    options.mountIsolatedPreview(target, previewItem);
+  } else if (model.snapshot.preview.status === "failed" || model.snapshot.preview.status === "blocked") {
+    const failed = element("div", "component-pack-preview-failure");
+    failed.append(element("strong", "", "Preview failed"),
+      element("p", "component-pack-muted", model.snapshot.preview.findings[0]?.message ?? "The Pack rebuild could not render."),
+      button("Retry preview", () => { void options.onRetryPreview(); }));
+    target.append(failed);
+  } else if (model.snapshot.preview.status === "initializing") {
+    target.append(element("span", "component-pack-loading", `Rendering the ${kind}…`));
+  } else if (model.snapshot.preview.status === "not-run" || model.snapshot.preview.status === "closed") {
+    target.append(element("span", "component-pack-loading", "The isolated preview will open here."));
+  }
+  rebuild.append(rebuildBar, target);
+  if (model.snapshot.preview.status === "initializing" || model.snapshot.preview.status === "ready") {
+    rebuild.append(button("Close preview", () => {
+      void options.onClosePreview?.();
+    }));
+  }
+  comparison.append(original, rebuild);
+  wrapper.append(comparison);
+  return { host: wrapper, previewTarget: target };
+}
+
+function renderComponents(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  render: () => void,
+): { previewTarget: HTMLElement } {
+  const page = element("section", "component-pack-page");
+  const component = model.components.find((item) => item.componentId === state.componentId) ?? model.components[0];
+  if (!component) {
+    page.append(element("h2", "", "Components"), element("p", "component-pack-muted", "Save a candidate to inspect components."));
+    host.append(page);
+    return { previewTarget: element("div") };
+  }
+  if (state.componentId !== component.componentId) state.componentId = component.componentId;
+  const profile = model.snapshot.candidate?.output.compatibility.renderProfiles.find(
+    (item) => item.profileId === state.profileId,
+  ) ?? model.snapshot.candidate?.output.compatibility.renderProfiles[0];
+  if (profile && state.profileId !== profile.profileId) state.profileId = profile.profileId;
+  const selectedState = component.supportedStates.some((item) => item.stateId === state.stateId)
+    ? state.stateId : component.supportedStates[0]?.stateId ?? "default";
+  state.stateId = selectedState;
+  const result = model.componentResults.get(`${component.componentId}\0${state.profileId}\0${state.stateId}`);
+
+  const heading = element("div", "component-pack-heading-row");
+  heading.append(element("h2", "", "Components"),
+    element("span", "component-pack-muted", `${model.components.length} in Pack`));
+  page.append(heading);
+
+  const details = element("div", "component-pack-detail-heading");
+  const componentTitle = element("div");
+  componentTitle.append(element("h3", "", component.name),
+    element("span", "component-pack-muted", `${componentCategory(component)} · Variant and state samples`));
+  details.append(componentTitle);
+  details.append(selectControl("Render profile", state.profileId,
+    (model.snapshot.candidate?.output.compatibility.renderProfiles ?? []).map((item) => [
+      item.profileId,
+      `${item.width} × ${item.height} · ${item.theme} · ${item.uiScale}%`,
+    ]),
+    (value) => { state.profileId = value; render(); }));
+  page.append(details);
+
+  const states = element("div", "component-pack-states");
+  states.setAttribute("aria-label", "Component states");
+  for (const stateName of fullComponentStates()) {
+    const supported = component.supportedStates.find((item) => item.stateId === stateName);
+    const caseResult = model.componentResults.get(
+      `${component.componentId}\0${state.profileId}\0${stateName}`,
+    );
+    const rebuildPath = caseResult?.evidencePaths.find((path) => /preview.*\.png$/iu.test(path));
+    const control = button(componentPackStateLabels[stateName] ?? stateName, () => {
+      if (!supported) return;
+      if (!rebuildPath && !caseResult?.evidenceId) {
+        options.onDraftChat(recaptureText(
+          component.name, componentPackStateLabels[stateName] ?? stateName, state.profileId,
+        ));
+        return;
+      }
+      state.stateId = stateName;
+      render();
+      void options.onPreview(component.componentId, state.profileId, stateName);
+    }, `component-pack-state${state.stateId === stateName ? " active" : ""}`);
+    control.disabled = !supported;
+    control.setAttribute("aria-pressed", String(state.stateId === stateName));
+    const label = element("span", "component-pack-state-label",
+      componentPackStateLabels[stateName] ?? stateName);
+    control.replaceChildren(label);
+    if (!supported) {
+      control.append(element("span", "component-pack-state-missing", "Not applicable"));
+    } else {
+      const sample = element("span", "component-pack-state-preview");
+      if (rebuildPath && options.loadArtifact) {
+        loadImage(sample, () => options.loadArtifact!(rebuildPath),
+          `${component.name}, ${stateName} Pack rebuild`);
+      } else if (caseResult?.evidenceId) {
+        loadImage(sample, () => options.loadEvidence(caseResult.evidenceId),
+          `${component.name}, ${stateName} original capture`);
+      } else {
+        sample.append(element("span", "component-pack-state-missing",
+          "Not captured · Select to recapture"));
+      }
+      control.append(sample);
+    }
+    states.append(control);
+  }
+  states.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault();
+    const controls = Array.from(states.querySelectorAll<HTMLButtonElement>("button"))
+      .filter((item) => !item.disabled);
+    const currentIndex = controls.indexOf(document.activeElement as HTMLButtonElement);
+    const offset = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
+    controls[(currentIndex + offset + controls.length) % controls.length]?.focus();
+  });
+  page.append(states);
+
+  const comparisonHeading = element("div", "component-pack-heading-row");
+  const comparisonTitle = element("div", "component-pack-comparison-title");
+  comparisonTitle.append(
+    element("h3", "", `${componentPackStateLabels[state.stateId] ?? state.stateId} comparison`),
+    statusBadge(result?.status ?? "evidence-missing"),
+    ...(result?.differingPixelRatio === null || result?.differingPixelRatio === undefined
+      ? []
+      : [element("code", "", `${(result.differingPixelRatio * 100).toFixed(2)}% / ${(result.threshold * 100).toFixed(0)}% limit`)]),
+  );
+  comparisonHeading.append(comparisonTitle);
+  const pixels = button("Pixel overlay", () => {
+    state.showPixels = !state.showPixels;
+    render();
+  }, "component-pack-button");
+  pixels.setAttribute("aria-pressed", String(state.showPixels));
+  comparisonHeading.append(pixels);
+  page.append(comparisonHeading);
+  const panes = previewPanes(model, state, options, "component");
+  if (state.showPixels) panes.host.classList.add("show-pixels");
+  page.append(panes.host);
+
+  const parts = element("div", "component-pack-detail-footer");
+  parts.append(element("strong", "", "Parts"),
+    ...component.controls.flatMap((control) => [control.controlId, control.targetId])
+      .filter((part, index, all) => all.indexOf(part) === index)
+      .slice(0, 6).map((part) => element("span", "component-pack-pill", part)));
+  if (model.sampleValue) parts.append(element("span", "component-pack-sample-tag", "Sample value"));
+  parts.append(button("Ask to recapture", () =>
+    options.onDraftChat(recaptureText(component.name, componentPackStateLabels[state.stateId] ?? state.stateId, state.profileId)),
+  "component-pack-link"));
+  page.append(parts);
+  host.append(page);
+  return { previewTarget: panes.previewTarget };
+}
+
+function renderPatterns(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  render: () => void,
+): { previewTarget: HTMLElement } {
+  const page = element("section", "component-pack-page");
+  const pattern = model.patterns.find((item) => item.patternId === state.patternId) ?? model.patterns[0];
+  if (!pattern) {
+    page.append(element("h2", "", "Pages and forms"), element("p", "component-pack-muted", "No page patterns are saved."));
+    host.append(page);
+    return { previewTarget: element("div") };
+  }
+  if (state.patternId !== pattern.patternId) state.patternId = pattern.patternId;
+  const example = pattern.evidence.find((item) => item.profileId === state.profileId &&
+    item.stateId === state.patternStateId) ?? pattern.evidence[0];
+  if (example) {
+    state.profileId = example.profileId;
+    state.patternStateId = example.stateId;
+  }
+  const result = model.patternResults.get(
+    `${pattern.patternId}\0${state.profileId}\0${state.patternStateId}\0${example?.evidenceId ?? ""}`,
+  );
+  const layouts = pattern.layouts.filter((layout) => layout.profileId === state.profileId);
+  const layout = layouts.find((item) => item.stateId === state.patternStateId) ?? layouts[0];
+
+  page.append(element("p", "component-pack-breadcrumb",
+    `Pages and forms · ${pageTypeLabel(pattern.type)}`));
+  const heading = element("div", "component-pack-heading-row");
+  heading.append(element("h2", "", pattern.name), statusBadge(result?.status ?? "evidence-missing"));
+  page.append(heading);
+  const toolbar = element("div", "component-pack-pattern-toolbar");
+  toolbar.append(selectControl("Render profile", state.profileId,
+    [...new Set(pattern.evidence.map((item) => item.profileId))].map((id) => {
+      const profile = model.snapshot.candidate?.output.compatibility.renderProfiles.find((item) => item.profileId === id);
+      return [id, profile ? `${profile.width} px` : id];
+    }), (value) => { state.profileId = value; render(); }));
+  toolbar.append(selectControl("Pattern state", state.patternStateId,
+    [...new Set(pattern.evidence.map((item) => item.stateId))].map((id) => [id, id]),
+    (value) => { state.patternStateId = value; render(); }));
+  if (layout?.form?.steps.length) {
+    toolbar.append(selectControl("Wizard step", state.patternStepId,
+      layout.form.steps.map((step) => [step.stepId, step.name]),
+      (value) => { state.patternStepId = value; render(); }));
+  }
+  const regions = button("Regions", () => { state.showRegions = !state.showRegions; render(); });
+  regions.setAttribute("aria-pressed", String(state.showRegions));
+  const pixels = button("Pixel overlay", () => { state.showPixels = !state.showPixels; render(); });
+  pixels.setAttribute("aria-pressed", String(state.showPixels));
+  toolbar.append(regions, pixels);
+  page.append(toolbar);
+
+  const panes = previewPanes(model, state, options, "pattern");
+  if (state.showRegions) panes.host.classList.add("show-regions");
+  if (state.showPixels) panes.host.classList.add("show-pixels");
+  page.append(panes.host);
+
+  const inspection = element("div", "component-pack-inspection");
+  const structure = element("section");
+  structure.append(element("h3", "", "Structure"));
+  if (result?.structureDifferences.length) {
+    for (const difference of result.structureDifferences) {
+      const row = element("p", "component-pack-structure-difference");
+      row.append(element("span", "component-pack-status-dot differences-found"),
+        element("strong", "", difference.field.replaceAll("-", " ")),
+        element("span", "component-pack-muted", `Expected ${difference.expected}; rebuild shows ${difference.actual}.`));
+      structure.append(row);
+    }
+  } else {
+    structure.append(element("p", "component-pack-muted", result
+      ? "Region and field order match."
+      : "No current structure result."));
+  }
+  const pixelsSection = element("section");
+  pixelsSection.append(element("h3", "", "Pixel comparison"));
+  pixelsSection.append(result?.differingPixelRatio === null || result?.differingPixelRatio === undefined
+    ? element("p", "", "No current score")
+    : element("p", "", `${(result.differingPixelRatio * 100).toFixed(2)}% of pixels differ · ${(
+      result.threshold * 100).toFixed(0)}% limit`));
+  inspection.append(structure, pixelsSection);
+  page.append(inspection);
+  if (layout?.form) {
+    const details = element("div", "component-pack-form-details");
+    details.append(element("strong", "", "Form details"));
+    details.append(element("span", "", `${layout.form.groups.length} sections · ${
+      layout.form.fields.map((field) => field.labelPlacement).join(", ") || "No label data"}`));
+    details.append(element("span", "component-pack-sample-tag", "Sample value"));
+    page.append(details);
+  }
+  host.append(page);
+  return { previewTarget: panes.previewTarget };
+}
+
+function renderCoverage(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  render: () => void,
+): void {
+  const page = element("section", "component-pack-page");
+  page.append(element("h2", "", "Coverage"),
+    element("p", "component-pack-muted", "Review the evidence that the Pack needs to complete."));
+  const coverage = model.coverage;
+  const summary = element("div", "component-pack-summary");
+  summary.append(
+    element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design categories measured`),
+    element("span", "", `${coverage.components.count} / ${coverage.components.total} component cases compared`),
+    element("span", "", `${coverage.patterns.count} / ${coverage.patterns.total} pattern cases compared`),
+  );
+  page.append(summary);
+  const sections: Array<[string, string[]]> = [
+    ["Blocks completion", [...coverage.blockers, ...coverage.fidelityMissing]],
+    ["Remaining differences or evidence gaps", coverage.residualGaps],
+  ];
+  for (const [label, gaps] of sections) {
+    if (!gaps.length) continue;
+    page.append(element("h3", "", `${label} (${gaps.length})`));
+    for (const gap of gaps) {
+      const row = element("div", "component-pack-coverage-gap");
+      row.append(element("span", "", gap), button("Ask to recapture", () =>
+        options.onDraftChat(`Recapture evidence for: ${gap}`), "component-pack-link"));
+      page.append(row);
+    }
+  }
+  page.append(element("h3", "component-pack-section-heading", "Page types"));
+  const table = element("table", "component-pack-coverage-table");
+  const head = element("thead");
+  const headRow = element("tr");
+  headRow.append(element("th", "", "Page type"), element("th", "", "Reviewed examples"), element("th", "", "Action"));
+  head.append(headRow);
+  const body = element("tbody");
+  for (const item of coverage.pages) {
+    const row = element("tr");
+    row.append(element("td", "", item.label),
+      element("td", "", item.note ?? `${item.count} / ${item.target}`),
+      element("td"));
+    const action = item.note?.startsWith("Not present")
+      ? button("View evidence", options.onOpenReferences, "component-pack-link")
+      : button("Open patterns", () => { state.view = "patterns"; render(); }, "component-pack-link");
+    row.lastElementChild?.append(action);
+    body.append(row);
+  }
+  table.append(head, body);
+  page.append(table);
+  host.append(page);
+}
+
+export function renderComponentPackEditor(
+  host: HTMLElement,
+  snapshot: PackWorkspaceSnapshotV1,
+  options: ComponentPackEditorOptions,
+): ComponentPackEditorHandle {
+  const model = componentPackEditorModel(snapshot);
+  const state = options.state ?? createComponentPackEditorState(snapshot);
+  host.className = "component-pack-editor";
+  let previewTarget: HTMLElement | null = null;
+  const render = () => {
+    const active = document.activeElement as HTMLElement | null;
+    const focusKey = active?.dataset.componentPackFocus;
+    host.replaceChildren();
+    const browse = button("Browse Pack", () => {
+      state.navigatorOpen = !state.navigatorOpen;
+      render();
+    }, "component-pack-browse");
+    browse.setAttribute("aria-expanded", String(state.navigatorOpen));
+    host.append(browse);
+    const layout = element("div", `component-pack-layout${state.navigatorOpen ? " nav-open" : ""}`);
+    renderNavigator(layout, model, state, render);
+    const content = element("div", "component-pack-content");
+    if (state.view === "overview") renderOverview(content, model, state, options, render);
+    else if (state.view === "design") renderDesign(content, model, options);
+    else if (state.view === "components") {
+      const result = renderComponents(content, model, state, options, render);
+      previewTarget = result.previewTarget;
+      if (state.componentId && state.profileId && state.stateId &&
+          snapshot.preview.status === "not-run") {
+        void options.onPreview(state.componentId, state.profileId, state.stateId);
+      }
+    } else if (state.view === "patterns") {
+      const result = renderPatterns(content, model, state, options, render);
+      previewTarget = result.previewTarget;
+      const pattern = model.patterns.find((item) => item.patternId === state.patternId);
+      const layout = pattern?.layouts.find((item) =>
+        item.profileId === state.profileId && item.stateId === state.patternStateId);
+      const component = layout?.placements[0];
+      if (component && state.profileId &&
+          snapshot.preview.status === "not-run") {
+        void options.onPreview(component.componentId, state.profileId,
+          component.stateId ?? state.patternStateId);
+      }
+    } else renderCoverage(content, model, state, options, render);
+    layout.append(content);
+    host.append(layout);
+    if (focusKey) host.querySelector<HTMLElement>(`[data-component-pack-focus="${focusKey}"]`)?.focus();
+  };
+  render();
+  return { state, previewTarget };
+}

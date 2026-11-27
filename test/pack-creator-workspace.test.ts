@@ -75,7 +75,7 @@ function createHarness(
   getSharedBrowserId?: PackCreatorWorkspaceOptions["getSharedBrowserId"],
   packApproval?: Pick<
     PackCreatorWorkspaceOptions,
-    "isOriginApprovedForPack" | "ensureOriginApprovedForPack"
+    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder"
   >,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
@@ -2589,7 +2589,7 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
   assert.equal(dispatch.modelId, "model-live");
   assert.equal(dispatch.prompt, "Suggest a header layout.");
   assert.deepEqual(Object.keys(prompt).sort(), [
-    "brief", "candidate", "canvasChanges", "history", "imageEvidenceIds", "message", "references", "selectedEvidence",
+    "brief", "candidate", "canvasChanges", "coveragePlan", "history", "imageEvidenceIds", "message", "references", "selectedEvidence",
   ]);
   assert.deepEqual(prompt.canvasChanges, [{
     summary: "Capture the selected page.",
@@ -4643,6 +4643,41 @@ test("browser capture rejects a different owner generation and clears its bytes"
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
 });
 
+test("browser capture matches a saved reference by origin and path across hash routes", async () => {
+  const browserId = "11111111-1111-4111-8111-111111111111";
+  let url = "https://example.test/#view/resources";
+  const harness = createHarness(async () => null, true, async () => ({
+    ...makeBrowserCapture(browserId),
+    origin: { kind: "public-web" as const, url },
+  }), realpathSync("."), () => ({ width: 1, height: 1 }));
+  const created = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
+  const preview = await harness.service.captureBrowserEvidence(
+    harness.window, makeCaptureRequest(created, browserId));
+  assert.equal((preview.provenance as { url?: string }).url, "https://example.test/#view/resources");
+  const reviewed = harness.service.reviewBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(created),
+    captureId: preview.captureId,
+    sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "reviewed",
+    redactedBytes: new Uint8Array(preview.bytes),
+    allowModelContext: false,
+  });
+  assert.deepEqual(reviewed.receipt.locator, { kind: "public-url", value: "https://example.test/" });
+  url = "https://example.test/other#view/resources";
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
+    /capture changed or is not from an allowed source/i,
+  );
+  url = "https://other.example.test/#view/resources";
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
+    /capture changed or is not from an allowed source/i,
+  );
+});
+
 test("component evidence tool keeps Pack Chat current and records pending capture source metadata", async () => {
   const browserId = "33333333-3333-4333-8333-333333333333";
   const captured = makeBrowserCapture(browserId);
@@ -4675,9 +4710,10 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     undefined,
     undefined,
     undefined,
-    undefined,
+    { async operateWorkspace() { assert.fail("The incomplete candidate must not enter the workspace worker."); } },
     undefined,
     () => browserId,
+    { builder: { async build() { assert.fail("Incomplete coverage must not reach the compiler."); } } },
   );
   const brief = makeBrief();
   const created = harness.service.create(harness.window, {
@@ -4723,15 +4759,43 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   });
   await modelStarted.promise;
   const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
-  const capturedRaw = await tool.handler!({
+  const captureInput = {
     referenceId: "synthetic-reference",
     surfaceId: "overview",
     profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
-  }, {
+    stateId: "default",
+  };
+  const captureCall = {
     sessionId: "session",
     toolCallId: "capture",
     toolName: "pack_capture_evidence",
     arguments: {},
+  };
+  const early = await tool.handler!(captureInput, captureCall);
+  assert.equal(typeof early, "object");
+  assert.match(JSON.stringify(early), /Save the coverage plan/);
+  const canvas = harness.service.canvasTools(harness.window);
+  const planAction = canvas.find((item) => item.name === "canvas_invoke_action")!;
+  const proposedPlan = {
+    schemaVersion: 1,
+    pages: { "detail-overview": { status: "planned", patternIds: ["overview-a", "overview-b"] } },
+    components: [{ componentId: "overview", states: { default: { status: "capture", stateId: "default" } } }],
+  };
+  const saved = await planAction.handler!({
+    action: "set-coverage-plan", expectedRevision: existingCandidate.revision,
+    input: { plan: proposedPlan },
+  }, { ...captureCall, toolName: "canvas_invoke_action" });
+  assert.equal(typeof saved, "string", JSON.stringify(saved));
+  assert.deepEqual(JSON.parse(saved as string).state.state.coveragePlan, proposedPlan);
+  const build = harness.service.workspaceTools(harness.window).find((item) => item.name === "pack_build");
+  assert.ok(build?.handler);
+  for (const args of [{}, { previewOnly: true }]) {
+    const refused = await build.handler(args, { ...captureCall, toolName: "pack_build", arguments: args });
+    assert.match(JSON.stringify(refused), /0 of 2 distinct reviewed examples/u);
+    assert.match(JSON.stringify(refused), /"resultType":"failure"/u);
+  }
+  const capturedRaw = await tool.handler!(captureInput, {
+    ...captureCall, toolCallId: "capture-after-plan",
   });
   assert.equal(typeof capturedRaw, "string", JSON.stringify(capturedRaw));
   const capturedResult = JSON.parse(capturedRaw as string) as { evidenceId: string };
@@ -4739,6 +4803,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.equal(evidence.receipt.evidenceId, capturedResult.evidenceId);
   assert.equal(evidence.receipt.redaction, "not-required");
   assert.equal(evidence.receipt.review, "pending");
+  assert.equal(evidence.receipt.provenance?.captureContext?.stateId, "default");
   assert.equal(evidence.receipt.rights, undefined);
   const linkedDuringCapture = harness.service.currentSnapshot(harness.window)!;
   assert.deepEqual(
@@ -5926,6 +5991,8 @@ async function scopeHandoffHarness(
     harness: ReturnType<typeof createHarness>,
     signal: AbortSignal,
   ) => Promise<unknown>,
+  kind: "icons" | "components" = "icons",
+  componentStage?: (prompt: string, harness: ReturnType<typeof createHarness>) => Promise<unknown>,
 ) {
   const directory = await makeTestDirectory();
   const library = new PackLibraryStore(directory.path);
@@ -5940,17 +6007,19 @@ async function scopeHandoffHarness(
     onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
   });
   const packStagePrompts: string[] = [];
+  const packStage = async (prompt: string) => {
+    packStagePrompts.push(prompt);
+    if (componentStage) return componentStage(prompt, harness);
+    return { message: "Fetched the ZIP files and built the Pack.", changeSet: null, a2uiMessages: [] };
+  };
   harness = createHarness(
     async () => null,
     true,
     undefined,
     realpathSync("."),
     undefined,
-    undefined,
-    async (prompt) => {
-      packStagePrompts.push(prompt);
-      return { message: "Fetched the ZIP files and built the Pack.", changeSet: null, a2uiMessages: [] };
-    },
+    kind === "components" ? packStage as never : undefined,
+    packStage as never,
     () => iconService,
     async (_prompt, _modelId, signal) => setupAgent(harness, signal),
     (workspaceId) => iconStore.workspaceDirectory(workspaceId),
@@ -5973,11 +6042,13 @@ async function scopeHandoffHarness(
   }));
   const invoke = async (channel: string, ...args: unknown[]) => handlers.get(channel)!("trusted", ...args);
   const intakeId = `intake-${randomUUID()}`;
-  const state = await invoke(packCreatorIpcChannels.intakeStart, intakeId, "icons") as PackIntakeStateV1;
+  const state = await invoke(packCreatorIpcChannels.intakeStart, intakeId, kind) as PackIntakeStateV1;
   const review = await invoke(packCreatorIpcChannels.intakePrepare, {
     intakeId,
     revision: state.revision,
-    message: "Create an icon pack for the official Google Cloud Platform icons",
+    message: kind === "components"
+      ? "Create a Component Pack from https://app.example.test/ with its list and settings pages"
+      : "Create an icon pack for the official Google Cloud Platform icons",
     modelId: "model-live",
   }) as { reviewId: string };
   const send = invoke(packCreatorIpcChannels.intakeSend, { intakeId, reviewId: review.reviewId }) as
@@ -6036,6 +6107,90 @@ test("a loop-guard stop after a complete icon scope still continues to the Pack 
   const state = await send;
   assert.equal(state.messages.at(-1)?.text, "Scope saved. The Pack stage continues with download tools.");
   assert.equal(packStagePrompts.length, 1);
+});
+
+test("a complete component scope hands off to the Component Pack stage instead of looping in setup", async (t) => {
+  const { ToolLoopStopError } = await import("../src/main/agent-tool-loop-guard.js");
+  const toolResults: string[] = [];
+  let aborted = false;
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
+    const live = h.service.canvasTools(h.window);
+    const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
+      .handler!({}, {} as never) as string).revision;
+    toolResults.push(await live.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+      action: "set-scope",
+      expectedRevision: revision,
+      input: {
+        kind: "components",
+        productName: "Example app",
+        surfaces: ["Resource list", "Settings"],
+        references: ["https://app.example.test/"],
+      },
+    }, {} as never) as string);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    aborted = signal.aborted;
+    throw new ToolLoopStopError("The agent stopped because it kept repeating \"Inspecting shared page\".");
+  }, "components");
+
+  const state = await send;
+  const handoff = "Scope saved. The Component Pack stage continues with capture tools.";
+  assert.equal(JSON.parse(toolResults[0]!).next, handoff);
+  assert.equal(aborted, true, "set-scope must end the setup turn");
+  assert.equal(state.messages.at(-1)?.text, handoff);
+  assert.equal(state.messages.at(-1)?.status, "complete");
+  assert.deepEqual(packStagePrompts,
+    ["Create a Component Pack from https://app.example.test/ with its list and settings pages"]);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
+  const chat = [...harness.chatStates.values()].at(-1);
+  assert.equal(chat?.messages.at(-1)?.text, "Fetched the ZIP files and built the Pack.",
+    "a prompt that repeats a saved reference URL keeps the agent reply");
+});
+
+test("an initial component candidate continues once with the workspace tools, even when its first build fails", async (t) => {
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
+    const live = h.service.canvasTools(h.window);
+    const revision = JSON.parse(await live.find((tool) => tool.name === "canvas_get_state")!
+      .handler!({}, {} as never) as string).revision;
+    await live.find((tool) => tool.name === "canvas_invoke_action")!.handler!({
+      action: "set-scope",
+      expectedRevision: revision,
+      input: {
+        kind: "components",
+        productName: "Example app",
+        surfaces: ["Resource list"],
+        references: ["https://app.example.test/"],
+      },
+    }, {} as never);
+    await new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
+    });
+  }, "components", async (_prompt, h) => {
+    if (packStagePrompts.length > 1) {
+      return { message: "Compared and repaired the components.", changeSet: null, a2uiMessages: [] };
+    }
+    const candidate = makeCandidate(h.service.currentSnapshot(h.window)!);
+    candidate.selectedEvidenceIds = [];
+    candidate.components[0]!.evidenceIds = [];
+    candidate.findings = [{
+      code: "required-evidence",
+      severity: "warning",
+      message: "This draft has no selected evidence.",
+      componentId: "overview",
+      path: null,
+    }];
+    return {
+      message: "Drafted the first candidate.",
+      changeSet: { summary: "Draft the Pack.", candidate },
+      a2uiMessages: [],
+    };
+  });
+
+  await send;
+  assert.equal(packStagePrompts.length, 2);
+  assert.match(packStagePrompts[1]!, /first candidate is saved[\s\S]*pack_build/u);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
+  const chat = [...harness.chatStates.values()].at(-1);
+  assert.equal(chat?.messages.at(-1)?.text, "Compared and repaired the components.");
 });
 
 async function inventoryDownloadHarness(

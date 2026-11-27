@@ -7,6 +7,8 @@ import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
+import { packCoveragePageTypes, packCoveragePlanSchemaV1, packCoverageStates } from "../src/shared/pack-creator.js";
+import { componentPackCoverage, packDesignCategories } from "../src/shared/pack-component-coverage.js";
 import { createPackIntakeState } from "../src/shared/pack-intake.js";
 import {
   createPackChatState,
@@ -16,6 +18,7 @@ import {
   makeBinding,
   makeCandidate,
   makeEvidenceMap,
+  makeReceipt,
   makeReview,
   makeWorkspace,
   sha256,
@@ -110,7 +113,9 @@ async function waitFor(service: PackCreatorService): Promise<PackWorkspaceSnapsh
   for (let attempt = 0; attempt < 100; attempt++) {
     const snapshot = service.currentSnapshot();
     if (snapshot.request?.status === "completed") return snapshot;
-    if (snapshot.request?.status === "failed") assert.fail("Pack candidate generation failed.");
+    if (snapshot.request?.status === "failed") assert.fail(
+      `Pack candidate generation failed: ${snapshot.findings.map((finding) => finding.message).join("; ")}`,
+    );
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   assert.fail("Pack candidate generation did not finish.");
@@ -375,6 +380,7 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
               path: path.join(options.outdir!, name),
               contents: new TextEncoder().encode(contents),
             });
+
             return {
               errors: [],
               warnings: [],
@@ -531,6 +537,524 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   const legacyReloaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(legacyReloaded?.snapshot.build?.status, "succeeded");
   assert.ok(legacyReloaded?.draftPackage?.files.some((file) => file.path === "build/overview.js"));
+});
+
+test("round-trips Component Pack design values and reusable inventory", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-component-design-test-root", fileSystem);
+  const workspace = makeWorkspace();
+  const evidence = makeEvidenceMap(workspace.selectedEvidence);
+  const candidate = makeCandidate(workspace);
+  candidate.files.push(
+    {
+      path: "DESIGN.md",
+      role: "design",
+      content: "# Design System: Product Main\n\n## Components\n\n- Overview\n\n## Page and form patterns\n\n- Resource overview",
+    },
+    {
+      path: "design/values.json",
+      role: "tokens",
+      content: JSON.stringify({ colors: { accent: "#0078d4" } }),
+    },
+    {
+      path: "design/components.json",
+      role: "tokens",
+      content: JSON.stringify({ components: [{ componentId: "overview" }] }),
+    },
+    {
+      path: "design/patterns.json",
+      role: "layout",
+      content: JSON.stringify({
+        schemaVersion: 1,
+        patterns: [{
+          patternId: "resource-overview",
+          name: "Resource overview",
+          type: "detail-overview",
+          evidence: [{
+            sourceUrl: "https://example.test/resource",
+            evidenceId: "evidence-primary",
+            profileId: "desktop-light",
+            stateId: "default",
+          }],
+          layouts: [{
+            profileId: "desktop-light",
+            stateId: "default",
+            breakpoint: { minWidth: 1024, maxWidth: 1280 },
+            regions: [{
+              regionId: "content",
+              role: "content",
+              parentRegionId: null,
+              order: 0,
+              bounds: { x: 0, y: 0, width: 1280, height: 800 },
+              columns: 1,
+              alignment: "stretch",
+              density: "comfortable",
+              scroll: "vertical",
+              sticky: false,
+              spacingTokenIds: ["spacing-gap"],
+              componentPlacementIds: ["overview-placement"],
+            }],
+            placements: [{
+              placementId: "overview-placement",
+              componentId: "overview",
+              regionId: "content",
+              variantId: null,
+              stateId: "default",
+              order: 0,
+              bounds: { x: 16, y: 16, width: 1248, height: 768 },
+            }],
+            form: null,
+          }],
+          componentIds: ["overview"],
+          tokenIds: ["spacing-gap"],
+        }],
+      }),
+    },
+  );
+  candidate.components[0]!.dependencies.tokens = ["design/spacing-gap.json"];
+  candidate.files.push({
+    path: "design/spacing-gap.json",
+    role: "tokens",
+    content: JSON.stringify({ tokenId: "spacing-gap", value: "12px" }),
+  });
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return candidate; },
+    },
+    evidenceReader: {
+      async read(receipt) {
+        const content = evidence.get(receipt.evidenceId);
+        assert.ok(content);
+        return content;
+      },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  await service.saveDraft(makeBinding(generated));
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(loaded);
+  assert.deepEqual(
+    loaded.snapshot.candidate?.output.files.filter((file) =>
+      ["DESIGN.md", "design/values.json", "design/components.json", "design/patterns.json"].includes(file.path))
+      .map((file) => file.path),
+    ["DESIGN.md", "design/values.json", "design/components.json", "design/patterns.json"],
+  );
+  const patterns = JSON.parse(
+    loaded.snapshot.candidate!.output.files.find((file) => file.path === "design/patterns.json")!.content,
+  );
+  assert.equal(patterns.patterns[0].layouts[0].regions[0].componentPlacementIds[0],
+    "overview-placement");
+});
+
+test("stores a matched Component Pack screenshot comparison as fidelity evidence", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    filePath: "references/evidence-primary.png",
+    byteCount: png.byteLength,
+    sha256: sha256(png),
+    renderProfile: {
+      profileId: "desktop-light",
+      width: 1280,
+      height: 800,
+      dpr: 1,
+      uiScale: 100 as const,
+      theme: "light" as const,
+    },
+    locator: { kind: "public-url" as const, value: "https://example.test/resource" },
+    provenance: {
+      kind: "public-web" as const,
+      workspaceId: "workspace-main",
+      workspaceRevision: 0,
+      workspaceGeneration: 1,
+      browserId: "e6312725-7228-4a2d-bcb9-8485808d8432",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateDescription: "Default overview",
+      },
+      url: "https://example.test/resource",
+    },
+  };
+  const workspace = makeWorkspace([receipt]);
+  const store = new PackStore("C:\\pack-component-fidelity-test-root", new MemoryFileSystem());
+  const candidate = makeCandidate(workspace);
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return candidate; },
+    },
+    evidenceReader: {
+      async read() {
+        return {
+          bytes: new Uint8Array(png),
+          mimeType: "image/png",
+          licenseBytes: new TextEncoder().encode("Fixture license text."),
+        };
+      },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  await service.saveDraft(makeBinding(generated));
+  const compared = await service.recordFidelityComparison(makeBinding(generated), {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      status: "matched",
+      threshold: 0.01,
+      channelDifference: 8,
+      width: 1,
+      height: 1,
+      comparedPixels: 1,
+      differingPixels: 0,
+      differingPixelRatio: 0,
+      maskedPixels: 0,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: null,
+      overlayPng: null,
+    },
+  });
+  await service.saveDraft(makeBinding(compared));
+  const confirmed = await service.recordFidelityComparison(makeBinding(compared), {
+    evidenceId: receipt.evidenceId,
+    componentId: "overview",
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+    comparison: {
+      status: "matched",
+      threshold: 0.01,
+      channelDifference: 8,
+      width: 1,
+      height: 1,
+      comparedPixels: 1,
+      differingPixels: 0,
+      differingPixelRatio: 0,
+      maskedPixels: 0,
+      maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: null,
+      overlayPng: null,
+    },
+  });
+  await service.saveDraft(makeBinding(confirmed));
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(loaded?.snapshot.fidelity?.[0]?.status, "matched");
+  assert.equal(
+    loaded?.draftPackage?.manifest.validation.find((item) => item.check === "fidelity")?.status,
+    "passing",
+  );
+  assert.ok(loaded?.draftPackage?.files.some((file) => file.path === "checks/fidelity.json"));
+});
+
+test("persists page-pattern fidelity around 1% only when pixels and structure match", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    filePath: "references/evidence-pattern.png",
+    byteCount: png.byteLength,
+    sha256: sha256(png),
+    renderProfile: {
+      profileId: "desktop-light", width: 1280, height: 800, dpr: 1,
+      uiScale: 100 as const, theme: "light" as const,
+    },
+  };
+  const workspace = makeWorkspace([receipt]);
+  const candidate = makeCandidate(workspace);
+  candidate.files.push({
+    path: "DESIGN.md",
+    role: "design",
+    content: "# Design System\n\n## Page and form patterns\n\n- Overview pattern",
+  });
+  candidate.files.push({
+    path: "design/patterns.json",
+    role: "layout",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      patterns: [{
+        patternId: "overview-pattern",
+        name: "Overview pattern",
+        type: "detail-overview",
+        evidence: [{
+          sourceUrl: "https://example.test/resource",
+          evidenceId: receipt.evidenceId,
+          profileId: "desktop-light",
+          stateId: "default",
+        }],
+        layouts: [{
+          profileId: "desktop-light",
+          stateId: "default",
+          breakpoint: { minWidth: 320, maxWidth: 1280 },
+          regions: [{
+            regionId: "content", role: "content", parentRegionId: null, order: 0,
+            bounds: { x: 0, y: 0, width: 1, height: 1 }, columns: 1,
+            alignment: "stretch", density: "comfortable", scroll: "none",
+            sticky: false, spacingTokenIds: [], componentPlacementIds: ["p1"],
+          }],
+          placements: [{
+            placementId: "p1", componentId: "overview", regionId: "content",
+            variantId: null, stateId: "default", order: 0,
+            bounds: { x: 0, y: 0, width: 1, height: 1 },
+          }],
+          form: null,
+        }],
+        componentIds: ["overview"],
+        tokenIds: [],
+      }],
+    }),
+  });
+  const store = new PackStore("C:\\pack-pattern-fidelity-test-root", new MemoryFileSystem());
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read() {
+      return { bytes: new Uint8Array(png), mimeType: "image/png" };
+    } },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  const input = {
+    patternId: "overview-pattern",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array(png),
+  };
+  const matched = {
+    ...input,
+    status: "matched" as const,
+    comparison: {
+      status: "matched" as const, threshold: 0.01, channelDifference: 8,
+      width: 1, height: 1, comparedPixels: 1, differingPixels: 0,
+      differingPixelRatio: 0.01, maskedPixels: 0, maskedPixelRatio: 0,
+      dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
+    },
+    structureDifferences: [],
+  };
+  const compared = await service.recordPatternFidelityComparison(makeBinding(generated), matched);
+  await service.saveDraft(makeBinding(compared));
+  const failed = await service.recordPatternFidelityComparison(makeBinding(compared), {
+    ...matched,
+    status: "differences-found",
+    comparison: { ...matched.comparison, status: "differences-found", differingPixels: 1, differingPixelRatio: 0.011 },
+    structureDifferences: [{
+      field: "region-order", expected: "content", actual: "header|content",
+    }],
+  });
+  await service.saveDraft(makeBinding(failed));
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(loaded?.snapshot.patternFidelity?.[0]?.status, "differences-found");
+  assert.equal(loaded?.snapshot.patternFidelity?.[0]?.structureDifferences.length, 1);
+  await assert.rejects(
+    store.saveDraft(
+      { ...failed, patternFidelity: [{
+        ...failed.patternFidelity![0]!,
+        status: "matched",
+      }] } as PackWorkspaceSnapshotV1,
+      loaded!.draftPackage!,
+      { workspaceRevision: failed.revision, candidateId: failed.candidate!.candidateId,
+        candidateRevision: failed.candidate!.revision, candidateHash: failed.candidate!.contentHash },
+    ),
+    /Matched limits/u,
+  );
+});
+
+
+test("gates Component Pack preview and completion against the current reviewed evidence", async () => {
+  const profile = makeWorkspace().brief.requestedCompatibility.renderProfiles[0]!;
+  const capture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==";
+  const sources = new Map(["evidence-primary", "evidence-second"].map((id, index) =>
+    [id, Buffer.concat([Buffer.from(capture, "base64"), Buffer.from([index])])]));
+  const evidence = [...sources].map(([id, bytes], index) => ({
+    ...makeReceipt(id),
+    representation: "screenshot" as const,
+    filePath: `references/${id}.png`,
+    sha256: sha256(bytes),
+    byteCount: bytes.byteLength,
+    renderProfile: profile,
+    provenance: {
+      kind: "public-web" as const, url: `https://example.test/view-${index}`,
+      workspaceId: "workspace-main", workspaceRevision: 0, workspaceGeneration: 1,
+      browserId: "e6312725-7228-4a2d-bcb9-8485808d8432", browserOwnerGeneration: 1,
+      navigationGeneration: index + 1,
+      captureContext: {
+        referenceId: "source-main", surfaceId: "overview", profileId: profile.profileId,
+        stateId: "default", stateDescription: "Default view",
+      },
+    },
+  }));
+  const workspace = makeWorkspace(evidence);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedEvidenceIds = evidence.map(({ evidenceId }) => evidenceId);
+  const values = {
+    schemaVersion: 1,
+    categories: Object.fromEntries(Object.keys(packDesignCategories).map((category) => [
+      category, [{ role: category, value: "measured fixture", evidenceId: "evidence-primary" as string | null }],
+    ])),
+  };
+  const bounds = { x: 0, y: 0, width: 10, height: 10 };
+  const patterns = evidence.map(({ evidenceId, provenance }, index) => ({
+    patternId: `overview-${index}`,
+    name: `Overview ${index}`,
+    type: "detail-overview",
+    componentIds: ["overview"],
+    tokenIds: [],
+    evidence: [{ sourceUrl: provenance.url, evidenceId, stateId: "default", profileId: profile.profileId }],
+    layouts: [{
+      stateId: "default", profileId: profile.profileId, breakpoint: { minWidth: 320, maxWidth: 1280 },
+      regions: [{
+        regionId: "content", parentRegionId: null, role: "content", order: 0, bounds, columns: 1,
+        alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
+        spacingTokenIds: [], componentPlacementIds: ["placement"],
+      }],
+      placements: [{
+        placementId: "placement", componentId: "overview", regionId: "content",
+        variantId: null, stateId: "default", order: 0, bounds,
+      }],
+      form: null,
+    }],
+  }));
+  patterns[0]!.evidence.push(patterns[1]!.evidence[0]!);
+  const designFile = { path: "design/values.json", role: "tokens" as const, content: JSON.stringify(values) };
+  const patternsFile = {
+    path: "design/patterns.json", role: "layout" as const,
+    content: JSON.stringify({ schemaVersion: 1, patterns }),
+  };
+  candidate.files.push(designFile, patternsFile, {
+    path: "DESIGN.md", role: "design", content: "## Page and form patterns\n\n- Two overview layouts.",
+  });
+  const plan = packCoveragePlanSchemaV1.parse({
+    schemaVersion: 1,
+    pages: Object.fromEntries(Object.keys(packCoveragePageTypes).map((type) => [type,
+      type === "detail-overview" ? { status: "planned", patternIds: ["overview-0", "overview-1"] }
+        : { status: "not-present", reason: "The controlled fixture navigation has only overview routes.",
+          evidenceIds: ["evidence-primary"] }])),
+    components: [{
+      componentId: "overview",
+      states: Object.fromEntries(packCoverageStates.map((state) => [state, state === "default"
+        ? { status: "capture", stateId: "default" }
+        : { status: "not-applicable", reason: "This overview has no interactive controls.", evidenceIds: [] }])),
+    }],
+  });
+  let builds = 0;
+  const store = new PackStore("C:\\pack-component-coverage", new MemoryFileSystem());
+  const service = new PackCreatorService(workspace, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { async read(receipt) {
+      return { bytes: sources.get(receipt.evidenceId)!, mimeType: "image/png" };
+    } },
+    store,
+    builder: new PackBuildService({
+      resolveDirectory: "C:\\pack-component-coverage-build",
+      loadEsbuild: async () => ({
+        version: "0.28.2",
+        async context(options: BuildOptions) {
+          return {
+            async rebuild() {
+              builds++;
+              return {
+                errors: [], warnings: [],
+                outputFiles: [{
+                  path: path.join(options.outdir!, "build/overview.js"),
+                  contents: new TextEncoder().encode("export default function Overview(){return null}"),
+                }],
+              } as unknown as BuildResult;
+            },
+            cancel() {},
+            async dispose() {},
+          };
+        },
+      }),
+    }),
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace, evidence) });
+  const draft = await waitFor(service);
+  await assert.rejects(service.buildForComponentAgent(makeBinding(draft), false), /Save a Component Pack coverage plan first/u);
+  const planned = service.updateCoveragePlan(plan, makeBinding(draft));
+  const incomplete = structuredClone(planned);
+  const patchFile = (filePath: string, value: unknown) => {
+    incomplete.candidate!.output.files.find((file) => file.path === filePath)!.content = JSON.stringify(value);
+  };
+  patchFile(patternsFile.path, {
+    schemaVersion: 1, patterns: patterns.map((pattern) => ({ ...pattern, evidence: [patterns[0]!.evidence[0]!] })),
+  });
+  patchFile(designFile.path, { ...values, categories: { ...values.categories, motion: [
+    { role: "menu", value: "100ms ease-out", evidenceId: null },
+  ] } });
+  incomplete.coveragePlan!.pages.settings = { status: "not-present", reason: "No settings.", evidenceIds: ["pending"] };
+  const gaps = componentPackCoverage(incomplete).blockers;
+  assert.ok(gaps.some((gap) => gap.includes("1 of 2 distinct reviewed examples")));
+  assert.ok(gaps.some((gap) => gap.includes("Motion durations and easing")));
+  assert.ok(gaps.some((gap) => gap.includes("Settings pages: the absence needs reviewed evidence")));
+
+  await assert.rejects(service.buildForComponentAgent(makeBinding(planned), false), /compare a separate reviewed screenshot/u);
+  assert.equal(builds, 0);
+  const built = await service.buildForComponentAgent(makeBinding(planned), true);
+  assert.equal(built.build?.status, "succeeded");
+  await assert.rejects(service.buildForComponentAgent(makeBinding(built), false), /Pattern overview-1/u);
+  const comparison = {
+    status: "matched" as const, threshold: 0.01, channelDifference: 8,
+    width: 1, height: 1, comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0,
+    maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
+    gap: null, overlayPng: null,
+  };
+  const first = await service.recordFidelityComparison(makeBinding(built), {
+    componentId: "overview", ...patterns[0]!.evidence[0]!, previewPng: sources.get("evidence-primary")!, comparison,
+  });
+  let snapshot = first;
+  for (const pattern of patterns) {
+    for (const example of pattern.evidence) {
+      const hasDifference = pattern.patternId === "overview-1";
+      snapshot = await service.recordPatternFidelityComparison(makeBinding(snapshot), {
+        patternId: pattern.patternId, evidenceId: example.evidenceId,
+        profileId: example.profileId, stateId: example.stateId,
+        previewPng: sources.get(example.evidenceId)!, comparison,
+        status: hasDifference ? "differences-found" : "matched",
+        structureDifferences: hasDifference ? [{ field: "region-order", expected: "content", actual: "header" }] : [],
+      });
+    }
+  }
+  const complete = await service.buildForComponentAgent(makeBinding(snapshot), false);
+  assert.equal(builds, 1, "Completion must not rebuild and invalidate fidelity evidence.");
+  assert.deepEqual(complete.patternFidelity?.map((item) => [item.patternId, item.evidenceId]), [
+    ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
+  ]);
+  assert.match(componentPackCoverage(complete).residualGaps[0] ?? "", /overview-1.*structure differs/u);
+  assert.equal(service.libraryAcceptanceData(makeBinding(complete)).canAccept, false);
+  await service.saveDraft(makeBinding(complete));
+  const stored = await store.loadWorkspace(workspace.workspaceId);
+  assert.deepEqual(stored?.snapshot.coveragePlan, plan);
+  assert.ok(stored?.draftPackage);
+  const reopened = new PackCreatorService({
+    ...stored.snapshot, request: null, progress: [],
+  }, {
+    model: { isModelAvailable: () => false, generatePackCandidate: async () => null },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+  }, stored.draftPackage);
+  const preview = await reopened.requestPreview(makeBinding(reopened.currentSnapshot()), "overview", profile.profileId, "default");
+  assert.equal(preview.preview.status, "blocked");
+  assert.equal(preview.preview.binding?.requestId, stored.snapshot.candidate!.candidateId);
 });
 
 test("failed replacement keeps the last saved Pack candidate available after reload", async () => {

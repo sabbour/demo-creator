@@ -2617,8 +2617,15 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
 
   Napi::Value ReleaseFocus(const Napi::CallbackInfo& info) {
     if (info.Length() != 0) return Napi::Boolean::New(info.Env(), false);
+    // SetFocus returns null when the app window is not active, so check whether
+    // the host still holds focus instead of trusting the SetFocus result alone.
+    if (hostWindow_ && !IsWithinWindow(hostWindow_, GetFocus())) {
+      return Napi::Boolean::New(info.Env(), true);
+    }
     const HWND focused = SetFocus(parent_);
-    return Napi::Boolean::New(info.Env(), focused != nullptr || GetFocus() == parent_);
+    const HWND current = GetFocus();
+    return Napi::Boolean::New(info.Env(), focused != nullptr || current == parent_ ||
+      (hostWindow_ && !IsWithinWindow(hostWindow_, current)));
   }
 
   Napi::Value PageCollectorCapabilities(const Napi::CallbackInfo& info) {

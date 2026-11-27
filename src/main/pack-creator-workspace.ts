@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
+import { parse as parsePublicSuffix } from "tldts";
 import {
   packBriefSchemaV1,
+  packCoveragePlanSchemaV1,
   packCreationTaskSchemaV1,
   packWorkspaceIntakeSchemaV1,
   packSendReviewSchemaV1,
@@ -15,6 +17,7 @@ import {
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
+import { componentCoverageMessage, componentPackCoverage } from "../shared/pack-component-coverage.js";
 import {
   packChatChangeSetRequestSchemaV1,
   packChatCanvasEditRequestSchemaV1,
@@ -65,6 +68,13 @@ import { agentStopMessage, isAgentStopCause } from "../shared/agent-stop-reasons
 import { isToolLoopStopError } from "./agent-tool-loop-guard.js";
 
 const packScopeHandoffMessage = "Scope saved. The Pack stage continues with download tools.";
+const componentScopeHandoffMessage = "Scope saved. The Component Pack stage continues with capture tools.";
+const scopeHandoffMessage = (kind: PackIntakeStateV1["kind"] | undefined): string =>
+  kind === "components" ? componentScopeHandoffMessage : packScopeHandoffMessage;
+const componentCandidateContinuationMessage =
+  "The first candidate is saved. Continue the coverage plan with the workspace tools: capture the " +
+  "remaining pages, components, and states, write the records, build the preview, compare every case, " +
+  "repair the differences, and run pack_build to complete the Pack.";
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
@@ -170,6 +180,16 @@ import {
   type PackIntakeStateV1,
 } from "../shared/pack-intake.js";
 import { validateA2UIMessageStrings } from "./a2ui.js";
+import {
+  compareComponentPngs,
+  comparePatternStructure,
+  type ComponentScreenshotComparison,
+} from "./component-capture-tools.js";
+import {
+  redactCandidateDesignFiles,
+  redactDesignFileContent,
+  redactErrorText,
+} from "./capture-redaction.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -560,6 +580,12 @@ function candidateSelection(snapshot: PackWorkspaceSnapshotV1): PackCandidateSel
   };
 }
 
+/** Evidence locators hold origin and path only; the provenance keeps the full address. */
+function referenceLocatorUrl(value: string): string {
+  const url = new URL(value);
+  return `${url.origin}${url.pathname}`;
+}
+
 function sameBinding(left: PackWorkspaceBindingV1, right: PackWorkspaceBindingV1): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
@@ -660,6 +686,8 @@ export interface PackCreatorWorkspaceOptions {
     packScopeKey?: string,
   ): Promise<void>;
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
+  capturePreview?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Uint8Array>;
+  capturePreviewStructure?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Record<string, unknown>>;
   getSharedBrowserId?(window: ReferenceBrowserWindow): string | null;
   decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
@@ -740,6 +768,41 @@ export class PackCreatorWorkspaceService {
         this.iconWorkspaceTaskFiles.delete(changedWindow);
       }
     });
+  }
+
+  /**
+   * A capture belongs to a saved reference when it has the same origin and path.
+   * Hash and query changes are SPA routes of the same reference. A host in the same
+   * registrable domain also matches when this Pack already approved it, as after a
+   * same-site sign-in redirect. The capture keeps its full address as provenance.
+   */
+  private isSameReferencePage(
+    window: ReferenceBrowserWindow,
+    savedUrl: string,
+    capturedUrl: string,
+  ): boolean {
+    let saved: URL;
+    let current: URL;
+    try {
+      saved = new URL(savedUrl);
+      current = new URL(capturedUrl);
+    } catch {
+      return false;
+    }
+    const trimPath = (value: string) => value.replace(/\/+$/u, "") || "/";
+    if (trimPath(saved.pathname) !== trimPath(current.pathname)) return false;
+    if (saved.origin === current.origin) return true;
+    if (saved.protocol !== current.protocol || saved.port !== current.port) return false;
+    const savedSite = parsePublicSuffix(saved.hostname, { allowPrivateDomains: true });
+    const currentSite = parsePublicSuffix(current.hostname, { allowPrivateDomains: true });
+    if (savedSite.isIp || currentSite.isIp || !savedSite.domain ||
+        savedSite.domain !== currentSite.domain) {
+      return false;
+    }
+    const owner = this.options.browserOwners.getBrowserBinding(window);
+    const scopeKey = owner?.packScopeKey ??
+      (owner?.kind === "pack-workspace" ? `pack:${owner.workspaceId}` : undefined);
+    return this.isPackOriginApproved(window, current.origin, scopeKey);
   }
 
   private isPackOriginApproved(
@@ -1567,7 +1630,7 @@ export class PackCreatorWorkspaceService {
       if (workspace?.kind === "component") {
         const current = workspace.workspace.service.currentSnapshot();
         if (current.candidate) {
-            await this.withActivePackToolWrite(window, async () => {
+          const buildPreview = this.withActivePackToolWrite(window, async () => {
               const built = await workspace.workspace.service.build(
                 workspaceBinding(current), active.controller.signal);
               const component = built.candidate?.output.components[0];
@@ -1577,6 +1640,26 @@ export class PackCreatorWorkspaceService {
                   workspaceBinding(built), component.componentId, profile.profileId);
               }
             });
+          // The first request cannot write, build, or compare because the
+          // workspace tools need a saved candidate. Continue once with them,
+          // so the agent can also repair a failed first build.
+          const next = proposed ? this.currentPackChatWorkspace(window) : undefined;
+          if (next?.kind !== "component") {
+            await buildPreview;
+          } else {
+            await buildPreview.catch((error: unknown) => {
+              if (active.controller.signal.aborted) throw error;
+            });
+            if (!active.controller.signal.aborted) {
+              await this.continuePromotedPackChat(
+                window,
+                this.bindingForPackChatWorkspace(window, next),
+                active.review.modelId,
+                componentCandidateContinuationMessage,
+                active.controller.signal,
+              );
+            }
+          }
         }
       }
     }
@@ -1660,7 +1743,7 @@ export class PackCreatorWorkspaceService {
     const queuedDownload = Boolean(active.requestedDownload);
     const handoffText = queuedDownload
       ? "Scope saved. Downloading the discovered icons and building the Pack."
-      : packScopeHandoffMessage;
+      : scopeHandoffMessage(current.kind);
     const updated = packIntakeStateSchemaV1.parse({
       ...current,
       revision: current.revision + 1,
@@ -1694,9 +1777,11 @@ export class PackCreatorWorkspaceService {
       const stopped = active.controller.signal.aborted;
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       const workspace = this.currentPackChatWorkspace(window);
-      const snapshot = workspace?.kind === "icons" ? workspace.service.currentSnapshot(window) : null;
-      if (!snapshot) throw error;
-      await this.mutatePackChat(window, snapshot.workspaceId, (state) => ({
+      const workspaceId = workspace?.kind === "icons"
+        ? workspace.service.currentSnapshot(window)?.workspaceId
+        : workspace?.workspace.service.currentSnapshot().workspaceId;
+      if (!workspaceId) throw error;
+      await this.mutatePackChat(window, workspaceId, (state) => ({
         ...state,
         messages: [...state.messages, {
           messageId: `message-${randomUUID()}`,
@@ -2142,7 +2227,7 @@ export class PackCreatorWorkspaceService {
       }
       const output = validatePackCandidateOutput({
         ...after.snapshot.candidate!.output,
-        files: result.files,
+        files: redactCandidateDesignFiles(result.files),
       }, candidateSelection(after.snapshot));
       await this.withActivePackToolWrite(window, async () => {
         after.workspace.service.replaceCandidate(output, after.binding);
@@ -2175,7 +2260,7 @@ export class PackCreatorWorkspaceService {
           return await handler(args, invocation.signal);
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -2206,10 +2291,12 @@ export class PackCreatorWorkspaceService {
         async (raw, signal) => {
           const input = z.strictObject({ path: z.string() }).parse(raw);
           const { result } = await execute({ kind: "read", path: input.path }, signal);
-          if (result.result.kind !== "read") throw new Error("The Pack workspace read did not return a file.");
+          const readResult = result.result;
+          if (readResult.kind !== "read") throw new Error("The Pack workspace read did not return a file.");
+          const role = result.files.find((file) => file.path === readResult.path)?.role;
           return JSON.stringify({
-            path: result.result.path,
-            content: result.result.content,
+            path: readResult.path,
+            content: redactDesignFileContent(readResult.path, role, readResult.content).content,
           });
         },
       ),
@@ -2238,12 +2325,13 @@ export class PackCreatorWorkspaceService {
           if (existing && role !== existing.role) {
             throw new Error("The Pack workspace file role cannot change.");
           }
+          const safeContent = redactDesignFileContent(input.path, role, input.content).content;
           const { result } = await this.withActivePackToolWrite(window, () =>
             execute({
               kind: "write",
               path: input.path,
               role,
-              content: input.content,
+              content: safeContent,
             }, signal));
           return JSON.stringify({
             path: input.path,
@@ -2255,10 +2343,11 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_build",
-        "Build the current Pack with the fixed isolated compiler.",
-        {},
+        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft for comparison without completing the Pack.",
+        { previewOnly: { type: "boolean" } },
         [],
-        async (_raw, signal) => {
+        async (raw, signal) => {
+          const { previewOnly = false } = z.strictObject({ previewOnly: z.boolean().optional() }).parse(raw);
           const { workspace, binding } = assertCurrent();
           const task = this.activePackChatRequests.get(window);
           const publish = task
@@ -2273,16 +2362,7 @@ export class PackCreatorWorkspaceService {
           if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 0) + 1;
           let snapshot;
           try {
-            snapshot = await workspace.service.build(binding, signal, publish);
-            if (snapshot.build?.status === "succeeded" &&
-                snapshot.candidate?.output.components[0] &&
-                snapshot.candidate.output.compatibility.renderProfiles[0]) {
-              await workspace.service.requestPreview(
-                workspaceBinding(snapshot),
-                snapshot.candidate.output.components[0].componentId,
-                snapshot.candidate.output.compatibility.renderProfiles[0].profileId,
-              );
-            }
+            snapshot = await workspace.service.buildForComponentAgent(binding, previewOnly, signal, publish);
           } finally {
             if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 1) - 1;
           }
@@ -2291,11 +2371,14 @@ export class PackCreatorWorkspaceService {
             this.refreshActivePackChatBinding(window, chat);
           }
           return JSON.stringify({
-            status: snapshot.build?.status ?? "not-run",
+            status: snapshot.build?.status === "succeeded"
+              ? (previewOnly ? "preview-built" : "complete")
+              : snapshot.build?.status ?? "not-run",
             buildHash: snapshot.build?.status === "succeeded"
               ? snapshot.build.buildHash
               : null,
             diagnostics: snapshot.build?.diagnostics ?? [],
+            residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
           });
         },
       ),
@@ -2390,7 +2473,7 @@ export class PackCreatorWorkspaceService {
           return await handler(args, invocation.signal, invocation.toolCallId);
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -2444,7 +2527,7 @@ export class PackCreatorWorkspaceService {
           });
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -2530,10 +2613,12 @@ export class PackCreatorWorkspaceService {
         async (raw, signal) => {
           const input = z.strictObject({ path: packPathSchema }).parse(raw);
           const { result } = await executeWorkspace({ kind: "read", path: input.path }, signal);
-          if (result.result.kind !== "read") throw new Error("The icon Pack workspace read did not return a file.");
+          const readResult = result.result;
+          if (readResult.kind !== "read") throw new Error("The icon Pack workspace read did not return a file.");
+          const role = result.files.find((file) => file.path === readResult.path)?.role;
           return JSON.stringify({
-            path: result.result.path,
-            content: result.result.content,
+            path: readResult.path,
+            content: redactDesignFileContent(readResult.path, role, readResult.content).content,
           });
         },
       ),
@@ -2566,11 +2651,12 @@ export class PackCreatorWorkspaceService {
           if (existing && role !== existing.role) {
             throw new Error("The Pack workspace file role cannot change.");
           }
+          const safeContent = redactDesignFileContent(input.path, role, input.content).content;
           const { result, snapshot: afterSnapshot } = await executeWorkspace({
             kind: "write",
             path: input.path,
             role,
-            content: input.content,
+            content: safeContent,
           }, signal);
           return JSON.stringify({
             path: input.path,
@@ -2661,7 +2747,7 @@ export class PackCreatorWorkspaceService {
           return await handler(args, invocation.signal);
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -2820,6 +2906,7 @@ export class PackCreatorWorkspaceService {
           referenceId: { type: "string" },
           surfaceId: { type: "string" },
           profileId: { type: "string" },
+          stateId: { type: "string" },
         },
         required: ["surfaceId"],
         additionalProperties: false,
@@ -2832,9 +2919,13 @@ export class PackCreatorWorkspaceService {
             referenceId: packIdSchema.optional(),
             surfaceId: packIdSchema,
             profileId: packIdSchema.optional(),
+            stateId: packIdSchema.optional(),
           }).parse(raw);
           const workspace = this.requireWorkspace(window);
           const snapshot = workspace.service.currentSnapshot();
+          if (!snapshot.coveragePlan) {
+            throw new Error("Save the coverage plan in the Canvas before capturing screenshots.");
+          }
           const referenceId = input.referenceId ?? snapshot.brief.sourceIds[0];
           if (!referenceId) throw new Error("Add a reference before capturing component evidence.");
           const profileId = input.profileId ??
@@ -2849,7 +2940,10 @@ export class PackCreatorWorkspaceService {
             referenceId,
             surfaceId: input.surfaceId,
             profileId,
-            stateDescription: `Evidence for ${input.surfaceId} at ${profileId}.`,
+            stateDescription: input.stateId
+              ? `State ${input.stateId} for ${input.surfaceId} at ${profileId}.`
+              : `Evidence for ${input.surfaceId} at ${profileId}.`,
+            ...(input.stateId ? { stateId: input.stateId } : {}),
           });
           const active = this.activePackChatRequests.get(window);
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
@@ -2866,9 +2960,10 @@ export class PackCreatorWorkspaceService {
           } finally {
             if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
           }
+
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -2876,6 +2971,147 @@ export class PackCreatorWorkspaceService {
     }];
   }
 
+  async compareComponentScreenshots(
+    window: ReferenceBrowserWindow,
+    args: {
+      evidenceId: string;
+      componentId: string;
+      profileId: string;
+      stateId: string;
+    },
+  ): Promise<ComponentScreenshotComparison> {
+    return this.withActivePackToolWrite(window, async () => {
+      const workspace = this.requireWorkspace(window);
+      let snapshot = workspace.service.currentSnapshot();
+      const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
+      const component = snapshot.candidate?.output.components.find((item) =>
+        item.componentId === args.componentId);
+      if (!receipt || !component || !component.evidenceIds.includes(args.evidenceId)) {
+        throw new Error("The comparison evidence is not linked to the current component.");
+      }
+      if (receipt.representation !== "screenshot" || receipt.review !== "reviewed") {
+        throw new Error("Review a source screenshot before comparing it with the preview.");
+      }
+      const previewBinding = await this.comparisonPreview(workspace, args.componentId, args.profileId, args.stateId);
+      snapshot = workspace.service.currentSnapshot();
+      if (!previewBinding || !this.options.capturePreview) {
+        throw new Error("Open the matching isolated Pack preview before comparing screenshots.");
+      }
+      const source = await workspace.evidenceStore.read(receipt);
+      if (source.mimeType !== "image/png") {
+        throw new Error("Component screenshot comparison needs lossless PNG evidence.");
+      }
+      const previewPng = await this.options.capturePreview(window, previewBinding);
+      const comparison = compareComponentPngs(source.bytes, previewPng);
+      const updated = await workspace.service.recordFidelityComparison(
+        workspaceBinding(snapshot),
+        { ...args, previewPng, comparison },
+      );
+      await workspace.service.saveDraft(
+        workspaceBinding(updated),
+        () => this.assertPackChatWorkspaceCurrent(
+          window,
+          { kind: "component", workspace },
+          workspaceBinding(updated),
+        ),
+      );
+      return comparison;
+    });
+  }
+
+  async comparePatternScreenshots(
+    window: ReferenceBrowserWindow,
+    args: { evidenceId: string; patternId: string; profileId: string; stateId: string },
+  ): Promise<{
+    status: "matched" | "differences-found" | "evidence-missing";
+    differingPixelRatio: number | null;
+    structureDifferences: ReturnType<typeof comparePatternStructure>["differences"];
+  }> {
+    return this.withActivePackToolWrite(window, async () => {
+      const workspace = this.requireWorkspace(window);
+      let snapshot = workspace.service.currentSnapshot();
+      const patternsFile = snapshot.candidate?.output.files.find((file) =>
+        file.path === "design/patterns.json");
+      if (!patternsFile) throw new Error("Capture and save design/patterns.json before comparing a pattern.");
+      const patternRecord = JSON.parse(patternsFile.content) as {
+        patterns: Array<{
+          patternId: string;
+          evidence: Array<{ evidenceId: string; profileId: string; stateId: string }>;
+          layouts: Array<Record<string, unknown> & { profileId: string; stateId: string }>;
+        }>;
+      };
+      const pattern = patternRecord.patterns.find((item) => item.patternId === args.patternId);
+      const layout = pattern?.layouts.find((item) =>
+        item.profileId === args.profileId && item.stateId === args.stateId);
+      if (!pattern || !layout || !pattern.evidence.some((item) =>
+        item.evidenceId === args.evidenceId && item.profileId === args.profileId &&
+        item.stateId === args.stateId)) {
+        throw new Error("The comparison case is not linked to the saved page pattern.");
+      }
+      const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === args.evidenceId);
+      if (!receipt || receipt.representation !== "screenshot" || receipt.review !== "reviewed") {
+        throw new Error("Review the page-pattern screenshot before comparing it.");
+      }
+      const root = (layout.placements as Array<{ componentId: string; stateId: string | null }>)[0];
+      const componentId = root?.componentId;
+      const defaultState = snapshot.coveragePlan?.components.find((item) =>
+        item.componentId === componentId)?.states.default;
+      const binding = componentId
+        ? await this.comparisonPreview(workspace, componentId, args.profileId, root.stateId ??
+          (defaultState?.status === "capture" ? defaultState.stateId : "default"))
+        : null;
+      snapshot = workspace.service.currentSnapshot();
+      if (!binding || !this.options.capturePreview || !this.options.capturePreviewStructure) {
+        throw new Error("Open the matching isolated Pack preview before comparing the page pattern.");
+      }
+      const source = await workspace.evidenceStore.read(receipt);
+      const preview = await this.options.capturePreview(window, binding);
+      const actualStructure = await this.options.capturePreviewStructure(window, binding);
+      const pixels = compareComponentPngs(source.bytes, preview);
+      const structure = comparePatternStructure(layout, actualStructure);
+      const status = pixels.status === "evidence-missing"
+        ? "evidence-missing"
+        : pixels.status === "differences-found" || structure.status === "differences-found"
+          ? "differences-found" : "matched";
+      const updated = await workspace.service.recordPatternFidelityComparison(
+        workspaceBinding(snapshot),
+        {
+          ...args,
+          comparison: pixels,
+          previewPng: preview,
+          structureDifferences: structure.differences,
+          status,
+        },
+      );
+      await workspace.service.saveDraft(
+        workspaceBinding(updated),
+        () => this.assertPackChatWorkspaceCurrent(
+          window,
+          { kind: "component", workspace },
+          workspaceBinding(updated),
+        ),
+      );
+      return {
+        status,
+        differingPixelRatio: pixels.differingPixelRatio,
+        structureDifferences: structure.differences,
+      };
+    });
+  }
+
+  private async comparisonPreview(
+    workspace: OpenPackWorkspace,
+    componentId: string,
+    profileId: string,
+    stateId: string,
+  ) {
+    const service = workspace.service;
+    const snapshot = service.currentSnapshot();
+    if (!snapshot.coveragePlan) return service.currentPreviewBinding(componentId, profileId);
+    const closed = await service.closePreview(workspaceBinding(snapshot));
+    await service.requestPreview(workspaceBinding(closed), componentId, profileId, stateId);
+    return service.currentPreviewBinding(componentId, profileId, stateId);
+  }
   private synthesizeDraftEvidence(
     window: ReferenceBrowserWindow,
     capture: PackBrowserCapturePreviewV1,
@@ -2895,7 +3131,7 @@ export class PackCreatorWorkspaceService {
       sourceRevision: snapshot.revision,
       captureRevision: capture.provenance.navigationGeneration,
       locator: capture.provenance.kind === "public-web"
-        ? { kind: "public-url", value: capture.provenance.url }
+        ? { kind: "public-url", value: referenceLocatorUrl(capture.provenance.url) }
         : { kind: "opaque", value: `synthetic-fixture:${capture.provenance.fixtureId}` },
       capturedAt: capture.capturedAt,
       productBuild: "Product build not recorded.",
@@ -2987,7 +3223,15 @@ export class PackCreatorWorkspaceService {
         canvasType: "pack-components",
         canvasId: snapshot.workspaceId,
         revision: snapshot.revision,
-        state: { brief: snapshot.brief, references: await this.options.store.listReferences(snapshot.workspaceId) },
+        state: {
+          brief: snapshot.brief,
+          references: await this.options.store.listReferences(snapshot.workspaceId),
+          coveragePlan: snapshot.coveragePlan ?? null,
+          coverage: componentPackCoverage(snapshot),
+          evidence: snapshot.selectedEvidence.map(({ evidenceId, review, renderProfile }) => ({
+            evidenceId, review, profileId: renderProfile?.profileId ?? null,
+          })),
+        },
       };
     };
     const capabilities = () => {
@@ -2997,7 +3241,7 @@ export class PackCreatorWorkspaceService {
         ? ["set-scope"]
         : state === "pack-icons"
           ? ["update-brief", "select-icons", "set-source", "acquire-icons"]
-          : ["set-brief", "add-reference", "remove-reference", "capture", "validate", "build", "accept"];
+          : ["set-brief", "set-coverage-plan", "add-reference", "remove-reference", "capture", "validate", "build", "accept"];
       const objectSchema = (properties: Record<string, unknown>, required: string[]) => ({
         type: "object",
         properties,
@@ -3024,6 +3268,7 @@ export class PackCreatorWorkspaceService {
         }, ["assetIds"]),
         "set-source": objectSchema({ sourceLabel: { type: "string" } }, ["sourceLabel"]),
         "set-brief": objectSchema({ brief: { type: "object", additionalProperties: true } }, ["brief"]),
+        "set-coverage-plan": objectSchema({ plan: z.toJSONSchema(packCoveragePlanSchemaV1) }, ["plan"]),
         "add-reference": objectSchema({ url: { type: "string", format: "uri" } }, ["url"]),
         "remove-reference": objectSchema({ referenceId: { type: "string" } }, ["referenceId"]),
         "acquire-icons": objectSchema({
@@ -3105,7 +3350,7 @@ export class PackCreatorWorkspaceService {
         return JSON.stringify({
           status: "applied",
           state: await read(),
-          ...(handoff ? { next: packScopeHandoffMessage } : {}),
+          ...(handoff ? { next: scopeHandoffMessage(this.packIntakes.get(window)?.kind) } : {}),
         });
       }
       const workspace = this.currentPackChatWorkspace(window);
@@ -3147,7 +3392,16 @@ export class PackCreatorWorkspaceService {
       } else {
         const snapshot = workspace.workspace.service.currentSnapshot();
         if (request.expectedRevision !== snapshot.revision) throw new Error("The Pack Canvas revision is stale.");
-        if (request.action === "set-brief") {
+        if (request.action === "set-coverage-plan") {
+          const { plan } = z.strictObject({ plan: packCoveragePlanSchemaV1 }).parse(request.input);
+          await this.withActivePackToolWrite(window, async () => {
+            const updated = workspace.workspace.service.updateCoveragePlan(plan, workspaceBinding(snapshot));
+            const binding = workspaceBinding(updated);
+            const assertCurrent = () => this.assertSaveOwnerCurrent(window, workspace.workspace, binding);
+            if (updated.candidate) await workspace.workspace.service.saveDraft(binding, assertCurrent);
+            else await workspace.workspace.service.saveBrief(binding, assertCurrent);
+          });
+        } else if (request.action === "set-brief") {
           const input = z.strictObject({ brief: packBriefSchemaV1 }).parse(request.input);
           workspace.workspace.service.updateBrief(input.brief, workspaceBinding(snapshot));
           await workspace.workspace.service.saveBrief(
@@ -3209,7 +3463,7 @@ export class PackCreatorWorkspaceService {
           return await handler(args);
         } catch (error) {
           return {
-            textResultForLlm: error instanceof Error ? error.message : String(error),
+            textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         }
@@ -3251,9 +3505,9 @@ export class PackCreatorWorkspaceService {
   }
 
   /**
-   * Ends the setup turn once an icon scope is complete, so the Pack stage with download tools continues.
-   * A setup turn that already discovered an icon inventory, or called `pack_download_icons`, has every
-   * tool it needs to finish, so main lets it finish.
+   * Ends the setup turn once an icon or component scope is complete, so the Pack stage continues with
+   * its own tools. A setup turn that already discovered an icon inventory, or called
+   * `pack_download_icons`, has every tool it needs to finish, so main lets it finish.
    */
   private async scheduleIntakeScopeHandoff(window: ReferenceBrowserWindow): Promise<boolean> {
     const active = this.activePackIntakeRequests.get(window);
@@ -3274,9 +3528,11 @@ export class PackCreatorWorkspaceService {
   }
 
   private intakeScopeReadyForHandoff(state: PackIntakeStateV1): boolean {
-    return state.kind === "icons" && state.scope.references.length > 0 &&
-      this.packIntakeReadyForWorkspace(state) &&
-      Boolean(this.options.getIconCollections?.() && this.options.model.generateIconPackChatResponse);
+    if (!state.scope.references.length || !this.packIntakeReadyForWorkspace(state)) return false;
+    if (state.kind === "icons") {
+      return Boolean(this.options.getIconCollections?.() && this.options.model.generateIconPackChatResponse);
+    }
+    return state.kind === "components" && Boolean(this.options.model.generatePackChatResponse);
   }
 
   private refreshActivePackChatBinding(
@@ -4075,8 +4331,14 @@ export class PackCreatorWorkspaceService {
       prompt = JSON.stringify({
         brief: snapshot.brief,
         references: selectedReferences,
-        candidate: snapshot.candidate?.output ?? null,
+        candidate: snapshot.candidate?.output
+          ? {
+              ...snapshot.candidate.output,
+              files: redactCandidateDesignFiles(snapshot.candidate.output.files),
+            }
+          : null,
         canvasChanges: currentCanvasChanges,
+        coveragePlan: snapshot.coveragePlan ?? null,
         history: state.messages.filter((message) => message.status === "complete").slice(-40)
           .map(({ role, text }) => ({ role, text })),
         selectedEvidence: context.textEvidence,
@@ -5343,34 +5605,38 @@ export class PackCreatorWorkspaceService {
         const response = packChatResponseSchemaV1.parse(raw);
         responseMessage = response.message;
         const explicitReferences = this.extractPackIntakeReferences(review.message);
+        let newReferenceUrl: string | null = null;
         if (explicitReferences.length) {
           const url = explicitReferences[0]!;
           const current = workspace.workspace.service.currentSnapshot();
           const existing = (await this.options.store.listReferences(current.workspaceId))
             .find((reference) => current.brief.sourceIds.includes(reference.referenceId) && reference.url === url);
-          if (!existing) {
-            const change: PackChatWorkspaceChangeV1 = { kind: "add-reference", url };
-            const parsed = packChatWorkspaceChangeSchemaV1.parse(change);
-            changeSet = {
-              changeSetId: `change-${randomUUID()}`,
-              requestId: review.reviewId,
-              binding: review.binding,
-              summary: "Add this reference to the Pack scope.",
-              change: parsed,
-              changeHash: packChatChangeHash(parsed),
-              contentHash: packChatChangeHash(parsed),
-              status: "proposed",
-            };
-          } else {
-            responseMessage = "This URL is already a Pack reference.";
-          }
+          if (!existing) newReferenceUrl = url;
+        }
+        if (newReferenceUrl) {
+          const change: PackChatWorkspaceChangeV1 = { kind: "add-reference", url: newReferenceUrl };
+          const parsed = packChatWorkspaceChangeSchemaV1.parse(change);
+          changeSet = {
+            changeSetId: `change-${randomUUID()}`,
+            requestId: review.reviewId,
+            binding: review.binding,
+            summary: "Add this reference to the Pack scope.",
+            change: parsed,
+            changeHash: packChatChangeHash(parsed),
+            contentHash: packChatChangeHash(parsed),
+            status: "proposed",
+          };
         } else if (response.changeSet) {
           const snapshot = workspace.workspace.service.currentSnapshot();
           if ("candidate" in response.changeSet) {
             const candidateValue = typeof response.changeSet.candidate === "string"
               ? JSON.parse(response.changeSet.candidate)
               : response.changeSet.candidate;
-            const candidate = validatePackCandidateOutput(candidateValue, candidateSelection(snapshot));
+            const parsedCandidate = validatePackCandidateOutput(candidateValue, candidateSelection(snapshot));
+            const candidate = validatePackCandidateOutput({
+              ...parsedCandidate,
+              files: redactCandidateDesignFiles(parsedCandidate.files),
+            }, candidateSelection(snapshot));
             if (JSON.stringify(candidate.identity.product) !== JSON.stringify(snapshot.brief.product) ||
                 JSON.stringify(candidate.compatibility) !== JSON.stringify(snapshot.brief.requestedCompatibility)) {
               throw new Error("The Pack response does not match the current product brief.");
@@ -5768,6 +6034,27 @@ export class PackCreatorWorkspaceService {
     return workspace.evidenceStore.reviewItems(snapshot.selectedEvidence.map((receipt) => receipt.evidenceId));
   }
 
+  async readEvidence(
+    window: ReferenceBrowserWindow,
+    evidenceId: string,
+  ): Promise<{ mimeType: string; bytes: Uint8Array }> {
+    const workspace = this.requireWorkspace(window);
+    const receipt = workspace.service.currentSnapshot().selectedEvidence
+      .find((item) => item.evidenceId === evidenceId);
+    if (!receipt || receipt.representation !== "screenshot") {
+      throw new Error("The reviewed Pack capture is not available.");
+    }
+    const content = await workspace.evidenceStore.read(receipt);
+    return { mimeType: content.mimeType, bytes: content.bytes };
+  }
+
+  readArtifact(
+    window: ReferenceBrowserWindow,
+    filePath: string,
+  ): { mimeType: string; bytes: Uint8Array } {
+    return this.requireWorkspace(window).service.readDraftArtifact(filePath);
+  }
+
   selectEvidence(
     window: ReferenceBrowserWindow,
     bindingValue: unknown,
@@ -5820,7 +6107,7 @@ export class PackCreatorWorkspaceService {
           captured.browserId !== request.browserId ||
           !savedReferenceUrl ||
           (captured.origin.kind === "public-web" &&
-            new URL(captured.origin.url).href !== new URL(savedReferenceUrl).href) ||
+            !this.isSameReferencePage(window, savedReferenceUrl, captured.origin.url)) ||
           !validOrigin ||
           !Number.isSafeInteger(captured.pixelWidth) || !Number.isSafeInteger(captured.pixelHeight) ||
           !(captured.png instanceof Uint8Array) || captured.png.byteLength === 0 ||
@@ -5842,6 +6129,7 @@ export class PackCreatorWorkspaceService {
           surfaceId: request.surfaceId,
           profileId: request.profileId,
           stateDescription: request.stateDescription,
+          ...(request.stateId ? { stateId: request.stateId } : {}),
         },
         ...(captured.origin.kind === "synthetic-fixture"
           ? { fixtureId: captured.origin.fixtureId }
@@ -5946,7 +6234,7 @@ export class PackCreatorWorkspaceService {
       sourceRevision: 0,
       captureRevision: pending.capture.provenance.navigationGeneration,
       locator: provenance.kind === "public-web"
-        ? { kind: "public-url", value: provenance.url }
+        ? { kind: "public-url", value: referenceLocatorUrl(provenance.url) }
         : { kind: "opaque", value: `synthetic-fixture:${provenance.fixtureId}` },
       capturedAt: pending.capture.capturedAt,
       productBuild: "Product build not recorded.",
@@ -6146,7 +6434,12 @@ export class PackCreatorWorkspaceService {
         result = await workspace.service.build(command.binding);
         break;
       case "open-preview":
-        result = await workspace.service.requestPreview(command.binding, command.componentId, command.profileId);
+        result = await workspace.service.requestPreview(
+          command.binding,
+          command.componentId,
+          command.profileId,
+          command.stateId,
+        );
         break;
       case "close-preview":
         result = await workspace.service.closePreview(command.binding);

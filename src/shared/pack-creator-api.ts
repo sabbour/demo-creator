@@ -163,6 +163,7 @@ export const packBrowserCaptureRequestSchemaV1 = z.strictObject({
   surfaceId: packIdSchema,
   profileId: packIdSchema,
   stateDescription: packTextSchema,
+  stateId: packIdSchema.optional(),
 });
 export type PackBrowserCaptureRequestV1 = z.infer<typeof packBrowserCaptureRequestSchemaV1>;
 

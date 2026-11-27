@@ -235,6 +235,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     taskId: string,
   ): Promise<import("./pack-creator.js").PackCreationTaskV1>;
   listPackEvidence(): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1[]>;
+  readPackEvidence(evidenceId: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
+  readPackArtifact(filePath: string): Promise<{ mimeType: string; bytes: Uint8Array }>;
   selectPackEvidence(binding: import("./pack-creator.js").PackWorkspaceBindingV1, evidenceIds: string[]): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
   discardPackBrowserCapture(request: import("./pack-creator-api.js").PackBrowserCaptureDiscardV1): Promise<boolean>;

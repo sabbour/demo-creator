@@ -44,7 +44,7 @@ function harness(createSession: DraftClient["createSession"]) {
     createSession,
   };
   const session: DraftSession = {
-    async getSelectedAgent() { return "pack"; },
+    async getSelectedAgent() { return "pack-component"; },
     async sendAndWait() {
       sends++;
       throw new Error("No model request is allowed in this fixture.");

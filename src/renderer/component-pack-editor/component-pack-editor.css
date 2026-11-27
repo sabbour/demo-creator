@@ -1,0 +1,740 @@
+.workspace.pack-creator-open .content {
+  overflow: hidden;
+}
+
+.component-pack-editor {
+  min-height: 100%;
+  width: 100%;
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+}
+
+.component-pack-layout {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  min-height: 100%;
+}
+
+.component-pack-navigator {
+  min-width: 0;
+  padding: var(--size160) var(--size100);
+  border-right: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-navigator-title,
+.component-pack-inventory-heading {
+  margin: 0 0 var(--size80);
+  padding-inline: var(--size80);
+  font-size: var(--fontSizeCaption);
+  font-weight: 600;
+}
+
+.component-pack-navigator nav,
+.component-pack-inventory {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--size40);
+}
+
+.component-pack-inventory {
+  margin-top: var(--size160);
+  padding-top: var(--size120);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-nav-item,
+.component-pack-inventory-item,
+.component-pack-link,
+.component-pack-button,
+.component-pack-browse {
+  min-height: 32px;
+  border: 0;
+  border-radius: var(--borderRadiusMedium);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.component-pack-nav-item,
+.component-pack-inventory-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--size80);
+  padding: var(--size60) var(--size80);
+}
+
+.component-pack-nav-item.active,
+.component-pack-inventory-item.active,
+.component-pack-nav-item:hover,
+.component-pack-inventory-item:hover {
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground1);
+}
+
+.component-pack-nav-item.active,
+.component-pack-inventory-item.active {
+  font-weight: 600;
+}
+
+.component-pack-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.component-pack-search,
+.component-pack-select select,
+.component-pack-button {
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.component-pack-search {
+  display: flex;
+  min-width: 0;
+  min-height: 34px;
+  align-items: center;
+  gap: var(--size60);
+  padding: 0 var(--size100);
+}
+
+.component-pack-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+}
+
+.component-pack-select {
+  display: inline-flex;
+  min-width: 0;
+}
+
+.component-pack-select select {
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 var(--size100);
+}
+
+.component-pack-inventory-results {
+  max-height: calc(100vh - 500px);
+  min-height: 120px;
+  overflow: auto;
+  padding: var(--size40);
+}
+
+.component-pack-inventory-item {
+  min-height: 42px;
+  white-space: normal;
+}
+
+.component-pack-status-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: var(--borderRadiusCircular);
+  background: var(--colorNeutralForeground3);
+}
+
+.component-pack-status-dot.matched,
+.component-pack-badge.positive {
+  background: var(--colorStatusSuccessForeground1);
+}
+
+.component-pack-status-dot.differences-found,
+.component-pack-badge.danger {
+  background: var(--colorStatusDangerForeground1);
+}
+
+.component-pack-status-dot.evidence-missing {
+  background: var(--colorStatusWarningForeground1);
+}
+
+.component-pack-content {
+  min-width: 0;
+  overflow: auto;
+  background: var(--colorNeutralBackground1);
+}
+
+.component-pack-page {
+  min-width: 0;
+  padding: var(--size200) var(--size240);
+}
+
+.component-pack-page h2,
+.component-pack-page h3,
+.component-pack-page p {
+  margin-top: 0;
+}
+
+.component-pack-page h2 {
+  margin-bottom: var(--size60);
+  font-size: var(--fontSizeSubtitle);
+  line-height: var(--lineHeightSubtitle);
+}
+
+.component-pack-page h3 {
+  margin-bottom: var(--size60);
+  font-size: var(--fontSizeSubtitle2);
+  line-height: var(--lineHeightSubtitle2);
+}
+
+.component-pack-heading-row,
+.component-pack-section-heading,
+.component-pack-detail-heading,
+.component-pack-pattern-toolbar,
+.component-pack-detail-footer,
+.component-pack-swatch-row,
+.component-pack-summary,
+.component-pack-value-row,
+.component-pack-comparison-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--size80);
+}
+
+.component-pack-heading-row,
+.component-pack-section-heading,
+.component-pack-detail-heading,
+.component-pack-pattern-toolbar {
+  justify-content: space-between;
+}
+
+.component-pack-heading-row > div,
+.component-pack-detail-heading > div {
+  min-width: 0;
+}
+
+.component-pack-muted,
+.component-pack-loading,
+.component-pack-breadcrumb {
+  color: var(--colorNeutralForeground3);
+}
+
+.component-pack-link {
+  padding: 0;
+  color: var(--colorBrandForeground1);
+}
+
+.component-pack-link:hover {
+  text-decoration: underline;
+}
+
+.component-pack-button {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: var(--size60);
+  padding: var(--size40) var(--size100);
+  font-weight: 600;
+}
+
+.component-pack-button:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.component-pack-button.primary {
+  border-color: var(--colorBrandBackground);
+  background: var(--colorBrandBackground);
+  color: var(--colorNeutralForegroundOnBrand);
+}
+
+.component-pack-summary {
+  margin: var(--size120) 0 var(--size200);
+  padding: var(--size80) 0;
+  border-block: 1px solid var(--colorNeutralStroke2);
+  font-size: var(--fontSizeCaption);
+}
+
+.component-pack-summary > span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--size60);
+}
+
+.component-pack-badge {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0 var(--size80);
+  font-size: var(--fontSizeCaption);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.component-pack-badge.positive {
+  background: var(--colorStatusSuccessBackground1);
+  color: var(--colorStatusSuccessForeground1);
+}
+
+.component-pack-badge.warning {
+  background: var(--colorStatusWarningBackground1);
+  color: var(--colorStatusWarningForeground1);
+}
+
+.component-pack-badge.danger {
+  background: var(--colorStatusDangerBackground1);
+  color: var(--colorStatusDangerForeground1);
+}
+
+.component-pack-badge.neutral {
+  background: var(--colorNeutralBackground4);
+  color: var(--colorNeutralForeground2);
+}
+
+.component-pack-queue {
+  overflow: hidden;
+  margin-bottom: var(--size200);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+}
+
+.component-pack-queue-row {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr) 126px;
+  min-height: 42px;
+  align-items: center;
+  gap: var(--size100);
+  padding: var(--size60) var(--size100);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-queue-row:first-child {
+  border-top: 0;
+}
+
+.component-pack-queue-row > div {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: var(--size40) var(--size80);
+}
+
+.component-pack-thumbnails {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--size100);
+}
+
+.component-pack-thumbnail,
+.component-pack-comparison-pane,
+.component-pack-design-group {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.component-pack-thumbnail-bar,
+.component-pack-pane-bar {
+  display: flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size80);
+  padding: var(--size60) var(--size100);
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-evidence-frame,
+.component-pack-rebuild-viewport {
+  display: grid;
+  min-height: 150px;
+  place-items: center;
+  padding: var(--size120);
+  background: var(--colorNeutralBackground3);
+}
+
+.component-pack-thumbnail .component-pack-evidence-frame {
+  min-height: 180px;
+  max-height: 210px;
+  overflow: hidden;
+  align-items: start;
+}
+
+.component-pack-evidence-image {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.component-pack-design-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--size160);
+}
+
+.component-pack-design-group {
+  padding: var(--size120);
+}
+
+.component-pack-value-row {
+  min-height: 30px;
+}
+
+.component-pack-value-row code {
+  margin-left: auto;
+}
+
+.component-pack-swatch {
+  width: 24px;
+  height: 18px;
+  flex: 0 0 auto;
+  border: 1px solid var(--colorNeutralStrokeAccessible);
+  border-radius: var(--borderRadiusSmall);
+}
+
+.component-pack-spacing-sample {
+  min-width: 2px;
+  height: 8px;
+  background: var(--colorBrandBackground);
+}
+
+.component-pack-motion-sample {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  margin-left: var(--size120);
+  border-radius: var(--borderRadiusSmall);
+  background: var(--colorBrandBackground);
+}
+
+.component-pack-motion-sample.playing,
+.component-pack-motion-sample.end-state {
+  transform: translateX(32px);
+  border-radius: var(--borderRadiusCircular);
+  transition: transform 180ms ease-out, border-radius 180ms ease-out;
+}
+
+.component-pack-states {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  overflow: hidden;
+  margin: var(--size120) 0 var(--size160);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-state {
+  display: flex;
+  min-height: 126px;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: var(--size20);
+  border: 0;
+  border-right: 1px solid var(--colorNeutralStroke2);
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  background: transparent;
+  padding: var(--size80);
+  text-align: left;
+  font-weight: 600;
+}
+
+.component-pack-state > .component-pack-state-note {
+  font-size: var(--fontSizeCaption);
+}
+
+.component-pack-state:nth-child(5n) {
+  border-right: 0;
+}
+
+.component-pack-state:nth-last-child(-n+5) {
+  border-bottom: 0;
+}
+
+.component-pack-state.active {
+  background: var(--colorBrandBackground2);
+  box-shadow: inset 0 0 0 1px var(--colorBrandBackground);
+}
+
+.component-pack-state-note {
+  color: var(--colorNeutralForeground3);
+  font-size: var(--fontSizeCaption);
+  font-weight: 400;
+}
+
+.component-pack-state-preview {
+  display: grid;
+  width: 100%;
+  min-height: 74px;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusSmall);
+  background: var(--colorNeutralBackground1);
+  padding: var(--size40);
+}
+
+.component-pack-state-image {
+  display: block;
+  width: 100%;
+  max-height: 68px;
+  object-fit: contain;
+}
+
+.component-pack-isolated-frame {
+  display: block;
+  width: 100%;
+  min-height: inherit;
+  border: 0;
+}
+
+.component-pack-isolated-frame:focus-visible {
+  outline: 2px solid var(--colorFocusRing);
+  outline-offset: 2px;
+}
+
+.component-pack-state-missing {
+  color: var(--colorNeutralForeground3);
+  font-size: var(--fontSizeCaption);
+  font-weight: 400;
+  text-align: center;
+}
+
+.component-pack-state:disabled {
+  color: var(--colorNeutralForegroundDisabled);
+}
+
+.component-pack-preview-switch {
+  display: none;
+  margin-bottom: var(--size80);
+  gap: var(--size80);
+}
+
+.component-pack-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--size100);
+}
+
+.component-pack-component-comparison .component-pack-evidence-frame,
+.component-pack-component-comparison .component-pack-rebuild-viewport {
+  min-height: 182px;
+}
+
+.component-pack-component-comparison .component-pack-evidence-image {
+  max-height: 160px;
+  object-fit: contain;
+}
+
+.component-pack-pattern-comparison .component-pack-evidence-frame,
+.component-pack-pattern-comparison .component-pack-rebuild-viewport {
+  min-height: 336px;
+}
+
+.component-pack-pattern-comparison .component-pack-evidence-image {
+  max-height: 336px;
+  object-fit: contain;
+}
+
+.component-pack-comparison-pane {
+  position: relative;
+}
+
+.component-pack-comparison-pane > .component-pack-button {
+  position: absolute;
+  inset: var(--size60) var(--size60) auto auto;
+  min-height: 28px;
+}
+
+.show-pixels .component-pack-rebuild-viewport {
+  background-image: linear-gradient(rgb(219 52 87 / 24%), rgb(219 52 87 / 24%));
+  background-position: bottom;
+  background-repeat: no-repeat;
+  background-size: 100% 6px;
+}
+
+.show-regions .component-pack-evidence-frame,
+.show-regions .component-pack-rebuild-viewport {
+  outline: 1px dashed var(--colorBrandForeground1);
+  outline-offset: -6px;
+}
+
+.component-pack-inspection {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--size160);
+  margin-top: var(--size160);
+  padding-top: var(--size120);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-structure-difference {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--size60);
+}
+
+.component-pack-detail-footer,
+.component-pack-form-details {
+  margin-top: var(--size120);
+  padding-top: var(--size100);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-detail-footer {
+  justify-content: space-between;
+}
+
+.component-pack-pill,
+.component-pack-sample-tag {
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground4);
+  padding: var(--size20) var(--size60);
+}
+
+.component-pack-sample-tag {
+  border: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeCaption);
+}
+
+.component-pack-coverage-gap {
+  display: flex;
+  min-height: 40px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size120);
+  padding: var(--size60) var(--size80);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-coverage-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.component-pack-coverage-table th,
+.component-pack-coverage-table td {
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  padding: var(--size80);
+}
+
+.component-pack-coverage-table th {
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-preview-failure {
+  text-align: center;
+}
+
+.component-pack-browse {
+  display: none;
+  margin: var(--size100) var(--size120) 0;
+  padding: var(--size40) var(--size80);
+}
+
+@media (max-width: 1040px) {
+  .component-pack-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .component-pack-browse {
+    display: inline-flex;
+  }
+
+  .component-pack-navigator {
+    display: none;
+    border-right: 0;
+    border-bottom: 1px solid var(--colorNeutralStroke2);
+  }
+
+  .component-pack-layout.nav-open .component-pack-navigator {
+    display: block;
+  }
+
+  .component-pack-inventory-results {
+    max-height: 300px;
+  }
+
+  .component-pack-thumbnails {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .component-pack-design-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 850px) {
+  .component-pack-preview-switch {
+    display: flex;
+  }
+
+  .component-pack-comparison {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .component-pack-comparison-pane {
+    display: none;
+  }
+
+  .component-pack-comparison-pane.visible {
+    display: block;
+  }
+
+  .component-pack-inspection {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 570px) {
+  .component-pack-page {
+    padding: var(--size120);
+  }
+
+  .component-pack-badge.danger,
+  .component-pack-status-dot.differences-found {
+    color: var(--colorNeutralForegroundOnBrand);
+  }
+
+  .component-pack-states {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .component-pack-state:nth-child(n) {
+    border-right: 1px solid var(--colorNeutralStroke2);
+    border-bottom: 1px solid var(--colorNeutralStroke2);
+  }
+
+  .component-pack-state:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .component-pack-state:nth-last-child(-n+2) {
+    border-bottom: 0;
+  }
+
+  .component-pack-thumbnails,
+  .component-pack-design-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .component-pack-queue-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .component-pack-motion-sample {
+    transition: none;
+  }
+}

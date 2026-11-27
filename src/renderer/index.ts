@@ -4156,15 +4156,20 @@ function renderVoiceControllerUi(): void {
   chatVoiceDiscardButton.disabled = state.phase !== "review";
 }
 
-function chatAgentLabel(isPackWorkspace: boolean): "Pack agent" | "Demo agent" {
-  return isPackWorkspace ? "Pack agent" : "Demo agent";
+function chatAgentLabel(
+  isPackWorkspace: boolean,
+  isComponentPack = false,
+): "Component Pack agent" | "Pack agent" | "Demo agent" {
+  if (!isPackWorkspace) return "Demo agent";
+  return isComponentPack ? "Component Pack agent" : "Pack agent";
 }
 
 function renderChatPanel(): void {
   const isWelcome = isHomeDestination();
   const isPackChat = packScreen;
   updateM1dReferenceBrowserPanel();
-  mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat);
+  mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
+    Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)));
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
   renderPackChatToolStatus();
@@ -12815,6 +12820,10 @@ function renderContent(): void {
         onPackChatStateChange: (state) => {
           replacePackChatState(state);
           renderChatPanel();
+        },
+        onOpenPackReferences: () => {
+          packView = "references";
+          render();
         },
         onBeforeCanvasEdit: async () => {
           if (packChatRequestActive) await stopPackChatRequest();

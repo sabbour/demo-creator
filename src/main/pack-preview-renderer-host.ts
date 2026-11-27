@@ -35,6 +35,7 @@ const previewMessageEncoder = new TextEncoder();
 
 interface PackPreviewMainFramePort {
   url: string;
+  executeJavaScript?(source: string, userGesture?: boolean): Promise<unknown>;
 }
 
 interface PackPreviewIpcEventPort {
@@ -266,6 +267,7 @@ interface PackPreviewWebContentsPort {
   on(event: "did-finish-load", listener: () => void): void;
   on(event: "render-process-gone", listener: () => void): void;
   on(event: "ipc-message", listener: (event: PackPreviewIpcEventPort, channel: string, ...args: unknown[]) => void): void;
+  capturePage?(): Promise<{ toPNG(): Buffer }>;
 }
 
 interface PackPreviewWebContentsViewPort {
@@ -364,6 +366,99 @@ export class PackPreviewRendererHost {
   private openingBinding: PackPreviewBindingV1 | undefined;
 
   constructor(private readonly options: PackPreviewRendererHostOptions) {}
+
+  async capturePng(bindingValue: PackPreviewBindingV1): Promise<Uint8Array> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    const active = this.active;
+    if (!active || !this.isCurrent(active) || !active.ready ||
+        !active.layout.visible || !active.layout.bounds.width || !active.layout.bounds.height ||
+        JSON.stringify(active.binding) !== JSON.stringify(binding)) {
+      throw new PackPreviewRendererHostError("The isolated Pack preview is not ready for capture.");
+    }
+    const capturePage = active.view.webContents.capturePage;
+    if (typeof capturePage !== "function" || active.view.webContents.isDestroyed()) {
+      throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
+    }
+    const image = await capturePage.call(active.view.webContents);
+    const png = new Uint8Array(image.toPNG());
+    if (!png.byteLength || png.byteLength > packLimitsV1.outputBytes) {
+      throw new PackPreviewRendererHostError("The Pack preview screenshot exceeds its byte limit.");
+    }
+    return png;
+  }
+
+  async capturePatternStructure(bindingValue: PackPreviewBindingV1): Promise<Record<string, unknown>> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    const active = this.active;
+    const execute = active?.view.webContents.mainFrame.executeJavaScript;
+    if (!active || !this.isCurrent(active) || !active.ready ||
+        JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
+      throw new PackPreviewRendererHostError("The isolated Pack preview is not ready for structural capture.");
+    }
+    const result = await execute.call(active.view.webContents.mainFrame, `(() => {
+      const visible = (element) => {
+        const style = getComputedStyle(element);
+        const box = element.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+      };
+      const regionElements = Array.from(document.querySelectorAll("[data-region-role]"))
+        .filter(visible).slice(0, 24);
+      const regionIds = new Map(regionElements.map((element, index) =>
+        [element, element.id || "region-" + (index + 1)]));
+      const parentRegion = (element) => {
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+          const id = regionIds.get(parent);
+          if (id) return id;
+        }
+        return null;
+      };
+      const regions = regionElements.map((element, index) => ({
+          regionId: element.id || "region-" + (index + 1),
+          parentRegionId: parentRegion(element),
+          role: element.getAttribute("data-region-role") || element.localName,
+        }));
+      const owner = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          const id = regionIds.get(current);
+          if (id) return id;
+        }
+        return null;
+      };
+      const placementElements = Array.from(document.querySelectorAll(
+        "[data-component-id], [data-demo-target], button, input, select, textarea, [contenteditable]",
+      )).filter(visible).slice(0, 96);
+      const placements = placementElements.map((element, index) => ({
+        placementId: "placement-" + (index + 1),
+        componentId: element.getAttribute("data-component-id") ||
+          element.getAttribute("data-demo-target") || element.localName,
+        regionId: owner(element),
+        order: index,
+      }));
+      const form = {
+        groups: Array.from(document.querySelectorAll("fieldset, [data-form-group]"))
+          .filter(visible).slice(0, 24).map((element, index) => ({
+            groupId: element.id || "group-" + (index + 1),
+            fieldPlacementIds: placements.filter((placement) => element.contains(
+              placementElements[Number(placement.placementId.slice(10)) - 1],
+            )).map((placement) => placement.placementId),
+          })),
+        actions: placements.filter((placement) => placement.componentId === "button" ||
+          String(placement.componentId).startsWith("button-"))
+          .map((placement, index) => ({ placementId: placement.placementId, role: index === 0 ? "primary" : "secondary", order: index })),
+        steps: Array.from(document.querySelectorAll("[data-wizard-step], [aria-current='step']"))
+          .filter(visible).slice(0, 24).map((element, index) => ({
+            stepId: element.id || "step-" + (index + 1),
+            groupIds: [],
+            navigationActionPlacementIds: [],
+          })),
+      };
+      return { regions, placements, form };
+    })()`, true);
+    if (!result || typeof result !== "object") {
+      throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
+    }
+    return result as Record<string, unknown>;
+  }
 
   async open(inputValue: PackPreviewRendererHostOpenV1): Promise<PackPreviewRendererHostHandle> {
     if (this.active || this.opening) throw new Error("Close the current Pack preview before opening another.");

@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   packIdSchema, packTextSchema, packRevisionSchema, packHashSchema, packFindingSchemaV1,
   packEvidenceReceiptSchemaV1, packCompatibilitySchemaV1, packCandidateOutputSchemaV1,
-  packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1,
+  packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1, packPathSchema,
 } from "./packs.js";
 import { packPreviewStateSchemaV1 } from "./pack-runtime.js";
 
@@ -36,6 +36,45 @@ export const packPlanSchemaV1 = z.strictObject({
   })).min(1).max(128),
 });
 export type PackPlanV1 = z.infer<typeof packPlanSchemaV1>;
+export const packCoveragePageTypes = {
+  "list-browse": "Lists and browse pages",
+  "detail-overview": "Detail and overview pages",
+  "create-edit-form": "Create and edit forms",
+  wizard: "Wizards",
+  settings: "Settings pages",
+  "side-panel": "Blades and side panels",
+  dialog: "Dialogs",
+  "empty-state": "Empty states",
+  "error-state": "Error states",
+  dashboard: "Dashboards",
+} as const;
+export const packCoverageStates = [
+  "default", "hover", "focus-visible", "pressed", "open", "selected",
+  "disabled", "invalid", "loading", "empty",
+] as const;
+const coverageReason = z.strictObject({
+  reason: z.string().trim().min(1).max(300),
+  evidenceIds: z.array(packIdSchema).max(8),
+});
+export const packCoveragePlanSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  pages: z.partialRecord(z.enum(Object.keys(packCoveragePageTypes) as
+    Array<keyof typeof packCoveragePageTypes>), z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("planned"), patternIds: z.array(packIdSchema).max(64) }),
+    coverageReason.extend({ status: z.literal("not-present") }),
+  ])),
+  components: z.array(z.strictObject({
+    componentId: packIdSchema,
+    states: z.partialRecord(z.enum(packCoverageStates), z.discriminatedUnion("status", [
+      z.strictObject({ status: z.literal("capture"), stateId: packIdSchema }),
+      coverageReason.extend({ status: z.enum(["not-applicable", "blocked"]) }),
+    ])),
+  })).max(64).refine(
+    (items) => new Set(items.map((item) => item.componentId)).size === items.length,
+    "Each component needs one state matrix.",
+  ),
+});
+export type PackCoveragePlanV1 = z.infer<typeof packCoveragePlanSchemaV1>;
 export const packCreatorWorkflowOutputSchemaV1 = z.discriminatedUnion("kind", [
   z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("plan"), plan: packPlanSchemaV1 }),
   z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("candidate"), candidate: packCandidateOutputSchemaV1 }),
@@ -52,6 +91,45 @@ export const packWorkspaceBindingSchemaV1 = z.strictObject({
   browserEpoch: packRevisionSchema.nullable(),
 });
 export type PackWorkspaceBindingV1 = z.infer<typeof packWorkspaceBindingSchemaV1>;
+export const packComponentFidelityResultSchemaV1 = z.strictObject({
+  componentId: packIdSchema,
+  evidenceId: packIdSchema,
+  profileId: packIdSchema,
+  stateId: packIdSchema,
+  status: z.enum(["matched", "differences-found", "evidence-missing"]),
+  threshold: z.number().min(0).max(1),
+  differingPixelRatio: z.number().min(0).max(1).nullable(),
+  differingPixels: z.number().int().nonnegative(),
+  comparedPixels: z.number().int().nonnegative(),
+  maskedPixelRatio: z.number().min(0).max(1).nullable(),
+  dimensionDelta: z.strictObject({
+    width: z.number().int().nonnegative().nullable(),
+    height: z.number().int().nonnegative().nullable(),
+  }),
+  evidencePaths: z.array(packPathSchema).max(128),
+  reason: packTextSchema.nullable(),
+  comparedAt: z.iso.datetime({ offset: true }),
+});
+export type PackComponentFidelityResultV1 = z.infer<typeof packComponentFidelityResultSchemaV1>;
+export const packPatternStructureDifferenceSchemaV1 = z.strictObject({
+  field: z.enum(["region-order", "component-placement", "form-group", "form-action", "wizard-step"]),
+  expected: z.string().max(4096),
+  actual: z.string().max(4096),
+});
+export const packPatternFidelityResultSchemaV1 = z.strictObject({
+  patternId: packIdSchema,
+  evidenceId: packIdSchema,
+  profileId: packIdSchema,
+  stateId: packIdSchema,
+  status: z.enum(["matched", "differences-found", "evidence-missing"]),
+  threshold: z.number().min(0).max(1),
+  differingPixelRatio: z.number().min(0).max(1).nullable(),
+  structureDifferences: z.array(packPatternStructureDifferenceSchemaV1).max(128),
+  evidencePaths: z.array(packPathSchema).max(128),
+  reason: packTextSchema.nullable(),
+  comparedAt: z.iso.datetime({ offset: true }),
+});
+export type PackPatternFidelityResultV1 = z.infer<typeof packPatternFidelityResultSchemaV1>;
 export const packSaveAcknowledgementSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   workspaceId: packIdSchema,
@@ -114,6 +192,7 @@ export const packCreatorCommandSchemaV1 = z.discriminatedUnion("kind", [
   z.strictObject({ ...commandEnvelope, kind: z.literal("save-draft") }),
   z.strictObject({
     ...commandEnvelope, kind: z.literal("open-preview"), componentId: packIdSchema, profileId: packIdSchema,
+    stateId: packIdSchema.optional(),
   }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("close-preview") }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("cancel") }),
@@ -128,6 +207,7 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
   }).nullable(),
   brief: packBriefSchemaV1, selectedEvidence: z.array(packEvidenceReceiptSchemaV1).max(128),
   plan: packPlanSchemaV1.nullable(),
+  coveragePlan: packCoveragePlanSchemaV1.nullable().optional(),
   progress: z.array(z.strictObject({
     sequence: packRevisionSchema, requestId: packIdSchema, stepId: packIdSchema.nullable(),
     status: z.enum(["started", "completed", "blocked", "failed", "cancelled"]), message: packTextSchema,
@@ -141,6 +221,8 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
   preview: packPreviewStateSchemaV1,
   findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
   browser: packBrowserAcknowledgementSchemaV1.nullable(),
+  fidelity: z.array(packComponentFidelityResultSchemaV1).max(128).optional(),
+  patternFidelity: z.array(packPatternFidelityResultSchemaV1).max(128).optional(),
   creationTask: packCreationTaskSchemaV1.nullable().optional(),
 });
 export type PackWorkspaceSnapshotV1 = z.infer<typeof packWorkspaceSnapshotSchemaV1>;

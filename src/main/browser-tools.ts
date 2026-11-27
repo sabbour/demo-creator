@@ -1,5 +1,6 @@
 import type { Tool } from "@github/copilot-sdk";
 import type { BrowserOwnerToken } from "./browser-owner-adapters.js";
+import { componentCaptureToolNames } from "./component-capture-tools.js";
 
 export const browserToolNames = [
   "browser_list_tabs",
@@ -20,6 +21,7 @@ export const browserToolNames = [
   "browser_press",
   "browser_scroll",
   "browser_navigate",
+  ...componentCaptureToolNames,
 ] as const;
 
 export type BrowserToolName = typeof browserToolNames[number];
@@ -39,6 +41,10 @@ export interface BrowserToolBinding {
 const allBrowserTools = new Set<BrowserToolName>(browserToolNames);
 
 export function ownerBrowserTools(_owner: BrowserOwnerToken | null): ReadonlySet<BrowserToolName> {
+  if (_owner?.kind === "project") {
+    return new Set([...allBrowserTools].filter((name) =>
+      !(componentCaptureToolNames as readonly string[]).includes(name)));
+  }
   return allBrowserTools;
 }
 

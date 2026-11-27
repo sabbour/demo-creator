@@ -14,6 +14,8 @@ export const packCreatorIpcChannels = {
   continueCreationTask: "pack-creator:continue-creation-task",
   stopCreationTask: "pack-creator:stop-creation-task",
   listEvidence: "pack-creator:list-evidence",
+  readEvidence: "pack-creator:read-evidence",
+  readArtifact: "pack-creator:read-artifact",
   selectEvidence: "pack-creator:select-evidence",
   captureBrowserEvidence: "pack-creator:capture-browser-evidence",
   discardBrowserCapture: "pack-creator:discard-browser-capture",

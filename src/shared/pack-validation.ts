@@ -5,6 +5,7 @@ import {
   packCandidateOutputSchemaV1, packCandidateOutputSchemaV2IconCollection, packManifestSchemaV1,
   packManifestSchemaV2IconCollection, packLibraryRecordSchemaV1, packLocalSchemaV1,
   packBuildResultSchemaV1, packLimitsV1, packLimitsIconCollectionV2, packValidationChecksV1,
+  packPatternsSchemaV1,
   packIconCollectionValidationChecksV2, type PackCandidateOutputV1,
   type PackCandidateOutputV2IconCollection, type PackManifestV1, type PackManifestV2IconCollection,
   type PackManifest, type PackLibraryRecordV1, type PackIconCollectionEvidenceReceiptV2,
@@ -121,7 +122,7 @@ export function validatePaths(files: readonly { path: string }[]): void {
 }
 const extensions: Record<PackFileV1["role"], readonly string[]> = {
   source: [".tsx", ".ts"], style: [".css"], tokens: [".json"], theme: [".json"], layout: [".json"],
-  "test-fixture": [".json"], "built-js": [".js"], "built-css": [".css"], "source-map": [".map"],
+  "test-fixture": [".json"], design: [".md"], "built-js": [".js"], "built-css": [".css"], "source-map": [".map"],
   font: [".woff2"], "icon-original": [".svg", ".png", ".webp"],
   "icon-transformed": [".svg", ".png", ".webp"], capture: [".png", ".jpg", ".jpeg", ".webp", ".json", ".txt"],
   "test-evidence": [".png", ".json", ".txt"], license: [".txt"],
@@ -136,7 +137,7 @@ function validateFileRoles(files: readonly { path: string; role: PackFileV1["rol
 }
 function validateMime(files: readonly PackFileV1[]): void {
   const mimeByExtension: Record<string, string> = {
-    tsx: "text/typescript", ts: "text/typescript", css: "text/css", json: "application/json",
+    tsx: "text/typescript", ts: "text/typescript", css: "text/css", json: "application/json", md: "text/plain",
     map: "application/json", js: "text/javascript", png: "image/png", jpg: "image/jpeg",
     jpeg: "image/jpeg", webp: "image/webp", svg: "image/svg+xml", woff2: "font/woff2", txt: "text/plain",
   };
@@ -340,10 +341,17 @@ export function validatePackCandidateOutput(value: unknown, selection: PackCandi
       let json: unknown;
       try { json = JSON.parse(file.content); } catch { throw new PackContractError(file.path, "Invalid JSON file."); }
       assertBoundedJson(json, true);
+      if (file.path === "design/patterns.json") validatePatternsRecord(json, candidate);
     }
   }
   requireThat(bytes <= packLimitsV1.sourceBytes, "files.content", "Source byte limit reached.");
   validateComponents(candidate.components, candidate.files, new Set(candidate.selectedEvidenceIds), new Set(candidate.selectedAssetIds));
+  const patternsFile = candidate.files.find((file) => file.path === "design/patterns.json");
+  const designSummary = candidate.files.find((file) => file.path === "DESIGN.md");
+  if (patternsFile) {
+    requireThat(designSummary?.content.match(/^## Page and form patterns$/mu),
+      "files.DESIGN.md", "DESIGN.md must include a Page and form patterns section.");
+  }
   for (const finding of candidate.findings) {
     if (finding.componentId !== null) requireThat(candidate.components.some((c) => c.componentId === finding.componentId), "findings.componentId", "Unknown component.");
     if (finding.path !== null) requireThat(candidate.files.some((f) => f.path === finding.path), "findings.path", "Unknown file.");
@@ -354,6 +362,71 @@ export function validatePackCandidateOutput(value: unknown, selection: PackCandi
     "components.evidenceIds", `Missing evidence finding for "${component.componentId}".`);
   }
   return candidate;
+}
+
+export function validatePatternsRecord(value: unknown, candidate?: PackCandidateOutputV1) {
+  const patterns = parse(packPatternsSchemaV1, value);
+  unique(patterns.patterns.map((pattern) => pattern.patternId), "patterns.patternId");
+  if (!candidate) return patterns;
+  const componentIds = new Set(candidate.components.map((component) => component.componentId));
+  const evidenceIds = new Set(candidate.selectedEvidenceIds);
+  const profileIds = new Set(candidate.compatibility.renderProfiles.map((profile) => profile.profileId));
+  const tokenIds = new Set(candidate.components.flatMap((component) =>
+    component.dependencies.tokens.map((path) => path.replace(/^.*[/\\]/u, "").replace(/\.[^.]+$/u, ""))));
+  for (const pattern of patterns.patterns) {
+    unique(pattern.componentIds, `pattern.${pattern.patternId}.componentIds`);
+    unique(pattern.tokenIds, `pattern.${pattern.patternId}.tokenIds`);
+    for (const componentId of pattern.componentIds) {
+      requireThat(componentIds.has(componentId), `pattern.${pattern.patternId}.componentIds`,
+        `Unknown component "${componentId}".`);
+    }
+    for (const tokenId of pattern.tokenIds) {
+      requireThat(tokenIds.has(tokenId) || componentIds.has(tokenId),
+        `pattern.${pattern.patternId}.tokenIds`, `Unknown token "${tokenId}".`);
+    }
+    for (const example of pattern.evidence) {
+      requireThat(evidenceIds.has(example.evidenceId) &&
+        profileIds.has(example.profileId), `pattern.${pattern.patternId}.evidence`,
+      "Pattern evidence and profile must belong to this candidate.");
+    }
+    for (const layout of pattern.layouts) {
+      requireThat(profileIds.has(layout.profileId), `pattern.${pattern.patternId}.layouts`,
+        `Unknown profile "${layout.profileId}".`);
+      unique(layout.regions.map((region) => region.regionId),
+        `pattern.${pattern.patternId}.regions`);
+      unique(layout.placements.map((placement) => placement.placementId),
+        `pattern.${pattern.patternId}.placements`);
+      const placements = new Map(layout.placements.map((placement) => [placement.placementId, placement]));
+      const regions = new Map(layout.regions.map((region) => [region.regionId, region]));
+      for (const placement of layout.placements) {
+        requireThat(regions.has(placement.regionId) && componentIds.has(placement.componentId),
+          `pattern.${pattern.patternId}.placements`, "Pattern placement references must resolve.");
+      }
+      for (const region of layout.regions) {
+        requireThat(region.order >= 0 && region.parentRegionId === null ||
+          regions.has(region.parentRegionId!), `pattern.${pattern.patternId}.regions`,
+        "A pattern region parent must resolve.");
+        requireThat(region.order === layout.regions
+          .findIndex((item) => item.regionId === region.regionId),
+        `pattern.${pattern.patternId}.regions`, "Region order must match array order.");
+        for (const placementId of region.componentPlacementIds) {
+          requireThat(placements.get(placementId)?.regionId === region.regionId,
+            `pattern.${pattern.patternId}.regions`, "Region placement references must resolve.");
+        }
+      }
+      if (layout.form) {
+        for (const field of layout.form.fields) {
+          requireThat(placements.has(field.placementId), `pattern.${pattern.patternId}.form`,
+            "Form field placement must resolve.");
+        }
+        for (const action of layout.form.actions) {
+          requireThat(placements.has(action.placementId), `pattern.${pattern.patternId}.form`,
+            "Form action placement must resolve.");
+        }
+      }
+    }
+  }
+  return patterns;
 }
 
 export interface PackCandidateSelectionV2IconCollection {
@@ -1044,7 +1117,7 @@ export function validatePackPackageBytes(
     const expected = inventory.get(file.path);
     requireThat(expected && expected.byteCount === file.bytes.byteLength && expected.sha256 === sha256(file.bytes),
       file.path, "File size or SHA-256 mismatch.");
-    if (["source", "style", "tokens", "theme", "layout", "test-fixture"].includes(expected.role)) {
+    if (["source", "style", "tokens", "theme", "layout", "test-fixture", "design"].includes(expected.role)) {
       let content: string;
       try { content = new TextDecoder("utf-8", { fatal: true }).decode(file.bytes); }
       catch { throw new PackContractError(file.path, "Invalid UTF-8."); }
@@ -1127,7 +1200,8 @@ export function validatePackWorkspaceSnapshot(value: unknown, sha256: PackSha256
   if (workspace.preview.status !== "not-run" && workspace.preview.binding) {
     const binding = workspace.preview.binding;
     requireThat(binding.workspaceId === workspace.workspaceId && binding.workspaceRevision === workspace.revision &&
-      binding.requestId === workspace.request?.requestId && binding.candidateId === workspace.candidate?.candidateId &&
+      binding.requestId === (workspace.request?.requestId ?? workspace.candidate?.candidateId) &&
+      binding.candidateId === workspace.candidate?.candidateId &&
       binding.candidateRevision === workspace.candidate?.revision && binding.candidateHash === workspace.candidate?.contentHash &&
       workspace.build?.status === "succeeded" && binding.buildHash === workspace.build.buildHash, "preview.binding", "Stale preview.");
   }

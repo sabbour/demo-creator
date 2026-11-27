@@ -5,6 +5,9 @@ import {
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
+import { componentPackCoverage } from "../shared/pack-component-coverage.js";
+import type { ComponentPackEditorState } from "./component-pack-editor/model.js";
+import { renderComponentPackEditor } from "./component-pack-editor/editor.js";
 import type {
   PackIntakeCreateRequestV1,
   PackIntakeReferenceRequestV1,
@@ -72,6 +75,8 @@ export interface PackCreatorOptions {
     | "onPackPreviewSettingsChanged"
     | "setPackPreviewLayout"
     | "listPackEvidence"
+    | "readPackEvidence"
+    | "readPackArtifact"
     | "listPackWorkspaces"
     | "deletePack"
     | "updatePackChatFromCanvas"
@@ -117,6 +122,7 @@ export interface PackCreatorOptions {
   registerExitGuard?(guard: ((appExit?: boolean) => Promise<boolean>) | null): void;
   getPackReferences?(): Array<{ referenceId: string; url: string }>;
   getPackBrowserId?(): string | null;
+  onOpenPackReferences?(): void;
   openReference?(referenceId: string): Promise<void>;
   addPackToDemo(
     projectId: string,
@@ -490,6 +496,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     profileName: string;
   } | null = null;
   let selectedCueId = "";
+  let componentEditorState: ComponentPackEditorState | undefined;
   let allowInitialSnapshot = true;
   let busy = "";
   let notice = "";
@@ -667,6 +674,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     intakeCanvasDraft = null;
     briefCanvasDraft = null;
     candidateCanvasDraft = null;
+    componentEditorState = undefined;
     capturePreview?.bytes.fill(0);
     capturePreview = null;
     captureRedactions = [];
@@ -3099,6 +3107,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           setNotice("The selected Pack component or profile changed. Choose it again before preview.");
           return;
         }
+
       }
       const updated = await options.api.sendPackCreatorCommand({
         schemaVersion: 1,
@@ -3129,6 +3138,46 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       } else {
         setNotice("The Pack component is open in preview. Save it to a Demo to create a durable reference.");
       }
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function openComponentEditorPreview(
+    componentId: string,
+    profileId: string,
+    stateId: string,
+  ): Promise<void> {
+    if (!current?.candidate || busy) return;
+    const token = operation();
+    busy = "Opening the Pack component preview…";
+    setNotice("");
+    render();
+    try {
+      if (current.preview.status === "initializing" || current.preview.status === "ready") {
+        const closed = await options.api.sendPackCreatorCommand({
+          schemaVersion: 1,
+          kind: "close-preview",
+          binding: packWorkspaceBinding(current),
+        });
+        if (!operationIsCurrent(token)) return;
+        installSnapshot(closed);
+      }
+      const updated = await options.api.sendPackCreatorCommand({
+        schemaVersion: 1,
+        kind: "open-preview",
+        binding: packWorkspaceBinding(current!),
+        componentId,
+        profileId,
+        stateId,
+      });
+      if (!operationIsCurrent(token)) return;
+      installSnapshot(updated);
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -3918,33 +3967,41 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
     if (closeConfirmation) renderCloseConfirmation(host);
 
+    const componentEditorHost = node("div", undefined, "component-pack-editor-host");
+    host.append(componentEditorHost);
+    const editor = renderComponentPackEditor(componentEditorHost, snapshot, {
+      ...(componentEditorState ? { state: componentEditorState } : {}),
+      onDraftChat: (text) => options.onFocusPackChat?.(text, false),
+      onOpenReferences: () => options.onOpenPackReferences?.(),
+      onOpenBrowser: () => {
+        const reference = options.getPackReferences?.()[0];
+        if (reference) void options.openReference?.(reference.referenceId);
+      },
+      onPreview: openComponentEditorPreview,
+      onRetryPreview: async () => {
+        if (componentEditorState) {
+          await openComponentEditorPreview(
+            componentEditorState.componentId,
+            componentEditorState.profileId,
+            componentEditorState.stateId,
+          );
+        }
+      },
+      onClosePreview: closeComponentPreview,
+      loadEvidence: options.api.readPackEvidence,
+      loadArtifact: options.api.readPackArtifact,
+    });
+    componentEditorState = editor.state;
+    previewLayoutTarget = editor.previewTarget;
+    previewLayoutEnabled = snapshot.preview.status === "initializing" || snapshot.preview.status === "ready";
+    if (previewLayoutTarget) previewLayoutObserver?.observe(previewLayoutTarget);
+    updatePackPreviewLayout();
+    const legacy = node("div", undefined, "component-pack-authoring-details");
+    legacy.hidden = true;
+    host.append(legacy);
     const columns = node("div", undefined, "pack-workspace-columns");
     const primary = node("div", undefined, "pack-primary-column");
     const review = node("aside", undefined, "pack-review-column");
-    const preview = renderPackPreview(snapshot, previewSettingsControl.host, {
-      componentId: selectedComponentId,
-      profileId: selectedProfileId,
-      busy: Boolean(busy),
-      lastSuccessful: lastSuccessfulPreview &&
-        lastSuccessfulPreview.candidateId === snapshot.candidate?.candidateId &&
-        lastSuccessfulPreview.candidateRevision === snapshot.candidate?.revision &&
-        lastSuccessfulPreview.candidateHash === snapshot.candidate?.contentHash
-        ? {
-          componentName: lastSuccessfulPreview.componentName,
-          profileName: lastSuccessfulPreview.profileName,
-        }
-        : null,
-      onComponentChange: (componentId) => { selectedComponentId = componentId; render(); },
-      onProfileChange: (profileId) => { selectedProfileId = profileId; render(); },
-      onOpen: () => { void openComponentPreview(); },
-    });
-    if (snapshot.preview.status === "initializing" || snapshot.preview.status === "ready") {
-      preview.append(actionButton("Close preview", () => { void closeComponentPreview(); }, {
-        disabled: Boolean(busy),
-        focusKey: "close-pack-preview",
-      }));
-    }
-    primary.append(preview);
     renderCandidate(primary, snapshot);
     renderBriefEditor(primary, snapshot);
     renderCreationTask(review, snapshot);
@@ -3952,14 +4009,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     renderEvidence(review, snapshot);
     renderActivity(review, snapshot);
     renderFindings(review, snapshot);
+    renderComponentCoverage(review, snapshot);
+    renderFidelityResults(review, snapshot);
+    renderPatternFidelityResults(review, snapshot);
     renderPackActions(review, snapshot);
     renderDemoIntegration(review, snapshot);
     columns.append(primary, review);
-    host.append(columns);
-    previewLayoutTarget = preview.querySelector<HTMLElement>(".pack-preview-viewport");
-    previewLayoutEnabled = snapshot.preview.status === "initializing" || snapshot.preview.status === "ready";
-    if (previewLayoutTarget) previewLayoutObserver?.observe(previewLayoutTarget);
-    updatePackPreviewLayout();
+    legacy.append(columns);
   }
 
   function renderCloseConfirmation(host: HTMLElement): void {
@@ -4852,6 +4908,109 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
       section.append(list);
     }
+    host.append(section);
+  }
+
+  function renderComponentCoverage(host: HTMLElement, snapshot: PackWorkspaceSnapshotV1): void {
+    const section = node("section", undefined, "pack-panel");
+    section.setAttribute("aria-labelledby", "pack-component-coverage-title");
+    heading(section, "pack-component-coverage-title", "Component Pack coverage");
+    host.append(section);
+    if (!snapshot.coveragePlan) {
+      section.append(node("p", "The agent has not saved a coverage plan.", "pack-panel-hint"));
+      return;
+    }
+    const coverage = componentPackCoverage(snapshot);
+    const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+    const detail = (title: string, rows: string[]) => {
+      const list = node("ul");
+      for (const row of rows) list.append(node("li", row));
+      const group = node("details");
+      group.append(node("summary", title), list);
+      section.append(group);
+    };
+    const completePages = coverage.pages.filter((page) => page.count >= page.target).length;
+    const measured = coverage.design.filter((value) => value.count > 0).length;
+    detail(`Page types: ${completePages} of ${coverage.pages.length} covered or not present`, coverage.pages.map(
+      (page) => `${page.label}: ${page.note ?? `${page.count} of ${page.target} reviewed examples`}`,
+    ));
+    detail(`Design values: ${measured} of ${coverage.design.length} categories measured`, coverage.design.map(
+      (value) => `${value.label}: ${value.count} measured`,
+    ));
+    section.append(
+      node("p", `Component state matrix: ${coverage.states.count} of ${coverage.states.total} entries resolved.`),
+      node("p", `Component fidelity: ${coverage.components.count} of ${coverage.components.total} cases checked.`),
+      node("p", `Pattern fidelity: ${coverage.patterns.count} of ${coverage.patterns.total} cases checked.`),
+    );
+    if (gaps.length) detail(`Gaps that block completion: ${gaps.length}`, gaps);
+    else section.append(node("p", snapshot.build?.status === "succeeded"
+      ? "Coverage checks complete."
+      : "Coverage checklist complete. Build the preview to complete the Pack."));
+    if (coverage.residualGaps.length) {
+      detail(`Remaining differences or evidence gaps: ${coverage.residualGaps.length}`, coverage.residualGaps);
+    }
+  }
+
+  function renderFidelityResults(
+    host: HTMLElement,
+    snapshot: PackWorkspaceSnapshotV1,
+  ): void {
+    if (!snapshot.fidelity?.length) return;
+    const section = node("section", undefined, "pack-panel");
+    section.setAttribute("aria-labelledby", "pack-fidelity-title");
+    heading(section, "pack-fidelity-title", "Component fidelity");
+    const list = node("ul", undefined, "pack-finding-list");
+    for (const result of snapshot.fidelity) {
+      const label = result.status === "matched"
+        ? "Matched"
+        : result.status === "differences-found"
+          ? "Differences found"
+          : "Evidence missing";
+      const ratio = result.differingPixelRatio === null
+        ? ""
+        : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+      const item = node(
+        "li",
+        `${label} · ${result.componentId} · ${result.stateId} · ${result.profileId}${ratio}`,
+      );
+      item.dataset.severity = result.status === "matched"
+        ? "info"
+        : result.status === "differences-found" ? "error" : "warning";
+      if (result.reason) item.append(node("span", ` ${result.reason}`));
+      list.append(item);
+    }
+    section.append(list);
+    host.append(section);
+  }
+
+  function renderPatternFidelityResults(
+    host: HTMLElement,
+    snapshot: PackWorkspaceSnapshotV1,
+  ): void {
+    if (!snapshot.patternFidelity?.length) return;
+    const section = node("section", undefined, "pack-panel");
+    section.setAttribute("aria-labelledby", "pack-pattern-fidelity-title");
+    heading(section, "pack-pattern-fidelity-title", "Page and form patterns");
+    const list = node("ul", undefined, "pack-finding-list");
+    for (const result of snapshot.patternFidelity) {
+      const label = result.status === "matched"
+        ? "Matched"
+        : result.status === "differences-found" ? "Differences found" : "Evidence missing";
+      const ratio = result.differingPixelRatio === null
+        ? "" : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+      const structure = result.structureDifferences.length
+        ? ` · ${result.structureDifferences.length} structural differences`
+        : " · structure matched";
+      const item = node(
+        "li",
+        `${label} · ${result.patternId} · ${result.stateId} · ${result.profileId}${ratio}${structure}`,
+      );
+      item.dataset.severity = result.status === "matched"
+        ? "info" : result.status === "differences-found" ? "error" : "warning";
+      if (result.reason) item.append(node("span", ` ${result.reason}`));
+      list.append(item);
+    }
+    section.append(list);
     host.append(section);
   }
 

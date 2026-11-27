@@ -62,6 +62,31 @@ Pack. The agent cannot write to the library directly.
   components without contacting the original site. Fidelity results do not
   replace build and safety checks or add a manual Pack approval.
 
+<a id="proposed-amendment-page-and-form-layout-capture"></a>
+
+## Amendment: Page and form layout capture
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date:** 2026-11-26.
+
+A component snapshot does not show how sibling regions and controls fit
+together. Extend the Component Pack snapshot tool with a read-only layout
+mode rather than exposing a full-page tree or adding a separate browser
+tool. Main runs fixed, bounded probes on one selected page or overlay at a
+time. Return region roles, order, geometry, component locations, and scroll
+and sticky behavior. Reuse the existing Pack, request, tab, and settled
+document bindings, site approval, and review and Send rules. The mode makes
+no changes to the live page. It applies the same form value replacement rules
+as component capture.
+
+Keep pattern records and fidelity checks in the existing versioned Pack and
+offline preview flow. The
+[Page and form patterns specification](../../specs/product-packs.md#pack-52--page-and-form-patterns)
+defines the layout artifact and applies the original 1% limit to each
+page-level case. Add coverage for layout bounds, privacy, and evidence
+binding without expanding browser permissions.
+
 ## Related decisions
 
 - [ADR 0017](./0017-isolated-pack-preview-helper.md): isolated Pack preview.

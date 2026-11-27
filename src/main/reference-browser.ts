@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import path from "node:path";
+import { parse as parsePublicSuffix } from "tldts";
 import type { BrowserWindow } from "electron";
 import type {
   ProjectBrowserOwnerBindingV3,
@@ -2516,7 +2517,9 @@ export class ReferenceBrowserController {
         throw new Error("The native browser visibility update failed.");
       }
     }
-    if (!shouldShow && !host.releaseFocus()) {
+    // Hiding the browser is not a control handoff. When the input gate is closed,
+    // the hidden page cannot receive input, so a failed focus release keeps the session.
+    if (!shouldShow && !host.releaseFocus() && host.state().manualInputEnabled) {
       await this.closeSession(session, "operation-failed");
       throw new Error("The native browser focus could not be released.");
     }
@@ -2606,7 +2609,7 @@ export class ReferenceBrowserController {
     }
 
     const hidden = host.setVisible(false);
-    const focusReleased = host.releaseFocus();
+    const focusReleased = host.releaseFocus() || !host.state().manualInputEnabled;
     if (!hidden || !focusReleased) {
       await this.closeSession(session, "operation-failed");
       return this.terminalState(session);
@@ -2653,10 +2656,32 @@ export class ReferenceBrowserController {
     window: ReferenceBrowserWindow,
     browserId: string
   ): Promise<ReferenceBrowserCapture> {
+    return this.captureSession(window, browserId, false);
+  }
+
+  /**
+   * Captures the shared Pack page for the reviewed `pack_capture_evidence` path only.
+   * The capture stays unreviewed until the author reviews it, applies masks, and consents to Send.
+   */
+  async capturePackEvidence(
+    window: ReferenceBrowserWindow,
+    browserId: string
+  ): Promise<ReferenceBrowserCapture> {
+    return this.captureSession(window, browserId, true);
+  }
+
+  private async captureSession(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+    allowPack: boolean
+  ): Promise<ReferenceBrowserCapture> {
     const session = this.requireSession(window, browserId);
     this.assertCurrent(session);
-    if (session.sourceKind === "pack") {
+    if (session.sourceKind === "pack" && !allowPack) {
       throw new Error("Pack browser screenshots are not available.");
+    }
+    if (allowPack && session.sourceKind === "project") {
+      throw new Error("Pack evidence can only come from the shared Pack browser.");
     }
     if (session.overlayLatchHeld || session.overlayHidden ||
         !session.visible || session.bounds.width < 1 || session.bounds.height < 1) {
@@ -2674,6 +2699,13 @@ export class ReferenceBrowserController {
     const overlayEpoch = session.overlayEpoch;
     const host = requireHost(session);
     const driver = session.driver && session.controlState === "agent" ? session.driver : null;
+    const pageAddress = allowPack && session.sourceKind === "pack"
+      ? host.currentUri?.() ?? null
+      : null;
+    if (allowPack && session.sourceKind === "pack" &&
+        (!pageAddress || !isAllowedPublicReferenceUrl(pageAddress))) {
+      throw new Error("The shared Pack page has no public address to capture.");
+    }
     let pending: Promise<Uint8Array>;
     try {
       pending = driver
@@ -2694,7 +2726,16 @@ export class ReferenceBrowserController {
     );
     session.pendingCaptures.add(operation);
     try {
-      return await operation;
+      const capture = await operation;
+      if (!allowPack) return capture;
+      if (session.sourceKind === "fixture") {
+        return { ...capture, origin: { kind: "synthetic-fixture", fixtureId: "synthetic-reference" } };
+      }
+      if (host.currentUri?.() !== pageAddress) {
+        capture.png.fill(0);
+        throw new Error("The shared Pack page changed during capture.");
+      }
+      return { ...capture, origin: { kind: "public-web", url: pageAddress! } };
     } finally {
       session.pendingCaptures.delete(operation);
     }
@@ -4610,5 +4651,14 @@ class NavigationChangedDuringHandoffError extends Error {}
 function matchesApprovedHandoffOrigin(host: NativeWebView | null, approvedOrigin?: string): boolean {
   if (approvedOrigin === undefined) return true;
   const url = URL.parse(host?.currentUri?.() ?? "");
-  return (url?.protocol === "http:" || url?.protocol === "https:") && url.origin === approvedOrigin;
+  if (url?.protocol !== "http:" && url?.protocol !== "https:") return false;
+  if (url.origin === approvedOrigin) return true;
+  // A same-site redirect during handoff, such as a regional sign-in host, stays on the
+  // approved site. The opener checks the handed-off address against Pack approval again.
+  const approved = URL.parse(approvedOrigin);
+  if (!approved || approved.protocol !== url.protocol || approved.port !== url.port) return false;
+  const approvedSite = parsePublicSuffix(approved.hostname, { allowPrivateDomains: true });
+  const currentSite = parsePublicSuffix(url.hostname, { allowPrivateDomains: true });
+  return !approvedSite.isIp && !currentSite.isIp && Boolean(approvedSite.domain) &&
+    approvedSite.domain === currentSite.domain;
 }

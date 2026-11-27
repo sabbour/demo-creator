@@ -150,6 +150,13 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_inventory_status",
       "pack_download_icons",
       "pack_capture_evidence",
+      "browser_component_styles",
+      "browser_component_fonts",
+      "browser_component_snapshot",
+      "browser_component_state",
+      "browser_component_breakpoints",
+      "browser_compare_component_screenshots",
+      "browser_compare_pattern_screenshots",
       "browser_click",
       "browser_hover",
       "browser_type",
@@ -251,11 +258,16 @@ test("ignores profile front matter configuration and scopes tools and skills per
       browserTools: allBrowserTools,
     });
     assert.equal(packCandidate.enableSkills, true);
+    assert.equal(packCandidate.agentName, "pack-component");
     assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_screenshot"), false);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_snapshot"), false);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "pack_capture_evidence"), true);
     assert.deepEqual(packCandidate.skillNames, [
       "pack-canvas-protocol",
-      "pack-icon-target",
-      "pack-website-target",
+      "pack-component-document",
+      "pack-component-extract",
+      "pack-component-fidelity-audit",
       "pack-shared-browser",
     ]);
     const packComponents = assembleAgentTaskRuntime("pack-components-chat", {
@@ -268,12 +280,25 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_workspace_write",
       "pack_build",
     ]);
-    assert.ok(packComponents.tools.some((tool) => tool.name === "browser_screenshot"));
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_screenshot"), false);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_snapshot"), false);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
+    assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
+    assert.match(packComponents.taskInstructions,
+      /`canvas_get_state` once when this request starts[\s\S]*only after a Canvas or workspace write/u);
+    assert.equal(packComponents.agentName, "pack-component");
+    assert.equal(packComponents.profile.displayName, "Component Pack");
+    assert.deepEqual(packComponents.skillNames, [
+      "pack-canvas-protocol",
+      "pack-component-document",
+      "pack-component-extract",
+      "pack-component-fidelity-audit",
+      "pack-shared-browser",
+    ]);
 
     for (const taskName of [
       "pack-intake",
       "pack-icons-chat",
-      "pack-components-chat",
     ] as const) {
       assert.ok(
         assembleAgentTaskRuntime(taskName, {
@@ -361,6 +386,13 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
     "browser_press",
     "browser_scroll",
     "browser_navigate",
+    "browser_component_styles",
+    "browser_component_fonts",
+    "browser_component_snapshot",
+    "browser_component_state",
+    "browser_component_breakpoints",
+    "browser_compare_component_screenshots",
+    "browser_compare_pattern_screenshots",
     "canvas_list_capabilities",
     "canvas_get_state",
     "canvas_invoke_action",
@@ -398,16 +430,30 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(icons.includes("browser_icon_candidates"), true);
   assert.equal(icons.includes("pack_workspace_run"), true);
   assert.equal(icons.includes("pack_capture_evidence"), false);
+  assert.equal(icons.some((name) => name.startsWith("browser_component_")), false);
+  assert.equal(icons.includes("browser_compare_component_screenshots"), false);
 
   const components = toolNames("pack-components-chat");
-  assert.equal(components.includes("browser_screenshot"), true);
+  assert.equal(components.includes("browser_screenshot"), false);
+  assert.equal(components.includes("browser_snapshot"), false);
   assert.equal(components.includes("pack_capture_evidence"), true);
   assert.equal(components.includes("browser_icon_candidates"), false);
   assert.equal(components.includes("pack_workspace_run"), false);
+  assert.equal(components.includes("browser_click"), false);
+  assert.equal(components.includes("browser_type"), false);
+  assert.equal(components.includes("browser_component_styles"), true);
+  assert.equal(components.includes("browser_component_snapshot"), true);
+  assert.equal(components.includes("browser_compare_component_screenshots"), true);
+  assert.equal(components.includes("browser_compare_pattern_screenshots"), true);
 
   const candidate = toolNames("pack-candidate");
   assert.equal(candidate.includes("browser_screenshot"), false);
-  assert.equal(candidate.includes("browser_icon_candidates"), true);
+  assert.equal(candidate.includes("browser_snapshot"), false);
+  assert.equal(candidate.includes("pack_capture_evidence"), true);
+  assert.equal(candidate.includes("browser_component_styles"), true);
+  assert.equal(candidate.includes("browser_component_snapshot"), true);
+  assert.equal(candidate.includes("browser_compare_pattern_screenshots"), true);
+  assert.equal(candidate.includes("browser_icon_candidates"), false);
 });
 
 test("fails explicitly before Send when a required asset is missing, invalid, or symlinked", async (t) => {

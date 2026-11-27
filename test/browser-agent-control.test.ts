@@ -3647,11 +3647,12 @@ test("isOriginApprovedForPack covers approved origins, discovered CDN asset orig
   assert.equal(control.isOriginApprovedForPack("https://cdn.icons.test/cloud.png"), false);
   assert.equal(control.isOriginApprovedForPack("https://unapproved.test/evil.png"), false);
 
+  // Navigation to another registrable domain still needs its own approval.
   const navDenied = await (navTool.handler as (value: unknown) => Promise<unknown>)({
-    url: "https://cdn.icons.test/",
+    url: "https://cdn.other-icons.test/",
   }) as { resultType?: string; textResultForLlm?: string };
   assert.equal(navDenied.resultType, "failure");
-  assert.match(navDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/cdn\.icons\.test/u);
+  assert.match(navDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/cdn\.other-icons\.test/u);
 
   const acquired = await control.acquireIconInventory(browserId, {
     pageUrl: inventory.pageUrl,
@@ -3800,17 +3801,19 @@ test("pack-discovered-icons persistence works across an ancestor directory junct
   assert.equal(await badControl.getDiscoveredIcons("pack:ws-junction"), null);
 });
 
-test("isSameApprovedSite enforces strict apex/www rules, blocks multi-tenant suffixes, downgrades, and SSRF targets", async (t) => {
+test("isSameApprovedSite compares registrable domains, blocks multi-tenant suffixes, downgrades, and SSRF targets", async (t) => {
   assert.equal(isSameApprovedSite("https://iconcloud.design", "https://www.iconcloud.design"), true);
   assert.equal(isSameApprovedSite("https://www.iconcloud.design/icons", "https://iconcloud.design/"), true);
   assert.equal(isSameApprovedSite("http://iconcloud.design", "https://www.iconcloud.design"), true);
   assert.equal(isSameApprovedSite("https://example.co.uk", "https://www.example.co.uk"), true);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://cdn.iconcloud.design"), true);
+  assert.equal(isSameApprovedSite("https://portal.contoso.com", "https://ms.portal.contoso.com"), true);
 
   assert.equal(isSameApprovedSite("https://www.github.io", "https://evil.github.io"), false);
   assert.equal(isSameApprovedSite("https://github.io", "https://www.github.io"), false);
   assert.equal(isSameApprovedSite("https://vercel.app", "https://www.vercel.app"), false);
   assert.equal(isSameApprovedSite("https://co.uk", "https://www.co.uk"), false);
-  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://cdn.iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://portal.contoso.com", "https://portal.contoso.net"), false);
   assert.equal(isSameApprovedSite("https://iconcloud.design", "http://www.iconcloud.design"), false);
   assert.equal(isSameApprovedSite("https://iconcloud.design:8443", "https://www.iconcloud.design"), false);
   assert.equal(isSameApprovedSite("https://user:pass@iconcloud.design", "https://iconcloud.design"), false);
@@ -3867,6 +3870,72 @@ test("isSameApprovedSite enforces strict apex/www rules, blocks multi-tenant suf
   assert.equal(pageAddress, "https://approved.test/");
   assert.deepEqual(prompts, ["https://evil.github.io"]);
   assert.equal(control.isOriginApprovedForPack("https://evil.github.io", "pack:ws-redirect"), false);
+  await control.stop();
+});
+
+test("capture tools read only frames from the approved site or its recorded byte hosts", async () => {
+  const owner = { kind: "pack" as const, id: "ws-frames", generation: 1, packScopeKey: "pack:ws-frames" };
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+  });
+  await control.approvePackOrigin("https://portal.contoso.com", "pack:ws-frames");
+  const top = "https://portal.contoso.com";
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, top, top), true);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.portal.contoso.com", top), true);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://ads.tracker.example", top), false);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.contoso-cdn.net", top), false);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "http://127.0.0.1:8080", top), false);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.portal.contoso.com",
+    "https://unapproved.example"), false);
+  await (control as unknown as {
+    recordPackAssetOrigin(scope: string, asset: string, source: string): Promise<void>;
+  }).recordPackAssetOrigin("pack:ws-frames", "https://static.contoso-cdn.net", top);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.contoso-cdn.net", top), true);
+});
+
+test("one site approval covers a same-site redirect to another host without a second card", async (t) => {
+  const userData = path.join(process.cwd(), `.pack-same-site-redirect-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true }));
+  let pageAddress = "https://portal.contoso.com/";
+  const page = {
+    url: () => pageAddress,
+    isClosed: () => false,
+    title: async () => "Portal",
+    goto: async (url: string) => {
+      pageAddress = url === "https://portal.contoso.com/go"
+        ? "https://ms.portal.contoso.com/#home"
+        : url === "https://other.contoso.net/" ? "https://other.contoso.net/" : url;
+    },
+  } as unknown as Page;
+  const owner = { kind: "pack" as const, id: "ws-same-site", generation: 1, packScopeKey: "pack:ws-same-site" };
+  const prompts: string[] = [];
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+  await control.approvePackOrigin("https://portal.contoso.com");
+  await control.share(browserId, true);
+  const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  const navigate = navTool.handler as (value: unknown) => Promise<{ resultType?: string }>;
+
+  const sameSite = await navigate({ url: "https://portal.contoso.com/go" });
+  assert.notEqual(sameSite.resultType, "failure");
+  assert.deepEqual(prompts, []);
+  assert.equal(control.isOriginApprovedForPack("https://ms.portal.contoso.com", "pack:ws-same-site"), true);
+
+  const otherSite = await navigate({ url: "https://other.contoso.net/" });
+  assert.equal(otherSite.resultType, "failure");
+  assert.deepEqual(prompts, ["https://other.contoso.net"]);
   await control.stop();
 });
 
@@ -4657,7 +4726,7 @@ test("isSameApprovedSite uses maintained PSL (ICANN and PRIVATE sections)", () =
   assert.equal(isSameApprovedSite("https://azurewebsites.net", "https://www.azurewebsites.net"), false);
   assert.equal(isSameApprovedSite("https://s3.amazonaws.com", "https://www.s3.amazonaws.com"), false);
   assert.equal(isSameApprovedSite("https://my-bucket.s3.amazonaws.com", "https://other-bucket.s3.amazonaws.com"), false);
-  assert.equal(isSameApprovedSite("https://api.iconcloud.design", "https://iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://api.iconcloud.design", "https://iconcloud.design"), true);
   assert.equal(isSameApprovedSite("https://intranet", "https://www.intranet"), false);
   assert.equal(isSameApprovedSite("http://127.0.0.1", "http://127.0.0.1"), false);
 });
@@ -5541,5 +5610,44 @@ test("a failed category discovery returns the shared page to its start, and a co
     /did not expose any icon elements/u);
   assert.equal(new URL(page.url()).pathname, "/browse/azure-icons/compute",
     "the walk opened Storage, then returned to the start page");
+  await control.stop();
+});
+
+test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1440x900", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1440,900"] });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: null });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `<main><div id="panel" style="width:100%;height:48px">Panel</div></main>`,
+  }));
+  await page.goto("https://example.test/");
+
+  let viewportChangedCalls = 0;
+  const owner = { kind: "pack" as const, id: "ws-breakpoints", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    onViewportChanged: async () => {
+      viewportChangedCalls++;
+    },
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+  const breakpointsTool = control.packTools(owner)
+    .find((item) => item.name === "browser_component_breakpoints")!;
+  const result = JSON.parse(await (breakpointsTool.handler as (args: unknown) => Promise<unknown>)({
+    selector: "#panel",
+    widths: [400, 960],
+  }) as string);
+  assert.equal(result.restored, true);
+  assert.deepEqual(result.restoredViewport, { width: 1440, height: 900 });
+  assert.ok(viewportChangedCalls >= 2);
+  assert.deepEqual(
+    await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
+    { width: 1440, height: 900 },
+  );
   await control.stop();
 });
