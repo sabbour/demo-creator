@@ -596,6 +596,10 @@ export class CopilotService {
     return this.diagnostics.recordBrowserOriginApproval(origin, outcome);
   }
 
+  recordLifecycle(event: string, details: Record<string, string | number | boolean | null>): Promise<void> {
+    return this.diagnostics.recordLifecycle(event, details);
+  }
+
   currentRequestSignal(): AbortSignal | undefined {
     return this.activeRequestController?.signal;
   }

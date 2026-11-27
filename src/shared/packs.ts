@@ -487,6 +487,18 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
   rights: packRightsSchemaV1.optional(), supplyPurposes: z.array(z.enum(["local-review", "model-context", "pack-asset"])).min(1).max(3),
   provenance: packEvidenceProvenanceSchemaV1.optional(),
   autoMask: packEvidenceAutoMaskSchemaV1.optional(),
+  /** CSS viewport and pixel scale of a browser capture, and the element crop when one was taken. */
+  captureGeometry: z.strictObject({
+    cssWidth: z.number().int().positive().max(16_384),
+    cssHeight: z.number().int().positive().max(16_384),
+    pixelRatio: z.number().positive().max(16),
+    crop: z.strictObject({
+      x: z.number().int().nonnegative().max(16_384),
+      y: z.number().int().nonnegative().max(16_384),
+      width: z.number().int().positive().max(16_384),
+      height: z.number().int().positive().max(16_384),
+    }).nullable(),
+  }).optional(),
 });
 export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;
 

@@ -73,10 +73,10 @@ function createHarness(
   workspaceAgent?: PackCreatorWorkspaceOptions["workspaceAgent"],
   getDiscoveredInventory?: PackCreatorWorkspaceOptions["getDiscoveredInventory"],
   getSharedBrowserId?: PackCreatorWorkspaceOptions["getSharedBrowserId"],
-  packApproval?: Pick<
+  packApproval?: Partial<Pick<
     PackCreatorWorkspaceOptions,
-    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder"
-  >,
+    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder" | "applyCaptureProfile"
+  >>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -4681,6 +4681,7 @@ test("browser capture matches a saved reference by origin and path across hash r
 test("component evidence tool keeps Pack Chat current and records pending capture source metadata", async () => {
   const browserId = "33333333-3333-4333-8333-333333333333";
   const captured = makeBrowserCapture(browserId);
+  const viewEvents: string[] = [];
   const modelStarted = deferred<void>();
   const modelGate = deferred<void>();
   let candidate: ReturnType<typeof makeCandidate> | null = null;
@@ -4688,7 +4689,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   const harness = createHarness(
     async () => null,
     true,
-    async () => captured,
+    async () => { viewEvents.push("capture"); return captured; },
     realpathSync("."),
     undefined,
     async () => {
@@ -4713,7 +4714,13 @@ test("component evidence tool keeps Pack Chat current and records pending captur
     { async operateWorkspace() { assert.fail("The incomplete candidate must not enter the workspace worker."); } },
     undefined,
     () => browserId,
-    { builder: { async build() { assert.fail("Incomplete coverage must not reach the compiler."); } } },
+    {
+      builder: { async build() { assert.fail("Incomplete coverage must not reach the compiler."); } },
+      applyCaptureProfile: async (_window, profile) => {
+        viewEvents.push(`show ${profile.profileId} ${profile.uiScale}`);
+        return async () => { viewEvents.push("restore"); };
+      },
+    },
   );
   const brief = makeBrief();
   const created = harness.service.create(harness.window, {
@@ -4812,6 +4819,8 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.equal(evidence.receipt.redaction, "not-required");
   assert.equal(evidence.receipt.review, "pending");
   assert.equal(evidence.receipt.autoMask?.status, "pending");
+  assert.deepEqual(viewEvents, [`show ${captureInput.profileId} 100`, "capture", "restore"],
+    "the capture shows the requested profile and then restores the earlier view");
   assert.match(JSON.parse(capturedRaw as string).reviewNote, /Saved for author review: Synthetic fixture/u);
   assert.equal(evidence.receipt.provenance?.captureContext?.stateId, "default");
   assert.equal(evidence.receipt.rights, undefined);

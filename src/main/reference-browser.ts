@@ -1,4 +1,5 @@
 import { leftApprovedSiteErrorName } from "./browser-agent-target.js";
+import { callPathOf } from "./call-path.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -388,6 +389,8 @@ export interface ReferenceBrowserControllerOptions {
   cleanupRetry?: { delayMs: number; attempts: number };
   onCloseResult?(result: ReferenceBrowserCloseResult): void;
   onDiagnostic?(diagnostic: ReferenceBrowserDiagnostic): void;
+  /** Receives the reason and call path of each closed browser session, for diagnostics. */
+  onSessionClosed?(details: { sourceKind: string; reason: string; callPath: string }): void;
   onCursorOverlayLayoutChanged?(window: ReferenceBrowserWindow, browserId: string): void;
 }
 
@@ -3848,6 +3851,15 @@ export class ReferenceBrowserController {
     }
     session.closeReason = reason;
     session.closed = true;
+    try {
+      this.options.onSessionClosed?.({
+        sourceKind: session.sourceKind,
+        reason: reason ?? "unknown",
+        callPath: callPathOf(new Error().stack),
+      });
+    } catch {
+      // Diagnostics never block cleanup.
+    }
     session.generation++;
     session.controlEpoch++;
     session.controlState = "stopped";

@@ -15,7 +15,7 @@ import {
   type BrowserAgentState,
   type BrowserOriginApprovalFailureReason,
   type BrowserOriginApprovalResult,
-  type BrowserViewportPreset,
+  type BrowserViewport,
 } from "../shared/browser-agent.js";
 import type {
   AgentCursorAction,
@@ -41,6 +41,7 @@ import {
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
 import { listReadableFrames } from "./capture-frames.js";
+import { callPathOf } from "./call-path.js";
 import { scanPageForCaptureMasks, type CaptureMaskScan } from "./capture-auto-mask.js";
 import {
   redactAccessibilitySnapshot,
@@ -74,6 +75,8 @@ export interface BrowserAgentControlOptions {
   closeTarget?(browserId: string, owner: BrowserOwnerToken): Promise<void>;
   getOwnerToken?(): BrowserOwnerToken | null;
   getRequestSignal?(): AbortSignal | undefined;
+  /** Receives the reason and call path when sharing stops, for diagnostics. */
+  onStopped?(details: { reason: string; callPath: string }): void;
   onViewportChanged?(browserId: string): Promise<void>;
   requestOriginApproval?(request: {
     origin: string;
@@ -495,7 +498,7 @@ export class BrowserAgentControl {
     agentOpened: boolean;
     browserId: string;
   }>();
-  private readonly viewports = new Map<string, BrowserViewportPreset>();
+  private readonly viewports = new Map<string, BrowserViewport>();
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsByScope = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsBySource = new Map<string, Map<string, Set<string>>>();
@@ -678,6 +681,13 @@ export class BrowserAgentControl {
   }
 
   async stop(reason: string | null = null): Promise<void> {
+    if (this.browser || this.connections.size) {
+      try {
+        this.options.onStopped?.({ reason: reason ?? "requested", callPath: callPathOf(new Error().stack) });
+      } catch {
+        // Diagnostics never block cleanup.
+      }
+    }
     this.generation++;
     this.activeActions.clear();
     this.visibleBrowserActions.clear();
@@ -5462,6 +5472,73 @@ export class BrowserAgentControl {
       ...(this.options.dnsLookup ? { dnsLookup: this.options.dnsLookup } : {}),
       ...(this.options.iconHopTransport ? { iconHopTransport: this.options.iconHopTransport } : {}),
     };
+  }
+
+  /**
+   * Shows the active shared Pack tab at a render profile's CSS viewport, so a capture
+   * reflects that profile. Returns a function that restores the earlier viewport.
+   */
+  async applyCaptureProfile(profile: {
+    profileId: string; width: number; height: number; uiScale: number;
+  }): Promise<() => Promise<void>> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const browserId = this.browserId;
+    const width = Math.round(profile.width * 100 / profile.uiScale);
+    const height = Math.round(profile.height * 100 / profile.uiScale);
+    const previous = this.viewports.get(browserId) ?? browserViewportPresets[0];
+    const show = async (viewport: BrowserViewport) => {
+      this.viewports.set(browserId, viewport);
+      await this.options.onViewportChanged?.(browserId);
+      this.emit();
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const { page } = this.currentPage(this.generation, browserId);
+        const size = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+          .catch(() => null);
+        if (size && Math.abs(size.width - viewport.width) <= 2 && Math.abs(size.height - viewport.height) <= 2) {
+          await page.waitForTimeout(150);
+          return;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`The browser could not show the ${viewport.label} view ` +
+            `(${viewport.width} × ${viewport.height} CSS pixels).`);
+        }
+        await page.waitForTimeout(100);
+      }
+    };
+    const restore = async () => {
+      if (this.browserId !== browserId) return;
+      await show(previous).catch(() => undefined);
+    };
+    if (previous.width === width && previous.height === height) return async () => {};
+    try {
+      await show({
+        id: `profile-${profile.profileId}`,
+        label: `Profile ${profile.profileId}`,
+        width,
+        height,
+      });
+    } catch (error) {
+      await restore();
+      throw error;
+    }
+    return restore;
+  }
+
+  /** Returns one element's box in top-page CSS pixels on the active shared Pack tab. */
+  async captureElementBox(selector: string): Promise<{ x: number; y: number; width: number; height: number }> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const { page } = this.currentPage(this.generation, this.browserId);
+    const locator = page.locator(requireText(selector, "selector"));
+    const count = await locator.count();
+    if (count !== 1) throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);
+    const box = await locator.boundingBox({ timeout: actionTimeoutMs });
+    if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
+    return box;
   }
 
   /** Reads mask regions from the active shared Pack tab for automatic capture masking. */

@@ -583,6 +583,9 @@ let sendPackPreviewEvent = (_event: unknown): void => undefined;
 let packagedEmbeddedPreviewBinding: PackPreviewRendererHostOpenV1["binding"] | undefined;
 const packPreviewRendererHost = new PackPreviewRendererHost({
   preloadPath: path.join(appRuntimeRoot, "dist", "preload", "pack-preview.cjs"),
+  getDeviceScale: () => mainWindow && !mainWindow.isDestroyed()
+    ? screen.getDisplayMatching(mainWindow.getBounds()).scaleFactor
+    : 1,
   loadPreviewBootstrap: async () => new Uint8Array(await readFile(
     path.join(appRuntimeRoot, "dist", "renderer", "pack-preview-bootstrap.js"),
   )),
@@ -731,6 +734,14 @@ packWorkspaces = new PackCreatorWorkspaceService({
   },
   captureBrowser: (window, browserId) => referenceBrowser.capturePackEvidence(window, browserId),
   scanCaptureMasks: (window) => getBrowserAgentControl(window as BrowserWindow).scanCaptureMasks(),
+  applyCaptureProfile: (window, profile) =>
+    getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile),
+  captureElementBox: (window, selector) =>
+    getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector),
+  capturePreviewAt: (_window, binding, target) => packPreviewRendererHost.captureAtViewport(binding, target),
+  recordLifecycle: (event, details) => {
+    void copilot.recordLifecycle(event, details).catch(() => undefined);
+  },
   capturePreview: (_window, binding) => packPreviewRendererHost.capturePng(binding),
   capturePreviewStructure: (_window, binding) =>
     packPreviewRendererHost.capturePatternStructure(binding),
@@ -919,6 +930,9 @@ const referenceBrowser = new ReferenceBrowserController({
   allocateAgentControlPort: allocateLoopbackPort,
   onCursorOverlayLayoutChanged: (window, browserId) => {
     agentCursorOverlays.get(window.id)?.sync(browserId);
+  },
+  onSessionClosed: (details) => {
+    void copilot.recordLifecycle("reference-browser-closed", details).catch(() => undefined);
   },
 });
 registerReferenceBrowserIpc({
@@ -1487,6 +1501,9 @@ function createWindow(): void {
     userDataDirectory: app.getPath("userData"),
     permissionService: permissions,
     getRequestSignal: () => copilot.currentRequestSignal(),
+    onStopped: (details) => {
+      void copilot.recordLifecycle("browser-share-stopped", details).catch(() => undefined);
+    },
     inventoryDirectory: (owner) =>
       owner.id.startsWith("icon-workspace-")
         ? packIconCollectionStore.inventoryDirectory(owner.id)

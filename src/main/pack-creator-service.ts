@@ -664,6 +664,19 @@ export class PackCreatorService {
     return this.workspaceSaved && this.persisted.workspaceRevision === this.snapshot.revision;
   }
 
+  /**
+   * Applies a preview-state change. Preview state is not Pack content, so a saved workspace
+   * stays saved and app exit does not ask to save it.
+   */
+  private setPreviewSnapshot(next: PackWorkspaceSnapshotV1): void {
+    const wasPersisted = this.isPersisted();
+    this.setSnapshot(next);
+    if (wasPersisted && this.snapshot.revision === next.revision) {
+      this.persisted = { ...this.persisted, workspaceRevision: next.revision };
+      this.notifyPersisted();
+    }
+  }
+
   private notifyPersisted(): void {
     if (!this.isPersisted()) return;
     for (const listener of this.persistedListeners) listener(this.currentSnapshot());
@@ -2117,7 +2130,7 @@ export class PackCreatorService {
       snapshot: input.snapshot,
     };
     this.activePreview = active;
-    this.setSnapshot({
+    this.setPreviewSnapshot({
       ...this.snapshot,
       revision,
       preview: packPreviewStateSchemaV1.parse({
@@ -2445,7 +2458,7 @@ export class PackCreatorService {
     componentId: string,
   ): PackWorkspaceSnapshotV1 {
     const diagnostic = packFindingSchemaV1.parse({ ...issue, componentId, path: null });
-    this.setSnapshot({
+    this.setPreviewSnapshot({
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
       preview: packPreviewStateSchemaV1.parse({

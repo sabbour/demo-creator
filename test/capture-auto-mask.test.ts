@@ -7,7 +7,8 @@ import {
   scanPageForCaptureMasks,
   type CaptureMaskScan,
 } from "../src/main/capture-auto-mask.js";
-import { decodeRgbaPng } from "../src/main/component-capture-tools.js";
+import { alignPngPair, compareComponentPngs, decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
+import { cropPng } from "../src/main/capture-auto-mask.js";
 
 const pages: Record<string, string> = {
   "https://app.example/": `<!doctype html><body style="margin:0;font:14px sans-serif;background:#fff;color:#111">
@@ -156,4 +157,24 @@ test("captures stay pending when detection fails or the page moves", async () =>
   assert.match(moved.status === "pending" ? moved.reason : "", /moved or changed/u);
   const missing = planCaptureMasks([], { width: 900, height: 600, address: scan.address });
   assert.equal(missing.status, "pending");
+});
+
+test("comparison scales the preview to the source pixel ratio and crops the shared size", () => {
+  const draw = (width: number, height: number, scale: number) => {
+    const rgba = new Uint8Array(width * height * 4).fill(255);
+    for (let y = 2 * scale; y < 4 * scale; y++) {
+      for (let x = 2 * scale; x < 6 * scale; x++) rgba.fill(0, (y * width + x) * 4, (y * width + x) * 4 + 3);
+    }
+    return encodeRgbaPng(width, height, rgba);
+  };
+  const source = draw(21, 12, 2);
+  const preview = draw(20, 12, 2);
+  const aligned = alignPngPair(source, preview, 1);
+  assert.equal(decodeRgbaPng(aligned.source).width, 20);
+  assert.equal(compareComponentPngs(aligned.source, aligned.preview).status, "matched");
+  assert.equal(compareComponentPngs(source, preview).status, "evidence-missing");
+  const scaled = alignPngPair(source, draw(10, 6, 1), 2);
+  assert.equal(decodeRgbaPng(scaled.preview).width, 20);
+  const cropped = decodeRgbaPng(cropPng(source, { x: 4, y: 4, width: 8, height: 4 }));
+  assert.deepEqual([cropped.width, cropped.height, cropped.rgba[0]], [8, 4, 0]);
 });

@@ -1529,6 +1529,59 @@ export async function captureComponentBreakpoints(
   );
 }
 
+/**
+ * Resamples `preview` by `scale` (bilinear) so its pixels match the source capture scale, then
+ * crops both images to their shared size when they differ by at most `tolerance` pixels.
+ * Larger differences return the images unchanged, so the comparison reports the mismatch.
+ */
+export function alignPngPair(
+  sourcePng: Uint8Array,
+  previewPng: Uint8Array,
+  scale: number,
+  tolerance = 3,
+): { source: Uint8Array; preview: Uint8Array } {
+  const source = decodeRgbaPng(sourcePng);
+  let preview = decodeRgbaPng(previewPng);
+  if (Number.isFinite(scale) && scale > 0 && Math.abs(scale - 1) > 0.005) {
+    const width = Math.max(1, Math.round(preview.width * scale));
+    const height = Math.max(1, Math.round(preview.height * scale));
+    const out = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const sy = Math.min(preview.height - 1, Math.max(0, (y + 0.5) / scale - 0.5));
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(preview.height - 1, y0 + 1);
+      const fy = sy - y0;
+      for (let x = 0; x < width; x++) {
+        const sx = Math.min(preview.width - 1, Math.max(0, (x + 0.5) / scale - 0.5));
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(preview.width - 1, x0 + 1);
+        const fx = sx - x0;
+        for (let channel = 0; channel < 4; channel++) {
+          const at = (px: number, py: number) => preview.rgba[(py * preview.width + px) * 4 + channel]!;
+          const top = at(x0, y0) * (1 - fx) + at(x1, y0) * fx;
+          const bottom = at(x0, y1) * (1 - fx) + at(x1, y1) * fx;
+          out[(y * width + x) * 4 + channel] = Math.round(top * (1 - fy) + bottom * fy);
+        }
+      }
+    }
+    preview = { width, height, rgba: out };
+  }
+  const width = Math.min(source.width, preview.width);
+  const height = Math.min(source.height, preview.height);
+  const crop = (image: DecodedRgba) => {
+    if (image.width === width && image.height === height) return encodeRgbaPng(width, height, image.rgba);
+    const out = new Uint8Array(width * height * 4);
+    for (let row = 0; row < height; row++) {
+      out.set(image.rgba.subarray(row * image.width * 4, (row * image.width + width) * 4), row * width * 4);
+    }
+    return encodeRgbaPng(width, height, out);
+  };
+  if (Math.abs(source.width - preview.width) > tolerance || Math.abs(source.height - preview.height) > tolerance) {
+    return { source: sourcePng, preview: encodeRgbaPng(preview.width, preview.height, preview.rgba) };
+  }
+  return { source: crop(source), preview: crop(preview) };
+}
+
 export function compareComponentPngs(
   sourcePng: Uint8Array,
   previewPng: Uint8Array,

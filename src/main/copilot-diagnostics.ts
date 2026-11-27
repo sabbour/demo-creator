@@ -285,6 +285,14 @@ export class CopilotDiagnostics {
     return write;
   }
 
+  /** Records why a browser session or agent request ended, for support diagnosis. */
+  recordLifecycle(event: string, details: Record<string, string | number | boolean | null>): Promise<void> {
+    const line = `${JSON.stringify({ timestamp: new Date().toISOString(), event, ...details })}\n`;
+    const write = this.queue.then(() => this.write(line));
+    this.queue = write.catch(() => {});
+    return write;
+  }
+
   recordBrowserOriginApproval(
     origin: string,
     outcome: "approved" | BrowserOriginApprovalFailureReason,

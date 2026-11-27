@@ -26,6 +26,7 @@ import {
   type PackPreviewLayoutV1,
 } from "../shared/pack-preview-layout.js";
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
+import { cropPng } from "./capture-auto-mask.js";
 
 export const packPreviewScheme = "pack-preview";
 const previewBootstrapPath = "preview-bootstrap.js";
@@ -254,6 +255,8 @@ interface PackPreviewSessionPort {
 
 interface PackPreviewWebContentsPort {
   mainFrame: PackPreviewMainFramePort;
+  getZoomFactor?(): number;
+  setZoomFactor?(factor: number): void;
   send(channel: string, value: unknown): void;
   setWindowOpenHandler(handler: () => { action: "deny" }): void;
   setWebRTCIPHandlingPolicy(policy: "disable_non_proxied_udp"): void;
@@ -303,6 +306,8 @@ export interface PackPreviewRendererHostOptions {
   createSession(partition: string): PackPreviewSessionPort;
   createView(options: PackPreviewWindowOptionsV1): PackPreviewWebContentsViewPort;
   isCurrent(binding: PackPreviewBindingV1): boolean;
+  /** Display scale of the preview window, used to render captures at a source pixel ratio. */
+  getDeviceScale?(): number;
   onEvent(event: PackPreviewEventV1): void;
   onNativeSandboxProbe?: ((sandboxed: boolean) => void) | undefined;
   onClosed(
@@ -385,6 +390,72 @@ export class PackPreviewRendererHost {
       throw new PackPreviewRendererHostError("The Pack preview screenshot exceeds its byte limit.");
     }
     return png;
+  }
+
+  /**
+   * Renders the preview at a CSS viewport that matches a source capture and returns the
+   * screenshot, cropped to the component root when requested, with its pixel scale.
+   */
+  async captureAtViewport(
+    bindingValue: PackPreviewBindingV1,
+    target: { cssWidth: number; cssHeight: number; crop: "root" | "viewport"; pixelRatio?: number },
+  ): Promise<{ png: Uint8Array; pixelRatio: number }> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    const active = this.active;
+    if (!active || !this.isCurrent(active) || !active.ready ||
+        JSON.stringify(active.binding) !== JSON.stringify(binding)) {
+      throw new PackPreviewRendererHostError("The isolated Pack preview is not ready for capture.");
+    }
+    const contents = active.view.webContents;
+    if (typeof contents.capturePage !== "function" || contents.isDestroyed()) {
+      throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
+    }
+    const cssWidth = Math.max(1, Math.min(4096, Math.round(target.cssWidth)));
+    const cssHeight = Math.max(1, Math.min(4096, Math.round(target.cssHeight)));
+    // Render at the source pixel ratio with the page zoom, so the images need no resampling.
+    const deviceScale = this.options.getDeviceScale?.() ?? 1;
+    const zoom = target.pixelRatio ? Math.max(0.25, Math.min(5, target.pixelRatio / deviceScale)) : 1;
+    const width = Math.max(1, Math.round(cssWidth * zoom));
+    const height = Math.max(1, Math.round(cssHeight * zoom));
+    const previousZoom = contents.getZoomFactor?.() ?? 1;
+    try {
+      active.view.setBounds({ x: active.layout.bounds.x, y: active.layout.bounds.y, width, height });
+      contents.setZoomFactor?.(zoom);
+      active.view.setVisible(true);
+      const run = contents.mainFrame.executeJavaScript;
+      if (!run) throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
+      const execute = (code: string) => run.call(contents.mainFrame, code);
+      await execute("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))))");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const image = await contents.capturePage.call(contents);
+      let png: Uint8Array = new Uint8Array(image.toPNG());
+      if (png.byteLength < 24) throw new PackPreviewRendererHostError("The Pack preview screenshot is empty.");
+      const pixelRatio = new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(16, false) / cssWidth;
+      if (target.crop === "root") {
+        const rect = await execute(`(() => {
+          const element = document.querySelector("#pack-preview-root")?.firstElementChild;
+          if (!element) return null;
+          const box = element.getBoundingClientRect();
+          return { x: box.x, y: box.y, width: box.width, height: box.height };
+        })()`) as { x: number; y: number; width: number; height: number } | null;
+        if (!rect || rect.width < 1 || rect.height < 1) {
+          throw new PackPreviewRendererHostError("The Pack preview has no rendered component to compare.");
+        }
+        png = cropPng(png, {
+          x: rect.x * pixelRatio, y: rect.y * pixelRatio,
+          width: rect.width * pixelRatio, height: rect.height * pixelRatio,
+        });
+      }
+      if (!png.byteLength || png.byteLength > packLimitsV1.outputBytes) {
+        throw new PackPreviewRendererHostError("The Pack preview screenshot exceeds its byte limit.");
+      }
+      return { png, pixelRatio };
+    } finally {
+      if (this.active === active && !active.closed) {
+        contents.setZoomFactor?.(previousZoom);
+        this.applyLayout(active);
+      }
+    }
   }
 
   async capturePatternStructure(bindingValue: PackPreviewBindingV1): Promise<Record<string, unknown>> {

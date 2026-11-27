@@ -532,3 +532,20 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
   await assert.rejects(service.buildForComponentAgent(makeBinding(draft), true),
     /Component Pack coverage is incomplete/u);
 });
+
+test("a blocked preview does not turn a saved draft into unsaved changes", async () => {
+  const workspace = makeWorkspace();
+  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  assert.equal(service.isPersisted(), true);
+  const blocked = await service.requestPreview(
+    makeBinding(generated),
+    generated.candidate!.output.components[0]!.componentId,
+    generated.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+  );
+  assert.equal(blocked.preview.status, "blocked");
+  assert.ok(blocked.revision > generated.revision);
+  assert.equal(service.isPersisted(), true, "preview state is not Pack content");
+});

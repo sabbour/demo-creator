@@ -20,7 +20,7 @@ export interface BrowserAgentState {
   browserId: string | null;
   sharing: boolean;
   error: string | null;
-  viewport?: BrowserViewportPreset;
+  viewport?: BrowserViewport;
   /** `requiresVisibleBrowser` is set while the agent needs the Browser tab on screen, for example to open a tab. */
   action?: { label: string; sequence: number; requiresVisibleBrowser?: true } | null;
   tabs?: Array<{
@@ -38,6 +38,14 @@ export const browserViewportPresets = [
 ] as const;
 
 export type BrowserViewportPreset = typeof browserViewportPresets[number];
+
+/** A preset, or a render-profile viewport that a Pack capture applies for one screenshot. */
+export interface BrowserViewport {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
 
 export type BrowserOriginApprovalFailureReason =
   | "denied"

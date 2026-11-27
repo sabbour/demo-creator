@@ -92,6 +92,7 @@ import {
   normalizePackVersion,
   isAcceptedPackEvidenceReview,
   type PackEvidenceAutoMaskV1,
+  type PackEvidenceReceiptV1,
   type PackLibraryRecordV1,
   type PackSourceFileV1,
 } from "../shared/packs.js";
@@ -187,6 +188,7 @@ import {
 } from "../shared/pack-intake.js";
 import { validateA2UIMessageStrings } from "./a2ui.js";
 import {
+  alignPngPair,
   compareComponentPngs,
   comparePatternStructure,
   type ComponentScreenshotComparison,
@@ -198,9 +200,11 @@ import {
 } from "./capture-redaction.js";
 import {
   applyCaptureMasks,
+  cropPng,
   planCaptureMasks,
   type CaptureMaskScan,
 } from "./capture-auto-mask.js";
+import { callPathOf } from "./call-path.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -339,6 +343,37 @@ interface CaptureMasking {
   /** Masked PNG bytes, or null when the capture stays pending for author review. */
   bytes: Uint8Array | null;
   autoMask: PackEvidenceAutoMaskV1;
+  /** The element crop in pixels of the full capture, when the capture was cropped. */
+  crop?: { x: number; y: number; width: number; height: number };
+}
+
+/** Crops a (masked) capture to an element box in CSS pixels and moves its masks into the crop. */
+function cropCaptureMasking(
+  masking: CaptureMasking,
+  capture: PackBrowserCapturePreviewV1,
+  box: { x: number; y: number; width: number; height: number },
+  pixelRatio: number,
+): CaptureMasking {
+  const left = Math.max(0, Math.floor(box.x * pixelRatio));
+  const top = Math.max(0, Math.floor(box.y * pixelRatio));
+  const right = Math.min(capture.width, Math.ceil((box.x + box.width) * pixelRatio));
+  const bottom = Math.min(capture.height, Math.ceil((box.y + box.height) * pixelRatio));
+  if (right - left < 2 || bottom - top < 2) {
+    throw new Error("The element is not visible in the captured view. Scroll it into view first.");
+  }
+  const crop = { x: left, y: top, width: right - left, height: bottom - top };
+  const bytes = cropPng(masking.bytes ?? capture.bytes, crop);
+  masking.bytes?.fill(0);
+  const masks = masking.autoMask.masks.flatMap((mask) => {
+    const x = Math.max(mask.x, crop.x);
+    const y = Math.max(mask.y, crop.y);
+    const maskRight = Math.min(mask.x + mask.width, crop.x + crop.width);
+    const maskBottom = Math.min(mask.y + mask.height, crop.y + crop.height);
+    return maskRight > x && maskBottom > y
+      ? [{ ...mask, x: x - crop.x, y: y - crop.y, width: maskRight - x, height: maskBottom - y }]
+      : [];
+  });
+  return { bytes, autoMask: { ...masking.autoMask, masks }, crop };
 }
 
 /** Masks an agent capture, or explains why it must wait for author review. */
@@ -884,6 +919,24 @@ export interface PackCreatorWorkspaceOptions {
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
   /** Reads mask regions from the shared Pack page. Without it, agent captures stay pending. */
   scanCaptureMasks?(window: ReferenceBrowserWindow): Promise<CaptureMaskScan>;
+  /** Returns one element's box in top-page CSS pixels, for an element-cropped capture. */
+  captureElementBox?(
+    window: ReferenceBrowserWindow,
+    selector: string,
+  ): Promise<{ x: number; y: number; width: number; height: number }>;
+  /** Captures the isolated preview at a source capture's CSS viewport. */
+  capturePreviewAt?(
+    window: ReferenceBrowserWindow,
+    binding: PackPreviewBindingV1,
+    target: { cssWidth: number; cssHeight: number; crop: "root" | "viewport" },
+  ): Promise<{ png: Uint8Array; pixelRatio: number }>;
+  /** Shows the shared Pack page at a render profile; returns a function that restores the view. */
+  applyCaptureProfile?(
+    window: ReferenceBrowserWindow,
+    profile: { profileId: string; width: number; height: number; uiScale: number },
+  ): Promise<() => Promise<void>>;
+  /** Records lifecycle diagnostics such as a chat stopped by a workspace change. */
+  recordLifecycle?(event: string, details: Record<string, string | number | boolean | null>): void;
   capturePreview?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Uint8Array>;
   capturePreviewStructure?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Record<string, unknown>>;
   getSharedBrowserId?(window: ReferenceBrowserWindow): string | null;
@@ -3211,19 +3264,24 @@ export class PackCreatorWorkspaceService {
           surfaceId: { type: "string" },
           profileId: { type: "string" },
           stateId: { type: "string" },
+          selector: {
+            type: "string",
+            description: "Optional Playwright selector of one element in the top page. The capture is cropped to it.",
+          },
         },
         required: ["surfaceId"],
         additionalProperties: false,
       },
       defer: "never",
       skipPermission: true,
-      handler: async (raw) => {
+      handler: async (raw) => this.runWorkspaceToolInOrder(window, async () => {
         try {
           const input = z.strictObject({
             referenceId: packIdSchema.optional(),
             surfaceId: packIdSchema,
             profileId: packIdSchema.optional(),
             stateId: packIdSchema.optional(),
+            selector: z.string().trim().min(1).max(2000).optional(),
           }).parse(raw);
           const workspace = this.requireWorkspace(window);
           const snapshot = workspace.service.currentSnapshot();
@@ -3237,8 +3295,23 @@ export class PackCreatorWorkspaceService {
           if (!profileId) throw new Error("The Pack has no declared render profile.");
           const browserId = this.options.getSharedBrowserId?.(window) ?? null;
           if (!browserId) throw new Error("Open the reference in the shared Pack browser before capture.");
-          const scanBefore = await this.scanCaptureMasksSafely(window);
-          const capture = await this.captureBrowserEvidence(window, {
+          const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
+            .find((profile) => profile.profileId === profileId);
+          if (!renderProfile) throw new Error(`The Pack has no render profile "${profileId}".`);
+          const restoreView = this.options.applyCaptureProfile
+            ? await this.options.applyCaptureProfile(window, renderProfile)
+            : null;
+          let scanBefore: CaptureMaskScan | null;
+          let capture: PackBrowserCapturePreviewV1;
+          let scanAfter: CaptureMaskScan | null;
+          let elementBox: { x: number; y: number; width: number; height: number } | null = null;
+          try {
+            scanBefore = await this.scanCaptureMasksSafely(window);
+            if (input.selector) {
+              if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
+              elementBox = await this.options.captureElementBox(window, input.selector);
+            }
+            capture = await this.captureBrowserEvidence(window, {
             schemaVersion: 1,
             binding: workspaceBinding(snapshot),
             browserId,
@@ -3250,12 +3323,29 @@ export class PackCreatorWorkspaceService {
               : `Evidence for ${input.surfaceId} at ${profileId}.`,
             ...(input.stateId ? { stateId: input.stateId } : {}),
           });
-          const scanAfter = await this.scanCaptureMasksSafely(window);
-          const masking = autoMaskCapture(capture, [scanBefore, scanAfter]);
+            scanAfter = await this.scanCaptureMasksSafely(window);
+          } finally {
+            await restoreView?.();
+          }
+          const masked = autoMaskCapture(capture, [scanBefore, scanAfter]);
+          const cssWidth = scanBefore?.viewport.width || scanAfter?.viewport.width ||
+            Math.round(renderProfile.width * 100 / renderProfile.uiScale);
+          const cssHeight = scanBefore?.viewport.height || scanAfter?.viewport.height ||
+            Math.round(renderProfile.height * 100 / renderProfile.uiScale);
+          const pixelRatio = capture.width / cssWidth;
+          const masking = elementBox
+            ? cropCaptureMasking(masked, capture, elementBox, pixelRatio)
+            : masked;
+          const geometry = {
+            cssWidth,
+            cssHeight,
+            pixelRatio,
+            crop: masking.crop ?? null,
+          };
           const active = this.activePackChatRequests.get(window);
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
-            const evidence = this.synthesizeDraftEvidence(window, capture, masking);
+            const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
             this.refreshActivePackChatBinding(window, {
               kind: "component",
               workspace,
@@ -3277,10 +3367,10 @@ export class PackCreatorWorkspaceService {
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
-            resultType: "failure",
+            resultType: "failure" as const,
           };
         }
-      },
+      }),
     }];
   }
 
@@ -3314,8 +3404,9 @@ export class PackCreatorWorkspaceService {
       if (source.mimeType !== "image/png") {
         throw new Error("Component screenshot comparison needs lossless PNG evidence.");
       }
-      const previewPng = await this.options.capturePreview(window, previewBinding);
-      const comparison = compareComponentPngs(source.bytes, previewPng, {
+      const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, previewBinding);
+      const previewPng = aligned.preview;
+      const comparison = compareComponentPngs(aligned.source, previewPng, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
       });
       const updated = await workspace.service.recordFidelityComparison(
@@ -3380,9 +3471,10 @@ export class PackCreatorWorkspaceService {
         throw new Error("Open the matching isolated Pack preview before comparing the page pattern.");
       }
       const source = await workspace.evidenceStore.read(receipt);
-      const preview = await this.options.capturePreview(window, binding);
+      const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, binding);
+      const preview = aligned.preview;
       const actualStructure = await this.options.capturePreviewStructure(window, binding);
-      const pixels = compareComponentPngs(source.bytes, preview, {
+      const pixels = compareComponentPngs(aligned.source, preview, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
       });
       const structure = comparePatternStructure(layout, actualStructure);
@@ -3414,6 +3506,28 @@ export class PackCreatorWorkspaceService {
         structureDifferences: structure.differences,
       };
     });
+  }
+
+  /**
+   * Captures the preview at the source capture's CSS viewport and scales it to the source's
+   * pixel ratio, so both images show the same layout at the same size.
+   */
+  private async alignedComparisonImages(
+    window: ReferenceBrowserWindow,
+    receipt: PackEvidenceReceiptV1,
+    sourceBytes: Uint8Array,
+    binding: PackPreviewBindingV1,
+  ): Promise<{ source: Uint8Array; preview: Uint8Array }> {
+    const geometry = receipt.captureGeometry;
+    if (!geometry || !this.options.capturePreviewAt) {
+      return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
+    }
+    const shot = await this.options.capturePreviewAt(window, binding, {
+      cssWidth: geometry.cssWidth,
+      cssHeight: geometry.cssHeight,
+      crop: geometry.crop ? "root" : "viewport",
+    });
+    return alignPngPair(sourceBytes, shot.png, geometry.pixelRatio / shot.pixelRatio);
   }
 
   private async comparisonPreview(
@@ -3449,6 +3563,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     capture: PackBrowserCapturePreviewV1,
     masking: CaptureMasking,
+    geometry?: NonNullable<PackEvidenceReceiptV1["captureGeometry"]>,
   ): PackEvidenceReviewItemV1 {
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
@@ -3477,6 +3592,7 @@ export class PackCreatorWorkspaceService {
       supplyPurposes: ["local-review"],
       provenance: capture.provenance,
       autoMask: masking.autoMask,
+      ...(geometry ? { captureGeometry: { ...geometry, pixelRatio: Math.round(geometry.pixelRatio * 10_000) / 10_000 } } : {}),
     });
     workspace.evidenceStore.register(receipt, {
       bytes: new Uint8Array(bytes),
@@ -3796,7 +3912,10 @@ export class PackCreatorWorkspaceService {
       skipPermission: true,
       handler: async (args) => {
         try {
-          return await handler(args);
+          // Canvas writes run in order with captures and workspace writes, so two saves never overlap.
+          return name === "canvas_invoke_action"
+            ? await this.runWorkspaceToolInOrder(window, () => handler(args))
+            : await handler(args);
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
@@ -6959,7 +7078,14 @@ export class PackCreatorWorkspaceService {
       if (activeChat?.workspace.kind === "component" &&
           activeChat.workspace.workspace.service === service &&
           activeChat.review.binding.expectedWorkspaceRevision !== next.revision) {
-        if (!activeChat.selfCommitDepth) activeChat.controller.abort();
+        if (!activeChat.selfCommitDepth) {
+          this.options.recordLifecycle?.("pack-chat-aborted-by-change", {
+            expectedRevision: activeChat.review.binding.expectedWorkspaceRevision,
+            revision: next.revision,
+            callPath: callPathOf(new Error().stack),
+          });
+          activeChat.controller.abort();
+        }
       }
       const active = this.creationTasks.get(window);
       if (active && active.workspace.service === service &&
@@ -7146,6 +7272,11 @@ export class PackCreatorWorkspaceService {
       }
     } finally {
       if (this.componentContinuations.get(window) === loop) this.componentContinuations.delete(window);
+      // Agent turns save their own writes; a turn that ended early can leave the last change unsaved.
+      if (this.openWorkspaces.get(window) === workspace && !workspace.service.isPersisted() &&
+          workspace.service.currentSnapshot().candidate) {
+        await this.saveComponentWorkspaceForAgent(window, workspace).catch(() => undefined);
+      }
       finish();
     }
   }

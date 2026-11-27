@@ -507,6 +507,22 @@ export function planCaptureMasks(
   return { status: "masked", framesChecked, masks };
 }
 
+/** Crops a PNG to a pixel rectangle that lies inside the image. */
+export function cropPng(png: Uint8Array, rect: { x: number; y: number; width: number; height: number }): Uint8Array {
+  const image = decodeRgbaPng(png);
+  const x = Math.max(0, Math.min(image.width - 1, Math.round(rect.x)));
+  const y = Math.max(0, Math.min(image.height - 1, Math.round(rect.y)));
+  const width = Math.max(1, Math.min(image.width - x, Math.round(rect.width)));
+  const height = Math.max(1, Math.min(image.height - y, Math.round(rect.height)));
+  const out = new Uint8Array(width * height * 4);
+  for (let row = 0; row < height; row++) {
+    const start = ((y + row) * image.width + x) * 4;
+    out.set(image.rgba.subarray(start, start + width * 4), row * width * 4);
+  }
+  image.rgba.fill(0);
+  return encodeRgbaPng(width, height, out);
+}
+
 /** Paints each mask as an opaque fill in the average color of the pixels around it. */
 export function applyCaptureMasks(png: Uint8Array, masks: PackEvidenceAutoMaskV1["masks"]): Uint8Array {
   const image = decodeRgbaPng(png);

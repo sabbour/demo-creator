@@ -28,6 +28,11 @@ Fidelity audit skills as one workflow.
    section to `DESIGN.md` before saving `design/patterns.json`. Do not wait
    for images before writing measured styles and structure. Use
    `pack_capture_evidence` for the matching surface, profile, and `stateId`.
+   Capture each case once for every render profile in the brief; the host
+   shows the page at that profile before the screenshot. For a component
+   case, pass the component's `selector` so the image shows only that
+   element; for a page pattern, omit it. Name the component's target
+   surface in `surfaceId` so the capture links to the component.
    The host masks account details and form values in each capture. A result
    with `review: "auto-masked"` counts as reviewed evidence; use its
    `evidenceId` in records and comparisons. A result with
