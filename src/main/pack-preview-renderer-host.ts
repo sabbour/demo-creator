@@ -297,6 +297,7 @@ export interface PackPreviewWindowOptionsV1 {
     disableBlinkFeatures: "WebRTC";
     allowRunningInsecureContent: false;
     spellcheck: false;
+    backgroundThrottling: false;
   };
 }
 
@@ -656,6 +657,8 @@ export class PackPreviewRendererHost {
           disableBlinkFeatures: "WebRTC",
           allowRunningInsecureContent: false,
           spellcheck: false,
+          // The hidden preview must keep its heartbeat while the host compares it off screen.
+          backgroundThrottling: false,
         },
       });
       view.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");

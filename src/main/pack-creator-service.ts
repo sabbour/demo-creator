@@ -617,6 +617,8 @@ export class PackCreatorService {
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
   private persisted: PackStoreExpectedV1;
+  /** A revision that differs from the saved files only in preview state. */
+  private previewOnlyRevision: number | null = null;
   private workspaceSaved: boolean;
   private readonly sha256: PackSha256V1;
   private readonly snapshotListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
@@ -661,7 +663,8 @@ export class PackCreatorService {
 
   /** True when the saved workspace on disk matches the current revision. */
   isPersisted(): boolean {
-    return this.workspaceSaved && this.persisted.workspaceRevision === this.snapshot.revision;
+    return this.workspaceSaved && (this.persisted.workspaceRevision === this.snapshot.revision ||
+      this.previewOnlyRevision === this.snapshot.revision);
   }
 
   /**
@@ -672,7 +675,8 @@ export class PackCreatorService {
     const wasPersisted = this.isPersisted();
     this.setSnapshot(next);
     if (wasPersisted && this.snapshot.revision === next.revision) {
-      this.persisted = { ...this.persisted, workspaceRevision: next.revision };
+      // The files on disk keep their revision; the next save compares against that revision.
+      this.previewOnlyRevision = next.revision;
       this.notifyPersisted();
     }
   }
@@ -958,7 +962,8 @@ export class PackCreatorService {
         item.licenseBytes?.fill(0);
       }
     }
-    assertOwnerCurrent?.();
+    // The store wrote the files, so record them before the owner check. Otherwise every later
+    // save would compare against an older revision than the one on disk.
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
       candidateId: savedCandidate.candidateId,
@@ -966,6 +971,7 @@ export class PackCreatorService {
       candidateHash: savedCandidate.contentHash,
     };
     this.notifyPersisted();
+    assertOwnerCurrent?.();
     return packSaveAcknowledgementSchemaV1.parse({
       schemaVersion: 1,
       workspaceId: savedSnapshot.workspaceId,
@@ -1021,7 +1027,6 @@ export class PackCreatorService {
         item.licenseBytes?.fill(0);
       }
     }
-    assertOwnerCurrent?.();
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
       candidateId: null,
@@ -1029,6 +1034,7 @@ export class PackCreatorService {
       candidateHash: null,
     };
     this.notifyPersisted();
+    assertOwnerCurrent?.();
     return packSaveAcknowledgementSchemaV1.parse({
       schemaVersion: 1,
       workspaceId: savedSnapshot.workspaceId,
@@ -1126,6 +1132,17 @@ export class PackCreatorService {
         );
       }
     }
+    const candidate = this.snapshot.candidate;
+    // A new selection clears the build, so the materialized package must drop its build too.
+    if (candidate && this.draftPackage && this.draftPackage.manifest.build.status !== "not-run") {
+      this.draftPackage = buildDraftPackage(
+        candidate.output,
+        candidate.candidateId,
+        candidate.revision,
+        this.evidenceMaterials,
+        this.sha256,
+      );
+    }
     this.setSnapshot({
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
@@ -1137,6 +1154,8 @@ export class PackCreatorService {
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: [],
       browser: null,
+      fidelity: [],
+      patternFidelity: [],
     });
     return this.currentSnapshot();
   }
@@ -1292,9 +1311,21 @@ export class PackCreatorService {
     if (signal?.aborted || !same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Component Pack build stopped or the workspace changed.");
     }
-    const coverage = componentPackCoverage(this.snapshot);
-    const gaps = previewOnly ? coverage.blockers : [...coverage.blockers, ...coverage.fidelityMissing];
-    if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
+    if (previewOnly) {
+      // Preview builds let the agent compare each component as it captures it.
+      // Only the completing build checks full coverage.
+      if (!this.snapshot.coveragePlan) {
+        throw new PackCreatorError("required-evidence", "Save a Component Pack coverage plan first.");
+      }
+      if (!this.snapshot.candidate?.output.components.length) {
+        throw new PackCreatorError("required-evidence",
+          "Save at least one reusable component before you build a preview.");
+      }
+    } else {
+      const coverage = componentPackCoverage(this.snapshot);
+      const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+      if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
+    }
     // The comparisons belong to this build. Recompiling would clear them.
     if (this.snapshot.build?.status === "succeeded") return this.currentSnapshot();
     if (!previewOnly) {
@@ -1529,8 +1560,7 @@ export class PackCreatorService {
     const capture = receipt?.provenance?.captureContext;
     if (!receipt || receipt.representation !== "screenshot" ||
         !isAcceptedPackEvidenceReview(receipt) || receipt.renderProfile?.profileId !== input.profileId ||
-        !capture || (capture.surfaceId !== input.componentId && !component.targets.includes(capture.surfaceId)) ||
-        (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
+        !capture || (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
         !current.files.some((file) => file.path === receipt.filePath)) {
       throw new PackCreatorError("required-evidence", "Reviewed source evidence is missing for this fidelity case.");
     }

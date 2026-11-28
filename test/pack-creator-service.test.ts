@@ -530,12 +530,12 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
   const { componentPackCoverage } = await import("../src/shared/pack-component-coverage.js");
   assert.ok(componentPackCoverage(draft).blockers.includes("Save a candidate with at least one reusable component."));
   await assert.rejects(service.buildForComponentAgent(makeBinding(draft), true),
-    /Component Pack coverage is incomplete/u);
+    /Save a Component Pack coverage plan first/u);
 });
 
 test("a blocked preview does not turn a saved draft into unsaved changes", async () => {
   const workspace = makeWorkspace();
-  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  const { service, saved } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
   service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
   const generated = await waitFor(service, "completed");
   await service.saveDraft(makeBinding(generated));
@@ -548,4 +548,7 @@ test("a blocked preview does not turn a saved draft into unsaved changes", async
   assert.equal(blocked.preview.status, "blocked");
   assert.ok(blocked.revision > generated.revision);
   assert.equal(service.isPersisted(), true, "preview state is not Pack content");
+  await service.saveDraft(makeBinding(blocked));
+  assert.equal((saved.at(-1)!.expected as { workspaceRevision: number }).workspaceRevision, generated.revision,
+    "the next save expects the revision that is on disk");
 });

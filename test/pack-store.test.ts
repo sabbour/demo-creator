@@ -1008,7 +1008,24 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     draft = service.replaceCandidate(candidate, makeBinding(current));
   }
   await assert.rejects(service.buildForComponentAgent(makeBinding(draft), false), /Save a Component Pack coverage plan first/u);
-  const planned = service.updateCoveragePlan(plan, makeBinding(draft));
+  await assert.rejects(service.buildForComponentAgent(makeBinding(draft), true), /Save a Component Pack coverage plan first/u);
+  const gapPlan = packCoveragePlanSchemaV1.parse({
+    ...plan,
+    components: [{ ...plan.components[0]!, states: {
+      ...plan.components[0]!.states, hover: { status: "capture", stateId: "hover" },
+    } }],
+  });
+  const withGap = service.updateCoveragePlan(gapPlan, makeBinding(draft));
+  assert.ok(componentPackCoverage(withGap).blockers.length > 0);
+  const early = await service.buildForComponentAgent(makeBinding(withGap), true);
+  assert.equal(early.build?.status, "succeeded", "a preview build does not wait for full coverage");
+  assert.equal(builds, 1);
+  await assert.rejects(service.buildForComponentAgent(makeBinding(early), false), /Component Pack coverage is incomplete/u);
+  // A capture after a preview build selects evidence again; the draft must stay consistent and savable.
+  const reselected = service.selectEvidence(early.selectedEvidence, makeBinding(early));
+  assert.equal(reselected.build, null);
+  await service.saveDraft(makeBinding(reselected));
+  const planned = service.updateCoveragePlan(plan, makeBinding(reselected));
   const incomplete = structuredClone(planned);
   const patchFile = (filePath: string, value: unknown) => {
     incomplete.candidate!.output.files.find((file) => file.path === filePath)!.content = JSON.stringify(value);
@@ -1026,7 +1043,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.ok(gaps.some((gap) => gap.includes("Settings pages: the absence needs reviewed evidence")));
 
   await assert.rejects(service.buildForComponentAgent(makeBinding(planned), false), /compare a separate reviewed screenshot/u);
-  assert.equal(builds, 0);
+  const buildsBefore = builds;
   const built = await service.buildForComponentAgent(makeBinding(planned), true);
   assert.equal(built.build?.status, "succeeded");
   await assert.rejects(service.buildForComponentAgent(makeBinding(built), false), /Pattern overview-1/u);
@@ -1036,9 +1053,17 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
     gap: null, overlayPng: null,
   };
+  const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");
+  const open = openFidelityCases(built);
+  assert.deepEqual(open.componentCases.map((item) => [item.componentId, item.stateId]), [["overview", "default"]],
+    "the host compares each case that has matching accepted evidence after a preview build");
+  assert.deepEqual(open.patternCases.map((item) => [item.patternId, item.evidenceId]), [
+    ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
+  ]);
   const first = await service.recordFidelityComparison(makeBinding(built), {
     componentId: "overview", ...patterns[0]!.evidence[0]!, previewPng: sources.get("evidence-primary")!, comparison,
   });
+  assert.deepEqual(openFidelityCases(first).componentCases, [], "a recorded case is not compared again");
   let snapshot = first;
   for (const pattern of patterns) {
     for (const example of pattern.evidence) {
@@ -1053,7 +1078,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     }
   }
   const complete = await service.buildForComponentAgent(makeBinding(snapshot), false);
-  assert.equal(builds, 1, "Completion must not rebuild and invalidate fidelity evidence.");
+  assert.equal(builds, buildsBefore + 1, "Completion must not rebuild and invalidate fidelity evidence.");
   assert.deepEqual(complete.patternFidelity?.map((item) => [item.patternId, item.evidenceId]), [
     ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
   ]);

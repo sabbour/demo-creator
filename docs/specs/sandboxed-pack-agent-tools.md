@@ -140,13 +140,18 @@ draft has no component. Workspace tool calls in one window run in call order,
 because the worker accepts one call at a time.
 
 When a Component Pack request ends while the Pack is incomplete, the host
-continues it up to three times. Each continue shows "Continuing (n of 3)…" in
+continues it up to five times. Each continue shows "Continuing (n of 5)…" in
 Chat and lists the remaining gaps for the agent. The host continues only
 after a turn that changed the files, component records, captured states,
-measured design categories, or fidelity results. A turn without such a change,
-or the third continue, ends with a message that lists the remaining gaps. A
-failed or stopped turn, a question for the author, and the author's Stop end
-continuation at once.
+measured design categories, or fidelity results. A turn without such a change
+ends with a message that lists the remaining gaps. When the fifth continue
+ends after a turn with progress, Chat shows a card: "The Pack is not complete
+yet. Continue for 5 more turns?" The card summarizes the remaining gaps and
+has two actions. **Continue** allows five more continues under the same
+progress rule, and the card returns after them. **Stop here** ends
+continuation. The host does not continue past a limit until the author
+selects **Continue**. A failed or stopped turn, a question for the author, a
+new author message, and the author's Stop end continuation at once.
 
 Pack tool results stay under 18,000 bytes, because the agent runtime moves a
 larger result to a file that the agent cannot open. The host shortens a longer

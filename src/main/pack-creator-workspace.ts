@@ -748,8 +748,91 @@ function candidateSelection(snapshot: PackWorkspaceSnapshotV1): PackCandidateSel
   };
 }
 
-/** Automatic continues of one Component Pack request while each turn makes progress. */
-export const componentPackAutoContinueLimit = 3;
+/**
+ * Lists the component and pattern fidelity cases that have matching accepted evidence and no
+ * result for the current build. The other declared cases count as without evidence.
+ */
+export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
+  componentCases: Array<{ evidenceId: string; componentId: string; profileId: string; stateId: string }>;
+  patternCases: Array<{ evidenceId: string; patternId: string; profileId: string; stateId: string }>;
+  withoutEvidence: number;
+  failures: string[];
+} {
+  const cases = {
+    componentCases: [] as Array<{ evidenceId: string; componentId: string; profileId: string; stateId: string }>,
+    patternCases: [] as Array<{ evidenceId: string; patternId: string; profileId: string; stateId: string }>,
+    withoutEvidence: 0,
+    failures: [] as string[],
+  };
+  const output = start.candidate?.output;
+  if (!output) return cases;
+  const accepted = start.selectedEvidence.filter((receipt) =>
+    receipt.representation === "screenshot" && isAcceptedPackEvidenceReview(receipt));
+  const recorded = new Set((start.fidelity ?? []).map((item) =>
+    `${item.componentId}\0${item.profileId}\0${item.stateId}`));
+  for (const component of output.components) {
+    for (const profile of output.compatibility.renderProfiles) {
+      for (const state of component.supportedStates) {
+        if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`)) continue;
+        const receipt = accepted.find((item) => {
+          const capture = item.provenance?.captureContext;
+          // A linked evidence ID is the agent's record that the capture shows this component.
+          return component.evidenceIds.includes(item.evidenceId) &&
+            item.renderProfile?.profileId === profile.profileId && capture !== undefined &&
+            (capture.stateId ?? "default") === state.stateId;
+        });
+        if (!receipt) {
+          cases.withoutEvidence++;
+          continue;
+        }
+        cases.componentCases.push({
+          evidenceId: receipt.evidenceId,
+          componentId: component.componentId,
+          profileId: profile.profileId,
+          stateId: state.stateId,
+        });
+      }
+    }
+  }
+  const patternsFile = output.files.find((file) => file.path === "design/patterns.json");
+  if (patternsFile) {
+    try {
+      const parsed = JSON.parse(patternsFile.content) as {
+        patterns?: Array<{ patternId: string; evidence?: Array<{ evidenceId: string; profileId: string; stateId: string }> }>;
+      };
+      const done = new Set((start.patternFidelity ?? []).map((item) =>
+        `${item.patternId}\0${item.profileId}\0${item.stateId}\0${item.evidenceId}`));
+      for (const pattern of parsed.patterns ?? []) {
+        for (const example of pattern.evidence ?? []) {
+          if (done.has(`${pattern.patternId}\0${example.profileId}\0${example.stateId}\0${example.evidenceId}`)) continue;
+          if (!accepted.some((item) => item.evidenceId === example.evidenceId)) {
+            cases.withoutEvidence++;
+            continue;
+          }
+          cases.patternCases.push({
+            patternId: pattern.patternId,
+            evidenceId: example.evidenceId,
+            profileId: example.profileId,
+            stateId: example.stateId,
+          });
+        }
+      }
+    } catch {
+      cases.failures.push("design/patterns.json is not valid JSON.");
+    }
+  }
+  return cases;
+}
+
+/** The reason that the last preview did not open, for a comparison error. */
+function previewBlockReason(snapshot: PackWorkspaceSnapshotV1): string {
+  const findings = (snapshot.preview as { findings?: Array<{ message: string }> }).findings ?? [];
+  const reason = findings.at(-1)?.message;
+  return reason ? ` ${reason}` : "";
+}
+
+/** Automatic continues of one Component Pack request, and of each batch the author approves. */
+export const componentPackAutoContinueLimit = 5;
 
 /**
  * A fingerprint of what a Component Pack turn can produce: files, component records, captured
@@ -1009,6 +1092,13 @@ export class PackCreatorWorkspaceService {
     requestId: string;
     stopped: boolean;
     done: Promise<void>;
+  }>();
+  private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, {
+    choiceId: string;
+    workspace: OpenPackWorkspace;
+    review: PackChatReviewV1;
+    turnId: string;
+    nextCount: number;
   }>();
   private readonly iconWorkspaceTaskFiles = new WeakMap<
     ReferenceBrowserWindow,
@@ -2698,7 +2788,7 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_build",
-        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft for comparison without completing the Pack.",
+        "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft at any time after one component exists; the host then compares every case that has matching evidence.",
         { previewOnly: { type: "boolean" } },
         [],
         async (raw, signal) => {
@@ -2727,6 +2817,9 @@ export class PackCreatorWorkspaceService {
           }
           // Keep the build result on disk for app exit and reopen. A save failure does not undo the build.
           await saveDraft().catch(() => undefined);
+          const comparisons = previewOnly && snapshot.build?.status === "succeeded"
+            ? await this.compareOpenFidelityCases(window, signal)
+            : null;
           return JSON.stringify({
             status: snapshot.build?.status === "succeeded"
               ? (previewOnly ? "preview-built" : "complete")
@@ -2736,6 +2829,7 @@ export class PackCreatorWorkspaceService {
               : null,
             diagnostics: snapshot.build?.diagnostics ?? [],
             residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
+            ...(comparisons ? { comparisons } : {}),
           });
         },
       ),
@@ -3374,6 +3468,71 @@ export class PackCreatorWorkspaceService {
     }];
   }
 
+  /**
+   * Compares every declared component and pattern case that has matching accepted evidence and no
+   * result for the current preview build. The agent gets the results from one preview build call.
+   */
+  private async compareOpenFidelityCases(
+    window: ReferenceBrowserWindow,
+    signal?: AbortSignal,
+  ): Promise<{
+    compared: number;
+    matched: number;
+    differences: Array<Record<string, string | number | null>>;
+    withoutEvidence: number;
+    failures: string[];
+  }> {
+    const summary = {
+      compared: 0,
+      matched: 0,
+      differences: [] as Array<Record<string, string | number | null>>,
+      withoutEvidence: 0,
+      failures: [] as string[],
+    };
+    const cases = openFidelityCases(this.requireWorkspace(window).service.currentSnapshot());
+    summary.withoutEvidence = cases.withoutEvidence;
+    summary.failures.push(...cases.failures);
+    const { componentCases, patternCases } = cases;
+    const limit = 60;
+    const note = (label: string, error: unknown) => {
+      if (summary.failures.length < 10) {
+        summary.failures.push(`${label}: ${redactErrorText(error instanceof Error ? error.message : String(error))}`);
+      }
+    };
+    for (const item of componentCases) {
+      if (signal?.aborted || summary.compared >= limit) break;
+      try {
+        const result = await this.compareComponentScreenshots(window, item);
+        summary.compared++;
+        if (result.status === "matched") summary.matched++;
+        else summary.differences.push({
+          ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
+          reason: result.gap,
+          widthDelta: result.dimensionDelta.width, heightDelta: result.dimensionDelta.height,
+        });
+      } catch (error) {
+        note(`${item.componentId} ${item.profileId} ${item.stateId}`, error);
+      }
+    }
+    for (const item of patternCases) {
+      if (signal?.aborted || summary.compared >= limit) break;
+      try {
+        const result = await this.comparePatternScreenshots(window, item);
+        summary.compared++;
+        if (result.status === "matched") summary.matched++;
+        else summary.differences.push({
+          ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
+          reason: result.structureDifferences.slice(0, 3)
+            .map((item) => `${item.field}: expected ${item.expected}, found ${item.actual}`).join("; ") || null,
+        });
+      } catch (error) {
+        note(`${item.patternId} ${item.profileId} ${item.stateId}`, error);
+      }
+    }
+    summary.differences = summary.differences.slice(0, 20);
+    return summary;
+  }
+
   async compareComponentScreenshots(
     window: ReferenceBrowserWindow,
     args: {
@@ -3398,7 +3557,7 @@ export class PackCreatorWorkspaceService {
       const previewBinding = await this.comparisonPreview(workspace, args.componentId, args.profileId, args.stateId);
       snapshot = workspace.service.currentSnapshot();
       if (!previewBinding || !this.options.capturePreview) {
-        throw new Error("Open the matching isolated Pack preview before comparing screenshots.");
+        throw new Error(`Open the matching isolated Pack preview before comparing screenshots.${previewBlockReason(snapshot)}`);
       }
       const source = await workspace.evidenceStore.read(receipt);
       if (source.mimeType !== "image/png") {
@@ -3468,7 +3627,7 @@ export class PackCreatorWorkspaceService {
         : null;
       snapshot = workspace.service.currentSnapshot();
       if (!binding || !this.options.capturePreview || !this.options.capturePreviewStructure) {
-        throw new Error("Open the matching isolated Pack preview before comparing the page pattern.");
+        throw new Error(`Open the matching isolated Pack preview before comparing the page pattern.${previewBlockReason(snapshot)}`);
       }
       const source = await workspace.evidenceStore.read(receipt);
       const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, binding);
@@ -3541,7 +3700,14 @@ export class PackCreatorWorkspaceService {
     if (!snapshot.coveragePlan) return service.currentPreviewBinding(componentId, profileId);
     const closed = await service.closePreview(workspaceBinding(snapshot));
     await service.requestPreview(workspaceBinding(closed), componentId, profileId, stateId);
-    return service.currentPreviewBinding(componentId, profileId, stateId);
+    // The preview reports ready after the isolated runtime renders, which is after the request returns.
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const binding = service.currentPreviewBinding(componentId, profileId, stateId);
+      const status = service.currentSnapshot().preview.status;
+      if (binding || status !== "initializing" || Date.now() > deadline) return binding;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
   private async scanCaptureMasksSafely(window: ReferenceBrowserWindow): Promise<CaptureMaskScan | null> {
     if (!this.options.scanCaptureMasks) return null;
@@ -5561,6 +5727,17 @@ export class PackCreatorWorkspaceService {
   ): Promise<ResolvePackChoiceResultV1> {
     let binding = request.owner.binding;
     this.requirePackChatWorkspace(window, binding);
+    const approval = this.componentContinueApprovals.get(window);
+    if (approval?.choiceId === card.choiceId) {
+      this.componentContinueApprovals.delete(window);
+      await this.resolveWorkspaceChoiceRecord(window, binding.workspaceId, card.choiceId, option.optionId, "resolved");
+      const activeRequestId = option.optionId === "continue-pack"
+        ? await this.continueApprovedComponentPack(window, approval)
+        : null;
+      const chat = await this.options.store.loadChat(binding.workspaceId, "components");
+      return { kind: "pack-workspace", snapshot: this.currentChoiceSnapshot(window, binding),
+        chat, activeRequestId };
+    }
     if (option.effect === "skip") {
       await this.mutatePackChat(window, binding.workspaceId, (state) => ({
         ...state,
@@ -7189,9 +7366,10 @@ export class PackCreatorWorkspaceService {
   }
 
   /**
-   * Continues a Component Pack request up to three times while the Pack is incomplete and each turn
+   * Continues a Component Pack request up to five times while the Pack is incomplete and each turn
    * makes measurable progress. A failed or stopped turn, a question for the author, or the author's
-   * Stop ends the loop. A turn without progress or the limit ends it with the remaining gaps.
+   * Stop ends the loop. A turn without progress ends it with the remaining gaps. When the limit is
+   * reached after a progressing turn, the author chooses in Chat whether to allow five more.
    */
   private async continueComponentPackWhileProgressing(
     window: ReferenceBrowserWindow,
@@ -7199,19 +7377,22 @@ export class PackCreatorWorkspaceService {
     review: PackChatReviewV1,
     first: Promise<PackChatStateV1>,
     progressBefore: string,
+    approved?: { turnId: string; firstCount: number; limit: number },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
     const loop = {
-      requestId: review.reviewId,
+      requestId: approved?.turnId ?? review.reviewId,
       stopped: false,
       done: new Promise<void>((resolve) => { finish = resolve; }),
     };
     this.componentContinuations.set(window, loop);
     try {
       let state = await first;
-      let turnId = review.reviewId;
+      let turnId = approved?.turnId ?? review.reviewId;
       let previous = progressBefore;
-      for (let count = 1; ; count++) {
+      const firstCount = approved?.firstCount ?? 1;
+      const limit = approved?.limit ?? componentPackAutoContinueLimit;
+      for (let count = firstCount; ; count++) {
         if (loop.stopped || this.openWorkspaces.get(window) !== workspace) return state;
         const reply = [...state.messages].reverse()
           .find((message) => message.requestId === turnId && message.role === "assistant");
@@ -7222,36 +7403,26 @@ export class PackCreatorWorkspaceService {
         const progress = componentPackProgress(snapshot);
         // A turn without changes, such as an answer to a question, does not start continuation.
         if (count === 1 && progress === previous) return state;
-        const stopReason = progress === previous
-          ? "Automatic continuation stopped because the last turn made no measurable progress."
-          : count > componentPackAutoContinueLimit
-            ? `Automatic continuation stopped after ${componentPackAutoContinueLimit} continues.`
-            : null;
-        if (stopReason) {
-          return await this.mutatePackChat(window, snapshot.workspaceId, (current) => ({
-            ...current,
-            messages: [...current.messages, {
-              messageId: `message-${randomUUID()}`,
-              requestId: turnId,
-              role: "assistant" as const,
-              text: `${stopReason} Remaining gaps: ${listedGaps(gaps, 10)}`,
-              status: "complete" as const,
-              createdAt: new Date().toISOString(),
-            }].slice(-200),
-          }));
+        if (progress === previous) {
+          return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
+            "Automatic continuation stopped because the last turn made no measurable progress. " +
+            `Remaining gaps: ${listedGaps(gaps, 10)}`);
+        }
+        if (count > limit) {
+          return await this.askToContinueComponentPack(window, workspace, review, turnId, gaps, count);
         }
         previous = progress;
         const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
         try {
           const next = await this.preparePackChat(window, {
             binding,
-            message: `Continuing (${count} of ${componentPackAutoContinueLimit})… Keep working through the ` +
+            message: `Continuing (${count} of ${limit})… Keep working through the ` +
               `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}`,
             modelId: review.modelId,
             preserveDraft: true,
           });
           const pending = this.pendingPackChatReviews.get(window);
-          if (pending?.review.reviewId === next.reviewId) pending.continuationOf = review.reviewId;
+          if (pending?.review.reviewId === next.reviewId) pending.continuationOf = loop.requestId;
           if (loop.stopped) return state;
           turnId = next.reviewId;
           state = await this.sendPackChat(window, { binding, reviewId: next.reviewId });
@@ -7279,6 +7450,96 @@ export class PackCreatorWorkspaceService {
       }
       finish();
     }
+  }
+
+  private appendContinuationNote(
+    window: ReferenceBrowserWindow,
+    workspaceId: string,
+    requestId: string,
+    text: string,
+  ): Promise<PackChatStateV1> {
+    return this.mutatePackChat(window, workspaceId, (current) => ({
+      ...current,
+      messages: [...current.messages, {
+        messageId: `message-${randomUUID()}`,
+        requestId,
+        role: "assistant" as const,
+        text,
+        status: "complete" as const,
+        createdAt: new Date().toISOString(),
+      }].slice(-200),
+    }));
+  }
+
+  /** Adds the Chat card that asks the author to allow more automatic continues. */
+  private async askToContinueComponentPack(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    review: PackChatReviewV1,
+    turnId: string,
+    gaps: string[],
+    nextCount: number,
+  ): Promise<PackChatStateV1> {
+    const snapshot = workspace.service.currentSnapshot();
+    const card = choiceCard(turnId, { kind: "pack-workspace", binding: packChatBinding(snapshot) }, {
+      question: `The Pack is not complete yet. Continue for ${componentPackAutoContinueLimit} more turns?`,
+      options: [
+        { optionId: "continue-pack", label: "Continue", effect: "answer" },
+        { optionId: "stop-pack", label: "Stop here", effect: "skip" },
+      ],
+    }, {
+      details: [
+        `Remaining gaps: ${listedGaps(gaps, 8)}`.slice(0, 2048),
+      ],
+      ...(review.modelId ? { modelId: review.modelId } : {}),
+    });
+    this.componentContinueApprovals.set(window, {
+      choiceId: card.choiceId, workspace, review, turnId, nextCount,
+    });
+    return await this.mutatePackChat(window, snapshot.workspaceId, (current) => ({
+      ...current,
+      messages: [...current.messages, {
+        messageId: `message-${randomUUID()}`,
+        requestId: turnId,
+        role: "assistant" as const,
+        text: `Automatic continuation paused after ${nextCount - 1} continues.`,
+        status: "complete" as const,
+        createdAt: new Date().toISOString(),
+        choice: card,
+      }].slice(-200),
+    }));
+  }
+
+  /**
+   * Starts the next batch of automatic continues after the author chooses Continue. The batch
+   * runs in the background, so the Chat shows it as the active request and Stop can end it.
+   */
+  private async continueApprovedComponentPack(
+    window: ReferenceBrowserWindow,
+    approval: { workspace: OpenPackWorkspace; review: PackChatReviewV1; nextCount: number },
+  ): Promise<string | null> {
+    const { workspace, review, nextCount } = approval;
+    if (this.openWorkspaces.get(window) !== workspace) return null;
+    const snapshot = workspace.service.currentSnapshot();
+    const gaps = componentPackRemainingGaps(snapshot);
+    if (!gaps.length) return null;
+    const limit = nextCount - 1 + componentPackAutoContinueLimit;
+    const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
+    const next = await this.preparePackChat(window, {
+      binding,
+      message: `Continuing (${nextCount} of ${limit})… Keep working through the ` +
+        `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}`,
+      modelId: review.modelId,
+      preserveDraft: true,
+    });
+    const pending = this.pendingPackChatReviews.get(window);
+    if (pending?.review.reviewId === next.reviewId) pending.continuationOf = next.reviewId;
+    const first = this.sendPackChat(window, { binding, reviewId: next.reviewId });
+    void this.continueComponentPackWhileProgressing(
+      window, workspace, review, first, componentPackProgress(snapshot),
+      { turnId: next.reviewId, firstCount: nextCount + 1, limit },
+    ).catch(() => undefined);
+    return next.reviewId;
   }
 
   /** Saves an empty draft so the agent can write the Pack file by file from its first step. */

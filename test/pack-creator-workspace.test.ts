@@ -4796,7 +4796,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.deepEqual(JSON.parse(saved as string).state.state.coveragePlan, proposedPlan);
   const build = harness.service.workspaceTools(harness.window).find((item) => item.name === "pack_build");
   assert.ok(build?.handler);
-  for (const args of [{}, { previewOnly: true }]) {
+  for (const args of [{}]) {
     const refused = await build.handler(args, { ...captureCall, toolName: "pack_build", arguments: args });
     assert.match(JSON.stringify(refused), /0 of 2 distinct reviewed examples/u);
     assert.match(JSON.stringify(refused), /"resultType":"failure"/u);
@@ -6346,7 +6346,7 @@ test("a component scope opens an empty saved draft, so the agent writes files an
 
   await send;
   assert.equal(packStagePrompts.length, 2, "the first turn made progress, so the host continues once");
-  assert.match(packStagePrompts[1]!, /^Continuing \(1 of 3\)… Keep working through the coverage plan/u);
+  assert.match(packStagePrompts[1]!, /^Continuing \(1 of 5\)… Keep working through the coverage plan/u);
   const chatMessages = [...harness.chatStates.values()].at(-1)!.messages;
   assert.match(chatMessages.at(-1)!.text,
     /^Automatic continuation stopped because the last turn made no measurable progress\. Remaining gaps: /u);
@@ -6371,7 +6371,7 @@ test("a component scope opens an empty saved draft, so the agent writes files an
   assert.equal(savedDrafts.at(-1), 1, "each component write saves the draft");
 });
 
-test("the host continues a progressing Component Pack request at most three times, then lists the gaps", async (t) => {
+test("the host continues a progressing Component Pack request five times, then asks the author before five more", async (t) => {
   let turns = 0;
   const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
     async (_prompt, h) => {
@@ -6381,13 +6381,34 @@ test("the host continues a progressing Component Pack request at most three time
     }, fakeComponentWorkspaceAgent());
 
   await send;
-  assert.equal(packStagePrompts.length, 4, "the author's request and three continues");
-  assert.deepEqual(packStagePrompts.slice(1).map((prompt) => prompt.slice(0, 15)),
-    ["Continuing (1 o", "Continuing (2 o", "Continuing (3 o"]);
-  assert.match(packStagePrompts[3]!, /^Continuing \(3 of 3\)… /u);
-  const last = [...harness.chatStates.values()].at(-1)!.messages.at(-1)!;
-  assert.equal(last.role, "assistant");
-  assert.match(last.text, /^Automatic continuation stopped after 3 continues\. Remaining gaps: Save a Component Pack coverage plan first\. .* \d+ more gaps are listed in Coverage\.$/u);
+  assert.equal(packStagePrompts.length, 6, "the author's request and five continues");
+  const counters = (prompts: string[]) => prompts.map((prompt) => /^Continuing \((\d+ of \d+)\)… /u.exec(prompt)?.[1]);
+  assert.deepEqual(counters(packStagePrompts.slice(1)), ["1 of 5", "2 of 5", "3 of 5", "4 of 5", "5 of 5"]);
+  const lastMessage = () => [...harness.chatStates.values()].at(-1)!.messages.at(-1)!;
+  const card = lastMessage().choice!;
+  assert.equal(card.status, "pending", "the host does not continue past the limit without the author");
+  assert.equal(card.question, "The Pack is not complete yet. Continue for 5 more turns?");
+  assert.deepEqual(card.options.map((option) => option.label), ["Continue", "Stop here"]);
+  assert.match(card.details[0]!, /^Remaining gaps: Save a Component Pack coverage plan first\./u);
+
+  const resolved = await harness.service.resolvePackChoice(harness.window, {
+    choiceId: card.choiceId, optionId: "continue-pack", contentHash: card.contentHash, owner: card.owner,
+  });
+  assert.ok(resolved.activeRequestId, "Chat shows the approved batch as the running request");
+  for (let wait = 0; wait < 200 && lastMessage().choice?.status !== "pending"; wait++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(counters(packStagePrompts.slice(6)), ["6 of 10", "7 of 10", "8 of 10", "9 of 10", "10 of 10"]);
+  const second = lastMessage().choice!;
+  assert.equal(second.status, "pending", "the card returns after the approved batch");
+  assert.notEqual(second.choiceId, card.choiceId);
+
+  await harness.service.resolvePackChoice(harness.window, {
+    choiceId: second.choiceId, optionId: "stop-pack", contentHash: second.contentHash, owner: second.owner,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(packStagePrompts.length, 11, "Stop here starts no further continue");
+  assert.equal(lastMessage().choice?.status, "resolved");
 });
 
 test("the author's Stop ends host continuation of a Component Pack request", async (t) => {

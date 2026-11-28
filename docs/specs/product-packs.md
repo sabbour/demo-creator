@@ -547,15 +547,21 @@ not count toward completion.
 | Motion and assets | Motion duration, delay, easing and observed reduced-motion behavior, and iconography. |
 | Responsive layout | Breakpoints or measured ranges, and density. |
 
-Main checks the saved plan, distinct reviewed examples or valid absence
-records, state matrix entries, and nonempty design categories before
-`pack_build` compiles an agent preview with `previewOnly: true`. That
-preview does not complete the Pack. Run the checks from PACK-51 and PACK-52
+`pack_build` compiles an agent preview with `previewOnly: true` as soon as the
+coverage plan is saved and the draft has one component. Full coverage is not
+needed for a preview, so the agent can compare each page as it captures it.
+After each preview build, the host compares every declared component case and
+pattern example that has matching accepted evidence and no result for the
+current build, and returns the results to the agent. That preview does not
+complete the Pack. Run the checks from PACK-51 and PACK-52
 for every declared component state and profile and every pattern example.
 Fix the findings in one repair batch, then confirm once. A source or
 evidence change invalidates comparisons according to PACK-51.
 
-`pack_build` without `previewOnly` also requires a host-recorded fidelity
+Main checks the saved plan, distinct reviewed examples or valid absence
+records, state matrix entries, and nonempty design categories before
+`pack_build` without `previewOnly` completes the Pack. It
+also requires a host-recorded fidelity
 result for each case on the current build. It reports missing items rather
 than compiling again. Recorded differences and evidence gaps remain visible
 and do not count as matches. Library acceptance keeps its separate checks.
