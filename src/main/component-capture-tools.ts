@@ -45,7 +45,8 @@ export const componentCaptureLimits = Object.freeze({
   widths: 8,
   pngBytes: 8 * 1024 * 1024,
   differingPixelRatio: 0.01,
-  channelDifference: 8,
+  colorThreshold: 0.1,
+  maskBandPixels: 3,
   positionToleranceCssPixels: 1,
 });
 
@@ -69,7 +70,8 @@ const allowedProperties = [
 export interface ComponentScreenshotComparison {
   status: "matched" | "differences-found" | "evidence-missing";
   threshold: number;
-  channelDifference: number;
+  /** The pixelmatch-style YIQ color threshold (0 to 1) above which a pixel differs. */
+  colorThreshold: number;
   width: number | null;
   height: number | null;
   comparedPixels: number;
@@ -77,8 +79,12 @@ export interface ComponentScreenshotComparison {
   differingPixelRatio: number | null;
   maskedPixels: number;
   maskedPixelRatio: number | null;
-  /** The share of the image that the comparison used after masks. */
+  /** The share of the image that the comparison used after masks and the band around them. */
   unmaskedShare?: number;
+  /** Pixels in the band around masks that the comparison left out. */
+  maskBandPixels?: number;
+  /** Changed pixels that the comparison classed as anti-aliasing and did not count. */
+  antiAliasedPixels?: number;
   dimensionDelta: { width: number | null; height: number | null };
   gap: string | null;
   overlayPng: Uint8Array | null;
@@ -1719,13 +1725,15 @@ export function compareComponentPngs(
   previewPng: Uint8Array,
   options: {
     differingPixelRatio?: number;
-    channelDifference?: number;
+    colorThreshold?: number;
+    maskBandPixels?: number;
     masks?: Array<{ x: number; y: number; width: number; height: number }>;
   } = {},
 ): ComponentScreenshotComparison {
   const threshold = options.differingPixelRatio ?? componentCaptureLimits.differingPixelRatio;
-  const channelDifference = options.channelDifference ?? componentCaptureLimits.channelDifference;
-  if (threshold < 0 || threshold > 1 || !Number.isInteger(channelDifference) || channelDifference < 0 || channelDifference > 255) {
+  const colorThreshold = options.colorThreshold ?? componentCaptureLimits.colorThreshold;
+  const band = options.maskBandPixels ?? componentCaptureLimits.maskBandPixels;
+  if (threshold < 0 || threshold > 1 || colorThreshold < 0 || colorThreshold > 1 || !Number.isInteger(band) || band < 0) {
     throw new Error("The screenshot comparison limits are invalid.");
   }
   let source: DecodedRgba;
@@ -1736,7 +1744,7 @@ export function compareComponentPngs(
   } catch (error) {
     return {
       status: "evidence-missing",
-      threshold, channelDifference,
+      threshold, colorThreshold,
       width: null, height: null,
       comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
       maskedPixels: 0, maskedPixelRatio: null,
@@ -1748,7 +1756,7 @@ export function compareComponentPngs(
   if (source.width !== preview.width || source.height !== preview.height) {
     return {
       status: "evidence-missing",
-      threshold, channelDifference,
+      threshold, colorThreshold,
       width: source.width, height: source.height,
       comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
       maskedPixels: 0, maskedPixelRatio: null,
@@ -1760,26 +1768,52 @@ export function compareComponentPngs(
       overlayPng: null,
     };
   }
-  const mask = makeMask(source.width, source.height, options.masks ?? []);
-  const maskedPixels = mask.reduce((count, value) => count + (value ? 1 : 0), 0);
-  const maskRatio = source.width * source.height ? maskedPixels / (source.width * source.height) : 1;
-  // Masked pixels are left out; the 1% limit applies to the unmasked pixels only.
+  const { width, height } = source;
+  const rectangles = options.masks ?? [];
+  const mask = makeMask(width, height, rectangles);
+  // The band around each mask holds the mask's soft edge, so it is left out too.
+  const excluded = band ? makeMask(width, height, rectangles.map((rectangle) => ({
+    x: rectangle.x - band, y: rectangle.y - band,
+    width: rectangle.width + band * 2, height: rectangle.height + band * 2,
+  }))) : mask;
+  let maskedPixels = 0;
+  let bandPixels = 0;
+  for (let pixel = 0; pixel < width * height; pixel++) {
+    if (mask[pixel]) maskedPixels++;
+    else if (excluded[pixel]) bandPixels++;
+  }
+  const maskRatio = width * height ? maskedPixels / (width * height) : 1;
+  // Masked pixels and the band are left out; the 1% limit applies to the counted pixels only.
+  const previewPixels = new Uint8Array(preview.rgba);
+  for (let pixel = 0; pixel < width * height; pixel++) {
+    if (!excluded[pixel]) continue;
+    previewPixels.set(source.rgba.subarray(pixel * 4, pixel * 4 + 4), pixel * 4);
+  }
   const overlay = new Uint8Array(preview.rgba);
+  const maxDelta = 35215 * colorThreshold * colorThreshold;
   let differingPixels = 0;
+  let antiAliasedPixels = 0;
   let comparedPixels = 0;
-  const cellColumns = Math.ceil(source.width / hotspotCell);
-  const cellCounts = new Uint32Array(cellColumns * Math.ceil(source.height / hotspotCell));
-  for (let pixel = 0; pixel < source.width * source.height; pixel++) {
-    if (mask[pixel]) continue;
-    comparedPixels++;
-    const offset = pixel * 4;
-    const different = Math.abs(source.rgba[offset]! - preview.rgba[offset]!) > channelDifference ||
-      Math.abs(source.rgba[offset + 1]! - preview.rgba[offset + 1]!) > channelDifference ||
-      Math.abs(source.rgba[offset + 2]! - preview.rgba[offset + 2]!) > channelDifference;
-    if (different) {
+  const cellColumns = Math.ceil(width / hotspotCell);
+  const cellCounts = new Uint32Array(cellColumns * Math.ceil(height / hotspotCell));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const pixel = y * width + x;
+      if (excluded[pixel]) continue;
+      comparedPixels++;
+      const offset = pixel * 4;
+      if (Math.abs(yiqDelta(source.rgba, previewPixels, offset, offset, false)) <= maxDelta) continue;
+      if (antiAliased(source.rgba, x, y, width, height, previewPixels) ||
+        antiAliased(previewPixels, x, y, width, height, source.rgba)) {
+        antiAliasedPixels++;
+        overlay[offset] = 255;
+        overlay[offset + 1] = 220;
+        overlay[offset + 2] = 0;
+        overlay[offset + 3] = 255;
+        continue;
+      }
       differingPixels++;
-      cellCounts[Math.floor((pixel % source.width) / hotspotCell) +
-        Math.floor(Math.floor(pixel / source.width) / hotspotCell) * cellColumns]! += 1;
+      cellCounts[Math.floor(x / hotspotCell) + Math.floor(y / hotspotCell) * cellColumns]! += 1;
       overlay[offset] = 255;
       overlay[offset + 1] = 0;
       overlay[offset + 2] = 255;
@@ -1789,10 +1823,10 @@ export function compareComponentPngs(
   if (!comparedPixels) {
     return {
       status: "evidence-missing",
-      threshold, channelDifference,
-      width: source.width, height: source.height,
+      threshold, colorThreshold,
+      width, height,
       comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
-      maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 0,
+      maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 0, maskBandPixels: bandPixels,
       dimensionDelta: { width: 0, height: 0 },
       gap: "Masks cover the whole capture, so no pixels were compared.",
       overlayPng: null,
@@ -1801,15 +1835,81 @@ export function compareComponentPngs(
   const ratio = differingPixels / comparedPixels;
   return {
     status: ratio <= threshold ? "matched" : "differences-found",
-    threshold, channelDifference,
-    width: source.width, height: source.height,
+    threshold, colorThreshold,
+    width, height,
     comparedPixels, differingPixels, differingPixelRatio: ratio,
-    maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 1 - maskRatio,
+    maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: comparedPixels / (width * height),
+    maskBandPixels: bandPixels, antiAliasedPixels,
     dimensionDelta: { width: 0, height: 0 },
     gap: null,
-    overlayPng: encodeRgbaPng(source.width, source.height, overlay),
-    ...(ratio > threshold ? { hotspots: differenceHotspots(cellCounts, cellColumns, source.width, source.height) } : {}),
+    overlayPng: encodeRgbaPng(width, height, overlay),
+    ...(ratio > threshold ? { hotspots: differenceHotspots(cellCounts, cellColumns, width, height) } : {}),
   };
+}
+
+// The color delta and anti-aliasing test follow the published pixelmatch algorithm
+// (YIQ perceptual delta; Vysniauskas 2009 anti-aliasing detection).
+function blendWhite(channel: number, alpha: number) {
+  return 255 + (channel - 255) * alpha;
+}
+
+function yiqDelta(first: Uint8Array, second: Uint8Array, k: number, m: number, lumaOnly: boolean): number {
+  let r1 = first[k]!, g1 = first[k + 1]!, b1 = first[k + 2]!;
+  let r2 = second[m]!, g2 = second[m + 1]!, b2 = second[m + 2]!;
+  const a1 = first[k + 3]!, a2 = second[m + 3]!;
+  if (a1 === a2 && r1 === r2 && g1 === g2 && b1 === b2) return 0;
+  if (a1 < 255) { const a = a1 / 255; r1 = blendWhite(r1, a); g1 = blendWhite(g1, a); b1 = blendWhite(b1, a); }
+  if (a2 < 255) { const a = a2 / 255; r2 = blendWhite(r2, a); g2 = blendWhite(g2, a); b2 = blendWhite(b2, a); }
+  const y1 = r1 * 0.29889531 + g1 * 0.58662247 + b1 * 0.11448223;
+  const y2 = r2 * 0.29889531 + g2 * 0.58662247 + b2 * 0.11448223;
+  const yDelta = y1 - y2;
+  if (lumaOnly) return yDelta;
+  const i = (r1 * 0.59597799 - g1 * 0.2741761 - b1 * 0.32180189) - (r2 * 0.59597799 - g2 * 0.2741761 - b2 * 0.32180189);
+  const q = (r1 * 0.21147017 - g1 * 0.52261711 + b1 * 0.31114694) - (r2 * 0.21147017 - g2 * 0.52261711 + b2 * 0.31114694);
+  const delta = 0.5053 * yDelta * yDelta + 0.299 * i * i + 0.1957 * q * q;
+  return y1 > y2 ? -delta : delta;
+}
+
+function antiAliased(image: Uint8Array, x1: number, y1: number, width: number, height: number, other: Uint8Array): boolean {
+  const x0 = Math.max(x1 - 1, 0), y0 = Math.max(y1 - 1, 0);
+  const x2 = Math.min(x1 + 1, width - 1), y2 = Math.min(y1 + 1, height - 1);
+  const position = (y1 * width + x1) * 4;
+  let zeroes = x1 === x0 || x1 === x2 || y1 === y0 || y1 === y2 ? 1 : 0;
+  let min = 0, max = 0, minX = 0, minY = 0, maxX = 0, maxY = 0;
+  for (let x = x0; x <= x2; x++) {
+    for (let y = y0; y <= y2; y++) {
+      if (x === x1 && y === y1) continue;
+      const delta = yiqDelta(image, image, position, (y * width + x) * 4, true);
+      if (delta === 0) {
+        zeroes++;
+        if (zeroes > 2) return false;
+      } else if (delta < min) {
+        min = delta; minX = x; minY = y;
+      } else if (delta > max) {
+        max = delta; maxX = x; maxY = y;
+      }
+    }
+  }
+  if (min === 0 || max === 0) return false;
+  return (manySiblings(image, minX, minY, width, height) && manySiblings(other, minX, minY, width, height)) ||
+    (manySiblings(image, maxX, maxY, width, height) && manySiblings(other, maxX, maxY, width, height));
+}
+
+function manySiblings(image: Uint8Array, x1: number, y1: number, width: number, height: number): boolean {
+  const x0 = Math.max(x1 - 1, 0), y0 = Math.max(y1 - 1, 0);
+  const x2 = Math.min(x1 + 1, width - 1), y2 = Math.min(y1 + 1, height - 1);
+  const position = (y1 * width + x1) * 4;
+  let zeroes = x1 === x0 || x1 === x2 || y1 === y0 || y1 === y2 ? 1 : 0;
+  for (let x = x0; x <= x2; x++) {
+    for (let y = y0; y <= y2; y++) {
+      if (x === x1 && y === y1) continue;
+      const other = (y * width + x) * 4;
+      if (image[position] === image[other] && image[position + 1] === image[other + 1] &&
+        image[position + 2] === image[other + 2] && image[position + 3] === image[other + 3]) zeroes++;
+      if (zeroes > 2) return true;
+    }
+  }
+  return false;
 }
 
 const hotspotCell = 16;

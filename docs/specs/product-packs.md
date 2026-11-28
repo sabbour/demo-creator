@@ -307,7 +307,7 @@ Component Pack agent.
 | Read component structure | For one scoped component, return a filtered document object model (DOM) tree: element roles, parts, order, bounds, safe attributes, and allowed styles, including visible pseudo-elements. Preserve form fields and editable regions. Apply the value replacement and redaction rules below. Return structure and style, not raw HTML. |
 | Observe a state | Observe a fixed state such as hover, focus, or an open menu or pane. Prefer reading existing open states (`aria-expanded`, `details[open]`, `data-state`) or keyboard focus before clicking. Before clicking, reject form-associated controls, links, and destructive labels. If clicking changes the URL or browser history, restore the page and report the change. If Main cannot establish that the action is safe, capture after the author opens the state by hand. Bind the result to the same component and profile. |
 | Sample responsive layout | At the selected viewport widths, report geometry, wrapping, layout changes, and observed breakpoint ranges. Label a width-derived range as measured, not an exact stylesheet breakpoint. Restore the original viewport after the batch, clear CDP device metrics emulation when `viewportSize()` is null, restore the host-fitted layout (default 1440 × 900), and report `restored` truthfully. |
-| Compare captures locally | Compare a reviewed source capture with its matching isolated preview render. Return coverage, measured differences, and artifact references. Keep full-resolution pixels local unless the author authorizes Send of the reviewed evidence. |
+| Compare captures locally | Compare a reviewed source capture with its matching isolated preview render. Render the component's `capture-<evidenceId>` or `capture` test fixture, with its `$capture.text.N`, `$capture.icon.N.path`, and `$capture.icon.N.viewBox` values filled from the capture's text runs and SVG icons; masked text renders as a neutral run and never reaches the agent. Count a pixel as different by the PACK-51 rule (YIQ threshold 0.1, anti-aliasing excluded, masks and a 3-pixel band not counted). Both browsers draw grayscale text (`--disable-lcd-text`). Return coverage, measured differences, and artifact references. Keep full-resolution pixels local unless the author authorizes Send of the reviewed evidence. See the [ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-like-for-like-fidelity-comparison). |
 | Read source CSS and HTML (reference only) | `browser_component_css` reads one scoped component and up to 10 of its visible elements through the browser's developer protocol. It returns the matched rules for each element (selectors, specificity, stylesheet origin, media condition, and the declaration that wins for each property), the custom properties that the component resolves, the theme scopes of custom properties (such as `:root`, `[data-theme]`, and `prefers-color-scheme` blocks), the media queries in use and in the stylesheets, transitions, and the keyframes that the component uses. It also returns a sanitized HTML outline: tags, roles, `aria-*` attributes, class names, and structure, without text, scripts, event handlers, `data-*` attributes, or field values. An optional state forces `:hover`, `:focus`, `:focus-visible`, or `:active` on the component for the read and removes it afterward; `:disabled` cannot be forced, so read an element that is already disabled. The tool reads only frames that the capture tools may read, redacts like the other capture tools, and shortens a result over the output limit with a hint to narrow the scope. The agent uses the result as reference and writes the Pack's own React and CSS; it does not copy source selectors, class names, or markup into the Pack. See the [ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-source-css-inspection-for-reference). |
 
 Main owns operation arguments, limits, and results. Each browser read binds
@@ -398,13 +398,20 @@ viewport, scroll position, and DPR in the source and the isolated render.
 Check after fonts and layout settle. For motion, compare matching stable
 states, then check the recorded motion settings separately.
 
-- **Pixels:** Each component case passes when at most **1%** of compared
-  pixels differ by more than **8 out of 255** in any red, green, or blue
-  channel. Use lossless captures on the same pixel grid; do not resize to
-  force a match. Check the component's position and size separately within
-  **1 CSS pixel**. Use the same reviewed masks on both images. If masks
-  cover more than **5%** of a component's reference region, or hide the
-  state being checked, record an evidence gap instead of a pass.
+- **Pixels:** Each component case passes when at most **1%** of counted
+  pixels differ. A pixel differs when its perceptual YIQ color difference is
+  above **0.1** and neither image shows it as edge anti-aliasing (the
+  pixelmatch method). Use lossless captures on the same pixel grid; do not
+  resize to force a match. Check the component's position and size
+  separately within **1 CSS pixel**. Use the same reviewed masks on both
+  images. Masked pixels and a **3-pixel** band around each mask are not
+  counted; each result reports the counted share of the image. Render the
+  captured text and icons through the component's capture fixture. If masks
+  hide the state being checked, or cover the whole capture, record an
+  evidence gap instead of a pass. (Changed on 2026-11-27, ADR 0030
+  amendment "Like-for-like fidelity comparison"; the earlier rule counted
+  any channel step over 8 out of 255 and skipped captures with masks over
+  5%.)
 - **Token coverage:** Map **100%** of the measured, in-scope design-property
   values in each required case to evidence-linked tokens. Check the
   resolved values in the preview. Count missing or unmatched measurements
@@ -492,10 +499,9 @@ before capture, using PACK-51's profile rules. Compare each case in isolated
 preview, using the matching page or overlay viewport as the comparison area.
 Use the same theme, scale, scroll position, and pixel grid. When visible
 values matter to the check, use the same synthetic values in the controlled
-reference and replay. Apply PACK-51's **1%** differing-pixel limit, channel
-rule, and mask budget to each case, not an average across patterns or
-profiles. If a mask hides a state or exceeds the budget, record an evidence
-gap. Check region nesting and order, component placement and order, and
+reference and replay. Apply PACK-51's **1%** differing-pixel limit,
+differing-pixel rule, and mask rules to each case, not an average across
+patterns or profiles. If a mask hides a state, record an evidence gap. Check region nesting and order, component placement and order, and
 form groups, markers, actions, and step navigation separately from the
 pixel score. Use PACK-51's result and invalidation rules for patterns:
 a pattern is **Matched** when every required case passes both checks.
@@ -632,6 +638,9 @@ identity, that references resolve within that version, and that the
 snippets type-check against the declared exports. Report the affected IDs
 and paths when a check fails. Existing Pack versions without the index
 still support their existing demos; they do not supply this handoff.
+See [PACK-55](#pack-55--pack-to-pack-dependencies) for the dependency
+pins, complete bundled icon inventory, and component and template icon
+usage records in this index.
 
 **Component Pack agent instructions.** Write the manifest, typed API
 reference, snippets, guide, and templates as Pack artifacts. Add reusable
@@ -661,6 +670,94 @@ Record the Pack version, pattern and profile IDs, and check results.
 There is no pixel target for a screen that was never captured. A failed
 check blocks the consumer handoff, not the existing Pack **Ready** status
 or the fidelity results for captured screens.
+
+#### PACK-55 — Pack-to-Pack dependencies
+
+**Status:** Accepted on 2026-11-27. **Acceptance criteria:** Planned. See
+[ADR 0032](../architecture/decisions/0032-pin-local-pack-dependencies.md).
+
+**Amendment — 2026-11-27:** A finished Component Pack bundles every icon
+from each pinned icon Pack, including icons that no component uses.
+
+Today a project can pin a Pack under PACK-30, but a Pack cannot pin
+another Pack. PACK-43's proposed direct icon reuse is for demos.
+PACK-55 lets a Component Pack reuse exact icons from accepted icon Packs.
+For the Azure portal Component Pack, use two complete icon Packs: Azure
+Icons contains the full Azure icon library and Fluent UI Icons contains
+the full Fluent UI icon library, both from [IconCloud](https://iconcloud.design).
+Start the Azure portal dependency build after both full-library Packs
+are accepted in the local library. Reuse keeps the original icon geometry
+and appearance instead of substituting a look-alike.
+
+**Add dependencies.** In Pack Chat, ask “Use my Azure Icons and Fluent
+icons.” In the Component Pack editor, open **Dependencies** to add,
+remove, or upgrade a version and inspect the current pins. The agent can
+suggest accepted icon Packs whose recorded source site matches a source
+for the current work. A site match is a suggestion, not a selection or
+proof that two collections contain the same icons. Show the Pack and
+version that the author's request selects. If the names match several
+eligible versions or Packs, ask the author to choose. If a requested Pack
+is missing, name it and keep the draft. A suggestion never changes a pin
+without an author action.
+
+**Resolve exact versions.** The package manifest declares each dependency
+as a Pack ID, exact version, and package content hash. It has at most one
+pin per Pack ID, so `{packId, iconId}` always identifies one asset in the
+declared version. The host resolves pins only from the accepted local Pack
+library and verifies the hashes. There are no version ranges, automatic
+upgrades, substitutes, network requests, or access to draft dependencies.
+The first release permits Component Pack to icon Pack pins only. The pin
+record can identify other Pack kinds if a later design allows them.
+
+**Find dependency icons.** Give the Component Pack agent one read-only tool,
+scoped to the current draft and its resolved icon dependencies.
+
+| Mode | Input and operation | Result |
+| --- | --- | --- |
+| Search | Search the saved icon names, categories, and keywords. | Return matching `{packId, iconId}` pairs with display names and categories. |
+| Visual match | Use a current Pack-owned capture evidence ID and the icon region in that capture. The host checks the region against the existing evidence rules, then renders validated candidate SVGs at the captured icon's pixel size and compares them with the captured region. | Return ranked `{packId, iconId}` pairs with comparison scores and a clear match, ambiguous, or no-match result. |
+
+Bound the number of results, renders, and pixels processed. Flag a
+truncated search or incomplete comparison. A tie or an incomplete
+comparison cannot establish a match. Report the result rather than
+silently bind a look-alike. Render through the existing safe image path.
+Return IDs and metadata, not asset bytes, paths, or capture pixels. Keep
+capture and model Send permissions unchanged.
+
+**Build and hand off.** Components reference icons by `{packId, iconId}`.
+The host resolves every icon in each pinned Pack and bundles it once by
+that pair. Use the existing validated icon byte path for all bundled
+icons: preserve original bytes and provenance, apply the same SVG
+sanitizer and deterministic ID transform, and check byte identity under
+PACK-4–6. Keep transformed SVG IDs distinct across Packs, even when two
+icons share an `iconId`. Preview loads icons from the finished Component
+Pack, not from its dependencies at runtime. If the full inventory fails
+validation or exceeds a package limit, report the reason and refuse the
+build rather than omit icons.
+
+Extend the PACK-54 consumer manifest under a new consumer schema version.
+List the same exact dependencies as the package manifest and map every
+bundled dependency icon's `{packId, iconId}` to its packaged asset. The
+prototype-building agent can select any icon in that inventory through
+the Pack runtime. Separately, list the dependency icons each public
+component and template uses, including those used by nested components or
+supported variants. The host checks that the pins match the package
+manifest, the inventory covers every icon in the pinned Packs, each
+bundled file matches its record, and each usage reference resolves to the
+inventory. Packs without dependencies keep their existing contracts.
+
+**Protect saved versions.** Show which saved drafts and accepted Pack
+versions depend on each exact version in the library. Recheck those
+dependents when deleting. Block deletion while a dependent still pins the
+version. An explicit upgrade changes the draft pin, reruns the build and
+affected comparisons, and requires fresh validation before a new accepted
+version. If an upgrade removes a referenced icon, name the icon and ask
+the author to choose a replacement or remove the reference. Keep the
+previous accepted versions and their pins. If dependency content is
+missing or changed, refuse the affected build, readiness gate, consumer
+handoff, or downstream compilation. Name the dependency, the expected
+version, and the reason. Keep the draft and last accepted output. Restore
+the exact local version or select a deliberate replacement and rebuild.
 
 #### Component Pack editor
 
@@ -886,6 +983,8 @@ tool-level consent. Apply the separate runtime validation gate.
   disclosed reference-send policy.
   The proposed direct icon reuse in PACK-43 selects assets without a
   component mapping. It preserves the component path above.
+  [PACK-55](#pack-55--pack-to-pack-dependencies) pins belong to a Pack, not
+  to the project or edition.
 - **PACK-31 — Cross-output compatibility:** The accepted Pack declares the
   runtime API and render profiles it supports. Test the same fixture/control
   sequence in Pack preview, demo preview, published runtime, and frame
@@ -1688,7 +1787,9 @@ their existing creation, generated-code preview, controls, and acceptance.
 The approved local format is defined in
 [PACKFMT-15–18](./product-pack-format.md#icon-only-collection-extension);
 [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md)
-records the architectural choice.
+records the architectural choice. See
+[PACK-55](#pack-55--pack-to-pack-dependencies) for use by Component Packs,
+separate from direct use in demos.
 
 **Create and save.** Start with **New Pack**. The agent infers **Icon collection**
 from the request. Gather collection name, version, intended contents, and source
@@ -2208,6 +2309,11 @@ late result after Stop, owner replacement, or window close.
 | PACK-53 carries out a complete live capture. | Use the Azure portal on an approved controlled account. Follow the saved inventory without asking whether to continue, write measurements before image review, capture all applicable states, and run the two bounded verification passes. | Planned |
 | PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | Planned |
 | PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | Planned |
+| PACK-55 pins dependencies from Chat and the editor. | Add accepted icon Packs through the editor and a controlled Pack Chat session. Deny network access during dependency resolution. Verify saved IDs, versions, and hashes. Exercise an ambiguous name, a suggestion, a missing Pack, a draft icon Pack, and an unsupported Pack kind. Verify no pin changes without the author's selection. | Planned |
+| PACK-55 finds and bundles every icon from each pinned icon Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG, including one that no component uses. Compare the bundle and consumer inventory with the pinned icon inventories. Verify original bytes, provenance, and unique transformed IDs. Reject missing icons, conflicting pins, and usage references outside the inventory. Build a prototype offline that uses a bundled icon absent from all component and template usage records. | Planned |
+| PACK-55 protects pinned versions and refuses invalid dependencies. | Verify that the library lists saved draft and accepted dependents and blocks deletion. Test a missing Pack and the right ID/version with changed content. Verify the error, gate refusal, and no fallback. Upgrade deliberately, rerun the build and comparisons, and verify that earlier accepted pins stay unchanged. Repeat with a version that removes a used icon; verify that no replacement is chosen silently. | Planned |
+| PACK-55 bundles both complete icon libraries in the finished Azure portal Pack. | Compare each accepted Pack's saved icon inventory with the full corresponding IconCloud library. Verify that the finished Component Pack bundles every icon from both pinned versions, including unreferenced icons. Record package size and verify that exceeding a limit blocks the build instead of truncating the inventory. Start the dependency build after both exact versions are accepted locally; verify that a missing Fluent UI Icons Pack blocks the build instead of substituting a smaller collection. | Planned |
+| PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified icon use from both Packs and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
 | The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
 | The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
 | Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 1% and one below 1% with reordered fields. Verify that the text explains both outcomes. | Planned |
@@ -2337,6 +2443,10 @@ pipeline.
     validation, and installation. Adjust icon-only budgets, not the v1
     component limits.
 12. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
+13. **Resolved — 2026-11-27 (PACK-55):** Measure the Azure portal Pack's
+    icon fidelity across every captured page pattern. Start the dependency
+    build after both full IconCloud libraries, Azure and Fluent UI, are
+    accepted as local icon Packs. Bundle both libraries in full.
 
 The [2026-11-19 local design decision](#pack-43--standalone-icon-only-collections)
 settles the Pack representation and intake design. Questions 10 and 11 remain

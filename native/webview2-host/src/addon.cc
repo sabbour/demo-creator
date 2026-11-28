@@ -1498,19 +1498,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     }
     EmitDiagnostic("init", authorReferenceEnabled_
         ? "os-account-sso-enabled" : "os-account-sso-disabled", ssoResult);
+    // Grayscale text anti-aliasing matches the Pack preview, which uses the
+    // same switch, so source and preview captures compare like for like.
+    std::wstring browserArguments = L"--disable-lcd-text";
     if (fixtureDebuggingEnabled_ || agentControlPort_ != 0) {
       // Chromium binds the debugging port to loopback. Main connects Playwright
       // to it only while the author shares the page with the agent.
-      const std::wstring browserArguments = L"--remote-debugging-port=" +
+      browserArguments += L" --remote-debugging-port=" +
           std::to_wstring(fixtureDebuggingEnabled_ ? fixtureDebugPort_ : agentControlPort_) +
           L" --remote-debugging-address=127.0.0.1";
-      const HRESULT argumentResult =
-          options->put_AdditionalBrowserArguments(browserArguments.c_str());
-      if (FAILED(argumentResult)) {
-        RejectNative(initPending_, "init", "set-fixture-debugging-port", argumentResult);
-        FinishInitRef();
-        return promise;
-      }
+    }
+    const HRESULT argumentResult =
+        options->put_AdditionalBrowserArguments(browserArguments.c_str());
+    if (FAILED(argumentResult)) {
+      RejectNative(initPending_, "init", "set-browser-arguments", argumentResult);
+      FinishInitRef();
+      return promise;
     }
     environmentCreationStarted_ = true;
     const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(

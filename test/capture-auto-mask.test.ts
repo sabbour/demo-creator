@@ -9,6 +9,12 @@ import {
 } from "../src/main/capture-auto-mask.js";
 import { alignPngPair, compareComponentPngs, decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { cropPng } from "../src/main/capture-auto-mask.js";
+import {
+  captureFixtureFor,
+  capturedContentFromScan,
+  resolveCaptureTokens,
+  summarizeCapturedContent,
+} from "../src/main/capture-content.js";
 
 const pages: Record<string, string> = {
   "https://app.example/": `<!doctype html><body style="margin:0;font:14px sans-serif;background:#fff;color:#111">
@@ -121,6 +127,53 @@ test("auto masks cover account, email, tenant, and form text in the top page and
   });
 });
 
+test("comparison fixtures fill captured text and icons, and masked text stays withheld", async () => {
+  const icons = `<svg style="display:none"><symbol id="fx-close" viewBox="0 0 16 16"><path d="M2 2L14 14"/><path d="M14 2L2 14"/></symbol></svg>
+    <button id="close" style="position:absolute;left:600px;top:60px;width:24px;height:24px;border:0;background:#fff">
+      <svg width="16" height="16"><use href="#fx-close"></use></svg></button>`;
+  await withPage(icons, async (page) => {
+    const before = await scanPageForCaptureMasks(page, isFrameAllowed);
+    const plan = planCaptureMasks([before, before], { width: 900, height: 600, address: page.url() });
+    assert.equal(plan.status, "masked");
+    if (plan.status !== "masked") return;
+    const content = capturedContentFromScan(before, { x: 0, y: 0, width: 900, height: 600 }, plan.masks);
+    assert.ok(content);
+    const title = content.texts.findIndex((item) => item.text === "Resource groups");
+    const owner = content.texts.findIndex((item) => item.text.includes("casey.lee@fabrikam.com"));
+    assert.ok(title >= 0 && owner >= 0);
+    assert.equal(content.texts[title]!.masked, false);
+    assert.equal(content.texts[owner]!.masked, true, "the frame email is under a mask");
+    assert.equal(content.icons.length, 1);
+    assert.deepEqual(content.icons[0]!.viewBox, "0 0 16 16");
+    assert.equal(content.icons[0]!.path, "M2 2L14 14 M14 2L2 14");
+
+    const summary = JSON.stringify(summarizeCapturedContent(content));
+    assert.match(summary, /Resource groups/u);
+    assert.doesNotMatch(summary, /casey\.lee|fabrikam/iu, "masked text is not shown to the agent");
+
+    const fixtures = [
+      { fixtureId: "default", values: { title: "Sample" } },
+      { fixtureId: "capture", values: { title: "$capture.text.0" } },
+      {
+        fixtureId: "capture-evidence-1",
+        values: {
+          title: `$capture.text.${title}`, owner: `$capture.text.${owner}`,
+          close: { path: "$capture.icon.0.path", viewBox: "$capture.icon.0.viewBox" }, missing: "$capture.icon.3.path",
+        },
+      },
+    ];
+    assert.equal(captureFixtureFor(fixtures, "evidence-2")?.fixtureId, "capture");
+    const chosen = captureFixtureFor(fixtures, "evidence-1")!;
+    const filled = resolveCaptureTokens(chosen.values, content);
+    const value = filled.value as { title: string; owner: string; close: { path: string; viewBox: string } };
+    assert.equal(value.title, "Resource groups");
+    assert.match(value.owner, /^x+$/u, "masked text renders as a neutral run");
+    assert.deepEqual(value.close, { path: "M2 2L14 14 M14 2L2 14", viewBox: "0 0 16 16" });
+    assert.deepEqual(filled.unresolved, ["$capture.icon.3.path"]);
+    assert.equal(captureFixtureFor(fixtures.slice(0, 1), "evidence-1"), null);
+  });
+});
+
 test("captures stay pending when a visible frame cannot be read", async () => {
   await withPage(
     `<iframe id="ad" src="https://ads.other.example/ad" style="position:absolute;left:600px;top:120px;width:200px;height:200px;border:0"></iframe>`,
@@ -196,7 +249,7 @@ test("comparison uses only unmasked pixels, reports their share, and locates the
   const masks = [{ x: 0, y: 0, width: 32, height: 64 }];
   const masked = compareComponentPngs(source, maskedChange, { masks });
   assert.equal(masked.status, "matched", "masks above 5% no longer skip the comparison");
-  assert.equal(masked.unmaskedShare, 0.5);
+  assert.equal(masked.unmaskedShare, 29 / 64, "the mask and its 3-pixel band are left out");
   const changed = compareComponentPngs(source, image((x, y) => x >= 40 && x < 56 && y >= 16 && y < 48 ? 0 : 255), { masks });
   assert.equal(changed.status, "differences-found");
   assert.deepEqual(changed.hotspots?.[0], { x: 32, y: 16, width: 32, height: 32, differingPixels: 512 });

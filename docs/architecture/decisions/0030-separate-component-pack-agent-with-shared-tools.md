@@ -190,6 +190,56 @@ HTML structure of a component as reference.
 - Source CSS text reaches the model context. The skills and the tool result
   mark it as reference only.
 
+<a id="amendment-like-for-like-fidelity-comparison"></a>
+
+## Amendment: Like-for-like fidelity comparison
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date:** 2026-11-27.
+
+Every comparison stayed between 3% and 10% over the limit. A root-cause
+analysis found that the two renderers draw the same HTML identically, but
+about 55% of the differing pixels came from text anti-aliasing (the shared
+browser drew grayscale text; the preview drew subpixel text), about 28% came
+from sample text and placeholder icons in the preview, and the comparator
+counted any channel step over 8 out of 255. On 2026-11-27 the user approved
+three changes.
+
+| Option | Trade-off |
+| --- | --- |
+| Keep the comparator and renderers. | No case passes, so repairs have no target. |
+| Raise the 1% limit. | Hides real design differences together with rendering noise. |
+| Compare like for like: same text, same text rendering, perceptual comparator. | Differences show design, not sample text or font smoothing. App text becomes grayscale. |
+
+**Decision.**
+
+1. **Captured text and icons.** Main records the visible text runs and SVG
+   icon paths of each masked capture from the mask scan and keeps them in
+   memory, not in the Pack. The capture result lists the unmasked text and
+   the icons. A comparison renders the component's test fixture
+   `capture-<evidenceId>`, or `capture`, when it exists. Main replaces its
+   `$capture.text.N`, `$capture.icon.N.path`, and `$capture.icon.N.viewBox`
+   values with the captured content and checks the result against the
+   fixture schema before the preview runs. Text under a mask never reaches
+   the agent; its token renders as a neutral run of the same length.
+2. **Differing pixel.** A pixel differs when its perceptual YIQ color
+   difference is above the threshold **0.1** and neither image shows it as
+   anti-aliasing at an edge (the published pixelmatch method). Masked pixels
+   and a **3-pixel** band around each mask are not counted. A case passes when
+   at most **1%** of the counted pixels differ.
+3. **Grayscale text.** The shared WebView2 browser always starts with
+   `--disable-lcd-text`, and the Electron app appends the same switch before
+   it starts, so both paths draw grayscale text.
+
+**Consequences.**
+
+- On the five analyzed cases, the new comparator alone gives 0.5% to 4.4%.
+  The analysis projects 0.5% to 2.6% when the text also matches.
+- All app text uses grayscale anti-aliasing.
+- Components take their text and icons from fixture props, which also makes
+  them reusable with other content.
+
 ## Related decisions
 
 - [ADR 0017](./0017-isolated-pack-preview-helper.md): isolated Pack preview.

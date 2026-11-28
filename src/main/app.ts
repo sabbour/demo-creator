@@ -248,6 +248,9 @@ if (packagedEmbeddedPreviewTestRoot) {
   app.setPath("sessionData", path.join(packagedEmbeddedPreviewTestRoot, "session-data"));
   app.setPath("temp", path.join(packagedEmbeddedPreviewTestRoot, "temp"));
 }
+// Grayscale text anti-aliasing in every app view, including the Pack preview, so Pack
+// fidelity captures match the shared browser, which uses the same switch.
+app.commandLine.appendSwitch("disable-lcd-text");
 const singleInstanceProbe = process.argv.includes("--m1-single-instance-probe");
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (singleInstanceProbe) {

@@ -30,7 +30,9 @@ export interface CaptureMaskRect {
 export type CaptureMaskCandidate =
   | { kind: "field"; rect: CaptureMaskRect; value: string; shape: SyntheticValueShape; placeholder: string }
   | { kind: "account"; rect: CaptureMaskRect; text: string; image: boolean }
-  | { kind: "text"; rects: CaptureMaskRect[]; text: string; accountContext: boolean; bannerControl: boolean };
+  | { kind: "text"; rects: CaptureMaskRect[]; text: string; accountContext: boolean; bannerControl: boolean }
+  // Icons are not masked; comparisons use them to render the captured icon (capture-content.ts).
+  | { kind: "icon"; rect: CaptureMaskRect; viewBox: string; path: string };
 
 export interface CaptureMaskScan {
   address: string;
@@ -173,6 +175,21 @@ function collectFrameMaskCandidates(limits: {
       const element = node as Element;
       if (++elements > limits.elements) { truncated = true; break; }
       if (element.shadowRoot) roots.push(element.shadowRoot);
+      if (element.tagName.toLowerCase() === "svg" && !parentOf(element)?.closest("svg") && shown(element)) {
+        const rect = clip(element.getBoundingClientRect());
+        if (rect && rect.width <= 160 && rect.height <= 160) {
+          const use = element.querySelector("use");
+          const reference = (use?.getAttribute("href") ?? use?.getAttribute("xlink:href") ?? "").replace(/^#/u, "");
+          const root = element.getRootNode() as Document | ShadowRoot;
+          const symbol = reference ? root.getElementById?.(reference) ?? document.getElementById(reference) : null;
+          const source = symbol ?? element;
+          const path = Array.from(source.querySelectorAll("path"))
+            .map((item) => item.getAttribute("d") ?? "").filter(Boolean).join(" ").slice(0, 8_000);
+          const viewBox = element.getAttribute("viewBox") ?? symbol?.getAttribute("viewBox") ??
+            `0 0 ${Math.round(rect.width)} ${Math.round(rect.height)}`;
+          if (path) candidates.push({ kind: "icon", rect, viewBox: viewBox.slice(0, 100), path });
+        }
+      }
       const isField = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ||
         element instanceof HTMLSelectElement ||
         (element instanceof HTMLElement && element.isContentEditable &&
@@ -445,7 +462,7 @@ function maskedCandidateRegions(candidates: readonly CaptureMaskCandidate[], vie
         (text !== "" && (scrubSnapshotText(text, { isAccountControl: true, extraTerms: terms }).replaced ||
           looksLikeStandalonePersonaOrOrg(text) !== null));
       if (small && sensitive) regions.push({ rect: candidate.rect, kind: "account-control" });
-    } else {
+    } else if (candidate.kind === "text") {
       const sensitive = candidate.text.length > captureAutoMaskLimits.textChars ||
         containsAlias(candidate.text, aliases) ||
         scrubSnapshotText(candidate.text, {

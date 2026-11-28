@@ -14,11 +14,14 @@ Check distinct component states against separate reviewed screenshots.
 1. **Inspect the full draft.** Build the isolated preview as directed by
    the chat task. Match content shape, theme, viewport, scroll position,
    state, and device pixel ratio. Wait for fonts and layout to settle.
-   Use the screenshot comparison tools. A case passes the pixel check
-   when at most 1% of pixels differ by more than 8 out of 255 in any red,
-   green, or blue channel. Apply the limit per case. Do not resize an
+   Use the screenshot comparison tools. A pixel differs when its
+   perceptual (YIQ) color difference is above the 0.1 threshold and it is
+   not anti-aliasing at an edge. A case passes the pixel check when at most
+   1% of the counted pixels differ. Masked pixels and a 3-pixel band around
+   each mask are not counted. Apply the limit per case. Do not resize an
    image or average cases. Check position and size within 1 CSS pixel.
-   Masked pixels are left out; the 1% limit applies to the unmasked pixels.
+   Render the captured text and icons through the `capture` fixture, so a
+   difference shows design, not sample text.
 2. **Check what pixels miss.** Compare region nesting and order,
    component placement, form groups and actions, and wizard steps.
    Check the used font face, token values, keyboard focus, icon identity,

@@ -717,7 +717,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     comparison: {
       status: "matched",
       threshold: 0.01,
-      channelDifference: 8,
+      colorThreshold: 0.1,
       width: 1,
       height: 1,
       comparedPixels: 1,
@@ -740,7 +740,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     comparison: {
       status: "matched",
       threshold: 0.01,
-      channelDifference: 8,
+      colorThreshold: 0.1,
       width: 1,
       height: 1,
       comparedPixels: 1,
@@ -844,7 +844,7 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
     ...input,
     status: "matched" as const,
     comparison: {
-      status: "matched" as const, threshold: 0.01, channelDifference: 8,
+      status: "matched" as const, threshold: 0.01, colorThreshold: 0.1,
       width: 1, height: 1, comparedPixels: 1, differingPixels: 0,
       differingPixelRatio: 0.01, maskedPixels: 0, maskedPixelRatio: 0,
       dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
@@ -1048,7 +1048,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.equal(built.build?.status, "succeeded");
   await assert.rejects(service.buildForComponentAgent(makeBinding(built), false), /Pattern overview-1/u);
   const comparison = {
-    status: "matched" as const, threshold: 0.01, channelDifference: 8,
+    status: "matched" as const, threshold: 0.01, colorThreshold: 0.1,
     width: 1, height: 1, comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0,
     maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
     gap: null, overlayPng: null,

@@ -242,3 +242,17 @@ test("native startup enables documented OS SSO for author browsing alongside loo
   assert.match(startup, /--remote-debugging-address=127\.0\.0\.1/);
   assert.doesNotMatch(startup, /msSingleSignOnOSForPrimaryAccountIsShared/);
 });
+
+test("both browser paths render grayscale text so Pack fidelity compares like for like", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const startup = source.slice(source.indexOf("auto options = Make<CoreWebView2EnvironmentOptions>()"),
+    source.indexOf("const HRESULT result = CreateCoreWebView2EnvironmentWithOptions("));
+  const lcdSwitch = startup.indexOf('L"--disable-lcd-text"');
+  assert.ok(lcdSwitch >= 0, "WebView2 must always receive --disable-lcd-text");
+  assert.ok(lcdSwitch < startup.indexOf("if (fixtureDebuggingEnabled_ || agentControlPort_ != 0)"),
+    "the switch must not depend on the debugging port");
+  assert.match(startup, /put_AdditionalBrowserArguments\(browserArguments\.c_str\(\)\)/);
+  const app = await readFile("src/main/app.ts", "utf8");
+  assert.match(app, /^app\.commandLine\.appendSwitch\("disable-lcd-text"\);$/m);
+  assert.ok(app.indexOf('appendSwitch("disable-lcd-text")') < app.indexOf("app.whenReady("));
+});

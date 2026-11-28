@@ -266,11 +266,29 @@ function cleanupSubtree(root: Element): void {
   document.documentElement.removeAttribute("data-pack-css-doc");
 }
 
-export async function inspectComponentCss(
+const cssInspectQueues = new WeakMap<Page, Promise<unknown>>();
+
+/**
+ * Reads one component's source CSS. Calls on the same page run one at a time, because each call
+ * marks the document and its elements with its own probe attributes.
+ */
+export function inspectComponentCss(
   page: Page,
   selector: string,
   state: CssInspectState | undefined,
   frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  const previous = cssInspectQueues.get(page) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(() => inspectComponentCssNow(page, selector, state, frameOptions));
+  cssInspectQueues.set(page, run.catch(() => undefined));
+  return run;
+}
+
+async function inspectComponentCssNow(
+  page: Page,
+  selector: string,
+  state: CssInspectState | undefined,
+  frameOptions: CaptureFrameOptions,
 ): Promise<string> {
   if (state !== undefined && !(cssInspectStates as readonly string[]).includes(state)) {
     throw new Error("The CSS state must be hover, focus, focus-visible, or active.");

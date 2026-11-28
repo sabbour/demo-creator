@@ -76,6 +76,16 @@ test("CSS inspection reads matched rules, forced states, theme variables, media,
     assert.equal(framed.frame.id, "1");
     assert.ok(framed.elements[0].rules.some((rule: { selector: string }) => rule.selector === ".tab:hover"));
     assert.equal(framed.customProperties.resolved["--frame-ink"], "#605e5c");
+
+    // Parallel calls each mark the document, so they must not overwrite each other's marks.
+    const parallel = await Promise.all([
+      inspectComponentCss(tab, ".btn", undefined),
+      inspectComponentCss(tab, ".btn", "hover"),
+      inspectComponentCss(tab, ".btn", "focus-visible"),
+    ]);
+    assert.equal(parallel.length, 3);
+    assert.ok(parallel.every((text) => JSON.parse(text).elements.length > 0));
+    assert.equal(await tab.locator("[data-pack-css-probe], [data-pack-css-doc]").count(), 0);
   } finally {
     await browser.close();
   }

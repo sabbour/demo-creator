@@ -9,6 +9,7 @@ import {
   captureComponentStyles,
   compareComponentPngs,
   comparePatternStructure,
+  encodeRgbaPng,
 } from "../src/main/component-capture-tools.js";
 
 const layoutFixture = `<!doctype html><style>
@@ -146,6 +147,50 @@ test("compares lossless screenshots at the one-percent differing-pixel limit", a
     assert.equal(overLimit.status, "differences-found");
     assert.ok(overLimit.overlayPng);
   });
+});
+
+function syntheticPng(width: number, height: number, paint: (x: number, y: number) => number) {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const value = paint(x, y);
+      rgba.set([value, value, value, 255], (y * width + x) * 4);
+    }
+  }
+  return encodeRgbaPng(width, height, rgba);
+}
+
+test("does not count anti-aliased text edges or small color shifts as differing pixels", () => {
+  const bar = (x: number, y: number) => x >= 5 && x < 15 && y >= 8 && y < 11;
+  const source = syntheticPng(20, 20, (x, y) => bar(x, y) ? 0 : 255);
+  // A grayscale smoothing row along the bar edge, as one text renderer draws and the other does not.
+  const smoothed = syntheticPng(20, 20, (x, y) => bar(x, y) ? 0 : y === 7 && x >= 5 && x < 15 ? 128 : 250);
+  const result = compareComponentPngs(source, smoothed);
+  assert.equal(result.status, "matched");
+  assert.equal(result.differingPixels, 0);
+  assert.equal(result.antiAliasedPixels, 10);
+  assert.equal(result.colorThreshold, 0.1);
+
+  const block = syntheticPng(20, 20, (x, y) => bar(x, y) || (x < 4 && y < 4) ? 0 : 255);
+  const changed = compareComponentPngs(source, block);
+  assert.equal(changed.status, "differences-found");
+  assert.equal(changed.differingPixels, 16);
+});
+
+test("leaves a three-pixel band around each mask out of the count", () => {
+  const mask = { x: 8, y: 8, width: 4, height: 4 };
+  const ring = (x: number, y: number) => x >= 5 && x < 15 && y >= 5 && y < 15;
+  const source = syntheticPng(20, 20, () => 255);
+  const preview = syntheticPng(20, 20, (x, y) => ring(x, y) ? 0 : 255);
+  const banded = compareComponentPngs(source, preview, { masks: [mask] });
+  assert.equal(banded.status, "matched");
+  assert.equal(banded.differingPixels, 0);
+  assert.equal(banded.maskedPixels, 16);
+  assert.equal(banded.maskBandPixels, 100 - 16);
+  assert.equal(banded.comparedPixels, 400 - 100);
+  const unbanded = compareComponentPngs(source, preview, { masks: [mask], maskBandPixels: 0 });
+  assert.equal(unbanded.status, "differences-found");
+  assert.equal(unbanded.comparedPixels, 400 - 16);
 });
 
 test("captureComponentSnapshot keeps form fields with full styles and neutral synthetic values while scrubbing secrets", async () => {

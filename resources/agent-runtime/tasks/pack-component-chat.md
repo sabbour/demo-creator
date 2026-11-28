@@ -59,10 +59,20 @@ Fidelity audit skills as one workflow.
    Do not describe pixels you cannot inspect.
 4. Build reusable React components and the page patterns from the saved
    records. The preview renders each component with these props:
-   `fixture` (the values of its first test fixture), `state` (the values of
+   `fixture` (the values of its first test fixture, or of its capture fixture in comparisons), `state` (the values of
    the state being shown), `assets`, and `requestControl`. Read data from
    `props.fixture` and `props.state`, and give every value a default so the
-   component renders when a value is missing. A component fills the frame
+   component renders when a value is missing. Take every visible text,
+   label, and icon from `props.fixture`, not from literals in the code.
+   A capture result lists the captured text and icons (`capturedContent`).
+   For each captured component, add a test fixture with `fixtureId`
+   `capture-<evidenceId>`, or `capture` when one layout fits all its
+   captures. Give it the component's own fixture props with the string
+   values `$capture.text.N`, `$capture.icon.N.path`, and
+   `$capture.icon.N.viewBox`. Comparisons render that fixture, and the
+   host fills it with the captured text and icon paths. Draw an icon as
+   `<svg viewBox={icon.viewBox}><path d={icon.path} fill="currentColor"/></svg>`.
+   Keep a readable first test fixture for the Pack gallery. A component fills the frame
    that the host gives it, so size its root to 100% of its container. Write each page pattern as one page
    component. Give each region `id` set to its `regionId` and
    `data-region-role` set to its role, and give each placed component

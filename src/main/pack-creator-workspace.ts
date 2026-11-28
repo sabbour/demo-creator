@@ -125,6 +125,7 @@ import {
   validatePackCreatorCommand,
   validatePackCandidateOutput,
   validatePackWorkspaceSnapshot,
+  validatePackLocalValue,
   computePackCandidateHash,
   type PackCandidateSelectionV1,
   type PackSha256V1,
@@ -205,6 +206,13 @@ import {
   planCaptureMasks,
   type CaptureMaskScan,
 } from "./capture-auto-mask.js";
+import {
+  captureFixtureFor,
+  capturedContentFromScan,
+  resolveCaptureTokens,
+  summarizeCapturedContent,
+  type CapturedContent,
+} from "./capture-content.js";
 import { callPathOf } from "./call-path.js";
 
 interface OpenPackWorkspace {
@@ -1249,6 +1257,8 @@ export class PackCreatorWorkspaceService {
   private readonly loopGuardStops = new Map<string, string>();
   /** Comparison history per case, so the agent sees its repair attempts and the run counts repairs. */
   private readonly fidelityRepairs = new WeakMap<ReferenceBrowserWindow, Map<string, FidelityRepairEntry>>();
+  /** Captured text and icons by evidence ID, kept in memory for comparison fixtures. */
+  private readonly capturedContent = new Map<string, CapturedContent>();
   private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, {
     choiceId: string;
     workspace: OpenPackWorkspace;
@@ -3609,10 +3619,22 @@ export class PackCreatorWorkspaceService {
             pixelRatio,
             crop: masking.crop ?? null,
           };
+          // Text is returned only from masked captures, where the masks have withheld sensitive text.
+          const content = masked.autoMask.status === "masked"
+            ? capturedContentFromScan(
+              scanBefore,
+              elementBox ?? { x: 0, y: 0, width: cssWidth, height: cssHeight },
+              masked.autoMask.masks.map((mask) => ({
+                x: mask.x / pixelRatio, y: mask.y / pixelRatio,
+                width: mask.width / pixelRatio, height: mask.height / pixelRatio,
+              })),
+            )
+            : null;
           const active = this.activePackChatRequests.get(window);
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
+            if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const followUp = input.selector
               ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
               : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
@@ -3629,6 +3651,12 @@ export class PackCreatorWorkspaceService {
               ...(masking.autoMask.status === "masked"
                 ? { masksApplied: masking.autoMask.masks.length }
                 : { reviewNote: `Saved for author review: ${masking.autoMask.reason}` }),
+              ...(content ? {
+                capturedContent: summarizeCapturedContent(content),
+                fixtureHint: "Comparisons render the test fixture \"capture-<evidenceId>\" (or \"capture\") when it " +
+                  "exists. Give it the component's own fixture props with string values \"$capture.text.N\", " +
+                  "\"$capture.icon.N.path\", and \"$capture.icon.N.viewBox\"; the host fills them from this capture.",
+              } : {}),
               ...followUp,
             });
           } finally {
@@ -3777,7 +3805,8 @@ export class PackCreatorWorkspaceService {
       if (receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
         throw new Error("Review a source screenshot before comparing it with the preview.");
       }
-      const previewBinding = await this.comparisonPreview(workspace, args.componentId, args.profileId, args.stateId);
+      const previewBinding = await this.comparisonPreview(
+        workspace, args.componentId, args.profileId, args.stateId, args.evidenceId);
       snapshot = workspace.service.currentSnapshot();
       if (!previewBinding || !this.options.capturePreview) {
         throw new Error(`Open the matching isolated Pack preview before comparing screenshots.${previewBlockReason(snapshot)}`);
@@ -3858,7 +3887,7 @@ export class PackCreatorWorkspaceService {
         item.componentId === componentId)?.states.default;
       const binding = componentId
         ? await this.comparisonPreview(workspace, componentId, args.profileId, root.stateId ??
-          (defaultState?.status === "capture" ? defaultState.stateId : "default"))
+          (defaultState?.status === "capture" ? defaultState.stateId : "default"), args.evidenceId)
         : null;
       snapshot = workspace.service.currentSnapshot();
       if (!binding || !this.options.capturePreview || !this.options.capturePreviewStructure) {
@@ -3987,12 +4016,14 @@ export class PackCreatorWorkspaceService {
     componentId: string,
     profileId: string,
     stateId: string,
+    evidenceId?: string,
   ) {
     const service = workspace.service;
     const snapshot = service.currentSnapshot();
     if (!snapshot.coveragePlan) return service.currentPreviewBinding(componentId, profileId);
+    const fixture = evidenceId ? this.comparisonFixture(snapshot, componentId, evidenceId) : undefined;
     const closed = await service.closePreview(workspaceBinding(snapshot));
-    await service.requestPreview(workspaceBinding(closed), componentId, profileId, stateId);
+    await service.requestPreview(workspaceBinding(closed), componentId, profileId, stateId, fixture);
     // The preview reports ready after the isolated runtime renders, which is after the request returns.
     const deadline = Date.now() + 30_000;
     for (;;) {
@@ -4002,6 +4033,33 @@ export class PackCreatorWorkspaceService {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
+  /**
+   * Fills the component's capture fixture with the text and icons of the compared capture. Returns
+   * undefined when the component has no capture fixture, so the preview uses its first test fixture.
+   */
+  private comparisonFixture(snapshot: PackWorkspaceSnapshotV1, componentId: string, evidenceId: string): unknown {
+    const component = snapshot.candidate?.output.components.find((item) => item.componentId === componentId);
+    const fixture = component ? captureFixtureFor(component.testFixtures, evidenceId) : null;
+    if (!component || !fixture) return undefined;
+    const content = this.capturedContent.get(evidenceId) ?? null;
+    const resolved = resolveCaptureTokens(fixture.values, content);
+    if (resolved.tokens && !content) {
+      throw new Error(`The captured text of ${evidenceId} is not available in this app session. ` +
+        "Capture the element again, then compare the new evidence.");
+    }
+    if (resolved.unresolved.length) {
+      throw new Error(`The capture fixture "${fixture.fixtureId}" uses tokens that ${evidenceId} does not have: ` +
+        `${resolved.unresolved.join(", ")}.`);
+    }
+    try {
+      validatePackLocalValue(component.fixtureSchema, resolved.value);
+    } catch (error) {
+      throw new Error(`The capture fixture "${fixture.fixtureId}" filled with the captured text does not match ` +
+        `fixtureSchema: ${error instanceof Error ? error.message : String(error)} Raise maxLength or widen the schema.`);
+    }
+    return resolved.value;
+  }
+
   private async scanCaptureMasksSafely(window: ReferenceBrowserWindow): Promise<CaptureMaskScan | null> {
     if (!this.options.scanCaptureMasks) return null;
     try {
@@ -4246,6 +4304,12 @@ export class PackCreatorWorkspaceService {
           action: request.action,
           expectedRevision: request.expectedRevision,
           input: request.input,
+          ...(request.action === "capture" && this.activePackChatRequests.get(window)?.workspace.kind === "component"
+            ? {
+                nextStep: "This capture waits for the author. To save masked evidence now without approval, " +
+                  "call pack_capture_evidence with one of the Pack's surface IDs.",
+              }
+            : {}),
         });
       }
       const intake = this.currentPackIntake(window);

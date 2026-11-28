@@ -299,6 +299,41 @@ test("validation after a blocked preview keeps the workspace usable", async () =
   assert.equal(published.draft.manifest.build.status, "succeeded");
 });
 
+test("requestPreview renders a comparison fixture override only when it matches the fixture schema", async () => {
+  const { snapshot, draftPackage } = await makeDraft();
+  const compiler = new PackBuildService({
+    resolveDirectory: "C:\\demo-creator",
+    loadEsbuild: async () => fakeCompiler(outputResult),
+  });
+  const outcome = await compiler.build(snapshot, draftPackage, new AbortController().signal);
+  const opened: PackPreviewHostOpenV1[] = [];
+  const creator = new PackCreatorService(snapshot, {
+    model: {
+      isModelAvailable: () => false,
+      generatePackCandidate: async () => { throw new Error("No model request is expected."); },
+    },
+    evidenceReader: { read: async () => { throw new Error("No evidence read is expected."); } },
+    store: { async saveDraft() {} } as unknown as PackStore,
+    builder: { build: async () => outcome },
+    previewHost: {
+      async open(input: PackPreviewHostOpenV1) {
+        opened.push(input);
+        return { binding: input.binding, send() {}, async close() {} };
+      },
+      async closeBinding() {},
+    },
+  }, draftPackage);
+  const built = await creator.build(makeBinding(snapshot));
+  const blocked = await creator.requestPreview(makeBinding(built), "overview", "desktop-light", undefined,
+    { title: "Resource groups" });
+  assert.equal(blocked.preview.status, "blocked");
+  assert.equal(opened.length, 0, "a fixture outside the schema runs no Pack code");
+  const closed = await creator.closePreview(makeBinding(blocked));
+  await creator.requestPreview(makeBinding(closed), "overview", "desktop-light", undefined, {});
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0]!.snapshot.fixture, {});
+});
+
 test("requestPreview passes only the selected hash-checked build and rejects stale owner events", async () => {
   const { snapshot, draftPackage } = await makeDraft();
   const compiler = new PackBuildService({

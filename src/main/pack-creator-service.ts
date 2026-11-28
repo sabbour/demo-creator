@@ -2074,6 +2074,8 @@ export class PackCreatorService {
     componentId: string,
     profileId: string,
     stateId?: string,
+    /** Fixture values for this preview only, such as a comparison fixture filled with captured text. */
+    fixture?: unknown,
   ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before opening preview.");
     if (!same(binding, this.currentBinding())) {
@@ -2132,7 +2134,7 @@ export class PackCreatorService {
 
     let input: PackPreviewHostOpenV1;
     try {
-      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage, state);
+      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage, state, fixture);
     } catch (error) {
       const code: PackFindingV1["code"] = error instanceof PackCreatorError
         ? error.code
@@ -2385,6 +2387,7 @@ export class PackCreatorService {
     build: Extract<PackWorkspaceSnapshotV1["build"], { status: "succeeded" }>,
     draftPackage: PackDraftPackageV1,
     state?: PackComponentV1["supportedStates"][number],
+    fixture?: unknown,
   ): PackPreviewHostOpenV1 {
     const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
     const inspected = validatePackPackageBytes(
@@ -2459,7 +2462,7 @@ export class PackCreatorService {
     const surface = packSurfaceSnapshotSchemaV1.parse({
       schemaVersion: 1,
       componentId: component.componentId,
-      fixture: component.testFixtures[0]?.values ?? {},
+      fixture: fixture !== undefined ? fixture : component.testFixtures[0]?.values ?? {},
       state: state ? state.values : component.initialState,
       assets: surfaceAssets,
     });
