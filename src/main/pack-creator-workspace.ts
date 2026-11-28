@@ -16,6 +16,7 @@ import {
   type PackCreatorCommandV1,
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
+  packCoverageStates,
 } from "../shared/pack-creator.js";
 import { componentCoverageMessage, componentPackCoverage, packDesignValuesSchemaV1 } from "../shared/pack-component-coverage.js";
 import {
@@ -829,6 +830,86 @@ function previewBlockReason(snapshot: PackWorkspaceSnapshotV1): string {
   const findings = (snapshot.preview as { findings?: Array<{ message: string }> }).findings ?? [];
   const reason = findings.at(-1)?.message;
   return reason ? ` ${reason}` : "";
+}
+
+/**
+ * Plans how a component capture records its state: the linked components get the state in
+ * supportedStates (starting from their initial state values), and their coverage plan entries
+ * name it, so state coverage counts the capture.
+ */
+export function capturedStateChange(
+  snapshot: PackWorkspaceSnapshotV1,
+  evidenceId: string,
+  stateId: string,
+  interaction?: "hover" | "focus" | "open",
+): {
+  output?: NonNullable<PackWorkspaceSnapshotV1["candidate"]>["output"];
+  plan?: NonNullable<PackWorkspaceSnapshotV1["coveragePlan"]>;
+  statesAdded?: string[];
+  nextStep?: string;
+} {
+  const output = snapshot.candidate?.output;
+  const linked = output?.components.filter((component) => component.evidenceIds.includes(evidenceId)) ?? [];
+  if (!output || !linked.length) {
+    return {
+      nextStep: `Link this capture to its component: list ${evidenceId} in the component's evidenceIds ` +
+        `and add state "${stateId}" to its supportedStates with pack_component_write.`,
+    };
+  }
+  const missing = linked.filter((component) =>
+    !component.supportedStates.some((state) => state.stateId === stateId));
+  const planKey = (packCoverageStates as readonly string[]).includes(stateId)
+    ? stateId as (typeof packCoverageStates)[number]
+    : interaction === "focus" ? "focus-visible" : interaction ?? null;
+  const plan = snapshot.coveragePlan;
+  const ids = new Set(linked.map((component) => component.componentId));
+  const nextPlan = plan && planKey
+    ? {
+        ...plan,
+        components: plan.components.map((entry) => {
+          const current = entry.states[planKey];
+          return ids.has(entry.componentId) &&
+              !(current?.status === "capture" && current.stateId === stateId)
+            ? { ...entry, states: { ...entry.states, [planKey]: { status: "capture" as const, stateId } } }
+            : entry;
+        }),
+      }
+    : null;
+  return {
+    ...(missing.length
+      ? {
+          output: {
+            ...output,
+            components: output.components.map((component) => missing.includes(component)
+              ? {
+                  ...component,
+                  supportedStates: [...component.supportedStates,
+                    { stateId, values: structuredClone(component.initialState) }],
+                }
+              : component),
+          },
+          statesAdded: missing.map((component) => `${component.componentId}:${stateId}`),
+          nextStep: "Set the added state's values in the component record so the preview shows this state.",
+        }
+      : {}),
+    ...(nextPlan && JSON.stringify(nextPlan) !== JSON.stringify(plan) ? { plan: nextPlan } : {}),
+  };
+}
+
+/** Tells the agent to record a page capture in design/patterns.json when no pattern uses it yet. */
+export function patternCaptureFollowUp(
+  snapshot: PackWorkspaceSnapshotV1,
+  evidenceId: string,
+  profileId: string,
+  stateId: string,
+): { nextStep?: string } {
+  const file = snapshot.candidate?.output.files.find((item) => item.path === "design/patterns.json");
+  if (file?.content.includes(evidenceId)) return {};
+  return {
+    nextStep: `Before you leave this page, add its pattern to design/patterns.json with evidence ` +
+      `{ evidenceId: "${evidenceId}", profileId: "${profileId}", stateId: "${stateId}" } and a layout for that ` +
+      "profile and state. Read the shape with pack_record_schema (record: patterns) first.",
+  };
 }
 
 /** Repair attempts that the agent makes for one failing fidelity case in one turn. */
@@ -3530,6 +3611,10 @@ export class PackCreatorWorkspaceService {
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
+            const followUp = input.selector
+              ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
+              : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
+                input.stateId ?? "default");
             this.refreshActivePackChatBinding(window, {
               kind: "component",
               workspace,
@@ -3542,6 +3627,7 @@ export class PackCreatorWorkspaceService {
               ...(masking.autoMask.status === "masked"
                 ? { masksApplied: masking.autoMask.masks.length }
                 : { reviewNote: `Saved for author review: ${masking.autoMask.reason}` }),
+              ...followUp,
             });
           } finally {
             if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
@@ -3556,6 +3642,42 @@ export class PackCreatorWorkspaceService {
         }
       }),
     }];
+  }
+
+  /**
+   * Adds a captured state to each component that the capture links to, and to the component's
+   * coverage plan entry, so state coverage counts it. Returns what changed or what the agent does next.
+   */
+  private recordCapturedState(
+    workspace: OpenPackWorkspace,
+    evidenceId: string,
+    stateId: string,
+    interaction?: "hover" | "focus" | "open",
+  ): { statesAdded?: string[]; nextStep?: string } {
+    const service = workspace.service;
+    let snapshot = service.currentSnapshot();
+    const change = capturedStateChange(snapshot, evidenceId, stateId, interaction);
+    if (change.output) {
+      try {
+        snapshot = service.replaceCandidate(change.output, workspaceBinding(snapshot));
+      } catch {
+        return {
+          nextStep: `Add state "${stateId}" to supportedStates of ${change.statesAdded?.join(", ")} ` +
+            "with pack_component_write, with values that show this state.",
+        };
+      }
+    }
+    if (change.plan) {
+      try {
+        service.updateCoveragePlan(change.plan, workspaceBinding(snapshot));
+      } catch {
+        // The agent can update the plan in the Canvas; the state record is already saved.
+      }
+    }
+    return {
+      ...(change.statesAdded?.length ? { statesAdded: change.statesAdded } : {}),
+      ...(change.nextStep ? { nextStep: change.nextStep } : {}),
+    };
   }
 
   /**

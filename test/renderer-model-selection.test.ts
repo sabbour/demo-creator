@@ -648,3 +648,18 @@ test("selected-model details show reported image limits without inventing size u
     vision: { support: "malformed", limitsMalformed: true }
   }), ["Vision support: Invalid Copilot metadata.", "Image limits: Invalid Copilot metadata."]);
 });
+
+test("without a saved choice the app selects GPT-6.2-Sol, then another OpenAI model, and keeps a saved choice", () => {
+  const model = (id: string, vendorGroup: import("../src/shared/ipc.js").ModelChoice["vendorGroup"]): import("../src/shared/ipc.js").ModelChoice =>
+    ({ id, name: id, vendorGroup, supportsReasoningEffort: false, supportedReasoningEfforts: [] });
+  const claude = model("claude-sonnet-5.5", "Anthropic");
+  const fresh = { modelId: "", reasoningEffort: "" };
+  assert.equal(restoreChatModelSelection([claude, model("gpt-6.1-sol", "OpenAI"), model("gpt-6.2-sol", "OpenAI")],
+    fresh, null, false).modelId, "gpt-6.2-sol");
+  assert.equal(restoreChatModelSelection([claude, model("gpt-6.1-sol", "OpenAI")], fresh, null, false).modelId,
+    "gpt-6.1-sol");
+  assert.equal(restoreChatModelSelection([claude], fresh, null, false).modelId, "claude-sonnet-5.5");
+  assert.equal(restoreChatModelSelection([claude, model("gpt-6.2-sol", "OpenAI")], fresh,
+    { modelId: "claude-sonnet-5.5", reasoningEffort: "" }, false).modelId, "claude-sonnet-5.5",
+  "the author's saved choice stays selected");
+});

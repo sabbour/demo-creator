@@ -78,6 +78,14 @@ Requirement IDs use the prefix `AI`.
 **Status of AI-22:** Accepted on 2026-11-10. Implementation and validation
 remain Planned; the wider AI specification remains Proposed.
 
+On 2026-11-27 the author chose GPT-6.2-Sol as the default for the Pack and
+Chat agents. The app implements this part: when the author has no valid saved
+selection, it selects GPT-6.2-Sol from the filtered list. If GPT-6.2-Sol is
+not in the list, it selects the first OpenAI model, and then the first model.
+The app has one model selection for all its agents, so Chat and Pack use the
+same default. A saved author selection stays in effect. The task-tier
+classification below remains Planned.
+
 - **AI-22:** For generation tasks, including Pack creation, default to the
   latest available OpenAI model suited to the task's complexity and required
   capabilities. A small, bounded edit is a candidate for a simpler tier;

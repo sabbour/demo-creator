@@ -1053,7 +1053,18 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
     maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
     gap: null, overlayPng: null,
   };
-  const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");
+  const { openFidelityCases, capturedStateChange, patternCaptureFollowUp } =
+    await import("../src/main/pack-creator-workspace.js");
+  const overview = built.candidate!.output.components[0]!;
+  const stateChange = capturedStateChange(built, overview.evidenceIds[0]!, "hover", "hover");
+  assert.deepEqual(stateChange.statesAdded, ["overview:hover"], "a captured state is added to its component");
+  assert.deepEqual(stateChange.output!.components[0]!.supportedStates.at(-1),
+    { stateId: "hover", values: overview.initialState });
+  assert.deepEqual(stateChange.plan!.components[0]!.states.hover, { status: "capture", stateId: "hover" });
+  assert.match(capturedStateChange(built, "evidence-unlinked", "hover").nextStep ?? "", /Link this capture/u);
+  assert.deepEqual(patternCaptureFollowUp(built, "evidence-primary", profile.profileId, "default"), {});
+  assert.match(patternCaptureFollowUp(built, "evidence-new", profile.profileId, "default").nextStep ?? "",
+    /add its pattern to design\/patterns\.json/u);
   const open = openFidelityCases(built);
   assert.deepEqual(open.componentCases.map((item) => [item.componentId, item.stateId]), [["overview", "default"]],
     "the host compares each case that has matching accepted evidence after a preview build");

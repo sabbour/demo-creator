@@ -43,7 +43,12 @@ Fidelity audit skills as one workflow.
    the state during the capture and restores the page. For disabled, error,
    selected, loading, and empty states, capture an element on the page that
    already shows the state. Never submit a form or change data to create a
-   state. Add each captured state to the component's `supportedStates`.
+   state. The host adds each captured state to the linked component's
+   `supportedStates` and to its coverage plan entry; set the state's values
+   so the preview shows the state. Finish each page in the same visit: add
+   the page's pattern to `design/patterns.json` with the page capture's
+   evidence entry (the capture result's `nextStep` gives it), save the
+   components that the page shows, and then run the preview build.
    The host masks account details and form values in each capture. A result
    with `review: "auto-masked"` counts as reviewed evidence; use its
    `evidenceId` in records and comparisons. A result with

@@ -564,7 +564,9 @@ builds the preview again, and compares again. The host counts a case that
 matches after a failed comparison as repaired. An agent capture can show a
 hover, focus, or open state on one element during the capture. The same safety
 rules as `browser_component_state` apply, and the host restores the page
-afterward. Run the checks from PACK-51 and PACK-52
+afterward. The host adds each captured state to the linked component's states
+and to its coverage plan entry. A page capture that no pattern uses yet
+returns the evidence entry to add to `design/patterns.json`. Run the checks from PACK-51 and PACK-52
 for every declared component state and profile and every pattern example.
 Fix the findings in one repair batch, then confirm once. A source or
 evidence change invalidates comparisons according to PACK-51.
