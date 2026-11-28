@@ -81,7 +81,7 @@ Requirement IDs use the prefix `PACK`.
 
 | Current label or state | Code area | Prototype change |
 | --- | --- | --- |
-| **Open draft**, **Open setup**, **Review Pack acceptance**, **Accept this exact Pack version**, **Accept to library**; `draft`, `executable-candidate`, `validated-candidate`, `accepted` | `src/renderer/pack-creator.ts` (library and acceptance views); `src/main/pack-library-store.ts` (`accept`, `acceptIconCollection`); `src/shared/pack-validation.ts` (status gates) | Use one Pack list. The build installs the ready version. Drop Pack publishing from the proposed exchange flow. |
+| **Open draft**, **Open setup**, **Review Pack acceptance**, **Accept this exact Pack version**, **Accept to library**; `draft`, `executable-candidate`, `validated-candidate`, `accepted` | `src/renderer/pack-creator.ts` (library and acceptance views); `src/main/pack-library-store.ts` (`accept`, `acceptIconCollection`); `src/shared/pack-validation.ts` (status gates) | Use one Pack list. The build installs the ready version locally. [Pack Exchange](#pack-exchange-in-the-library-accepted) reverses the earlier proposal to drop publishing. Publishing stays separate from the build. |
 | **Refresh draft**, **Refresh**, **Reload workspace state**, **Save draft and leave**, **Build draft preview**, **Rebuild draft preview**, **Safe preview ready.** | `src/renderer/pack-creator.ts` (icon and component workspaces, exit dialog, and `previewIcon`) | Save, refresh, build, and update the preview automatically. |
 | **Original**, **Packaged**, **Clear selection**, **Select [icon name]** checkboxes | `src/renderer/pack-creator.ts` (icon Inspector and gallery) | Show the icon used by the Pack. Replace selection for manual builds with direct icon removal. |
 | **Review rights**, **Confirm source rights**, **Leave rights unresolved**, **Describe capture rights in Pack Chat**, **Confirm and add evidence** | `src/renderer/pack-creator.ts` (source and capture views); `src/main/pack-creator-workspace.ts` (`rightsChoice`); `src/shared/pack-validation.ts` (rights and license checks) | Record the site and page URL. Keep capture privacy and model Send controls. |
@@ -115,6 +115,36 @@ requirements keep their IDs and still apply.
 | PACK-36–41 | Required scope or change review, user-facing scope revision errors, draft management and exit decisions, and capture or source review as Pack workflow stages. Retain host binding, privacy, and Send rules. |
 | PACK-42 | Acceptance blocker workflow. Keep automatic integrity, build, and safety checks. |
 | PACK-43, PACK-45 | Rights, manual selection-to-build and original/packaged comparison, draft versus accepted inventory, and per-change approvals. Keep site approval and safe acquisition and packaging. |
+
+### Pack Exchange in the library (Accepted)
+
+**Status:** Accepted on 2026-11-27. **Acceptance:** Planned. The
+[Pack Exchange contract](./product-pack-format.md#pack-exchange-accepted)
+defines ZIP and GitHub exchange, validation, version conflicts, and limits.
+The library keeps accepted versions after restart. Once the author saves
+Azure Icons, Fluent Regular, and Fluent Filled, they can select those local
+versions without downloading the icons again.
+
+| Library entry point | Author action |
+| --- | --- |
+| **Export ZIP** on an accepted version | Choose where to save the ZIP. |
+| **Import ZIP** in the library | Choose a ZIP and validate it for local installation. |
+| **Publish to GitHub** on an accepted version | Choose the account, shared repository, and branch. Use a private repository by default when creating one. Review the exact files and approve the commit separately. Use **Export ZIP** for a downloadable archive. |
+| **Import from GitHub** in the library | Choose the account, repository, exact commit, and version folder. Approve the read, then validate the selected Pack for local installation. |
+
+Use contextual cards in Chat and reflect the task in the library view under
+the [shared Chat and Canvas rules](./chat-and-agent-ui.md#product-wide-interaction-contract--accepted).
+Keep file pickers and approval buttons as app-owned actions. ZIP exchange
+works offline. No exchange action sends Pack bytes to a model.
+
+Show the Pack and version, the current step, and file or byte counts when
+known. Use labels such as **Checking files**, **Writing ZIP**, and
+**Publishing to GitHub**. Keep the library usable during transfer and offer
+**Stop**. If the GitHub write has started, check the destination before
+reporting the result. For a failure, name the affected item and the next
+action. For example: “This version is already installed with different
+files. Select a different version.” For a protected branch: “GitHub blocked
+the write to this branch. Select a branch you can write to.”
 
 ### Pack contents
 
@@ -745,9 +775,9 @@ icons: preserve original bytes and provenance, apply the same SVG
 sanitizer and deterministic ID transform, and check byte identity under
 PACK-4–6. Keep transformed SVG IDs distinct across Packs, even when two
 icons share an `iconId`. Preview loads icons from the finished Component
-Pack, not from its dependencies at runtime. If the full inventory fails
-validation or exceeds a package limit, report the reason and refuse the
-build rather than omit icons.
+Pack, not from its dependencies at runtime. If the full inventory fails validation or exceeds a
+[Component Pack limit](./product-pack-format.md#pack-exchange-accepted),
+report the reason and refuse the build rather than omit icons.
 
 Extend the PACK-54 consumer manifest under a new consumer schema version.
 List the same exact dependencies as the package manifest and map every
@@ -1804,6 +1834,8 @@ The approved local format is defined in
 records the architectural choice. See
 [PACK-55](#pack-55--pack-to-pack-dependencies) for use by Component Packs,
 separate from direct use in demos.
+Use [Pack Exchange](#pack-exchange-in-the-library-accepted) to move a saved
+icon collection to another profile or machine.
 
 **Create and save.** Start with **New Pack**. The agent infers **Icon collection**
 from the request. Gather collection name, version, intended contents, and source
@@ -2463,7 +2495,8 @@ pipeline.
    validators, candidate save and reopen, immutable library installation,
    and exact-version acceptance records. Demo pins, including asset
    bindings, the production recipe/lock, published runtime controls,
-   Demo Preview feedback, and ZIP/Git exchange remain Proposed.
+   and Demo Preview feedback remain Proposed.
+   [Pack Exchange](#pack-exchange-in-the-library-accepted) has separate approval.
    Implementation acceptance remains Planned. Questions 7 and 8 remain open.
 4. How often does drift watch run for each pack?
 5. Which sandbox subscription runs CLI structure checks, and who owns it?

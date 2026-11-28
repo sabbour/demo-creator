@@ -69,7 +69,7 @@ author's explicit acceptance of named remaining gaps.
 | [M2.4b](#m24b--produce-a-review-only-video-draft-and-timing-manifest) | Review-only video generation and timing manifest; deferred C5 video intake, quality/rights, and end-to-end story use; [video evidence](demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed), [render profiles](render-and-delivery.md#render-profiles-proposed), [production evidence](quality-gates.md#production-evidence-and-output-profiles-proposed) | Planned. Depends on M2.4a and a verified FFmpeg/FFprobe pair. Complete the deferred video checks before using video evidence in production. Final video generation and output acceptance stay in M4.1/M4.2; a draft does not satisfy final film acceptance. |
 | [M2.4c](#m24c--deliver-one-dual-mode-demo-preview-canvas) | One SDK Demo Preview canvas with interactive and video-draft modes; [Preview feedback](demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed) | Planned. Depends on M2.4a, M2.4b, the accepted F1 adapter, and approved Preview registration/schema. This is neither the local authoring editor nor Pack Builder's component preview. |
 | [M2.4d](#m24d--verify-repeat-resume-invalidation-and-cross-mode-state) | Repeat/resume/invalidation and cross-mode verification; [pipeline gates](quality-gates.md#pipeline-gates), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Planned. Depends on M2.4a-M2.4c. Verify actual transition logs and state, not only planned actions. |
-| [Pack Exchange](#pack-exchange--follow-on-milestone) | ZIP/Git import/export and explicit Pack repository publishing; [Pack format](product-pack-format.md#local-library-and-later-pack-exchange) | Proposed follow-on after M2; acceptance Planned. Not required for the local M2 library; required before M5a only for repository-backed Packs. |
+| [Pack Exchange](#pack-exchange--follow-on-milestone) | ZIP import and export, approved publishing to GitHub, and import from an exact commit; [Pack Exchange contract](product-pack-format.md#pack-exchange-accepted) | Design accepted on 2026-11-27; acceptance Planned. Follows M2 and is required before M5a for repository-backed Packs. |
 | [M3.1](#m31--deliver-safe-stage-playback-and-matching-help) | Live Presenter Stage and matching help; [playback and Stage](playback-and-stage-mode.md) | Planned. Depends on M2 and approved shared runtime controls. Verify real handlers, safe recovery, and presenter-key compatibility. |
 | [SET-31-35](#set-3135--extend-verified-ffmpeg-setup-separate-queued-prerequisite), shared prerequisite | Automatic FFmpeg detection/recheck; [setup contract](setup-and-connections-wizard.md#local-ffmpeg-prerequisite-proposed) | Proposed; FF441 source implementation is Done after direct review and 35/35 focused tests (w25-ff-source). The native helper has not been compiled, loaded, or run; real relative-alias, root-pair, install-later, and native guard acceptance remain open. Preserve the accepted manual verified-pair route; automatic detection is optional for M2.4b and M4.1. Acceptance remains Planned; no install or download is implied. |
 | [M4.1](#m41--render-native-final-profiles-and-sidecars) | Final films, captions, chapters, metadata, and decoded contact sheets; [films](render-and-delivery.md#films) | Planned. Depends on accepted M2 production, exact Pack/profile locks, and a verified FFmpeg/FFprobe pair. Review drafts do not complete this checkpoint. |
@@ -1059,7 +1059,7 @@ The table records the approved scope for each contract:
 
 | Contract | Recorded approval and remaining scope |
 | --- | --- |
-| [Pack format](product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed) | Approved for standalone local v1: PACKFMT-1–4, 6, 8, 13 and 14, by Ahmed Sabbour on 2026-11-16 (Option 1: full standalone local v1 scope). PACKFMT-11/12 and ADR 0017 remain Accepted. On 2026-11-19 Ahmed Sabbour approved the [local icon-only v2 design](product-pack-format.md#icon-only-collection-extension): PACKFMT-15–18, local [PACK-43](product-packs.md#pack-43--standalone-icon-only-collections), and local [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md). PACKFMT-19 and Demo asset bindings remain Proposed, along with other downstream compatibility and ZIP/Git exchange. |
+| [Pack format](product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed) | Approved for standalone local v1: PACKFMT-1–4, 6, 8, 13 and 14, by Ahmed Sabbour on 2026-11-16 (Option 1: full standalone local v1 scope). PACKFMT-11/12 and ADR 0017 remain Accepted. On 2026-11-19 Ahmed Sabbour approved the [local icon-only v2 design](product-pack-format.md#icon-only-collection-extension): PACKFMT-15–18, local [PACK-43](product-packs.md#pack-43--standalone-icon-only-collections), and local [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md). PACKFMT-19, Demo asset bindings, and other downstream compatibility remain Proposed. [Pack Exchange](product-pack-format.md#pack-exchange-accepted) has separate approval. |
 | [Demo-schema compatibility](demo-authoring-pipeline.md#data-model) | The future M2 Pack compatibility contract remains Proposed. Accepted M1 authoring and PIPE-RESOURCE-12 do not approve it. |
 | [Published runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed. The accepted local Pack preview controls do not approve compiled-Demo or published-runtime controls. |
 | [Production recipe/lock](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Proposed. Approval for recipe provenance and invalidation is not recorded. |
@@ -1080,7 +1080,7 @@ Planned.
 
 Under the sequencing rule above, approve the remaining contract scope when
 the work needs it. Demo pins, the production recipe/lock, published runtime
-controls, Demo Preview feedback, and ZIP/Git exchange remain Proposed.
+controls, and Demo Preview feedback remain Proposed.
 Keep existing accepted amendments accepted; do not request approval
 for them again. M2.1 and M2 remain incomplete. Acceptance criteria remain
 Planned.
@@ -1239,22 +1239,28 @@ Keep live capture read-only by default. Require approval for mutations and prese
 
 ### Pack Exchange — follow-on milestone
 
-Pack Exchange is a Proposed follow-on after M2. It is not required for the local
-M2 library or Preview. Complete it before M5a only if the hosted site uses
-repository-backed Packs.
+The Pack Exchange design was accepted on 2026-11-27. It follows M2 and is not
+required for the local M2 library or Preview. Complete it before M5a for a
+hosted site that uses repository-backed Packs.
 
 **Owner:** Integrations, with Pipeline owning Pack validation.
-**Prerequisite:** M2 is complete; the Pack format and rights rules are
-approved. **Output:** Local ZIP and Git import/export with a validated library
-path and an explicit repository-publishing action.
-**Acceptance (Planned):** Validate every imported Pack against the approved
-format, compatibility, provenance, rights, and fidelity rules before it enters
-the library. Reject scripts and do not execute Pack content. Require separate
-author approval before publishing or writing to an external repository.
-**Canonical contracts:** [Pack Exchange format](product-pack-format.md#local-library-and-later-pack-exchange);
-[Pack licensing](product-packs.md#licensing);
+**Prerequisite:** M2 is complete.
+**Output:** Export any accepted Pack version to ZIP or publish it to GitHub
+after separate approval. Restore ZIPs and exact GitHub revisions into the
+local library. Authors can move the saved Azure and Fluent icon Packs
+without downloading the source icons again. Use one shared repository for
+many Packs at `packs/<packId>/<version>/`. New repositories default to
+private. Each publish adds a commit, not a GitHub Release.
+**Acceptance (Planned):** Check every import against the applicable format,
+compatibility, provenance, fidelity, and safety rules before installation.
+Reject scripts outside the Pack format and do not execute Pack content.
+Verify that publishing requires permission to share the files and separate
+author approval before any remote write. Verify that a publish adds
+one commit and leaves existing versions unchanged.
+**Canonical contracts:** [Pack Exchange format](product-pack-format.md#pack-exchange-accepted);
+[Pack library actions](product-packs.md#pack-exchange-in-the-library-accepted);
 [GitHub connection](setup-and-connections-wizard.md#github-and-github-copilot);
-[ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
+[ADR 0033](../architecture/decisions/0033-exchange-immutable-pack-versions.md).
 
 ### M3 — Live Presenter
 

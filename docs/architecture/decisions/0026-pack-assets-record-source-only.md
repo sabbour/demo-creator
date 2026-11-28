@@ -28,6 +28,10 @@ Their source record contains the site and sanitized page URL. The prototype
 has no rights declaration, rights findings, Pack review, acceptance, or
 publishing gate.
 
+**Publishing clause superseded on 2026-11-27:** [ADR 0033](./0033-exchange-immutable-pack-versions.md)
+accepts publishing as a separate Pack Exchange action. The local build and
+save flow stays unchanged.
+
 ## Consequences
 
 Keep browser and download boundaries, SVG safety, capture privacy, and

@@ -15,8 +15,11 @@ Implementation, tests, live acceptance, and deployment remain Planned for
 the local icon-only scope.
 
 **Status of the prototype Pack flow amendment:** Proposed for PACKFMT-2,
-5–8, 10–11, and 13–19. **Acceptance:** Planned. See
+5–8, 11, and 13–19. **Acceptance:** Planned. See
 [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
+
+**Status of Pack Exchange:** Accepted on 2026-11-27 for PACKFMT-9 and PACKFMT-10.
+**Acceptance:** Planned. See [ADR 0033](../architecture/decisions/0033-exchange-immutable-pack-versions.md).
 
 This specification is for Pack Creator, pipeline, and runtime contributors.
 It defines the missing Pack format and Demo compatibility prerequisite in
@@ -54,9 +57,10 @@ Requirement IDs use the prefix `PACKFMT`. Field and file names below describe
 intended behavior, not an implemented schema.
 
 The [simplified Pack flow](./product-packs.md#simplified-pack-flow)
-supersedes manual acceptance, rights records, and Pack publishing in the
-requirements below. Keep the versioned package, strict schemas, and exact
-Demo references.
+supersedes manual acceptance and rights records for local prototype builds.
+Keep the versioned package, strict schemas, and exact Demo references.
+[Pack Exchange](#pack-exchange-accepted) reverses the earlier
+proposal to drop Pack publishing. Local builds still do not publish.
 
 ### Package and manifest
 
@@ -133,17 +137,174 @@ Demo references.
   The package hash covers the manifest and all listed immutable files;
   validation evidence records its inspected inputs, not a self-referential
   result-file hash. Later edits never rewrite a ready version's bytes.
-- **PACKFMT-9:** In the follow-on Pack Exchange milestone, ZIP export contains
-  the same manifest and listed files. ZIP intake rejects absolute/escaping
-  paths, duplicate or case-colliding Windows paths, links/reparse targets,
-  undeclared files, bad hashes, unsupported schemas, and configured archive
-  size/count/expansion limits before retaining a candidate. It never writes
-  outside its app-owned intake directory or overwrites an installed version.
-- **PACKFMT-10:** Git import selects a repository and exact revision under
-  explicit author approval. Read only the Pack subtree and validate it through
-  the same intake path; do not execute hooks, builds, package installers,
-  submodules, or repository scripts. The Git publishing proposal is
-  superseded for the prototype. Main applies local validation to imports.
+
+#### Pack Exchange (Accepted)
+
+**Status:** Accepted on 2026-11-27. **Acceptance:** Planned. See the [Pack library
+workflow](./product-packs.md#pack-exchange-in-the-library-accepted) and
+[Pack Exchange milestone](./milestone-roadmap.md#pack-exchange--follow-on-milestone).
+
+Keep Azure Icons, Fluent Regular, and Fluent Filled as three exact, accepted
+versions in the local library. An author can reuse them offline and move
+them to another profile or machine without retrieving the source icons
+again. The same exchange actions apply to every accepted version of either
+Pack kind. Drafts are not exchange artifacts.
+
+**PACKFMT-9 — Export and import a ZIP.** Put `library-record.json` and one
+`package/` directory at the root of the `.zip`. `package/` contains the exact
+`manifest.yaml` and every file listed in it, at the same relative paths and
+with unchanged bytes. Before either ZIP export or GitHub publish, Main
+verifies the selected library record and the outgoing bytes.
+The portable library record contains `schemaVersion: 1`, `packId`,
+`version`, `contentHash`, and `inspectedValidationHashes` from the local
+library record. Leave out local author details, acceptance timestamps, and
+the local package locator. The portable record sits outside `package/` and
+does not change the PACKFMT-14 package hash. It describes the exported
+bytes; it does not grant acceptance on another machine.
+
+A Component Pack includes its own complete package. For a Pack with
+[PACK-55 dependencies](./product-packs.md#pack-55--pack-to-pack-dependencies),
+this includes the exact dependency pins, the originals and packaged
+derivatives of all bundled icons, and their listed provenance and inventory
+files. It does not include separate copies of the pinned icon Pack archives.
+Main still checks the exact local dependency versions where PACK-55 requires
+them. If a dependency is missing or has changed, name the Pack ID, version,
+and expected hash. The author imports the exact icon Pack separately, then
+retries the Component Pack import. Import never retrieves a dependency.
+
+**Shared ZIP and Git intake.** Main reads the envelope in app-owned staging.
+Apply the safe path, strict schema, closed inventory, byte and hash, asset
+safety, provenance, compatibility, and applicable validation checks for the
+Pack kind. Check that the recorded validation evidence matches the exact
+inputs. Reject absolute or escaping paths, duplicate or Windows
+case-colliding paths, links and reparse points, Git submodules, undeclared
+files, bad hashes, unsupported formats, and over-limit data. Reject
+executable files and scripts outside the approved Pack format. Treat
+declared Component Pack source and build output as data during exchange.
+Do not run Pack code, hooks, builds, scripts, installers, or Git filters.
+Import writes no files outside staging before the verified library install.
+
+Recompute the package hash and verify the record against the manifest and
+files. Check the installed record and bytes under the library write lock.
+The same Pack ID, version, and hash is **Already installed**; do not create
+a duplicate. If the installed bytes fail verification or the same Pack ID
+and version have a different hash, reject the import. Never overwrite an
+installed version. For a new entry,
+Main creates the local library record after validation and writes it last.
+An exact older version can be restored alongside a newer one. This does
+not change PACKFMT-6's ordering for new builds or change any saved pin.
+
+**PACKFMT-10 — Publish to and import from GitHub.** Use the author's
+selected account and host from the existing
+[GitHub connection model](./setup-and-connections-wizard.md#github-and-github-copilot).
+Follow the [project publishing credential and transfer rules](./project-version-history-and-github-publishing.md#github-repositories-and-transfers)
+for account selection, least privilege, secret handling, and public
+confirmation. Do not treat Copilot sign-in or Pack site approval as
+repository authorization.
+
+**Sign-in and tools (Accepted on 2026-11-27).** Git and GitHub CLI (`gh`)
+must be installed. If either is missing, name it, show how to install it,
+and stop. The first release uses the author's existing `gh` sign-in under
+SET-5. GitHub CLI 2.40 and later supports multiple accounts per host. If
+the installed version lacks the account listing or selection options
+below, show how to update `gh` and stop.
+
+In the publish or import dialog, list every signed-in host and account from
+`gh auth status --json hosts`. Never use `--show-token`. Show host and
+account names, not the raw command output. The author picks one account
+for each transfer. Remember the last host and account used for the selected
+repository. Show the selected host and account in the approval summary.
+
+To add an account, show `gh auth login --hostname <host>`. The author runs
+the command outside the app, then refreshes the list.
+If the selected account is no longer signed in, show the same command and
+stop the transfer. If the account lacks access to the repository or owner,
+show the exact denial without exposing credentials. Stop without trying
+another account. In-app browser sign-in through device or OAuth flows comes
+later.
+
+When the transfer runs, Main reads the selected account's token with
+`gh auth token --hostname <host> --user <account>`. This command does not
+change the active `gh` account. Other tools keep their account.
+
+Keep the token in memory. Pass it to a Git process that needs it through an
+in-memory credential helper or a request header scoped to that process.
+Keep the token out of command arguments, configuration, URLs, files, logs,
+and model requests. Discard it when the operation ends.
+
+**Git transfer (Accepted on 2026-11-27).** Transfer Pack bytes with Git.
+File-by-file GitHub REST API requests would exceed the standard
+authenticated GitHub.com limit of 5,000 requests per hour: a Fluent Pack
+has about 17,000 icon files. Use an app-owned temporary repository and set
+`core.hooksPath` to an empty app-owned directory for each Git operation.
+Do not run local hooks, repository filters, Git Large File Storage (LFS),
+or submodules.
+
+1. Select the owner, an existing or new shared repository, and a branch.
+   Default new repositories to **Private**. Use
+   `packs/<packId>/<version>/`, so one shared repository can hold many
+   Packs. For example, use
+   `packs/fluent-regular/1.0.0/`. The version folder contains the same
+   `library-record.json` and `package/` as the ZIP. Check the derived path
+   for unsafe names and case collisions before approval.
+2. Before asking for approval, fetch the selected branch tip or the starting
+   commit for a new branch into the temporary repository. Do not check out
+   files or fetch their contents in this initial fetch (a blobless fetch).
+   Inspect the target version folder in that commit. If the folder exists
+   on the target branch and all bytes match, report **Already published**.
+   Report a conflict if the bytes differ or the starting commit for a new
+   branch already contains the folder. For a new branch, record that it
+   does not exist and show the starting commit if there is one.
+   Before any remote write, show the selected account, host, owner,
+   repository, visibility, branch and reviewed tip, version folder, Pack
+   version, content hash, and exact outgoing file list. Check for known
+   secret material.
+   Ask for separate, explicit **Publish to GitHub** approval for that
+   transfer, including repository or branch creation when selected.
+   For a public destination, ask for a separate public confirmation.
+   The author must have permission to share the contents with the
+   selected audience. Local acceptance and source provenance do not
+   grant redistribution rights.
+3. Add the entire folder in one commit on top of the reviewed tip or the
+   selected starting commit. Use an initial commit for an empty repository.
+   Push with the reviewed commit as the expected old branch value, or
+   expect the branch to be absent when creating it.
+   Reject the push if that value changes, even if the new tip would allow
+   a fast-forward push. Stop and ask for fresh approval. Never force-push,
+   replace a published version folder, or switch targets to bypass branch
+   rules. Do not create a GitHub Release or upload a ZIP. On success, show
+   the repository, folder, and exact commit ID.
+4. To import, select a GitHub repository, the exact commit ID, and the
+   Pack version folder. Show the source and ask for approval to read it.
+   Fetch only that exact commit. Read only the chosen version folder's
+   files (a sparse read), without checking out or executing repository
+   content. Use the same validation and library
+   install path as ZIP import. Never substitute a branch tip or newer
+   version for the selected commit.
+
+**Size and progress.** Plan for 1,466 Azure source icons, 8,547 Fluent Regular
+source icons, and 8,672 Fluent Filled source icons. Report accepted counts
+separately from source counts when safety checks exclude icons.
+Keep the local icon collection limits: 10,000 icons, 32,768 listed files,
+32 MiB per file, 256 MiB of listed bytes, and a 32 MiB manifest.
+
+Apply the [PACK-55 limits](./product-packs.md#pack-55--pack-to-pack-dependencies)
+to Component Packs: 20,000 bundled dependency icons, 42,000 listed files,
+and 512 MiB per Pack. PACK-44's separate 32 MiB limit still applies to
+component build output.
+
+For either transport, cap the exchange at 65,536 entries including the
+manifest, portable record, and directory entries. Apply the 512 MiB
+expanded Pack limit to `package/` and validate the separate library record
+against its bounded schema. Cap the ZIP itself at 520 MiB. MiB means
+mebibyte (1,048,576 bytes). Count entries and expanded bytes as Main reads
+them; do not trust archive headers alone. Apply stricter Pack-kind and
+host limits as well.
+
+Read, hash, and transfer package bytes in chunks or bounded batches in Main.
+Keep transfer running without loading the icon gallery or opening preview.
+Send the library view progress counts and status, paged metadata, and previews
+on request. Stop and name any exceeded limit. Do not truncate a Pack.
 
 <a id="structured-creation-and-minimum-v1-bundle-proposed"></a>
 
@@ -372,7 +533,8 @@ limit. Increasing just the asset limit cannot make this collection fit.
   The earlier approval covers standalone local behavior,
   including where these requirements also mention later consumers.
   Demo pins, including asset bindings, the production recipe/lock, published
-  runtime controls, Demo Preview feedback, and ZIP/Git exchange remain Proposed.
+  runtime controls, and Demo Preview feedback remain Proposed.
+  [Pack Exchange](#pack-exchange-accepted) has separate approval.
   M1 continues to preserve `PackComponentRef` without resolving or editing it.
 
 ## Failure and recovery
@@ -380,6 +542,13 @@ limit. Increasing just the asset limit cannot make this collection fit.
 Failed validation leaves the last ready version and Demo pins unchanged.
 An interrupted build creates no ready entry. A failed pin update retains the
 last valid edition and names the incompatible component, control, or fixture.
+
+For Pack Exchange, a rejected or stopped import leaves no new library entry.
+A failed ZIP export leaves no partial final archive. If a GitHub response is
+lost, check the exact destination and bytes before reporting success or
+offering a retry. If repository creation succeeded but the Pack commit did
+not, show the repository and report that the Pack was not published. Do not
+delete the repository or retry a write without approval.
 
 ## Acceptance and validation
 
@@ -389,7 +558,14 @@ last valid edition and names the incompatible component, control, or fixture.
 | Missing fields, unknown versions, unsafe local paths, broken links/targets, altered files, and stale acceptance are rejected. | Mutate each real emitted artifact in turn; assert the named failure, no outside-file read and unchanged installed version. | Planned |
 | A breaking control/state/target change requires a major version. | Contract comparison with the prior version, including a semantic transition change with unchanged field names. | Planned |
 | Intake and isolated preview perform no product-service call, credential access, or dependency installation. | Verify intake does not execute source. Run adversarial generated-code fixtures in the isolated helper and assert denied external effects and no dependency installation. | Planned |
-| ZIP/Git exchange preserves valid bytes and rejects unsafe paths, links, collisions, and over-limit content. | Exchange fixtures through the real intake path; compare accepted files and confirm no outside write or overwrite. | Planned for Pack Exchange |
+| ZIP and Git restore exact accepted Pack versions. | Export and import both Pack kinds in a fresh profile. Compare the manifest, every listed file, and the content hash. Repeat an import, then import different bytes with the same ID and version. Verify one entry, no overwrite, and the correct result for each. Restore an older version alongside a newer one. | Planned |
+| Intake rejects unsafe or altered content before installation. | Exercise invalid paths, links, duplicate and case-colliding entries, extra files, scripts outside the Pack format, bad hashes, incompatible schemas, and transfer limits at and above each ceiling. Interrupt intake. Verify no execution, outside write, or new ready entry. | Planned |
+| Publishing needs separate approval and adds one immutable version folder. | Use a controlled GitHub repository. Verify that new repositories default to private. Cancel before the write and verify no repository, branch, or commit is created. Publish two Packs to the shared layout and verify one commit per publish and no GitHub Release. Repeat with identical bytes, conflicting bytes, a changed branch, and a protected branch. Check the public confirmation and verify no automatic retries or overwrites. Restore from the exact published commit. | Planned |
+| The GitHub token stays in memory and out of files, URLs, and logs. | Publish and import through a controlled host with a test token. Inspect the remote URL, Git configuration, temporary repository, app files, and logs after success and failure. Check that the selected token goes to the authorized host and nowhere else. | Planned |
+| Publishing with a non-active account leaves the active `gh` account unchanged. | Sign in with two test accounts on one host. Leave the first account active and select the second for a publish. Verify that the approval names the second account, the push uses that account, and the first account is still active afterward. | Planned |
+| No local Git hooks run during publish or import. | Configure fixture hooks that record when they run. Publish and import through the temporary repository. Verify that both operations finish without creating a hook record. | Planned |
+| A moved branch tip blocks the push. | After approval, move the remote branch forward, then repeat with the branch moved back to an ancestor. Verify both pushes fail, leave the remote tip unchanged, and require fresh approval. | Planned |
+| Exchange handles the full Azure and Fluent collections without loading the gallery. | Round-trip all three accepted icon Packs and the finished Component Pack with their full bundled inventory. Test each Component Pack limit at its maximum and one over. Check progress details and bounded Main-to-view data. On a fresh profile, the Component Pack names missing pins; import the exact icon Packs and retry offline. | Planned |
 | An explicit upgrade invalidates dependent compilation/gates without replacing old published artifacts. | Change one pin, inspect its dependency set, reject incompatibility, then accept a compatible version. | Planned |
 | Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, unsupported source/imports, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
 | Generated Pack code runs only inside the verified preview boundary. | Run the packaged native acceptance tests in ADR 0017, including adversarial code, denial of network and host access, display ownership, bounded bridge and transport, stale bindings, and process-tree cleanup. | Planned |
@@ -403,8 +579,8 @@ last valid edition and names the incompatible component, control, or fixture.
 
 M2 first delivers the reviewed local format and library. Pack Exchange follows
 M2; it is not required to reuse a local Pack. Unknown format/runtime versions
-fail closed without rewriting their bytes. No migration or remote publishing
-is authorized by this proposal.
+fail closed without rewriting their bytes. The exchange envelope does not
+migrate or change a stored Pack. The author approves each remote write.
 Local icon collection reopen requires version-aware
 readers, asset validation, and inert previews. Direct project reuse remains
 a separate proposal in PACKFMT-19. Keep existing valid small icon
@@ -420,8 +596,8 @@ it without truncation or rewriting. Existing v1 component Packs remain v1.
    PACKFMT-11/12 and ADR 0017 remain Accepted.
    [Product Packs question 7](./product-packs.md#open-questions-and-decisions)
    remains open for source discovery.
-2. Lead and Quality: set fidelity thresholds and archive size/count/expansion
-   limits before the relevant acceptance checks can pass.
+2. Lead and Quality: set fidelity thresholds for the relevant acceptance
+   checks.
 3. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 4. **Resolved — 2026-11-19, Ahmed Sabbour:** Selected
    "Approve the local icon-Pack design (Recommended)" for
