@@ -202,6 +202,7 @@ import {
 } from "./capture-redaction.js";
 import {
   applyCaptureMasks,
+  inwardPixelCrop,
   cropPng,
   planCaptureMasks,
   type CaptureMaskScan,
@@ -356,21 +357,20 @@ interface CaptureMasking {
   crop?: { x: number; y: number; width: number; height: number };
 }
 
-/** Crops a (masked) capture to an element box in CSS pixels and moves its masks into the crop. */
-function cropCaptureMasking(
+/**
+ * Crops a (masked) capture to an element box in CSS pixels and moves its masks into the crop.
+ * The crop keeps only whole device pixels inside the element, so no neighbor pixel is compared.
+ */
+export function cropCaptureMasking(
   masking: CaptureMasking,
-  capture: PackBrowserCapturePreviewV1,
+  capture: Pick<PackBrowserCapturePreviewV1, "width" | "height" | "bytes">,
   box: { x: number; y: number; width: number; height: number },
   pixelRatio: number,
 ): CaptureMasking {
-  const left = Math.max(0, Math.floor(box.x * pixelRatio));
-  const top = Math.max(0, Math.floor(box.y * pixelRatio));
-  const right = Math.min(capture.width, Math.ceil((box.x + box.width) * pixelRatio));
-  const bottom = Math.min(capture.height, Math.ceil((box.y + box.height) * pixelRatio));
-  if (right - left < 2 || bottom - top < 2) {
+  const crop = inwardPixelCrop(box, pixelRatio, capture);
+  if (crop.width < 2 || crop.height < 2) {
     throw new Error("The element is not visible in the captured view. Scroll it into view first.");
   }
-  const crop = { x: left, y: top, width: right - left, height: bottom - top };
   const bytes = cropPng(masking.bytes ?? capture.bytes, crop);
   masking.bytes?.fill(0);
   const masks = masking.autoMask.masks.flatMap((mask) => {
@@ -1160,9 +1160,11 @@ export interface PackCreatorWorkspaceOptions {
     target: {
       cssWidth: number;
       cssHeight: number;
-      crop: "root" | "viewport";
+      crop: "root" | "viewport" | "frame";
       pixelRatio?: number;
       frame?: boolean;
+      /** The CSS box of the frame; the capture keeps the whole pixels inside it. */
+      frameBox?: { x: number; y: number; width: number; height: number };
       structure?: boolean;
     },
   ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown> }>;
@@ -3618,6 +3620,7 @@ export class PackCreatorWorkspaceService {
             cssHeight,
             pixelRatio,
             crop: masking.crop ?? null,
+            ...(elementBox ? { element: elementBox } : {}),
           };
           // Text is returned only from masked captures, where the masks have withheld sensitive text.
           const content = masked.autoMask.status === "masked"
@@ -3989,7 +3992,26 @@ export class PackCreatorWorkspaceService {
     if (!geometry || !this.options.capturePreviewAt) {
       return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
     }
-    const shot = await this.options.capturePreviewAt(window, binding, geometry.crop
+    const element = geometry.crop ? geometry.element : undefined;
+    // The frame starts at the element's sub-pixel offset, so the inward crop of the preview has
+    // the same pixel edges as the inward crop of the source.
+    const frameBox = element ? {
+      x: (element.x * geometry.pixelRatio - Math.floor(element.x * geometry.pixelRatio)) / geometry.pixelRatio,
+      y: (element.y * geometry.pixelRatio - Math.floor(element.y * geometry.pixelRatio)) / geometry.pixelRatio,
+      width: element.width,
+      height: element.height,
+    } : null;
+    const shot = await this.options.capturePreviewAt(window, binding, frameBox
+      ? {
+          cssWidth: Math.ceil(frameBox.x + frameBox.width) + 1,
+          cssHeight: Math.ceil(frameBox.y + frameBox.height) + 1,
+          crop: "frame",
+          pixelRatio: geometry.pixelRatio,
+          frame: true,
+          frameBox,
+          structure,
+        }
+      : geometry.crop
       ? {
           cssWidth: geometry.crop.width / geometry.pixelRatio,
           cssHeight: geometry.crop.height / geometry.pixelRatio,

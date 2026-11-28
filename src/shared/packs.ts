@@ -498,6 +498,13 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
       width: z.number().int().positive().max(16_384),
       height: z.number().int().positive().max(16_384),
     }).nullable(),
+    /** The captured element's CSS box in the viewport, which keeps its sub-pixel position. */
+    element: z.strictObject({
+      x: z.number().min(-16_384).max(16_384),
+      y: z.number().min(-16_384).max(16_384),
+      width: z.number().positive().max(16_384),
+      height: z.number().positive().max(16_384),
+    }).optional(),
   }).optional(),
 });
 export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;

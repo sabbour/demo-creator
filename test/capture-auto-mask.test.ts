@@ -8,7 +8,8 @@ import {
   type CaptureMaskScan,
 } from "../src/main/capture-auto-mask.js";
 import { alignPngPair, compareComponentPngs, decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
-import { cropPng } from "../src/main/capture-auto-mask.js";
+import { cropPng, inwardPixelCrop } from "../src/main/capture-auto-mask.js";
+import { cropCaptureMasking } from "../src/main/pack-creator-workspace.js";
 import {
   captureFixtureFor,
   capturedContentFromScan,
@@ -172,6 +173,27 @@ test("comparison fixtures fill captured text and icons, and masked text stays wi
     assert.deepEqual(filled.unresolved, ["$capture.icon.3.path"]);
     assert.equal(captureFixtureFor(fixtures.slice(0, 1), "evidence-1"), null);
   });
+});
+
+test("element crops keep only whole pixels inside the element, not a neighbor's edge row", () => {
+  const width = 20;
+  const rgba = new Uint8Array(width * 20 * 4);
+  for (let pixel = 0; pixel < width * 20; pixel++) {
+    // A blue header covers rows 0-4; the element starts at y 4.6, inside header row 4.
+    rgba.set(Math.floor(pixel / width) <= 4 ? [0, 120, 212, 255] : [255, 255, 255, 255], pixel * 4);
+  }
+  const bytes = encodeRgbaPng(width, 20, rgba);
+  const masking = { bytes: null, autoMask: { version: 1 as const, status: "masked" as const, reason: null, framesChecked: 1, masks: [] } };
+  const cropped = cropCaptureMasking(masking, { width, height: 20, bytes }, { x: 2.5, y: 4.6, width: 10, height: 8 }, 1);
+  assert.deepEqual(cropped.crop, { x: 3, y: 5, width: 9, height: 7 });
+  const image = decodeRgbaPng(cropped.bytes!);
+  for (let pixel = 0; pixel < image.width * image.height; pixel++) {
+    assert.equal(image.rgba[pixel * 4 + 2], 255, "no header pixel is in the crop");
+    assert.equal(image.rgba[pixel * 4], 255, "no header pixel is in the crop");
+  }
+  // A whole-pixel box at 4.0000001 keeps its first row.
+  assert.deepEqual(inwardPixelCrop({ x: 0, y: 4.0000001, width: 4, height: 2 }, 1, { width: 20, height: 20 }),
+    { x: 0, y: 4, width: 4, height: 2 });
 });
 
 test("captures stay pending when a visible frame cannot be read", async () => {

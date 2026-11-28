@@ -524,6 +524,24 @@ export function planCaptureMasks(
   return { status: "masked", framesChecked, masks };
 }
 
+/**
+ * The device-pixel rectangle that lies fully inside a CSS box. The edges round inward, so a
+ * crop never includes a pixel row or column of a neighboring element.
+ */
+export function inwardPixelCrop(
+  box: { x: number; y: number; width: number; height: number },
+  pixelRatio: number,
+  image: { width: number; height: number },
+): { x: number; y: number; width: number; height: number } {
+  // The tolerance absorbs floating-point noise, such as 3.9999999 for an edge at pixel 4.
+  const tolerance = 1e-3;
+  const left = Math.max(0, Math.ceil(box.x * pixelRatio - tolerance));
+  const top = Math.max(0, Math.ceil(box.y * pixelRatio - tolerance));
+  const right = Math.min(image.width, Math.floor((box.x + box.width) * pixelRatio + tolerance));
+  const bottom = Math.min(image.height, Math.floor((box.y + box.height) * pixelRatio + tolerance));
+  return { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+}
+
 /** Crops a PNG to a pixel rectangle that lies inside the image. */
 export function cropPng(png: Uint8Array, rect: { x: number; y: number; width: number; height: number }): Uint8Array {
   const image = decodeRgbaPng(png);

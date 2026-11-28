@@ -26,7 +26,7 @@ import {
   type PackPreviewLayoutV1,
 } from "../shared/pack-preview-layout.js";
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
-import { cropPng } from "./capture-auto-mask.js";
+import { cropPng, inwardPixelCrop } from "./capture-auto-mask.js";
 
 export const packPreviewScheme = "pack-preview";
 const previewBootstrapPath = "preview-bootstrap.js";
@@ -473,10 +473,15 @@ export class PackPreviewRendererHost {
     target: {
       cssWidth: number;
       cssHeight: number;
-      crop: "root" | "viewport";
+      crop: "root" | "viewport" | "frame";
       pixelRatio?: number;
       /** Sizes the component root to the whole viewport, for a capture of one element. */
       frame?: boolean;
+      /**
+       * Places the component root at this CSS box instead of the whole viewport. With crop
+       * "frame", the capture keeps only the whole device pixels inside the box.
+       */
+      frameBox?: { x: number; y: number; width: number; height: number };
       /** Also reads the page structure at this viewport. */
       structure?: boolean;
     },
@@ -509,6 +514,10 @@ export class PackPreviewRendererHost {
       const execute = (code: string) => run.call(contents.mainFrame, code);
       if (target.frame) {
         // The source is one element, so the component fills a frame of the element's CSS size.
+        const box = target.frameBox;
+        const placement = box
+          ? [["left", `${box.x}px`], ["top", `${box.y}px`], ["width", `${box.width}px`], ["height", `${box.height}px`]]
+          : [["left", "0"], ["top", "0"], ["width", "100vw"], ["height", "100vh"]];
         framed = execute(`(() => {
           const root = document.querySelector("#pack-preview-root");
           const element = root?.firstElementChild;
@@ -517,8 +526,8 @@ export class PackPreviewRendererHost {
           window.__packCompareFrame = saved;
           document.body.style.setProperty("margin", "0", "important");
           document.body.style.setProperty("overflow", "hidden", "important");
-          for (const [name, value] of [["position", "fixed"], ["left", "0"], ["top", "0"], ["margin", "0"],
-            ["width", "100vw"], ["height", "100vh"], ["overflow", "hidden"]]) {
+          for (const [name, value] of [["position", "fixed"], ["margin", "0"], ["overflow", "hidden"],
+            ...${JSON.stringify(placement)}]) {
             root.style.setProperty(name, value, "important");
           }
           for (const [name, value] of [["box-sizing", "border-box"], ["margin", "0"],
@@ -537,7 +546,18 @@ export class PackPreviewRendererHost {
       let png: Uint8Array = new Uint8Array(image.toPNG());
       if (png.byteLength < 24) throw new PackPreviewRendererHostError("The Pack preview screenshot is empty.");
       const pixelRatio = new DataView(png.buffer, png.byteOffset, png.byteLength).getUint32(16, false) / cssWidth;
-      if (target.crop === "root") {
+      if (target.crop === "frame") {
+        if (!target.frameBox) throw new PackPreviewRendererHostError("The Pack preview frame box is missing.");
+        const size = new DataView(png.buffer, png.byteOffset, png.byteLength);
+        const crop = inwardPixelCrop(target.frameBox, pixelRatio, {
+          width: size.getUint32(16, false),
+          height: size.getUint32(20, false),
+        });
+        if (crop.width < 1 || crop.height < 1) {
+          throw new PackPreviewRendererHostError("The Pack preview has no rendered component to compare.");
+        }
+        png = cropPng(png, crop);
+      } else if (target.crop === "root") {
         const rect = await execute(`(() => {
           const element = document.querySelector("#pack-preview-root")?.firstElementChild;
           if (!element) return null;
