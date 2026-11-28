@@ -30,9 +30,21 @@ export interface CaptureMaskRect {
 export type CaptureMaskCandidate =
   | { kind: "field"; rect: CaptureMaskRect; value: string; shape: SyntheticValueShape; placeholder: string }
   | { kind: "account"; rect: CaptureMaskRect; text: string; image: boolean }
-  | { kind: "text"; rects: CaptureMaskRect[]; text: string; accountContext: boolean; bannerControl: boolean }
+  | {
+    kind: "text"; rects: CaptureMaskRect[]; text: string; accountContext: boolean; bannerControl: boolean;
+    /** Computed text styles of the run's parent element, for the fidelity text check. */
+    style?: CaptureTextStyle;
+  }
   // Icons are not masked; comparisons use them to render the captured icon (capture-content.ts).
   | { kind: "icon"; rect: CaptureMaskRect; viewBox: string; path: string };
+
+export interface CaptureTextStyle {
+  fontFamily: string;
+  fontSize: string;
+  fontWeight: string;
+  color: string;
+  lineHeight: string;
+}
 
 export interface CaptureMaskScan {
   address: string;
@@ -130,6 +142,19 @@ function collectFrameMaskCandidates(limits: {
       : true;
   };
   const candidates: CaptureMaskCandidate[] = [];
+  const styles = new Map<Element, CaptureTextStyle>();
+  const textStyle = (element: Element): CaptureTextStyle => {
+    let style = styles.get(element);
+    if (!style) {
+      const computed = getComputedStyle(element);
+      style = {
+        fontFamily: computed.fontFamily, fontSize: computed.fontSize, fontWeight: computed.fontWeight,
+        color: computed.color, lineHeight: computed.lineHeight,
+      };
+      styles.set(element, style);
+    }
+    return style;
+  };
   let elements = 0;
   let texts = 0;
   let truncated = false;
@@ -167,6 +192,7 @@ function collectFrameMaskCandidates(limits: {
               }]
             : rects,
           accountContext: inAccountContext(parent),
+          ...(parent ? { style: textStyle(parent) } : {}),
           bannerControl: Boolean(parent?.closest("header, [role='banner']") &&
             parent.closest("button, a, [role='button'], [role='menuitem'], [role='link']")),
         });

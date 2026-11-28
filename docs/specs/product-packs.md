@@ -692,17 +692,21 @@ from each pinned icon Pack, including icons that no component uses.
 Today a project can pin a Pack under PACK-30, but a Pack cannot pin
 another Pack. PACK-43's proposed direct icon reuse is for demos.
 PACK-55 lets a Component Pack reuse exact icons from accepted icon Packs.
-For the Azure portal Component Pack, use two complete icon Packs: Azure
-Icons contains the full Azure icon library and Fluent UI Icons contains
-the full Fluent UI icon library, both from [IconCloud](https://iconcloud.design).
-Start the Azure portal dependency build after both full-library Packs
-are accepted in the local library. Reuse keeps the original icon geometry
-and appearance instead of substituting a look-alike.
+For the Azure portal Component Pack, pin three Packs from
+[IconCloud](https://iconcloud.design): **Azure Icons** for the full Azure
+library, and **Fluent Regular** and **Fluent Filled** for the two variants
+of Fluent UI System Icons. See the
+[Fluent library split](#full-library-intake-from-a-shared-browser-page).
+Start the Azure portal dependency build after all three Packs are accepted
+in the local library. Bundle every icon from all three pins. Reuse keeps
+the original icon geometry and appearance instead of substituting a
+look-alike.
 
-**Add dependencies.** In Pack Chat, ask “Use my Azure Icons and Fluent
-icons.” In the Component Pack editor, open **Dependencies** to add,
-remove, or upgrade a version and inspect the current pins. The agent can
-suggest accepted icon Packs whose recorded source site matches a source
+**Add dependencies.** In Pack Chat, ask “Use my Azure Icons, Fluent
+Regular, and Fluent Filled Packs.” In the Component Pack editor, open
+**Dependencies** to add, remove, or upgrade a version and inspect the
+current pins. The agent can suggest accepted icon Packs whose recorded
+source site matches a source
 for the current work. A site match is a suggestion, not a selection or
 proof that two collections contain the same icons. Show the Pack and
 version that the author's request selects. If the names match several
@@ -1826,6 +1830,18 @@ Apply declared file/count/byte limits to the requested collection. Report
 the exceeded limit and retain the draft; never silently truncate the request
 or claim that a partial collection is complete.
 
+<a id="unsafe-svg-and-retry"></a>
+
+**Unsafe SVG and retry amendment — accepted on 2026-11-27.**
+Acceptance remains Planned. Reject an SVG that contains active or external
+content. Leave it out of the collection and continue importing the other
+icons. Name the omitted icon in the error and record its name and reason as
+a failure in the Pack's check report. Keep the report with the saved Pack.
+Show that the build omitted icons; do not present its result as the full
+requested inventory. An omitted icon never enters the gallery, package,
+or preview. If no valid icons remain, the build fails and preserves the
+last saved version. Other build and intake checks still apply.
+
 **Review and refine.** The primary Canvas shows the icon gallery and Inspector.
 Pack Chat can propose selection changes or a
 replacement source. Apply a change only through the existing draft-change
@@ -1837,12 +1853,15 @@ It does not inject raw SVG into the trusted DOM, evaluate Pack source, start
 the generated-code preview, or fetch remote content for an icon preview.
 Validate supported formats, byte/count limits, decoding, and SVG safety
 before display. Reject scripts, event handlers, executable embeds, external
-loads, and unsupported active content. A failed safety check leaves a named
-finding and **Replace source** or **Remove icon**, not an isolation opt-out.
+loads, and unsupported active content. Report unsafe SVGs under the
+[amendment](#unsafe-svg-and-retry). Apply the safety checks in every
+preview mode.
 
 **Validate and save.** Main requires schema and inventory integrity, a
 non-empty set of icons, safe display, and deterministic original-to-packaged
-icon identity. On success, Main saves the Pack and makes it ready to use.
+icon identity. On success, Main saves the validated icons and the check report
+and makes the Pack ready to use. Named failures for excluded unsafe SVGs
+do not block a non-empty collection that passes the remaining checks.
 Do not require screenshot thresholds, screen DOM/styles, fixtures, controls,
 React builds, or generated-code isolation for a collection with no code.
 Show those component-only checks as **Not applicable — icon collection**;
@@ -1854,7 +1873,8 @@ to carry executable files or skip required checks.
 | --- | --- | --- |
 | No icons or only a URL/screenshot | **Add reference**, then **Select icons**. | One or more actual permitted icon assets. |
 | Missing source bytes, receipt, provenance, or revision | **Review source** or **Replace source**. | Verified original bytes and source binding for each icon. |
-| Unsupported/unsafe icon or failed decode | **Review finding**, **Replace source**, or **Remove icon**. | A supported asset passes safety checks before display. |
+| Unsupported format or failed decode | **Review finding**, **Replace source**, or **Remove icon**. | A supported asset passes safety checks before display. |
+| Unsafe SVG leaves no valid icons | **Review finding** or **Replace source**. | At least one icon must pass safety checks before the Pack can build. |
 | Identity transform not run, failing, or stale | **Run icon checks**, then **Review differences** or **Replace source**. | Current deterministic PACK-5/6 results for every icon. |
 | Required importer, viewer, or validator absent | **View requirements**, **Add reference** for a supported source, or **Save draft**. | The actual capability and current measured results; no fake Retry. |
 | Collection exceeds a supported limit | **Review collection scope** or **Save draft**. | An author-confirmed selection within the reported limit; no silently omitted icons. |
@@ -1917,6 +1937,13 @@ When the author supplies an icon-library URL, select the full library by
 default and respect any requested subset. For the requested Azure Icons Pack,
 the shared IconCloud page supplies the 1,466-tile source.
 
+**Fluent library split — accepted on 2026-11-27.** [IconCloud](https://iconcloud.design)
+lists 17,219 Fluent UI System Icons. Use two Packs: **Fluent Regular**
+(8,547 source icons) and **Fluent Filled** (8,672 source icons). Discover
+the full inventory of each variant in its own Pack. The limit stays at
+10,000 icons per collection. Report any safety exclusions separately from
+source discovery counts.
+
 1. **Approve the site, then discover.** Use the inline site card before opening
    the source. In Pack Chat and its bound Canvas, show the source, named icons,
    and discovered and selected counts. The default scope covers the complete
@@ -1936,12 +1963,15 @@ the shared IconCloud page supplies the 1,466-tile source.
    Show progress as acquired originals out of the selected total. Match
    every original to the selected inventory. A failed or stopped batch,
    changed inventory, lost share, or exceeded limit leaves the last saved
-   draft and accepted version intact. Name the failure and offer a retry
-   under the current site decision when the source is available. Never mark partial
-   intake complete or silently reduce the selection.
+   draft and accepted version intact. Name the failure and offer **Try again**
+   when the source is available. Retry by rediscovering the icon list from
+   the source page before downloading again. Use the current site decision
+   and bind the selection to the fresh inventory; do not replay the failed
+   inventory. Never mark incomplete discovery or acquisition complete.
 3. **Build and save.** Follow PACK-45 to build after approved acquisition.
-   Save the exact selection, originals, and source URLs. Show the ready Pack
-   with its name, icon count, and packaged icons. Reopen it offline.
+   Save the validated icons, originals, source URLs, and named exclusions in
+   the check report. Show the ready Pack with its name, icon count, and
+   packaged icons. Reopen it offline.
 
 See [PACKFMT-16–18](./product-pack-format.md#icon-only-collection-extension)
 for capacity, evidence, and storage requirements.
@@ -2014,7 +2044,8 @@ draft. See [Pack Chat tool guidance](./sandboxed-pack-agent-tools.md#mode-aware-
    bytes. Show the actual acquisition, build, and preview states. Resume
    the original task once from the current workspace and acquisition
    result. Show the failed stage and next action if acquisition, build, or
-   preview fails.
+   preview fails. If **Try again** repeats a browser-sourced icon download,
+   rediscover the source inventory first.
 5. **Save the ready Pack.** Record each downloaded asset's site and sanitized
    page URL. Make the Pack available in demos after the build saves.
 
@@ -2255,9 +2286,10 @@ For PACK-45, a stale choice shows the cause and the next action: review the
 updated scope or share the source again and discover a fresh inventory.
 When the workspace handoff fails, keep the intake and its composer. Retry
 the handoff against the same reserved workspace, without repeating any
-acquisition. When the handoff succeeds but acquisition fails or stops, keep
-the workspace and its Chat. Retry acquisition with the current site decision
-and rebind the source and selection before dispatch.
+acquisition. When the handoff succeeds but browser acquisition fails or
+stops, keep the workspace and its Chat. **Try again** rediscovers the icon
+list on the source page under the current site decision. Rebind the
+selection to the fresh inventory before downloading.
 Keep unmatched or uncommitted bytes out of the draft. Never resume from a
 late result after Stop, owner replacement, or window close.
 
@@ -2323,8 +2355,8 @@ late result after Stop, owner replacement, or window close.
 | PACK-55 pins dependencies from Chat and the editor. | Add accepted icon Packs through the editor and a controlled Pack Chat session. Deny network access during dependency resolution. Verify saved IDs, versions, and hashes. Exercise an ambiguous name, a suggestion, a missing Pack, a draft icon Pack, and an unsupported Pack kind. Verify no pin changes without the author's selection. | Planned |
 | PACK-55 finds and bundles every icon from each pinned icon Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG, including one that no component uses. Compare the bundle and consumer inventory with the pinned icon inventories. Verify original bytes, provenance, and unique transformed IDs. Reject missing icons, conflicting pins, and usage references outside the inventory. Build a prototype offline that uses a bundled icon absent from all component and template usage records. | Planned |
 | PACK-55 protects pinned versions and refuses invalid dependencies. | Verify that the library lists saved draft and accepted dependents and blocks deletion. Test a missing Pack and the right ID/version with changed content. Verify the error, gate refusal, and no fallback. Upgrade deliberately, rerun the build and comparisons, and verify that earlier accepted pins stay unchanged. Repeat with a version that removes a used icon; verify that no replacement is chosen silently. | Planned |
-| PACK-55 bundles both complete icon libraries in the finished Azure portal Pack. | Compare each accepted Pack's saved icon inventory with the full corresponding IconCloud library. Verify that the finished Component Pack bundles every icon from both pinned versions, including unreferenced icons. Record package size and verify that exceeding a limit blocks the build instead of truncating the inventory. Start the dependency build after both exact versions are accepted locally; verify that a missing Fluent UI Icons Pack blocks the build instead of substituting a smaller collection. | Planned |
-| PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified icon use from both Packs and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
+| PACK-55 bundles Azure Icons, Fluent Regular, and Fluent Filled in the finished Azure portal Pack. | Reconcile each accepted inventory and its named safety exclusions with the corresponding IconCloud source. Verify the finished Component Pack bundles every icon from all three pinned versions, including unreferenced icons. Record package size. Verify that exceeding a limit or missing any of the three exact accepted versions blocks the build rather than truncating or substituting an inventory. | Planned |
+| PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified use of Azure and Fluent icons and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
 | The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
 | The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
 | Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 1% and one below 1% with reordered fields. Verify that the text explains both outcomes. | Planned |
@@ -2374,6 +2406,9 @@ late result after Stop, owner replacement, or window close.
 | PACK-43 keeps Pack Chat bound to the icon workspace. | Reopen its name, composer, history, and unsent text. Apply a valid icon or source change and build automatically. Reject forged or component-shaped responses, unauthorized model-context bytes, stale revisions, and late results after Stop or workspace switches. | Planned |
 | PACK-43 file intake responds to the source name without a refresh. | Type empty, whitespace-only, non-empty, and cleared names in a new draft; assert the chooser state changes on input while focus stays in the field. Check busy-state blocking, chooser cancellation, successful original-file intake, and the URL-versus-original-bytes explanation. | Planned |
 | PACK-43 builds one 1,466-icon Pack from a shared page. | Give the agent the library URL and approve the site once. Use a controlled page with 1,466 tile IDs, including repeated SVG payloads and icons outside the initial view. Reopen the ready Pack offline with the saved site decision and every selected icon's site and page URL. | Planned |
+| PACK-43 splits Fluent UI System Icons into two collections within the existing limit. | Discover the IconCloud variants separately. Verify 8,547 Regular and 8,672 Filled source icons account for all 17,219 entries, with each collection under 10,000. Reconcile imported counts with named safety exclusions. | Planned |
+| PACK-43 omits unsafe SVGs and keeps the safe icons. | Build with a safe SVG, one with active content, and one with an external reference. Verify that the safe icon saves, neither unsafe icon enters the gallery or package, and the reopened check report names both failures and their reasons. Repeat without any safe icons and verify that the build fails and preserves the last saved version. | Planned |
+| PACK-43 rediscovers a browser source on retry. | Fail a download, change the controlled source inventory, then choose **Try again**. Verify that discovery runs before another download and acquisition binds to the fresh inventory under the current site decision. | Planned |
 | PACK-43 preserves saved work when intake loses its binding. | Exercise duplicate, missing, or changed entries, an unrelated site, share loss, revoked site access, and a stopped batch. Preserve the last saved draft and accepted version. | Planned |
 | PACK-45 carries the task through build after one inline site approval. | Approve the site during setup. Continue into the workspace, acquire assets, build, save, and open the preview. Preserve history and unsent text through handoff. | Planned |
 | PACK-45 validates card clicks and preserves work across failure. | Change an unrelated state revision, then resolve the same card. Reject a forged ID and duplicate click. Exercise a hash mismatch for both `choiceId` and `changeSetId` and a failed standalone changeset. Each marks the card `stale` and shows **Retry in Chat**. For partial discovery, exercise retry, selection of known items, and skip. | Planned |
@@ -2456,8 +2491,8 @@ pipeline.
 12. **Superseded.** See [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 13. **Resolved — 2026-11-27 (PACK-55):** Measure the Azure portal Pack's
     icon fidelity across every captured page pattern. Start the dependency
-    build after both full IconCloud libraries, Azure and Fluent UI, are
-    accepted as local icon Packs. Bundle both libraries in full.
+    build after Azure Icons, Fluent Regular, and Fluent Filled are accepted
+    as local icon Packs. Bundle every icon from all three pins.
 
 The [2026-11-19 local design decision](#pack-43--standalone-icon-only-collections)
 settles the Pack representation and intake design. Questions 10 and 11 remain

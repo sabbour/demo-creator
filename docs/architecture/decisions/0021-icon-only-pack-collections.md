@@ -59,9 +59,10 @@ share, and navigation before fetching and again before publishing the draft.
 Main resolves approved item identities to sources, checks permitted origins
 before fetches and redirects, and caps time, concurrency, and bytes while
 reading. Renderer or model input cannot grant fetch authority. Publish one
-draft revision after the entire set passes intake. Stop, revocation, or stale
-scope cancel pending work and discard staged results. Do not persist live
-authority for retry.
+draft revision after intake completes under the
+[unsafe SVG amendment](#amendment-omit-unsafe-svgs-and-rediscover-on-retry).
+Stop, revocation, or stale scope cancel pending work and discard staged
+results. Do not persist live authority for retry.
 
 Derive validation applicability from the strict branch. Icon safety,
 integrity, provenance, rights, and original-to-packaged identity are required.
@@ -101,6 +102,28 @@ Pipeline is the proposed implementation owner. Resolve the supported inventory
 and access path, measured limits, and terms scope in the
 [Product Packs open questions](../../specs/product-packs.md#open-questions-and-decisions)
 before live acceptance.
+
+## Amendment: Omit unsafe SVGs and rediscover on retry
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date:** 2026-11-27.
+
+An icon collection build omits an SVG that contains active or external
+content. Main names the icon in the error and records its name and reason
+as a failure in the Pack's check report. Main imports the rest and saves
+the report with the Pack when at least one valid icon remains and the
+other required checks pass. The unsafe bytes do not enter the Pack or
+preview. A build with no valid icons fails and preserves the prior version.
+This changes collection handling, not the SVG safety checks or the
+validation of icons in accepted dependency Packs.
+
+When **Try again** repeats a browser-sourced download after a failure,
+Main rediscovers the icon list from the source page. Main binds the
+selection to that fresh inventory before downloading under the current
+site decision. Stop, revoked approval, stale bindings, and other intake
+failures retain their existing protections.
+See [PACK-43](../../specs/product-packs.md#unsafe-svg-and-retry).
 
 ## Related decisions
 

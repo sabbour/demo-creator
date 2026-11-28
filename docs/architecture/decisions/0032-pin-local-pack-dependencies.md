@@ -7,12 +7,17 @@
 **Amendment — 2026-11-27:** The finished Component Pack bundles the full
 icon inventory of each pinned dependency.
 
+**Fluent library split amendment — 2026-11-27:** Split the 17,219 Fluent
+UI System Icons from [IconCloud](https://iconcloud.design) into **Fluent
+Regular** (8,547 source icons) and **Fluent Filled** (8,672 source icons).
+Both fit under the existing 10,000-icon limit. The limit is unchanged.
+
 ## Context
 
 Projects can pin Packs, but a Pack cannot declare another Pack as an input.
 An Azure portal Component Pack needs exact Azure and Fluent UI icons to
 match the captured interface. An author should be able to select assets
-from both accepted icon Packs and reproduce the build offline. The
+from the accepted icon Packs and reproduce the build offline. The
 prototype-building agent also needs to know which icons the public
 components and templates use.
 
@@ -55,9 +60,9 @@ for the author workflow, tool contract, and acceptance criteria.
   rewrite frozen versions.
 - The host must refuse a build or gate when a pin fails validation, even
   when the dependent Pack already contains a copy of the icon.
-- The Azure portal dependency build waits for the full Azure and Fluent UI
-  icon libraries from [IconCloud](https://iconcloud.design) to be accepted
-  as local icon Packs. The finished Pack bundles both full libraries.
+- The Azure portal dependency build waits until **Azure Icons**,
+  **Fluent Regular**, and **Fluent Filled** are accepted as local icon
+  Packs. The finished Pack bundles every icon from all three pins.
   Measure the fidelity change across every captured page pattern.
 
 ## Related decisions

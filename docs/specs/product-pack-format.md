@@ -293,6 +293,9 @@ limit. Increasing just the asset limit cannot make this collection fit.
   intake, preserving existing browser receipt meaning rather than
   inventing a captured product build. Reject unsafe SVG,
   external loads, unsupported formats, and failed decodes before display.
+  For icon collection builds, omit SVGs with active or external content
+  and record the named failures under the
+  [PACK-43 amendment](./product-packs.md#unsafe-svg-and-retry).
   Render supported icons as inert images through app-owned bounded handles,
   never by injecting SVG into the trusted DOM. The branch has asset-format
   compatibility, not a React/control runtime, component build result, or
@@ -314,9 +317,10 @@ limit. Increasing just the asset limit cannot make this collection fit.
   checks. Bind collection results to the inspected asset inventory,
   originals, source evidence, transform version, and asset-verifier
   compatibility. Do not manufacture source/control/runtime hashes.
-  Main makes the collection ready after the applicable checks pass on
-  current inputs. Reuse PACKFMT-14's staged, immutable library save. Write
-  the ready record last.
+  Main makes the collection ready when the non-empty packaged inventory
+  passes the applicable checks on current inputs. Named failures for
+  omitted unsafe SVGs stay in the Pack's check report. Reuse PACKFMT-14's
+  staged, immutable library save. Write the ready record last.
   Verify the closed inventory and each listed file's bytes and hash at
   installation and offline reopen; reject missing, extra, or altered files.
   Read files in bounded batches. Return paged metadata and requested inert

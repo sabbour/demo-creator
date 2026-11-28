@@ -193,6 +193,9 @@ import {
   alignPngPair,
   compareComponentPngs,
   comparePatternStructure,
+  compareTextRuns,
+  withTextCheck,
+  type TextRun,
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
 import {
@@ -209,6 +212,7 @@ import {
 } from "./capture-auto-mask.js";
 import {
   captureFixtureFor,
+  captureTextBoxes,
   capturedContentFromScan,
   resolveCaptureTokens,
   summarizeCapturedContent,
@@ -1166,8 +1170,9 @@ export interface PackCreatorWorkspaceOptions {
       /** The CSS box of the frame; the capture keeps the whole pixels inside it. */
       frameBox?: { x: number; y: number; width: number; height: number };
       structure?: boolean;
+      textRuns?: boolean;
     },
-  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown> }>;
+  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown>; textRuns?: TextRun[] }>;
   /** Shows a hover, focus, or open state on one element while the operation runs, then restores it. */
   withComponentState?<T>(
     window: ReferenceBrowserWindow,
@@ -3757,7 +3762,9 @@ export class PackCreatorWorkspaceService {
           reason: result.gap,
           widthDelta: result.dimensionDelta.width, heightDelta: result.dimensionDelta.height,
           unmaskedShare: result.unmaskedShare ?? null,
+          countedShare: result.countedShare ?? null,
           hotspots: result.hotspots?.slice(0, 3) ?? [],
+          textDifferences: result.textDifferences?.slice(0, 5) ?? [],
           attemptsLeft: result.repair?.attemptsLeft ?? null,
         });
       } catch (error) {
@@ -3820,9 +3827,11 @@ export class PackCreatorWorkspaceService {
       }
       const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, previewBinding);
       const previewPng = aligned.preview;
-      const comparison = compareComponentPngs(aligned.source, previewPng, {
+      const text = this.textCheckInputs(receipt, aligned.textRuns);
+      const comparison = withTextCheck(compareComponentPngs(aligned.source, previewPng, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
-      });
+        ...(text ? { textBoxes: text.boxes } : {}),
+      }), text);
       const updated = await workspace.service.recordFidelityComparison(
         workspaceBinding(snapshot),
         { ...args, previewPng, comparison },
@@ -3901,10 +3910,23 @@ export class PackCreatorWorkspaceService {
       const preview = aligned.preview;
       // The structure is read at the source viewport, so its boxes compare with the captured layout.
       const actualStructure = aligned.structure ?? await this.options.capturePreviewStructure(window, binding);
-      const pixels = compareComponentPngs(aligned.source, preview, {
+      const text = this.textCheckInputs(receipt, aligned.textRuns);
+      const pixels = withTextCheck(compareComponentPngs(aligned.source, preview, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
-      });
-      const structure = comparePatternStructure(layout, actualStructure);
+        ...(text ? { textBoxes: text.boxes } : {}),
+      }), text);
+      const layoutStructure = comparePatternStructure(layout, actualStructure);
+      const structure = {
+        ...layoutStructure,
+        differences: [
+          ...layoutStructure.differences,
+          ...(pixels.textDifferences ?? []).map((item) => ({
+            field: "text" as const,
+            expected: `${item.text}: ${item.property} ${item.source ?? "(none)"}`,
+            actual: item.preview ?? "(missing)",
+          })),
+        ].slice(0, 40),
+      };
       const status = pixels.status === "evidence-missing"
         ? "evidence-missing"
         : pixels.status === "differences-found" || structure.status === "differences-found"
@@ -3987,7 +4009,7 @@ export class PackCreatorWorkspaceService {
     sourceBytes: Uint8Array,
     binding: PackPreviewBindingV1,
     structure = false,
-  ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown> }> {
+  ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown>; textRuns?: TextRun[] }> {
     const geometry = receipt.captureGeometry;
     if (!geometry || !this.options.capturePreviewAt) {
       return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
@@ -4010,6 +4032,7 @@ export class PackCreatorWorkspaceService {
           frame: true,
           frameBox,
           structure,
+          textRuns: true,
         }
       : geometry.crop
       ? {
@@ -4026,10 +4049,12 @@ export class PackCreatorWorkspaceService {
           crop: "viewport",
           pixelRatio: geometry.pixelRatio,
           structure,
+          textRuns: true,
         });
     return {
       ...alignPngPair(sourceBytes, shot.png, geometry.pixelRatio / shot.pixelRatio),
       ...(shot.structure ? { structure: shot.structure } : {}),
+      ...(shot.textRuns ? { textRuns: shot.textRuns } : {}),
     };
   }
 
@@ -4080,6 +4105,25 @@ export class PackCreatorWorkspaceService {
         `fixtureSchema: ${error instanceof Error ? error.message : String(error)} Raise maxLength or widen the schema.`);
     }
     return resolved.value;
+  }
+
+  /**
+   * The captured text boxes in image pixels and the text runs to check (PACK-51). Null when the
+   * capture's text is not available in this app session or the preview did not report its text.
+   */
+  private textCheckInputs(receipt: PackEvidenceReceiptV1, previewRuns: TextRun[] | undefined) {
+    const content = this.capturedContent.get(receipt.evidenceId);
+    const geometry = receipt.captureGeometry;
+    if (!content || !geometry || !previewRuns) return null;
+    const boxes = captureTextBoxes(content, geometry);
+    if (!boxes) return null;
+    return {
+      boxes,
+      differences: compareTextRuns(
+        content.texts.map((item) => ({ text: item.text, box: item.box, style: item.style, masked: item.masked })),
+        previewRuns,
+      ),
+    };
   }
 
   private async scanCaptureMasksSafely(window: ReferenceBrowserWindow): Promise<CaptureMaskScan | null> {

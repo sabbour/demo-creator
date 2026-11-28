@@ -9,7 +9,9 @@ import {
   captureComponentStyles,
   compareComponentPngs,
   comparePatternStructure,
+  compareTextRuns,
   encodeRgbaPng,
+  withTextCheck,
 } from "../src/main/component-capture-tools.js";
 
 const layoutFixture = `<!doctype html><style>
@@ -191,6 +193,67 @@ test("leaves a three-pixel band around each mask out of the count", () => {
   const unbanded = compareComponentPngs(source, preview, { masks: [mask], maskBandPixels: 0 });
   assert.equal(unbanded.status, "differences-found");
   assert.equal(unbanded.comparedPixels, 400 - 16);
+});
+
+test("leaves captured text boxes out of the pixel count without a band and keeps the unmasked share", () => {
+  const source = syntheticPng(20, 20, () => 255);
+  // Letter shapes differ inside the text box only.
+  const glyphs = syntheticPng(20, 20, (x, y) => x >= 4 && x < 14 && y >= 4 && y < 8 && (x + y) % 2 ? 0 : 255);
+  const textBoxes = [{ x: 4, y: 4, width: 10, height: 4 }];
+  const counted = compareComponentPngs(source, glyphs, { textBoxes });
+  assert.equal(counted.status, "matched");
+  assert.equal(counted.differingPixels, 0);
+  assert.equal(counted.textExcludedPixels, 40);
+  assert.equal(counted.countedShare, 360 / 400);
+  assert.equal(counted.unmaskedShare, 1, "text boxes do not change the unmasked share");
+  assert.equal(compareComponentPngs(source, glyphs).status, "differences-found", "without text boxes the glyphs count");
+
+  // No band around text boxes: a change right beside the box counts against the remaining pixels.
+  const beside = syntheticPng(20, 20, (x, y) => x === 14 && y >= 4 && y < 8 ? 0 : 255);
+  const besideResult = compareComponentPngs(source, beside, { textBoxes });
+  assert.equal(besideResult.differingPixels, 4);
+  assert.equal(besideResult.differingPixelRatio, 4 / 360);
+  assert.equal(besideResult.status, "differences-found");
+
+  // Text that covers every unmasked pixel gives no pixel score, not a 0% difference or missing evidence.
+  const allText = compareComponentPngs(source, glyphs, { textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }] });
+  assert.equal(allText.status, "matched");
+  assert.equal(allText.differingPixelRatio, null);
+  assert.equal(allText.unmaskedShare, 1);
+});
+
+test("checks text runs by text, computed style, and a 1 CSS pixel position tolerance", () => {
+  const style = { fontFamily: "\"Segoe UI\", sans-serif", fontSize: "14px", fontWeight: "400", color: "rgb(36, 36, 36)", lineHeight: "20px" };
+  const source = [
+    { text: "Resource groups", box: { x: 10, y: 4, width: 100, height: 20 }, style },
+    { text: "Create", box: { x: 10, y: 40, width: 40, height: 20 }, style },
+    { text: "ada@contoso.com", box: { x: 10, y: 70, width: 90, height: 20 }, style, masked: true },
+  ];
+  const preview = [
+    { text: "Resource groups", box: { x: 11, y: 3, width: 100, height: 20 }, style },
+    { text: "Create", box: { x: 10, y: 40, width: 40, height: 20 }, style },
+    { text: "xxxxxxxxxxxxxxx", box: { x: 10, y: 70, width: 90, height: 20 }, style },
+  ];
+  assert.deepEqual(compareTextRuns(source, preview), [], "a 1 CSS pixel shift and masked text pass");
+
+  for (const [property, key, value] of [
+    ["font-family", "fontFamily", "Arial"], ["font-size", "fontSize", "15px"], ["font-weight", "fontWeight", "600"],
+    ["color", "color", "rgb(0, 0, 0)"], ["line-height", "lineHeight", "22px"],
+  ] as const) {
+    const changed = preview.map((run) => run.text === "Create" ? { ...run, style: { ...style, [key]: value } } : run);
+    assert.deepEqual(compareTextRuns(source, changed), [{ text: "Create", property, source: style[key], preview: value }]);
+  }
+  const shifted = preview.map((run) => run.text === "Create" ? { ...run, box: { ...run.box, x: 11.5 } } : run);
+  assert.deepEqual(compareTextRuns(source, shifted), [{ text: "Create", property: "position", source: "10,40", preview: "11.5,40" }]);
+  const renamed = preview.map((run) => run.text === "Create" ? { ...run, text: "New" } : run);
+  assert.deepEqual(compareTextRuns(source, renamed).map((item) => item.property), ["missing", "extra"]);
+
+  // A text difference fails the case even when the pixel check passes.
+  const pixels = compareComponentPngs(syntheticPng(4, 4, () => 255), syntheticPng(4, 4, () => 255));
+  const checked = withTextCheck(pixels, { differences: compareTextRuns(source, renamed) });
+  assert.equal(checked.status, "differences-found");
+  assert.match(checked.gap ?? "", /text "Create" at 10,40 is missing in the preview/u);
+  assert.equal(withTextCheck(pixels, { differences: [] }).status, "matched");
 });
 
 test("captureComponentSnapshot keeps form fields with full styles and neutral synthetic values while scrubbing secrets", async () => {

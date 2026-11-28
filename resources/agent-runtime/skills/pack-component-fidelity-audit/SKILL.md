@@ -21,7 +21,11 @@ Check distinct component states against separate reviewed screenshots.
    each mask are not counted. Apply the limit per case. Do not resize an
    image or average cases. Check position and size within 1 CSS pixel.
    Render the captured text and icons through the `capture` fixture, so a
-   difference shows design, not sample text.
+   difference shows design, not sample text. Captured text boxes are not
+   counted as pixels. The host checks each text run separately: same text,
+   computed font family, size, weight, color, and line height, and a box
+   within 1 CSS pixel. Fix each `textDifferences` entry; do not try to
+   repair letter-shape rendering.
 2. **Check what pixels miss.** Compare region nesting and order,
    component placement, form groups and actions, and wizard steps.
    Check the used font face, token values, keyboard focus, icon identity,

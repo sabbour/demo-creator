@@ -126,7 +126,7 @@ export interface BrowserAgentControlOptions {
   }): Promise<{
     status: "matched" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
-    structureDifferences: Array<{ field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step"; expected: string; actual: string }>;
+    structureDifferences: Array<{ field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text"; expected: string; actual: string }>;
   }>;
 }
 

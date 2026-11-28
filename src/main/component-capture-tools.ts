@@ -79,8 +79,14 @@ export interface ComponentScreenshotComparison {
   differingPixelRatio: number | null;
   maskedPixels: number;
   maskedPixelRatio: number | null;
-  /** The share of the image that the comparison used after masks and the band around them. */
+  /** The share of the image outside masks and the band around them. Text boxes do not change it. */
   unmaskedShare?: number;
+  /** The share of the image that the pixel check counted, after masks, bands, and text boxes. */
+  countedShare?: number;
+  /** Pixels in captured text boxes that the pixel check left out; the text check covers them. */
+  textExcludedPixels?: number;
+  /** Text runs whose text, computed style, or position differs from the source (PACK-51). */
+  textDifferences?: TextRunDifference[];
   /** Pixels in the band around masks that the comparison left out. */
   maskBandPixels?: number;
   /** Changed pixels that the comparison classed as anti-aliasing and did not count. */
@@ -97,7 +103,7 @@ export interface ComponentScreenshotComparison {
 export interface PatternStructureComparison {
   status: "matched" | "differences-found";
   differences: Array<{
-    field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step";
+    field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text";
     expected: string;
     actual: string;
   }>;
@@ -1728,6 +1734,8 @@ export function compareComponentPngs(
     colorThreshold?: number;
     maskBandPixels?: number;
     masks?: Array<{ x: number; y: number; width: number; height: number }>;
+    /** Boxes of captured text runs, in image pixels. They are left out of the count without a band. */
+    textBoxes?: Array<{ x: number; y: number; width: number; height: number }>;
   } = {},
 ): ComponentScreenshotComparison {
   const threshold = options.differingPixelRatio ?? componentCaptureLimits.differingPixelRatio;
@@ -1783,6 +1791,14 @@ export function compareComponentPngs(
     else if (excluded[pixel]) bandPixels++;
   }
   const maskRatio = width * height ? maskedPixels / (width * height) : 1;
+  const unmaskedPixels = width * height - maskedPixels - bandPixels;
+  const textMask = options.textBoxes?.length ? makeMask(width, height, options.textBoxes) : null;
+  let textExcludedPixels = 0;
+  if (textMask) {
+    for (let pixel = 0; pixel < width * height; pixel++) {
+      if (textMask[pixel] && !excluded[pixel]) textExcludedPixels++;
+    }
+  }
   // Masked pixels and the band are left out; the 1% limit applies to the counted pixels only.
   const previewPixels = new Uint8Array(preview.rgba);
   for (let pixel = 0; pixel < width * height; pixel++) {
@@ -1799,7 +1815,7 @@ export function compareComponentPngs(
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const pixel = y * width + x;
-      if (excluded[pixel]) continue;
+      if (excluded[pixel] || textMask?.[pixel]) continue;
       comparedPixels++;
       const offset = pixel * 4;
       if (Math.abs(yiqDelta(source.rgba, previewPixels, offset, offset, false)) <= maxDelta) continue;
@@ -1820,7 +1836,7 @@ export function compareComponentPngs(
       overlay[offset + 3] = 255;
     }
   }
-  if (!comparedPixels) {
+  if (!unmaskedPixels) {
     return {
       status: "evidence-missing",
       threshold, colorThreshold,
@@ -1832,13 +1848,28 @@ export function compareComponentPngs(
       overlayPng: null,
     };
   }
+  if (!comparedPixels) {
+    // Text covers every unmasked pixel: there is no pixel score, and the text check decides.
+    return {
+      status: "matched",
+      threshold, colorThreshold,
+      width, height,
+      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+      maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: unmaskedPixels / (width * height),
+      countedShare: 0, textExcludedPixels, maskBandPixels: bandPixels,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: null,
+      overlayPng: null,
+    };
+  }
   const ratio = differingPixels / comparedPixels;
   return {
     status: ratio <= threshold ? "matched" : "differences-found",
     threshold, colorThreshold,
     width, height,
     comparedPixels, differingPixels, differingPixelRatio: ratio,
-    maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: comparedPixels / (width * height),
+    maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: unmaskedPixels / (width * height),
+    countedShare: comparedPixels / (width * height), textExcludedPixels,
     maskBandPixels: bandPixels, antiAliasedPixels,
     dimensionDelta: { width: 0, height: 0 },
     gap: null,
@@ -1910,6 +1941,117 @@ function manySiblings(image: Uint8Array, x1: number, y1: number, width: number, 
     }
   }
   return false;
+}
+
+export interface TextRun {
+  text: string;
+  /** CSS pixels relative to the compared component or page origin. */
+  box: { x: number; y: number; width: number; height: number };
+  style?: { fontFamily: string; fontSize: string; fontWeight: string; color: string; lineHeight: string } | undefined;
+  masked?: boolean;
+}
+
+export interface TextRunDifference {
+  text: string;
+  property: "missing" | "extra" | "font-family" | "font-size" | "font-weight" | "color" | "line-height" | "position";
+  source: string | null;
+  preview: string | null;
+}
+
+const textStyleProperties = [
+  ["font-family", "fontFamily"],
+  ["font-size", "fontSize"],
+  ["font-weight", "fontWeight"],
+  ["color", "color"],
+  ["line-height", "lineHeight"],
+] as const;
+
+/**
+ * Checks the captured text separately from the pixels (PACK-51): each visible, unmasked source
+ * run needs a preview run with the same text, the same computed font family, size, weight,
+ * color, and line height, and a box within 1 CSS pixel of the source position.
+ */
+export function compareTextRuns(
+  source: readonly TextRun[],
+  preview: readonly TextRun[],
+  limit = 30,
+): TextRunDifference[] {
+  const tolerance = componentCaptureLimits.positionToleranceCssPixels;
+  const normalize = (text: string) => text.replace(/\s+/gu, " ").trim();
+  const overlaps = (a: TextRun["box"], b: TextRun["box"]) =>
+    Math.min(a.x + a.width, b.x + b.width) > Math.max(a.x, b.x) &&
+    Math.min(a.y + a.height, b.y + b.height) > Math.max(a.y, b.y);
+  const masked = source.filter((run) => run.masked).map((run) => run.box);
+  // Masked text renders as a neutral run in the preview; it stays under the mask rules.
+  const candidates = preview.filter((run) => normalize(run.text) && !masked.some((box) => overlaps(box, run.box)));
+  const used = new Set<number>();
+  const differences: TextRunDifference[] = [];
+  const at = (box: TextRun["box"]) => `${Math.round(box.x * 10) / 10},${Math.round(box.y * 10) / 10}`;
+  for (const run of source) {
+    const text = normalize(run.text);
+    if (run.masked || !text) continue;
+    let best = -1;
+    let bestDistance = Infinity;
+    candidates.forEach((candidate, index) => {
+      if (used.has(index) || normalize(candidate.text) !== text) return;
+      const distance = Math.hypot(candidate.box.x - run.box.x, candidate.box.y - run.box.y);
+      if (distance < bestDistance) { best = index; bestDistance = distance; }
+    });
+    if (best < 0) {
+      differences.push({ text, property: "missing", source: at(run.box), preview: null });
+      continue;
+    }
+    used.add(best);
+    const match = candidates[best]!;
+    if (Math.abs(match.box.x - run.box.x) > tolerance || Math.abs(match.box.y - run.box.y) > tolerance) {
+      differences.push({ text, property: "position", source: at(run.box), preview: at(match.box) });
+    }
+    if (run.style && match.style) {
+      for (const [property, key] of textStyleProperties) {
+        if (run.style[key] !== match.style[key]) {
+          differences.push({ text, property, source: run.style[key], preview: match.style[key] });
+        }
+      }
+    }
+  }
+  candidates.forEach((candidate, index) => {
+    if (!used.has(index)) differences.push({ text: normalize(candidate.text), property: "extra", source: null, preview: at(candidate.box) });
+  });
+  return differences.slice(0, limit).map((item) => ({
+    ...item,
+    text: item.text.slice(0, 120),
+    source: item.source?.slice(0, 200) ?? null,
+    preview: item.preview?.slice(0, 200) ?? null,
+  }));
+}
+
+/** Adds the text check to a pixel comparison: a text difference fails the case (PACK-51). */
+export function withTextCheck(
+  comparison: ComponentScreenshotComparison,
+  text: { differences: TextRunDifference[] } | null,
+): ComponentScreenshotComparison {
+  if (!text) return comparison;
+  const differences = text.differences;
+  if (!differences.length || comparison.status === "evidence-missing") {
+    return { ...comparison, textDifferences: differences };
+  }
+  const listed = differences.slice(0, 3).map(describeTextDifference).join("; ");
+  const summary = `The text check found ${differences.length} difference${differences.length === 1 ? "" : "s"}: ${listed}.`;
+  return {
+    ...comparison,
+    status: "differences-found",
+    textDifferences: differences,
+    gap: (comparison.status === "differences-found"
+      ? `The source and isolated preview differ beyond the 1% pixel limit. ${summary}`
+      : summary).slice(0, 900),
+  };
+}
+
+/** One agent-readable line for a text difference. */
+export function describeTextDifference(item: TextRunDifference): string {
+  if (item.property === "missing") return `text "${item.text}" at ${item.source} is missing in the preview`;
+  if (item.property === "extra") return `preview text "${item.text}" at ${item.preview} is not in the source`;
+  return `text "${item.text}" ${item.property}: source ${item.source}; preview ${item.preview}`;
 }
 
 const hotspotCell = 16;

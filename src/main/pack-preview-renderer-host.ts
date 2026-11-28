@@ -28,6 +28,64 @@ import {
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
 import { cropPng, inwardPixelCrop } from "./capture-auto-mask.js";
 
+export interface PreviewTextRun {
+  text: string;
+  box: { x: number; y: number; width: number; height: number };
+  style: { fontFamily: string; fontSize: string; fontWeight: string; color: string; lineHeight: string };
+}
+
+/** Reads each visible text run of the preview, in CSS pixels relative to the compared origin. */
+export function previewTextRunsScript(origin: { x: number; y: number }): string {
+  return `(() => {
+    const root = document.querySelector("#pack-preview-root") ?? document.body;
+    const runs = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node && runs.length < 400; node = walker.nextNode()) {
+      const text = (node.nodeValue ?? "").replace(/\\s+/gu, " ").trim();
+      const parent = node.parentElement;
+      if (!text || !parent || ["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(parent.tagName)) continue;
+      if (typeof parent.checkVisibility === "function" &&
+          !parent.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      range.selectNodeContents(node);
+      const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+      if (!rects.length) continue;
+      const left = Math.min(...rects.map((rect) => rect.left));
+      const top = Math.min(...rects.map((rect) => rect.top));
+      const style = getComputedStyle(parent);
+      runs.push({
+        text: text.slice(0, 400),
+        box: {
+          x: left - ${origin.x}, y: top - ${origin.y},
+          width: Math.max(...rects.map((rect) => rect.right)) - left,
+          height: Math.max(...rects.map((rect) => rect.bottom)) - top,
+        },
+        style: {
+          fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
+          color: style.color, lineHeight: style.lineHeight,
+        },
+      });
+    }
+    range.detach();
+    return runs;
+  })()`;
+}
+
+function parsePreviewTextRuns(value: unknown): PreviewTextRun[] {
+  if (!Array.isArray(value)) throw new PackPreviewRendererHostError("The isolated Pack preview returned invalid text runs.");
+  const text = (item: unknown, max: number) => typeof item === "string" ? item.slice(0, max) : "";
+  const number = (item: unknown) => typeof item === "number" && Number.isFinite(item) ? item : 0;
+  return value.slice(0, 400).map((run: { text?: unknown; box?: Record<string, unknown>; style?: Record<string, unknown> }) => ({
+    text: text(run?.text, 400),
+    box: { x: number(run?.box?.x), y: number(run?.box?.y), width: number(run?.box?.width), height: number(run?.box?.height) },
+    style: {
+      fontFamily: text(run?.style?.fontFamily, 300), fontSize: text(run?.style?.fontSize, 40),
+      fontWeight: text(run?.style?.fontWeight, 40), color: text(run?.style?.color, 80),
+      lineHeight: text(run?.style?.lineHeight, 40),
+    },
+  }));
+}
+
 export const packPreviewScheme = "pack-preview";
 const previewBootstrapPath = "preview-bootstrap.js";
 const previewEventLimitPerSecond = 64;
@@ -484,8 +542,15 @@ export class PackPreviewRendererHost {
       frameBox?: { x: number; y: number; width: number; height: number };
       /** Also reads the page structure at this viewport. */
       structure?: boolean;
+      /** Also reads the visible text runs with their computed text styles. */
+      textRuns?: boolean;
     },
-  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown> }> {
+  ): Promise<{
+    png: Uint8Array;
+    pixelRatio: number;
+    structure?: Record<string, unknown>;
+    textRuns?: PreviewTextRun[];
+  }> {
     const binding = packPreviewBindingSchemaV1.parse(bindingValue);
     const active = this.active;
     if (!active || !this.isCurrent(active) || !active.ready ||
@@ -581,7 +646,11 @@ export class PackPreviewRendererHost {
       if (target.structure && (!structure || typeof structure !== "object")) {
         throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
       }
-      return { png, pixelRatio, ...(structure ? { structure } : {}) };
+      const origin = target.frameBox ? { x: target.frameBox.x, y: target.frameBox.y } : { x: 0, y: 0 };
+      const textRuns = target.textRuns
+        ? parsePreviewTextRuns(await execute(previewTextRunsScript(origin)))
+        : undefined;
+      return { png, pixelRatio, ...(structure ? { structure } : {}), ...(textRuns ? { textRuns } : {}) };
     } finally {
       if (framed && this.active === active && !active.closed) {
         await contents.mainFrame.executeJavaScript?.call(contents.mainFrame, `(() => {

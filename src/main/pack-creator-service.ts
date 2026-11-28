@@ -1653,6 +1653,9 @@ export class PackCreatorService {
         comparedPixels: input.comparison.comparedPixels,
         maskedPixelRatio: input.comparison.maskedPixelRatio,
         dimensionDelta: input.comparison.dimensionDelta,
+        ...(input.comparison.unmaskedShare !== undefined ? { unmaskedShare: input.comparison.unmaskedShare } : {}),
+        ...(input.comparison.countedShare !== undefined ? { countedShare: input.comparison.countedShare } : {}),
+        ...(input.comparison.textDifferences ? { textDifferences: input.comparison.textDifferences } : {}),
       }),
     ];
     if (input.comparison.overlayPng) {
@@ -1738,7 +1741,7 @@ export class PackCreatorService {
       comparison: ComponentScreenshotComparison;
       previewPng: Uint8Array;
       structureDifferences: Array<{
-        field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step";
+        field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text";
         expected: string;
         actual: string;
       }>;

@@ -112,7 +112,7 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
 });
 export type PackComponentFidelityResultV1 = z.infer<typeof packComponentFidelityResultSchemaV1>;
 export const packPatternStructureDifferenceSchemaV1 = z.strictObject({
-  field: z.enum(["region-order", "component-placement", "form-group", "form-action", "wizard-step"]),
+  field: z.enum(["region-order", "component-placement", "form-group", "form-action", "wizard-step", "text"]),
   expected: z.string().max(4096),
   actual: z.string().max(4096),
 });

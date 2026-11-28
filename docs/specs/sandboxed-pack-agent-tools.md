@@ -424,7 +424,8 @@ a failed retry, include the unresolved category or page in `unresolvedTargets`
 and set `partial` even when the tile count matches the source total. When
 no grid resolves, report the failure without offering a download. A readiness
 or identity failure during acquisition stops the import; keep the last
-saved draft and offer **Retry discovery** under the current site decision.
+saved draft. **Try again** rediscovers the source list under the current
+site decision before another download.
 
 ### Linked-file icon sources
 
@@ -467,8 +468,10 @@ discovery and download tools. See
    approved site or a host that an approved page loaded a file from, as in
    [Asset bytes](#host-tools-and-site-approval). Main checks file type and size
    limits, and the workspace sanitizes SVG. Main does not show a second site
-   approval for the byte host. A file that fails every check stops the
-   download with the file name and the reason.
+   approval for the byte host. A download or validation failure stops the
+   operation with the file name and reason, except for an SVG with active
+   or external content. Omit that SVG and report the named failure under
+   [PACK-43](./product-packs.md#unsafe-svg-and-retry).
 6. **Files shown in an embedded frame.** An image that loads inside a frame
    from another host does not record that host, even when the frame requests
    an address on the approved site. When a same-origin address on the file
@@ -676,12 +679,15 @@ Use the existing workspace import, original-byte hashes, and source
 receipts. Use the actual download link's selector in the browser receipt,
 not an archive path. Record the sanitized referring page URL and final
 download URL. Keep the plan's archive paths and hashes in scratch.
-Apply the same limits to the resulting collection. Publish the selection
-as one draft update after every icon passes and the binding is still
-current. Refresh the active request's draft binding after a successful
-commit so the agent can import from another source and then build.
-A validation failure leaves the previous draft and ready Pack unchanged.
-A successful import does not build or accept the Pack.
+Apply the same limits to the resulting collection. Omit SVGs with active
+or external content and retain the named failures for the
+[Pack check report](./product-packs.md#unsafe-svg-and-retry). Publish the
+remaining selection as one draft update when at least one selected icon
+passes, all other checks pass, and the binding is still current. Refresh
+the active request's draft binding after a successful commit so the agent
+can import from another source and then build. An all-rejected selection
+or another validation failure leaves the previous draft and ready Pack
+unchanged. A successful import does not build or accept the Pack.
 
 #### Limits and scratch lifecycle
 
@@ -899,7 +905,7 @@ Windows tests cover OS enforcement.
 | Archive limits reject excess expansion and unsafe entries. | Use small controlled fixtures for excessive declared count, total size, compression ratio, and output that exceeds a declared size. Test a traversal entry, absolute path, symbolic link, case-folded duplicate path, and encrypted entry. Expect the matching error and no listing from a rejected archive index or draft update from a failed import. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and a redirect to an unapproved or private host. Assert no request to a blocked host, no redirect approval card, no new byte-host grant, and no complete scratch file on failure. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Scratch and draft changes respect the Pack boundary. | Pass IDs to another Pack, stop a fetch and an import, revoke the site after planning, and change the draft before commit. Keep the previous draft and ready Pack. Verify that close, delete, and restart clear scratch, and failed cleanup prevents reuse. End discovery without a fetch call and verify that the app makes no Pack download. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
-| Archive members pass the normal icon checks. | Select a valid icon with an SVG that contains a script or a raster with mismatched bytes. Expect `ICON_INVALID` and no partial batch update. Select only the valid entry and verify that the normal safe preview and Pack build work. | Planned; fixture test in `test/pack-download-sources.test.ts` |
+| Archive members pass the normal icon checks. | Select a valid icon with an SVG that contains a script. Expect one imported icon, the valid one. Check the Pack report for the rejected icon's name and reason. Repeat with a raster with mismatched bytes instead of the unsafe SVG; expect `ICON_INVALID` and no partial batch update. | Planned |
 | Differently named icons with the same bytes stay separate. | Discover a grid with two names that share a source ID and SVG bytes, plus one repeated tile. Expect two icons after discovery and download. | Planned; fixture test in `test/browser-agent-control.test.ts` |
 | A cached inventory alone does not start a download. | End an intake turn with a cached inventory and no `pack_download_icons` call. Expect a workspace with no downloaded icons and the agent's reply in chat. | Planned; fixture test in `test/pack-creator-workspace.test.ts` |
 | Component capture links local evidence to the intended component. | Call `pack_capture_evidence` against a controlled shared page. Compare the IDs and receipt with the surface and profile. Build and preview locally. At a tenant sign-in prompt, stop without signing in. | Planned |

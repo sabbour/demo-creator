@@ -1,4 +1,4 @@
-import type { CaptureMaskRect, CaptureMaskScan } from "./capture-auto-mask.js";
+import type { CaptureMaskRect, CaptureMaskScan, CaptureTextStyle } from "./capture-auto-mask.js";
 
 /**
  * The visible text and icons of one capture (ADR 0030, fidelity amendment of 2026-11-27).
@@ -9,7 +9,7 @@ import type { CaptureMaskRect, CaptureMaskScan } from "./capture-auto-mask.js";
  * neutral run of the same length, and its pixels are excluded from the count.
  */
 export interface CapturedContent {
-  texts: Array<{ text: string; masked: boolean; box: CaptureMaskRect }>;
+  texts: Array<{ text: string; masked: boolean; box: CaptureMaskRect; style?: CaptureTextStyle }>;
   icons: Array<{ viewBox: string; path: string; box: CaptureMaskRect }>;
 }
 
@@ -34,8 +34,7 @@ function within(rect: CaptureMaskRect, region: CaptureMaskRect) {
 }
 
 function relative(rect: CaptureMaskRect, region: CaptureMaskRect): CaptureMaskRect {
-  const round = (value: number) => Math.round(value * 10) / 10;
-  return { x: round(rect.x - region.x), y: round(rect.y - region.y), width: round(rect.width), height: round(rect.height) };
+  return { x: rect.x - region.x, y: rect.y - region.y, width: rect.width, height: rect.height };
 }
 
 function union(rects: readonly CaptureMaskRect[]): CaptureMaskRect {
@@ -69,6 +68,7 @@ export function capturedContentFromScan(
         text: candidate.text.slice(0, capturedContentLimits.textChars),
         masked: candidate.rects.some((rect) => masks.some((mask) => overlaps(rect, mask))),
         box: relative(box, region),
+        ...(candidate.style ? { style: candidate.style } : {}),
       });
     } else if (candidate.kind === "icon") {
       if (content.icons.length >= capturedContentLimits.icons || !within(candidate.rect, region)) continue;
@@ -141,4 +141,28 @@ export function captureFixtureFor(
 ) {
   return fixtures.find((fixture) => fixture.fixtureId === `capture-${evidenceId}`) ??
     fixtures.find((fixture) => fixture.fixtureId === "capture") ?? null;
+}
+
+/**
+ * Maps the captured text boxes to image pixels of the saved capture, with the same CSS-to-device
+ * mapping and crop as the masks. Returns null when the capture has no element position to map from.
+ */
+export function captureTextBoxes(
+  content: CapturedContent,
+  geometry: {
+    pixelRatio: number;
+    crop: { x: number; y: number } | null;
+    element?: { x: number; y: number } | undefined;
+  },
+): CaptureMaskRect[] | null {
+  if (geometry.crop && !geometry.element) return null;
+  const originX = geometry.crop ? geometry.element!.x : 0;
+  const originY = geometry.crop ? geometry.element!.y : 0;
+  const ratio = geometry.pixelRatio;
+  return content.texts.map((item) => ({
+    x: (originX + item.box.x) * ratio - (geometry.crop?.x ?? 0),
+    y: (originY + item.box.y) * ratio - (geometry.crop?.y ?? 0),
+    width: item.box.width * ratio,
+    height: item.box.height * ratio,
+  }));
 }

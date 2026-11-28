@@ -7,11 +7,13 @@ import {
   scanPageForCaptureMasks,
   type CaptureMaskScan,
 } from "../src/main/capture-auto-mask.js";
-import { alignPngPair, compareComponentPngs, decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
+import { alignPngPair, compareComponentPngs, compareTextRuns, decodeRgbaPng, encodeRgbaPng, type TextRun } from "../src/main/component-capture-tools.js";
+import { previewTextRunsScript } from "../src/main/pack-preview-renderer-host.js";
 import { cropPng, inwardPixelCrop } from "../src/main/capture-auto-mask.js";
 import { cropCaptureMasking } from "../src/main/pack-creator-workspace.js";
 import {
   captureFixtureFor,
+  captureTextBoxes,
   capturedContentFromScan,
   resolveCaptureTokens,
   summarizeCapturedContent,
@@ -194,6 +196,40 @@ test("element crops keep only whole pixels inside the element, not a neighbor's 
   // A whole-pixel box at 4.0000001 keeps its first row.
   assert.deepEqual(inwardPixelCrop({ x: 0, y: 4.0000001, width: 4, height: 2 }, 1, { width: 20, height: 20 }),
     { x: 0, y: 4, width: 4, height: 2 });
+});
+
+test("the source text scan and the preview text runs agree on the same menu, and a style change is caught", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 400, height: 300 }, deviceScaleFactor: 1 });
+    await page.setContent(`<body style="margin:0;font:14px/20px sans-serif;color:rgb(36,36,36)">
+      <div id="pack-preview-root" style="position:absolute;left:12.5px;top:8px;width:200px">
+        <div role="menu"><div role="menuitem" id="first">Overview</div><div role="menuitem">Activity log</div>
+        <div role="menuitem" style="font-weight:600">Access control</div></div></div></body>`);
+    const scan = await scanPageForCaptureMasks(page, () => false);
+    const root = (await page.locator("#pack-preview-root").boundingBox())!;
+    const content = capturedContentFromScan(scan, root, [])!;
+    assert.deepEqual(content.texts.map((item) => item.text), ["Overview", "Activity log", "Access control"]);
+    assert.equal(content.texts[2]!.style?.fontWeight, "600");
+    const runs = () => page.evaluate(previewTextRunsScript({ x: root.x, y: root.y })) as Promise<TextRun[]>;
+    const sourceRuns = content.texts.map((item) => ({ text: item.text, box: item.box, style: item.style }));
+    assert.deepEqual(compareTextRuns(sourceRuns, await runs()), []);
+    await page.locator("#first").evaluate((element) => { (element as HTMLElement).style.fontWeight = "700"; });
+    assert.deepEqual(compareTextRuns(sourceRuns, await runs()).map((item) => [item.text, item.property, item.preview]),
+      [["Overview", "font-weight", "700"]]);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("text boxes map to capture pixels with the same scale and crop as masks", () => {
+  const content = { texts: [{ text: "Create", masked: false, box: { x: 5, y: 3, width: 20, height: 10 } }], icons: [] };
+  assert.deepEqual(
+    captureTextBoxes(content, { pixelRatio: 2, crop: { x: 21, y: 41 }, element: { x: 10.5, y: 20.25 } }),
+    [{ x: 10, y: 5.5, width: 40, height: 20 }],
+  );
+  assert.deepEqual(captureTextBoxes(content, { pixelRatio: 1.25, crop: null }), [{ x: 6.25, y: 3.75, width: 25, height: 12.5 }]);
+  assert.equal(captureTextBoxes(content, { pixelRatio: 1, crop: { x: 0, y: 0 } }), null, "an old crop has no element origin");
 });
 
 test("captures stay pending when a visible frame cannot be read", async () => {

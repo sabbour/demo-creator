@@ -82,7 +82,8 @@ Fidelity audit skills as one workflow.
    has matching evidence at the 1% pixel limit, and the `comparisons` field
    of the tool result lists the differences. Each difference gives its
    reason, size difference, the largest differing areas (`hotspots`, in
-   image pixels), and for page patterns the regions and components that are
+   image pixels), the text runs whose text, style, or position differs
+   (`textDifferences`), and for page patterns the regions and components that are
    missing, misordered, or misplaced, with expected and actual boxes.
    Repair each failed case before you move on: read the source rules with
    `browser_component_css` for the failing element and state, fix the
