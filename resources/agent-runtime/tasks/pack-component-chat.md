@@ -14,7 +14,9 @@ Fidelity audit skills as one workflow.
    one page or overlay at a time. Use `browser_component_styles`,
    `browser_component_fonts`, `browser_component_state`, and
    `browser_component_breakpoints` to measure structure, fonts, safe
-   interaction states, and responsive changes. Never click live controls
+   interaction states, and responsive changes. Before you write or repair a
+   component, read its source rules with `browser_component_css` (reference
+   only; write your own code). Never click live controls
    to create a layout state, enter data, or submit a form.
 3. Save measurements as they arrive. The host opens the Component Pack
    with an empty saved draft, so write it file by file from the start.
@@ -72,8 +74,9 @@ Fidelity audit skills as one workflow.
    reason, size difference, the largest differing areas (`hotspots`, in
    image pixels), and for page patterns the regions and components that are
    missing, misordered, or misplaced, with expected and actual boxes.
-   Repair each failed case before you move on: fix the component or pattern
-   code with that information, run `pack_build` with `previewOnly: true`
+   Repair each failed case before you move on: read the source rules with
+   `browser_component_css` for the failing element and state, fix the
+   component or pattern code and tokens with that information, run `pack_build` with `previewOnly: true`
    again, and read the new result. Make at most two repair attempts per
    case in a turn; `attemptsLeft` counts them down. Then continue to the
    next page. Use `browser_compare_component_screenshots` or

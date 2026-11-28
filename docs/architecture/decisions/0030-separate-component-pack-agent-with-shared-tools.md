@@ -146,6 +146,50 @@ and an explicit model-use approval. Auto-masked captures stay local.
   2026-11-27: masks over more than 5% of the image no longer skip the
   comparison.)
 
+<a id="amendment-source-css-inspection-for-reference"></a>
+
+## Amendment: Source CSS inspection for reference
+
+**Status:** Accepted.
+**Acceptance:** Planned.
+**Date:** 2026-11-27.
+
+The agent rebuilt components from computed values and screenshots alone.
+Its repairs stayed several percent away from the 1% limit, because it could
+not see which rules, tokens, and states produce the source appearance. On
+2026-11-27 the user approved a read-only tool that reads the source CSS and
+HTML structure of a component as reference.
+
+| Option | Trade-off |
+| --- | --- |
+| Keep computed values and screenshots only. | No source code reaches the agent. Repairs are guesses from pixels. |
+| Read matched CSS rules, tokens, and a sanitized outline as reference. | The agent sees the real cascade, tokens, and states. Source code reaches the agent's context, so the agent must not copy it into the Pack. |
+
+**Decision.** Add `browser_component_css` to the Component Pack capture tools:
+
+1. Main reads the rules through the browser's developer protocol for one
+   scoped component and up to 10 visible elements. It returns selectors,
+   specificity, stylesheet origin, media conditions, and the winning
+   declaration for each property. It also returns resolved custom properties,
+   theme scopes, media queries, transitions, and keyframes.
+2. An optional state forces `:hover`, `:focus`, `:focus-visible`, or
+   `:active` on the component for the read. Main removes the forced state and
+   its probe attributes afterward, so the page does not change.
+3. The HTML outline keeps tags, roles, `aria-*` attributes, class names, and
+   structure. It has no text, scripts, event handlers, `data-*` attributes,
+   or field values. Capture redaction applies to the whole result.
+4. The tool reads only frames that the capture tools may read, and it stays
+   under the tool output limit with a hint to narrow the scope.
+5. The agent's skills tell it to read the rules before it writes or repairs
+   a component, to write its own React and CSS, and to name tokens by role.
+   The Pack contains no copied source selectors, class names, or markup.
+
+**Consequences.**
+
+- Repairs can target the rule or token that causes a difference.
+- Source CSS text reaches the model context. The skills and the tool result
+  mark it as reference only.
+
 ## Related decisions
 
 - [ADR 0017](./0017-isolated-pack-preview-helper.md): isolated Pack preview.

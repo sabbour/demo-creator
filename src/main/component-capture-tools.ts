@@ -8,6 +8,7 @@ import {
   type RawCapturedComponentNode,
   type RawLayoutResult,
 } from "./capture-redaction.js";
+import { inspectComponentCss, type CssInspectState } from "./component-css-inspect.js";
 import {
   frameOffset,
   layoutChildFrames,
@@ -25,6 +26,7 @@ export const componentCaptureToolNames = [
   "browser_component_snapshot",
   "browser_component_state",
   "browser_component_breakpoints",
+  "browser_component_css",
   "browser_compare_component_screenshots",
   "browser_compare_pattern_screenshots",
 ] as const;
@@ -372,6 +374,26 @@ export function componentCaptureToolDefinitions(
           expectedViewport: options.expectedViewport?.() ?? null,
           ...frameOptions(args),
         },
+      ),
+    },
+    {
+      name: "browser_component_css",
+      description: "Reference only: read the source CSS rules that style one component and its children (selectors, specificity, " +
+        "stylesheet, winning declarations), the theme custom properties, media queries, transitions and keyframes, and a " +
+        "sanitized HTML outline. Optional state forces :hover, :focus, :focus-visible, or :active without pointer input. " +
+        "Write the Pack's own code from these facts; do not copy the source.",
+      properties: {
+        selector: { type: "string" },
+        state: { type: "string", enum: ["hover", "focus", "focus-visible", "active"] },
+        frame: frameProperty,
+        tabId: { type: "string" },
+      },
+      required: ["selector"],
+      run: async (page, args) => inspectComponentCss(
+        page,
+        requireText(args.selector, "selector"),
+        typeof args.state === "string" ? args.state as CssInspectState : undefined,
+        frameOptions(args),
       ),
     },
     {

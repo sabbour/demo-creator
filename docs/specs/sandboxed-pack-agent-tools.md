@@ -150,8 +150,10 @@ yet. Continue for 5 more turns?" The card summarizes the remaining gaps and
 has two actions. **Continue** allows five more continues under the same
 progress rule, and the card returns after them. **Stop here** ends
 continuation. The host does not continue past a limit until the author
-selects **Continue**. A failed or stopped turn, a question for the author, a
-new author message, and the author's Stop end continuation at once.
+selects **Continue**. A turn that the tool loop guard stopped still continues
+when it changed the Pack; the continue prompt names the blocked step so the
+agent changes its approach. Another failed or stopped turn, a question for the
+author, a new author message, and the author's Stop end continuation at once.
 
 Pack tool results stay under 18,000 bytes, because the agent runtime moves a
 larger result to a file that the agent cannot open. The host shortens a longer

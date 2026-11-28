@@ -89,6 +89,7 @@ const packComponentBrowserTools = [
   "browser_component_snapshot",
   "browser_component_state",
   "browser_component_breakpoints",
+  "browser_component_css",
   "browser_compare_component_screenshots",
   "browser_compare_pattern_screenshots",
 ] as const;

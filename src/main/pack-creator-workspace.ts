@@ -1245,6 +1245,8 @@ export class PackCreatorWorkspaceService {
     stopped: boolean;
     done: Promise<void>;
   }>();
+  /** Turns that the tool loop guard stopped, by request ID, with the guard's message. */
+  private readonly loopGuardStops = new Map<string, string>();
   /** Comparison history per case, so the agent sees its repair attempts and the run counts repairs. */
   private readonly fidelityRepairs = new WeakMap<ReferenceBrowserWindow, Map<string, FidelityRepairEntry>>();
   private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, {
@@ -6692,6 +6694,9 @@ export class PackCreatorWorkspaceService {
       const stopped = active.controller.signal.aborted;
       const message = stopped ? "Pack Chat request stopped."
         : copilotErrorMessage(error);
+      if (!stopped && workspace.kind === "component" && isToolLoopStopError(error)) {
+        this.loopGuardStops.set(review.reviewId, message);
+      }
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       return this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
         ...state,
@@ -7021,9 +7026,14 @@ export class PackCreatorWorkspaceService {
     if (!sameBinding(request.binding, workspaceBinding(snapshot))) {
       throw new Error("The Pack workspace changed before browser capture.");
     }
-    if (!snapshot.brief.sourceIds.includes(request.referenceId) ||
-        !snapshot.brief.surfaces.some((surface) => surface.surfaceId === request.surfaceId)) {
-      throw new Error("Choose a saved reference and intended surface before capture.");
+    if (!snapshot.brief.sourceIds.includes(request.referenceId)) {
+      throw new Error(`Choose a saved reference before capture. Saved references: ${
+        snapshot.brief.sourceIds.slice(0, 8).join(", ") || "none"}.`);
+    }
+    if (!snapshot.brief.surfaces.some((surface) => surface.surfaceId === request.surfaceId)) {
+      throw new Error(`"${request.surfaceId}" is not a surface of this Pack. Use one of: ${
+        snapshot.brief.surfaces.slice(0, 12).map((surface) => surface.surfaceId).join(", ")}. ` +
+        "Link the capture to a component through that component's targets.");
     }
     const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
       .find((profile) => profile.profileId === request.profileId);
@@ -7687,7 +7697,11 @@ export class PackCreatorWorkspaceService {
         if (loop.stopped || this.openWorkspaces.get(window) !== workspace) return state;
         const reply = [...state.messages].reverse()
           .find((message) => message.requestId === turnId && message.role === "assistant");
-        if (!reply || reply.status !== "complete" || reply.choice?.status === "pending") return state;
+        // A turn that the loop guard stopped still continues when it made progress, with the
+        // guard's message, so the agent changes its approach.
+        const guardStop = reply?.status === "failed" ? this.loopGuardStops.get(turnId) : undefined;
+        this.loopGuardStops.delete(turnId);
+        if (!reply || (reply.status !== "complete" && !guardStop) || reply.choice?.status === "pending") return state;
         const snapshot = workspace.service.currentSnapshot();
         const gaps = componentPackRemainingGaps(snapshot);
         if (!gaps.length) return state;
@@ -7708,7 +7722,9 @@ export class PackCreatorWorkspaceService {
           const next = await this.preparePackChat(window, {
             binding,
             message: `Continuing (${count} of ${limit})… Keep working through the ` +
-              `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}`,
+              `coverage plan with the workspace tools. Remaining gaps: ${listedGaps(gaps, 8)}` +
+              (guardStop ? ` The last turn stopped: ${guardStop} Do not repeat that step; use another selector, ` +
+                "another tool, or move to the next page." : ""),
             modelId: review.modelId,
             preserveDraft: true,
           });

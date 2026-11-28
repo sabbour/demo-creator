@@ -32,7 +32,10 @@ state visible long enough to capture it. For pressed, selected, disabled, invali
 and empty states, read an existing state or use an approved controlled
 reference. For a temporary or inaccessible state, ask for author takeover
 when necessary. Do not enter values, submit forms, trigger failures, or
-force a state with script. Keep all form fields and their visible labels,
+force a state with script. `browser_component_css` with `state` reads the
+rules for `:hover`, `:focus`, `:focus-visible`, and `:active` without
+changing the page; a screenshot of the state still needs a capture that
+shows it. Keep all form fields and their visible labels,
 help, and validation positions. Replace sensitive values in fields and
 nearby text with same-shape values; leave empty fields empty.
 
@@ -58,6 +61,17 @@ An observed zero, `none`, or `auto` is a value; say where you measured it.
 | `motion` | Transition or animation property, duration, delay, easing, and observed reduced-motion behavior. Use stable frames for screenshot comparisons. |
 | `icons` | Visual size, alignment, stroke or fill, weight, and asset identity if known. Record unavailable originals as gaps, not substitutions. |
 | `breakpoints`, `density` | Sample widths around changes. Record measured ranges, wrapping, collapse, and scroll. Measure row heights, control sizes, and spacing at each density. |
+
+## Read the source rules
+
+Before you write a component, read its source rules with
+`browser_component_css` on the component's selector. Use the winning
+declarations for each element, the custom properties that they reference,
+and the theme scopes to set the component's CSS and the Pack tokens. Read
+each interactive state with `state`. Use the media queries for breakpoints
+and the keyframes and transitions for motion. The result is reference only:
+write the Pack's own React and CSS, and name tokens by role. Do not copy
+source selectors, class names, or markup into the Pack.
 
 ## Reuse the measured structure
 

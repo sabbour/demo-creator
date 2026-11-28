@@ -4837,6 +4837,10 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   const withoutSelector = await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover" },
     { ...captureCall, toolCallId: "capture-state-without-selector" });
   assert.match(JSON.stringify(withoutSelector), /Give the selector of the element/u);
+  const unknownSurface = await tool.handler!({ ...captureInput, surfaceId: "top-bar" },
+    { ...captureCall, toolCallId: "capture-unknown-surface" });
+  assert.match(JSON.stringify(unknownSurface), /\\"top-bar\\" is not a surface of this Pack\. Use one of: overview/u,
+    "the error names the surfaces that a capture can use");
   viewEvents.length = 0;
   await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover", selector: "#overview" },
     { ...captureCall, toolCallId: "capture-state" });
@@ -6430,6 +6434,27 @@ test("the host continues a progressing Component Pack request five times, then a
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(packStagePrompts.length, 11, "Stop here starts no further continue");
   assert.equal(lastMessage().choice?.status, "resolved");
+});
+
+test("a progressing Component Pack turn that the loop guard stopped continues with the guard's message", async (t) => {
+  const { ToolLoopStopError } = await import("../src/main/agent-tool-loop-guard.js");
+  let turns = 0;
+  const { send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      turns++;
+      if (turns === 1) {
+        await writeTurnNote(h, turns);
+        throw new ToolLoopStopError("The agent stopped because \"Reading styles\" failed with the same error 5 times.");
+      }
+      if (turns === 2) await writeTurnNote(h, turns);
+      return { message: `Turn ${turns}.`, changeSet: null, a2uiMessages: [] };
+    }, fakeComponentWorkspaceAgent());
+
+  await send;
+  assert.equal(packStagePrompts.length, 3, "the stopped turn made progress, so the host continues");
+  assert.match(packStagePrompts[1]!,
+    /^Continuing \(1 of 5\)… .* The last turn stopped: The agent stopped because "Reading styles" failed .* Do not repeat that step/u);
+  assert.doesNotMatch(packStagePrompts[2]!, /The last turn stopped/u);
 });
 
 test("the author's Stop ends host continuation of a Component Pack request", async (t) => {
