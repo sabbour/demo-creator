@@ -140,11 +140,12 @@ and an explicit model-use approval. Auto-masked captures stay local.
   on a canvas, text in closed shadow roots, and content that the page hides
   from the document model are not detected. The author review queue and the
   pending fallback limit this risk.
-- Masks reduce the pixels that fidelity compares. The 1% limit applies to the
-  unmasked pixels, and each result reports the unmasked share of the image. A
-  capture that masks cover completely reports missing evidence. (Changed on
-  2026-11-27: masks over more than 5% of the image no longer skip the
-  comparison.)
+- Masks reduce the pixels that fidelity compares. Each result reports the
+  unmasked share of the image. A capture that masks cover completely
+  reports missing evidence. (Changed on 2026-11-27: masks over more than
+  5% of the image no longer skip the comparison.) The
+  [like-for-like comparison](#amendment-like-for-like-fidelity-comparison)
+  also excludes text boxes without changing the mask check.
 
 <a id="amendment-source-css-inspection-for-reference"></a>
 
@@ -198,19 +199,25 @@ HTML structure of a component as reference.
 **Acceptance:** Planned.
 **Date:** 2026-11-27.
 
+**Exclude-and-check amendment — accepted on 2026-11-27.** Exclude captured
+text boxes from the pixel comparison and check their text, styles, and
+positions separately. Browsers and runs can draw the same letter shapes
+differently. A Component Pack cannot control this rasterization. Keep the
+pixel comparison focused on layout, spacing, borders, corner radii,
+focus rings, icon size and position, and visible states.
+
 Every comparison stayed between 3% and 10% over the limit. A root-cause
 analysis found that the two renderers draw the same HTML identically, but
 about 55% of the differing pixels came from text anti-aliasing (the shared
 browser drew grayscale text; the preview drew subpixel text), about 28% came
 from sample text and placeholder icons in the preview, and the comparator
-counted any channel step over 8 out of 255. On 2026-11-27 the user approved
-three changes.
+counted any channel step over 8 out of 255.
 
 | Option | Trade-off |
 | --- | --- |
 | Keep the comparator and renderers. | No case passes, so repairs have no target. |
 | Raise the 1% limit. | Hides real design differences together with rendering noise. |
-| Compare like for like: same text, same text rendering, perceptual comparator. | Differences show design, not sample text or font smoothing. App text becomes grayscale. |
+| Compare like for like: check text separately and use a perceptual comparator for the remaining pixels. | Layout and visual differences stay visible without counting letter-shape differences. Text checks still catch content, style, and position errors. |
 
 **Decision.**
 
@@ -226,16 +233,27 @@ three changes.
 2. **Differing pixel.** A pixel differs when its perceptual YIQ color
    difference is above the threshold **0.1** and neither image shows it as
    anti-aliasing at an edge (the published pixelmatch method). Masked pixels
-   and a **3-pixel** band around each mask are not counted. A case passes when
-   at most **1%** of the counted pixels differ.
-3. **Grayscale text.** The shared WebView2 browser always starts with
+   and a **3-pixel** band around each mask are not counted. Also exclude the
+   boxes of text runs from the source capture's text scan on the shared
+   pixel grid. The pixel check passes when at most **1%** of the remaining
+   counted pixels differ. Do not treat text boxes as masks when checking or
+   reporting the unmasked share.
+3. **Text.** Match each visible, unmasked text run against the source.
+   Require exact text and exact computed font family, size, weight, color,
+   and line height. Compare each text box's position with the existing
+   structure check and its **1 CSS pixel** tolerance. Keep masked text
+   under the existing redaction rules.
+4. **Grayscale text.** The shared WebView2 browser always starts with
    `--disable-lcd-text`, and the Electron app appends the same switch before
    it starts, so both paths draw grayscale text.
 
 **Consequences.**
 
-- On the five analyzed cases, the new comparator alone gives 0.5% to 4.4%.
-  The analysis projects 0.5% to 2.6% when the text also matches.
+- Before text exclusion, the perceptual comparator alone returned 0.5% to
+  4.4% on the five analyzed cases. The analysis projected 0.5% to 2.6%
+  with matching text.
+- Text-heavy menus keep the same unmasked share as before. They still
+  fail fidelity when a text property or position check fails.
 - All app text uses grayscale anti-aliasing.
 - Components take their text and icons from fixture props, which also makes
   them reusable with other content.

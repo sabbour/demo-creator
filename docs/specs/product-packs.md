@@ -252,7 +252,7 @@ Reuse the shared Browser and Canvas skills. Add three Component Pack skills:
 | --- | --- |
 | `pack-component-document` | Record the source's visual character, roles, and patterns from representative rendered states, not from brand assumptions. |
 | `pack-component-extract` | Group repeated values into design tokens (named design values). Identify each component's parts, variants, states, and layout rules. Build reusable local components. |
-| `pack-component-fidelity-audit` | Compare source and replay using screenshots and measured properties. Report mismatches by component, state, and profile. Separate replay defects from issues already present in the source. |
+| `pack-component-fidelity-audit` | Compare source and replay using non-text pixels and measured properties. Use PACK-51's text checks for content, style, and position; do not repair differences in letter-shape rendering. Report mismatches by component, state, and profile. Separate replay defects from issues already present in the source. |
 
 The prompt, skills, and evidence record draw on Paul Bakaus's
 [Impeccable](https://impeccable.style/docs/) (Apache-2.0): **Document** and
@@ -307,7 +307,7 @@ Component Pack agent.
 | Read component structure | For one scoped component, return a filtered document object model (DOM) tree: element roles, parts, order, bounds, safe attributes, and allowed styles, including visible pseudo-elements. Preserve form fields and editable regions. Apply the value replacement and redaction rules below. Return structure and style, not raw HTML. |
 | Observe a state | Observe a fixed state such as hover, focus, or an open menu or pane. Prefer reading existing open states (`aria-expanded`, `details[open]`, `data-state`) or keyboard focus before clicking. Before clicking, reject form-associated controls, links, and destructive labels. If clicking changes the URL or browser history, restore the page and report the change. If Main cannot establish that the action is safe, capture after the author opens the state by hand. Bind the result to the same component and profile. |
 | Sample responsive layout | At the selected viewport widths, report geometry, wrapping, layout changes, and observed breakpoint ranges. Label a width-derived range as measured, not an exact stylesheet breakpoint. Restore the original viewport after the batch, clear CDP device metrics emulation when `viewportSize()` is null, restore the host-fitted layout (default 1440 × 900), and report `restored` truthfully. |
-| Compare captures locally | Compare a reviewed source capture with its matching isolated preview render. Render the component's `capture-<evidenceId>` or `capture` test fixture, with its `$capture.text.N`, `$capture.icon.N.path`, and `$capture.icon.N.viewBox` values filled from the capture's text runs and SVG icons; masked text renders as a neutral run and never reaches the agent. Count a pixel as different by the PACK-51 rule (YIQ threshold 0.1, anti-aliasing excluded, masks and a 3-pixel band not counted). Both browsers draw grayscale text (`--disable-lcd-text`). Return coverage, measured differences, and artifact references. Keep full-resolution pixels local unless the author authorizes Send of the reviewed evidence. See the [ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-like-for-like-fidelity-comparison). |
+| Compare captures locally | Compare a reviewed source capture with its matching isolated preview render. Render the component's `capture-<evidenceId>` or `capture` test fixture, with its `$capture.text.N`, `$capture.icon.N.path`, and `$capture.icon.N.viewBox` values filled from the capture's text runs and SVG icons; masked text renders as a neutral run and never reaches the agent. Follow PACK-51: exclude captured text boxes and masks from pixel scoring, check text separately, and keep text exclusions out of the mask coverage check. Both browsers draw grayscale text (`--disable-lcd-text`). Return coverage, measured differences, and artifact references. Keep full-resolution pixels local unless the author authorizes Send of the reviewed evidence. See the [ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-like-for-like-fidelity-comparison). |
 | Read source CSS and HTML (reference only) | `browser_component_css` reads one scoped component and up to 10 of its visible elements through the browser's developer protocol. It returns the matched rules for each element (selectors, specificity, stylesheet origin, media condition, and the declaration that wins for each property), the custom properties that the component resolves, the theme scopes of custom properties (such as `:root`, `[data-theme]`, and `prefers-color-scheme` blocks), the media queries in use and in the stylesheets, transitions, and the keyframes that the component uses. It also returns a sanitized HTML outline: tags, roles, `aria-*` attributes, class names, and structure, without text, scripts, event handlers, `data-*` attributes, or field values. An optional state forces `:hover`, `:focus`, `:focus-visible`, or `:active` on the component for the read and removes it afterward; `:disabled` cannot be forced, so read an element that is already disabled. The tool reads only frames that the capture tools may read, redacts like the other capture tools, and shortens a result over the output limit with a hint to narrow the scope. The agent uses the result as reference and writes the Pack's own React and CSS; it does not copy source selectors, class names, or markup into the Pack. See the [ADR 0030 amendment](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-source-css-inspection-for-reference). |
 
 Main owns operation arguments, limits, and results. Each browser read binds
@@ -398,20 +398,28 @@ viewport, scroll position, and DPR in the source and the isolated render.
 Check after fonts and layout settle. For motion, compare matching stable
 states, then check the recorded motion settings separately.
 
-- **Pixels:** Each component case passes when at most **1%** of counted
+- **Pixels:** The pixel check passes when at most **1%** of counted
   pixels differ. A pixel differs when its perceptual YIQ color difference is
   above **0.1** and neither image shows it as edge anti-aliasing (the
   pixelmatch method). Use lossless captures on the same pixel grid; do not
   resize to force a match. Check the component's position and size
   separately within **1 CSS pixel**. Use the same reviewed masks on both
-  images. Masked pixels and a **3-pixel** band around each mask are not
-  counted; each result reports the counted share of the image. Render the
-  captured text and icons through the component's capture fixture. If masks
-  hide the state being checked, or cover the whole capture, record an
-  evidence gap instead of a pass. (Changed on 2026-11-27, ADR 0030
-  amendment "Like-for-like fidelity comparison"; the earlier rule counted
-  any channel step over 8 out of 255 and skipped captures with masks over
-  5%.)
+  images. Exclude masked pixels, the **3-pixel** band around each mask,
+  and the text run boxes from the source capture's text scan. Report the
+  share of pixels counted after these exclusions and the unmasked share
+  separately. Calculate the unmasked share from the mask rules alone, so
+  text boxes leave that share unchanged. If masks hide the state or
+  cover the whole capture, record an evidence gap instead of a pass.
+  If no pixels remain to compare, report no pixel score rather than a
+  0% difference.
+- **Text:** Render the captured text and icons through the component's
+  capture fixture. For each visible, unmasked text run, require the same
+  text and exact matches for computed font family, size, weight, color,
+  and line height. Check each text box position within **1 CSS pixel** of
+  the source using the existing structure comparison. Report missing or
+  extra replay runs and mismatches separately from the pixel score.
+  Apply the existing mask and redaction rules to text under a mask.
+  See the accepted [exclude-and-check amendment of 2026-11-27](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md#amendment-like-for-like-fidelity-comparison).
 - **Token coverage:** Map **100%** of the measured, in-scope design-property
   values in each required case to evidence-linked tokens. Check the
   resolved values in the preview. Count missing or unmatched measurements
@@ -499,12 +507,13 @@ before capture, using PACK-51's profile rules. Compare each case in isolated
 preview, using the matching page or overlay viewport as the comparison area.
 Use the same theme, scale, scroll position, and pixel grid. When visible
 values matter to the check, use the same synthetic values in the controlled
-reference and replay. Apply PACK-51's **1%** differing-pixel limit,
-differing-pixel rule, and mask rules to each case, not an average across
-patterns or profiles. If a mask hides a state, record an evidence gap. Check region nesting and order, component placement and order, and
-form groups, markers, actions, and step navigation separately from the
-pixel score. Use PACK-51's result and invalidation rules for patterns:
-a pattern is **Matched** when every required case passes both checks.
+reference and replay. Apply PACK-51's pixel, mask, and text checks to
+each case, not an average across patterns or profiles. If a mask hides
+a state, record an evidence gap. Check region nesting and order,
+component placement and order, and form groups, markers, actions, and
+step navigation separately from the pixel score. Use PACK-51's result and
+invalidation rules for patterns:
+a pattern is **Matched** when every required case passes all checks.
 
 #### PACK-53 — Coverage and completion
 
@@ -562,10 +571,11 @@ pattern example that has matching accepted evidence and no result for the
 current build, and returns the results to the agent. That preview does not
 complete the Pack. For an element capture, the preview renders the component
 in a frame of the element's CSS size at the source pixel ratio; for a page
-capture, it renders at the page's CSS viewport. The 1% pixel limit applies to
-the unmasked pixels. Each failed result gives the unmasked share, the largest
-differing areas, and, for a page pattern, each missing, misordered, or
-misplaced region and component with its expected and actual box. The agent
+capture, it renders at the page's CSS viewport. The 1% pixel limit applies
+to the pixels counted under PACK-51. Each failed result gives the unmasked
+share, the largest differing areas, any text mismatches, and, for a page
+pattern, each missing, misordered, or misplaced region and component with
+its expected and actual box. The agent
 makes up to two repair attempts per failed case in a turn: it fixes the code,
 builds the preview again, and compares again. The host counts a case that
 matches after a failed comparison as repaired. An agent capture can show a
@@ -2301,6 +2311,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
 | PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixture tests verify the 1% inclusive boundary and an over-limit difference, with a difference overlay. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
+| PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 1 CSS pixel and by more than 1; verify that the position check accepts the boundary and rejects the larger shift. Change pixels outside the excluded regions and verify the 1% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |
 | PACK-52 captures named page patterns. | On controlled local fixture pages, capture a resource list with its command bar and grid, an overview page, and a settings page. Check region order, component placement, spacing tokens, and responsive and scroll behavior. | Local Chromium fixtures in `component-capture-tools.test.ts` cover list, overview, settings, region order, grid columns, placement, spacing, scroll, and sticky behavior. Live Azure portal evidence remains Planned. |
 | PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |
 | PACK-52 keeps layout reads within the approved capture scope. | Reject an unapproved origin, stale document, and out-of-scope page or overlay. Verify that a probe returns bounded layout facts without a page tree or raw markup. Report over-limit and incomplete reads as evidence gaps. | The host-owned layout probe uses existing browser bindings and bounded region, placement, and field limits. Live unapproved-origin and stale-document integration cases remain Planned. |
