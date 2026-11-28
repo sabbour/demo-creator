@@ -100,9 +100,10 @@ interface SvgClassRule {
   declarations: string[];
 }
 
-class UnsafeSvgContentError extends Error {
-  constructor() {
-    super(activeOrExternalSvgMessage);
+export class UnsafeSvgContentError extends Error {
+  constructor(message = activeOrExternalSvgMessage) {
+    super(message);
+    this.name = "UnsafeSvgContentError";
   }
 }
 

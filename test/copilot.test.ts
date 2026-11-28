@@ -1864,6 +1864,31 @@ async function waitForUsageCleanup(check: () => boolean | Promise<boolean>): Pro
   }
 }
 
+function holdSetTimeout(delayMs: number): { trigger: () => void; restore: () => void } {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let callback: (() => void) | undefined;
+  const handle = {} as ReturnType<typeof setTimeout>;
+  globalThis.setTimeout = ((nextCallback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    if (delay === delayMs) {
+      callback = () => nextCallback(...args);
+      return handle;
+    }
+    return realSetTimeout(nextCallback, delay, ...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((nextHandle: ReturnType<typeof setTimeout> | undefined) => {
+    if (nextHandle === handle) return;
+    realClearTimeout(nextHandle);
+  }) as typeof clearTimeout;
+  return {
+    trigger: () => callback?.(),
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+  };
+}
+
 test("usage refresh requires readiness to create an owner or a session", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -2106,8 +2131,15 @@ test("a late accounting session disconnects after the usage deadline", async () 
   const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
   try {
     await service.check();
-    const first = service.getUsage(true);
-    await creationStarted.promise;
+    const timeout = holdSetTimeout(80);
+    let first: Promise<Awaited<ReturnType<typeof service.getUsage>>>;
+    try {
+      first = service.getUsage(true);
+      await creationStarted.promise;
+      timeout.trigger();
+    } finally {
+      timeout.restore();
+    }
     assert.match((await first).message, /too long/i);
     assert.equal((await service.getUsage(true)).state, "unavailable");
     assert.equal(fake.accountingCalls, 1);
@@ -2142,8 +2174,15 @@ test("a late accounting session cannot replace an eligible Chat owner's newer qu
   let sending: Promise<unknown> | undefined;
   try {
     await service.check();
-    const first = service.getUsage(true);
-    await creationStarted.promise;
+    const timeout = holdSetTimeout(80);
+    let first: Promise<Awaited<ReturnType<typeof service.getUsage>>>;
+    try {
+      first = service.getUsage(true);
+      await creationStarted.promise;
+      timeout.trigger();
+    } finally {
+      timeout.restore();
+    }
     assert.match((await first).message, /too long/i);
     sending = service.generateDescriptionChat("Description.", "model-live");
     await sendStarted.promise;
@@ -2187,8 +2226,15 @@ test("accounting quota timeout disconnects without waiting for the late quota RP
   const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
   try {
     await service.check();
-    const result = service.getUsage(true);
-    await quotaStarted.promise;
+    const timeout = holdSetTimeout(80);
+    let result: Promise<Awaited<ReturnType<typeof service.getUsage>>>;
+    try {
+      result = service.getUsage(true);
+      await quotaStarted.promise;
+      timeout.trigger();
+    } finally {
+      timeout.restore();
+    }
     assert.match((await result).message, /too long/i);
     await waitForUsageCleanup(() => fake.disconnectCount === 1);
     await access(stateDirectory);
@@ -2417,8 +2463,15 @@ test("usage deadline ignores a late quota response", async () => {
     await service.check();
     sending = service.generateDescriptionChat("Description.", "model-live");
     await sendStarted.promise;
-    const usage = service.getUsage(true);
-    await quotaStarted.promise;
+    const timeout = holdSetTimeout(100);
+    let usage: Promise<Awaited<ReturnType<typeof service.getUsage>>>;
+    try {
+      usage = service.getUsage(true);
+      await quotaStarted.promise;
+      timeout.trigger();
+    } finally {
+      timeout.restore();
+    }
     assert.equal((await usage).state, "unavailable");
     quotaGate.resolve();
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -2478,8 +2531,15 @@ test("a late quota rejection cannot replace a newer available snapshot", async (
     ownerGeneration: 0
   };
   try {
-    const timedOut = service.getUsage(true);
-    await quotaStarted.promise;
+    const timeout = holdSetTimeout(80);
+    let timedOut: Promise<Awaited<ReturnType<typeof service.getUsage>>>;
+    try {
+      timedOut = service.getUsage(true);
+      await quotaStarted.promise;
+      timeout.trigger();
+    } finally {
+      timeout.restore();
+    }
     assert.equal((await timedOut).state, "unavailable");
 
     const newer = await service.getUsage(true);

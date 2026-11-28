@@ -210,6 +210,7 @@ import {
   planCaptureMasks,
   type CaptureMaskScan,
 } from "./capture-auto-mask.js";
+import { resolveCaptureSurface } from "./capture-surface.js";
 import {
   captureFixtureFor,
   captureTextBoxes,
@@ -1134,6 +1135,10 @@ export interface PackCreatorWorkspaceOptions {
     inventoryHash?: string,
     packScopeKey?: string,
   ): Promise<PackBrowserIconInventorySummaryV2 | null>;
+  rediscoverIconInventory?(
+    window: ReferenceBrowserWindow,
+    packScopeKey?: string,
+  ): Promise<PackBrowserIconInventorySummaryV2 | null>;
   isOriginApprovedForPack?(
     window: ReferenceBrowserWindow,
     targetUrl: string,
@@ -1405,7 +1410,8 @@ export class PackCreatorWorkspaceService {
         "Downloading and checking the icon library.",
       );
       if (current.discoveredInventory?.inventoryHash !== download.inventoryHash ||
-          current.assets.length !== download.expectedCount) {
+          current.assets.length + current.findings.filter((finding) =>
+            finding.message.startsWith("Skipped unsafe SVG ")).length !== download.expectedCount) {
         current = await service.addBrowserInventory(window, {
           binding: iconWorkspaceBinding(current),
           sourceLabel: download.sourceLabel,
@@ -3329,7 +3335,7 @@ export class PackCreatorWorkspaceService {
               this.options.onToolProgress?.(toolCallId, completed, total),
           }
         : {}),
-      importIcons: async (items, pageUrl, sourceLabel, signal) =>
+      importIcons: async (items, pageUrl, sourceLabel, signal, skipped) =>
         this.withActivePackToolWrite(window, async () => {
           const latest = service.currentSnapshot(window);
           if (!latest || latest.workspaceId !== snapshot.workspaceId) {
@@ -3342,6 +3348,7 @@ export class PackCreatorWorkspaceService {
               sourceLabel,
               pageUrl,
               items,
+              ...(skipped ? { skipped } : {}),
             },
             signal,
           );
@@ -3417,40 +3424,50 @@ export class PackCreatorWorkspaceService {
                 : undefined);
           const inventory = await this.options.getDiscoveredInventory?.(
             window, input.inventoryHash, scopeKey);
-          if (!inventory) throw new Error("No discovered icon inventory is available.");
-          if (!this.isPackOriginApproved(window, inventory.pageUrl, scopeKey)) {
+          let retryInventory = inventory;
+          const existingIconTask = activeChat?.workspace.kind === "icons"
+            ? activeChat.workspace.service.currentSnapshot(window)?.creationTask
+            : null;
+          if (existingIconTask && ["failed", "stopped"].includes(existingIconTask.status) &&
+              this.options.rediscoverIconInventory) {
+            retryInventory = await this.options.rediscoverIconInventory(window, scopeKey);
+            if (!retryInventory) throw new Error("The icon inventory could not be rediscovered. Share the current source page and retry discovery.");
+          }
+          if (!retryInventory) throw new Error("No discovered icon inventory is available.");
+          const downloadInventory = retryInventory;
+          if (!this.isPackOriginApproved(window, downloadInventory.pageUrl, scopeKey)) {
             if (!this.options.ensureOriginApprovedForPack) {
               throw new Error("Allow this site for the Pack before downloading icons.");
             }
-            await this.options.ensureOriginApprovedForPack(window, inventory.pageUrl, scopeKey);
-            if (!this.isPackOriginApproved(window, inventory.pageUrl, scopeKey)) {
+            await this.options.ensureOriginApprovedForPack(window, downloadInventory.pageUrl, scopeKey);
+            if (!this.isPackOriginApproved(window, downloadInventory.pageUrl, scopeKey)) {
               throw new Error("Allow this site for the Pack before downloading icons.");
             }
           }
           const change = packIconAcquisitionChangeSchemaV2.parse({
             kind: "acquire-browser-inventory",
-            sourceLabel: new URL(inventory.pageUrl).hostname.replace(/^www\./u, ""),
-            pageUrl: inventory.pageUrl,
-            inventoryHash: inventory.inventoryHash,
-            expectedCount: inventory.totalCount,
-            sourceTotal: inventory.expectedTotal,
-            unresolved: inventory.unresolvedTargets.map((target) => target.reason),
+            sourceLabel: new URL(downloadInventory.pageUrl).hostname.replace(/^www\./u, ""),
+            pageUrl: downloadInventory.pageUrl,
+            inventoryHash: downloadInventory.inventoryHash,
+            expectedCount: downloadInventory.totalCount,
+            sourceTotal: downloadInventory.expectedTotal,
+            unresolved: downloadInventory.unresolvedTargets.map((target) => target.reason),
             autoBuildAfterAcquire: true,
           });
           if (activeIntake) {
-            activeIntake.requestedDownload = { inventory, change };
+            activeIntake.requestedDownload = { inventory: downloadInventory, change };
             return JSON.stringify({
               nextStep: queuedIconDownloadNextStep,
               status: "download_queued",
-              inventoryHash: inventory.inventoryHash,
-              expectedCount: inventory.totalCount,
+              inventoryHash: downloadInventory.inventoryHash,
+              expectedCount: downloadInventory.totalCount,
             });
           }
           if (!activeChat || activeChat.workspace.kind !== "icons") {
             throw new Error("Request an icon download during an active Pack Chat turn.");
           }
           return this.withActivePackToolWrite(window, async () => {
-            activeChat.requestedDownload = { inventory, change };
+            activeChat.requestedDownload = { inventory: downloadInventory, change };
             const service = activeChat.workspace.kind === "icons"
               ? activeChat.workspace.service
               : null;
@@ -3459,10 +3476,10 @@ export class PackCreatorWorkspaceService {
             if (!snapshot) throw new Error("The icon Pack workspace changed.");
             const built = await this.acquireAndBuildIconPack(window, service, snapshot, {
               sourceLabel: change.sourceLabel,
-              pageUrl: inventory.pageUrl,
-              inventoryHash: inventory.inventoryHash,
-              expectedCount: inventory.totalCount,
-              inventory,
+              pageUrl: downloadInventory.pageUrl,
+              inventoryHash: downloadInventory.inventoryHash,
+              expectedCount: downloadInventory.totalCount,
+              inventory: downloadInventory,
             }, signal);
             return JSON.stringify({
               status: "downloaded_and_built",
@@ -3528,7 +3545,10 @@ export class PackCreatorWorkspaceService {
         type: "object",
         properties: {
           referenceId: { type: "string" },
-          surfaceId: { type: "string" },
+          surfaceId: {
+            type: "string",
+            description: "A surface ID of the Pack, or a component or page-pattern ID; the host maps it to its surface.",
+          },
           profileId: { type: "string" },
           stateId: { type: "string" },
           selector: {
@@ -3564,6 +3584,7 @@ export class PackCreatorWorkspaceService {
           if (!snapshot.coveragePlan) {
             throw new Error("Save the coverage plan in the Canvas before capturing screenshots.");
           }
+          const surfaceId = resolveCaptureSurface(snapshot, input.surfaceId);
           const referenceId = input.referenceId ?? snapshot.brief.sourceIds[0];
           if (!referenceId) throw new Error("Add a reference before capturing component evidence.");
           const profileId = input.profileId ??
@@ -3592,7 +3613,7 @@ export class PackCreatorWorkspaceService {
             binding: workspaceBinding(snapshot),
             browserId,
             referenceId,
-            surfaceId: input.surfaceId,
+            surfaceId,
             profileId,
             stateDescription: input.stateId
               ? `State ${input.stateId} for ${input.surfaceId} at ${profileId}.`
@@ -3655,6 +3676,7 @@ export class PackCreatorWorkspaceService {
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
+              ...(surfaceId !== input.surfaceId ? { surfaceId } : {}),
               review: evidence.receipt.review,
               ...(masking.autoMask.status === "masked"
                 ? { masksApplied: masking.autoMask.masks.length }
@@ -6107,6 +6129,9 @@ export class PackCreatorWorkspaceService {
   ): Promise<ResolvePackChoiceResultV1> {
     const state = this.requirePackIntake(window, request.owner.intakeId);
     if (option.effect === "answer" || option.effect === "retry-discovery") {
+      if (option.effect === "retry-discovery" && this.options.rediscoverIconInventory) {
+        await this.options.rediscoverIconInventory(window, `intake:${state.intakeId}`);
+      }
       return this.resolveIntakeChoiceWithContinuation(window, state, card, option, modelId, signal);
     }
     if (option.effect === "skip") {
@@ -6175,6 +6200,12 @@ export class PackCreatorWorkspaceService {
         chat, activeRequestId: null };
     }
     if (option.effect === "answer" || option.effect === "retry-discovery") {
+      if (option.effect === "retry-discovery" && this.options.rediscoverIconInventory) {
+        await this.options.rediscoverIconInventory(
+          window,
+          `pack:${binding.workspaceId}`,
+        );
+      }
       await this.resolveWorkspaceChoiceRecord(window, binding.workspaceId, card.choiceId, option.optionId, "resolved");
       const chat = await this.continueAfterChoice(
         window, binding, modelId, card.requestId, `Selected option: ${option.label}`, signal);

@@ -307,7 +307,7 @@ async function createPackHarness(options: {
         onStatusMessage: (msg) => {
           statusMessages.push(msg);
         },
-        importIcons: async (items, pageUrl, sourceLabel, signal) => {
+        importIcons: async (items, pageUrl, sourceLabel, signal, skipped) => {
           const current = iconService.currentSnapshot(win)!;
           const res = await iconService.addDownloadedAssets(
             win,
@@ -316,6 +316,7 @@ async function createPackHarness(options: {
               sourceLabel,
               pageUrl,
               items,
+              ...(skipped ? { skipped } : {}),
             },
             signal,
           );
@@ -1069,7 +1070,7 @@ test("Download only on explicit tool call: BrowserAgentControl does not record b
   await control.stop();
 });
 
-test("invalid archive icon leaves draft unchanged; stale/cross-Pack handles and revocation are rejected", async (t) => {
+test("unsafe archive SVG is skipped by name while valid icons import; stale handles and revocation are rejected", async (t) => {
   const mixedZip = buildSyntheticZip([
     { name: "icons/good.svg", data: VALID_SVG("good") },
     { name: "icons/evil.svg", data: SCRIPT_SVG },
@@ -1095,7 +1096,7 @@ test("invalid archive icon leaves draft unchanged; stale/cross-Pack handles and 
     fileId: fetched.fileId,
   });
 
-  // Plan selecting valid + scripted SVG fails on commit with ICON_INVALID and leaves draft empty.
+  // Plan selecting valid + scripted SVG imports the valid icon and reports the unsafe icon.
   const badPlan = await runTool(harness.service, harness.window, "pack_import_source_icons", {
     action: "plan",
     sourceId: listed.archiveId,
@@ -1112,10 +1113,18 @@ test("invalid archive icon leaves draft unchanged; stale/cross-Pack handles and 
     action: "commit",
     planId: badPlan.planId,
   });
-  assert.equal(badCommit.ok, false);
-  assert.equal((badCommit.error as { code: string; entryPath: string }).code, "ICON_INVALID");
-  assert.equal((badCommit.error as { entryPath: string }).entryPath, "icons/evil.svg");
-  assert.equal(harness.iconService.currentSnapshot(harness.window)!.assets.length, 0);
+  assert.equal(badCommit.ok, true);
+  assert.equal(badCommit.addedCount, 1);
+  assert.equal(badCommit.skippedCount, 1);
+  assert.match(
+    (badCommit.skippedIcons as Array<{ name: string; source: string }>)[0]!.name,
+    /evil/iu,
+  );
+  assert.equal(harness.iconService.currentSnapshot(harness.window)!.assets.length, 1);
+  assert.match(
+    harness.iconService.currentSnapshot(harness.window)!.findings[0]!.message,
+    /evil.*https:\/\/publisher\.test\/mixed\.zip.*active or external/u,
+  );
 
   // Plan selecting good.svg only: verify revocation after planning blocks commit.
   const goodEntry = (listed.entries as Array<{ entryId: string; path: string }>)

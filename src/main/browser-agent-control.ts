@@ -289,6 +289,7 @@ interface StoredDiscoveredInventory {
   categories?: IconInventoryCategoryV2[];
   duplicateCount?: number;
   packScopeKey?: string;
+  discoveryOptions?: NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]>;
 }
 
 export interface PackBrowserIconInventorySummaryV2 {
@@ -322,9 +323,18 @@ type PersistedIconInventoryV2 = {
   categories?: IconInventoryCategoryV2[];
   duplicateCount?: number;
   packScopeKey?: string;
+  discoveryOptions?: NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]>;
 };
 
 const maxSnapshotLength = 20_000;
+
+function serializableIconDiscoveryOptions(
+  options: NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]>,
+): NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]> {
+  const { onProgress: _onProgress, ...serializable } = options;
+  return structuredClone(serializable);
+}
+
 const actionTimeoutMs = 10_000;
 // A hidden WebView2 stops painting, so a capture never completes. A 30-second capture
 // wait ended a live Pack run; a short limit returns a tool error the agent can recover from.
@@ -1853,6 +1863,7 @@ export class BrowserAgentControl {
       categories,
       duplicateCount,
       ...(packScopeKey ? { packScopeKey } : {}),
+      ...(options ? { discoveryOptions: serializableIconDiscoveryOptions(options) } : {}),
     };
     this.discoveredInventory = storedInventory;
     this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
@@ -2185,6 +2196,7 @@ export class BrowserAgentControl {
       categories: categoryList,
       duplicateCount: variantsCollapsed,
       ...(packScopeKey ? { packScopeKey } : {}),
+      ...(options ? { discoveryOptions: serializableIconDiscoveryOptions(options) } : {}),
     };
     this.discoveredInventory = storedInventory;
     this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
@@ -3406,6 +3418,38 @@ export class BrowserAgentControl {
     return stored ? structuredClone(stored.summary) : null;
   }
 
+  async rediscoverIconInventory(
+    browserId: string,
+    packScopeKey?: string,
+  ): Promise<PackBrowserIconInventoryDiscoveryV2 | null> {
+    const rawScope = packScopeKey
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    const scopeKey = rawScope ? this.resolvePromotedScopeKey(rawScope) : "default";
+    const stored = this.discoveredInventoriesByScope.get(scopeKey) ??
+      this.discoveredInventory ??
+      await this.loadPersistedInventory(undefined, scopeKey);
+    if (!stored) {
+      return null;
+    }
+    const tabId = this.activeTabId ?? stored.tabId;
+    const current = this.currentPage(this.generation, browserId, tabId);
+    const currentAddress = new URL(current.address);
+    currentAddress.hash = "";
+    const startAddress = new URL(stored.startAddress);
+    startAddress.hash = "";
+    if (currentAddress.href !== startAddress.href) {
+      await current.page.goto(stored.startAddress, {
+        waitUntil: "domcontentloaded",
+        timeout: actionTimeoutMs * 3,
+      });
+    }
+    return this.discoverIconInventory(browserId, {
+      ...(stored.discoveryOptions ?? {}),
+      tabId,
+    });
+  }
+
   private packDiscoveredIconsDirectory(): string | null {
     return this.options.packInventoryDirectory ??
       (this.options.userDataDirectory
@@ -3444,6 +3488,7 @@ export class BrowserAgentControl {
       ...(stored.categories ? { categories: stored.categories } : {}),
       ...(stored.duplicateCount !== undefined ? { duplicateCount: stored.duplicateCount } : {}),
       ...(scopeKey ? { packScopeKey: scopeKey } : {}),
+      ...(stored.discoveryOptions ? { discoveryOptions: stored.discoveryOptions } : {}),
     };
     const serialized = JSON.stringify(value);
 
@@ -3490,6 +3535,7 @@ export class BrowserAgentControl {
       ...(loaded.categories ? { categories: loaded.categories } : {}),
       ...(loaded.duplicateCount !== undefined ? { duplicateCount: loaded.duplicateCount } : {}),
       packScopeKey: toScopeKey,
+      ...(loaded.discoveryOptions ? { discoveryOptions: loaded.discoveryOptions } : {}),
     };
     await atomicWriteValidatedFile(path.dirname(toFile), toFile, JSON.stringify(promoted));
     await unlink(fromFile).catch(() => undefined);
@@ -3603,6 +3649,7 @@ export class BrowserAgentControl {
         ...(raw.categories ? { categories: raw.categories } : {}),
         ...(raw.duplicateCount !== undefined ? { duplicateCount: raw.duplicateCount } : {}),
         ...(raw.packScopeKey ? { packScopeKey: raw.packScopeKey } : {}),
+        ...(raw.discoveryOptions ? { discoveryOptions: raw.discoveryOptions } : {}),
       };
     } catch {
       return null;

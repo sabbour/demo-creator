@@ -754,6 +754,24 @@ packWorkspaces = new PackCreatorWorkspaceService({
     getBrowserAgentControl(window as BrowserWindow).state().browserId,
   getDiscoveredInventory: async (window, inventoryHash, packScopeKey) =>
     getBrowserAgentControl(window as BrowserWindow).storedInventorySummary(inventoryHash, packScopeKey),
+  rediscoverIconInventory: async (window, packScopeKey) => {
+    const control = getBrowserAgentControl(window as BrowserWindow);
+    const state = control.state();
+    if (!state.browserId) return null;
+    const inventory = await control.rediscoverIconInventory(state.browserId, packScopeKey);
+    if (!inventory) return null;
+    return {
+      pageUrl: inventory.pageUrl,
+      inventoryHash: inventory.inventoryHash,
+      totalCount: inventory.totalCount,
+      uniqueContentCount: inventory.uniqueContentCount,
+      expectedTotal: inventory.expectedTotal,
+      countGap: inventory.countGap,
+      partial: inventory.partial,
+      unresolvedTargets: inventory.unresolvedTargets,
+      discoveredAt: new Date().toISOString(),
+    };
+  },
   isOriginApprovedForPack: (window, targetUrl, packScopeKey) =>
     getBrowserAgentControl(window as BrowserWindow).isOriginApprovedForPack(targetUrl, packScopeKey),
   promotePackScope: async (window, fromScopeKey, toScopeKey) => {

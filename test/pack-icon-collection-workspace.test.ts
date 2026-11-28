@@ -16,7 +16,10 @@ import {
   type PackBuildWorkerBindingV1,
 } from "../src/shared/pack-build-worker-protocol.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
-import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
+import {
+  buildPackIconCollectionDraftPackage,
+  PackIconCollectionWorkspaceService,
+} from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import type { PackWorkspaceBindingV1 } from "../src/shared/pack-creator.js";
 import {
@@ -533,7 +536,7 @@ test("icon brief edits keep references used by saved icon files", async (t) => {
   }), /Keep the reference/u);
 });
 
-test("unsafe SVG files are rejected before they enter the saved icon inventory", async (t) => {
+test("unsafe local SVG files are skipped and reported by name and source", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));
   const created = await context.service.create(window, {
@@ -543,11 +546,15 @@ test("unsafe SVG files are rejected before they enter the saved icon inventory",
     references: [],
   });
   await writeFile(context.sourcePath, '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>');
-  await assert.rejects(
-    context.service.addFiles(window, { binding: binding(created), sourceLabel: "Source" }),
-    /active or external content/u,
+  const skipped = await context.service.addFiles(
+    window,
+    { binding: binding(created), sourceLabel: "Source" },
   );
-  assert.equal(context.service.currentSnapshot(window)?.assets.length, 0);
+  const current = skipped;
+  assert.equal(current?.assets.length, 0);
+  assert.equal(current?.findings.length, 1);
+  assert.match(current!.findings[0]!.message, /original\.svg/u);
+  assert.match(current!.findings[0]!.message, /active or external/u);
 });
 
 test("a freshly downloaded icon Pack builds, previews, and accepts without a rights step", async (t) => {
@@ -561,6 +568,18 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
     sourceName: "Approved page icon",
     mime: "image/svg+xml" as const,
     bytes: new Uint8Array(svg),
+  }, {
+    name: "Unsafe page icon",
+    selector: "svg[data-unsafe-icon]",
+    pageUrl: "https://example.test/gallery",
+    sourceUrl: "https://example.test/unsafe.svg",
+    keywords: ["unsafe"],
+    categoryPath: ["Azure"],
+    sourceName: "Unsafe page icon",
+    mime: "image/svg+xml" as const,
+    bytes: new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    ),
   }];
   const context = await setup(browserAssets);
   t.after(() => rm(context.root, { recursive: true, force: true }));
@@ -578,6 +597,8 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
   });
   const asset = acquired.assets[0]!;
   assert.equal(acquired.assets.length, 1);
+  assert.equal(acquired.findings.length, 1);
+  assert.match(acquired.findings[0]!.message, /Unsafe page icon.*unsafe\.svg/u);
   assert.equal(asset.receipt.provenance.kind, "shared-browser");
   assert.equal(asset.receipt.provenance.pageUrl, "https://example.test/gallery");
   assert.equal(asset.receipt.provenance.selector, "svg[data-approved-icon]");
@@ -591,6 +612,7 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
   assert.deepEqual(candidate.candidate?.validation.map((check) => check.status), [
     "passing", "passing", "passing", "passing",
   ]);
+  assert.match(candidate.findings[0]!.message, /Unsafe page icon/u);
   assert.equal(candidate.candidate?.output.selectedAssetIds[0], asset.assetId);
   assert.equal(candidate.candidate?.packageContentHash?.length, 64);
   const handle = await context.service.preview(window, {
@@ -638,6 +660,50 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
     new Uint8Array(svg),
   );
   assert.equal(loaded!.manifest.references[0]!.provenance!.kind, "shared-browser");
+  const safetyEvidence = loaded!.files.find(
+    (file) => file.path === "checks/asset-safety.json",
+  );
+  assert.ok(safetyEvidence);
+  assert.match(new TextDecoder().decode(safetyEvidence!.bytes), /"result":"skipped".*Unsafe page icon/u);
+});
+
+test("a passing icon rebuild clears earlier blocked findings", async (t) => {
+  let builds = 0;
+  const packageBuilder = {
+    buildIconCollection: async (
+      snapshot: PackIconCollectionWorkspaceSnapshotV2,
+      assets: Parameters<typeof buildPackIconCollectionDraftPackage>[1],
+    ) => {
+      const built = buildPackIconCollectionDraftPackage(snapshot, assets);
+      if (builds++ === 0) {
+        built.manifest = {
+          ...built.manifest,
+          status: "draft",
+          blockedReasons: ["asset-safety: temporary block"],
+          validation: built.manifest.validation.map((record, index) => index === 0
+            ? {
+                ...record,
+                status: "blocked",
+                reason: "temporary block",
+              }
+            : record),
+        };
+      }
+      return built;
+    },
+  };
+  const context = await setup([], packageBuilder);
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const started = await context.service.startCreationTask(window, { binding: binding(reviewed) });
+  const blocked = await waitForTask(context.service, started.creationTask!.taskId);
+  assert.ok(blocked.findings.some((finding) =>
+    finding.severity === "error" && finding.message.includes("temporary block")));
+
+  const rebuilt = await context.service.startCreationTask(window, { binding: binding(blocked) });
+  const passing = await waitForTask(context.service, rebuilt.creationTask!.taskId);
+  assert.equal(passing.candidate?.status, "validated-candidate");
+  assert.equal(passing.findings.some((finding) => finding.severity === "error"), false);
 });
 
 test("unapproved shared-browser assets never enter the icon workspace", async (t) => {
@@ -855,25 +921,25 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
     .digest("hex");
 
   mode = "unsafe-svg";
-  await assert.rejects(
-    service.addBrowserInventory(window, {
+  const unsafeSnapshot = await service.addBrowserInventory(window, {
       binding: binding(created),
       sourceLabel: "IconCloud",
       pageUrl: "https://iconcloud.example/azure",
       inventoryHash,
       expectedCount: 1,
       items: [item],
-    }),
-    /active or external content/u,
-  );
-  assert.equal(service.currentSnapshot(window)?.revision, created.revision);
+    });
+  assert.equal(service.currentSnapshot(window)?.revision, created.revision + 1);
   assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+  assert.match(unsafeSnapshot.findings[0]!.message, /Icon 1/u);
+  assert.match(unsafeSnapshot.findings[0]!.message, /icon-1/u);
+  assert.match(unsafeSnapshot.findings[0]!.message, /iconcloud\.example/u);
   assert.equal(progressSnapshots.at(-1), null);
 
   mode = "changed-identity";
   await assert.rejects(
     service.addBrowserInventory(window, {
-      binding: binding(created),
+      binding: binding(unsafeSnapshot),
       sourceLabel: "IconCloud",
       pageUrl: "https://iconcloud.example/azure",
       inventoryHash,
@@ -887,7 +953,7 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
   mode = "cancel";
   await assert.rejects(
     service.addBrowserInventory(window, {
-      binding: binding(created),
+      binding: binding(unsafeSnapshot),
       sourceLabel: "IconCloud",
       pageUrl: "https://iconcloud.example/azure",
       inventoryHash,

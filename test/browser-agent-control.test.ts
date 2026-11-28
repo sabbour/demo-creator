@@ -608,7 +608,9 @@ test("adoptIntake preserves matching inventory and candidate caches for the work
   const page = await realBrowser.newPage();
   await page.route("https://example.test/**", (route) => route.fulfill({
     contentType: "text/html",
-    body: `
+    body: route.request().url().endsWith("/other-category") ? `
+    <main id="icon-grid"></main>
+    ` : `
       <main id="grid">
         <button data-icon-id="vm" aria-label="Virtual Machine">
           <svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg>
@@ -2694,6 +2696,12 @@ test("acquireIconInventory rejects reordered page elements and discoverIconInven
     }),
     /Icon identity changed/u,
   );
+  await page.goto("https://example.test/other-category");
+  assert.equal(new URL(page.url()).origin, new URL(discovered.pageUrl).origin);
+  const rediscovered = await control.rediscoverIconInventory(browserId, "default");
+  assert.ok(rediscovered);
+  assert.equal(rediscovered!.totalCount, 2);
+  assert.equal(page.url(), discovered.pageUrl);
   await control.stop();
 });
 

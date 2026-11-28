@@ -75,7 +75,8 @@ function createHarness(
   getSharedBrowserId?: PackCreatorWorkspaceOptions["getSharedBrowserId"],
   packApproval?: Partial<Pick<
     PackCreatorWorkspaceOptions,
-    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder" | "applyCaptureProfile" |
+    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
+    "builder" | "applyCaptureProfile" |
     "withComponentState" | "captureElementBox"
   >>,
 ) {
@@ -2300,6 +2301,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     let harness!: ReturnType<typeof createHarness>;
     let attempts = 0;
     let buildAttempts = 0;
+    let rediscoveries = 0;
     let failBuild = true;
     iconService = new PackIconCollectionWorkspaceService({
       store,
@@ -2375,6 +2377,10 @@ test("failed first icon download persists and retry clears the failure and runs 
       {
         isOriginApprovedForPack: () => true,
         ensureOriginApprovedForPack: async () => {},
+        rediscoverIconInventory: async () => {
+          rediscoveries++;
+          return structuredClone(inventory);
+        },
       },
     );
     t.after(() => harness.destroy());
@@ -2432,6 +2438,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     assert.notEqual(runningOrCompleted?.status, "failed");
     assert.equal(attempts >= (failure.name === "identity" ? 2 : 1), true);
     assert.equal(buildAttempts >= (failure.name === "build" ? 2 : 1), true);
+    assert.equal(rediscoveries, 1);
   }
 });
 
@@ -4839,8 +4846,9 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.match(JSON.stringify(withoutSelector), /Give the selector of the element/u);
   const unknownSurface = await tool.handler!({ ...captureInput, surfaceId: "top-bar" },
     { ...captureCall, toolCallId: "capture-unknown-surface" });
-  assert.match(JSON.stringify(unknownSurface), /\\"top-bar\\" is not a surface of this Pack\. Use one of: overview/u,
-    "the error names the surfaces that a capture can use");
+  assert.match(JSON.stringify(unknownSurface),
+    /\\"top-bar\\" is not a surface, component, or page pattern of this Pack\. Surfaces: overview\. Components with a surface: [^.]+\. Page patterns: [^.]+\. Pass a surface ID/u,
+    "the error names the surfaces, components, and page patterns that a capture can use");
   viewEvents.length = 0;
   await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover", selector: "#overview" },
     { ...captureCall, toolCallId: "capture-state" });

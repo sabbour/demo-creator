@@ -56,7 +56,13 @@ import type {
   MxcPackBuildWorkerService,
   PackChatToolWorkerStatusListenerV1,
 } from "./pack-build-worker.js";
-import { assertMediaFile, renderSafeSvg, safeSvgRenderer, transformSafeSvgIds } from "./safe-media.js";
+import {
+  assertMediaFile,
+  renderSafeSvg,
+  safeSvgRenderer,
+  transformSafeSvgIds,
+  UnsafeSvgContentError,
+} from "./safe-media.js";
 import { rasterDimensions } from "./raster-image.js";
 
 interface OpenIconWorkspace {
@@ -69,6 +75,17 @@ interface ActiveIconTask {
   controller: AbortController;
   completion: Promise<void>;
   onToolStatus?: PackChatToolWorkerStatusListenerV1;
+}
+
+function skippedUnsafeSvgReport(
+  findings: PackIconCollectionWorkspaceSnapshotV2["findings"],
+): unknown[] {
+  return findings
+    .filter((finding) => finding.message.startsWith("Skipped unsafe SVG "))
+    .map((finding) => ({
+      result: "skipped",
+      reason: finding.message,
+    }));
 }
 
 interface PreviewHandleEntry {
@@ -204,6 +221,36 @@ function taskUpdate(
   });
 }
 
+function skippedUnsafeSvgFinding(
+  name: string,
+  source: string,
+  error: UnsafeSvgContentError,
+  id?: string,
+): PackIconCollectionWorkspaceSnapshotV2["findings"][number] {
+  const identity = id ? `${name} (${id})` : name;
+  return {
+    assetId: null,
+    severity: "warning",
+    message: `Skipped unsafe SVG "${identity}" from "${source}": ${error.message}`,
+  };
+}
+
+function mergeIconFindings(
+  previous: PackIconCollectionWorkspaceSnapshotV2["findings"],
+  additions: PackIconCollectionWorkspaceSnapshotV2["findings"],
+): PackIconCollectionWorkspaceSnapshotV2["findings"] {
+  const skipped = previous.filter(
+    (finding) => finding.message.startsWith("Skipped unsafe SVG "),
+  );
+  const unique = new Map(
+    [...skipped, ...additions].map((finding) => [
+      `${finding.assetId ?? ""}\0${finding.severity}\0${finding.message}`,
+      finding,
+    ]),
+  );
+  return [...unique.values()].slice(-packLimitsIconCollectionV2.diagnostics);
+}
+
 export function buildPackIconCollectionDraftPackage(
   snapshot: PackIconCollectionWorkspaceSnapshotV2,
   storedAssets: readonly PackIconStoredAssetV2[],
@@ -211,10 +258,11 @@ export function buildPackIconCollectionDraftPackage(
   const selected = snapshot.assets.filter((asset) => asset.selected);
   if (!selected.length) throw new Error("Select at least one original icon before creating the Pack.");
   const storedById = new Map(storedAssets.map((asset) => [asset.assetId, asset]));
+  const included: PackIconCollectionWorkspaceSnapshotV2["assets"] = [];
   const files: PackIconCollectionDraftPackageV2["files"] = [];
   const receipts: PackIconSourceFileEvidenceReceiptV2[] = [];
   const assets: PackManifestV2IconCollection["assets"] = [];
-  const safetyEvidence: unknown[] = [];
+  const safetyEvidence: unknown[] = skippedUnsafeSvgReport(snapshot.findings);
   const identityEvidence: unknown[] = [];
 
   for (const asset of selected) {
@@ -227,13 +275,29 @@ export function buildPackIconCollectionDraftPackage(
     let packagedPath = asset.receipt.filePath;
     let packagedRole: "icon-original" | "icon-transformed" = "icon-original";
     if (asset.mime === "image/svg+xml") {
-      packagedBytes = new Uint8Array(transformSafeSvgIds(
-        Buffer.from(stored.original),
-        iconIdPrefix(asset.assetId),
-      ));
+      try {
+        safeSvgRenderer(Buffer.from(stored.original));
+        packagedBytes = new Uint8Array(transformSafeSvgIds(
+          Buffer.from(stored.original),
+          iconIdPrefix(asset.assetId),
+        ));
+      } catch (error) {
+        if (!(error instanceof UnsafeSvgContentError)) throw error;
+        const source = asset.sourceUrl ?? asset.receipt.locator.value;
+        safetyEvidence.push({
+          asset: asset.assetId,
+          name: asset.name,
+          source,
+          mime: asset.mime,
+          result: "skipped",
+          reason: `Skipped unsafe SVG "${asset.name}" (${asset.assetId}) from "${source}": ${error.message}`,
+        });
+        continue;
+      }
       packagedPath = `icons/transformed/${asset.assetId}.svg`;
       packagedRole = "icon-transformed";
     }
+    included.push(asset);
     files.push({
       path: asset.receipt.filePath,
       bytes: new Uint8Array(stored.original),
@@ -270,13 +334,22 @@ export function buildPackIconCollectionDraftPackage(
 
   }
 
+  if (!included.length) {
+    const skipped = safetyEvidence.map((entry) => {
+      const value = entry as { name?: string; source?: string; reason?: string };
+      return value.name && value.source
+        ? `"${value.name}" from "${value.source}"`
+        : value.reason;
+    }).filter(Boolean);
+    throw new Error(`No safe original icon remains. Skipped unsafe SVG ${skipped.join(", ")}.`);
+  }
   const safetyBytes = new TextEncoder().encode(JSON.stringify(safetyEvidence));
   const identityBytes = new TextEncoder().encode(JSON.stringify(identityEvidence));
   files.push({ path: "checks/asset-safety.json", bytes: safetyBytes });
   files.push({ path: "checks/icon-identity.json", bytes: identityBytes });
   const fileMetadata: PackManifestV2IconCollection["files"] = [];
   const transformedFileByPath = new Map<string, Uint8Array>();
-  const assetByOriginalPath = new Map(selected.map((entry) => [entry.receipt.filePath, entry]));
+  const assetByOriginalPath = new Map(included.map((entry) => [entry.receipt.filePath, entry]));
   for (const file of files) {
     const asset = assetByOriginalPath.get(file.path);
     if (asset) {
@@ -288,7 +361,7 @@ export function buildPackIconCollectionDraftPackage(
       fileMetadata.push(packageFile(file.path, "icon-transformed", "image/svg+xml", file.bytes));
     }
   }
-  for (const asset of selected) {
+  for (const asset of included) {
     if (asset.mime === "image/svg+xml" && !transformedFileByPath.has(`icons/transformed/${asset.assetId}.svg`)) {
       throw new Error(`The transformed SVG for "${asset.name}" is missing.`);
     }
@@ -314,11 +387,11 @@ export function buildPackIconCollectionDraftPackage(
     status: "draft",
     blockedReasons: ["Validation is being prepared."],
   }, sha256);
-  const assetSafetyPassed = selected.every((asset) => asset.safety.status === "passing");
+  const assetSafetyPassed = included.every((asset) => asset.safety.status === "passing");
   const sourceEvidencePassed = receipts.every((receipt) =>
     receipt.provenance.sourceRevisionHash === receipt.sha256 &&
     sha256(storedById.get(receipt.assetId)?.original ?? new Uint8Array()) === receipt.sha256);
-  const identityPassed = selected.every((asset) => {
+  const identityPassed = included.every((asset) => {
     const stored = storedById.get(asset.assetId);
     if (!stored) return false;
     if (asset.mime !== "image/svg+xml") return true;
@@ -619,6 +692,7 @@ export class PackIconCollectionWorkspaceService {
     const sourceId = `source-${randomUUID()}`;
     const source = { sourceId, name: request.sourceLabel.trim(), locator };
     const newAssets: Array<{ metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number]; stored: PackIconStoredAssetV2 }> = [];
+    const skipped: PackIconCollectionWorkspaceSnapshotV2["findings"] = [];
     for (const filePath of selectedPaths) {
       if (workspace.snapshot.assets.length + newAssets.length >= maxWorkspaceAssetCount) {
         throw new Error("The icon Pack has reached its asset limit.");
@@ -631,8 +705,18 @@ export class PackIconCollectionWorkspaceService {
       const original = await readFile(filePath);
       const mime = extensionMime(filePath);
       if (mime === "image/svg+xml") {
-        safeSvgRenderer(original);
-        transformSafeSvgIds(original, iconIdPrefix(`probe-${path.basename(filePath)}`));
+        try {
+          this.assertSafeIcon(
+            new Uint8Array(original),
+            mime,
+            path.basename(filePath),
+            filePath,
+          );
+        } catch (error) {
+          if (!(error instanceof UnsafeSvgContentError)) throw error;
+          skipped.push(skippedUnsafeSvgFinding(path.basename(filePath), filePath, error));
+          continue;
+        }
       }
       if (mime !== "image/svg+xml") {
         const raster = rasterDimensions(original);
@@ -686,7 +770,7 @@ export class PackIconCollectionWorkspaceService {
       assets: [...workspace.snapshot.assets, ...newAssets.map((item) => item.metadata)],
       candidate: null,
       creationTask: null,
-      findings: [],
+      findings: mergeIconFindings(workspace.snapshot.findings, skipped),
     });
     const nextWorkspace: OpenIconWorkspace = {
       snapshot: next,
@@ -756,13 +840,20 @@ export class PackIconCollectionWorkspaceService {
       metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
       stored: PackIconStoredAssetV2;
     }> = [];
+    const skipped: PackIconCollectionWorkspaceSnapshotV2["findings"] = [];
     for (const [index, item] of acquired.entries()) {
       const approved = request.assets[index]!;
       if (item.name !== approved.name || item.selector !== approved.selector) {
         throw new Error("The approved page icon selection changed.");
       }
       const original = new Uint8Array(item.bytes);
-      this.assertSafeIcon(original, item.mime, approved.name);
+      try {
+        this.assertSafeIcon(original, item.mime, approved.name, item.sourceUrl ?? item.pageUrl);
+      } catch (error) {
+        if (!(error instanceof UnsafeSvgContentError)) throw error;
+        skipped.push(skippedUnsafeSvgFinding(approved.name, item.sourceUrl ?? item.pageUrl, error));
+        continue;
+      }
       const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
         ? renderSafeSvg(Buffer.from(original))
         : original));
@@ -832,7 +923,7 @@ export class PackIconCollectionWorkspaceService {
       assets: [...workspace.snapshot.assets, ...additions.map((item) => item.metadata)],
       candidate: null,
       creationTask: null,
-      findings: [],
+      findings: mergeIconFindings(workspace.snapshot.findings, skipped),
     });
     await this.saveAndPublish(window, {
       snapshot: next,
@@ -918,6 +1009,7 @@ export class PackIconCollectionWorkspaceService {
         metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
         stored: PackIconStoredAssetV2;
       }> = [];
+      const skipped: PackIconCollectionWorkspaceSnapshotV2["findings"] = [];
       const seenStableIds = new Set<string>();
       const recordedAt = new Date().toISOString();
 
@@ -933,11 +1025,22 @@ export class PackIconCollectionWorkspaceService {
         }
         seenStableIds.add(item.stableId);
         const original = new Uint8Array(item.bytes);
+        try {
+          this.assertSafeIcon(original, item.mime, item.name, item.sourceUrl ?? item.pageUrl, item.stableId);
+        } catch (error) {
+          if (!(error instanceof UnsafeSvgContentError)) throw error;
+          skipped.push(skippedUnsafeSvgFinding(
+            item.name,
+            item.sourceUrl ?? item.pageUrl,
+            error,
+            item.stableId,
+          ));
+          continue;
+        }
         incomingBytes += original.byteLength;
         if (existingBytes + incomingBytes > packLimitsIconCollectionV2.aggregateBytes) {
           throw new Error("The acquired icons exceed the collection byte limit.");
         }
-        this.assertSafeIcon(original, item.mime, item.name);
         const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
           ? renderSafeSvg(Buffer.from(original))
           : original));
@@ -991,7 +1094,6 @@ export class PackIconCollectionWorkspaceService {
           stored: { assetId, original, license: null },
         });
       }
-
       const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
         ...workspace.snapshot,
         revision: workspace.snapshot.revision + 1,
@@ -1008,7 +1110,7 @@ export class PackIconCollectionWorkspaceService {
         candidate: null,
         creationTask: workspace.snapshot.creationTask,
         intakeProgress: null,
-        findings: [],
+        findings: mergeIconFindings(workspace.snapshot.findings, skipped),
       });
       await this.saveAndPublish(window, {
         snapshot: next,
@@ -1078,12 +1180,29 @@ export class PackIconCollectionWorkspaceService {
         mime: PackBrowserIconAssetV1["mime"];
         bytes: Uint8Array;
       }>;
+      skipped?: ReadonlyArray<{ name: string; source: string; reason: string }>;
     },
     signal?: AbortSignal,
   ): Promise<{ snapshot: PackIconCollectionWorkspaceSnapshotV2; addedCount: number }> {
     const workspace = this.requireWorkspace(window, request.binding);
     if (!request.items.length) {
-      throw new Error("Select at least one icon before importing.");
+      if (!request.skipped?.length) {
+        return { snapshot: workspace.snapshot, addedCount: 0 };
+      }
+      const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...workspace.snapshot,
+        revision: workspace.snapshot.revision + 1,
+        findings: mergeIconFindings(
+          workspace.snapshot.findings,
+          request.skipped.map((item) => ({
+            assetId: null,
+            severity: "warning" as const,
+            message: `Skipped unsafe SVG "${item.name}" from "${item.source}": ${item.reason}`,
+          })),
+        ),
+      });
+      await this.saveAndPublish(window, { ...workspace, snapshot: next });
+      return { snapshot: next, addedCount: 0 };
     }
     if (workspace.snapshot.assets.length + request.items.length > maxWorkspaceAssetCount) {
       throw new Error(`Adding ${request.items.length} icons exceeds the ${maxWorkspaceAssetCount}-icon collection limit.`);
@@ -1104,15 +1223,22 @@ export class PackIconCollectionWorkspaceService {
       metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
       stored: PackIconStoredAssetV2;
     }> = [];
+    const skipped: PackIconCollectionWorkspaceSnapshotV2["findings"] = [];
 
     for (const item of request.items) {
       if (signal?.aborted) throw new Error("Icon import was stopped.");
       const original = new Uint8Array(item.bytes);
+      try {
+        this.assertSafeIcon(original, item.mime, item.name, item.sourceUrl ?? request.pageUrl);
+      } catch (error) {
+        if (!(error instanceof UnsafeSvgContentError)) throw error;
+        skipped.push(skippedUnsafeSvgFinding(item.name, item.sourceUrl ?? request.pageUrl, error));
+        continue;
+      }
       incomingBytes += original.byteLength;
       if (existingBytes + incomingBytes > packLimitsIconCollectionV2.aggregateBytes) {
         throw new Error("The selected icons exceed the 256 MiB collection byte limit.");
       }
-      this.assertSafeIcon(original, item.mime, item.name);
       const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
         ? renderSafeSvg(Buffer.from(original))
         : original));
@@ -1163,7 +1289,6 @@ export class PackIconCollectionWorkspaceService {
         stored: { assetId, original, license: null },
       });
     }
-
     this.assertCurrent(window, workspace, request.binding);
     const hasReference = workspace.snapshot.references.some(
       (reference) => reference.url === source.locator.value,
@@ -1186,7 +1311,17 @@ export class PackIconCollectionWorkspaceService {
       candidate: null,
       creationTask: workspace.snapshot.creationTask,
       intakeProgress: null,
-      findings: [],
+      findings: mergeIconFindings(
+        workspace.snapshot.findings,
+        [
+          ...skipped,
+          ...(request.skipped ?? []).map((item) => ({
+            assetId: null,
+            severity: "warning" as const,
+            message: `Skipped unsafe SVG "${item.name}" from "${item.source}": ${item.reason}`,
+          })),
+        ],
+      ),
     });
     await this.saveAndPublish(window, {
       snapshot: next,
@@ -1200,13 +1335,23 @@ export class PackIconCollectionWorkspaceService {
     original: Uint8Array,
     mime: PackBrowserIconAssetV1["mime"],
     name: string,
+    source = "unknown source",
+    id?: string,
   ): void {
     if (!original.byteLength || original.byteLength > maxIconFileBytes) {
       throw new Error(`The icon "${name}" is larger than 32 MiB or empty.`);
     }
     if (mime === "image/svg+xml") {
-      safeSvgRenderer(Buffer.from(original));
-      transformSafeSvgIds(Buffer.from(original), iconIdPrefix(`probe-${name}`));
+      try {
+        safeSvgRenderer(Buffer.from(original));
+        transformSafeSvgIds(Buffer.from(original), iconIdPrefix(`probe-${name}`));
+      } catch (error) {
+        if (!(error instanceof UnsafeSvgContentError)) throw error;
+        const identity = id ? `${name} (${id})` : name;
+        throw new UnsafeSvgContentError(
+          `The icon "${identity}" from "${source}" has active or external SVG content and cannot be imported safely: ${error.message}`,
+        );
+      }
       return;
     }
     const raster = rasterDimensions(Buffer.from(original));
@@ -1549,11 +1694,11 @@ export class PackIconCollectionWorkspaceService {
             ? "Review the icon names and passing checks before library acceptance."
             : "Resolve the failed icon checks, then build the draft preview again.",
         }).creationTask,
-        findings: manifest.blockedReasons.map((message) => ({
+        findings: mergeIconFindings(workspace.snapshot.findings, manifest.blockedReasons.map((message) => ({
           assetId: null,
           severity: "error" as const,
           message,
-        })),
+        }))),
       });
       const nextWorkspace: OpenIconWorkspace = { snapshot: next, assets: workspace.assets, draftPackage };
       await this.options.store.save(nextWorkspace);

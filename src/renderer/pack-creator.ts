@@ -3712,6 +3712,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       message.setAttribute("role", state === "Failed" || noticeIsError ? "alert" : "status");
       host.append(message);
     }
+    const skippedFindings = snapshot.findings.filter(
+      (finding) => finding.message.startsWith("Skipped unsafe SVG "),
+    );
+    if (skippedFindings.length) {
+      const skippedSection = node("section", undefined, "pack-sheet-skipped-icons");
+      skippedSection.setAttribute("aria-label", "Skipped unsafe SVG icons");
+      skippedSection.append(node("h2", `Skipped icons (${skippedFindings.length})`));
+      const list = node("ul");
+      for (const finding of skippedFindings) list.append(node("li", finding.message));
+      skippedSection.append(list);
+      host.append(skippedSection);
+    }
     if (state !== "Ready" && activeAssets.length === 0) return;
 
     const filterBar = node("div", undefined, "pack-sheet-filter-bar");
@@ -5420,6 +5432,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const checks = node("ul", undefined, "pack-icon-checks");
       for (const check of manifest.validation) {
         checks.append(node("li", `${check.check}: ${check.status}`));
+      }
+      const safety = iconPack.files.find((file) => file.path === "checks/asset-safety.json");
+      if (safety) {
+        const skipped = (JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{
+          result?: string;
+          reason?: string;
+        }>).filter((entry) => entry.result === "skipped" && entry.reason);
+        if (skipped.length) {
+          checks.append(node("li", `Skipped unsafe SVG icons: ${skipped.length}`));
+          for (const entry of skipped) checks.append(node("li", entry.reason!));
+        }
       }
       section.append(checks);
     }
