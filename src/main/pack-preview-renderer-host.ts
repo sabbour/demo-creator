@@ -284,6 +284,77 @@ interface PackPreviewWebContentsViewPort {
   once(event: "closed", listener: () => void): void;
 }
 
+/** Reads regions, placements, and form items with their boxes from the rendered preview. */
+const previewStructureScript = `(() => {
+  const visible = (element) => {
+    const style = getComputedStyle(element);
+    const box = element.getBoundingClientRect();
+    return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
+  };
+  const regionElements = Array.from(document.querySelectorAll("[data-region-role]"))
+    .filter(visible).slice(0, 24);
+  const regionIds = new Map(regionElements.map((element, index) =>
+    [element, element.id || "region-" + (index + 1)]));
+  const parentRegion = (element) => {
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const id = regionIds.get(parent);
+      if (id) return id;
+    }
+    return null;
+  };
+  const boxOf = (element) => {
+    const box = element.getBoundingClientRect();
+    return { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) };
+  };
+  const regions = regionElements.map((element, index) => {
+    const style = getComputedStyle(element);
+    return {
+      regionId: element.id || "region-" + (index + 1),
+      parentRegionId: parentRegion(element),
+      role: element.getAttribute("data-region-role") || element.localName,
+      bounds: boxOf(element),
+      spacing: { gap: style.gap, padding: style.padding },
+    };
+  });
+  const owner = (element) => {
+    for (let current = element; current; current = current.parentElement) {
+      const id = regionIds.get(current);
+      if (id) return id;
+    }
+    return null;
+  };
+  const placementElements = Array.from(document.querySelectorAll(
+    "[data-component-id], [data-demo-target], button, input, select, textarea, [contenteditable]",
+  )).filter(visible).slice(0, 96);
+  const placements = placementElements.map((element, index) => ({
+    placementId: element.getAttribute("data-placement-id") || "placement-" + (index + 1),
+    componentId: element.getAttribute("data-component-id") ||
+      element.getAttribute("data-demo-target") || element.localName,
+    regionId: owner(element),
+    order: index,
+    bounds: boxOf(element),
+  }));
+  const form = {
+    groups: Array.from(document.querySelectorAll("fieldset, [data-form-group]"))
+      .filter(visible).slice(0, 24).map((element, index) => ({
+        groupId: element.id || "group-" + (index + 1),
+        fieldPlacementIds: placements.filter((placement, placementIndex) => element.contains(
+          placementElements[placementIndex],
+        )).map((placement) => placement.placementId),
+      })),
+    actions: placements.filter((placement) => placement.componentId === "button" ||
+      String(placement.componentId).startsWith("button-"))
+      .map((placement, index) => ({ placementId: placement.placementId, role: index === 0 ? "primary" : "secondary", order: index })),
+    steps: Array.from(document.querySelectorAll("[data-wizard-step], [aria-current='step']"))
+      .filter(visible).slice(0, 24).map((element, index) => ({
+        stepId: element.id || "step-" + (index + 1),
+        groupIds: [],
+        navigationActionPlacementIds: [],
+      })),
+  };
+  return { regions, placements, form };
+})()`;
+
 export interface PackPreviewWindowOptionsV1 {
   webPreferences: {
     session: PackPreviewSessionPort;
@@ -399,8 +470,17 @@ export class PackPreviewRendererHost {
    */
   async captureAtViewport(
     bindingValue: PackPreviewBindingV1,
-    target: { cssWidth: number; cssHeight: number; crop: "root" | "viewport"; pixelRatio?: number },
-  ): Promise<{ png: Uint8Array; pixelRatio: number }> {
+    target: {
+      cssWidth: number;
+      cssHeight: number;
+      crop: "root" | "viewport";
+      pixelRatio?: number;
+      /** Sizes the component root to the whole viewport, for a capture of one element. */
+      frame?: boolean;
+      /** Also reads the page structure at this viewport. */
+      structure?: boolean;
+    },
+  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown> }> {
     const binding = packPreviewBindingSchemaV1.parse(bindingValue);
     const active = this.active;
     if (!active || !this.isCurrent(active) || !active.ready ||
@@ -419,6 +499,7 @@ export class PackPreviewRendererHost {
     const width = Math.max(1, Math.round(cssWidth * zoom));
     const height = Math.max(1, Math.round(cssHeight * zoom));
     const previousZoom = contents.getZoomFactor?.() ?? 1;
+    let framed: Promise<boolean> | null = null;
     try {
       active.view.setBounds({ x: active.layout.bounds.x, y: active.layout.bounds.y, width, height });
       contents.setZoomFactor?.(zoom);
@@ -426,6 +507,30 @@ export class PackPreviewRendererHost {
       const run = contents.mainFrame.executeJavaScript;
       if (!run) throw new PackPreviewRendererHostError("The Pack preview capture capability is unavailable.");
       const execute = (code: string) => run.call(contents.mainFrame, code);
+      if (target.frame) {
+        // The source is one element, so the component fills a frame of the element's CSS size.
+        framed = execute(`(() => {
+          const root = document.querySelector("#pack-preview-root");
+          const element = root?.firstElementChild;
+          if (!root || !element) return false;
+          const saved = [document.body, root, element].map((node) => node.getAttribute("style"));
+          window.__packCompareFrame = saved;
+          document.body.style.setProperty("margin", "0", "important");
+          document.body.style.setProperty("overflow", "hidden", "important");
+          for (const [name, value] of [["position", "fixed"], ["left", "0"], ["top", "0"], ["margin", "0"],
+            ["width", "100vw"], ["height", "100vh"], ["overflow", "hidden"]]) {
+            root.style.setProperty(name, value, "important");
+          }
+          for (const [name, value] of [["box-sizing", "border-box"], ["margin", "0"],
+            ["width", "100%"], ["height", "100%"]]) {
+            element.style.setProperty(name, value, "important");
+          }
+          return true;
+        })()`).then((value) => value === true);
+        if (!await framed) {
+          throw new PackPreviewRendererHostError("The Pack preview has no rendered component to compare.");
+        }
+      }
       await execute("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null))))");
       await new Promise((resolve) => setTimeout(resolve, 150));
       const image = await contents.capturePage.call(contents);
@@ -450,8 +555,26 @@ export class PackPreviewRendererHost {
       if (!png.byteLength || png.byteLength > packLimitsV1.outputBytes) {
         throw new PackPreviewRendererHostError("The Pack preview screenshot exceeds its byte limit.");
       }
-      return { png, pixelRatio };
+      const structure = target.structure
+        ? await execute(previewStructureScript) as Record<string, unknown> | null
+        : undefined;
+      if (target.structure && (!structure || typeof structure !== "object")) {
+        throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
+      }
+      return { png, pixelRatio, ...(structure ? { structure } : {}) };
     } finally {
+      if (framed && this.active === active && !active.closed) {
+        await contents.mainFrame.executeJavaScript?.call(contents.mainFrame, `(() => {
+          const root = document.querySelector("#pack-preview-root");
+          const nodes = [document.body, root, root?.firstElementChild];
+          (window.__packCompareFrame ?? []).forEach((style, index) => {
+            const node = nodes[index];
+            if (!node) return;
+            if (style === null) node.removeAttribute("style"); else node.setAttribute("style", style);
+          });
+          delete window.__packCompareFrame;
+        })()`).catch(() => undefined);
+      }
       if (this.active === active && !active.closed) {
         contents.setZoomFactor?.(previousZoom);
         this.applyLayout(active);
@@ -467,65 +590,7 @@ export class PackPreviewRendererHost {
         JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
       throw new PackPreviewRendererHostError("The isolated Pack preview is not ready for structural capture.");
     }
-    const result = await execute.call(active.view.webContents.mainFrame, `(() => {
-      const visible = (element) => {
-        const style = getComputedStyle(element);
-        const box = element.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
-      };
-      const regionElements = Array.from(document.querySelectorAll("[data-region-role]"))
-        .filter(visible).slice(0, 24);
-      const regionIds = new Map(regionElements.map((element, index) =>
-        [element, element.id || "region-" + (index + 1)]));
-      const parentRegion = (element) => {
-        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-          const id = regionIds.get(parent);
-          if (id) return id;
-        }
-        return null;
-      };
-      const regions = regionElements.map((element, index) => ({
-          regionId: element.id || "region-" + (index + 1),
-          parentRegionId: parentRegion(element),
-          role: element.getAttribute("data-region-role") || element.localName,
-        }));
-      const owner = (element) => {
-        for (let current = element; current; current = current.parentElement) {
-          const id = regionIds.get(current);
-          if (id) return id;
-        }
-        return null;
-      };
-      const placementElements = Array.from(document.querySelectorAll(
-        "[data-component-id], [data-demo-target], button, input, select, textarea, [contenteditable]",
-      )).filter(visible).slice(0, 96);
-      const placements = placementElements.map((element, index) => ({
-        placementId: "placement-" + (index + 1),
-        componentId: element.getAttribute("data-component-id") ||
-          element.getAttribute("data-demo-target") || element.localName,
-        regionId: owner(element),
-        order: index,
-      }));
-      const form = {
-        groups: Array.from(document.querySelectorAll("fieldset, [data-form-group]"))
-          .filter(visible).slice(0, 24).map((element, index) => ({
-            groupId: element.id || "group-" + (index + 1),
-            fieldPlacementIds: placements.filter((placement) => element.contains(
-              placementElements[Number(placement.placementId.slice(10)) - 1],
-            )).map((placement) => placement.placementId),
-          })),
-        actions: placements.filter((placement) => placement.componentId === "button" ||
-          String(placement.componentId).startsWith("button-"))
-          .map((placement, index) => ({ placementId: placement.placementId, role: index === 0 ? "primary" : "secondary", order: index })),
-        steps: Array.from(document.querySelectorAll("[data-wizard-step], [aria-current='step']"))
-          .filter(visible).slice(0, 24).map((element, index) => ({
-            stepId: element.id || "step-" + (index + 1),
-            groupIds: [],
-            navigationActionPlacementIds: [],
-          })),
-      };
-      return { regions, placements, form };
-    })()`, true);
+    const result = await execute.call(active.view.webContents.mainFrame, previewStructureScript, true);
     if (!result || typeof result !== "object") {
       throw new PackPreviewRendererHostError("The isolated Pack preview returned an invalid structure.");
     }

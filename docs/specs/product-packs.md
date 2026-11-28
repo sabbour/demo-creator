@@ -553,7 +553,18 @@ needed for a preview, so the agent can compare each page as it captures it.
 After each preview build, the host compares every declared component case and
 pattern example that has matching accepted evidence and no result for the
 current build, and returns the results to the agent. That preview does not
-complete the Pack. Run the checks from PACK-51 and PACK-52
+complete the Pack. For an element capture, the preview renders the component
+in a frame of the element's CSS size at the source pixel ratio; for a page
+capture, it renders at the page's CSS viewport. The 1% pixel limit applies to
+the unmasked pixels. Each failed result gives the unmasked share, the largest
+differing areas, and, for a page pattern, each missing, misordered, or
+misplaced region and component with its expected and actual box. The agent
+makes up to two repair attempts per failed case in a turn: it fixes the code,
+builds the preview again, and compares again. The host counts a case that
+matches after a failed comparison as repaired. An agent capture can show a
+hover, focus, or open state on one element during the capture. The same safety
+rules as `browser_component_state` apply, and the host restores the page
+afterward. Run the checks from PACK-51 and PACK-52
 for every declared component state and profile and every pattern example.
 Fix the findings in one repair batch, then confirm once. A source or
 evidence change invalidates comparisons according to PACK-51.

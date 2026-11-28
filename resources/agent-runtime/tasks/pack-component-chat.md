@@ -37,6 +37,13 @@ Fidelity audit skills as one workflow.
    case, pass the component's `selector` so the image shows only that
    element; for a page pattern, omit it. Name the component's target
    surface in `surfaceId` so the capture links to the component.
+   Capture the states of each component in the same visit. For hover,
+   focus-visible, and open, pass `interaction` (`hover`, `focus`, or `open`)
+   with the element's `selector` and the matching `stateId`; the host shows
+   the state during the capture and restores the page. For disabled, error,
+   selected, loading, and empty states, capture an element on the page that
+   already shows the state. Never submit a form or change data to create a
+   state. Add each captured state to the component's `supportedStates`.
    The host masks account details and form values in each capture. A result
    with `review: "auto-masked"` counts as reviewed evidence; use its
    `evidenceId` in records and comparisons. A result with
@@ -44,13 +51,27 @@ Fidelity audit skills as one workflow.
    Tell the author once and continue with other work. Send consent still applies.
    Do not describe pixels you cannot inspect.
 4. Build reusable React components and the page patterns from the saved
-   records. After each page, run `pack_build` with `previewOnly: true`. A
+   records. The preview renders each component with these props:
+   `fixture` (the values of its first test fixture), `state` (the values of
+   the state being shown), `assets`, and `requestControl`. Read data from
+   `props.fixture` and `props.state`, and give every value a default so the
+   component renders when a value is missing. A component fills the frame
+   that the host gives it, so size its root to 100% of its container. Write each page pattern as one page
+   component. Give each region `id` set to its `regionId` and
+   `data-region-role` set to its role, and give each placed component
+   `data-component-id` set to its `componentId`. After each page, run `pack_build` with `previewOnly: true`. A
    preview build needs the coverage plan and one saved component, not full
    coverage. The host then compares every component and pattern case that
    has matching evidence at the 1% pixel limit, and the `comparisons` field
-   of the tool result lists the differences. Repair the differences that
-   the page shows, then continue to the next page. Use
-   `browser_compare_component_screenshots` or
+   of the tool result lists the differences. Each difference gives its
+   reason, size difference, the largest differing areas (`hotspots`, in
+   image pixels), and for page patterns the regions and components that are
+   missing, misordered, or misplaced, with expected and actual boxes.
+   Repair each failed case before you move on: fix the component or pattern
+   code with that information, run `pack_build` with `previewOnly: true`
+   again, and read the new result. Make at most two repair attempts per
+   case in a turn; `attemptsLeft` counts them down. Then continue to the
+   next page. Use `browser_compare_component_screenshots` or
    `browser_compare_pattern_screenshots` only to confirm one repaired case.
    Wait for each comparison result before starting the next case. A change
    to the draft clears the earlier results; the next preview build

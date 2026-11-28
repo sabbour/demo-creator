@@ -140,8 +140,11 @@ and an explicit model-use approval. Auto-masked captures stay local.
   on a canvas, text in closed shadow roots, and content that the page hides
   from the document model are not detected. The author review queue and the
   pending fallback limit this risk.
-- Masks reduce the pixels that fidelity compares. A comparison with masks
-  over more than 5% of the image reports missing evidence.
+- Masks reduce the pixels that fidelity compares. The 1% limit applies to the
+  unmasked pixels, and each result reports the unmasked share of the image. A
+  capture that masks cover completely reports missing evidence. (Changed on
+  2026-11-27: masks over more than 5% of the image no longer skip the
+  comparison.)
 
 ## Related decisions
 

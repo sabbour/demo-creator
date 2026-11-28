@@ -831,6 +831,63 @@ function previewBlockReason(snapshot: PackWorkspaceSnapshotV1): string {
   return reason ? ` ${reason}` : "";
 }
 
+/** Repair attempts that the agent makes for one failing fidelity case in one turn. */
+export const fidelityRepairAttemptsPerTurn = 2;
+
+export interface FidelityRepairNote {
+  repaired: boolean;
+  repairAttempt: number;
+  attemptsLeft: number;
+  nextStep: string;
+}
+
+export interface FidelityRepairEntry {
+  failures: number;
+  turn: string | null;
+  attemptsThisTurn: number;
+  repaired: boolean;
+}
+
+/**
+ * Adds one comparison result to a case's history. A comparison after a failed one is a repair
+ * attempt, and a match after a failure is a repair. Attempts count again in each new turn.
+ */
+export function advanceFidelityRepair(
+  previous: FidelityRepairEntry | undefined,
+  turn: string | null,
+  matched: boolean,
+): { entry: FidelityRepairEntry; note: FidelityRepairNote } {
+  const entry = previous
+    ? { ...previous }
+    : { failures: 0, turn, attemptsThisTurn: 0, repaired: false };
+  if (entry.turn !== turn) {
+    entry.turn = turn;
+    entry.attemptsThisTurn = 0;
+  }
+  const repairAttempt = entry.failures > 0 && !entry.repaired;
+  if (repairAttempt) entry.attemptsThisTurn++;
+  const repaired = matched && repairAttempt;
+  if (matched) entry.repaired = entry.repaired || repaired;
+  else {
+    entry.failures++;
+    entry.repaired = false;
+  }
+  const attemptsLeft = Math.max(0, fidelityRepairAttemptsPerTurn - entry.attemptsThisTurn);
+  return {
+    entry,
+    note: {
+      repaired,
+      repairAttempt: repairAttempt ? entry.attemptsThisTurn : 0,
+      attemptsLeft,
+      nextStep: matched
+        ? "None."
+        : attemptsLeft > 0
+          ? "Fix the code with the differences above, run pack_build with previewOnly, and compare again."
+          : "Leave this case for now and continue with the next page.",
+    },
+  };
+}
+
 /** Automatic continues of one Component Pack request, and of each batch the author approves. */
 export const componentPackAutoContinueLimit = 5;
 
@@ -1011,8 +1068,22 @@ export interface PackCreatorWorkspaceOptions {
   capturePreviewAt?(
     window: ReferenceBrowserWindow,
     binding: PackPreviewBindingV1,
-    target: { cssWidth: number; cssHeight: number; crop: "root" | "viewport" },
-  ): Promise<{ png: Uint8Array; pixelRatio: number }>;
+    target: {
+      cssWidth: number;
+      cssHeight: number;
+      crop: "root" | "viewport";
+      pixelRatio?: number;
+      frame?: boolean;
+      structure?: boolean;
+    },
+  ): Promise<{ png: Uint8Array; pixelRatio: number; structure?: Record<string, unknown> }>;
+  /** Shows a hover, focus, or open state on one element while the operation runs, then restores it. */
+  withComponentState?<T>(
+    window: ReferenceBrowserWindow,
+    selector: string,
+    state: "hover" | "focus" | "open",
+    operation: () => Promise<T>,
+  ): Promise<T>;
   /** Shows the shared Pack page at a render profile; returns a function that restores the view. */
   applyCaptureProfile?(
     window: ReferenceBrowserWindow,
@@ -1093,6 +1164,8 @@ export class PackCreatorWorkspaceService {
     stopped: boolean;
     done: Promise<void>;
   }>();
+  /** Comparison history per case, so the agent sees its repair attempts and the run counts repairs. */
+  private readonly fidelityRepairs = new WeakMap<ReferenceBrowserWindow, Map<string, FidelityRepairEntry>>();
   private readonly componentContinueApprovals = new WeakMap<ReferenceBrowserWindow, {
     choiceId: string;
     workspace: OpenPackWorkspace;
@@ -3362,6 +3435,11 @@ export class PackCreatorWorkspaceService {
             type: "string",
             description: "Optional Playwright selector of one element in the top page. The capture is cropped to it.",
           },
+          interaction: {
+            type: "string",
+            enum: ["hover", "focus", "open"],
+            description: "Optional state to show on the selector element during the capture. The page is restored afterward.",
+          },
         },
         required: ["surfaceId"],
         additionalProperties: false,
@@ -3376,7 +3454,11 @@ export class PackCreatorWorkspaceService {
             profileId: packIdSchema.optional(),
             stateId: packIdSchema.optional(),
             selector: z.string().trim().min(1).max(2000).optional(),
+            interaction: z.enum(["hover", "focus", "open"]).optional(),
           }).parse(raw);
+          if (input.interaction && !input.selector) {
+            throw new Error("Give the selector of the element that shows the interaction state.");
+          }
           const workspace = this.requireWorkspace(window);
           const snapshot = workspace.service.currentSnapshot();
           if (!snapshot.coveragePlan) {
@@ -3395,11 +3477,11 @@ export class PackCreatorWorkspaceService {
           const restoreView = this.options.applyCaptureProfile
             ? await this.options.applyCaptureProfile(window, renderProfile)
             : null;
-          let scanBefore: CaptureMaskScan | null;
-          let capture: PackBrowserCapturePreviewV1;
-          let scanAfter: CaptureMaskScan | null;
+          let scanBefore!: CaptureMaskScan | null;
+          let capture!: PackBrowserCapturePreviewV1;
+          let scanAfter!: CaptureMaskScan | null;
           let elementBox: { x: number; y: number; width: number; height: number } | null = null;
-          try {
+          const takeCapture = async () => {
             scanBefore = await this.scanCaptureMasksSafely(window);
             if (input.selector) {
               if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
@@ -3418,6 +3500,14 @@ export class PackCreatorWorkspaceService {
             ...(input.stateId ? { stateId: input.stateId } : {}),
           });
             scanAfter = await this.scanCaptureMasksSafely(window);
+          };
+          try {
+            if (input.interaction) {
+              if (!this.options.withComponentState) throw new Error("Interaction captures are not available.");
+              await this.options.withComponentState(window, input.selector!, input.interaction, takeCapture);
+            } else {
+              await takeCapture();
+            }
           } finally {
             await restoreView?.();
           }
@@ -3478,14 +3568,16 @@ export class PackCreatorWorkspaceService {
   ): Promise<{
     compared: number;
     matched: number;
-    differences: Array<Record<string, string | number | null>>;
+    repaired: number;
+    differences: Array<Record<string, unknown>>;
     withoutEvidence: number;
     failures: string[];
   }> {
     const summary = {
       compared: 0,
       matched: 0,
-      differences: [] as Array<Record<string, string | number | null>>,
+      repaired: 0,
+      differences: [] as Array<Record<string, unknown>>,
       withoutEvidence: 0,
       failures: [] as string[],
     };
@@ -3509,6 +3601,9 @@ export class PackCreatorWorkspaceService {
           ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
           reason: result.gap,
           widthDelta: result.dimensionDelta.width, heightDelta: result.dimensionDelta.height,
+          unmaskedShare: result.unmaskedShare ?? null,
+          hotspots: result.hotspots?.slice(0, 3) ?? [],
+          attemptsLeft: result.repair?.attemptsLeft ?? null,
         });
       } catch (error) {
         note(`${item.componentId} ${item.profileId} ${item.stateId}`, error);
@@ -3522,14 +3617,18 @@ export class PackCreatorWorkspaceService {
         if (result.status === "matched") summary.matched++;
         else summary.differences.push({
           ...item, status: result.status, differingPixelRatio: result.differingPixelRatio,
-          reason: result.structureDifferences.slice(0, 3)
-            .map((item) => `${item.field}: expected ${item.expected}, found ${item.actual}`).join("; ") || null,
+          reason: result.structureDifferences.slice(0, 4)
+            .map((item) => `${item.field}: expected ${item.expected}; found ${item.actual}`).join(" | ").slice(0, 900) || null,
+          unmaskedShare: result.unmaskedShare,
+          hotspots: result.hotspots.slice(0, 3),
+          attemptsLeft: result.repair.attemptsLeft,
         });
       } catch (error) {
         note(`${item.patternId} ${item.profileId} ${item.stateId}`, error);
       }
     }
-    summary.differences = summary.differences.slice(0, 20);
+    summary.differences = summary.differences.slice(0, 12);
+    summary.repaired = this.fidelityRepairCount(window);
     return summary;
   }
 
@@ -3572,6 +3671,7 @@ export class PackCreatorWorkspaceService {
         workspaceBinding(snapshot),
         { ...args, previewPng, comparison },
       );
+      // The comparison is recorded; a failed save leaves it for the next save.
       await workspace.service.saveDraft(
         workspaceBinding(updated),
         () => this.assertPackChatWorkspaceCurrent(
@@ -3579,8 +3679,16 @@ export class PackCreatorWorkspaceService {
           { kind: "component", workspace },
           workspaceBinding(updated),
         ),
-      );
-      return comparison;
+      ).catch(() => undefined);
+      return {
+        ...comparison,
+        repair: this.noteFidelityOutcome(
+          window,
+          `component ${args.componentId} ${args.profileId} ${args.stateId}`,
+          comparison.status === "matched",
+          comparison.differingPixelRatio,
+        ),
+      };
     });
   }
 
@@ -3590,7 +3698,10 @@ export class PackCreatorWorkspaceService {
   ): Promise<{
     status: "matched" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
+    unmaskedShare: number | null;
     structureDifferences: ReturnType<typeof comparePatternStructure>["differences"];
+    hotspots: NonNullable<ComponentScreenshotComparison["hotspots"]>;
+    repair: FidelityRepairNote;
   }> {
     return this.withActivePackToolWrite(window, async () => {
       const workspace = this.requireWorkspace(window);
@@ -3630,9 +3741,10 @@ export class PackCreatorWorkspaceService {
         throw new Error(`Open the matching isolated Pack preview before comparing the page pattern.${previewBlockReason(snapshot)}`);
       }
       const source = await workspace.evidenceStore.read(receipt);
-      const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, binding);
+      const aligned = await this.alignedComparisonImages(window, receipt, source.bytes, binding, true);
       const preview = aligned.preview;
-      const actualStructure = await this.options.capturePreviewStructure(window, binding);
+      // The structure is read at the source viewport, so its boxes compare with the captured layout.
+      const actualStructure = aligned.structure ?? await this.options.capturePreviewStructure(window, binding);
       const pixels = compareComponentPngs(aligned.source, preview, {
         masks: receipt.autoMask?.status === "masked" ? receipt.autoMask.masks : [],
       });
@@ -3658,35 +3770,92 @@ export class PackCreatorWorkspaceService {
           { kind: "component", workspace },
           workspaceBinding(updated),
         ),
-      );
+      ).catch(() => undefined);
       return {
         status,
         differingPixelRatio: pixels.differingPixelRatio,
+        unmaskedShare: pixels.unmaskedShare ?? null,
         structureDifferences: structure.differences,
+        hotspots: pixels.hotspots ?? [],
+        repair: this.noteFidelityOutcome(
+          window,
+          `pattern ${args.patternId} ${args.profileId} ${args.stateId} ${args.evidenceId}`,
+          status === "matched",
+          pixels.differingPixelRatio,
+        ),
       };
     });
   }
 
   /**
-   * Captures the preview at the source capture's CSS viewport and scales it to the source's
-   * pixel ratio, so both images show the same layout at the same size.
+   * Records one comparison result for a case. A comparison after a failed one is a repair
+   * attempt; the agent has two repair attempts per case in each turn before it moves on.
+   */
+  private noteFidelityOutcome(
+    window: ReferenceBrowserWindow,
+    key: string,
+    matched: boolean,
+    differingPixelRatio: number | null,
+  ): FidelityRepairNote {
+    const turn = this.activePackChatRequests.get(window)?.review.reviewId ?? null;
+    let cases = this.fidelityRepairs.get(window);
+    if (!cases) {
+      cases = new Map();
+      this.fidelityRepairs.set(window, cases);
+    }
+    const { entry, note } = advanceFidelityRepair(cases.get(key), turn, matched);
+    cases.set(key, entry);
+    this.options.recordLifecycle?.("fidelity-result", {
+      case: key,
+      matched,
+      differingPixelRatio,
+      repairAttempt: note.repairAttempt,
+      repaired: note.repaired,
+    });
+    return note;
+  }
+
+  /** Counts the cases that matched after an earlier failed comparison. */
+  private fidelityRepairCount(window: ReferenceBrowserWindow): number {
+    return [...(this.fidelityRepairs.get(window)?.values() ?? [])].filter((entry) => entry.repaired).length;
+  }
+
+  /**
+   * Captures the preview like the source: an element capture renders the component in a frame of
+   * the element's CSS size, and a page capture renders at the page's CSS viewport. Both use the
+   * source pixel ratio, so the images have the same size.
    */
   private async alignedComparisonImages(
     window: ReferenceBrowserWindow,
     receipt: PackEvidenceReceiptV1,
     sourceBytes: Uint8Array,
     binding: PackPreviewBindingV1,
-  ): Promise<{ source: Uint8Array; preview: Uint8Array }> {
+    structure = false,
+  ): Promise<{ source: Uint8Array; preview: Uint8Array; structure?: Record<string, unknown> }> {
     const geometry = receipt.captureGeometry;
     if (!geometry || !this.options.capturePreviewAt) {
       return { source: sourceBytes, preview: await this.options.capturePreview!(window, binding) };
     }
-    const shot = await this.options.capturePreviewAt(window, binding, {
-      cssWidth: geometry.cssWidth,
-      cssHeight: geometry.cssHeight,
-      crop: geometry.crop ? "root" : "viewport",
-    });
-    return alignPngPair(sourceBytes, shot.png, geometry.pixelRatio / shot.pixelRatio);
+    const shot = await this.options.capturePreviewAt(window, binding, geometry.crop
+      ? {
+          cssWidth: geometry.crop.width / geometry.pixelRatio,
+          cssHeight: geometry.crop.height / geometry.pixelRatio,
+          crop: "viewport",
+          pixelRatio: geometry.pixelRatio,
+          frame: true,
+          structure,
+        }
+      : {
+          cssWidth: geometry.cssWidth,
+          cssHeight: geometry.cssHeight,
+          crop: "viewport",
+          pixelRatio: geometry.pixelRatio,
+          structure,
+        });
+    return {
+      ...alignPngPair(sourceBytes, shot.png, geometry.pixelRatio / shot.pixelRatio),
+      ...(shot.structure ? { structure: shot.structure } : {}),
+    };
   }
 
   private async comparisonPreview(

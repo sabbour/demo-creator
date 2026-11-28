@@ -175,9 +175,12 @@ test("Pack agent switches independent native browser targets and preserves page 
     },
     switchTarget: async (id) => { active = id; },
     closeTarget: async (id) => {
+      // The app's browser-stopped listener asks the control whether it closes this tab itself.
+      closingDuringClose.push(control.isClosingTarget(id));
       if (id === active) active = browserId;
     },
   });
+  const closingDuringClose: boolean[] = [];
   await control.attachTarget({ browserId, port: 43210 }, true);
   const tools = control.packTools(owner);
   const invoke = (name: string, args: unknown) =>
@@ -212,6 +215,8 @@ test("Pack agent switches independent native browser targets and preserves page 
   });
   assert.match(JSON.stringify(closed), /Closed/u);
   assert.equal(control.state().browserId, browserId);
+  assert.deepEqual(closingDuringClose, [true], "closing an agent tab does not read as the shared browser closing");
+  assert.equal(control.isClosingTarget(secondBrowserId), false);
 });
 
 test("Pack open tab lazily creates an owner-bound browser and rejects non-http targets", async () => {

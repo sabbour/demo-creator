@@ -141,7 +141,37 @@ function sourcePlugin(
   let stopped = false;
   let sequence = 0;
   let unsubscribe = () => {};
-  const render = (snapshot) => root.render(React.createElement(Preview, { snapshot }));
+  // A render error reports its message, so the agent can repair the component.
+  class Boundary extends React.Component {
+    constructor(props) {
+      super(props);
+      this.state = { failed: false };
+    }
+    static getDerivedStateFromError() {
+      return { failed: true };
+    }
+    componentDidCatch(error) {
+      const detail = String((error && error.message) || error || "Unknown error").replace(/\\s+/g, " ").slice(0, 300);
+      bridge.emitEvent({
+        schemaVersion: 1,
+        binding,
+        kind: "closed",
+        reason: {
+          code: "preview-crash",
+          severity: "error",
+          message: "The component failed to render: " + detail,
+          componentId: ${JSON.stringify(component.componentId)},
+          path: null,
+        },
+      });
+    }
+    render() {
+      return this.state.failed ? null : this.props.children;
+    }
+  }
+  const render = (snapshot) => root.render(
+    React.createElement(Boundary, null, React.createElement(Preview, { snapshot })),
+  );
   function Preview({ snapshot }) {
     React.useEffect(() => {
       bridge.emitEvent({

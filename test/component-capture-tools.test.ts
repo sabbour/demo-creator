@@ -563,3 +563,33 @@ test("pattern structural comparison fails on region, placement, and form order",
   assert.ok(result.differences.some((item) => item.field === "component-placement"));
   assert.ok(result.differences.some((item) => item.field === "form-action"));
 });
+
+test("pattern structural comparison names missing, misplaced, and misordered items with boxes", () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const expected = {
+    regions: [
+      { regionId: "header", parentRegionId: null, role: "header", bounds: box(0, 0, 1280, 40), spacingTokenIds: ["space-s"] },
+      { regionId: "toolbar", parentRegionId: null, role: "toolbar", bounds: box(0, 40, 1280, 44) },
+      { regionId: "grid", parentRegionId: null, role: "content", bounds: box(0, 84, 1280, 600) },
+    ],
+    placements: [
+      { placementId: "top", componentId: "top-bar", regionId: "header", order: 0, bounds: box(0, 0, 1280, 40) },
+      { placementId: "commands", componentId: "command-bar", regionId: "toolbar", order: 1, bounds: box(0, 40, 1280, 44) },
+    ],
+  };
+  const actual = {
+    regions: [
+      { regionId: "header", parentRegionId: null, role: "header", bounds: box(0, 0, 1280, 40) },
+      { regionId: "region-2", parentRegionId: null, role: "content", bounds: box(0, 140, 1280, 600) },
+    ],
+    placements: [
+      { placementId: "placement-1", componentId: "top-bar", regionId: "header", order: 0, bounds: box(0, 0, 1280, 40) },
+    ],
+  };
+  const result = comparePatternStructure(expected, actual);
+  const lines = result.differences.map((item) => `${item.field}: ${item.expected} => ${item.actual}`);
+  assert.ok(lines.some((line) => /region toolbar \(toolbar\) at 0,40 1280x44 => missing: render an element with id="toolbar"/u.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /region grid \(content\) at 0,84 1280x600 => region region-2 \(content\) at 0,140 1280x600 \(misplaced\)/u.test(line)), lines.join("\n"));
+  assert.ok(lines.some((line) => /command-bar in region toolbar .* => missing: .*data-component-id="command-bar"/u.test(line)), lines.join("\n"));
+  assert.ok(!lines.some((line) => line.includes("top-bar in region header")), "a generated placement ID matches by component");
+});

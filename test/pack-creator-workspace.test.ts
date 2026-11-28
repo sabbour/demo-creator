@@ -75,7 +75,8 @@ function createHarness(
   getSharedBrowserId?: PackCreatorWorkspaceOptions["getSharedBrowserId"],
   packApproval?: Partial<Pick<
     PackCreatorWorkspaceOptions,
-    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder" | "applyCaptureProfile"
+    "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "builder" | "applyCaptureProfile" |
+    "withComponentState" | "captureElementBox"
   >>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
@@ -4720,6 +4721,18 @@ test("component evidence tool keeps Pack Chat current and records pending captur
         viewEvents.push(`show ${profile.profileId} ${profile.uiScale}`);
         return async () => { viewEvents.push("restore"); };
       },
+      withComponentState: async (_window, selector, state, operation) => {
+        viewEvents.push(`state ${state} ${selector}`);
+        try {
+          return await operation();
+        } finally {
+          viewEvents.push("state end");
+        }
+      },
+      captureElementBox: async () => {
+        viewEvents.push("box");
+        throw new Error("Box unavailable.");
+      },
     },
   );
   const brief = makeBrief();
@@ -4821,6 +4834,14 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.equal(evidence.receipt.autoMask?.status, "pending");
   assert.deepEqual(viewEvents, [`show ${captureInput.profileId} 100`, "capture", "restore"],
     "the capture shows the requested profile and then restores the earlier view");
+  const withoutSelector = await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover" },
+    { ...captureCall, toolCallId: "capture-state-without-selector" });
+  assert.match(JSON.stringify(withoutSelector), /Give the selector of the element/u);
+  viewEvents.length = 0;
+  await tool.handler!({ ...captureInput, stateId: "hover", interaction: "hover", selector: "#overview" },
+    { ...captureCall, toolCallId: "capture-state" });
+  assert.deepEqual(viewEvents, [`show ${captureInput.profileId} 100`, "state hover #overview", "box", "state end", "restore"],
+    "the state is shown during the capture and removed before the view is restored");
   assert.match(JSON.parse(capturedRaw as string).reviewNote, /Saved for author review: Synthetic fixture/u);
   assert.equal(evidence.receipt.provenance?.captureContext?.stateId, "default");
   assert.equal(evidence.receipt.rights, undefined);

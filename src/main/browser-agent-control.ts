@@ -37,6 +37,7 @@ import {
 import type { BrowserAgentTarget } from "./browser-session.js";
 import {
   componentCaptureToolDefinitions,
+  captureComponentState,
   componentCaptureToolNames,
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
@@ -493,6 +494,7 @@ export class BrowserAgentControl {
   private readonly agentOpenedTabs = new Set<Page>();
   private activeTabId: string | null = null;
   private nextTabNumber = 1;
+  private readonly closingTargets = new Set<string>();
   private readonly logicalTabs = new Map<string, {
     address: string;
     agentOpened: boolean;
@@ -4446,7 +4448,7 @@ export class BrowserAgentControl {
             await page?.close();
           } else {
             if (!this.options.closeTarget) throw new Error("The workspace browser cannot close tabs.");
-            await this.options.closeTarget(selected.browserId, expectedOwner);
+            await this.closeOwnTarget(selected.browserId, expectedOwner);
             assertOwner();
             const connection = this.connections.get(selected.browserId);
             this.connections.delete(selected.browserId);
@@ -5541,6 +5543,42 @@ export class BrowserAgentControl {
     return box;
   }
 
+  /**
+   * Shows a hover, focus, or open state on one element of the shared Pack tab and keeps it while
+   * the operation runs. The same safety rules as browser_component_state apply, and the page is
+   * restored afterward.
+   */
+  async withComponentState<T>(
+    selector: string,
+    state: "hover" | "focus" | "open",
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const { page } = this.currentPage(this.generation, this.browserId);
+    let result: { value: T } | null = null;
+    await captureComponentState(page, requireText(selector, "selector"), state, undefined, {}, async () => {
+      result = { value: await operation() };
+    });
+    if (!result) throw new Error("The component state could not be shown.");
+    return (result as { value: T }).value;
+  }
+
+  /** True while this control closes one of its own tabs, which does not end browser sharing. */
+  isClosingTarget(browserId: string): boolean {
+    return this.closingTargets.has(browserId);
+  }
+
+  private async closeOwnTarget(browserId: string, expectedOwner: BrowserOwnerToken): Promise<void> {
+    this.closingTargets.add(browserId);
+    try {
+      await this.options.closeTarget!(browserId, expectedOwner);
+    } finally {
+      this.closingTargets.delete(browserId);
+    }
+  }
+
   /** Reads mask regions from the active shared Pack tab for automatic capture masking. */
   async scanCaptureMasks(): Promise<CaptureMaskScan> {
     const owner = this.options.getOwnerToken?.() ?? null;
@@ -6014,7 +6052,7 @@ export class BrowserAgentControl {
     if (activeTab?.agentOpened && this.logicalTabs.size > 1 &&
         expectedOwner && this.options.closeTarget && this.browserId) {
       const closingTabId = this.activeTabId!;
-      await this.options.closeTarget(activeTab.browserId, expectedOwner).catch(() => undefined);
+      await this.closeOwnTarget(activeTab.browserId, expectedOwner).catch(() => undefined);
       const connection = this.connections.get(activeTab.browserId);
       this.connections.delete(activeTab.browserId);
       if (connection) await this.closeConnection(connection);

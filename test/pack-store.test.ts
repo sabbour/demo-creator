@@ -1157,3 +1157,19 @@ test("failed replacement keeps the last saved Pack candidate available after rel
   assert.equal(recovered?.snapshot.candidate?.contentHash, previousHash);
   assert.match(Buffer.from(recovered!.draftPackage!.files.find((file) => file.path === "src/Overview.tsx")!.bytes).toString("utf8"), /Version one/);
 });
+
+test("fidelity repair history counts attempts per turn and a match after a failure as a repair", async () => {
+  const { advanceFidelityRepair } = await import("../src/main/pack-creator-workspace.js");
+  let step = advanceFidelityRepair(undefined, "turn-1", false);
+  assert.deepEqual([step.note.repairAttempt, step.note.attemptsLeft, step.note.repaired], [0, 2, false]);
+  step = advanceFidelityRepair(step.entry, "turn-1", false);
+  assert.deepEqual([step.note.repairAttempt, step.note.attemptsLeft], [1, 1]);
+  step = advanceFidelityRepair(step.entry, "turn-1", false);
+  assert.equal(step.note.attemptsLeft, 0);
+  assert.match(step.note.nextStep, /continue with the next page/u);
+  step = advanceFidelityRepair(step.entry, "turn-2", true);
+  assert.deepEqual([step.note.repairAttempt, step.note.repaired], [1, true], "a new turn allows new attempts");
+  step = advanceFidelityRepair(step.entry, "turn-2", true);
+  assert.equal(step.note.repaired, false, "a repeated match is not a second repair");
+  assert.equal(step.entry.repaired, true);
+});

@@ -44,7 +44,6 @@ export const componentCaptureLimits = Object.freeze({
   pngBytes: 8 * 1024 * 1024,
   differingPixelRatio: 0.01,
   channelDifference: 8,
-  maskRatio: 0.05,
   positionToleranceCssPixels: 1,
 });
 
@@ -76,9 +75,15 @@ export interface ComponentScreenshotComparison {
   differingPixelRatio: number | null;
   maskedPixels: number;
   maskedPixelRatio: number | null;
+  /** The share of the image that the comparison used after masks. */
+  unmaskedShare?: number;
   dimensionDelta: { width: number | null; height: number | null };
   gap: string | null;
   overlayPng: Uint8Array | null;
+  /** The largest areas that differ, in image pixels, when the comparison fails. */
+  hotspots?: Array<{ x: number; y: number; width: number; height: number; differingPixels: number }>;
+  /** The repair state of this case, when the host tracks repairs. */
+  repair?: { repaired: boolean; repairAttempt: number; attemptsLeft: number; nextStep: string };
 }
 
 export interface PatternStructureComparison {
@@ -90,47 +95,148 @@ export interface PatternStructureComparison {
   }>;
 }
 
+type StructureBox = { x: number; y: number; width: number; height: number };
+type StructureRecord = Record<string, unknown>;
+
+const structureBox = (value: unknown): StructureBox | null => {
+  const box = value as Partial<StructureBox> | null | undefined;
+  return box && [box.x, box.y, box.width, box.height].every((item) => typeof item === "number" && Number.isFinite(item))
+    ? box as StructureBox : null;
+};
+const describeBox = (box: StructureBox | null) => box
+  ? `${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.width)}x${Math.round(box.height)}`
+  : "no box";
+/** Boxes match when each edge is within 8 CSS pixels or 5% of the expected size. */
+const boxesMatch = (expected: StructureBox | null, actual: StructureBox | null) => {
+  if (!expected || !actual) return true;
+  const near = (a: number, b: number, size: number) => Math.abs(a - b) <= Math.max(8, size * 0.05);
+  return near(expected.x, actual.x, expected.width) && near(expected.y, actual.y, expected.height) &&
+    near(expected.width, actual.width, expected.width) && near(expected.height, actual.height, expected.height);
+};
+const list = (value: unknown): StructureRecord[] =>
+  Array.isArray(value) ? value.filter((item): item is StructureRecord => !!item && typeof item === "object") : [];
+const text = (value: unknown) => value === null || value === undefined ? "" : String(value);
+
+/**
+ * Compares a captured page pattern with the structure of its isolated preview. Each difference
+ * names one region, placement, or form item with its expected and actual position, so the agent
+ * can repair the code without guessing.
+ */
 export function comparePatternStructure(
   expected: Record<string, unknown>,
   actual: Record<string, unknown>,
 ): PatternStructureComparison {
   const differences: PatternStructureComparison["differences"] = [];
-  const expectedRegions = Array.isArray(expected.regions) ? expected.regions : [];
-  const actualRegions = Array.isArray(actual.regions) ? actual.regions : [];
-  const sequence = (values: unknown[], keys: string[]) => values.map((value) => {
-    const item = value as Record<string, unknown>;
-    return keys.map((key) => String(item[key] ?? "")).join(":");
-  }).join("|");
-  const regionExpected = sequence(expectedRegions, ["regionId", "parentRegionId", "role"]);
-  const regionActual = sequence(actualRegions, ["regionId", "parentRegionId", "role"]);
-  if (regionExpected !== regionActual) {
-    differences.push({ field: "region-order", expected: regionExpected, actual: regionActual });
+  const add = (field: PatternStructureComparison["differences"][number]["field"], want: string, got: string) => {
+    if (differences.length < 20) differences.push({ field, expected: want.slice(0, 4096), actual: got.slice(0, 4096) });
+  };
+
+  const expectedRegions = list(expected.regions);
+  const actualRegions = list(actual.regions);
+  const usedRegions = new Set<StructureRecord>();
+  const regionMatches = expectedRegions.map((region) => {
+    const match = actualRegions.find((item) => !usedRegions.has(item) && text(item.regionId) === text(region.regionId)) ??
+      actualRegions.find((item) => !usedRegions.has(item) && text(item.role) === text(region.role));
+    if (match) usedRegions.add(match);
+    return { region, match };
+  });
+  // Actual region IDs by expected region ID, so placements in a renamed region still match.
+  const regionAlias = new Map(regionMatches.flatMap(({ region, match }) =>
+    match ? [[text(match.regionId), text(region.regionId)] as const] : []));
+  let lastIndex = -1;
+  for (const { region, match } of regionMatches) {
+    const id = text(region.regionId);
+    const role = text(region.role);
+    const tokens = Array.isArray(region.spacingTokenIds)
+      ? (region.spacingTokenIds as unknown[]).map(String).join(", ") : "";
+    const want = `region ${id} (${role}) at ${describeBox(structureBox(region.bounds))}` +
+      (tokens ? ` with spacing ${tokens}` : "");
+    if (!match) {
+      add("region-order", want, `missing: render an element with id="${id}" and data-region-role="${role}"`);
+      continue;
+    }
+    const index = actualRegions.indexOf(match);
+    const actualParent = text(match.parentRegionId);
+    const parent = regionAlias.get(actualParent) ?? actualParent;
+    const spacing = match.spacing as { gap?: unknown; padding?: unknown } | undefined;
+    const got = `region ${text(match.regionId)} (${text(match.role)}) at ${describeBox(structureBox(match.bounds))}` +
+      (spacing ? `, gap ${text(spacing.gap) || "0"}, padding ${text(spacing.padding) || "0"}` : "");
+    if (parent !== text(region.parentRegionId)) {
+      add("region-order", `${want} inside ${text(region.parentRegionId) || "the page"}`, `${got} inside ${parent || "the page"}`);
+    } else if (index < lastIndex) {
+      add("region-order", `${want} after the previous region`, `${got} is before it (misordered)`);
+    } else if (!boxesMatch(structureBox(region.bounds), structureBox(match.bounds))) {
+      add("region-order", want, `${got} (misplaced)`);
+    }
+    lastIndex = Math.max(lastIndex, index);
   }
-  const expectedPlacements = Array.isArray(expected.placements) ? expected.placements : [];
-  const actualPlacements = Array.isArray(actual.placements) ? actual.placements : [];
-  const placementExpected = sequence(expectedPlacements, ["placementId", "componentId", "regionId", "order"]);
-  const placementActual = sequence(actualPlacements, ["placementId", "componentId", "regionId", "order"]);
-  if (placementExpected !== placementActual) {
-    differences.push({ field: "component-placement", expected: placementExpected, actual: placementActual });
+  for (const extra of actualRegions.filter((item) => !usedRegions.has(item)).slice(0, 5)) {
+    add("region-order", "no region", `extra region ${text(extra.regionId)} (${text(extra.role)})`);
   }
+
+  const expectedPlacements = list(expected.placements);
+  const actualPlacements = list(actual.placements);
+  const usedPlacements = new Set<StructureRecord>();
+  const actualRegionOf = (item: StructureRecord) => regionAlias.get(text(item.regionId)) ?? text(item.regionId);
+  const placementComponent = new Map<string, string>();
+  for (const placement of expectedPlacements) {
+    const componentId = text(placement.componentId);
+    const regionId = text(placement.regionId);
+    const match = actualPlacements.find((item) => !usedPlacements.has(item) &&
+        text(item.placementId) === text(placement.placementId)) ??
+      actualPlacements.find((item) => !usedPlacements.has(item) && text(item.componentId) === componentId &&
+        actualRegionOf(item) === regionId) ??
+      actualPlacements.find((item) => !usedPlacements.has(item) && text(item.componentId) === componentId);
+    const want = `${componentId} in region ${regionId} at order ${text(placement.order)}, ` +
+      `box ${describeBox(structureBox(placement.bounds))}`;
+    if (!match) {
+      add("component-placement", want,
+        `missing: render it inside region ${regionId} with data-component-id="${componentId}"`);
+      continue;
+    }
+    usedPlacements.add(match);
+    placementComponent.set(text(placement.placementId), componentId);
+    const got = `${text(match.componentId)} in region ${actualRegionOf(match) || "none"}, ` +
+      `box ${describeBox(structureBox(match.bounds))}`;
+    if (actualRegionOf(match) !== regionId) {
+      add("component-placement", want, `${got} (wrong region)`);
+    } else if (!boxesMatch(structureBox(placement.bounds), structureBox(match.bounds))) {
+      add("component-placement", want, `${got} (misplaced)`);
+    }
+  }
+  const sameRegionOrder = (items: StructureRecord[], key: (item: StructureRecord) => string) =>
+    items.map((item) => `${key(item)}:${text(item.componentId)}`);
+  const expectedOrder = sameRegionOrder(
+    [...expectedPlacements].sort((a, b) => Number(a.order) - Number(b.order)), (item) => text(item.regionId));
+  const actualOrder = sameRegionOrder(
+    actualPlacements.filter((item) => usedPlacements.has(item)), actualRegionOf);
+  const expectedMatched = expectedOrder.filter((item) => actualOrder.includes(item));
+  if (expectedMatched.join("|") !== actualOrder.filter((item) => expectedMatched.includes(item)).join("|")) {
+    add("component-placement", `order ${expectedMatched.join(", ")}`, `order ${actualOrder.join(", ")} (misordered)`);
+  }
+
+  // Form items name placements; compare the components that they hold, not the generated IDs.
+  const actualComponent = new Map(actualPlacements.map((item) => [text(item.placementId), text(item.componentId)]));
+  const components = (ids: unknown, names: Map<string, string>) =>
+    (Array.isArray(ids) ? ids : [ids]).map((id) => names.get(text(id)) ?? text(id)).join("+");
   const forms = [
-    ["groups", "form-group"],
-    ["actions", "form-action"],
-    ["steps", "wizard-step"],
+    ["groups", "form-group", (item: StructureRecord, names: Map<string, string>) =>
+      `${text(item.groupId)}[${components(item.fieldPlacementIds, names)}]`],
+    ["actions", "form-action", (item: StructureRecord, names: Map<string, string>) =>
+      `${components(item.placementId, names)}:${text(item.role)}`],
+    ["steps", "wizard-step", (item: StructureRecord) => text(item.stepId)],
   ] as const;
-  for (const [key, field] of forms) {
-    const expectedForm = (expected.form ?? {}) as Record<string, unknown>;
-    const actualForm = (actual.form ?? {}) as Record<string, unknown>;
-    const expectedItems = Array.isArray(expectedForm[key]) ? expectedForm[key] : [];
-    const actualItems = Array.isArray(actualForm[key]) ? actualForm[key] : [];
-    const expectedSequence = sequence(expectedItems, key === "groups"
-      ? ["groupId", "fieldPlacementIds"] : key === "actions"
-        ? ["placementId", "role", "order"] : ["stepId", "groupIds", "navigationActionPlacementIds"]);
-    const actualSequence = sequence(actualItems, key === "groups"
-      ? ["groupId", "fieldPlacementIds"] : key === "actions"
-        ? ["placementId", "role", "order"] : ["stepId", "groupIds", "navigationActionPlacementIds"]);
-    if (expectedSequence !== actualSequence) {
-      differences.push({ field, expected: expectedSequence, actual: actualSequence });
+  for (const [key, field, describe] of forms) {
+    const expectedForm = (expected.form ?? {}) as StructureRecord;
+    const actualForm = (actual.form ?? {}) as StructureRecord;
+    const want = list(expectedForm[key]).map((item) => describe(item, placementComponent));
+    const got = list(actualForm[key]).map((item) => describe(item, actualComponent));
+    if (want.join("|") !== got.join("|")) {
+      const missing = want.filter((item) => !got.includes(item));
+      const extra = got.filter((item) => !want.includes(item));
+      add(field, want.join(", ") || "none",
+        `${got.join(", ") || "none"}${missing.length ? `; missing ${missing.join(", ")}` : ""}` +
+        `${extra.length ? `; extra ${extra.join(", ")}` : ""}${!missing.length && !extra.length ? " (misordered)" : ""}`);
     }
   }
   return { status: differences.length ? "differences-found" : "matched", differences };
@@ -1253,6 +1359,8 @@ export async function captureComponentState(
   state: "hover" | "focus" | "open",
   actionSelector?: string,
   frameOptions: CaptureFrameOptions = {},
+  /** Runs while the state is shown, before the page is restored. */
+  whileApplied?: () => Promise<void>,
 ): Promise<string> {
   if (!["hover", "focus", "open"].includes(state)) throw new Error("The component state is not supported.");
   const scope = await resolveCaptureScope(page, selector, frameOptions);
@@ -1324,6 +1432,7 @@ export async function captureComponentState(
       throw new Error("The host cannot establish that this open action is safe. Open the state by hand, then capture again.");
     }
     if (inspection.alreadyOpen) {
+      await whileApplied?.();
       return boundedResult(
         redactToolJsonValue({ selector, state, before: JSON.parse(before), after: JSON.parse(before), source: "existing-open-state" }),
         componentCaptureLimits.stylesChars,
@@ -1375,6 +1484,7 @@ export async function captureComponentState(
         }
       }
     }
+    await whileApplied?.();
     const after = await snapshotInScope(scope, selector);
     const focusVisible = state === "focus"
       ? await action.evaluate((element) => element.matches(":focus-visible"))
@@ -1631,21 +1741,12 @@ export function compareComponentPngs(
   const mask = makeMask(source.width, source.height, options.masks ?? []);
   const maskedPixels = mask.reduce((count, value) => count + (value ? 1 : 0), 0);
   const maskRatio = source.width * source.height ? maskedPixels / (source.width * source.height) : 1;
-  if (maskRatio > componentCaptureLimits.maskRatio) {
-    return {
-      status: "evidence-missing",
-      threshold, channelDifference,
-      width: source.width, height: source.height,
-      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
-      maskedPixels, maskedPixelRatio: maskRatio,
-      dimensionDelta: { width: 0, height: 0 },
-      gap: "Reviewed masks cover more than 5% of the source component.",
-      overlayPng: null,
-    };
-  }
+  // Masked pixels are left out; the 1% limit applies to the unmasked pixels only.
   const overlay = new Uint8Array(preview.rgba);
   let differingPixels = 0;
   let comparedPixels = 0;
+  const cellColumns = Math.ceil(source.width / hotspotCell);
+  const cellCounts = new Uint32Array(cellColumns * Math.ceil(source.height / hotspotCell));
   for (let pixel = 0; pixel < source.width * source.height; pixel++) {
     if (mask[pixel]) continue;
     comparedPixels++;
@@ -1655,23 +1756,89 @@ export function compareComponentPngs(
       Math.abs(source.rgba[offset + 2]! - preview.rgba[offset + 2]!) > channelDifference;
     if (different) {
       differingPixels++;
+      cellCounts[Math.floor((pixel % source.width) / hotspotCell) +
+        Math.floor(Math.floor(pixel / source.width) / hotspotCell) * cellColumns]! += 1;
       overlay[offset] = 255;
       overlay[offset + 1] = 0;
       overlay[offset + 2] = 255;
       overlay[offset + 3] = 255;
     }
   }
-  const ratio = comparedPixels ? differingPixels / comparedPixels : 1;
+  if (!comparedPixels) {
+    return {
+      status: "evidence-missing",
+      threshold, channelDifference,
+      width: source.width, height: source.height,
+      comparedPixels: 0, differingPixels: 0, differingPixelRatio: null,
+      maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 0,
+      dimensionDelta: { width: 0, height: 0 },
+      gap: "Masks cover the whole capture, so no pixels were compared.",
+      overlayPng: null,
+    };
+  }
+  const ratio = differingPixels / comparedPixels;
   return {
     status: ratio <= threshold ? "matched" : "differences-found",
     threshold, channelDifference,
     width: source.width, height: source.height,
     comparedPixels, differingPixels, differingPixelRatio: ratio,
-    maskedPixels, maskedPixelRatio: maskRatio,
+    maskedPixels, maskedPixelRatio: maskRatio, unmaskedShare: 1 - maskRatio,
     dimensionDelta: { width: 0, height: 0 },
-    gap: comparedPixels ? null : "No unmasked pixels were available for comparison.",
+    gap: null,
     overlayPng: encodeRgbaPng(source.width, source.height, overlay),
+    ...(ratio > threshold ? { hotspots: differenceHotspots(cellCounts, cellColumns, source.width, source.height) } : {}),
   };
+}
+
+const hotspotCell = 16;
+
+/**
+ * Groups neighboring 16-pixel cells where at least a quarter of the pixels differ and returns
+ * the five largest groups as boxes in image pixels.
+ */
+function differenceHotspots(
+  counts: Uint32Array,
+  columns: number,
+  width: number,
+  height: number,
+): Array<{ x: number; y: number; width: number; height: number; differingPixels: number }> {
+  const rows = Math.ceil(height / hotspotCell);
+  const hot = (index: number) => counts[index]! >= (hotspotCell * hotspotCell) / 4;
+  const seen = new Uint8Array(counts.length);
+  const areas: Array<{ x: number; y: number; width: number; height: number; differingPixels: number }> = [];
+  for (let start = 0; start < counts.length; start++) {
+    if (seen[start] || !hot(start)) continue;
+    let left = columns, top = rows, right = 0, bottom = 0, total = 0;
+    const stack = [start];
+    seen[start] = 1;
+    while (stack.length) {
+      const index = stack.pop()!;
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      left = Math.min(left, column); right = Math.max(right, column);
+      top = Math.min(top, row); bottom = Math.max(bottom, row);
+      total += counts[index]!;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const nextColumn = column + dx;
+        const nextRow = row + dy;
+        if (nextColumn < 0 || nextRow < 0 || nextColumn >= columns || nextRow >= rows) continue;
+        const next = nextRow * columns + nextColumn;
+        if (!seen[next] && hot(next)) {
+          seen[next] = 1;
+          stack.push(next);
+        }
+      }
+    }
+    const x = left * hotspotCell;
+    const y = top * hotspotCell;
+    areas.push({
+      x, y,
+      width: Math.min(width, (right + 1) * hotspotCell) - x,
+      height: Math.min(height, (bottom + 1) * hotspotCell) - y,
+      differingPixels: total,
+    });
+  }
+  return areas.sort((a, b) => b.differingPixels - a.differingPixels).slice(0, 5);
 }
 
 function boundedResult(value: unknown, maxChars: number): string {

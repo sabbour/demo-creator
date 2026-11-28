@@ -178,3 +178,28 @@ test("comparison scales the preview to the source pixel ratio and crops the shar
   const cropped = decodeRgbaPng(cropPng(source, { x: 4, y: 4, width: 8, height: 4 }));
   assert.deepEqual([cropped.width, cropped.height, cropped.rgba[0]], [8, 4, 0]);
 });
+
+test("comparison uses only unmasked pixels, reports their share, and locates the differing area", () => {
+  const image = (paint: (x: number, y: number) => number) => {
+    const rgba = new Uint8Array(64 * 64 * 4);
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const value = paint(x, y);
+        rgba.set([value, value, value, 255], (y * 64 + x) * 4);
+      }
+    }
+    return encodeRgbaPng(64, 64, rgba);
+  };
+  const source = image(() => 255);
+  // The left half differs only under a mask that covers 50% of the image.
+  const maskedChange = image((x) => x < 32 ? 0 : 255);
+  const masks = [{ x: 0, y: 0, width: 32, height: 64 }];
+  const masked = compareComponentPngs(source, maskedChange, { masks });
+  assert.equal(masked.status, "matched", "masks above 5% no longer skip the comparison");
+  assert.equal(masked.unmaskedShare, 0.5);
+  const changed = compareComponentPngs(source, image((x, y) => x >= 40 && x < 56 && y >= 16 && y < 48 ? 0 : 255), { masks });
+  assert.equal(changed.status, "differences-found");
+  assert.deepEqual(changed.hotspots?.[0], { x: 32, y: 16, width: 32, height: 32, differingPixels: 512 });
+  const covered = compareComponentPngs(source, maskedChange, { masks: [{ x: 0, y: 0, width: 64, height: 64 }] });
+  assert.equal(covered.status, "evidence-missing");
+});

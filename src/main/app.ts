@@ -736,6 +736,8 @@ packWorkspaces = new PackCreatorWorkspaceService({
   scanCaptureMasks: (window) => getBrowserAgentControl(window as BrowserWindow).scanCaptureMasks(),
   applyCaptureProfile: (window, profile) =>
     getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile),
+  withComponentState: (window, selector, state, operation) =>
+    getBrowserAgentControl(window as BrowserWindow).withComponentState(selector, state, operation),
   captureElementBox: (window, selector) =>
     getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector),
   capturePreviewAt: (_window, binding, target) => packPreviewRendererHost.captureAtViewport(binding, target),
@@ -968,6 +970,8 @@ referenceBrowser.onStateChangedV3((window, state) => {
     agentCursorOverlays.get(window.id)?.hide();
   }
   if (!control?.state().sharing || control.state().browserId !== state.browserId) return;
+  // The agent closed one of its own tabs; it switches to another tab, so sharing continues.
+  if (state.kind === "stopped" && control.isClosingTarget(state.browserId)) return;
   if (state.kind === "stopped" || state.controlState === "taking-over") {
     void Promise.all([
       control.stop(state.kind === "stopped" ? "The browser closed." : "The author took control."),

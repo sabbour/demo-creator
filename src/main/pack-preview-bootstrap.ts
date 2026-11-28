@@ -76,9 +76,10 @@ async function startPackPreview(): Promise<void> {
   unsubscribe();
 }
 
-void startPackPreview().catch(() => {
+void startPackPreview().catch((error: unknown) => {
   const { packPreviewBridge: bridge, packPreviewConfig: config } = window;
   if (!bridge || !config) return;
+  const detail = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").slice(0, 300);
   bridge.emitEvent({
     schemaVersion: 1,
     binding: config.binding,
@@ -86,7 +87,7 @@ void startPackPreview().catch(() => {
     reason: {
       code: "preview-crash",
       severity: "error",
-      message: "The Pack component did not load.",
+      message: `The Pack component did not load: ${detail}`,
       componentId: config.componentId,
       path: null,
     },
