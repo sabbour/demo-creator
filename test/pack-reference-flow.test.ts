@@ -432,6 +432,163 @@ test("New Pack intake opens the browser with sharing off by default", async () =
   assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
 });
 
+test("shared Pack browser uses the current workspace owner while the renderer catch-up is pending", async () => {
+  const h = harness();
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  h.context.packOwner = null;
+  h.api.referenceBrowser.packOwner = async () => ({
+    ...h.owner,
+    kind: "pack-workspace" as const,
+  });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+
+  await open();
+
+  assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
+  assert.deepEqual(h.context.packOwner, {
+    ...h.owner,
+    kind: "pack-workspace",
+  });
+  assert.equal(h.closed.length, 0);
+});
+
+test("shared Pack browser retries cleanup pending from the closed owner tab", async () => {
+  const h = harness();
+  const intake = { intakeId: "intake-reopen", revision: 2, draft: "" };
+  h.context.packIntakeState = intake;
+  h.context.packOwner = null;
+  h.api.referenceBrowser.packOwner = async () => ({
+    kind: "pack-intake",
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    ownerGeneration: 11,
+  });
+  h.api.referenceBrowser.openOwned = async (request: unknown): Promise<
+    { kind: string; browserId: string; ownerGeneration: number }
+  > => {
+    h.ownedRequests.push(request);
+    return h.ownedRequests.length === 1
+      ? { kind: "cleanup-pending", browserId: "closed-browser", ownerGeneration: 11 }
+      : { ...h.state, ownerGeneration: 11 };
+  };
+  h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
+  const retryIds: string[] = [];
+  Object.assign(h.api.referenceBrowser, {
+    retryCleanup: async (browserId: string) => {
+      retryIds.push(browserId);
+      return { kind: "closed" as const };
+    },
+  });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+
+  await open();
+
+  assert.deepEqual(retryIds, ["closed-browser"]);
+  assert.equal(h.ownedRequests.length, 2);
+  assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
+  assert.equal(h.cleanup.size, 0);
+});
+
+test("shared Pack browser refreshes a stale intake revision before reopening", async () => {
+  const h = harness();
+  const stale = { intakeId: "intake-refresh", revision: 2, draft: "" };
+  const current = { ...stale, revision: 3 };
+  h.context.packIntakeState = stale;
+  h.context.packOwner = null;
+  h.api.referenceBrowser.packOwner = async () => ({
+    kind: "pack-intake",
+    intakeId: current.intakeId,
+    revision: current.revision,
+    ownerGeneration: 11,
+  });
+  h.api.referenceBrowser.openOwned = async (request: unknown) => {
+    h.ownedRequests.push(request);
+    return { ...h.state, ownerGeneration: 11 };
+  };
+  h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
+  Object.assign(h.api, { getPackIntake: async () => current });
+  Object.assign(h.context, { disposePackCreator: { refresh: () => {} } });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+
+  await open();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
+    kind: "pack-intake",
+    expectedRevision: 3,
+    expectedOwnerGeneration: 11,
+  }]);
+  assert.equal(h.context.packIntakeState, current);
+});
+
+test("shared Pack browser refreshes an intake owner that changes during open", async () => {
+  const h = harness();
+  const stale = { intakeId: "intake-race", revision: 2, draft: "" };
+  const current = { ...stale, revision: 3 };
+  h.context.packIntakeState = stale;
+  h.context.packOwner = null;
+  let ownerCalls = 0;
+  h.api.referenceBrowser.packOwner = async () => {
+    ownerCalls += 1;
+    const revision = ownerCalls === 1 ? stale.revision : current.revision;
+    return {
+      kind: "pack-intake",
+      intakeId: stale.intakeId,
+      revision,
+      ownerGeneration: revision === stale.revision ? 11 : 12,
+    };
+  };
+  h.api.referenceBrowser.openOwned = async (request: unknown) => {
+    h.ownedRequests.push(request);
+    if (h.ownedRequests.length === 1) throw new Error("The Pack workspace owner changed.");
+    return { ...h.state, ownerGeneration: 12 };
+  };
+  h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 12 });
+  Object.assign(h.api, { getPackIntake: async () => current });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+
+  await open();
+
+  assert.equal(h.ownedRequests.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests[1])), {
+    kind: "pack-intake",
+    expectedRevision: 3,
+    expectedOwnerGeneration: 12,
+  });
+  assert.equal(h.context.packIntakeState, current);
+});
+
 test("unbound Pack controls keep the draft and create one provisional intake owner", async () => {
   const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
     ts.ScriptTarget.Latest, true);
@@ -483,6 +640,14 @@ test("unbound Pack controls keep the draft and create one provisional intake own
   assert.equal(context.packIntakeState?.intakeId, "intake-provisional");
   assert.equal(context.packIntakeState?.draft, "Create an icon Pack from the shared page.");
   assert.equal(context.chatMessageInput.value, context.packIntakeState?.draft);
+});
+
+test("Pack intake starter replaces a different provisional intake kind", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source,
+    /onStartPackIntake: async \(kind = "components"\)[\s\S]*?packIntakeState\.kind === kind/u);
+  assert.match(source,
+    /onStartPackIntake: async \(kind = "components"\)[\s\S]*?cancelPackIntake\(packIntakeState\.intakeId\)/u);
 });
 
 test("unbound Pack Chat exposes an editable, sendable composer", () => {

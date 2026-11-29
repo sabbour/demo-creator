@@ -782,13 +782,13 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
     productName: "Azure Icons",
     version: "1.0.0",
     intendedContents: "All 1,466 selected Azure Icons from IconCloud.",
-    references: ["https://iconcloud.example/azure"],
+    references: ["https://iconcloud.example/azure?variants=all"],
   });
 
   const acquired = await service.addBrowserInventory(window, {
     binding: binding(created),
     sourceLabel: "IconCloud Azure Icons",
-    pageUrl: "https://iconcloud.example/azure",
+    pageUrl: "https://iconcloud.example/azure?variants=all",
     inventoryHash,
     expectedCount: totalIcons,
     items: fixtureIcons.map(({ stableId, name, selector, pageUrl }) => ({
@@ -813,6 +813,7 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
   assert.equal(reopened.assets.length, totalIcons);
   assert.deepEqual(reopened.assets[0]?.keywords, ["azure", "icons", "1"]);
   assert.equal(reopened.assets[0]?.sourceName, "Source Icon 0001");
+  assert.equal(reopened.assets[0]?.receipt.locator.value, "https://iconcloud.example/azure");
   assert.equal(reopened.assets[0]?.receipt.sha256, createHash("sha256").update(fixtureIcons[0]!.bytes).digest("hex"));
   assert.equal(
     reopened.assets[totalIcons - 1]?.receipt.sha256,

@@ -8,10 +8,20 @@ export const packLimitsV1 = Object.freeze({
   buildDeadlineMs: 30_000,
   previewDeadlineMs: 10_000,
   textBytes: 1024 * 1024,
-  files: 512,
+  files: 42_000,
   diagnostics: 128,
   jsonDepth: 12,
   jsonNodes: 4096,
+});
+
+export const packLimitsDependencyV1 = Object.freeze({
+  dependencies: 16,
+  icons: 20_000,
+  packageBytes: 512 * 1024 * 1024,
+  manifestBytes: 64 * 1024 * 1024,
+  searchResults: 64,
+  visualCandidates: 64,
+  visualPixels: 4 * 1024 * 1024,
 });
 
 export const packLimitsIconCollectionV2 = Object.freeze({
@@ -192,6 +202,11 @@ export const packControlSchemaV1 = z.strictObject({
   semanticTags: z.array(packIdSchema).max(32),
 });
 export type PackControlV1 = z.infer<typeof packControlSchemaV1>;
+export const packIconReferenceSchemaV1 = z.strictObject({
+  packId: packIdSchema,
+  iconId: packIdSchema,
+});
+export type PackIconReferenceV1 = z.infer<typeof packIconReferenceSchemaV1>;
 export const packComponentSchemaV1 = z.strictObject({
   componentId: packIdSchema, name: packTextSchema,
   sourceEntry: packPathSchema, stylePaths: z.array(packPathSchema).max(64),
@@ -206,10 +221,31 @@ export const packComponentSchemaV1 = z.strictObject({
   dependencies: z.strictObject({
     shells: z.array(packIdSchema).max(32),
     tokens: z.array(packPathSchema).max(32), themes: z.array(packPathSchema).max(32), layouts: z.array(packPathSchema).max(32),
+    icons: z.array(packIconReferenceSchemaV1).max(128).optional().default([]),
   }),
-  evidenceIds: z.array(packIdSchema).max(128), assetIds: z.array(packIdSchema).max(128),
+  evidenceIds: z.array(packIdSchema).max(128),
+  assetIds: z.array(packIdSchema).max(128 + packLimitsDependencyV1.icons),
 });
 export type PackComponentV1 = z.infer<typeof packComponentSchemaV1>;
+export const packDependencyPinSchemaV1 = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+});
+export type PackDependencyPinV1 = z.infer<typeof packDependencyPinSchemaV1>;
+export const packBundledDependencyIconSchemaV1 = z.strictObject({
+  packId: packIdSchema,
+  iconId: packIdSchema,
+  assetId: packIdSchema,
+  filePath: packPathSchema,
+  originalFilePath: packPathSchema,
+  sourceEvidenceId: packIdSchema,
+  sourceReceiptHash: packHashSchema,
+  name: packTextSchema.optional(),
+  category: packTextSchema.optional(),
+  keywords: z.array(packTextSchema).max(64).optional(),
+});
+export type PackBundledDependencyIconV1 = z.infer<typeof packBundledDependencyIconSchemaV1>;
 export const packPatternExampleSchemaV1 = z.strictObject({
   sourceUrl: z.string().url().max(2048).refine(isAllowedPublicReferenceUrl,
     "The pattern source URL is not allowed.").refine((value) => {
@@ -319,6 +355,7 @@ export type PackSourceFileV1 = z.infer<typeof packSourceFileSchemaV1>;
 export const packCandidateOutputSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
+  dependencies: z.array(packDependencyPinSchemaV1).max(packLimitsDependencyV1.dependencies).optional().default([]),
   // A draft can start with no components; the agent adds them as it captures the source.
   components: z.array(packComponentSchemaV1).max(64),
   files: z.array(packSourceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles),
@@ -458,6 +495,12 @@ export const packEvidenceProvenanceSchemaV1 = z.discriminatedUnion("kind", [
     ...packBrowserEvidenceProvenanceBaseV1,
     kind: z.literal("public-web"),
     url: z.string().url().refine(isAllowedPublicReferenceUrl, "The public capture URL is not allowed."),
+  }),
+  z.strictObject({
+    kind: z.literal("accepted-pack"),
+    packId: packIdSchema,
+    version: packVersionSchema,
+    contentHash: packHashSchema,
   }),
 ]);
 export const packEvidenceAutoMaskKinds = ["form-value", "account-control", "sensitive-text", "placeholder"] as const;
@@ -607,8 +650,14 @@ const manifestFields = {
   ]),
   components: z.array(packManifestComponentSchemaV1).max(64),
   files: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files),
-  references: z.array(packEvidenceReceiptSchemaV1).max(128),
-  assets: z.array(packAssetRecordSchemaV1).max(128),
+  references: z.array(packEvidenceReceiptSchemaV1).max(
+    128 + packLimitsDependencyV1.icons),
+  assets: z.array(packAssetRecordSchemaV1).max(
+    128 + packLimitsDependencyV1.icons),
+  dependencies: z.array(packDependencyPinSchemaV1).max(packLimitsDependencyV1.dependencies).optional().default([]),
+  bundledDependencyIcons: z.array(packBundledDependencyIconSchemaV1)
+    .max(packLimitsDependencyV1.icons).optional().default([]),
+  consumerManifestPath: packPathSchema.optional(),
   rights: packRightsSchemaV1.optional(),
   validation: z.array(packValidationRecordSchemaV1).min(1).max(128),
   build: packBuildResultSchemaV1,

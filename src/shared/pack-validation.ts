@@ -1,10 +1,12 @@
 import { stringify } from "yaml";
 import { z } from "zod";
 import { parsePlainYaml } from "./validation.js";
+import { packDependencyConsumerManifestSchemaV2 } from "./pack-dependency.js";
 import {
   packCandidateOutputSchemaV1, packCandidateOutputSchemaV2IconCollection, packManifestSchemaV1,
   packManifestSchemaV2IconCollection, packLibraryRecordSchemaV1, packLocalSchemaV1,
   packBuildResultSchemaV1, packLimitsV1, packLimitsIconCollectionV2, packValidationChecksV1,
+  packLimitsDependencyV1,
   packPatternsSchemaV1,
   packIconCollectionValidationChecksV2, type PackCandidateOutputV1,
   type PackCandidateOutputV2IconCollection, type PackManifestV1, type PackManifestV2IconCollection,
@@ -283,6 +285,8 @@ function validateComponents(
     requireThat(!component.dependencies.shells.includes(component.componentId), `${prefix}.dependencies.shells`, "A shell cannot depend on itself.");
     links(component.evidenceIds, evidenceIds, `${prefix}.evidenceIds`);
     links(component.assetIds, assetIds, `${prefix}.assetIds`);
+    unique(component.dependencies.icons.map((icon) => `${icon.packId}\0${icon.iconId}`),
+      `${prefix}.dependencies.icons`);
     const targets = unique(component.targets, `${prefix}.targets`);
     const fixture = objectSchema(component.fixtureSchema, `${prefix}.fixtureSchema`);
     const state = objectSchema(component.stateSchema, `${prefix}.stateSchema`);
@@ -337,6 +341,14 @@ export function validatePackCandidateOutput(value: unknown, selection: PackCandi
   links(candidate.selectedEvidenceIds, unique(selection.evidenceIds, "selection.evidenceIds"), "selectedEvidenceIds");
   links(candidate.selectedAssetIds, unique(selection.assetIds, "selection.assetIds"), "selectedAssetIds");
   unique(candidate.compatibility.renderProfiles.map((p) => p.profileId), "compatibility.renderProfiles");
+  unique(candidate.dependencies.map((pin) => pin.packId), "dependencies.packId");
+  const dependencyIds = new Set(candidate.dependencies.map((pin) => pin.packId));
+  for (const component of candidate.components) {
+    for (const icon of component.dependencies.icons) {
+      requireThat(dependencyIds.has(icon.packId), "components.dependencies.icons",
+        `The icon Pack "${icon.packId}" is not pinned by this candidate.`);
+    }
+  }
   validateFileRoles(candidate.files);
   let bytes = 0;
   for (const file of candidate.files) {
@@ -509,13 +521,45 @@ export function validatePackBuildResult(value: unknown): PackBuildResultV1 {
 }
 
 export function validatePackManifest(value: unknown, sha256?: PackSha256V1): PackManifestV1 {
-  const manifest = parse(packManifestSchemaV1, value);
+  const hasDependencies = typeof value === "object" && value !== null &&
+    ("dependencies" in value && Array.isArray(value.dependencies) && value.dependencies.length > 0);
+  const manifest = parse(
+    packManifestSchemaV1,
+    value,
+    hasDependencies ? packLimitsIconCollectionV2.jsonNodes : 32_768,
+    packLimitsV1.jsonDepth + 12,
+  );
   validateFileRoles(manifest.files);
   validateMime(manifest.files);
   unique(manifest.compatibility.renderProfiles.map((p) => p.profileId), "compatibility.renderProfiles");
   const refs = unique(manifest.references.map((r) => r.evidenceId), "references.evidenceId");
   const assets = unique(manifest.assets.map((a) => a.assetId), "assets.assetId");
+  const dependencies = unique(manifest.dependencies.map((pin) => pin.packId), "dependencies.packId");
+  const bundledIcons = manifest.bundledDependencyIcons;
   const inventory = new Map(manifest.files.map((f) => [f.path, f]));
+  unique(bundledIcons.map((icon) => `${icon.packId}\0${icon.iconId}`), "bundledDependencyIcons");
+  unique(bundledIcons.map((icon) => icon.assetId), "bundledDependencyIcons.assetId");
+  requireThat(!bundledIcons.length || manifest.consumerManifestPath !== undefined,
+    "consumerManifestPath", "Bundled dependency icons need a consumer manifest.");
+  for (const icon of bundledIcons) {
+    requireThat(dependencies.has(icon.packId), "bundledDependencyIcons.packId",
+      `Unknown dependency Pack "${icon.packId}".`);
+  }
+  if (manifest.consumerManifestPath) {
+    requireThat(inventory.has(manifest.consumerManifestPath), "consumerManifestPath",
+      "The dependency consumer manifest is missing from the package.");
+  }
+  for (const component of manifest.components) {
+    for (const icon of component.dependencies.icons) {
+      requireThat(!bundledIcons.length || bundledIcons.some((entry) =>
+        entry.packId === icon.packId && entry.iconId === icon.iconId),
+      "components.dependencies.icons", "The dependency icon is not bundled.");
+    }
+  }
+  if (manifest.status === "executable-candidate" && manifest.dependencies.length) {
+    requireThat(bundledIcons.length > 0 && manifest.consumerManifestPath !== undefined,
+      "bundledDependencyIcons", "Resolve every Pack dependency before completing the Pack.");
+  }
   validateComponents(manifest.components, manifest.files, refs, assets);
   const build = validatePackBuildResult(manifest.build);
   requireThat(manifest.files.filter((f) => ["built-js", "built-css", "source-map"].includes(f.role)).length === build.outputs.length,
@@ -546,6 +590,22 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     requireThat(["font", "icon-original", "icon-transformed", "capture"].includes(inventory.get(asset.filePath)?.role ?? ""),
       "assets.filePath", "A declared packaged asset file is required.");
   }
+  for (const icon of bundledIcons) {
+    const file = inventory.get(icon.filePath);
+    const original = inventory.get(icon.originalFilePath);
+    requireThat(file && ["icon-original", "icon-transformed"].includes(file.role) &&
+      original?.role === "icon-original", "bundledDependencyIcons.filePath",
+    "A bundled dependency icon needs packaged and original files.");
+    requireThat(manifest.assets.some((asset) => asset.assetId === icon.assetId &&
+      asset.filePath === icon.filePath), "bundledDependencyIcons.assetId",
+    "A bundled dependency icon needs one matching packaged asset.");
+    const receipt = manifest.references.find((entry) => entry.evidenceId === icon.sourceEvidenceId);
+    requireThat(receipt !== undefined && receipt.filePath === icon.originalFilePath &&
+      receipt.assetId === icon.assetId &&
+      (!sha256 || icon.sourceReceiptHash === sha256(
+        new TextEncoder().encode(JSON.stringify(receipt)))),
+    "bundledDependencyIcons.sourceEvidenceId", "A bundled dependency icon needs its source receipt.");
+  }
   unique(manifest.validation.map((r) => r.validationId), "validation.validationId");
   unique(manifest.validation.map((r) => r.check), "validation.check");
   requireThat(packValidationChecksV1.every((check) => manifest.validation.some((record) => record.check === check)),
@@ -567,7 +627,8 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     }
     requireThat(record.inputHashes.runtime === manifest.runtimeManifestHash, "validation.inputHashes.runtime", "Stale runtime validation.");
     requireThat(record.inputHashes.source === build.binding.sourceHash, "validation.inputHashes.source", "Stale source validation.");
-    if (expectedHashes && record.check !== "rights" && (manifest.status === "executable-candidate" ||
+    if (record.status === "passing" && expectedHashes && record.check !== "rights" &&
+        (manifest.status === "executable-candidate" ||
         record.inputHashes.candidate !== undefined || record.inputHashes.rights !== undefined ||
         record.inputHashes.build !== undefined)) {
       const staleFields = Object.keys(expectedHashes)
@@ -586,6 +647,8 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
       manifest.validation.filter((record) => record.check !== "rights").every((record) => record.inputHashes.candidate &&
         record.inputHashes.build), "status", "Every current evidence, rights, build, fidelity, and isolation check must pass.");
   }
+  const packageBytes = manifest.files.reduce((sum, file) => sum + file.byteCount, 0);
+  requireThat(packageBytes <= packLimitsDependencyV1.packageBytes, "files", "Pack package byte limit reached.");
   return manifest;
 }
 
@@ -743,7 +806,7 @@ export function parsePackManifestYamlForFormat(source: string, sha256?: PackSha2
   const value = parsePlainYaml(source);
   if (typeof value !== "object" || value === null ||
       (value as { kind?: unknown }).kind !== "icon-collection") {
-    requireThat(bytes <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
+    requireThat(bytes <= packLimitsDependencyV1.manifestBytes, "manifest", "Manifest byte limit reached.");
   }
   return validatePackManifestForFormat(value, sha256);
 }
@@ -753,7 +816,7 @@ export function stringifyPackManifestYamlForFormat(manifest: PackManifest, sha25
 }
 
 export function parsePackManifestYaml(source: string, sha256?: PackSha256V1): PackManifestV1 {
-  requireThat(utf8(source).byteLength <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
+  requireThat(utf8(source).byteLength <= packLimitsDependencyV1.manifestBytes, "manifest", "Manifest byte limit reached.");
   return validatePackManifest(parsePlainYaml(source), sha256);
 }
 export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: PackSha256V1): string {
@@ -764,7 +827,9 @@ export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: Pac
 export type PackSha256V1 = (bytes: Uint8Array) => string;
 
 export function computePackValidationInputHashesV1(
-  manifest: Pick<PackManifestV1, "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build">,
+  manifest: Pick<PackManifestV1,
+    "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build"> &
+    Partial<Pick<PackManifestV1, "dependencies">>,
   sha256: PackSha256V1,
 ): PackValidationInputHashesV1 {
   const inventory = new Map(manifest.files.map((file) => [file.path, file]));
@@ -1108,7 +1173,7 @@ export interface PackIntegrityResultV1 { manifest: PackManifestV1; manifestHash:
 export function validatePackPackageBytes(
   manifestBytes: Uint8Array, suppliedFiles: readonly PackSuppliedFileV1[], sha256: PackSha256V1,
 ): PackIntegrityResultV1 {
-  requireThat(manifestBytes.byteLength <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
+  requireThat(manifestBytes.byteLength <= packLimitsDependencyV1.manifestBytes, "manifest", "Manifest byte limit reached.");
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes); }
   catch { throw new PackContractError("manifest", "Invalid UTF-8."); }
@@ -1116,6 +1181,8 @@ export function validatePackPackageBytes(
   requireThat(suppliedFiles.length <= packLimitsV1.files, "files", "File count limit reached.");
   validatePaths(suppliedFiles);
   requireThat(suppliedFiles.length === manifest.files.length, "files", "Undeclared or missing files.");
+  requireThat(suppliedFiles.reduce((sum, file) => sum + file.bytes.byteLength, 0) <=
+    packLimitsDependencyV1.packageBytes, "files", "Pack package byte limit reached.");
   const inventory = new Map(manifest.files.map((f) => [f.path, f]));
   for (const file of suppliedFiles) {
     requireThat(file.kind === "file", file.path, "Links and reparse targets are not allowed.");
@@ -1130,6 +1197,36 @@ export function validatePackPackageBytes(
       if (["tokens", "theme", "layout", "test-fixture"].includes(expected.role)) {
         try { assertBoundedJson(JSON.parse(content), true); } catch { throw new PackContractError(file.path, "Invalid bounded JSON."); }
       }
+    }
+  }
+  if (manifest.consumerManifestPath) {
+    const consumerFile = suppliedFiles.find((file) => file.path === manifest.consumerManifestPath);
+    if (!consumerFile) throw new PackContractError("consumerManifestPath", "The consumer manifest is missing.");
+    let consumer: unknown;
+    try {
+      consumer = packDependencyConsumerManifestSchemaV2.parse(
+        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(consumerFile.bytes)));
+    } catch {
+      throw new PackContractError("consumerManifestPath", "The consumer manifest is invalid.");
+    }
+    const parsed = consumer as z.infer<typeof packDependencyConsumerManifestSchemaV2>;
+    requireThat(equalJson(parsed.dependencies, manifest.dependencies) &&
+      parsed.packId === manifest.identity.packId && parsed.packVersion === manifest.identity.version,
+    "consumerManifestPath", "The consumer dependency pins do not match the package manifest.");
+    const expectedIcons = new Set(manifest.bundledDependencyIcons.map((icon) =>
+      `${icon.packId}\0${icon.iconId}\0${icon.assetId}\0${icon.filePath}`));
+    requireThat(parsed.dependencyIcons.length === expectedIcons.size &&
+      parsed.dependencyIcons.every((icon) => expectedIcons.has(
+        `${icon.packId}\0${icon.iconId}\0${icon.assetId}\0${icon.filePath}`)),
+    "consumerManifestPath", "The consumer dependency inventory does not match the package.");
+    const usage = [
+      ...parsed.componentIconUsage.map((item) => ({ ...item, id: item.componentId, field: "component" })),
+      ...parsed.templateIconUsage.map((item) => ({ ...item, id: item.templateId, field: "template" })),
+    ];
+    for (const item of usage) {
+      requireThat(parsed.dependencyIcons.some((icon) =>
+        icon.packId === item.packId && icon.iconId === item.iconId),
+      "consumerManifestPath", `${item.field} "${item.id}" references an icon outside the dependency inventory.`);
     }
   }
   const source = manifest.files.filter((f) => f.role === "source" || f.role === "style");

@@ -6,7 +6,8 @@ export const browserAgentChannels = {
   stateChanged: "browser-agent:state-changed",
   originApprovalRequested: "browser-agent:origin-approval-requested",
   originApprovalCancelled: "browser-agent:origin-approval-cancelled",
-  resolveOriginApproval: "browser-agent:resolve-origin-approval"
+  resolveOriginApproval: "browser-agent:resolve-origin-approval",
+  allowPackSite: "browser-agent:allow-pack-site"
 } as const;
 
 export interface BrowserOriginApprovalRequest {
@@ -49,6 +50,7 @@ export interface BrowserViewport {
 
 export type BrowserOriginApprovalFailureReason =
   | "denied"
+  | "previously-denied"
   | "ui-unavailable"
   | "request-ended"
   | "owner-changed";
@@ -71,4 +73,5 @@ export interface BrowserAgentApi {
   onOriginApprovalRequested(listener: (request: BrowserOriginApprovalRequest) => void): () => void;
   onOriginApprovalCancelled(listener: (requestId: string) => void): () => void;
   resolveOriginApproval(requestId: string, resolution: BrowserOriginApprovalResolution): Promise<void>;
+  allowPackSite(origin: string, packScopeKey: string): Promise<void>;
 }

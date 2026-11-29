@@ -1,4 +1,6 @@
 import type { PackWorkspaceSnapshotV1 } from "../../shared/pack-creator.js";
+import type { PackDependencyPinV1 } from "../../shared/packs.js";
+import type { PackDependencyChoiceV1 } from "../../shared/pack-creator-api.js";
 import { packDesignCategories } from "../../shared/pack-component-coverage.js";
 import { fluentIcon, type FluentIconName } from "../fluent.js";
 import {
@@ -19,6 +21,8 @@ import {
 export interface ComponentPackEditorOptions {
   state?: ComponentPackEditorState;
   onDraftChat(text: string): void;
+  listDependencies?(query: string): Promise<PackDependencyChoiceV1[]>;
+  onSetDependencies?(dependencies: PackDependencyPinV1[]): Promise<void>;
   onOpenReferences(): void;
   onOpenBrowser(): void;
   onPreview(componentId: string, profileId: string, stateId: string): Promise<void>;
@@ -45,8 +49,79 @@ const viewLabels: Array<[ComponentPackEditorView, string, string]> = [
   ["design", "Design", "edit"],
   ["components", "Components", "settings"],
   ["patterns", "Pages and forms", "document"],
+  ["dependencies", "Dependencies", "link"],
   ["coverage", "Coverage", "check"],
 ];
+
+function renderDependencies(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  options: ComponentPackEditorOptions,
+): void {
+  const page = element("section", "component-pack-page");
+  const heading = element("div", "component-pack-heading-row");
+  const title = element("div");
+  title.append(element("h2", "", "Dependencies"),
+    element("p", "component-pack-muted",
+      "Use exact accepted icon Pack versions. Every icon is bundled into the finished Pack."));
+  heading.append(title, button("Add dependency", () => {
+    const picker = element("div", "component-pack-queue-row");
+    picker.append(element("span", "component-pack-muted", "Loading accepted icon Packs…"));
+    page.append(picker);
+    void options.listDependencies?.("").then((choices) => {
+      picker.replaceChildren();
+      if (!choices.length) {
+        picker.append(element("span", "component-pack-muted", "No accepted icon Packs are available."));
+        return;
+      }
+      for (const choice of choices) {
+        const selected = model.dependencies.some((pin) => pin.packId === choice.packId &&
+          pin.version === choice.version && pin.contentHash === choice.contentHash);
+        const add = button(selected ? "Pinned" : "Pin", () => {
+          if (selected) return;
+          void options.onSetDependencies?.([
+            ...model.dependencies.filter((pin) => pin.packId !== choice.packId),
+            {
+              packId: choice.packId,
+              version: choice.version,
+              contentHash: choice.contentHash,
+            },
+          ]);
+        }, "component-pack-link");
+        add.disabled = selected || !options.onSetDependencies;
+        picker.append(element("strong", "", `${choice.name} · ${choice.version}`),
+          element("span", "component-pack-muted", `${choice.iconCount} icons`), add);
+      }
+    }).catch((error) => {
+      picker.replaceChildren(element("span", "component-pack-notice-error",
+        error instanceof Error ? error.message : "The accepted icon Packs could not be loaded."));
+    });
+  }, "component-pack-link"));
+  page.append(heading);
+  if (!model.dependencies.length) {
+    page.append(element("p", "component-pack-muted", "No Pack dependencies."));
+  } else {
+    for (const pin of model.dependencies) {
+      const row = element("div", "component-pack-queue-row");
+      const copy = element("div");
+      copy.append(
+        element("strong", "", pin.packId),
+        element("span", "component-pack-muted",
+          `Version ${pin.version} · ${pin.contentHash.slice(0, 12)}…`),
+      );
+      row.append(copy,
+        button("Upgrade", () => options.onDraftChat(
+          `Upgrade ${pin.packId} from version ${pin.version}. Ask me to choose a replacement version before changing the pin.`
+        ), "component-pack-link"),
+        button("Remove", () => {
+          void options.onSetDependencies?.(
+            model.dependencies.filter((item) => item.packId !== pin.packId));
+        }, "component-pack-link"));
+      page.append(row);
+    }
+  }
+  host.append(page);
+}
 
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -463,7 +538,9 @@ function renderOverview(
             : ["Needs review", "warning" as const,
                 receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
       const copy = element("div");
-      const surface = receipt.provenance?.captureContext?.surfaceId ?? receipt.evidenceId;
+      const surface = receipt.provenance && receipt.provenance.kind !== "accepted-pack"
+        ? receipt.provenance.captureContext?.surfaceId ?? receipt.evidenceId
+        : receipt.evidenceId;
       copy.append(element("strong", "", surface), element("span", "component-pack-muted", detail));
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
@@ -999,7 +1076,8 @@ export function renderComponentPackEditor(
         void options.onPreview(component.componentId, state.profileId,
           component.stateId ?? state.patternStateId);
       }
-    } else renderCoverage(content, model, state, options, render);
+    } else if (state.view === "dependencies") renderDependencies(content, model, options);
+    else renderCoverage(content, model, state, options, render);
     layout.append(content);
     host.append(layout);
     if (focusKey) host.querySelector<HTMLElement>(`[data-component-pack-focus="${focusKey}"]`)?.focus();

@@ -183,6 +183,18 @@ function publicUrlKey(value: string): string {
   return new URL(value).href;
 }
 
+function evidenceLocator(
+  locator: { kind: "opaque" | "public-url"; value: string },
+): { kind: "opaque" | "public-url"; value: string } {
+  if (locator.kind !== "public-url") return locator;
+  const url = new URL(locator.value);
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  return { kind: "public-url", value: url.href };
+}
+
 function extensionMime(filePath: string): "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml" {
   switch (path.extname(filePath).toLowerCase()) {
     case ".png": return "image/png";
@@ -307,7 +319,10 @@ export function buildPackIconCollectionDraftPackage(
       ? originalFile
       : packageFile(packagedPath, packagedRole, "image/svg+xml", packagedBytes);
     if (packagedPath !== asset.receipt.filePath) files.push({ path: packagedPath, bytes: packagedBytes });
-    receipts.push(asset.receipt);
+    receipts.push({
+      ...asset.receipt,
+      locator: evidenceLocator(asset.receipt.locator),
+    });
     assets.push({
       assetId: asset.assetId,
       filePath: packagedPath,
@@ -874,7 +889,7 @@ export class PackIconCollectionWorkspaceService {
         filePath: `icons/original/${assetId}.${extension}`,
         byteCount: original.byteLength,
         sha256: digest,
-        locator: source.locator,
+        locator: evidenceLocator(source.locator),
         recordedAt: new Date().toISOString(),
         redaction: "not-required",
         review: "reviewed",
@@ -1061,7 +1076,7 @@ export class PackIconCollectionWorkspaceService {
           filePath: `icons/original/${assetId}.${extension}`,
           byteCount: original.byteLength,
           sha256: digest,
-          locator: source.locator,
+          locator: evidenceLocator(source.locator),
           recordedAt,
           redaction: "not-required",
           review: "reviewed",
@@ -1259,7 +1274,7 @@ export class PackIconCollectionWorkspaceService {
         filePath: `icons/original/${assetId}.${extension}`,
         byteCount: original.byteLength,
         sha256: digest,
-        locator: source.locator,
+        locator: evidenceLocator(source.locator),
         recordedAt,
         redaction: "not-required",
         review: "reviewed",

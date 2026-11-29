@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { cp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import type {
@@ -104,7 +105,7 @@ test("resolves agent-runtime from app root regardless of cwd and from resourcesP
   try {
     process.chdir(path.dirname(originalCwd));
     const devDir = resolveAgentRuntimeDirectory();
-    assert.equal(devDir, path.join(originalCwd, "resources", "agent-runtime"));
+    assert.equal(devDir, path.join(realpathSync(originalCwd), "resources", "agent-runtime"));
     const pkgResources = path.join("C:\\Program Files", "Demo Creator", "resources");
     assert.equal(
       resolveAgentRuntimeDirectory(pkgResources),
@@ -173,6 +174,8 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_workspace_write",
       "pack_build",
       "pack_workspace_run",
+      "pack_list_dependency_choices",
+      "pack_search_dependency_icons",
       "pack_fetch_source_file",
       "pack_list_archive_entries",
       "pack_import_source_icons",
@@ -274,11 +277,13 @@ test("ignores profile front matter configuration and scopes tools and skills per
       agentRuntimeDirectory: runtimeDir,
       browserTools: allBrowserTools,
     });
-    assert.deepEqual(packComponents.tools.map((tool) => tool.name).slice(-4), [
+    assert.deepEqual(packComponents.tools.map((tool) => tool.name).slice(-6), [
       "pack_workspace_list",
       "pack_workspace_read",
       "pack_workspace_write",
       "pack_build",
+      "pack_list_dependency_choices",
+      "pack_search_dependency_icons",
     ]);
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_screenshot"), false);
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_snapshot"), false);
@@ -401,6 +406,8 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
     "pack_workspace_write",
     "pack_build",
     "pack_workspace_run",
+    "pack_list_dependency_choices",
+    "pack_search_dependency_icons",
   ].map(fakeTool);
   const toolNames = (taskName: Parameters<typeof assembleAgentTaskRuntime>[0]) =>
     assembleAgentTaskRuntime(taskName, {
@@ -445,6 +452,8 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(components.includes("browser_component_snapshot"), true);
   assert.equal(components.includes("browser_compare_component_screenshots"), true);
   assert.equal(components.includes("browser_compare_pattern_screenshots"), true);
+  assert.equal(components.includes("pack_list_dependency_choices"), true);
+  assert.equal(components.includes("pack_search_dependency_icons"), true);
 
   const candidate = toolNames("pack-candidate");
   assert.equal(candidate.includes("browser_screenshot"), false);

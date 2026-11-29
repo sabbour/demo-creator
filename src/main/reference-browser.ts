@@ -1015,7 +1015,7 @@ export class ReferenceBrowserController {
       session.host.onNavigationCompleted?.(() => {
         setImmediate(() => {
           if (!this.isCurrent(session)) return;
-          try { this.assertCurrent(session); } catch { return; }
+          try { this.assertBindingCurrent(session); } catch { return; }
           const pageState = session.projectReference ?? session.referenceFreePage;
           if (pageState) {
             const native = requireHost(session).state();
@@ -1036,8 +1036,14 @@ export class ReferenceBrowserController {
           const layout = session.lastLayout;
           if (!layout || session.overlayTransition ||
               layout.overlayEpoch !== session.overlayEpoch) return;
+          const native = requireHost(session).state();
+          if (!native.ready || !native.inputGateReady) return;
           void this.applyLayout(session, layout).catch(() => {
-            if (this.isCurrent(session)) void this.closeSession(session, "operation-failed");
+            if (!this.isCurrent(session)) return;
+            const native = requireHost(session).state();
+            if (native.ready && native.loaded && native.inputGateReady) {
+              void this.closeSession(session, "operation-failed");
+            }
           });
         });
       });
@@ -2410,7 +2416,10 @@ export class ReferenceBrowserController {
     layout: ReferenceBrowserLayout
   ): Promise<void> {
     const session = this.requireLayoutSession(window, browserId);
-    this.assertCurrent(session);
+    this.assertBindingCurrent(session);
+    const native = session.host?.state();
+    if (!native?.ready || native.processFailed || !native.inputGateReady ||
+        (session.browserId !== browserId && !native.loaded)) return;
     validateLayout(layout);
     if (session.overlayTransition) {
       throw new Error("The browser overlay transition is in progress.");
@@ -3360,13 +3369,7 @@ export class ReferenceBrowserController {
   }
 
   private assertCurrent(session: BrowserSessionRecord): void {
-    const failure = this.bindingFailureReason(session);
-    if (failure) {
-      void this.closeSession(session, failure);
-      throw new Error(failure === "context-changed"
-        ? "The browser owner changed."
-        : "The fixture task is no longer available.");
-    }
+    this.assertBindingCurrent(session);
     if (session.host) {
       try {
         const state = session.host.state();
@@ -3378,6 +3381,16 @@ export class ReferenceBrowserController {
         void this.closeSession(session, "operation-failed");
         throw error;
       }
+    }
+  }
+
+  private assertBindingCurrent(session: BrowserSessionRecord): void {
+    const failure = this.bindingFailureReason(session);
+    if (failure) {
+      void this.closeSession(session, failure);
+      throw new Error(failure === "context-changed"
+        ? "The browser owner changed."
+        : "The fixture task is no longer available.");
     }
   }
 

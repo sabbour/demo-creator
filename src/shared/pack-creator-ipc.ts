@@ -8,6 +8,8 @@ export const packCreatorIpcChannels = {
   deletePack: "pack-creator:delete-pack",
   listAcceptedPacks: "pack-creator:list-accepted-packs",
   loadAcceptedPack: "pack-creator:load-accepted-pack",
+  listPackDependencies: "pack-creator:list-pack-dependencies",
+  listPackDependents: "pack-creator:list-pack-dependents",
   saveBrief: "pack-creator:save-brief",
   saveCandidate: "pack-creator:save-candidate",
   startCreationTask: "pack-creator:start-creation-task",

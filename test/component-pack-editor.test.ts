@@ -17,6 +17,17 @@ test("Component Pack editor model opens Overview and exposes the ten-state grid"
   assert.equal(model.patterns.length, 5);
   assert.equal(model.values["color-brand"]?.[0]?.value, "#006CBE");
   assert.equal(model.sampleValue, true);
+  assert.deepEqual(model.dependencies, []);
+});
+
+test("Component Pack editor exposes dependency pins in the Dependencies view", () => {
+  const fixture = structuredClone(componentPackEditorFixture());
+  fixture.candidate!.output.dependencies = [{
+    packId: "azure-icons", version: "1.0.0", contentHash: "b".repeat(64),
+  }];
+  const model = componentPackEditorModel(fixture);
+  assert.equal(model.dependencies.length, 1);
+  assert.equal(model.dependencies[0]!.packId, "azure-icons");
 });
 
 test("Component Pack editor keeps comparison failures below the pixel limit", () => {
@@ -57,6 +68,7 @@ test("Component Pack editor actions and views are present without inline site ma
   for (const view of ["Overview", "Design values", "Components", "Pages and forms", "Coverage"]) {
     assert.match(source, new RegExp(view, "u"));
   }
+  assert.match(source, /Dependencies/u);
   assert.match(source, /Ask to recapture/u);
   assert.match(source, /Original capture/u);
   assert.match(source, /Pack rebuild/u);

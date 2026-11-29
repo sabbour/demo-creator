@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  packIdSchema, packHashSchema, packRevisionSchema, packJsonValueSchema,
+  packIdSchema, packHashSchema, packRevisionSchema, packJsonValueSchema, packLimitsDependencyV1,
   packFindingSchemaV1, packLimitsV1, type PackJsonValue,
 } from "./packs.js";
 
@@ -22,7 +22,7 @@ export type PackLocalControlRequestV1 = z.infer<typeof packLocalControlRequestSc
 export const packSurfaceSnapshotSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), componentId: packIdSchema,
   fixture: packJsonValueSchema, state: packJsonValueSchema,
-  assets: z.array(packAssetHandleSchemaV1).max(128),
+  assets: z.array(packAssetHandleSchemaV1).max(128 + packLimitsDependencyV1.icons),
 });
 export type PackSurfaceSnapshotV1 = z.infer<typeof packSurfaceSnapshotSchemaV1>;
 export interface PackSurfacePropsV1 extends PackSurfaceSnapshotV1 {

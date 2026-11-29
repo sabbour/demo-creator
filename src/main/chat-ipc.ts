@@ -1,12 +1,14 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { chatBatchIpcChannels } from "../shared/ipc.js";
 import type { ChatService } from "./chat-service.js";
-import type { ChatBatchSendResult } from "../shared/chat.js";
+import type { ChatApplyResult, ChatBatchSendResult, ChatExecutionMode } from "../shared/chat.js";
 import type { ChatMetadataStore } from "./chat-metadata-store.js";
 import type { OpenProjectContext } from "./project-store.js";
 
 export async function sendAndRecordChatTurn<T extends {
   candidate: { message: string; requestId: string };
+  mode?: ChatExecutionMode;
+  applied?: ChatApplyResult;
 }>(
   send: () => Promise<T>,
   metadata: ChatMetadataStore,
@@ -26,10 +28,23 @@ export async function sendAndRecordChatTurn<T extends {
     }
     throw error;
   }
-  const recorded = await metadata.recordCompletedTurn(
-    context, binding.sessionId, binding.editionIds, binding.userMessageId,
-    binding.message, result.candidate.message, result.candidate.requestId
-  );
+  const recordContext = result.applied
+    ? { ...context, project: result.applied.snapshot.project, version: result.applied.snapshot.version }
+    : context;
+  const recordOptions = result.applied
+    ? { outcome: "applied" as const }
+    : result.mode === "plan"
+      ? { outcome: "sent" as const, omitCardKind: true }
+      : undefined;
+  const recorded = recordOptions
+    ? await metadata.recordCompletedTurn(
+        recordContext, binding.sessionId, binding.editionIds, binding.userMessageId,
+        binding.message, result.candidate.message, result.candidate.requestId, recordOptions
+      )
+    : await metadata.recordCompletedTurn(
+        recordContext, binding.sessionId, binding.editionIds, binding.userMessageId,
+        binding.message, result.candidate.message, result.candidate.requestId
+      );
   return {
     ...result,
     sessionId: binding.sessionId,
@@ -61,7 +76,8 @@ export function registerChatBatchIpcHandlers(
     reasoningEffort: unknown,
     references: unknown,
     sessionId: unknown,
-    userMessageId: unknown
+    userMessageId: unknown,
+    mode?: unknown
   ) => Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>
 ): void {
   ipcMain.handle(
@@ -75,29 +91,53 @@ export function registerChatBatchIpcHandlers(
       reasoningEffort: unknown,
       references: unknown,
       sessionId: unknown,
-      userMessageId: unknown
+      userMessageId: unknown,
+      mode: unknown
     ) => {
       requireTrustedAppWindow(event);
       if (sendWithSession) {
-        return sendWithSession(
-          message,
-          editionIds,
-          modelId,
-          expectedProjectVersion,
-          reasoningEffort,
-          references,
-          sessionId,
-          userMessageId
-        );
+        return mode === undefined
+          ? sendWithSession(
+              message,
+              editionIds,
+              modelId,
+              expectedProjectVersion,
+              reasoningEffort,
+              references,
+              sessionId,
+              userMessageId
+            )
+          : sendWithSession(
+              message,
+              editionIds,
+              modelId,
+              expectedProjectVersion,
+              reasoningEffort,
+              references,
+              sessionId,
+              userMessageId,
+              mode
+            );
       }
-      return chat.sendBatchMessage(
-        message,
-        editionIds,
-        modelId,
-        expectedProjectVersion,
-        reasoningEffort,
-        references
-      );
+      return mode === undefined
+        ? chat.sendBatchMessage(
+            message,
+            editionIds,
+            modelId,
+            expectedProjectVersion,
+            reasoningEffort,
+            references
+          )
+        : chat.sendBatchMessage(
+            message,
+            editionIds,
+            modelId,
+            expectedProjectVersion,
+            reasoningEffort,
+            references,
+            undefined,
+            mode
+          );
     }
   );
   ipcMain.handle(chatBatchIpcChannels.refresh, (event, candidateId: unknown) => {

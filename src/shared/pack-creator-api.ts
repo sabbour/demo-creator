@@ -113,6 +113,15 @@ export const packLibraryAcceptancePreviewSchemaV1 = z.strictObject({
 });
 export type PackLibraryAcceptancePreviewV1 = z.infer<typeof packLibraryAcceptancePreviewSchemaV1>;
 
+export const packDependencyChoiceSchemaV1 = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+  name: packTextSchema,
+  iconCount: z.number().int().nonnegative(),
+});
+export type PackDependencyChoiceV1 = z.infer<typeof packDependencyChoiceSchemaV1>;
+
 export const acceptedPackBrowserItemSchemaV1 = z.strictObject({
   record: packLibraryRecordSchemaV1,
   name: packTextSchema,

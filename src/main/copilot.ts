@@ -569,8 +569,21 @@ export class CopilotService {
     return response;
   }
 
-  getTaskInstructions(taskName: AgentTaskName): string {
-    const browserTools = this.browserToolsProvider?.(taskName) ?? [];
+  private readonly planReadOnlyBrowserTools = new Set([
+    "browser_state",
+    "browser_list_tabs",
+    "browser_list_viewports",
+    "browser_snapshot",
+    "browser_read_page",
+    "canvas_list_capabilities",
+    "canvas_get_state",
+  ]);
+
+  getTaskInstructions(taskName: AgentTaskName, options?: { readOnly?: boolean }): string {
+    const rawTools = this.browserToolsProvider?.(taskName) ?? [];
+    const browserTools = options?.readOnly
+      ? rawTools.filter((tool) => this.planReadOnlyBrowserTools.has(tool.name))
+      : rawTools;
     return formatAgentDisclosure(assembleAgentTaskRuntime(taskName, {
       agentRuntimeDirectory: this.agentRuntimeDirectory,
       browserTools,
@@ -1564,6 +1577,7 @@ export class CopilotService {
     canvasOwner?: EditionCanvasOwnerContext,
     onActivity?: (update: PackChatActivityUpdate) => void,
     expectedDisclosure?: string,
+    readOnly = false,
   ): Promise<GeneratedChatResponse> {
     if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new Error("Review a chat message before you request a story change.");
@@ -1585,8 +1599,8 @@ export class CopilotService {
       generatedChatResponseSchema,
       normalizeGeneratedChatResponse,
       reasoningEffort as ReasoningEffort | undefined,
-      [], undefined, onMessageDelta, canvasOwner, true,
-      undefined, false, undefined, true, onActivity, "demo-story-single", expectedDisclosure
+      [], undefined, onMessageDelta, readOnly ? undefined : canvasOwner, true,
+      undefined, false, undefined, true, onActivity, "demo-story-single", expectedDisclosure, readOnly
     );
   }
 
@@ -1600,6 +1614,7 @@ export class CopilotService {
     reviewedPageOptions?: { beforeDispatch: () => void },
     onActivity?: (update: PackChatActivityUpdate) => void,
     expectedDisclosure?: string,
+    readOnly = false,
   ): Promise<{ message: string; editions: Array<{ editionId: string; story: Story }> }> {
     if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new Error("Review a chat message before you request a batch story change.");
@@ -1675,7 +1690,8 @@ export class CopilotService {
       true,
       onActivity,
       "demo-story-batch",
-      expectedDisclosure
+      expectedDisclosure,
+      readOnly
     );
   }
 
@@ -1989,7 +2005,8 @@ export class CopilotService {
     includeBrowserTools = false,
     onPackActivity?: (update: PackChatActivityUpdate) => void,
     taskName?: AgentTaskName,
-    expectedDisclosure?: string
+    expectedDisclosure?: string,
+    readOnly = false
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -2003,7 +2020,10 @@ export class CopilotService {
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
     const requestController = new AbortController();
     this.activeRequestController = requestController;
-    const rawBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
+    const allBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
+    const rawBrowserTools = readOnly
+      ? allBrowserTools.filter((tool) => this.planReadOnlyBrowserTools.has(tool.name))
+      : allBrowserTools;
     let stopForToolLoop: ((message: string) => void) | undefined;
     let lastToolFailure: { label: string; reason: string } | undefined;
     const agentRuntime = taskName

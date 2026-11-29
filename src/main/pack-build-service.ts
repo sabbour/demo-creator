@@ -629,6 +629,7 @@ export class PackBuildService {
       components,
       files: inventory,
       references: input.manifest.references,
+      dependencies: input.manifest.dependencies,
       compatibility: input.manifest.compatibility,
       runtimeManifestHash: input.manifest.runtimeManifestHash,
       build: result,

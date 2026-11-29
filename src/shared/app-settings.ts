@@ -6,10 +6,20 @@ export const appSettingsChannels = {
   getRequestDiagnostics: "app-settings:get-request-diagnostics",
   setRequestDiagnostics: "app-settings:set-request-diagnostics",
   getVoicePreferences: "app-settings:get-voice-preferences",
-  setVoicePreferences: "app-settings:set-voice-preferences"
+  setVoicePreferences: "app-settings:set-voice-preferences",
+  getPackBrowserAllSites: "app-settings:get-pack-browser-all-sites",
+  setPackBrowserAllSites: "app-settings:set-pack-browser-all-sites",
+  packBrowserAllSitesChanged: "app-settings:pack-browser-all-sites-changed"
 } as const;
 
 export const requestDiagnosticsSettingSchema = z.boolean();
+export const packBrowserAllSitesSettingSchema = z.boolean();
+
+export const packBrowserAllSitesStatusSchema = z.object({
+  enabled: z.boolean(),
+  storageError: z.string().nullable()
+}).strict();
+export type PackBrowserAllSitesStatus = z.infer<typeof packBrowserAllSitesStatusSchema>;
 
 export const chatModelPreferenceSchema = z.object({
   modelId: z.string().min(1).max(256),

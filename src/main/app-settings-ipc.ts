@@ -1,5 +1,11 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
-import { appSettingsChannels, chatModelPreferenceSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
+import {
+  appSettingsChannels,
+  chatModelPreferenceSchema,
+  packBrowserAllSitesSettingSchema,
+  requestDiagnosticsSettingSchema,
+  type PackBrowserAllSitesStatus
+} from "../shared/app-settings.js";
 import { voicePreferencesSchema } from "../shared/voice.js";
 import type { AppSettingsStore } from "./app-settings-store.js";
 
@@ -8,7 +14,8 @@ export function registerAppSettingsIpc(
   requireTrustedWindow: (event: IpcMainInvokeEvent) => unknown,
   settings: AppSettingsStore,
   isModelAvailable: (model: string) => boolean,
-  isEffortAvailable: (model: string, effort: string) => boolean
+  isEffortAvailable: (model: string, effort: string) => boolean,
+  onPackBrowserAllSitesChanged?: (status: PackBrowserAllSitesStatus) => void
 ): () => void {
   ipc.handle(appSettingsChannels.getRequestDiagnostics, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -45,6 +52,26 @@ export function registerAppSettingsIpc(
     if (args.length !== 1) throw new Error("Voice settings need one preferences object.");
     await settings.setVoicePreferences(voicePreferencesSchema.parse(args[0]));
   });
+  ipc.handle(appSettingsChannels.getPackBrowserAllSites, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length) throw new Error("Pack browser access settings do not accept a payload.");
+    return settings.getPackBrowserAllSites();
+  });
+  ipc.handle(appSettingsChannels.setPackBrowserAllSites, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length !== 1) throw new Error("Pack browser access settings need one boolean.");
+    const enabled = packBrowserAllSitesSettingSchema.parse(args[0]);
+    try {
+      const status = await settings.setPackBrowserAllSites(enabled);
+      onPackBrowserAllSitesChanged?.(status);
+      return status;
+    } catch (error) {
+      if (!enabled) {
+        onPackBrowserAllSitesChanged?.({ enabled: false, storageError: null });
+      }
+      throw error;
+    }
+  });
   return () => {
     ipc.removeHandler(appSettingsChannels.getRequestDiagnostics);
     ipc.removeHandler(appSettingsChannels.setRequestDiagnostics);
@@ -52,5 +79,7 @@ export function registerAppSettingsIpc(
     ipc.removeHandler(appSettingsChannels.setChatModel);
     ipc.removeHandler(appSettingsChannels.getVoicePreferences);
     ipc.removeHandler(appSettingsChannels.setVoicePreferences);
+    ipc.removeHandler(appSettingsChannels.getPackBrowserAllSites);
+    ipc.removeHandler(appSettingsChannels.setPackBrowserAllSites);
   };
 }

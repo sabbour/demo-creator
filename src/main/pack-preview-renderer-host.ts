@@ -6,6 +6,7 @@ import {
   packHashSchema,
   packIdSchema,
   packLimitsV1,
+  packLimitsDependencyV1,
   packPathSchema,
   packRenderProfileSchemaV1,
   type PackComponentV1,
@@ -970,7 +971,7 @@ export class PackPreviewRendererHost {
   }
 
   private validateAssets(assets: readonly PackPreviewAssetV1[], component: PackComponentV1): void {
-    if (!Array.isArray(assets) || assets.length > 128) {
+    if (!Array.isArray(assets) || assets.length > packLimitsDependencyV1.icons + 128) {
       throw new PackPreviewRendererHostError("The Pack preview asset count is invalid.");
     }
     const assetIds = new Set<string>();
@@ -992,7 +993,7 @@ export class PackPreviewRendererHost {
       assetIds.add(assetId);
       handles.add(handle);
       totalBytes += asset.bytes.byteLength;
-      if (totalBytes > packLimitsV1.outputBytes) {
+      if (totalBytes > packLimitsDependencyV1.packageBytes) {
         throw new PackPreviewRendererHostError("The Pack preview asset limit was reached.");
       }
     }

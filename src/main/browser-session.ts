@@ -87,10 +87,16 @@ export class BrowserSession {
     const openOwnedTab = async () => {
       await owner.assertCurrent(expectedOwner);
       const additional = controller.listOwnedTabs(window).length > 0;
-      const opened = await owner.open(controller, window, additional);
+      let opened = await owner.open(controller, window, additional);
       if (opened.kind === "cleanup-pending") {
-        throw new Error("Earlier browser tabs are still closing, so a new tab could not open. " +
-          "Use browser_navigate on an open tab, or wait a few seconds and try once more.");
+        const cleanup = await controller.retryCleanup(window, opened.browserId);
+        if (cleanup.kind === "closed") {
+          await owner.assertCurrent(expectedOwner);
+          opened = await owner.open(controller, window, additional);
+        }
+      }
+      if (opened.kind === "cleanup-pending") {
+        throw new Error("Earlier browser tabs are still closing. Try again in a few seconds.");
       }
       return opened;
     };

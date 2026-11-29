@@ -429,6 +429,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0031](./decisions/0031-versioned-component-pack-consumer-contract.md) | Give the prototype-building agent a [versioned consumer manifest and reusable React templates](../specs/product-packs.md#pack-54--pack-consumer-contract) in the same Component Pack. | Accepted on 2026-11-27; acceptance Planned |
 | [ADR 0032](./decisions/0032-pin-local-pack-dependencies.md) | Let Component Packs [pin accepted local icon Packs](../specs/product-packs.md#pack-55--pack-to-pack-dependencies) and bundle every icon from each pin. | Accepted and amended on 2026-11-27; acceptance Planned |
 | [ADR 0033](./decisions/0033-exchange-immutable-pack-versions.md) | Exchange exact accepted Pack versions as ZIP files and GitHub commits. | Accepted on 2026-11-27; acceptance Planned |
+| [ADR 0034](./decisions/0034-persistent-all-sites-pack-browser-access.md) | Store one shared [Tool permissions → Allow all](../specs/scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed) host preference covering browser access and tool approvals, separate from **Interactive / Plan / Autopilot** modes and controlled by in-chat menu and slash commands. | Proposed on 2026-11-29; acceptance Planned |
 
 ## 10. Quality Requirements
 

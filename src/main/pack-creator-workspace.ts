@@ -3,6 +3,9 @@ import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
 import { parse as parsePublicSuffix } from "tldts";
 import {
+  packDependencySearchRequestSchemaV1,
+} from "../shared/pack-dependency.js";
+import {
   packBriefSchemaV1,
   packCoveragePlanSchemaV1,
   packCreationTaskSchemaV1,
@@ -35,6 +38,7 @@ import {
   packChoiceCardSchemaV1,
   packChoiceSpecSchemaV1,
   resolvePackChoiceRequestSchemaV1,
+  type PackChatExecutionMode,
   type PackChoiceCardV1,
   type PackChoiceSpecV1,
   type ResolvePackChoiceResultV1,
@@ -81,6 +85,7 @@ import {
   packAuthorableFileRoleSchemaV1,
   packIdSchema,
   packLimitsV1,
+  packLimitsDependencyV1,
   packPathSchema,
   packCandidateOutputJsonSchemaV1,
   packComponentSchemaV1,
@@ -196,6 +201,8 @@ import {
   compareTextRuns,
   withTextCheck,
   type TextRun,
+  decodeRgbaPng,
+  encodeRgbaPng,
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
 import {
@@ -220,6 +227,7 @@ import {
   type CapturedContent,
 } from "./capture-content.js";
 import { callPathOf } from "./call-path.js";
+import { renderSafeSvg } from "./safe-media.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -248,6 +256,7 @@ interface PendingPackChatReview {
   stateRevision: number;
   context: string;
   preserveDraft: boolean;
+  mode: PackChatExecutionMode;
   attachments: import("../shared/resources.js").ResourceBlob[];
   evidence: Map<string, PreparedPackEvidenceV1>;
   /** The request that this host-made continuation extends. Its Stop also stops the continuation. */
@@ -269,6 +278,7 @@ interface PendingPackIntakeReview {
   review: PackIntakeReviewV1;
   context: string;
   preserveDraft: boolean;
+  mode: PackChatExecutionMode;
 }
 
 interface ActivePackIntakeRequest extends PendingPackIntakeReview {
@@ -730,7 +740,7 @@ const componentRecordParameter = {
     "additionalProperties false); initialState; testFixtures (fixtureId, purpose \"test-data\", values); " +
     "controls (controlId, targetId, operation, payloadSchema, preconditions, assignments, visibleResult, " +
     "semanticTags); targets (at least one ID); supportedStates (at least one: stateId, values); dependencies " +
-    "(shells, tokens, themes, layouts); evidenceIds; assetIds.",
+    "(shells, tokens, themes, layouts, icons as {packId, iconId}); evidenceIds; assetIds.",
   additionalProperties: true,
 };
 
@@ -789,7 +799,9 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
       for (const state of component.supportedStates) {
         if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`)) continue;
         const receipt = accepted.find((item) => {
-          const capture = item.provenance?.captureContext;
+          const capture = item.provenance && item.provenance.kind !== "accepted-pack"
+            ? item.provenance.captureContext
+            : undefined;
           // A linked evidence ID is the agent's record that the capture shows this component.
           return component.evidenceIds.includes(item.evidenceId) &&
             item.renderProfile?.profileId === profile.profileId && capture !== undefined &&
@@ -1018,6 +1030,36 @@ function listedGaps(gaps: readonly string[], limit: number): string {
   return gaps.length > limit ? `${shown} ${gaps.length - limit} more gaps are listed in Coverage.` : shown;
 }
 
+export function fitIconPng(
+  input: Uint8Array,
+  width: number,
+  height: number,
+): Uint8Array {
+  const image = decodeRgbaPng(input);
+  const scale = Math.min(width / image.width, height / image.height);
+  const targetWidth = Math.max(1, Math.round(image.width * scale));
+  const targetHeight = Math.max(1, Math.round(image.height * scale));
+  const output = new Uint8Array(width * height * 4);
+  const offsetX = Math.floor((width - targetWidth) / 2);
+  const offsetY = Math.floor((height - targetHeight) / 2);
+  for (let y = 0; y < targetHeight; y++) {
+    const sourceY = Math.min(image.height - 1,
+      Math.floor(y * image.height / targetHeight));
+    for (let x = 0; x < targetWidth; x++) {
+      const sourceX = Math.min(image.width - 1,
+        Math.floor(x * image.width / targetWidth));
+      output.set(
+        image.rgba.subarray(
+          (sourceY * image.width + sourceX) * 4,
+          (sourceY * image.width + sourceX + 1) * 4,
+        ),
+        ((y + offsetY) * width + x + offsetX) * 4,
+      );
+    }
+  }
+  return encodeRgbaPng(width, height, output);
+}
+
 /**
  * The empty draft that the host saves when a Component Pack workspace opens. The agent then writes
  * files and component records into it one at a time instead of returning one large candidate.
@@ -1033,6 +1075,7 @@ export function componentPackStarterCandidate(snapshot: PackWorkspaceSnapshotV1)
       product,
     },
     compatibility: snapshot.brief.requestedCompatibility,
+    dependencies: [],
     components: [],
     files: [{
       path: "DESIGN.md",
@@ -1200,7 +1243,10 @@ export interface PackCreatorWorkspaceOptions {
   workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace"> &
     Partial<Pick<MxcPackBuildWorkerService, "operateIconWorkspace" | "runIconWorkspace">>;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
-  library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load" | "delete">;
+  library?: Pick<PackLibraryStore,
+    "accept" | "listRecords" | "load" | "loadIconCollection" | "delete" |
+    "resolveDependencyPins" | "materializeComponentPackDependencies" | "listDependencyChoices" |
+    "listDependents">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   adoptBrowserIntake?(
@@ -1361,10 +1407,18 @@ export class PackCreatorWorkspaceService {
     ) => Promise<void>)(fromScopeKey, toScopeKey);
   }
 
+  private isPlanModeRequestActive(window: ReferenceBrowserWindow): boolean {
+    return this.activePackChatRequests.get(window)?.mode === "plan" ||
+      this.activePackIntakeRequests.get(window)?.mode === "plan";
+  }
+
   private async withActivePackToolWrite<T>(
     window: ReferenceBrowserWindow,
     operation: () => Promise<T>,
   ): Promise<T> {
+    if (this.isPlanModeRequestActive(window)) {
+      throw new Error("Plan mode is active. Return a plan without executing workspace changes.");
+    }
     const activeChat = this.activePackChatRequests.get(window);
     const activeIntake = this.activePackIntakeRequests.get(window);
     if (activeChat) activeChat.selfCommitDepth = (activeChat.selfCommitDepth ?? 0) + 1;
@@ -1446,6 +1500,7 @@ export class PackCreatorWorkspaceService {
       throw new Error("Close the current Pack workspace before starting a new Pack.");
     }
     this.clearPackIntake(window);
+    this.options.browserOwners.clear(window);
     const state = createPackIntakeState(intakeId, kind);
     this.setPackIntake(window, state);
     return structuredClone(state);
@@ -1581,8 +1636,17 @@ export class PackCreatorWorkspaceService {
     const discoveredInventory = await this.options.getDiscoveredInventory?.(
       window, undefined, `intake:${state.intakeId}`);
     const previousAttempt = previousFailedAttempt(state.messages);
+    const mode = request.mode ?? "interactive";
     const prompt = JSON.stringify({
       kind: state.kind,
+      executionMode: mode,
+      ...(mode === "plan" ? {
+        executionModeDirective:
+          "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, or start execution until the user switches out of Plan mode or asks you to execute.",
+      } : mode === "autopilot" ? {
+        executionModeDirective:
+          "AUTOPILOT MODE: Work end-to-end without unnecessary interruption until the Pack is built and validated, unless an explicit rights declaration or required user input is needed.",
+      } : {}),
       conversation: state.messages.filter((message) => message.status === "complete").slice(-40)
         .map(({ role, text }) => ({ role, text })),
       ...(previousAttempt ? { previousAttempt } : {}),
@@ -1604,6 +1668,7 @@ export class PackCreatorWorkspaceService {
       review,
       context: prompt,
       preserveDraft: request.preserveDraft ?? false,
+      mode,
     });
     return review;
   }
@@ -1966,7 +2031,9 @@ export class PackCreatorWorkspaceService {
         ? Boolean(this.options.getIconCollections?.() &&
           this.options.model.generateIconPackChatResponse)
         : Boolean(this.options.model.generatePackChatResponse);
-      if (active.requestedDownload) {
+      if (active.mode === "plan") {
+        // Plan mode stops after presenting the plan without executing downloads or workspace promotion.
+      } else if (active.requestedDownload) {
         await this.runRequestedIntakeDownload(window, active, updated);
       } else if (this.packIntakeReadyForWorkspace(updated) &&
           canContinueWorkspace && !a2uiSurface) {
@@ -2099,7 +2166,9 @@ export class PackCreatorWorkspaceService {
 
   private setPackIntake(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void {
     this.packIntakes.set(window, state);
-    this.options.browserOwners.bindIntake(window, state.intakeId, state.revision);
+    if (!this.options.browserOwners.getBinding(window)) {
+      this.options.browserOwners.bindIntake(window, state.intakeId, state.revision);
+    }
     this.options.onIntakeSnapshot?.(window, structuredClone(state));
   }
 
@@ -2137,7 +2206,8 @@ export class PackCreatorWorkspaceService {
           "Get the full icon library from the source and build the Pack. If the source offers the icons " +
             "as download files, such as a ZIP archive, use those files." +
             (inventory ? " A discovered inventory exists; check it with pack_inventory_status." : ""),
-          active.controller.signal);
+          active.controller.signal,
+          active.mode);
       }
     } else {
       const opened = this.currentPackChatWorkspace(window);
@@ -2147,7 +2217,7 @@ export class PackCreatorWorkspaceService {
       }
       const continued = await this.continuePromotedPackChat(
         window, binding, active.review.modelId,
-        active.review.message, active.controller.signal);
+        active.review.message, active.controller.signal, active.mode);
       const proposed = [...continued.changeSets].reverse()
         .find((item) => item.status === "proposed" && "candidate" in item);
       if (proposed) {
@@ -2185,6 +2255,7 @@ export class PackCreatorWorkspaceService {
               active.review.modelId,
               componentCandidateContinuationMessage,
               active.controller.signal,
+              active.mode,
             );
           }
         }
@@ -2332,9 +2403,10 @@ export class PackCreatorWorkspaceService {
     modelId: string,
     message: string,
     signal: AbortSignal,
+    mode: PackChatExecutionMode = "interactive",
   ): Promise<PackChatStateV1> {
     const review = await this.preparePackChat(window, {
-      binding, message, modelId, preserveDraft: true,
+      binding, message, modelId, preserveDraft: true, mode,
     });
     const operation = this.sendPackChat(window, {
       binding, reviewId: review.reviewId,
@@ -2802,6 +2874,39 @@ export class PackCreatorWorkspaceService {
     });
     return [
       tool(
+        "pack_list_dependency_choices",
+        "List accepted local icon Pack versions that can be pinned. Filter by name or Pack ID.",
+        { query: { type: "string" } },
+        [],
+        async (raw) => {
+          const { query = "" } = z.strictObject({ query: z.string().max(256).optional() }).parse(raw);
+          return JSON.stringify({ choices: await this.listPackDependencies(query) });
+        },
+      ),
+      tool(
+        "pack_search_dependency_icons",
+        "Search the exact pinned icon Pack dependencies by saved name, category, or keyword. " +
+          "Use visual-match with current reviewed Pack evidence to rank safe SVG and PNG candidates.",
+        {
+          mode: { type: "string", enum: ["search", "visual-match"] },
+          query: { type: "string" },
+          category: { type: "string" },
+          evidenceId: { type: "string" },
+          region: {
+            type: "object",
+            properties: {
+              x: { type: "integer" }, y: { type: "integer" },
+              width: { type: "integer" }, height: { type: "integer" },
+            },
+            required: ["x", "y", "width", "height"],
+            additionalProperties: false,
+          },
+          limit: { type: "integer", minimum: 1, maximum: 64 },
+        },
+        ["mode"],
+        async (raw) => this.searchPackDependencyIcons(window, raw),
+      ),
+      tool(
         "pack_workspace_list",
         "List files in the current Pack task workspace.",
         {},
@@ -3122,6 +3227,9 @@ export class PackCreatorWorkspaceService {
       skipPermission: true,
       handler: async (_args, invocation) => {
         try {
+          if (this.isPlanModeRequestActive(window)) {
+            throw new Error("Plan mode is active. Return a plan without executing workspace builds.");
+          }
           const current = assertCurrent();
           if (invocation.signal?.aborted) throw new Error("The icon Pack build was cancelled.");
           const task = this.activePackChatRequests.get(window);
@@ -3514,6 +3622,22 @@ export class PackCreatorWorkspaceService {
     ];
   }
 
+  private readonly planModeReadOnlyTools = new Set<string>([
+    "canvas_list_capabilities",
+    "canvas_get_state",
+    "pack_workspace_list",
+    "pack_workspace_read",
+    "pack_record_schema",
+    "pack_inventory_status",
+    "pack_evidence_list",
+    "pack_evidence_read",
+    "browser_state",
+    "browser_snapshot",
+    "browser_list_tabs",
+    "browser_read_page",
+    "browser_viewport_screenshot",
+  ]);
+
   guardQueuedDownloadTools(
     window: ReferenceBrowserWindow,
     tools: readonly Tool[],
@@ -3524,6 +3648,12 @@ export class PackCreatorWorkspaceService {
       return {
         ...tool,
         handler: async (args, invocation) => {
+          if (this.isPlanModeRequestActive(window) && !this.planModeReadOnlyTools.has(tool.name)) {
+            return {
+              textResultForLlm: "Plan mode is active. Return a plan without executing browser mutations, downloads, or workspace writes.",
+              resultType: "failure" as const,
+            };
+          }
           if (!this.activePackChatRequests.get(window) &&
               this.activePackIntakeRequests.get(window)?.requestedDownload) {
             return {
@@ -4174,6 +4304,9 @@ export class PackCreatorWorkspaceService {
     const snapshot = workspace.service.currentSnapshot();
     const evidenceId = `evidence-${randomUUID()}`;
     const bytes = masking.bytes ?? capture.bytes;
+    if (capture.provenance.kind === "accepted-pack") {
+      throw new Error("An accepted Pack receipt cannot create browser evidence.");
+    }
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
@@ -4524,9 +4657,13 @@ export class PackCreatorWorkspaceService {
       handler: async (args) => {
         try {
           // Canvas writes run in order with captures and workspace writes, so two saves never overlap.
-          return name === "canvas_invoke_action"
-            ? await this.runWorkspaceToolInOrder(window, () => handler(args))
-            : await handler(args);
+          if (name === "canvas_invoke_action") {
+            if (this.isPlanModeRequestActive(window)) {
+              throw new Error("Plan mode is active. Return a plan without executing Canvas actions.");
+            }
+            return await this.runWorkspaceToolInOrder(window, () => handler(args));
+          }
+          return await handler(args);
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
@@ -4717,6 +4854,114 @@ export class PackCreatorWorkspaceService {
     return [...workspaces, ...intakes];
   }
 
+  async listPackDependencies(query = ""): Promise<Array<{
+    packId: string; version: string; contentHash: string; name: string; iconCount: number;
+  }>> {
+    if (!this.options.library) throw new Error("The local Pack library is unavailable.");
+    return this.options.library.listDependencyChoices(query);
+  }
+
+  async listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>> {
+    if (!this.options.library) throw new Error("The local Pack library is unavailable.");
+    return this.options.library.listDependents(packId);
+  }
+
+  async searchPackDependencyIcons(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<string> {
+    const workspace = this.requireWorkspace(window);
+    const snapshot = workspace.service.currentSnapshot();
+    const request = packDependencySearchRequestSchemaV1.parse(requestValue);
+    if (!this.options.library || !snapshot.candidate?.output.dependencies.length) {
+      throw new Error("Add an accepted icon Pack dependency before searching dependency icons.");
+    }
+    const icons = await this.options.library.resolveDependencyPins(
+      snapshot.candidate.output.dependencies,
+    );
+    if (request.mode === "search") {
+      const terms = request.query.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+      const matched = icons.filter((icon) =>
+        (!request.category || icon.category?.toLocaleLowerCase().includes(
+          request.category.toLocaleLowerCase())) &&
+        terms.every((term) =>
+          [icon.iconId, icon.name, icon.category, ...(icon.keywords ?? [])]
+            .filter(Boolean).join(" ").toLocaleLowerCase().includes(term)))
+      const matches = matched.slice(0, request.limit ?? 32);
+      return JSON.stringify({
+        mode: "search",
+        totalCandidates: icons.length,
+        truncated: matched.length > matches.length,
+        results: matches.map((icon) => ({
+          packId: icon.packId, iconId: icon.iconId,
+          displayName: icon.name ?? icon.iconId,
+          category: icon.category, keywords: icon.keywords,
+        })),
+      });
+    }
+    const receipt = snapshot.selectedEvidence.find((item) => item.evidenceId === request.evidenceId);
+    if (!receipt || receipt.representation !== "screenshot" || !isAcceptedPackEvidenceReview(receipt)) {
+      throw new Error("The dependency icon comparison needs current reviewed Pack evidence.");
+    }
+    const evidence = await workspace.evidenceStore.read(receipt);
+    if (evidence.mimeType !== "image/png") throw new Error("Visual icon matching needs PNG evidence.");
+    if (request.region.width * request.region.height > packLimitsDependencyV1.visualPixels) {
+      throw new Error("The dependency icon region exceeds the visual-match pixel limit.");
+    }
+    const source = cropPng(evidence.bytes, request.region);
+    const query = request.query?.toLocaleLowerCase();
+    const filtered = icons.filter((icon) => {
+      if (request.category &&
+          !icon.category?.toLocaleLowerCase().includes(request.category.toLocaleLowerCase())) {
+        return false;
+      }
+      if (!query) return true;
+      return [icon.iconId, icon.name, icon.category, ...(icon.keywords ?? [])]
+        .filter(Boolean)
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(query);
+    });
+    const candidates = filtered.slice(0, packLimitsDependencyV1.visualCandidates);
+    const ranked = candidates.flatMap((icon) => {
+      if (icon.bytes.byteLength > packLimitsV1.outputBytes) return [];
+      let rendered: Uint8Array;
+      if (icon.mime === "image/svg+xml") {
+        rendered = fitIconPng(
+          renderSafeSvg(Buffer.from(icon.bytes), Math.max(
+            request.region.width,
+            request.region.height,
+          ), 1),
+          request.region.width,
+          request.region.height,
+        );
+      } else if (icon.mime === "image/png") {
+        rendered = fitIconPng(icon.bytes, request.region.width, request.region.height);
+      } else {
+        return [];
+      }
+      const comparison = compareComponentPngs(source, rendered, { differingPixelRatio: 1 });
+      if (comparison.differingPixelRatio === null) return [];
+      return [{ icon, score: 1 - comparison.differingPixelRatio }];
+    }).sort((left, right) => right.score - left.score).slice(0, request.limit ?? 10);
+    const tied = ranked.length > 1 &&
+      Math.abs(ranked[0]!.score - ranked[1]!.score) <= 0.001;
+    return JSON.stringify({
+      mode: "visual-match",
+      result: !ranked.length ? "no-match" : tied || ranked[0]!.score < 0.98 ? "ambiguous" : "match",
+      totalCandidates: icons.length,
+      comparedCandidates: candidates.length,
+      truncated: filtered.length > candidates.length,
+      results: ranked.map(({ icon, score }) => ({
+        packId: icon.packId,
+        iconId: icon.iconId,
+        displayName: icon.name ?? icon.iconId,
+        category: icon.category,
+        score,
+      })),
+    });
+  }
+
   async listAcceptedPacks(): Promise<Array<PackLibraryRecordV1 & { usedByProjectCount?: number }>> {
     if (!this.options.library) throw new Error("The accepted Pack library is unavailable.");
     const records = await this.options.library.listRecords();
@@ -4728,6 +4973,21 @@ export class PackCreatorWorkspaceService {
 
   async deletePack(window: ReferenceBrowserWindow, idValue: unknown): Promise<boolean> {
     const id = packIdSchema.parse(idValue);
+    const drafts = await this.options.store.listWorkspaces();
+    const savedDependents: Array<{ packId: string; version: string }> = [];
+    for (const draft of drafts) {
+      if (draft.kind !== "draft") continue;
+      const stored = await this.options.store.loadWorkspace(draft.workspaceId);
+      const pin = stored?.snapshot.candidate?.output.dependencies.find((item) => item.packId === id);
+      if (pin) savedDependents.push({
+        packId: stored!.snapshot.candidate!.output.identity.packId,
+        version: pin.version,
+      });
+    }
+    if (savedDependents.length) {
+      throw new Error(`Cannot delete ${id}. These saved drafts depend on its exact versions: ` +
+        savedDependents.map((item) => `${item.packId}@${item.version}`).join(", ") + ".");
+    }
     const componentOpen = this.workspacesById.get(id);
     if (componentOpen) this.close(componentOpen.window);
     const active = this.activePackChatRequests.get(window);
@@ -5309,6 +5569,12 @@ export class PackCreatorWorkspaceService {
       request.binding.workspaceId,
       this.packChatKind(workspace),
     );
+    const mode: PackChatExecutionMode = request.mode ?? "interactive";
+    const executionModeDirective = mode === "plan"
+      ? "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, modify workspace records, or run pack_build until the user switches out of Plan mode or asks you to execute."
+      : mode === "autopilot"
+        ? "AUTOPILOT MODE: Work end-to-end without unnecessary interruption until the Pack is built and validated, unless an explicit rights declaration or required user input is needed."
+        : undefined;
     let contextSummary: string;
     let prompt: string;
     let attachments: import("../shared/resources.js").ResourceBlob[] = [];
@@ -5333,6 +5599,8 @@ export class PackCreatorWorkspaceService {
         "no original icon bytes",
       ].join(", ");
       prompt = JSON.stringify({
+        executionMode: mode,
+        ...(executionModeDirective ? { executionModeDirective } : {}),
         brief: snapshot.brief,
         selectedIcons: snapshot.assets.filter((asset) => asset.selected).map((asset) => ({
           assetId: asset.assetId,
@@ -5395,6 +5663,8 @@ export class PackCreatorWorkspaceService {
         ...(context.selected.length ? [`${context.selected.length} selected evidence ${context.selected.length === 1 ? "item" : "items"}`] : []),
       ].join(", ");
       prompt = JSON.stringify({
+        executionMode: mode,
+        ...(executionModeDirective ? { executionModeDirective } : {}),
         brief: snapshot.brief,
         references: selectedReferences,
         candidate: snapshot.candidate?.output
@@ -5440,6 +5710,7 @@ export class PackCreatorWorkspaceService {
       evidence,
       context: prompt,
       preserveDraft: request.preserveDraft ?? false,
+      mode,
     });
     return review;
   }
@@ -5525,11 +5796,20 @@ export class PackCreatorWorkspaceService {
       ? componentPackProgress(workspace.workspace.service.currentSnapshot())
       : null;
     active.completion = this.runPackChatRequest(window, active);
-    if (workspace.kind !== "component" || pending.continuationOf || progressBefore === null) {
+    if (workspace.kind !== "component" || pending.continuationOf || progressBefore === null ||
+        pending.mode === "plan") {
       return active.completion;
     }
     active.completion = this.continueComponentPackWhileProgressing(
-      window, workspace.workspace, review, active.completion, progressBefore);
+      window,
+      workspace.workspace,
+      review,
+      active.completion,
+      progressBefore,
+      pending.mode === "autopilot"
+        ? { turnId: review.reviewId, firstCount: 1, limit: 25, autopilot: true }
+        : undefined,
+    );
     return active.completion;
   }
 
@@ -6850,6 +7130,33 @@ export class PackCreatorWorkspaceService {
         };
       });
       activity.emitTerminal("complete", responseMessage);
+      if (active.mode === "autopilot" && workspace.kind === "icons") {
+        const iconWorkspace = this.options.getIconCollections?.();
+        const iconSnapshot = iconWorkspace?.currentSnapshot(window);
+        if (iconWorkspace && iconSnapshot &&
+            iconSnapshot.candidate?.status === "validated-candidate" &&
+            iconSnapshot.candidate.packageContentHash) {
+          try {
+            const record = await iconWorkspace.acceptLibrary(window, {
+              binding: iconWorkspaceBinding(iconSnapshot),
+              packageContentHash: iconSnapshot.candidate.packageContentHash,
+            });
+            return await this.appendContinuationNote(
+              window,
+              iconSnapshot.workspaceId,
+              review.reviewId,
+              `Autopilot accepted and saved icon Pack version ${record.version} to the Pack library.`,
+            );
+          } catch (error) {
+            return await this.appendContinuationNote(
+              window,
+              iconSnapshot.workspaceId,
+              review.reviewId,
+              `Autopilot built the icon Pack, but could not accept it automatically: ${copilotErrorMessage(error)}`,
+            );
+          }
+        }
+      }
       return committed;
     } catch (error) {
       const stopped = active.controller.signal.aborted;
@@ -7299,6 +7606,7 @@ export class PackCreatorWorkspaceService {
     const entry = pending?.get(request.captureId);
     if (!entry) return false;
     if (!sameBinding(entry.binding, request.binding) ||
+        entry.capture.provenance.kind === "accepted-pack" ||
         entry.capture.provenance.workspaceGeneration !== owner.ownerGeneration) {
       throw new Error("The browser capture changed before it was discarded.");
     }
@@ -7320,6 +7628,7 @@ export class PackCreatorWorkspaceService {
     const pending = this.pendingBrowserCaptures.get(window)?.get(review.captureId);
     if (!pending || !sameBinding(pending.binding, review.binding) ||
         pending.capture.sha256 !== review.sha256 ||
+        pending.capture.provenance.kind === "accepted-pack" ||
         pending.capture.provenance.workspaceGeneration !== owner.ownerGeneration) {
       throw new Error("The browser capture changed before it was reviewed.");
     }
@@ -7839,7 +8148,7 @@ export class PackCreatorWorkspaceService {
     review: PackChatReviewV1,
     first: Promise<PackChatStateV1>,
     progressBefore: string,
-    approved?: { turnId: string; firstCount: number; limit: number },
+    approved?: { turnId: string; firstCount: number; limit: number; autopilot?: boolean },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
     const loop = {
@@ -7865,7 +8174,37 @@ export class PackCreatorWorkspaceService {
         if (!reply || (reply.status !== "complete" && !guardStop) || reply.choice?.status === "pending") return state;
         const snapshot = workspace.service.currentSnapshot();
         const gaps = componentPackRemainingGaps(snapshot);
-        if (!gaps.length) return state;
+        if (!gaps.length) {
+          if (approved?.autopilot && snapshot.candidate && snapshot.build?.status === "succeeded") {
+            const binding = workspaceBinding(snapshot);
+            try {
+              const preview = await workspace.service.libraryAcceptanceData(binding);
+              if (preview.canAccept && preview.packageContentHash) {
+                const record = await workspace.service.acceptLibrary(binding, preview.packageContentHash);
+                return await this.appendContinuationNote(
+                  window,
+                  snapshot.workspaceId,
+                  turnId,
+                  `Autopilot accepted and saved version ${record.version} to the Pack library.`,
+                );
+              }
+              return await this.appendContinuationNote(
+                window,
+                snapshot.workspaceId,
+                turnId,
+                `Autopilot completed the Pack build, but acceptance needs review: ${preview.blockers.join(" ")}`,
+              );
+            } catch (error) {
+              return await this.appendContinuationNote(
+                window,
+                snapshot.workspaceId,
+                turnId,
+                `Autopilot completed the Pack build, but could not accept it automatically: ${copilotErrorMessage(error)}`,
+              );
+            }
+          }
+          return state;
+        }
         const progress = componentPackProgress(snapshot);
         // A turn without changes, such as an answer to a question, does not start continuation.
         if (count === 1 && progress === previous) return state;
@@ -7888,6 +8227,7 @@ export class PackCreatorWorkspaceService {
                 "another tool, or move to the next page." : ""),
             modelId: review.modelId,
             preserveDraft: true,
+            mode: approved?.autopilot ? "autopilot" : "interactive",
           });
           const pending = this.pendingPackChatReviews.get(window);
           if (pending?.review.reviewId === next.reviewId) pending.continuationOf = loop.requestId;

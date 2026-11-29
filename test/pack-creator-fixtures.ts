@@ -216,6 +216,7 @@ export function makeCandidate(
       product: snapshot.brief.product,
     },
     compatibility: snapshot.brief.requestedCompatibility,
+    dependencies: [],
     components: [{
       componentId: "overview",
       name: "Overview",
@@ -238,7 +239,7 @@ export function makeCandidate(
       controls: [],
       targets: ["overview-root"],
       supportedStates: [{ stateId: "default", values: {} }],
-      dependencies: { shells: [], tokens: [], themes: [], layouts: [] },
+      dependencies: { shells: [], tokens: [], themes: [], layouts: [], icons: [] },
       evidenceIds: [evidenceId],
       assetIds: [],
     }],

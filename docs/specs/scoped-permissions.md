@@ -15,6 +15,13 @@ are not implemented. Their acceptance checks remain Planned. The current
 implementation still follows the earlier grant-based baseline below until the
 amendment is delivered.
 
+**Tool permissions Allow all amendment:** Proposed on 2026-11-29.
+**Acceptance:** Planned. Replaces a browser-only switch with one shared
+**Tool permissions → Allow all** opt-in control and policy covering browser
+access and other tool approvals. See
+[ADR 0034](../architecture/decisions/0034-persistent-all-sites-pack-browser-access.md)
+and [PERM-11](#perm-11--shared-tool-permissions-allow-all-proposed).
+
 ## Problem and goals
 
 Existing restrictions are spread across use-case code. Pack preview denies
@@ -155,6 +162,63 @@ view, and local audit records. Network access is not the only permission type.
   preview runtime on 2026-11-18. The exception is implemented for this Pack
   preview path only. It does not change PERM-10 for other uses or replace the
   required runtime checks.
+
+<a id="perm-11--shared-tool-permissions-allow-all-proposed"></a>
+
+- **PERM-11 — Shared Tool permissions → Allow all (Proposed):** Because browser
+  access is a tool, one shared **Tool permissions** preference and in-chat
+  control (**Default** vs **Allow all**) governs browser access and other tool
+  approvals together instead of a separate browser-only switch.
+  - **Default:** **Off** (**Default** / per-rule approvals). Existing scoped
+    grants (`PERM-3`, `PERM-4`) and per-Pack site approvals (**Allow for this
+    Pack** / **Do not allow**) remain the default. A missing preference on a
+    new or existing profile is normal default-off behavior, not a storage error.
+  - **Scope when Allow all is on:** Skips tool-approval prompts for valid
+    requests wherever the shared tool permission policy applies—covering
+    browser tool approvals and existing shared tool capabilities—and
+    overrides prior per-Pack **Do not allow** site denials while enabled
+    without deleting saved grants or per-Pack records. Explicit user browser
+    sharing (**Share** / **Take over** / **Stop**) remains required where the
+    workflow requires an author-shared browser, and **Interactive** mode still
+    requires explicit inline acceptance of proposed Story changes (`PERM-9`)
+    and separate Pack library acceptance.
+  - **Opt-in, toggle, and persistence:** Control **Allow all** exclusively
+    from the shared **Tool permissions** choice in the in-chat menu (separate
+    from **Mode**: **Interactive / Plan / Autopilot**) and the discoverable
+    local slash command in chat (`CHAT-43`, `CHAT-63`), not on the
+    application Settings page. Keep **Settings → Permissions** (`PERM-5`) for
+    reviewing and revoking saved individual grants. Both in-chat affordances
+    read and update the same host-owned boolean preference in `userData`
+    outside project, Pack, and MXC files, persist across sessions and app
+    restarts until turned off, and show the active **Allow all** state
+    visibly in chat. Enabling requires explicit author confirmation
+    disclosing that **Allow all** runs tool approvals without prompting and
+    lets browser tools access websites using the browser's signed-in sessions
+    (Windows SSO and WebView2 cookies).
+  - **Hard exclusions (never bypassed by Allow all):** **Allow all** never
+    bypasses `PERM-2` technical checks, URL/redirect/frame/download security
+    checks, credential-field blocks, offline MXC sandbox containment
+    (`PERM-8`, `PERM-10`), manual browser sharing and takeover (**Share** /
+    **Take over** / **Stop**), explicit user **Send** consent, one-time
+    destructive confirmations (`PERM-9`), **rights declarations**,
+    **publishing** (`ADR 0033`), **Interactive**-mode Story change acceptance
+    (`PERM-9`), or **Mode**-governed Pack library acceptance (`Interactive`
+    keeps acceptance manual; only `Autopilot` accepts and saves validated
+    Packs automatically). Turning on **Allow all** never switches mode to
+    **Autopilot**, and choosing **Autopilot** never turns on **Allow all**.
+  - **Disable and fail-closed errors:** Keep turning **Allow all** off from
+    the in-chat menu or slash command accessible at all times, including
+    during an active request. Turning **Allow all** off applies immediately to
+    subsequent tool dispatches, restores saved grants and per-Pack
+    approval/denial records, and stops in-flight operations authorized only by
+    **Allow all** before committing unapproved effects. If existing preference
+    storage is corrupt, wrong-type, a symbolic link, or unsafe, fail closed to
+    **off** and show the error in chat; if enabling fails to save, keep
+    **off** in memory; if disabling fails to save, turn **off** immediately
+    in memory and report the save error in chat. How Electron main evaluates
+    the preference alongside `policy/permissions.rego` is an implementation
+    choice as long as Main stays the sole authority and enforces technical
+    checks before any allow.
 
 ## Contracts and boundaries
 
@@ -299,6 +363,9 @@ release, or deployment.
 | Failed-save close remains safe in the inline approval surface. | Force a close save failure. Verify Retry saves before close, Quit without saving requires a fresh explicit choice and leaves the last saved project unchanged, and Cancel keeps the app and edits open. Verify no remembered permission chooses discard. | Planned |
 | Send needs no extra page-preview/redaction confirmation. | Test user-initiated Send of the exact current payload, with authentication, transport, revision, cancellation, and replay checks intact; a grant alone must not send. | Passing reference-browser and IPC fixture tests cover Send without the removed confirmation, exact payload transport, stale-dispatch and owner fences, and replay rejection. Live UI acceptance remains unverified. |
 | Actual runtime facts and named probe rules replace manual acceptance and blanket warning denial. | Test supported and unsupported hosts/runtimes, real probe failures, informational/optional/unclassified warnings, required capability failures, and unchanged sandbox lifecycle reporting. | Passing fixture tests cover optional identity-less proxy warnings, unknown warnings with required facts intact, denial when a requested proxy capability is not established, and termination for the known permissive-learning security warning. Probe errors, missing tiers, DACL augmentation, and sandbox status are also covered. Live native runtime behavior remains unverified. |
+| Shared Tool permissions → Allow all defaults to off and requires explicit in-chat opt-in (PERM-11). | Start with a clean profile and with existing preferences lacking the flag. Verify no storage error appears, both the in-chat **Tool permissions** menu and local slash command show default/off, no Allow-all toggle sits on the application Settings page, and browser/tool operations still prompt per existing rules. | Planned |
+| Shared Tool permissions → Allow all persists across sessions, includes browser and tool approvals, and preserves hard exclusions (PERM-11). | Opt in via the in-chat menu and separately via the slash command after verifying the signed-in-session and tool-approval warning. Verify zero model turns on the slash command, synchronized state, visible active indicator, and persistence across restart for browser tool approvals and shared tool capabilities wherever the shared tool policy applies. Verify `PERM-2` technical checks, URL/redirect/frame/download checks, credential-field blocks, offline MXC containment, explicit browser **Share**/**Take over**/**Stop**, explicit **Send**, **Interactive** Story change acceptance, destructive confirmations, rights declarations, publishing, and Mode independence stay enforced. | Planned |
+| Disabling Tool permissions → Allow all stays available during active requests, takes effect immediately, and fails closed on storage errors (PERM-11). | Turn **Allow all** off from the menu and slash command both at rest and during an active request; verify immediate return to saved scoped grants and per-Pack approval/denial records, and verify in-flight unapproved work stops before committing. Inject corrupt, symlinked, and unwritable preference storage; verify corrupt reads stay **off**, failed enable writes stay **off** in memory, failed disable writes turn **off** immediately in memory with an in-chat error, and untrusted update requests are rejected. | Planned |
 
 ## Rollout and compatibility
 

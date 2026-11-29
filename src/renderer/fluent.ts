@@ -155,6 +155,70 @@ const buttonUpdates = new WeakMap<HTMLButtonElement, {
   }): void;
 }>();
 let rootsObserver: MutationObserver | undefined;
+let nativeOverlayVisibility:
+  | ((token: object, open: boolean) => void | Promise<void>)
+  | undefined;
+
+export function setFluentOverlayVisibilityHandler(
+  handler: (token: object, open: boolean) => void | Promise<void>
+): void {
+  nativeOverlayVisibility = handler;
+}
+
+function useFluentOverlayVisibility(
+  onOpenChange?: (event: unknown, data: { open: boolean }) => void
+): {
+  open: boolean;
+  onOpenChange(event: unknown, data: { open: boolean }): void;
+} {
+  const token = React.useRef<object>({});
+  const sequence = React.useRef(0);
+  const mounted = React.useRef(true);
+  const [open, setOpen] = React.useState(false);
+  React.useEffect(() => {
+    return () => {
+      mounted.current = false;
+      sequence.current++;
+      void nativeOverlayVisibility?.(token.current, false);
+    };
+  }, []);
+  return {
+    open,
+    onOpenChange: (event, data) => {
+      const nextSequence = ++sequence.current;
+      onOpenChange?.(event, data);
+      if (!data.open) {
+        setOpen(false);
+        void nativeOverlayVisibility?.(token.current, false);
+        return;
+      }
+      void Promise.resolve(nativeOverlayVisibility?.(token.current, true)).then(() => {
+        if (mounted.current && sequence.current === nextSequence) setOpen(true);
+      }).catch(() => {
+        if (mounted.current && sequence.current === nextSequence) setOpen(false);
+      });
+    }
+  };
+}
+
+function FluentOverlayMenu(
+  props: React.ComponentProps<typeof Menu>
+): ReactElement {
+  const overlay = useFluentOverlayVisibility();
+  const onOpenChange = props.onOpenChange;
+  return React.createElement(
+    Menu,
+    {
+      ...props,
+      open: overlay.open,
+      onOpenChange: (event, data) => {
+        onOpenChange?.(event, data);
+        overlay.onOpenChange(event, data);
+      }
+    },
+    props.children
+  );
+}
 
 interface MountedRoot {
   container: HTMLElement;
@@ -388,7 +452,7 @@ export function fluentDocumentMenu(
   actions: DocumentMenuAction[]
 ): HTMLElement {
   let currentActions = actions;
-  const { host, mounted } = createFluentNode(() => React.createElement(Menu, { children: [
+  const { host, mounted } = createFluentNode(() => React.createElement(FluentOverlayMenu, { children: [
     React.createElement(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
       React.createElement(Button, {
         appearance: "transparent", size: "small", className: "document-menu-trigger",
@@ -942,6 +1006,7 @@ function FluentDropdownView({
   searchable: boolean;
 }): ReactElement {
   const [query, setQuery] = React.useState<string | undefined>();
+  const overlay = useFluentOverlayVisibility();
   controller.resetSearch = () => setQuery(undefined);
   const selected = controller.options.find((option) => option.value === controller.value);
   const normalizedQuery = query?.trim().toLocaleLowerCase();
@@ -985,6 +1050,8 @@ function FluentDropdownView({
         selectedOptions: selected ? [selected.value] : [],
         disabled: controller.disabled,
         freeform: false,
+        open: overlay.open,
+        onOpenChange: overlay.onOpenChange,
         onChange: (event) => setQuery(event.currentTarget.value),
         onOptionSelect: handleOptionSelect
       },
@@ -999,6 +1066,8 @@ function FluentDropdownView({
       value: selected?.label ?? "",
       selectedOptions: selected ? [selected.value] : [],
       disabled: controller.disabled,
+      open: overlay.open,
+      onOpenChange: overlay.onOpenChange,
       onOptionSelect: handleOptionSelect
     },
     ...options

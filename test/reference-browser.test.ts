@@ -1369,6 +1369,41 @@ test("late Pack layout follows the live owned browser in the same window", async
   assert.equal(h.controller.ownedControlTarget(h.window)?.browserId, second.browserId);
 });
 
+test("late Pack layout does not close a live owned browser during transient native readiness", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const first = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(first.kind, "ready");
+  if (first.kind !== "ready") throw new Error("The first Pack browser did not open.");
+
+  const second = await h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(second.kind, "ready");
+  if (second.kind !== "ready") throw new Error("The second Pack browser did not open.");
+  await h.controller.close(h.window, first.browserId);
+  const replacement = h.hosts[1]!;
+  replacement.ready = false;
+  replacement.loaded = false;
+
+  await h.controller.layout(h.window, first.browserId, {
+    x: 4, y: 6, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+
+  replacement.ready = true;
+  replacement.loaded = true;
+  await h.controller.layout(h.window, second.browserId, {
+    x: 8, y: 10, width: 90, height: 60, sequence: 2, overlayEpoch: 0,
+  });
+  assert.equal(replacement.closed, false);
+  assert.deepEqual(replacement.bounds, { x: 8, y: 10, width: 90, height: 60 });
+});
+
 test("Pack target-tab open survives a same-workspace revision change", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {
@@ -4830,6 +4865,27 @@ test("failed navigation hides the latest layout and restores it only after recov
   host.navigationCompleted?.();
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(host.visible, false);
+});
+
+test("navigation completion ignores transient native layout readiness", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  host.ready = false;
+  host.loaded = false;
+
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(host.closed, false);
+  host.ready = true;
+  host.loaded = true;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, true);
+  await controller.close(window, browserId);
 });
 
 test("navigation failure during native layout keeps the host hidden and recoverable", async () => {

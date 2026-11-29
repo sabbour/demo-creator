@@ -94,12 +94,15 @@ export const packIntakeResponseSchemaV1 = z.strictObject({
 });
 export type PackIntakeResponseV1 = z.infer<typeof packIntakeResponseSchemaV1>;
 
+import { packChatExecutionModeSchema } from "./pack-chat.js";
+
 export const packIntakePrepareRequestSchemaV1 = z.strictObject({
   intakeId: packIdSchema,
   revision: z.number().int().nonnegative(),
   message: z.string().trim().min(1).max(16_384),
   modelId: packIdSchema,
   preserveDraft: z.boolean().optional(),
+  mode: packChatExecutionModeSchema.optional(),
 });
 export type PackIntakePrepareRequestV1 = z.infer<typeof packIntakePrepareRequestSchemaV1>;
 

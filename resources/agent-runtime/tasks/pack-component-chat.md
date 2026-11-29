@@ -18,6 +18,14 @@ Fidelity audit skills as one workflow.
    component, read its source rules with `browser_component_css` (reference
    only; write your own code). Never click live controls
    to create a layout state, enter data, or submit a form.
+   When the author asks to reuse icons, list candidates with
+   `pack_list_dependency_choices`. Ask the author to choose if names or
+   versions match more than one item. Use only exact selected pins in the candidate.
+   Search those libraries with `pack_search_dependency_icons` by saved name,
+   category, or keyword. Use visual-match only with current Pack-owned,
+   reviewed evidence. Record each icon as `{packId, iconId}` in the component's
+   `dependencies.icons`. Never choose a look-alike from a tie or incomplete
+   comparison. Do not change a pin without the author's action.
 3. Save measurements as they arrive. The host opens the Component Pack
    with an empty saved draft, so write it file by file from the start.
    Use `pack_workspace_write` for each file: `DESIGN.md` (role `design`),

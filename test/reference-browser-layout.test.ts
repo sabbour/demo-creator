@@ -696,6 +696,47 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
     expectedOwnerGeneration: 3
   });
 
+  test("an agent browser open shows the Browser tab before the native tab exists", async () => {
+    const source = await readFile("src/renderer/index.ts", "utf8");
+    const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+    const declarations = file.statements.filter((item) =>
+      ts.isFunctionDeclaration(item) &&
+      ["showBrowserForAgentTabOpen", "keepAgentBrowserVisible"].includes(item.name?.text ?? ""));
+    assert.equal(declarations.length, 2);
+    const context = {
+      handledVisibleBrowserActionSequence: 0,
+      m1dBrowserAgentState: {
+        action: { sequence: 4, label: "Opening target tab", requiresVisibleBrowser: true },
+      },
+      m1dReferenceBrowserState: null,
+      m1dBrowserPaneOpen: true,
+      m1dBrowserTabActive: true,
+      render: () => {},
+      requestAnimationFrame: (callback: () => void) => callback(),
+      layoutM1dReferenceBrowser: async () => { layouts += 1; },
+      receiveM1dReferenceBrowserState: () => {},
+      window: { demoCreator: { referenceBrowser: { activeState: async () => ({
+        kind: "ready",
+        protocolVersion: 3,
+        browserId: "browser-4",
+      }) } } },
+      setTimeout,
+    };
+    let layouts = 0;
+    const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    const show = runInNewContext(`${code}; showBrowserForAgentTabOpen`, context) as () => void;
+
+    show();
+
+    assert.equal(context.m1dBrowserPaneOpen, true);
+    assert.equal(context.m1dBrowserTabActive, true);
+    assert.equal(context.handledVisibleBrowserActionSequence, 4);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(layouts >= 1);
+  });
+
   test("production wiring resolves an owned manual browser for author viewport changes", async () => {
     const source = await readFile("src/main/app.ts", "utf8");
     assert.match(source,

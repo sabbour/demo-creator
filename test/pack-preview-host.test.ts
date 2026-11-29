@@ -52,7 +52,7 @@ function fixture(): PackPreviewHostOpenV1 {
     controls: [],
     targets: ["overview-root"],
     supportedStates: [{ stateId: "default", values: {} }],
-    dependencies: { shells: [], tokens: [], themes: [], layouts: [] },
+    dependencies: { shells: [], tokens: [], themes: [], layouts: [], icons: [] },
     evidenceIds: [],
     assetIds: [],
   } as PackComponentV1;

@@ -129,6 +129,7 @@ import { flushAutosaveBeforeClose, registerProjectAutosaveIpc } from "./project-
 import { autosaveIpcChannels } from "../shared/autosave.js";
 import { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
+import { appSettingsChannels } from "../shared/app-settings.js";
 import { AppSettingsStore } from "./app-settings-store.js";
 import { registerAppSettingsIpc } from "./app-settings-ipc.js";
 import {
@@ -280,6 +281,8 @@ const permissions = new PermissionService(app.getPath("userData"), async (reques
     buttons, defaultId: 0, cancelId: 0, noLink: true
   });
   return available[result.response] ?? "deny";
+}, {
+  isToolPermissionsAllowAllEnabled: () => appSettingsStore.isPackBrowserAllSitesEnabledSync()
 });
 function permissionContext(): { workspace?: string; stillCurrent: () => boolean } {
   const generation = permissionGeneration;
@@ -394,8 +397,16 @@ copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure
 registerAppSettingsIpc(
   ipcMain, requireTrustedAppWindow, appSettingsStore,
   model => copilot.isModelAvailable(model),
-  (model, effort) => copilot.isReasoningEffortAvailable(model, effort)
+  (model, effort) => copilot.isReasoningEffortAvailable(model, effort),
+  status => {
+    for (const candidate of BrowserWindow.getAllWindows()) {
+      if (!candidate.isDestroyed()) {
+        candidate.webContents.send(appSettingsChannels.packBrowserAllSitesChanged, status);
+      }
+    }
+  }
 );
+void appSettingsStore.getPackBrowserAllSites().catch(() => undefined);
 const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
   electronSmoke ? undefined : new LinkMetadataService(new SafeLinkFetcher(
     undefined, undefined, (origin, signal, facts) =>
@@ -505,12 +516,12 @@ copilot.setBrowserToolsProvider((taskName) => {
       : [];
   }
   return mainWindow
-    ? [
+    ? chat.guardStoryPlanTools([
         ...(browserAgentControls.has(mainWindow.id)
           ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "project" })
           : []),
         ...canvasTools,
-      ]
+      ])
     : [];
 });
 copilot.setBrowserRequestLifecycleListener((active) => {
@@ -757,8 +768,7 @@ packWorkspaces = new PackCreatorWorkspaceService({
   rediscoverIconInventory: async (window, packScopeKey) => {
     const control = getBrowserAgentControl(window as BrowserWindow);
     const state = control.state();
-    if (!state.browserId) return null;
-    const inventory = await control.rediscoverIconInventory(state.browserId, packScopeKey);
+    const inventory = await control.rediscoverIconInventory(state.browserId ?? "", packScopeKey);
     if (!inventory) return null;
     return {
       pageUrl: inventory.pageUrl,
@@ -1525,6 +1535,7 @@ function createWindow(): void {
     getOwnerToken: browserOwnerToken,
     userDataDirectory: app.getPath("userData"),
     permissionService: permissions,
+    isPackBrowserAllSitesEnabled: () => appSettingsStore.isPackBrowserAllSitesEnabledSync(),
     getRequestSignal: () => copilot.currentRequestSignal(),
     onStopped: (details) => {
       void copilot.recordLifecycle("browser-share-stopped", details).catch(() => undefined);
@@ -1548,11 +1559,9 @@ function createWindow(): void {
         packScopeKey,
       ),
     onOriginApprovalOutcome: ({ origin, outcome }) => {
-      if (outcome !== "approved" && outcome !== "denied") {
-        void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
-          console.error("Browser origin approval diagnostic logging failed:", error);
-        });
-      }
+      void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
+        console.error("Browser origin approval diagnostic logging failed:", error);
+      });
     },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
@@ -2260,7 +2269,8 @@ ipcMain.handle(
     modelId: unknown,
     reasoningEffort: unknown,
     sessionId: unknown,
-    userMessageId: unknown
+    userMessageId: unknown,
+    mode: unknown
   ) => {
   requireTrustedAppWindow(event);
   if (resources.isBusy) throw new Error("Wait for resource enrichment to finish.");
@@ -2273,7 +2283,7 @@ ipcMain.handle(
   }
   const history = await chatMetadata.history(context, session);
   return sendAndRecordChatTurn(
-    () => chat.sendMessage(messageText, targetId, modelId, reasoningEffort, history),
+    () => chat.sendMessage(messageText, targetId, modelId, reasoningEffort, history, mode),
     chatMetadata,
     context,
     { sessionId: session, userMessageId: userId, editionIds: [targetId], message: requiredString(messageText, "Message") }
@@ -2366,7 +2376,7 @@ registerChatBatchIpcHandlers(
   requireTrustedAppWindow,
   waitForSmokeSave,
   beforeGuardedProjectWrite,
-  async (message, editionIds, modelId, expectedVersion, reasoningEffort, references, sessionId, userMessageId) => {
+  async (message, editionIds, modelId, expectedVersion, reasoningEffort, references, sessionId, userMessageId, mode) => {
     const targets = z.array(z.string().min(1)).min(1).max(100).parse(editionIds);
     const session = requiredString(sessionId, "Chat session ID");
     const userId = z.string().uuid().parse(userMessageId);
@@ -2376,7 +2386,7 @@ registerChatBatchIpcHandlers(
     }
     const history = await chatMetadata.history(context, session);
     return sendAndRecordChatTurn(
-      () => chat.sendBatchMessage(message, targets, modelId, expectedVersion, reasoningEffort, references, history),
+      () => chat.sendBatchMessage(message, targets, modelId, expectedVersion, reasoningEffort, references, history, mode),
       chatMetadata,
       context,
       { sessionId: session, userMessageId: userId, editionIds: targets, message: requiredString(message, "Message") }

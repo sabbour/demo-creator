@@ -58,7 +58,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const hasEvidence = (ids: string[]) => ids.length > 0 && ids.every((id) => reviewed.has(id));
   const screenshot = (id: string, profileId: string, stateId: string) => {
     const receipt = reviewed.get(id);
-    const capturedState = receipt?.provenance?.captureContext?.stateId;
+    const capturedState = receipt?.provenance &&
+      receipt.provenance.kind !== "accepted-pack"
+      ? receipt.provenance.captureContext?.stateId
+      : undefined;
     return selected.has(id) && receipt?.representation === "screenshot" &&
       receipt.renderProfile?.profileId === profileId &&
       (capturedState === undefined || capturedState === stateId) ? receipt : undefined;

@@ -445,6 +445,139 @@ test("deletes an accepted Pack package and record and rejects paths outside stor
   /outside its root/u);
 });
 
+test("resolves exact icon dependency pins and bundles the full inventory", async (t) => {
+  const root = path.join(process.cwd(), `.pack-dependencies-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const iconManifest = createPackIconCollectionManifestV2("azure-icons", "1.2.3");
+  const iconBytes = Buffer.from("offline icon bytes");
+  const validationBytes = Buffer.from("offline icon validation evidence");
+  const iconPackage = {
+    manifest: iconManifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(iconManifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(iconBytes) },
+      { path: "validation/icons.txt", bytes: new Uint8Array(validationBytes) },
+    ],
+  };
+  const iconInspection = await import("../src/shared/pack-validation.js")
+    .then((module) => module.computePackContentHashV2IconCollection(
+      new TextEncoder().encode(iconPackage.manifestYaml), iconManifest.files, sha256));
+  const iconRecord = await library.acceptIconCollection(
+    iconPackage, iconInspection, "local-author", "2026-11-27T00:00:00.000Z");
+  const { executableDraft } = await makeExecutableFixture();
+  const candidate = executableDraft.manifest.components[0]!;
+  const manifest = {
+    ...executableDraft.manifest,
+    status: "draft" as const,
+    blockedReasons: ["Resolve the pinned dependency inventory."],
+    dependencies: [{
+      packId: iconRecord.packId,
+      version: iconRecord.version,
+      contentHash: iconRecord.contentHash,
+    }],
+    components: [{ ...candidate, dependencies: {
+      ...candidate.dependencies,
+      icons: [{ packId: iconRecord.packId, iconId: "icon-record" }],
+    } }],
+  };
+  const draft: PackDraftPackageV1 = {
+    ...executableDraft,
+    manifest: manifest as PackDraftPackageV1["manifest"],
+    manifestYaml: stringifyPackManifestYaml(manifest as PackDraftPackageV1["manifest"], sha256),
+  };
+  const bundled = await library.materializeComponentPackDependencies(draft);
+  assert.equal(bundled.manifest.dependencies[0]!.contentHash, iconRecord.contentHash);
+  assert.equal(bundled.manifest.bundledDependencyIcons.length, 1);
+  assert.equal(bundled.manifest.bundledDependencyIcons[0]!.packId, iconRecord.packId);
+  assert.equal(bundled.manifest.bundledDependencyIcons[0]!.iconId, "icon-record");
+  assert.match(bundled.manifest.consumerManifestPath!, /consumer\/manifest\.json/u);
+  const consumer = JSON.parse(new TextDecoder().decode(
+    bundled.files.find((file) => file.path === "consumer/manifest.json")!.bytes));
+  assert.equal(consumer.dependencyIcons.length, 1);
+  assert.equal(consumer.componentIconUsage.length, 1);
+  assert.equal(bundled.manifest.validation.some((record) => record.status === "passing"), false);
+  const dependencyReceipt = bundled.manifest.references.find((receipt) =>
+    receipt.provenance?.kind === "accepted-pack");
+  assert.equal(dependencyReceipt?.capturedAt, "2026-11-06T00:00:00Z");
+  assert.deepEqual(await library.listDependents(iconRecord.packId), []);
+  await assert.rejects(
+    library.resolveDependencyPins([{
+      ...bundled.manifest.dependencies[0]!,
+      contentHash: "0".repeat(64),
+    }]),
+    /changed content/u,
+  );
+  await assert.rejects(
+    library.materializeComponentPackDependencies({
+      ...draft,
+      manifest: {
+        ...draft.manifest,
+        components: draft.manifest.components.map((component) => ({
+          ...component,
+          dependencies: {
+            ...component.dependencies,
+            icons: [{ packId: iconRecord.packId, iconId: "removed-icon" }],
+          },
+        })),
+      } as PackDraftPackageV1["manifest"],
+    }),
+    /missing from the pinned inventory/u,
+  );
+  const dependentRecord = {
+    schemaVersion: 1 as const,
+    status: "accepted" as const,
+    packId: bundled.manifest.identity.packId,
+    version: bundled.manifest.identity.version,
+    contentHash: packageHash(bundled),
+    packageLocator: "",
+    acceptance: {
+      actor: "local-author" as const,
+      authorId: "local-author",
+      acceptedAt: "2026-11-27T01:00:00.000Z",
+      contentHash: packageHash(bundled),
+    },
+    inspectedValidationHashes: [{ validationId: "validation-schema", sha256: "a".repeat(64) }],
+  };
+  const dependentKey = sha256(new TextEncoder().encode(JSON.stringify([
+    dependentRecord.packId, dependentRecord.version,
+  ])));
+  dependentRecord.packageLocator = `pack-${dependentKey.slice(0, 48)}`;
+  const libraryRoot = path.join(root, "pack-library");
+  await fs.mkdir(path.join(libraryRoot, "records"), { recursive: true });
+  await fs.mkdir(path.join(libraryRoot, "packages", dependentKey), { recursive: true });
+  await fs.writeFile(
+    path.join(libraryRoot, "records", `${dependentKey}.json`),
+    JSON.stringify(dependentRecord),
+  );
+  await fs.writeFile(
+    path.join(libraryRoot, "packages", dependentKey, "manifest.yaml"),
+    bundled.manifestYaml,
+  );
+  assert.deepEqual(await library.listDependents(iconRecord.packId),
+    [{ packId: dependentRecord.packId, version: dependentRecord.version }]);
+  await assert.rejects(library.delete(iconRecord.packId), /depend on it/u);
+  const originalLoader = library.loadIconCollection.bind(library);
+  await library.resolveDependencyPins(bundled.manifest.dependencies);
+  (library as unknown as { loadIconCollection: typeof library.loadIconCollection })
+    .loadIconCollection = async () => { throw new Error("cache missed"); };
+  assert.equal((await library.resolveDependencyPins(bundled.manifest.dependencies)).length, 1);
+  (library as unknown as { loadIconCollection: typeof library.loadIconCollection })
+    .loadIconCollection = originalLoader;
+  (library as unknown as { loadIconCollection: typeof library.loadIconCollection })
+    .loadIconCollection = async () => { throw new Error("listing loaded package files"); };
+  assert.equal((await library.listDependencyChoices("Azure"))[0]?.packId, iconRecord.packId);
+  (library as unknown as { loadIconCollection: typeof library.loadIconCollection })
+    .loadIconCollection = originalLoader;
+  const originalComponentLoader = library.load.bind(library);
+  (library as unknown as { load: typeof library.load })
+    .load = async () => { throw new Error("dependent listing loaded package files"); };
+  assert.equal((await library.listDependents(iconRecord.packId))[0]?.packId,
+    dependentRecord.packId);
+  (library as unknown as { load: typeof library.load }).load = originalComponentLoader;
+});
+
 test("saves incomplete fidelity results without installing them", async (t) => {
   const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
   const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);

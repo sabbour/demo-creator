@@ -334,11 +334,15 @@ export const packChatSendRequestSchemaV1 = z.strictObject({
 });
 export type PackChatSendRequestV1 = z.infer<typeof packChatSendRequestSchemaV1>;
 
+export const packChatExecutionModeSchema = z.enum(["interactive", "plan", "autopilot"]);
+export type PackChatExecutionMode = z.infer<typeof packChatExecutionModeSchema>;
+
 export const packChatPrepareRequestSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   message: z.string().trim().min(1).max(16_384),
   modelId: packIdSchema,
   preserveDraft: z.boolean().optional(),
+  mode: packChatExecutionModeSchema.optional(),
 });
 export type PackChatPrepareRequestV1 = z.infer<typeof packChatPrepareRequestSchemaV1>;
 

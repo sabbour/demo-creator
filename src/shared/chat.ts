@@ -4,6 +4,15 @@ import type { DemoProject, Story } from "./model.js";
 import { normalizeGeneratedStory, validateStory } from "./validation.js";
 
 export const chatRoles = ["user", "assistant"] as const;
+export const chatExecutionModes = ["interactive", "plan", "autopilot"] as const;
+export const chatExecutionModeSchema = z.enum(chatExecutionModes);
+export type ChatExecutionMode = z.infer<typeof chatExecutionModeSchema>;
+
+export function parseChatExecutionMode(value: unknown): ChatExecutionMode {
+  if (value === undefined) return "interactive";
+  return chatExecutionModeSchema.parse(value);
+}
+
 export const chatOutcomes = [
   "pending",
   "sent",
@@ -75,6 +84,7 @@ export interface ChatRequestPreview {
   responseSchema: Record<string, unknown>;
   reasoningEffort?: string;
   contextWindowTokens?: number;
+  mode?: ChatExecutionMode;
 }
 
 export type ChatRequestDetails = Omit<ChatRequestPreview, "consentId">;
@@ -82,6 +92,8 @@ export type ChatRequestDetails = Omit<ChatRequestPreview, "consentId">;
 export interface ChatSendResult {
   candidate: ChatCandidate;
   details: ChatRequestDetails;
+  mode?: ChatExecutionMode;
+  applied?: ChatApplyResult;
   metadataError?: string;
 }
 
@@ -132,6 +144,7 @@ export interface ChatBatchPromptPayload {
   references?: ChatReferenceContext[];
   history?: ChatConversationTurn[];
   proposal?: { editions: Array<{ editionId: string; story: Story }> };
+  mode?: ChatExecutionMode;
 }
 
 export interface ChatConversationTurn {
@@ -144,6 +157,7 @@ export interface ChatSinglePromptPayload {
   story: Story;
   history?: ChatConversationTurn[];
   proposal?: { story: Story };
+  mode?: ChatExecutionMode;
 }
 
 export interface ReviewedPageChatContextV3 {
@@ -194,6 +208,7 @@ export interface ChatBatchRequestPreview {
   responseSchema: Record<string, unknown>;
   reasoningEffort?: string;
   contextWindowTokens?: number;
+  mode?: ChatExecutionMode;
 }
 
 export type ChatBatchRequestDetails = Omit<ChatBatchRequestPreview, "consentId">;
@@ -217,6 +232,8 @@ export interface ChatBatchCandidate {
 export interface ChatBatchSendResult {
   candidate: ChatBatchCandidate;
   details: ChatBatchRequestDetails;
+  mode?: ChatExecutionMode;
+  applied?: ChatApplyResult;
   sessionId?: string;
   assistantMessageId?: string;
   metadataError?: string;
@@ -258,7 +275,8 @@ const chatBatchPromptShape = {
   references: z.array(z.object({
     referenceId: nonBlank,
     representation: referenceRepresentationSchema
-  }).strict()).optional()
+  }).strict()).optional(),
+  mode: chatExecutionModeSchema.optional()
 };
 
 const hasBatchContext = (value: { editions: unknown[]; references?: unknown[] | undefined }) =>
@@ -323,7 +341,8 @@ const chatSinglePromptSchema = z.object({
     role: z.enum(chatRoles),
     text: z.string().min(1).max(16_000)
   }).strict()).max(40).optional(),
-  proposal: z.object({ story: z.unknown() }).strict().optional()
+  proposal: z.object({ story: z.unknown() }).strict().optional(),
+  mode: chatExecutionModeSchema.optional()
 }).strict();
 
 export function validateChatSinglePrompt(value: unknown): ChatSinglePromptPayload {
@@ -332,7 +351,8 @@ export function validateChatSinglePrompt(value: unknown): ChatSinglePromptPayloa
     message: parsed.message,
     story: validateStory(parsed.story),
     ...(parsed.history ? { history: validateConversationHistory(parsed.history) } : {}),
-    ...(parsed.proposal ? { proposal: { story: validateStory(parsed.proposal.story) } } : {})
+    ...(parsed.proposal ? { proposal: { story: validateStory(parsed.proposal.story) } } : {}),
+    ...(parsed.mode ? { mode: parsed.mode } : {})
   };
 }
 
@@ -390,7 +410,8 @@ function normalizeChatBatchPrompt(
     editions,
     ...(parsed.references ? { references: parsed.references } : {}),
     ...(history ? { history } : {}),
-    ...(proposal ? { proposal } : {})
+    ...(proposal ? { proposal } : {}),
+    ...(parsed.mode ? { mode: parsed.mode } : {})
   };
 }
 

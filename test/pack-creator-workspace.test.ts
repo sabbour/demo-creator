@@ -29,12 +29,14 @@ import {
 import { chatStreamChannel, type ChatStreamEvent } from "../src/shared/chat-stream.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { packVersionFieldError } from "../src/shared/packs.js";
+import { packDependencySearchRequestSchemaV1 } from "../src/shared/pack-dependency.js";
 import type { PackIntakeResponseV1, PackIntakeStateV1 } from "../src/shared/pack-intake.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, fitIconPng, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
@@ -191,6 +193,24 @@ function createHarness(
     ...(decodeImage ? { decodeImage } : {}),
     ...(getIconCollections ? { getIconCollections } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
+    library: {
+      resolveDependencyPins: async () => [{
+        packId: "azure-icons",
+        version: "1.0.0",
+        iconId: "add",
+        assetId: "dependency-icon-add",
+        name: "Add",
+        category: "action",
+        keywords: ["plus", "create"],
+        mime: "image/png",
+        bytes: Uint8Array.from(Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/rV8AAAAASUVORK5CYII=",
+          "base64")),
+        originalPath: "icons/add.png",
+        evidenceId: "icon-add",
+        originalBytes: new Uint8Array(),
+      }],
+    } as unknown as NonNullable<PackCreatorWorkspaceOptions["library"]>,
   });
   return {
     service,
@@ -241,6 +261,25 @@ test("workspace routes candidate validation to the main service", async () => {
     kind: "validate-candidate",
     binding,
   }), /Create and save a materialized Pack candidate before validation/i);
+});
+
+test("dependency icon search is bounded to the current Pack pins", async () => {
+  assert.throws(() => packDependencySearchRequestSchemaV1.parse({
+    mode: "search",
+    query: "create",
+    limit: 65,
+  }), /Too big/u);
+  assert.throws(() => packDependencySearchRequestSchemaV1.parse({
+    mode: "visual-match",
+    evidenceId: "evidence-primary",
+    region: { x: 0, y: 0, width: 1, height: 1 },
+  }), /query or category/u);
+  const fitted = decodeRgbaPng(fitIconPng(
+    encodeRgbaPng(1, 1, new Uint8Array([255, 0, 0, 255])),
+    7,
+    3,
+  ));
+  assert.deepEqual([fitted.width, fitted.height], [7, 3]);
 });
 
 test("Pack response validation rejects filler and no-op icon changes", () => {
@@ -2164,6 +2203,24 @@ test("Pack intake owns a revisioned browser and close clears only that intake", 
   await harness.service.cancelPackIntake(harness.window, state.intakeId);
   assert.equal(harness.browserOwners.getBrowserBinding(harness.window), null);
   assert.equal(harness.service.currentPackIntake(harness.window), null);
+});
+
+test("late intake state updates do not replace an adopted workspace owner", () => {
+  const harness = createHarness(async () => null, true);
+  const intake = harness.service.startPackIntake(harness.window, "intake-late-update");
+  const intakeOwner = harness.browserOwners.getBrowserBinding(harness.window)!;
+  if (intakeOwner.kind !== "pack-intake") throw new Error("Expected an intake owner.");
+  const workspace = harness.browserOwners.adoptIntake(
+    harness.window, intakeOwner, "workspace-adopted", 0, realpathSync("."),
+  );
+  assert.equal(workspace.ownerRequestId, intakeOwner.ownerRequestId);
+
+  const updated = harness.service.savePackIntakeDraft(
+    harness.window, intake.intakeId, "Late intake draft.",
+  );
+
+  assert.equal(updated.revision, intake.revision + 1);
+  assert.equal(harness.browserOwners.getBinding(harness.window), workspace);
 });
 
 test("workspace creation safely adopts the current intake browser owner", async () => {
@@ -4855,7 +4912,9 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.deepEqual(viewEvents, [`show ${captureInput.profileId} 100`, "state hover #overview", "box", "state end", "restore"],
     "the state is shown during the capture and removed before the view is restored");
   assert.match(JSON.parse(capturedRaw as string).reviewNote, /Saved for author review: Synthetic fixture/u);
-  assert.equal(evidence.receipt.provenance?.captureContext?.stateId, "default");
+  assert.equal(evidence.receipt.provenance?.kind === "synthetic-browser-fixture"
+    ? evidence.receipt.provenance.captureContext?.stateId
+    : undefined, "default");
   assert.equal(evidence.receipt.rights, undefined);
   const linkedDuringCapture = harness.service.currentSnapshot(harness.window)!;
   assert.deepEqual(
@@ -6359,6 +6418,8 @@ test("a component scope opens an empty saved draft, so the agent writes files an
     assert.deepEqual(draft.files.map((file) => file.path), ["DESIGN.md"]);
     const tools = h.service.workspaceTools(h.window);
     toolNames.push(tools.map((tool) => tool.name));
+    assert.ok(toolNames[0]!.includes("pack_list_dependency_choices"));
+    assert.ok(toolNames[0]!.includes("pack_search_dependency_icons"));
     const call = async (name: string, args: unknown) =>
       await tools.find((tool) => tool.name === name)!.handler!(args, {} as never);
     const component = makeCandidate(h.service.currentSnapshot(h.window)!).components[0]!;

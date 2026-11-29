@@ -114,6 +114,10 @@ test("batch chat IPC forwards all arguments and waits before Apply and Undo", as
     await invoke(chatBatchIpcChannels.send, "Edit edition A", ["edition-a"], "model", "revision", "high", references),
     { kind: "sent" }
   );
+  assert.deepEqual(
+    await invoke(chatBatchIpcChannels.send, "Edit edition A", ["edition-a"], "model", "revision", "high", references, undefined, undefined, "autopilot"),
+    { kind: "sent" }
+  );
   assert.deepEqual(await invoke(chatBatchIpcChannels.refresh, "candidate"), { id: "candidate" });
   await invoke(chatBatchIpcChannels.discard, "candidate");
   assert.deepEqual(await invoke(chatBatchIpcChannels.apply, "candidate"), { kind: "applied" });
@@ -122,6 +126,7 @@ test("batch chat IPC forwards all arguments and waits before Apply and Undo", as
   assert.deepEqual(events, [
     ["send", "Edit both", ["edition-a", "edition-b"], "model", "revision", "high", references],
     ["send", "Edit edition A", ["edition-a"], "model", "revision", "high", references],
+    ["send", "Edit edition A", ["edition-a"], "model", "revision", "high", references, undefined, "autopilot"],
     ["refresh", "candidate"],
     ["discard", "candidate"],
     ["save"],

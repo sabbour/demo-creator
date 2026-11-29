@@ -6,6 +6,7 @@ import {
   packHashSchema,
   packIdSchema,
   packLimitsV1,
+  packLimitsDependencyV1,
   packPathSchema,
   packRenderProfileSchemaV1,
   type PackComponentV1,
@@ -325,7 +326,8 @@ export class PackPreviewHost {
     const snapshot = packSurfaceSnapshotSchemaV1.parse(inputValue.snapshot);
     const entryPath = packPathSchema.parse(inputValue.entryPath);
     if (!Array.isArray(inputValue.resources) || !Array.isArray(inputValue.assets) ||
-        inputValue.resources.length > packLimitsV1.files - 2 || inputValue.assets.length > 128) {
+        inputValue.resources.length > packLimitsV1.files - 2 ||
+        inputValue.assets.length > packLimitsDependencyV1.icons + 128) {
       throw new PackPreviewIsolationError("The Pack preview resource inventory is invalid.");
     }
     let inputBytes = 0;
@@ -421,7 +423,7 @@ export class PackPreviewHost {
   }
 
   private validateAssets(assets: readonly PackPreviewAssetV1[], component: PackComponentV1): void {
-    if (!Array.isArray(assets) || assets.length > 128) {
+    if (!Array.isArray(assets) || assets.length > packLimitsDependencyV1.icons + 128) {
       throw new PackPreviewIsolationError("The Pack preview asset count is invalid.");
     }
     const ids = new Set<string>();

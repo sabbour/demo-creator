@@ -1,10 +1,23 @@
 import React, { type ReactElement } from "react";
 import {
   Button, Input, Menu, MenuTrigger, MenuPopover, MenuList, MenuItem,
-  MenuItemRadio, MenuGroup, MenuGroupHeader
+  MenuItemRadio, MenuGroup, MenuGroupHeader, MenuDivider
 } from "@fluentui/react-components";
 import type { ModelChoice } from "../shared/ipc.js";
+import type { PackChatExecutionMode } from "../shared/pack-chat.js";
 import { ProviderIcon } from "./provider-icons.js";
+
+export interface ComposerToolPermissionsState {
+  allSitesEnabled: boolean;
+  allSitesBusy: boolean;
+  allSitesError: string | null;
+  onAllSitesChange(enabled: boolean): void;
+}
+
+export interface ComposerPackControlsState {
+  mode: PackChatExecutionMode;
+  onMode(mode: PackChatExecutionMode): void;
+}
 
 export interface ComposerSettingsState {
   models: ModelChoice[];
@@ -13,17 +26,62 @@ export interface ComposerSettingsState {
   disabled: boolean;
   onModel(value: string): void;
   onEffort(value: string): void;
+  packControls?: ComposerPackControlsState;
+  toolPermissions?: ComposerToolPermissionsState;
+  onMenuOpenChange?(token: object, open: boolean): void | Promise<void>;
 }
 
 const h = React.createElement;
-const menu = (
-  props: Omit<React.ComponentProps<typeof Menu>, "children"> & { key?: string },
-  trigger: ReactElement,
-  popup: ReactElement
-): ReactElement => h(Menu, { ...props, children: [trigger, popup] });
+
+function OverlayMenu({
+  state,
+  trigger,
+  popup,
+  onOpenChange,
+  ...props
+}: Omit<React.ComponentProps<typeof Menu>, "children" | "onOpenChange" | "open"> & {
+  state: ComposerSettingsState;
+  trigger: ReactElement;
+  popup: ReactElement;
+  onOpenChange?: React.ComponentProps<typeof Menu>["onOpenChange"];
+}): ReactElement {
+  const token = React.useRef<object>({});
+  const sequence = React.useRef(0);
+  const mounted = React.useRef(true);
+  const [open, setOpen] = React.useState(false);
+  React.useEffect(() => () => {
+    mounted.current = false;
+    sequence.current++;
+    void state.onMenuOpenChange?.(token.current, false);
+  }, []);
+  return h(Menu, {
+    ...props,
+    open,
+    onOpenChange: (event, data) => {
+      const nextSequence = ++sequence.current;
+      onOpenChange?.(event, data);
+      if (!data.open) {
+        setOpen(false);
+        void state.onMenuOpenChange?.(token.current, false);
+        return;
+      }
+      void Promise.resolve(state.onMenuOpenChange?.(token.current, true)).then(() => {
+        if (mounted.current && sequence.current === nextSequence) setOpen(true);
+      }).catch(() => {
+        if (mounted.current && sequence.current === nextSequence) setOpen(false);
+      });
+    },
+    children: [trigger, popup]
+  });
+}
 
 export function ComposerSettings({ state }: { state: ComposerSettingsState }): ReactElement {
   const [query, setQuery] = React.useState("");
+  const menu = (
+    props: Omit<React.ComponentProps<typeof Menu>, "children" | "open"> & { key?: string },
+    trigger: ReactElement,
+    popup: ReactElement
+  ): ReactElement => h(OverlayMenu, { ...props, state, trigger, popup });
   const model = state.models.find((item) => item.id === state.modelId);
   const effort = state.effort || model?.defaultReasoningEffort || "Default";
   const effortLabel = effort.charAt(0).toUpperCase() + effort.slice(1);
@@ -32,20 +90,110 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
       disabled: state.disabled, title: id === "chat-model-trigger" ? label : undefined,
       "aria-label": id === "chat-mode-trigger" ? "Choose mode" : "Model settings" },
       h("span", { className: "composer-trigger-label" }, label)));
+  const packControls = state.packControls;
+  const toolPermissions = state.toolPermissions;
+  const activeMode = packControls?.mode ?? "interactive";
+  const activeModeLabel = activeMode === "plan" ? "Plan"
+    : activeMode === "autopilot" ? "Autopilot"
+      : "Interactive";
+  const modeLabel = toolPermissions?.allSitesEnabled
+    ? `${activeModeLabel} · Allow all`
+    : activeModeLabel;
+  const modeTrigger = h(MenuTrigger, { disableButtonEnhancement: true },
+    h(Button, {
+      id: "chat-mode-trigger",
+      appearance: "transparent",
+      size: "small",
+      className: toolPermissions?.allSitesEnabled
+        ? "composer-text-trigger composer-text-trigger-active"
+        : "composer-text-trigger",
+      disabled: state.disabled && !toolPermissions?.allSitesEnabled,
+      title: toolPermissions?.allSitesEnabled
+        ? `${activeModeLabel} · Allow all: Tool approvals and Pack browser site access are allowed across sessions until turned off.`
+        : activeModeLabel,
+      "aria-label": toolPermissions
+        ? `Mode: ${activeModeLabel}. Tool permissions: ${toolPermissions.allSitesEnabled ? "Allow all" : "Ask before running"}`
+        : "Choose mode",
+    }, h("span", { className: "composer-trigger-label" }, modeLabel)));
+  const modeItems: Array<[string, string, string, boolean]> = packControls
+    ? [
+        ["interactive", "Interactive", "Step-by-step collaboration", false],
+        ["plan", "Plan", "Plan first, execute when ready", false],
+        ["autopilot", "Autopilot", "End-to-end execution without interruption", false],
+      ]
+    : [
+        ["interactive", "Interactive", "Step-by-step collaboration", false],
+        ["plan", "Plan", "Unavailable: no candidate output.", true],
+        ["autopilot", "Autopilot", "Unavailable: no multi-step execution.", true],
+      ];
   const mode = menu({ positioning: { position: "above", align: "start" } },
-    trigger("chat-mode-trigger", "Interactive"),
+    modeTrigger,
     h(MenuPopover, { className: "composer-menu mode-menu" },
-      h(MenuList, { checkedValues: { mode: ["interactive"] }, "aria-label": "Mode" },
+      h(MenuList, { checkedValues: { mode: [activeMode] }, "aria-label": "Mode" },
         h(MenuGroupHeader, null, "Mode"),
-        ...[
-          ["interactive", "Interactive", "Review changes before applying."],
-          ["plan", "Plan", "Unavailable: no candidate output."],
-          ["autopilot", "Autopilot", "Unavailable: no multi-step execution."]
-        ].map(([value, name, subtitle]) => h(MenuItemRadio, {
-          key: value, name: "mode", value: value!, disabled: value !== "interactive"
+        ...modeItems.map(([value, name, subtitle, disabled]) => h(MenuItemRadio, {
+          key: value,
+          id: `chat-mode-${value}`,
+          name: "mode",
+          value,
+          disabled: disabled || state.disabled,
+          onClick: () => {
+            if (!disabled && !state.disabled && packControls) {
+              packControls.onMode(value as PackChatExecutionMode);
+            }
+          },
         }, h("span", { className: "composer-menu-item-copy" },
           h("span", null, name), h("span", { className: "composer-menu-subtitle" }, subtitle))))
-      )));
+      ),
+      ...(toolPermissions ? [
+        h(MenuDivider, { key: "pack-permissions-divider" }),
+        menu({
+          key: "pack-tool-permissions",
+          positioning: { position: "after", align: "end", fallbackPositions: ["before"] },
+        },
+        h(MenuTrigger, { disableButtonEnhancement: true },
+          h(MenuItem, {
+            id: "pack-tool-permissions-trigger",
+            secondaryContent: toolPermissions.allSitesEnabled ? "Allow all" : "Ask",
+            "aria-label": "Tool permissions",
+          }, "Tool permissions")),
+        h(MenuPopover, { className: "composer-menu pack-permissions-menu" },
+          h(MenuList, {
+            checkedValues: {
+              packBrowserAccess: [toolPermissions.allSitesEnabled ? "approve-all" : "ask-per-site"],
+            },
+            "aria-label": "Tool permissions",
+          },
+          h(MenuGroupHeader, null, "Tool permissions"),
+          h(MenuItemRadio, {
+            key: "ask-per-site",
+            id: "pack-browser-access-per-site",
+            name: "packBrowserAccess",
+            value: "ask-per-site",
+            disabled: toolPermissions.allSitesBusy,
+            onClick: () => toolPermissions.onAllSitesChange(false),
+          }, h("span", { className: "composer-menu-item-copy" },
+            h("span", null, "Ask before running (default)"),
+            h("span", { className: "composer-menu-subtitle" }, "Approve tools and websites per request."))),
+          h(MenuItemRadio, {
+            key: "approve-all",
+            id: "pack-browser-access-all-sites",
+            name: "packBrowserAccess",
+            value: "approve-all",
+            disabled: state.disabled || toolPermissions.allSitesBusy,
+            onClick: () => {
+              if (!state.disabled) toolPermissions.onAllSitesChange(true);
+            },
+          }, h("span", { className: "composer-menu-item-copy" },
+            h("span", null, "Allow all"),
+            h("span", { className: "composer-menu-subtitle" },
+              "Allow tool approvals (fetch links, open links, clipboard, apply changes) and Pack browser access to all websites across sessions until turned off. Uses your browser's signed-in sessions (Windows SSO and cookies).")))),
+          h("div", { className: "composer-context-readonly" },
+            "Keeps URL, redirect, frame, download, credential-field, takeover, rights declaration, and publishing approvals active."),
+          ...(toolPermissions.allSitesError ? [
+            h("div", { key: "error", className: "composer-menu-error", role: "alert" }, toolPermissions.allSitesError)
+          ] : [])))
+      ] : [])));
   const models = state.models.filter((item) =>
     `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const settings = menu({

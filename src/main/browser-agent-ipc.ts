@@ -7,6 +7,7 @@ import {
   type BrowserOriginApprovalResult,
 } from "../shared/browser-agent.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
+import { normalizePackScopeKey } from "./browser-owner-adapters.js";
 
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
@@ -159,6 +160,16 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
     const requestId = browserIdSchema.parse(args[0]);
     const resolution = browserOriginApprovalResolutionSchema.parse(args[1]);
     options.resolveOriginApproval?.(window, requestId, resolution);
+  });
+  handle(browserAgentChannels.allowPackSite, 2, async (window, args) => {
+    const origin = z.string().min(1).max(2048).parse(args[0]);
+    const packScopeKey = normalizePackScopeKey(z.string().min(1).max(160).parse(args[1]));
+    const control = options.getControl(window);
+    const currentScopeKey = control.currentPackScopeKey();
+    if (!currentScopeKey || currentScopeKey !== packScopeKey) {
+      throw new Error("The Pack browser owner changed or does not match this site approval.");
+    }
+    await control.approvePackOrigin(origin, currentScopeKey);
   });
 
   return () => {

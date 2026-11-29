@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 require("tsx/cjs");
+const popupOnly = process.argv.includes("--popup-only");
 const { app, BrowserWindow, dialog, ipcMain, nativeImage } = require("electron");
 const { ProjectStore } = require("../../src/main/project-store.ts");
 const { sampleProject } = require("../helpers.ts");
@@ -21,6 +22,9 @@ let closed = false;
 let closeResult;
 const browserCalls = [];
 const overlayStates = [];
+let deferNextBrowserHide = false;
+let deferredBrowserHideRequested = false;
+let releaseDeferredBrowserHide = null;
 const register = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, handler) => {
   if (channel === "copilot:check" || channel === "copilot:check-retry") {
@@ -38,6 +42,12 @@ ipcMain.handle = (channel, handler) => {
     return register(channel, async (event, ...args) => {
       browserCalls.push(channel);
       try {
+        if (channel === "reference-browser:hide-for-overlay" && deferNextBrowserHide) {
+          deferNextBrowserHide = false;
+          deferredBrowserHideRequested = true;
+          await new Promise(resolve => { releaseDeferredBrowserHide = resolve; });
+          deferredBrowserHideRequested = false;
+        }
         const result = await handler(event, ...args);
         if (channel === "reference-browser:hide-for-overlay" ||
             channel === "reference-browser:release-overlay") overlayStates.push({ channel, result });
@@ -52,6 +62,69 @@ ipcMain.handle = (channel, handler) => {
   }
   return register(channel, handler);
 };
+
+const profile = path.join(root, "browser-profile");
+global.screenshotFixtureProfile = async () => {
+  fs.mkdirSync(profile, { recursive: true });
+  return profile;
+};
+let releaseExit;
+const exitGate = new Promise(resolve => { releaseExit = resolve; });
+let exitWaitStarted = false;
+let nativeCloseResult;
+global.screenshotFixtureAddon = () => {
+  const addon = require("../../dist/native/webview2_host.node");
+  return {
+    runtimeVersion: addon.runtimeVersion,
+    WebView2Host: class {
+      constructor(...args) {
+        const host = new addon.WebView2Host(...args);
+        return new Proxy(host, {
+          get(target, key) {
+            if (key === "close") {
+              return () => { nativeCloseResult = target.close(); return nativeCloseResult; };
+            }
+            if (key === "waitForProcessExit") {
+              return async timeout => {
+                const result = target.waitForProcessExit(timeout);
+                exitWaitStarted = true;
+                await exitGate;
+                return result;
+              };
+            }
+            const value = target[key];
+            return typeof value === "function" ? value.bind(target) : value;
+          }
+        });
+      }
+    }
+  };
+};
+let releaseCleanup;
+const cleanupGate = new Promise(resolve => { releaseCleanup = resolve; });
+let cleanupStarted = false;
+global.screenshotFixtureKeepProfile = async () => {
+  cleanupStarted = true;
+  await cleanupGate;
+  throw new Error("Fixture profile is locked.");
+};
+
+const mainPath = path.resolve("dist/main/app.js");
+const fixtureMain = path.resolve("dist/main/screenshot-ipc-fixture.cjs");
+const mainSource = fs.readFileSync(mainPath, "utf8");
+const marker = 'var referenceBrowser = new ReferenceBrowserController({\n' +
+  '  tempDirectory: import_electron2.app.getPath("temp"),';
+assert.equal(mainSource.split(marker).length, 2, "Expected one production browser configuration.");
+fs.writeFileSync(
+  fixtureMain,
+  mainSource.replace(
+    marker,
+    `${marker}\n  createProfile: global.screenshotFixtureProfile,\n` +
+      "  removeProfile: global.screenshotFixtureKeepProfile,\n" +
+      "  loadNativeAddon: global.screenshotFixtureAddon,"
+  )
+);
+require(fixtureMain);
 
 async function waitFor(check, label) {
   for (let attempt = 0; attempt < 400; attempt++) {
@@ -79,52 +152,6 @@ async function main() {
   const projectPath = path.join(projectDirectory, "demo.yaml");
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectPath], bookmarks: [] });
 
-  const profile = path.join(root, "browser-profile");
-  global.screenshotFixtureProfile = async () => { fs.mkdirSync(profile); return profile; };
-  let releaseExit;
-  const exitGate = new Promise(resolve => { releaseExit = resolve; });
-  let exitWaitStarted = false;
-  let nativeCloseResult;
-  global.screenshotFixtureAddon = () => {
-    const addon = require("../../dist/native/webview2_host.node");
-    return {
-      runtimeVersion: addon.runtimeVersion,
-      WebView2Host: class {
-        constructor(...args) {
-          const host = new addon.WebView2Host(...args);
-          return new Proxy(host, {
-            get(target, key) {
-              if (key === "close") return () => { nativeCloseResult = target.close(); return nativeCloseResult; };
-              if (key === "waitForProcessExit") return async timeout => {
-                const result = target.waitForProcessExit(timeout);
-                exitWaitStarted = true;
-                await exitGate;
-                return result;
-              };
-              const value = target[key];
-              return typeof value === "function" ? value.bind(target) : value;
-            }
-          });
-        }
-      }
-    };
-  };
-  let releaseCleanup;
-  const cleanupGate = new Promise(resolve => { releaseCleanup = resolve; });
-  let cleanupStarted = false;
-  global.screenshotFixtureKeepProfile = async () => {
-    cleanupStarted = true;
-    await cleanupGate;
-    throw new Error("Fixture profile is locked.");
-  };
-  const mainPath = path.resolve("dist/main/index.js");
-  const fixtureMain = path.resolve("dist/main/screenshot-ipc-fixture.cjs");
-  const mainSource = fs.readFileSync(mainPath, "utf8");
-  const marker = '  tempDirectory: import_electron2.app.getPath("temp"),';
-  assert.equal(mainSource.split(marker).length, 2, "Expected one production browser configuration.");
-  fs.writeFileSync(fixtureMain, mainSource.replace(marker,
-    `${marker}\n  createProfile: global.screenshotFixtureProfile,\n  removeProfile: global.screenshotFixtureKeepProfile,\n  loadNativeAddon: global.screenshotFixtureAddon,`));
-  require(fixtureMain);
   await waitFor(() => BrowserWindow.getAllWindows().length > 0, "app window");
   const window = BrowserWindow.getAllWindows()[0];
   await waitFor(() => !window.webContents.isLoading() && window.isVisible(), "app load");
@@ -140,15 +167,33 @@ async function main() {
   await evaluate('document.querySelector("#open-project-button").click()');
   await waitFor(() => evaluate('document.body.textContent.includes("Sample project")'), "project open");
   await waitFor(async () => {
-    await click("References · 1");
+    await evaluate(`(() => {
+      const navigation = [...document.querySelectorAll("#sidebar button")]
+        .find(button => button.textContent.trim().startsWith("References"));
+      if (!navigation) return false;
+      navigation.click();
+      return true;
+    })()`);
     return evaluate('Boolean(document.querySelector(".reference-row"))');
-  }, "references navigation");
+  }, "references navigation").catch(async error => {
+    console.error("Reference navigation:", await evaluate(`JSON.stringify({
+      buttons: [...document.querySelectorAll("button")].map(button => ({
+        text: button.textContent.trim(),
+        ariaLabel: button.getAttribute("aria-label"),
+        disabled: button.disabled
+      })),
+      rows: [...document.querySelectorAll(".reference-row")].map(row => row.textContent.trim()),
+      body: document.body.innerText.slice(0, 4000)
+    })`));
+    throw error;
+  });
   await waitFor(() => click("Open in app browser"), "open browser");
   await waitFor(() => evaluate('Boolean(document.querySelector("#m1d-reference-browser-viewport"))'), "browser viewport");
   await evaluate('document.querySelector("#m1d-reference-browser-viewport").scrollIntoView({ block: "center" })');
-  await waitFor(() => evaluate(`Boolean([...document.querySelectorAll("button")]
-    .find(x => x.textContent.trim() === "Capture screenshot" && !x.disabled))`), "capture control")
-    .catch(async error => {
+  if (!popupOnly) {
+    await waitFor(() => evaluate(`Boolean([...document.querySelectorAll("button")]
+      .find(x => x.textContent.trim() === "Capture screenshot" && !x.disabled))`), "capture control")
+      .catch(async error => {
       console.error(await evaluate(`JSON.stringify({
         status: document.querySelector("#m1d-reference-browser-status")?.textContent,
         notice: document.querySelector('[role="status"]')?.textContent,
@@ -159,8 +204,55 @@ async function main() {
       })`));
       console.error("Browser calls:", browserCalls);
       throw error;
-    });
+      });
+  }
   await waitFor(() => pages.includes("/"), "local page load");
+  const openModeMenu = async () => {
+    const before = overlayStates.length;
+    deferNextBrowserHide = true;
+    await evaluate('document.querySelector("#chat-mode-trigger").click()');
+    await waitFor(() => deferredBrowserHideRequested, "chat mode browser hide request");
+    assert.equal(
+      await evaluate('Boolean(document.querySelector(".mode-menu"))'),
+      false,
+      "The chat mode menu must wait for the native Browser hide acknowledgement."
+    );
+    assert.equal(overlayStates.length, before);
+    releaseDeferredBrowserHide();
+    await waitFor(() => overlayStates.length === before + 1, "chat mode browser hide");
+    await waitFor(() => evaluate('Boolean(document.querySelector(".mode-menu"))'), "chat mode menu");
+    assert.equal(overlayStates.at(-1)?.channel, "reference-browser:hide-for-overlay");
+    assert.equal(overlayStates.at(-1)?.result.overlayHidden, true);
+  };
+  const waitForModeMenuRestore = async () => {
+    await waitFor(
+      async () => !await evaluate('Boolean(document.querySelector(".mode-menu"))'),
+      "chat mode menu close"
+    );
+    await waitFor(
+      () => overlayStates.at(-1)?.channel === "reference-browser:release-overlay",
+      "restore Browser after chat mode menu"
+    );
+    assert.equal(overlayStates.at(-1)?.result.overlayHidden, false);
+  };
+  await openModeMenu();
+  await evaluate(`(() => {
+    const menu = document.querySelector(".mode-menu");
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  })()`);
+  await waitForModeMenuRestore();
+  await openModeMenu();
+  await evaluate('document.querySelector("#chat-mode-trigger").click()');
+  await waitForModeMenuRestore();
+  if (popupOnly) {
+    console.log(JSON.stringify({
+      status: "passed",
+      menuWaitedForNativeHide: true,
+      escapeRestoredBrowser: true,
+      triggerCloseRestoredBrowser: true
+    }));
+    return new Promise(resolve => server.close(resolve));
+  }
   assert.equal(await click("Capture screenshot"), true);
   await waitFor(() => acquired === 1, "production resource IPC");
   await waitFor(() => evaluate('Boolean(document.querySelector(".reference-thumbnail-button"))'), "saved screenshot");

@@ -16,6 +16,13 @@ import { BrowserCanvas, browserAgentActionStatus } from "./browser-canvas.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { permissionsSettings } from "./permissions-settings.js";
+import {
+  getPackSlashCommandSuggestions,
+  parsePackSlashCommand,
+  type PackSlashCommand,
+  type PackSlashCommandSuggestion,
+} from "./pack-browser-access.js";
+import type { PackChatExecutionMode } from "../shared/pack-chat.js";
 import type { SandboxStatus } from "../shared/sandbox-status.js";
 import type {
   BrowserAgentState,
@@ -124,6 +131,7 @@ import {
   fluentSwitch,
   fluentResourceError,
   installFluentProvider,
+  setFluentOverlayVisibilityHandler,
   type FluentDropdownElement,
   type FluentMentionListElement,
   type FluentMentionOption,
@@ -154,9 +162,11 @@ import {
   defaultChatUiState,
   validateCanvasState,
   type CanvasContext,
+  type ChatApplyResult,
   type ChatBatchCandidate,
   type ChatBatchRequestDetails,
   type ChatCandidate,
+  type ChatExecutionMode,
   type ChatHistoryEntry,
   type ChatReferenceContext,
   type ChatRequestDetails,
@@ -991,7 +1001,8 @@ const chatContextEdition = fluentBadge(
 chatContextSummary.append(chatContextEdition);
 const composerSettings = fluentComposerSettings({
   models: [], modelId: "", effort: "", disabled: false,
-  onModel: selectComposerModel, onEffort: selectComposerEffort
+  onModel: selectComposerModel, onEffort: selectComposerEffort,
+  onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open)
 });
 mustGet<HTMLElement>("#chat-settings-controls").append(composerSettings.host);
 
@@ -1224,10 +1235,15 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
     setNotice(rendererErrorText(error, "The browser dialog is unavailable."), true);
   }
 });
+function setRendererOverlayOpen(token: object, open: boolean): Promise<void> | void {
+  if (open) return m1dDialogs.openOverlay(token);
+  m1dDialogs.closeOverlay(token);
+}
 for (const dialog of [
   settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,
   migrationCompleteDialog, previewDialog, browserSafetyDialog
 ]) m1dDialogs.guard(dialog);
+setFluentOverlayVisibilityHandler(setRendererOverlayOpen);
 
 let browserAgentRenderFrame: number | null = null;
 
@@ -1316,14 +1332,32 @@ let handledVisibleBrowserActionSequence = 0;
 function showBrowserForAgentTabOpen(): void {
   const action = m1dBrowserAgentState.action;
   if (!action?.requiresVisibleBrowser ||
-      action.sequence === handledVisibleBrowserActionSequence ||
-      m1dReferenceBrowserState?.kind !== "ready") return;
+      action.sequence === handledVisibleBrowserActionSequence) return;
   handledVisibleBrowserActionSequence = action.sequence;
-  if (m1dBrowserPaneOpen && m1dBrowserTabActive) return;
-  m1dBrowserPaneOpen = true;
-  m1dBrowserTabActive = true;
-  render();
+  if (!m1dBrowserPaneOpen || !m1dBrowserTabActive) {
+    m1dBrowserPaneOpen = true;
+    m1dBrowserTabActive = true;
+    render();
+  }
+  void keepAgentBrowserVisible(action.sequence);
   requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+}
+
+async function keepAgentBrowserVisible(sequence: number): Promise<void> {
+  const actionIsCurrent = () => {
+    const action = m1dBrowserAgentState.action;
+    return action?.requiresVisibleBrowser && action.sequence === sequence;
+  };
+  for (let attempt = 0; attempt < 300 && actionIsCurrent(); attempt++) {
+    const state = await window.demoCreator.referenceBrowser.activeState?.();
+    if (!actionIsCurrent()) return;
+    if (state?.kind === "ready" && state.protocolVersion === 3) {
+      receiveM1dReferenceBrowserState(state);
+      await layoutM1dReferenceBrowser();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 function receiveBrowserAgentState(state: BrowserAgentState): void {
@@ -1467,10 +1501,10 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
     host.remove();
   };
   pendingBrowserOriginApprovals.set(request.requestId, cancelWithoutResolve);
-  deny.addEventListener("click", () => finish(false));
+  deny.addEventListener("click", () => finish(false, "denied"));
   allow.addEventListener("click", () => finish(true));
   m1dDialogs.guard(host, () => finish(false, "ui-unavailable"));
-  host.addEventListener("close", () => finish(false));
+  host.addEventListener("close", () => finish(false, "ui-unavailable"));
   host.showModal();
 });
 
@@ -1767,6 +1801,12 @@ let chatRequestActive = false;
 let chatRequestGeneration = 0;
 let activeChatMessageId = "";
 let chatCommandPickerDismissed = false;
+let chatCommandActiveIndex = 0;
+let packChatExecutionMode: PackChatExecutionMode = "interactive";
+let storyChatExecutionMode: ChatExecutionMode = "interactive";
+let packBrowserAllSitesEnabled = false;
+let packBrowserAllSitesBusy = false;
+let packBrowserAllSitesError: string | null = null;
 let chatRequestDispatched = false;
 let chatTranscriptQuiet = false;
 let metadataNeedsRetry = false;
@@ -3580,18 +3620,24 @@ async function openSharedBrowser(): Promise<void> {
     let request: Parameters<typeof api.openOwned>[0];
     if (packScreen) {
       const owner = await api.packOwner();
-      const intake = packIntakeState && !packChatWorkspaceSnapshot ? packIntakeState : null;
+      let intake = packIntakeState && !packChatWorkspaceSnapshot ? packIntakeState : null;
       if (owner.kind === "pack-intake") {
+        if (!intake || owner.intakeId !== intake.intakeId ||
+            owner.revision !== intake.revision) {
+          const current = await window.demoCreator.getPackIntake();
+          if (current?.intakeId === owner.intakeId) {
+            intake = current;
+            packIntakeState = current;
+            disposePackCreator?.refresh();
+          }
+        }
         if (!intake || owner.intakeId !== intake.intakeId ||
             owner.revision !== intake.revision) {
           throw new Error("The Pack intake owner changed.");
         }
-      } else if (!packChatWorkspaceSnapshot || !packOwner ||
+      } else if (!packChatWorkspaceSnapshot ||
           owner.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
-          owner.workspaceId !== packOwner.workspaceId ||
-          owner.revision !== packChatWorkspaceSnapshot.revision ||
-          owner.revision !== packOwner.revision ||
-          owner.ownerGeneration !== packOwner.ownerGeneration) {
+          owner.revision !== packChatWorkspaceSnapshot.revision) {
         throw new Error("The Pack workspace owner changed.");
       }
       expectedOwnerGeneration = owner.ownerGeneration;
@@ -3612,27 +3658,65 @@ async function openSharedBrowser(): Promise<void> {
         expectedOwnerGeneration: owner.ownerGeneration
       };
     }
-    const opened = await api.openOwned(request);
+    let opened: Awaited<ReturnType<typeof api.openOwned>>;
+    try {
+      opened = await api.openOwned(request);
+    } catch (error) {
+      if (!packScreen || rendererErrorText(error) !== "The Pack workspace owner changed." ||
+          packChatWorkspaceSnapshot) {
+        throw error;
+      }
+      const refreshed = await window.demoCreator.getPackIntake();
+      const currentOwner = await api.packOwner();
+      if (!refreshed || currentOwner.kind !== "pack-intake" ||
+          refreshed.intakeId !== currentOwner.intakeId ||
+          refreshed.revision !== currentOwner.revision) {
+        throw error;
+      }
+      packIntakeState = refreshed;
+      expectedOwnerGeneration = currentOwner.ownerGeneration;
+      request = {
+        kind: "pack-intake",
+        expectedRevision: refreshed.revision,
+        expectedOwnerGeneration: currentOwner.ownerGeneration,
+      };
+      opened = await api.openOwned(request);
+    }
     if (opened.kind === "cleanup-pending") {
       m1dBrowserCleanup.remember(opened.browserId);
-      m1dBrowserNotice = "Browser closed.";
+      const cleanup = await api.retryCleanup(opened.browserId);
+      m1dBrowserCleanup.complete(opened.browserId, cleanup);
+      if (cleanup.kind === "closed") opened = await api.openOwned(request);
+    }
+    if (opened.kind === "cleanup-pending") {
+      m1dBrowserCleanup.remember(opened.browserId);
+      m1dBrowserNotice = "Closed browser tabs are still shutting down. Try again in a few seconds.";
       return;
     }
     openedBrowserId = opened.browserId;
     m1dBrowserCleanup.remember(opened.browserId);
     updateM1dCleanupButton();
     const current = await api.stateV3(opened.browserId);
+    let livePackOwner: Awaited<ReturnType<typeof api.packOwner>> | null = null;
+    if (packScreen) livePackOwner = await api.packOwner();
     const ownerStillMatches = packScreen
       ? current.ownerGeneration === expectedOwnerGeneration &&
-          ((packIntakeState && !packChatWorkspaceSnapshot) ||
-            Boolean(packChatWorkspaceSnapshot && packOwner &&
-              packChatWorkspaceSnapshot.workspaceId === packOwner.workspaceId))
+        livePackOwner?.ownerGeneration === expectedOwnerGeneration &&
+        ((livePackOwner.kind === "pack-intake" &&
+          packIntakeState?.intakeId === livePackOwner.intakeId &&
+          !packChatWorkspaceSnapshot) ||
+          (livePackOwner.kind === "pack-workspace" &&
+            Boolean(packChatWorkspaceSnapshot &&
+              packChatWorkspaceSnapshot.workspaceId === livePackOwner.workspaceId)))
       : project?.id === projectId && activeProjectFilePath === projectPath &&
         version === projectVersion && current.ownerGeneration === expectedOwnerGeneration;
     if (!ownerStillMatches || current.kind !== "ready") {
       await retireOpening(opened.browserId);
       m1dBrowserNotice = "The browser owner changed while it was opening.";
       return;
+    }
+    if (livePackOwner?.kind === "pack-workspace") {
+      packOwner = livePackOwner;
     }
     m1dReferenceBrowserState = current;
     if (previousBrowserId !== current.browserId) {
@@ -4204,8 +4288,7 @@ function renderChatPanel(): void {
     ? "Describe the project you want to create…"
     : "Describe the story change…";
   if (!isWelcome && !isPackChat) refreshChatMentions();
-  if (!isPackChat) renderChatCommandPicker();
-  else chatCommandPicker.hidden = true;
+  renderChatCommandPicker();
   renderChatHistory();
   if (isPackChat) {
     renderPackChatLiveCard();
@@ -4264,10 +4347,25 @@ function renderChatPanel(): void {
   ], selectedReasoningEffort);
   chatEffortSelect.disabled = !activeModel?.supportsReasoningEffort || chatBusy ||
     (isWelcome && welcomeBusy) || checkingCopilot;
+  const requestInFlight = chatBusy || (isWelcome && welcomeBusy) || checkingCopilot ||
+    packChatBusy || packChatRequestActive || packIntakeRequestActive;
   composerSettings.update({
     models: modelChoices, modelId: selectedModelId, effort: selectedReasoningEffort,
-    disabled: chatBusy || (isWelcome && welcomeBusy) || checkingCopilot,
-    onModel: selectComposerModel, onEffort: selectComposerEffort
+    disabled: requestInFlight,
+    onModel: selectComposerModel, onEffort: selectComposerEffort,
+    onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open),
+    ...(isPackChat || !isHomeDestination() ? {
+      packControls: {
+        mode: isPackChat ? packChatExecutionMode : storyChatExecutionMode,
+        onMode: isPackChat ? setPackChatExecutionMode : setStoryChatExecutionMode,
+      },
+    } : {}),
+    toolPermissions: {
+      allSitesEnabled: packBrowserAllSitesEnabled,
+      allSitesBusy: packBrowserAllSitesBusy,
+      allSitesError: packBrowserAllSitesError,
+      onAllSitesChange: (enabled) => { void setPackBrowserAllSitesEnabled(enabled); },
+    },
   });
   const effortField = mustGet<HTMLElement>("#chat-effort-field");
   effortField.hidden = !activeModel?.supportsReasoningEffort;
@@ -4295,8 +4393,13 @@ function renderChatPanel(): void {
     chatContextSummary.hidden = true;
     chatLiveCard.hidden = true;
     chatPreview.hidden = !showRequestDiagnostics || !welcomeRequestDetails;
-    chatMessageInput.disabled = welcomeBusy || !welcomeChatContextId || Boolean(welcomeChatLoadError);
-    const canSend = !localVoiceController?.sendBlocked && (isClearChatCommand(chatMessageInput.value)
+    const allowRevokeInActive = welcomeRequestActive && packBrowserAllSitesEnabled;
+    chatMessageInput.disabled = (welcomeBusy && !allowRevokeInActive) ||
+      !welcomeChatContextId || Boolean(welcomeChatLoadError) ||
+      welcomeChatLoading || welcomeStopping;
+    const canSend = !localVoiceController?.sendBlocked && (
+      isClearChatCommand(chatMessageInput.value) ||
+      Boolean(parsePackSlashCommand(chatMessageInput.value))
       ? Boolean(
         !welcomeChatLoading &&
         welcomeChatContextId &&
@@ -4381,7 +4484,8 @@ function renderChatPanel(): void {
         : "No edition story is included.";
   renderChatScopeDisclosure(selection);
 
-  const canSend = isClearChatCommand(chatMessageInput.value)
+  const canSend = (isClearChatCommand(chatMessageInput.value) ||
+    Boolean(parsePackSlashCommand(chatMessageInput.value)))
     ? Boolean(
       project &&
       selection.editionIds.length > 0 &&
@@ -4423,7 +4527,8 @@ function renderChatPanel(): void {
     ariaLabel: chatRequestActive ? "Stop response" : "Send message",
     tooltip: chatRequestActive ? "Stop response" : getSendDisabledReason(canSend)
   });
-  chatMessageInput.disabled = chatRequestActive || m1dPageAcquisitionPending;
+  const allowRevokeInStory = chatRequestActive && packBrowserAllSitesEnabled;
+  chatMessageInput.disabled = (chatRequestActive && !allowRevokeInStory) || m1dPageAcquisitionPending;
   chatModeSelect.disabled = chatBusy;
   if (metadataNeedsRetry) {
     retryChatStateButton.classList.remove("hidden");
@@ -4450,28 +4555,102 @@ function isClearChatCommand(value: string): boolean {
 }
 
 function renderChatCommandPicker(): void {
-  const visible = !chatCommandPickerDismissed &&
-    getChatCommandSuggestion(chatMessageInput.value) === "/clear";
+  const isPackChat = typeof packScreen !== "undefined" && Boolean(packScreen);
+  const slashOptions: PackSlashCommandSuggestion[] = [];
+  if (!isPackChat && typeof getChatCommandSuggestion === "function" &&
+      getChatCommandSuggestion(chatMessageInput.value) === "/clear") {
+    slashOptions.push({
+      id: "chat-command-clear",
+      command: "/clear",
+      description: "Clear the chat and start a new session",
+      insertValue: "/clear",
+    });
+  }
+  const extraOptions = typeof getPackSlashCommandSuggestions === "function"
+    ? getPackSlashCommandSuggestions(
+        chatMessageInput.value,
+        typeof packBrowserAllSitesEnabled !== "undefined" && packBrowserAllSitesEnabled,
+        isPackChat,
+      )
+    : [];
+  for (const option of extraOptions) {
+    if (!slashOptions.some((existing) => existing.command === option.command)) {
+      slashOptions.push(option);
+    }
+  }
+  const visible = !chatCommandPickerDismissed && slashOptions.length > 0;
   chatCommandPicker.hidden = !visible;
-  if (visible) {
-    chatMessageInput.setAttribute("aria-activedescendant", "chat-command-clear");
-    chatCommandClearOption.setAttribute("aria-selected", "true");
-  } else {
+  if (!visible) {
     chatMessageInput.removeAttribute("aria-activedescendant");
+    chatCommandActiveIndex = 0;
+    return;
+  }
+  if (chatCommandActiveIndex >= slashOptions.length || chatCommandActiveIndex < 0) {
+    chatCommandActiveIndex = 0;
+  }
+  chatCommandPicker.replaceChildren();
+  slashOptions.forEach((option, index) => {
+    const selected = index === chatCommandActiveIndex;
+    const buttonEl = document.createElement("button");
+    buttonEl.id = option.id;
+    buttonEl.className = "chat-command-option";
+    buttonEl.type = "button";
+    buttonEl.setAttribute("role", "option");
+    buttonEl.setAttribute("aria-selected", String(selected));
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "chat-command-name";
+    nameSpan.textContent = option.command;
+    const descSpan = document.createElement("span");
+    descSpan.className = "chat-command-description";
+    descSpan.textContent = option.description;
+    buttonEl.append(nameSpan, descSpan);
+    buttonEl.addEventListener("mousedown", (event) => event.preventDefault());
+    buttonEl.addEventListener("click", () => {
+      chatCommandActiveIndex = index;
+      acceptChatCommandSuggestion(option.insertValue);
+    });
+    chatCommandPicker.append(buttonEl);
+  });
+  const activeOption = slashOptions[chatCommandActiveIndex];
+  if (activeOption) {
+    chatMessageInput.setAttribute("aria-activedescendant", activeOption.id);
   }
 }
 
-function acceptChatCommandSuggestion(): void {
+function acceptChatCommandSuggestion(insertValue?: string): void {
   if (chatCommandPicker.hidden) return;
-  chatMessageInput.value = "/clear";
+  const activeId = typeof chatMessageInput.getAttribute === "function"
+    ? chatMessageInput.getAttribute("aria-activedescendant")
+    : null;
+  const activeButton = activeId ? document.getElementById(activeId) : null;
+  const commandText = insertValue ??
+    activeButton?.querySelector(".chat-command-name")?.textContent ??
+    "/clear";
+  chatMessageInput.value = commandText;
+  chatCommandPickerDismissed = true;
   chatMessageInput.dispatchEvent(new Event("input", { bubbles: true }));
   chatMessageInput.focus();
 }
 
 function handleChatSlashKeydown(event: KeyboardEvent): boolean {
   if (chatCommandPicker.hidden) return false;
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  const optionCount = typeof chatCommandPicker.querySelectorAll === "function"
+    ? chatCommandPicker.querySelectorAll('[role="option"]').length
+    : 0;
+  if (event.key === "ArrowDown") {
     event.preventDefault();
+    if (optionCount > 0) {
+      chatCommandActiveIndex = (chatCommandActiveIndex + 1) % optionCount;
+      renderChatCommandPicker();
+    }
+    return true;
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    if (optionCount > 0) {
+      chatCommandActiveIndex = (chatCommandActiveIndex - 1 + optionCount) % optionCount;
+      renderChatCommandPicker();
+    }
     return true;
   }
   if (event.key === "Escape") {
@@ -4480,14 +4659,184 @@ function handleChatSlashKeydown(event: KeyboardEvent): boolean {
     renderChatCommandPicker();
     return true;
   }
-  if (event.key === "Tab" ||
-      (event.key === "Enter" && !isClearChatCommand(chatMessageInput.value))) {
+  const exactCommand = isClearChatCommand(chatMessageInput.value) ||
+    (typeof parsePackSlashCommand === "function" && Boolean(parsePackSlashCommand(chatMessageInput.value)));
+  if (event.key === "Tab" || (event.key === "Enter" && !exactCommand)) {
     event.preventDefault();
     acceptChatCommandSuggestion();
     return true;
   }
   return false;
 }
+
+function confirmApproveAllToolPermissions(): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    const titleId = "approve-all-tools-title";
+    const descId = "approve-all-tools-desc";
+    dialog.setAttribute("aria-labelledby", titleId);
+    dialog.setAttribute("aria-describedby", descId);
+    dialog.setAttribute("data-initial-focus-container", "");
+
+    const heading = document.createElement("div");
+    heading.className = "dialog-heading";
+    const title = document.createElement("h2");
+    title.id = titleId;
+    title.textContent = "Allow all tool permissions?";
+    const description = document.createElement("p");
+    description.id = descId;
+    description.textContent =
+      "Allows tool requests (fetching public links, opening links, writing to the clipboard, " +
+      "applying story proposals) and Pack browser access to all websites across all sessions until turned off. " +
+      "The browser uses your Windows sign-in (SSO) and saved cookies on sites that ask for them. " +
+      "URL, redirect, frame, download, credential-field, manual takeover, rights declaration, " +
+      "and publishing approvals stay active.";
+    heading.append(title, description);
+
+    const actions = document.createElement("div");
+    actions.className = "dialog-actions";
+    const cancel = document.createElement("button");
+    cancel.className = "button button-quiet";
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    const approve = document.createElement("button");
+    approve.className = "button button-primary";
+    approve.type = "button";
+    approve.textContent = "Allow all";
+    actions.append(cancel, approve);
+
+    dialog.append(heading, actions);
+    document.body.append(dialog);
+    let host: ReturnType<typeof fluentDialogFromElement>;
+    try {
+      host = fluentDialogFromElement(dialog);
+    } catch {
+      dialog.remove();
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const finish = (confirmed: boolean) => {
+      if (settled) return;
+      settled = true;
+      host.close();
+      host.remove();
+      resolve(confirmed);
+    };
+    cancel.addEventListener("click", () => finish(false));
+    approve.addEventListener("click", () => finish(true));
+    m1dDialogs.guard(host, () => finish(false));
+    host.addEventListener("close", () => finish(false));
+    host.showModal();
+  });
+}
+
+async function setPackBrowserAllSitesEnabled(enabled: boolean): Promise<void> {
+  if (packBrowserAllSitesBusy) return;
+  if (enabled && !packBrowserAllSitesEnabled) {
+    const confirmed = await confirmApproveAllToolPermissions();
+    if (!confirmed) return;
+  }
+  packBrowserAllSitesBusy = true;
+  packBrowserAllSitesError = null;
+  renderChatPanel();
+  try {
+    const status = await window.demoCreator.setPackBrowserAllSites(enabled);
+    packBrowserAllSitesEnabled = status.enabled;
+    packBrowserAllSitesError = status.storageError;
+    const message = status.enabled
+      ? "Tool permissions set to Allow all until turned off (uses signed-in browser sessions)."
+      : "Tool permissions set to Ask before running. Saved per-Pack site decisions apply again.";
+    if (packScreen) packChatNotice = message;
+    else setNotice(message);
+  } catch (error) {
+    if (!enabled) packBrowserAllSitesEnabled = false;
+    const message = rendererErrorText(error, "Tool permissions could not be saved.");
+    packBrowserAllSitesError = message;
+    if (packScreen) packChatNotice = message;
+    else setNotice(message, true);
+  } finally {
+    packBrowserAllSitesBusy = false;
+    renderChatPanel();
+  }
+}
+
+function setStoryChatExecutionMode(mode: ChatExecutionMode): void {
+  storyChatExecutionMode = mode;
+  const label = mode === "plan" ? "Plan (read-only plan, no story changes)"
+    : mode === "autopilot" ? "Autopilot (validate and apply story changes)"
+      : "Interactive (step-by-step review before Apply)";
+  setNotice(`Project Chat mode set to ${label}.`);
+  renderChatPanel();
+}
+
+function setPackChatExecutionMode(mode: PackChatExecutionMode): void {
+  packChatExecutionMode = mode;
+  const label = mode === "plan" ? "Plan (plan first, execute when ready)"
+    : mode === "autopilot" ? "Autopilot (end-to-end execution, accepts validated Packs)"
+      : "Interactive (step-by-step collaboration)";
+  packChatNotice = `Pack Chat mode set to ${label}.`;
+  renderChatPanel();
+}
+
+async function runSlashToolOrModeCommand(command: PackSlashCommand): Promise<void> {
+  chatCommandPickerDismissed = true;
+  const activeRequest = Boolean(
+    welcomeRequestActive || chatRequestActive || packIntakeRequestActive || packChatRequestActive,
+  );
+  if (packScreen && !activeRequest) {
+    if (packChatWorkspaceSnapshot) {
+      await window.demoCreator.savePackChatDraft(
+        packChatWorkspaceBinding(packChatWorkspaceSnapshot),
+        "",
+      ).catch(() => undefined);
+    } else if (packIntakeState) {
+      packIntakeState = await window.demoCreator.savePackIntakeDraft(
+        packIntakeState.intakeId,
+        "",
+      ).catch(() => packIntakeState);
+    } else {
+      packLandingChatDraft = "";
+    }
+  }
+  const restoredDraft = activeRequest
+    ? (packScreen
+        ? (packChatWorkspaceSnapshot ? packChatState?.draft : packIntakeState?.draft ?? packLandingChatDraft) ?? ""
+        : isHomeDestination() ? welcomeChatState.draft : "")
+    : "";
+  chatMessageInput.value = restoredDraft;
+  composerValueBeforeInput = restoredDraft;
+  resizeChatComposer();
+  if (command.command === "allow-all") {
+    const next = command.action === "toggle" ? !packBrowserAllSitesEnabled : command.action === "on";
+    await setPackBrowserAllSitesEnabled(next);
+    return;
+  }
+  if (packScreen) {
+    setPackChatExecutionMode(command.mode);
+  } else if (!isHomeDestination()) {
+    setStoryChatExecutionMode(command.mode);
+  } else {
+    setNotice("Plan and Autopilot modes are available in Project and Pack Chat.", true);
+    renderChatPanel();
+  }
+}
+
+void window.demoCreator.getPackBrowserAllSites().then((status) => {
+  packBrowserAllSitesEnabled = status.enabled;
+  packBrowserAllSitesError = status.storageError;
+  renderChatPanel();
+}).catch((error) => {
+  packBrowserAllSitesEnabled = false;
+  packBrowserAllSitesError = rendererErrorText(error, "Tool permissions could not be loaded.");
+  renderChatPanel();
+});
+window.demoCreator.onPackBrowserAllSitesChanged((status) => {
+  packBrowserAllSitesEnabled = status.enabled;
+  packBrowserAllSitesError = status.storageError;
+  renderChatPanel();
+});
 
 async function clearCurrentChat(): Promise<void> {
   chatCommandPickerDismissed = true;
@@ -5754,6 +6103,7 @@ async function preparePackChatMessage(
       binding,
       message: messageWithBrowser,
       modelId,
+      mode: packChatExecutionMode,
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     replacePackChatState(await window.demoCreator.loadPackChat(binding));
@@ -5805,6 +6155,7 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
       revision: intake.revision,
       message: messageWithBrowser,
       modelId: selectedModelId,
+      mode: packChatExecutionMode,
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     packIntakeState = await window.demoCreator.getPackIntake() ?? packIntakeState;
@@ -6891,6 +7242,28 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
             : entry.status === "stopped" ? "Stopped" : "Failed",
           "chat-message-outcome"));
       }
+      const deniedSiteMatch = entry.status === "failed"
+        ? /Access to (https?:\/\/[^\s]+) was previously denied for this Pack/u.exec(entry.text)
+        : null;
+      const deniedOrigin = deniedSiteMatch?.[1];
+      const deniedScopeKey = currentPackOriginApprovalScope();
+      if (deniedOrigin && deniedScopeKey) {
+        const reallowBar = document.createElement("div");
+        reallowBar.className = "pack-actions";
+        reallowBar.append(button(`Allow ${deniedOrigin} for this Pack`, () => {
+          void window.demoCreator.browserAgent.allowPackSite(deniedOrigin, deniedScopeKey).then(() => {
+            packChatNotice = `Allowed ${deniedOrigin} for this Pack.`;
+            renderChatPanel();
+          }).catch((error) => {
+            packChatNotice = rendererErrorText(error, `Could not allow ${deniedOrigin}.`);
+            renderChatPanel();
+          });
+        }, {
+          className: "button button-primary",
+          disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
+        }));
+        body.append(reallowBar);
+      }
     }
     for (const changeSet of entry.role === "assistant"
       ? (snapshot ? packChatState?.changeSets : [])?.filter((item) =>
@@ -7173,22 +7546,28 @@ function renderPackChatControls(): void {
   const draft = intakeReady ? packIntakeState!.draft
     : workspaceChatReady ? packChatState!.draft
       : packLandingChatDraft;
-  if (chatMessageInput.value !== draft) {
+  const requestActive = packIntakeRequestActive || packChatRequestActive ||
+    packChoiceResolutionInFlight;
+  if (!requestActive && chatMessageInput.value !== draft) {
     markComposerDraftChange(chatMessageInput.value, draft);
     chatMessageInput.value = draft;
     composerValueBeforeInput = draft;
     resizeChatComposer();
   }
-  const requestActive = packIntakeRequestActive || packChatRequestActive ||
-    packChoiceResolutionInFlight;
-  chatMessageInput.disabled = !chatReady || migrationPending || packChatBusy || requestActive;
+  const allowRevokeInActive = requestActive && packBrowserAllSitesEnabled &&
+    !packChatBusy && !packChoiceResolutionInFlight;
+  chatMessageInput.disabled = !chatReady || migrationPending || packChatBusy ||
+    (requestActive && !allowRevokeInActive);
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
-  const canReview = Boolean(
-    chatReady && !migrationPending && chatMessageInput.value.trim() &&
-    copilotReady && selectedModelId && !packChatBusy && !requestActive &&
-    !localVoiceController?.sendBlocked && !mentionError
-  );
+  const isSlashCommand = Boolean(parsePackSlashCommand(chatMessageInput.value));
+  const canReview = isSlashCommand
+    ? Boolean(!packChatBusy && !requestActive && !localVoiceController?.sendBlocked)
+    : Boolean(
+      chatReady && !migrationPending && chatMessageInput.value.trim() &&
+      copilotReady && selectedModelId && !packChatBusy && !requestActive &&
+      !localVoiceController?.sendBlocked && !mentionError
+    );
   updateFluentButton(sendButton, {
     icon: requestActive ? "stop" : "send",
     disabled: requestActive ? packChatBusy : !canReview,
@@ -10228,9 +10607,7 @@ async function sendChatRequest(): Promise<void> {
       await persistChatState();
       return;
     }
-    if (chatModeSelect.value !== "interactive") {
-      throw new Error("Plan mode is not available; select Interactive.");
-    }
+    const mode = storyChatExecutionMode;
     chatRequestDispatched = true;
     chatTranscriptQuiet = true;
     chatHistory.setAttribute("aria-live", "off");
@@ -10241,6 +10618,8 @@ async function sendChatRequest(): Promise<void> {
     let assistantMessageId = "";
     let requestId = "";
     let metadataError: string | undefined;
+    let appliedResult: ChatApplyResult | undefined;
+    let responseMode: ChatExecutionMode = mode;
     if (isBatch) {
       const result = await window.demoCreator.sendChatBatchRequest(
         message,
@@ -10250,7 +10629,8 @@ async function sendChatRequest(): Promise<void> {
         selectedReasoningEffort || undefined,
         selection.referenceContexts.length ? selection.referenceContexts : undefined,
         sessionId,
-        activeChatMessageId
+        activeChatMessageId,
+        mode
       );
       if (generation !== chatRequestGeneration) {
         return;
@@ -10259,9 +10639,13 @@ async function sendChatRequest(): Promise<void> {
       assistantMessageId = result.assistantMessageId;
       requestId = result.candidate.requestId;
       metadataError = result.metadataError;
+      appliedResult = result.applied;
+      responseMode = result.mode ?? mode;
       chatBatchRequestDetails = result.details;
       chatRequestDetails = null;
-      ensureBatchEditionCanvases(editionIds);
+      if (responseMode !== "plan") {
+        ensureBatchEditionCanvases(editionIds);
+      }
     } else {
       const result = await window.demoCreator.sendChatRequest(
         message,
@@ -10269,7 +10653,8 @@ async function sendChatRequest(): Promise<void> {
         modelId,
         selectedReasoningEffort || undefined,
         sessionId,
-        activeChatMessageId
+        activeChatMessageId,
+        mode
       );
       if (generation !== chatRequestGeneration) {
         return;
@@ -10278,11 +10663,101 @@ async function sendChatRequest(): Promise<void> {
       assistantMessageId = result.assistantMessageId;
       requestId = result.candidate.requestId;
       metadataError = result.metadataError;
+      appliedResult = result.applied;
+      responseMode = result.mode ?? mode;
       chatRequestDetails = result.details;
       chatBatchRequestDetails = null;
-      openCanvas("edition", editionId, undefined, undefined, "", true, false);
+      if (responseMode !== "plan") {
+        openCanvas("edition", editionId, undefined, undefined, "", true, false);
+      }
     }
     if (generation !== chatRequestGeneration) {
+      return;
+    }
+    bindChatStreamNode(assistantMessageId);
+    chatStream = null;
+    updateChatOutcome(activeChatMessageId, "sent");
+    if (responseMode === "plan") {
+      const assistantText = returnedCandidate.message || "Plan ready.";
+      appendChatMessage(
+        "assistant",
+        assistantText,
+        "sent",
+        undefined,
+        false,
+        assistantMessageId,
+        {
+          sessionId,
+          targetEditionIds,
+          requestId,
+          deliveryOutcome: "sent"
+        }
+      );
+      chatRequestStatus.textContent = "Response complete";
+      markComposerDraftChange(chatMessageInput.value, "");
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+      chatMentions.splice(0);
+      chatSessionScopeOverride = targetEditionIds;
+      chatRequestActive = false;
+      renderChatPanel();
+      const metadataSaved = metadataError ? false : await persistChatState();
+      setNotice("Plan ready. Switch to Interactive or Autopilot to apply changes.");
+      if (metadataError) retainChatMetadataError(metadataError);
+      else if (!metadataSaved) setNotice("Response complete. Retry saving chat metadata before another Send.", true);
+      return;
+    }
+    if (appliedResult) {
+      if (isBatch) {
+        chatBatchAppliedChange = {
+          projectId: returnedCandidate.projectId,
+          editions: (returnedCandidate as ChatBatchCandidate).editions.map((edition) => ({
+            editionId: edition.editionId,
+            changes: structuredClone(edition.diff)
+          }))
+        };
+        chatBatchCandidate = null;
+        chatBatchUndoId = appliedResult.undoId;
+      } else {
+        chatCandidate = null;
+        chatUndoId = appliedResult.undoId;
+      }
+      applySnapshot({
+        project: appliedResult.snapshot.project,
+        version: appliedResult.snapshot.version
+      });
+      if (!isBatch) {
+        openCanvas("edition", editionId, undefined, undefined, "", true, false);
+      }
+      const appliedMessage = returnedCandidate.message ||
+        (isBatch ? "The full batch was applied and saved." : "Story changes applied and saved.");
+      appendChatMessage(
+        "assistant",
+        appliedMessage,
+        "applied",
+        undefined,
+        false,
+        assistantMessageId,
+        {
+          sessionId,
+          targetEditionIds,
+          requestId,
+          deliveryOutcome: "sent"
+        }
+      );
+      chatRequestStatus.textContent = "Response complete";
+      markComposerDraftChange(chatMessageInput.value, "");
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+      chatMentions.splice(0);
+      chatSessionScopeOverride = targetEditionIds;
+      chatRequestActive = false;
+      renderChatPanel();
+      const metadataSaved = metadataError ? false : await persistChatState(true);
+      setNotice(appliedResult.warnings.join(" ") ||
+        (isBatch ? "The full batch was applied and saved." : "Story changes applied and saved."));
+      if (metadataError) retainChatMetadataError(metadataError);
+      else if (!metadataSaved) setNotice("Response complete. Retry saving chat metadata before another Send.", true);
       return;
     }
     const { hasStoryChanges, keepPriorProposal } = updateChatProposalAfterSend(
@@ -10291,9 +10766,6 @@ async function sendChatRequest(): Promise<void> {
       priorBatchCandidate,
       priorProposalEntry
     );
-    bindChatStreamNode(assistantMessageId);
-    chatStream = null;
-    updateChatOutcome(activeChatMessageId, "sent");
     const assistantOutcome: ChatHistoryEntry["outcome"] =
       keepPriorProposal ? "sent" : "candidate";
     const assistantText = returnedCandidate.message ||
@@ -12847,7 +13319,12 @@ function renderContent(): void {
           renderChatPanel();
         },
         onStartPackIntake: async (kind = "components") => {
-          if (packIntakeState && !packChatWorkspaceSnapshot) return packIntakeState;
+          if (packIntakeState && !packChatWorkspaceSnapshot) {
+            if (packIntakeState.kind === kind) return packIntakeState;
+            await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
+            packIntakeState = null;
+            packIntakeReview = null;
+          }
           clearInlineBrowserOriginApprovals();
           const state = await window.demoCreator.startPackIntake(`intake-${newId()}`, kind);
           packIntakeState = state;
@@ -16765,7 +17242,10 @@ async function openProject(): Promise<void> {
   await openProjectWith(() => window.demoCreator.openProject());
 }
 
-async function sendCurrentChatRequest(): Promise<void> {
+async function sendCurrentChatRequest(
+  source: "keyboard" | "submit" = "submit",
+  submitEvent?: SubmitEvent,
+): Promise<void> {
   if (localVoiceController?.sendBlocked) {
     const stopping = packScreen ? packIntakeRequestActive || packChatRequestActive
       : !isClearChatCommand(chatMessageInput.value) &&
@@ -16776,6 +17256,35 @@ async function sendCurrentChatRequest(): Promise<void> {
       return;
     }
   }
+  const slashCommand = typeof parsePackSlashCommand === "function"
+    ? parsePackSlashCommand(chatMessageInput.value)
+    : null;
+  const isRevokeAllowAllCommand = slashCommand?.command === "allow-all" &&
+    (slashCommand.action === "off" ||
+      (slashCommand.action === "toggle" &&
+        typeof packBrowserAllSitesEnabled !== "undefined" &&
+        packBrowserAllSitesEnabled));
+  if (isRevokeAllowAllCommand && slashCommand) {
+    await runSlashToolOrModeCommand(slashCommand);
+    return;
+  }
+  const requestActive = Boolean(
+    (typeof packScreen !== "undefined" && packScreen
+      ? packIntakeRequestActive || packChatRequestActive
+      : chatRequestActive || (isHomeDestination() && welcomeRequestActive)),
+  );
+  const stopButtonClicked = source === "submit" &&
+    (!submitEvent || submitEvent.submitter === mustGet<HTMLButtonElement>("#chat-send"));
+  if (requestActive && !stopButtonClicked) {
+    const notice = "Only /allow-all off can run while a request is active. Select Stop to stop the request.";
+    if (typeof packScreen !== "undefined" && packScreen) {
+      packChatNotice = notice;
+    } else {
+      setNotice(notice, true);
+    }
+    renderChatPanel();
+    return;
+  }
   if (packScreen) {
     if (packIntakeRequestActive) {
       await stopPackIntakeRequest();
@@ -16783,6 +17292,10 @@ async function sendCurrentChatRequest(): Promise<void> {
     }
     if (packChatRequestActive) {
       await stopPackChatRequest();
+      return;
+    }
+    if (slashCommand) {
+      await runSlashToolOrModeCommand(slashCommand);
       return;
     }
     if (!packIntakeState && !packChatWorkspaceSnapshot) {
@@ -16794,6 +17307,18 @@ async function sendCurrentChatRequest(): Promise<void> {
     } else {
       await preparePackChatMessage();
     }
+    return;
+  }
+  if (slashCommand) {
+    if (isHomeDestination() && welcomeRequestActive) {
+      await stopWelcomeChatRequest();
+      return;
+    }
+    if (chatRequestActive) {
+      await stopChatRequest();
+      return;
+    }
+    await runSlashToolOrModeCommand(slashCommand);
     return;
   }
   if (isClearChatCommand(chatMessageInput.value)) {
@@ -17318,7 +17843,7 @@ mustGet<HTMLButtonElement>("#generate-description-draft").addEventListener("clic
 const chatForm = mustGet<HTMLFormElement>("#chat-form");
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  run(sendCurrentChatRequest);
+  run(() => sendCurrentChatRequest("submit", event));
 });
 chatMessageInput.addEventListener("input", (event) => {
   const previous = composerValueBeforeInput;
@@ -17330,11 +17855,13 @@ chatMessageInput.addEventListener("input", (event) => {
   resizeChatComposer();
   if (packScreen) {
     packChatReview = null;
-    if (!packIntakeState && !packChatWorkspaceSnapshot) {
-      packLandingChatDraft = next;
+    if (!(packIntakeRequestActive || packChatRequestActive)) {
+      if (!packIntakeState && !packChatWorkspaceSnapshot) {
+        packLandingChatDraft = next;
+      }
+      updateMentionRanges(previous, next);
+      queuePackChatDraftSave();
     }
-    updateMentionRanges(previous, next);
-    queuePackChatDraftSave();
     renderChatPanel();
     const inputEvent = event as InputEvent;
     const cursor = chatMessageInput.selectionStart;
@@ -17351,8 +17878,10 @@ chatMessageInput.addEventListener("input", (event) => {
   updateMentionRanges(previous, next);
   if (voiceTextEdit?.kind === "restore") restoreVoiceMentions(next, voiceTextEdit.start);
   if (isHomeDestination()) {
-    welcomeChatState.draft = next;
-    scheduleWelcomeChatSave();
+    if (!welcomeRequestActive) {
+      welcomeChatState.draft = next;
+      scheduleWelcomeChatSave();
+    }
     renderChatPanel();
     localVoiceController?.onComposerChanged();
     return;
@@ -17721,11 +18250,11 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
     return;
   }
   event.preventDefault();
-  run(sendCurrentChatRequest);
+  run(() => sendCurrentChatRequest("keyboard"));
 }
 chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
 chatCommandClearOption.addEventListener("mousedown", (event) => event.preventDefault());
-chatCommandClearOption.addEventListener("click", acceptChatCommandSuggestion);
+chatCommandClearOption.addEventListener("click", () => acceptChatCommandSuggestion());
 chatEditionSelect.addEventListener("change", () => {
   chatSelectedEditionId = chatEditionSelect.value;
   chatSessionScopeOverride = null;

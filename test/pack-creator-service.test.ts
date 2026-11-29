@@ -41,6 +41,7 @@ function createService(options: {
   responsePromise?: Promise<unknown>;
   store?: PackStore;
   builder?: Pick<PackBuildService, "build">;
+  library?: PackCreatorServiceDependencies["library"];
   previewHost?: PackCreatorServiceDependencies["previewHost"];
 } = {}) {
   const snapshot = options.snapshot ?? makeWorkspace(options.receipts);
@@ -82,6 +83,7 @@ function createService(options: {
     evidenceReader,
     store,
     ...(options.builder ? { builder: options.builder } : {}),
+    ...(options.library ? { library: options.library } : {}),
     ...(options.previewHost ? { previewHost: options.previewHost } : {}),
   });
   return {
@@ -320,6 +322,51 @@ test("publishes build cancellation only for the current full workspace binding",
         return buildOutcome.promise;
       },
     },
+  });
+
+  test("materializes exact dependency icons before the Component Pack build", async () => {
+    const workspace = makeWorkspace();
+    const candidate = makeCandidate(workspace);
+    candidate.dependencies = [{
+      packId: "azure-icons", version: "1.0.0", contentHash: "a".repeat(64),
+    }];
+    let materialized = 0;
+    let builtDependencies = 0;
+    const { service } = createService({
+      snapshot: workspace,
+      response: candidate,
+      library: {
+        accept: async () => { throw new Error("Not used."); },
+        resolveDependencyPins: async () => [],
+        materializeComponentPackDependencies: async (draft) => {
+          materialized++;
+          return draft;
+        },
+      },
+      builder: {
+        build: async (_snapshot, draft) => {
+          builtDependencies = draft.manifest.dependencies.length;
+          return {
+            result: {
+              schemaVersion: 1,
+              status: "not-run",
+              binding: draft.manifest.build.binding,
+              runtime: draft.manifest.build.runtime,
+              options: draft.manifest.build.options,
+              diagnostics: [],
+              outputs: [],
+              reason: "Fixture build stopped.",
+            },
+            draftPackage: draft,
+          };
+        },
+      },
+    });
+    service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+    const generated = await waitFor(service, "completed");
+    await service.build(makeBinding(generated));
+    assert.equal(materialized, 1);
+    assert.equal(builtDependencies, 1);
   });
   service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
   const candidate = await waitFor(service, "completed");

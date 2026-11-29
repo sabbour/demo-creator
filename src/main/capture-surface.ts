@@ -21,8 +21,10 @@ export function resolveCaptureSurface(snapshot: PackWorkspaceSnapshotV1, id: str
   const patterns = readPatterns(snapshot);
   const pattern = patterns.find((item) => item.patternId === id);
   if (pattern) {
-    const evidenceSurfaces = pattern.evidenceIds.map((evidenceId) => snapshot.selectedEvidence
-      .find((receipt) => receipt.evidenceId === evidenceId)?.provenance?.captureContext?.surfaceId ?? "");
+    const evidenceSurfaces = pattern.evidenceIds.map((evidenceId) => {
+      const provenance = snapshot.selectedEvidence.find((receipt) => receipt.evidenceId === evidenceId)?.provenance;
+      return provenance && provenance.kind !== "accepted-pack" ? provenance.captureContext?.surfaceId ?? "" : "";
+    });
     const fromPattern = firstSurface(evidenceSurfaces) ??
       pattern.componentIds.map(componentSurface).find((surfaceId) => surfaceId !== undefined);
     if (fromPattern) return fromPattern;

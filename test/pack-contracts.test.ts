@@ -67,6 +67,7 @@ export function createPackCandidateFixtureV1(): PackCandidateOutputV1 {
     schemaVersion: 1,
     identity: { packId: "fixture-pack", version: "0.1.0", name: "Offline fixture Pack", product: { productId: "fixture-product", name: "Fixture Product" } },
     compatibility: { runtime: { ...packRuntimeProfileV1 }, renderProfiles: [{ ...profile }] },
+    dependencies: [],
     components: [{
       componentId: "custom-surface", name: "Custom test surface",
       sourceEntry: "src/CustomSurface.tsx", stylePaths: ["src/CustomSurface.css"],
@@ -84,7 +85,7 @@ export function createPackCandidateFixtureV1(): PackCandidateOutputV1 {
         semanticTags: ["local-input"],
       }],
       targets: ["query", "heading"], supportedStates: [{ stateId: "initial", values: { query: "test query", expanded: false } }],
-      dependencies: { shells: [], tokens: ["tokens/test.json"], themes: [], layouts: [] },
+      dependencies: { shells: [], tokens: ["tokens/test.json"], themes: [], layouts: [], icons: [] },
       evidenceIds: [], assetIds: [],
     }],
     files: [
@@ -110,7 +111,8 @@ export function createPackDraftFixtureV1() {
     schemaVersion: 1, status: "draft", identity: candidate.identity, compatibility: candidate.compatibility,
     runtimeManifestHash: hash, productBuild: { status: "missing", reason: "Offline test data is not a product capture." },
     components: candidate.components.map((c) => ({ ...c, builtEntry: null, sourceHash: files[0]!.sha256, buildHash: null })),
-    files, references: [], assets: [], rights: { status: "unresolved", reason: "No redistribution review in this fixture." },
+    files, references: [], assets: [], dependencies: [], bundledDependencyIcons: [],
+    rights: { status: "unresolved", reason: "No redistribution review in this fixture." },
     validation: ["schema", "build", "controls", "evidence", "rights", "fidelity", "isolation"].map((check) => ({
       validationId: `test-${check}`, check: check as PackManifestV1["validation"][number]["check"],
       testId: `offline-${check}`, testVersion: "1.0.0", status: check === "schema" ? "passing" : "not-run",
@@ -139,6 +141,27 @@ test("prompt-authored component candidates allow empty evidence when no referenc
   candidate.selectedEvidenceIds = [];
   candidate.findings = [];
   assert.equal(validatePackCandidateOutput(candidate, selection).components[0]!.evidenceIds.length, 0);
+});
+
+test("Pack dependency pins are exact and component icon references use their pack IDs", () => {
+  const candidate = createPackCandidateFixtureV1();
+  candidate.dependencies = [{ packId: "azure-icons", version: "1.2.3", contentHash: "a".repeat(64) }];
+  candidate.components[0]!.dependencies.icons = [{
+    packId: "azure-icons", iconId: "add",
+  }];
+  const parsed = validatePackCandidateOutput(candidate, selection);
+  assert.deepEqual(parsed.components[0]!.dependencies.icons,
+    [{ packId: "azure-icons", iconId: "add" }]);
+  assert.equal(candidateHash(parsed, packSha256).length, 64);
+  candidate.components[0]!.dependencies.icons = [{
+    packId: "fluent-icons", iconId: "add",
+  }];
+  assert.throws(() => validatePackCandidateOutput(candidate, selection), /not pinned/u);
+  candidate.components[0]!.dependencies.icons = [{
+    packId: "azure-icons", iconId: "add",
+  }];
+  candidate.dependencies = [...candidate.dependencies!, ...candidate.dependencies!];
+  assert.throws(() => validatePackCandidateOutput(candidate, selection), /Duplicate/u);
 });
 
 function createPackIconCollectionCandidateV2() {

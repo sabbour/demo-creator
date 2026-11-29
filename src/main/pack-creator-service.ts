@@ -167,7 +167,8 @@ export interface PackCreatorServiceDependencies {
   store: Pick<PackStore, "saveDraft" | "saveBrief" | "saveReferenceAndBrief">;
   builder?: Pick<PackBuildService, "build">;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
-  library?: Pick<PackLibraryStore, "accept">;
+  library?: Pick<PackLibraryStore, "accept"> &
+    Partial<Pick<PackLibraryStore, "materializeComponentPackDependencies" | "resolveDependencyPins">>;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   sha256?: PackSha256V1;
 }
@@ -418,6 +419,7 @@ function buildDraftPackage(
     files: inventory,
     references,
     compatibility: output.compatibility,
+    dependencies: output.dependencies,
     runtimeManifestHash,
     build,
   }, sha256);
@@ -452,6 +454,8 @@ function buildDraftPackage(
     files: inventory,
     references,
     assets,
+    dependencies: output.dependencies,
+    bundledDependencyIcons: [],
     validation,
     build,
     blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
@@ -1258,6 +1262,10 @@ export class PackCreatorService {
     if (!this.dependencies.builder) {
       throw new PackCreatorError("build-failure", "The Pack compiler is not available in this app build.");
     }
+    if (draftPackage.manifest.dependencies.length &&
+        !this.dependencies.library?.materializeComponentPackDependencies) {
+      throw new PackCreatorError("build-failure", "The local Pack library is required to build dependency icons.");
+    }
     const active: ActiveBuild = {
       controller: new AbortController(),
       workspaceId: this.snapshot.workspaceId,
@@ -1271,12 +1279,22 @@ export class PackCreatorService {
     externalSignal?.addEventListener("abort", cancelExternal, { once: true });
     if (externalSignal?.aborted) active.controller.abort();
     try {
+      const currentDraft = this.draftPackage;
+      if (!currentDraft) throw new PackCreatorError("build-failure", "The Pack package is unavailable.");
+      const materialized = currentDraft.manifest.dependencies.length
+        ? await this.dependencies.library!.materializeComponentPackDependencies!(currentDraft)
+        : currentDraft;
       const outcome = await this.dependencies.builder.build(
         this.currentSnapshot(),
-        draftPackage,
+        materialized,
         active.controller.signal,
         onToolStatus,
       );
+      if (materialized.manifest.dependencies.length &&
+          outcome.draftPackage.manifest.bundledDependencyIcons.length !==
+            materialized.manifest.bundledDependencyIcons.length) {
+        throw new PackCreatorError("build-failure", "The Pack build changed the dependency icon inventory.");
+      }
       if (!this.isCurrentBuild(active) &&
           (this.activeBuild !== active || !active.controller.signal.aborted || outcome.result.status !== "cancelled" ||
             !this.isCurrentBuildOwner(active))) {
@@ -1557,7 +1575,9 @@ export class PackCreatorService {
       throw new PackCreatorError("required-evidence", "The comparison state is not declared by the component.");
     }
     const receipt = current.manifest.references.find((item) => item.evidenceId === input.evidenceId);
-    const capture = receipt?.provenance?.captureContext;
+    const capture = receipt?.provenance && receipt.provenance.kind !== "accepted-pack"
+      ? receipt.provenance.captureContext
+      : undefined;
     if (!receipt || receipt.representation !== "screenshot" ||
         !isAcceptedPackEvidenceReview(receipt) || receipt.renderProfile?.profileId !== input.profileId ||
         !capture || (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
@@ -1783,7 +1803,9 @@ export class PackCreatorService {
     }
     const receipt = this.draftPackage.manifest.references.find((item) =>
       item.evidenceId === input.evidenceId);
-    const capturedState = receipt?.provenance?.captureContext?.stateId;
+    const capturedState = receipt?.provenance && receipt.provenance.kind !== "accepted-pack"
+      ? receipt.provenance.captureContext?.stateId
+      : undefined;
     if (!receipt || !isAcceptedPackEvidenceReview(receipt) || receipt.representation !== "screenshot" ||
       receipt.renderProfile?.profileId !== input.profileId ||
       (capturedState !== undefined && capturedState !== input.stateId) ||
@@ -1971,6 +1993,10 @@ export class PackCreatorService {
       if (this.snapshot.build?.status !== "succeeded" ||
           this.draftPackage.manifest.build.status !== "succeeded") {
         blockers.push("A successful Pack build is required.");
+      }
+      if (this.draftPackage.manifest.dependencies.length &&
+          this.draftPackage.manifest.bundledDependencyIcons.length === 0) {
+        blockers.push("Resolve and bundle every pinned Pack dependency before library acceptance.");
       }
       if (this.draftPackage.manifest.status !== "executable-candidate") {
         blockers.push(...this.draftPackage.manifest.validation
@@ -2434,11 +2460,19 @@ export class PackCreatorService {
       };
     });
 
+    const dependencyAssets = draftPackage.manifest.bundledDependencyIcons
+      .filter((icon) => component.dependencies.icons.some((reference) =>
+        reference.packId === icon.packId && reference.iconId === icon.iconId))
+      .map((icon) => icon.assetId);
+    const previewComponent = {
+      ...component,
+      assetIds: [...new Set([...component.assetIds, ...dependencyAssets])],
+    };
     const manifestAssets = new Map(draftPackage.manifest.assets.map((asset) => [asset.assetId, asset]));
     const receipts = new Map(draftPackage.manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
     const assets: PackPreviewAssetV1[] = [];
     const surfaceAssets: PackSurfaceSnapshotV1["assets"] = [];
-    for (const assetId of component.assetIds) {
+    for (const assetId of previewComponent.assetIds) {
       const asset = manifestAssets.get(assetId);
       const receipt = asset ? receipts.get(asset.evidenceId) : undefined;
       const file = asset ? packageFilesByPath.get(asset.filePath) : undefined;
@@ -2474,10 +2508,10 @@ export class PackCreatorService {
       binding,
       kind: "render",
       snapshot: surface,
-    }, binding, component);
+    }, binding, previewComponent);
     return {
       binding,
-      component,
+      component: previewComponent,
       profile,
       build,
       entryPath: `build/${component.componentId}.js`,

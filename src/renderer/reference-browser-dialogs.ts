@@ -6,7 +6,8 @@ export interface GuardedDialog {
 }
 
 export class ReferenceBrowserDialogs<T> {
-  private readonly active = new Set<GuardedDialog>();
+  private readonly active = new Set<object>();
+  private readonly overlayOpenings = new Map<object, Promise<void>>();
   private held: T | null = null;
   private queue: Promise<void> = Promise.resolve();
 
@@ -19,6 +20,36 @@ export class ReferenceBrowserDialogs<T> {
 
   get busy(): boolean {
     return this.active.size > 0 || this.held !== null;
+  }
+
+  openOverlay(token: object): Promise<void> {
+    const pending = this.overlayOpenings.get(token);
+    if (pending) {
+      this.active.add(token);
+      return pending;
+    }
+    this.active.add(token);
+    const opening = new Promise<void>((resolve, reject) => {
+      this.enqueue(async () => {
+        await this.options.waitForOpening();
+        if (!this.active.has(token)) return;
+        if (!this.held) this.held = await this.options.hide();
+      }, () => {
+        this.active.delete(token);
+        this.scheduleRelease();
+      }, resolve, reject);
+    });
+    this.overlayOpenings.set(token, opening);
+    const clear = () => {
+      if (this.overlayOpenings.get(token) === opening) this.overlayOpenings.delete(token);
+    };
+    void opening.then(clear, clear);
+    return opening;
+  }
+
+  closeOverlay(token: object): void {
+    if (!this.active.delete(token)) return;
+    this.scheduleRelease();
   }
 
   guard(dialog: GuardedDialog, onShowFailure?: () => void): void {
@@ -63,10 +94,19 @@ export class ReferenceBrowserDialogs<T> {
     if (this.held === held) this.held = null;
   }
 
-  private enqueue(action: () => Promise<void>, onFailure?: () => void): void {
+  private enqueue(
+    action: () => Promise<void>,
+    onFailure?: () => void,
+    onSuccess?: () => void,
+    onReject?: (error: unknown) => void
+  ): void {
     this.queue = this.queue.then(action).catch((error: unknown) => {
       onFailure?.();
       this.options.onError(error);
+      onReject?.(error);
+      return;
+    }).then(() => {
+      onSuccess?.();
     });
   }
 }

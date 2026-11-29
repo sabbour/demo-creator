@@ -4,7 +4,7 @@ import {
   packHashSchema,
   packIdSchema,
   packPathSchema,
-  packLimitsV1,
+  packLimitsDependencyV1,
 } from "./packs.js";
 import {
   packPreviewBindingSchemaV1,
@@ -22,7 +22,7 @@ export const packPreviewProcessLimitsV1 = Object.freeze({
   frameBytes: 1024 * 1024,
   resourceChunkBytes: 256 * 1024,
   eventsPerSecond: 64,
-  resourcesBytes: packLimitsV1.outputBytes,
+  resourcesBytes: packLimitsDependencyV1.packageBytes,
 });
 
 const envelope = { schemaVersion: z.literal(1), binding: packPreviewBindingSchemaV1 };

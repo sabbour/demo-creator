@@ -111,6 +111,7 @@ export interface BrowserAgentControlOptions {
   permissionService?: PermissionService;
   packApprovalsFilePath?: string;
   packInventoryDirectory?: string;
+  isPackBrowserAllSitesEnabled?: () => boolean;
   encodeViewportImage?(png: Uint8Array, maxWidth: number): Uint8Array;
   compareComponentScreenshots?(args: {
     evidenceId: string;
@@ -128,6 +129,21 @@ export interface BrowserAgentControlOptions {
     differingPixelRatio: number | null;
     structureDifferences: Array<{ field: "region-order" | "component-placement" | "form-group" | "form-action" | "wizard-step" | "text"; expected: string; actual: string }>;
   }>;
+}
+
+export function iconDiscoveryScrollLimitReason(input: {
+  now: number;
+  deadline: number;
+  rounds: number;
+  maxRounds: number;
+}): string | null {
+  if (input.now >= input.deadline) {
+    return "Icon scrolling reached its finite time limit before the list stopped growing.";
+  }
+  if (input.rounds >= input.maxRounds) {
+    return "Icon scrolling reached its finite round limit before the list stopped growing.";
+  }
+  return null;
 }
 
 export interface PackBrowserIconAssetRequestV1 {
@@ -176,16 +192,24 @@ export interface IconInventoryUnresolvedTargetV2 {
   reason: string;
 }
 
+export interface IconInventoryFindingV2 {
+  severity: "info";
+  code: "duplicate-explains-count-gap";
+  message: string;
+}
+
 export interface PackBrowserIconInventoryDiscoveryV2 {
   pageUrl: string;
   inventoryHash: string;
   totalCount: number;
+  observedCount?: number;
   expectedTotal: number | null;
   countGap: number | null;
   duplicateCount: number;
   uniqueContentCount: number;
   partial: boolean;
   unresolvedTargets: IconInventoryUnresolvedTargetV2[];
+  findings: IconInventoryFindingV2[];
   unresolved: IconInventoryUnresolvedTargetV2[];
   coverage: {
     uniqueCount: number;
@@ -260,6 +284,7 @@ interface StoredIconGridTarget {
 type IconGridObservation = {
   supported: boolean;
   fingerprint: string;
+  count: number;
   address: string;
   controlIdentity: string | null;
   observationId: string | null;
@@ -290,17 +315,20 @@ interface StoredDiscoveredInventory {
   duplicateCount?: number;
   packScopeKey?: string;
   discoveryOptions?: NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]>;
+  findings?: IconInventoryFindingV2[];
 }
 
 export interface PackBrowserIconInventorySummaryV2 {
   pageUrl: string;
   inventoryHash: string;
   totalCount: number;
+  observedCount?: number;
   uniqueContentCount: number;
   expectedTotal: number | null;
   countGap: number | null;
   partial: boolean;
   unresolvedTargets: IconInventoryUnresolvedTargetV2[];
+  findings?: IconInventoryFindingV2[];
   discoveredAt: string;
 }
 
@@ -324,6 +352,7 @@ type PersistedIconInventoryV2 = {
   duplicateCount?: number;
   packScopeKey?: string;
   discoveryOptions?: NonNullable<Parameters<BrowserAgentControl["discoverIconInventory"]>[1]>;
+  findings?: IconInventoryFindingV2[];
 };
 
 const maxSnapshotLength = 20_000;
@@ -560,7 +589,7 @@ export class BrowserAgentControl {
       for (const origin of entry.assetOrigins) {
         const clean = safeOrigin(origin);
         if (clean && !isPrivateOrLoopbackHost(new URL(clean).hostname) &&
-            !this.isSiteDeniedForScope(scopeKey, clean)) {
+            !this.isStoredSiteDeniedForScope(scopeKey, clean)) {
           assetSet.add(clean);
         }
       }
@@ -570,12 +599,12 @@ export class BrowserAgentControl {
       if (entry.assetOriginsBySource) {
         for (const [src, assets] of Object.entries(entry.assetOriginsBySource)) {
           const cleanSrc = safeOrigin(src);
-          if (!cleanSrc || !originSet.has(cleanSrc) || this.isSiteDeniedForScope(scopeKey, cleanSrc)) continue;
+          if (!cleanSrc || !originSet.has(cleanSrc) || this.isStoredSiteDeniedForScope(scopeKey, cleanSrc)) continue;
           const srcSet = bySourceMap.get(cleanSrc) ?? new Set<string>();
           for (const assetOrigin of assets) {
             const cleanAsset = safeOrigin(assetOrigin);
             if (cleanAsset && !isPrivateOrLoopbackHost(new URL(cleanAsset).hostname) &&
-                !this.isSiteDeniedForScope(scopeKey, cleanAsset)) {
+                !this.isStoredSiteDeniedForScope(scopeKey, cleanAsset)) {
               srcSet.add(cleanAsset);
             }
           }
@@ -584,12 +613,12 @@ export class BrowserAgentControl {
       } else if (entry.assetOrigins.length > 0 && entry.origins.length === 1) {
         // Legacy migration: bind scope-only assets only when the Pack has a single unambiguous approved origin.
         const singleOrigin = safeOrigin(entry.origins[0]!);
-        if (singleOrigin && !this.isSiteDeniedForScope(scopeKey, singleOrigin)) {
+        if (singleOrigin && !this.isStoredSiteDeniedForScope(scopeKey, singleOrigin)) {
           const srcSet = bySourceMap.get(singleOrigin) ?? new Set<string>();
           for (const assetOrigin of entry.assetOrigins) {
             const cleanAsset = safeOrigin(assetOrigin);
             if (cleanAsset && !isPrivateOrLoopbackHost(new URL(cleanAsset).hostname) &&
-                !this.isSiteDeniedForScope(scopeKey, cleanAsset)) {
+                !this.isStoredSiteDeniedForScope(scopeKey, cleanAsset)) {
               srcSet.add(cleanAsset);
             }
           }
@@ -713,6 +742,10 @@ export class BrowserAgentControl {
     this.emit();
   }
 
+  private isPackAllSitesActive(): boolean {
+    return this.options.isPackBrowserAllSitesEnabled?.() === true;
+  }
+
   approveOrigin(
     urlOrOrigin: string,
     owner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
@@ -722,7 +755,7 @@ export class BrowserAgentControl {
     if (!origin) return;
     const scopeKey = this.packScopeKeyForOwner(owner);
     if (scopeKey && !options?.explicitUserApproval &&
-        this.isSiteDeniedForScope(scopeKey, origin)) {
+        (this.isPackAllSitesActive() || this.isStoredSiteDeniedForScope(scopeKey, origin))) {
       return;
     }
     this.approvedSetForSession(owner).add(origin);
@@ -741,6 +774,7 @@ export class BrowserAgentControl {
       ? normalizePackScopeKey(packScopeKey)
       : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
     if (!rawScope) return false;
+    if (this.isPackAllSitesActive()) return true;
     const scopeKey = this.resolvePromotedScopeKey(rawScope);
     return this.approvedOriginsBySession.get(scopeKey)?.has(origin) ?? false;
   }
@@ -749,7 +783,11 @@ export class BrowserAgentControl {
     return this.isOriginApprovedForPack(targetUrl, scopeKeyOrUrlOwner);
   }
 
-  approvePackOrigin(targetUrl: string, packScopeKey?: string): Promise<void> {
+  currentPackScopeKey(): string | null {
+    return this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+  }
+
+  async approvePackOrigin(targetUrl: string, packScopeKey?: string): Promise<void> {
     const origin = safeOrigin(targetUrl);
     if (!origin) {
       throw new Error("Use an http or https address without embedded credentials.");
@@ -761,6 +799,7 @@ export class BrowserAgentControl {
       throw new Error("A Pack scope is required to approve an origin.");
     }
     const scopeKey = this.resolvePromotedScopeKey(rawScope);
+    await this.persistPackOrigin(scopeKey, origin, "origin");
     let set = this.approvedOriginsBySession.get(scopeKey);
     if (!set) {
       set = new Set<string>();
@@ -768,7 +807,6 @@ export class BrowserAgentControl {
     }
     set.add(origin);
     this.deniedOriginsByScope.get(scopeKey)?.delete(origin);
-    return this.persistPackOrigin(scopeKey, origin, "origin");
   }
 
   async ensurePackOriginApproved(targetUrl: string, packScopeKey?: string): Promise<void> {
@@ -785,7 +823,11 @@ export class BrowserAgentControl {
     const scopeKey = this.resolvePromotedScopeKey(rawScope);
     if (this.isOriginApprovedForPack(origin, scopeKey)) return;
     if (this.deniedOriginsByScope.get(scopeKey)?.has(origin)) {
-      throw originApprovalError(origin, "denied");
+      void Promise.resolve(this.options.onOriginApprovalOutcome?.({
+        origin,
+        outcome: "previously-denied",
+      })).catch(() => undefined);
+      throw originApprovalError(origin, "previously-denied");
     }
     if (!this.options.requestOriginApproval) return;
     const currentOwner = this.options.getOwnerToken?.() ?? null;
@@ -1104,7 +1146,7 @@ export class BrowserAgentControl {
             packLimitsIconCollectionV2.fileBytes,
             request.name,
             options?.signal,
-            { allowHttpInitial: pageUrl.protocol === "http:" },
+            { allowHttpInitial: pageUrl.protocol === "http:", owner, scopeKey },
           ),
           options?.signal,
           "Icon acquisition was cancelled.",
@@ -1117,6 +1159,15 @@ export class BrowserAgentControl {
       throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       const afterRead = this.currentPage(generation, browserId, request.tabId);
       if (afterRead.address !== address) throw new Error("The shared page changed during approved asset acquisition.");
+      if (owner?.kind === "pack") {
+        const neededOrigin = this.unapprovedOriginFor(afterRead.address, owner);
+        if (neededOrigin) {
+          throw originApprovalError(
+            neededOrigin,
+            scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+          );
+        }
+      }
       results.push({
         name: request.name,
         selector: request.selector,
@@ -1203,14 +1254,13 @@ export class BrowserAgentControl {
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
-    const startUrl = new URL(rootUrl.origin);
-    startUrl.pathname = rootUrl.pathname;
+    const startUrl = sanitizedReplayPageUrl(rootUrl);
     const maxPages = Math.min(
       options?.maxPages ?? packLimitsIconCollectionV2.discoveryMaxPages,
       packLimitsIconCollectionV2.discoveryMaxPages,
     );
     const nextSelector = options?.nextPageSelector ??
-      'nav a[rel="next"], a[rel="next"], button[aria-label*="next" i], [data-testid="next-page"], [data-next-page]';
+      'a[rel="next"], nav [aria-label*="next" i], [data-testid="next-page"], [data-next-page], button[aria-label*="next" i]';
     const hasCustomContainer = Boolean(options?.containerSelector?.trim());
     let categorySelector = options?.categorySelector?.trim() || null;
     let automaticCategorySelector = false;
@@ -1249,11 +1299,18 @@ export class BrowserAgentControl {
     const gridSelector = hasCustomContainer ? options!.containerSelector!.trim() : null;
     const replayTargets: StoredIconGridTarget[] = [];
     const unresolvedTargets: IconInventoryUnresolvedTargetV2[] = [];
+    const explainedDuplicates: Array<{
+      name: string;
+      firstCategoryPath: string[];
+      duplicateCategoryPath: string[];
+    }> = [];
 
     const items: PackBrowserIconInventoryItemV2[] = [];
     const itemsByStableId = new Map<string, StoredDiscoveredIcon>();
+    const contentIdentityToStableId = new Map<string, string>();
     const usedNames = new Set<string>();
     const categories: IconInventoryCategoryV2[] = [];
+    let inventoryLimitReached = false;
     let categoryCount = categorySelector
       ? await page.locator(categorySelector).count()
       : 1;
@@ -1330,7 +1387,9 @@ export class BrowserAgentControl {
       }
       const summary = { categoryPath, observedCount: 0, uniqueCount: 0, addedCount: 0 };
       categories.push(summary);
-      for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
+      let previousPageStableIds: Set<string> | null = null;
+      for (let pageNumber = 0; pageNumber < maxPages && !inventoryLimitReached; pageNumber++) {
+      const pageStableIds = new Set<string>();
       this.assertCurrentShare(generation, browserId);
       const current = this.currentPage(generation, browserId, tabId);
       const currentUrl = new URL(current.address);
@@ -1339,7 +1398,17 @@ export class BrowserAgentControl {
       }
       const pageUrl = new URL(currentUrl.origin);
       pageUrl.pathname = currentUrl.pathname;
+      pageUrl.search = sanitizeReplaySearchParams(currentUrl).toString();
       const sanitizedPageUrl = pageUrl.href;
+      if (hasUnreplayableQuery(currentUrl)) {
+        unresolvedTargets.push({
+          kind: "page",
+          categoryIndex,
+          categoryPath,
+          pageNumber: pageNumber + 1,
+          reason: "The source view has query parameters that cannot be replayed safely.",
+        });
+      }
 
       const settledTarget = await this.waitForSettledIconGrid({
         page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
@@ -1350,7 +1419,7 @@ export class BrowserAgentControl {
         categoryIndex,
         categoryPath,
         pageNumber: pageNumber + 1,
-        internalPageAddress: current.address,
+        internalPageAddress: sanitizedReplayPageUrl(new URL(current.address)).href,
         categoryIdentity: categoryPath[0] ?? null,
         pageControlIdentity: settledTarget.controlIdentity,
         fingerprint: settledTarget.fingerprint,
@@ -1365,9 +1434,24 @@ export class BrowserAgentControl {
         settledTarget.fingerprint,
       ));
       let offset = 0;
-      const maxScrollRounds = 256;
-      const scrollDeadline = Date.now() + 60_000;
-      for (let scrollRound = 0; scrollRound < maxScrollRounds && Date.now() < scrollDeadline; scrollRound++) {
+      const maxScrollRounds = 1_024;
+      const expectedForBudget = options?.expectedTotal ?? packLimitsIconCollectionV2.assets;
+      const scrollBudgetMs = iconDiscoveryScrollBudgetMs(expectedForBudget);
+      const scrollDeadline = Date.now() + scrollBudgetMs;
+      let scrollIncomplete = false;
+      let scrollRoundCount = 0;
+      for (let scrollRound = 0; canContinueIconDiscoveryScroll({
+        now: Date.now(),
+        deadline: scrollDeadline,
+        round: scrollRound,
+        maxRounds: maxScrollRounds,
+        uniqueCount: items.length,
+        ...(options?.expectedTotal !== undefined
+          ? { expectedTotal: options.expectedTotal }
+          : {}),
+        limitReached: inventoryLimitReached,
+      }); scrollRound++) {
+        scrollRoundCount = scrollRound + 1;
         const totalOnPage = await page.locator(iconLocatorSelector).count();
         for (; offset < totalOnPage; offset += packLimitsIconCollectionV2.discoveryPageSize) {
           this.assertCurrentShare(generation, browserId);
@@ -1627,23 +1711,55 @@ export class BrowserAgentControl {
             const effectivePath = itemPath.length ? itemPath : [libraryName];
             const position = entry.ordinal ?? offset + summary.observedCount;
             const identityPosition = entry.observedName ? null : position;
+            const contentIdentity = contentHash
+              ? `${effectivePath.join("\u0000")}\u0001${entry.name}\u0001${contentHash}`
+              : null;
+            const duplicateStableId = contentIdentity
+              ? contentIdentityToStableId.get(contentIdentity)
+              : undefined;
+            if (duplicateStableId) {
+              const existing = itemsByStableId.get(duplicateStableId);
+              if (existing && contentHash && existing.contentHash === contentHash &&
+                  existing.displayName === entry.name) {
+                explainedDuplicates.push({
+                  name: entry.name,
+                  firstCategoryPath: existing.categoryPath,
+                  duplicateCategoryPath: effectivePath,
+                });
+              }
+              categoryIds.add(duplicateStableId);
+              continue;
+            }
             let resolvedStableId = entry.stableId
               ? entry.stableId
               : `observed-${createHash("sha256").update(JSON.stringify([
-                sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath,
-                entry.observedName, identityPosition, contentHash,
+                startUrl.href, categoryIndex, itemPath,
+                entry.observedName ? entry.name : "", identityPosition, contentHash,
               ])).digest("hex")}`;
             const sameIdentity = itemsByStableId.get(resolvedStableId);
             if (sameIdentity && (sameIdentity.displayName !== entry.name ||
-                sameIdentity.sourceIdentityName !== entry.observedName)) {
+                (entry.stableId && sameIdentity.sourceIdentityName !== entry.observedName))) {
               // A shared source ID or shared bytes do not make two named icons one icon.
               resolvedStableId = `${resolvedStableId.slice(0, 243)}#${createHash("sha256")
                 .update(JSON.stringify([entry.name, entry.observedName])).digest("hex").slice(0, 12)}`;
             }
             categoryIds.add(resolvedStableId);
-            if (itemsByStableId.has(resolvedStableId)) continue;
+            pageStableIds.add(resolvedStableId);
+            const existing = itemsByStableId.get(resolvedStableId);
+            if (existing) {
+              if (contentHash && existing.contentHash === contentHash &&
+                  existing.displayName === entry.name) {
+                explainedDuplicates.push({
+                  name: entry.name,
+                  firstCategoryPath: existing.categoryPath,
+                  duplicateCategoryPath: effectivePath,
+                });
+              }
+              continue;
+            }
             if (items.length >= packLimitsIconCollectionV2.assets) {
-              throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
+              inventoryLimitReached = true;
+              break;
             }
             let name = entry.name;
             const categoryName = effectivePath.at(-1);
@@ -1684,7 +1800,7 @@ export class BrowserAgentControl {
             items.push(item);
             const stored = {
               ...item,
-              internalPageAddress: current.address,
+              internalPageAddress: sanitizedReplayPageUrl(new URL(current.address)).href,
               categorySelector: rootDiscoveryComplete ? null : categorySelector,
               categoryIndex,
               sourceId: entry.stableId,
@@ -1693,11 +1809,14 @@ export class BrowserAgentControl {
               targetIndex,
             };
             itemsByStableId.set(resolvedStableId, stored);
+            if (contentIdentity) contentIdentityToStableId.set(contentIdentity, resolvedStableId);
             summary.addedCount++;
           }
           reportProgress();
         }
         offset = totalOnPage;
+        if (inventoryLimitReached ||
+            (options?.expectedTotal !== undefined && items.length >= options.expectedTotal)) break;
         if (!options?.scrollToLoad) break;
         const beforeScrollFingerprint = (
           await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector)
@@ -1756,10 +1875,45 @@ export class BrowserAgentControl {
         );
         if (afterScrollCount <= totalOnPage) offset = 0;
       }
+      const scrollLimitReason = iconDiscoveryScrollLimitReason({
+        now: Date.now(),
+        deadline: scrollDeadline,
+        rounds: scrollRoundCount,
+        maxRounds: maxScrollRounds,
+      });
+      if (!inventoryLimitReached &&
+          (options?.expectedTotal === undefined || items.length < options.expectedTotal) &&
+          scrollLimitReason) {
+        scrollIncomplete = true;
+        unresolvedTargets.push({
+          kind: "page",
+          categoryIndex,
+          categoryPath,
+          pageNumber: pageNumber + 1,
+          reason: scrollLimitReason,
+        });
+      }
 
-      const nextButton = page.locator(nextSelector).first();
-      const nextCount = await nextButton.count();
-      if (nextCount === 0) break;
+      if (inventoryLimitReached) break;
+      if (previousPageStableIds) {
+        const overlap = [...pageStableIds].filter((id) => previousPageStableIds!.has(id)).length;
+        if (!scrollIncomplete && pageStableIds.size > 0 && overlap === pageStableIds.size) {
+          break;
+        }
+      }
+      previousPageStableIds = pageStableIds;
+      if (options?.expectedTotal !== undefined && items.length >= options.expectedTotal) break;
+      const nextIndex = await this.findIconNextPageControl(
+        page,
+        nextSelector,
+        iconLocatorSelector,
+        gridSelector,
+      );
+      if (nextIndex === null) break;
+      const nextLocator = page.locator(nextSelector);
+      const nextButton = typeof (nextLocator as unknown as { nth?: unknown }).nth === "function"
+        ? nextLocator.nth(nextIndex)
+        : nextLocator.first();
       const disabled = await nextButton.evaluate((el) =>
         el.getAttribute("aria-disabled") === "true" ||
         (el as HTMLButtonElement).disabled === true ||
@@ -1770,6 +1924,7 @@ export class BrowserAgentControl {
       }
       const beforeNext = await this.iconGridSnapshot(page, iconLocatorSelector, nextSelector);
       let nextError: unknown;
+      let repeatedPage = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const ready = await this.waitForSettledIconGrid({
@@ -1786,6 +1941,12 @@ export class BrowserAgentControl {
             ready.observationId,
             ready.fingerprint,
           );
+              if (ready.address === beforeNext.address &&
+                  ready.fingerprint === beforeNext.fingerprint) {
+                repeatedPage = true;
+                nextError = undefined;
+                break;
+              }
               if (visitedAddresses.has(pageIdentity)) {
                 throw new Error(
                   ready.address === beforeNext.address
@@ -1800,6 +1961,7 @@ export class BrowserAgentControl {
           nextError = error;
         }
       }
+      if (repeatedPage) break;
       if (nextError) {
         unresolvedTargets.push({
           kind: "page",
@@ -1833,14 +1995,45 @@ export class BrowserAgentControl {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
+      observedCount: items.length,
       uniqueContentCount,
       expectedTotal: options?.expectedTotal ?? null,
       countGap,
-      partial: unresolvedTargets.length > 0 || (countGap !== null && countGap !== 0),
+      partial: unresolvedTargets.length > 0 || inventoryLimitReached ||
+        (countGap !== null && countGap !== 0),
       unresolvedTargets,
+      findings: [] as IconInventoryFindingV2[],
       discoveredAt: new Date().toISOString(),
     } satisfies PackBrowserIconInventorySummaryV2;
-    const partial = unresolvedTargets.length > 0 || (countGap !== null && countGap !== 0);
+    const observedCount = categories.reduce(
+      (count, category) => count + category.observedCount,
+      0,
+    );
+    if (inventoryLimitReached) {
+      unresolvedTargets.push({
+        kind: "page",
+        categoryIndex: categories.length - 1,
+        categoryPath: categories.at(-1)?.categoryPath ?? [],
+        pageNumber: 1,
+        reason: `The unique icon limit of ${
+          packLimitsIconCollectionV2.assets.toLocaleString("en-US")
+        } was reached.`,
+      });
+    }
+    const explainedGap = Math.min(countGap ?? 0, explainedDuplicates.length);
+    const findings = explainedDuplicates.slice(0, 100).map((duplicate) => ({
+      severity: "info" as const,
+      code: "duplicate-explains-count-gap" as const,
+      message:
+        `Duplicate icon "${duplicate.name}" has the same name and content hash in ` +
+        `"${duplicate.firstCategoryPath.join(" / ")}" and ` +
+        `"${duplicate.duplicateCategoryPath.join(" / ")}".`,
+    }));
+    const partial = unresolvedTargets.length > 0 || inventoryLimitReached ||
+      (countGap !== null && countGap > explainedGap);
+    summary.observedCount = observedCount;
+    summary.partial = partial;
+    summary.findings = findings;
     const duplicateCount = categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length;
     const owner = this.options.getOwnerToken?.() ?? null;
     const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
@@ -1851,7 +2044,7 @@ export class BrowserAgentControl {
       tabId,
       rootOrigin,
       startUrl: startUrl.href,
-      startAddress: address,
+      startAddress: sanitizedReplayPageUrl(new URL(address)).href,
       gridSelector,
       categorySelector: rootDiscoveryComplete ? null : categorySelector,
       nextPageSelector: nextSelector,
@@ -1861,6 +2054,7 @@ export class BrowserAgentControl {
       summary,
       owner: owner ? { id: owner.id, generation: owner.generation } : null,
       categories,
+      findings,
       duplicateCount,
       ...(packScopeKey ? { packScopeKey } : {}),
       ...(options ? { discoveryOptions: serializableIconDiscoveryOptions(options) } : {}),
@@ -1872,6 +2066,7 @@ export class BrowserAgentControl {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
+      observedCount,
       expectedTotal: options?.expectedTotal ?? null,
       countGap,
       duplicateCount,
@@ -1887,6 +2082,7 @@ export class BrowserAgentControl {
         partial,
       },
       categories,
+      findings,
       items,
     };
   }
@@ -1912,8 +2108,7 @@ export class BrowserAgentControl {
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
-    const startUrl = new URL(rootOrigin);
-    startUrl.pathname = rootUrl.pathname;
+    const startUrl = sanitizedReplayPageUrl(rootUrl);
     const startDirectory = rootUrl.pathname.endsWith("/") ? rootUrl.pathname : `${rootUrl.pathname}/`;
     const requestedTypes = (options.fileTypes ?? [])
       .map((value) => value.trim().replace(/^\./u, "").toLowerCase())
@@ -1978,10 +2173,14 @@ export class BrowserAgentControl {
         }
         return { found: roots.length > 0, links: links.slice(0, 20_000) };
       }, containerSelector);
-      const pageUrl = new URL(rootOrigin);
-      pageUrl.pathname = new URL(landed).pathname;
+      const pageUrl = sanitizedReplayPageUrl(new URL(landed));
       const targetIndex = visited.length;
-      const entry = { ...target, pageUrl: pageUrl.href, fileCount: 0 };
+      const entry = {
+        ...target,
+        address: pageUrl.href,
+        pageUrl: pageUrl.href,
+        fileCount: 0,
+      };
       visited.push(entry);
       if (!listing.found) {
         unresolvedTargets.push({
@@ -2069,9 +2268,19 @@ export class BrowserAgentControl {
           fileTypes.indexOf(current.extension as typeof fileTypes[number]);
       if (better < 0) chosen.set(key, file);
     }
-    const kept = [...chosen.values()];
-    if (kept.length > packLimitsIconCollectionV2.assets) {
-      throw new Error(`The listing exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
+    const allKept = [...chosen.values()];
+    const limitReached = allKept.length > packLimitsIconCollectionV2.assets;
+    const kept = allKept.slice(0, packLimitsIconCollectionV2.assets);
+    if (limitReached) {
+      unresolvedTargets.push({
+        kind: "page",
+        categoryIndex: 0,
+        categoryPath: [],
+        pageNumber: visited.length + 1,
+        reason: `The unique icon limit of ${
+          packLimitsIconCollectionV2.assets.toLocaleString("en-US")
+        } was reached.`,
+      });
     }
     if (!kept.length && !unresolvedTargets.length) {
       throw new Error(
@@ -2132,7 +2341,9 @@ export class BrowserAgentControl {
       items.push(item);
       itemsByStableId.set(stableId, {
         ...item,
-        internalPageAddress: visited[file.targetIndex]!.address,
+        internalPageAddress: sanitizedReplayPageUrl(
+          new URL(visited[file.targetIndex]!.address),
+        ).href,
         categorySelector: null,
         categoryIndex: 0,
         sourceId: file.url,
@@ -2158,6 +2369,7 @@ export class BrowserAgentControl {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
+      observedCount: files.size,
       uniqueContentCount: items.length,
       expectedTotal: null,
       countGap: null,
@@ -2175,7 +2387,7 @@ export class BrowserAgentControl {
       tabId,
       rootOrigin,
       startUrl: startUrl.href,
-      startAddress: address,
+      startAddress: sanitizedReplayPageUrl(new URL(address)).href,
       gridSelector: containerSelector,
       categorySelector: null,
       nextPageSelector: "",
@@ -2183,7 +2395,7 @@ export class BrowserAgentControl {
         categoryIndex: 0,
         categoryPath: categoryFolders(target.folders).map(linkedFileLabel),
         pageNumber: index + 1,
-        internalPageAddress: target.address,
+        internalPageAddress: sanitizedReplayPageUrl(new URL(target.address)).href,
         categoryIdentity: null,
         pageControlIdentity: null,
         fingerprint: "",
@@ -2206,12 +2418,14 @@ export class BrowserAgentControl {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
+      observedCount: files.size,
       expectedTotal: null,
       countGap: null,
       duplicateCount: variantsCollapsed,
       uniqueContentCount: items.length,
       partial,
       unresolvedTargets,
+      findings: [],
       unresolved: unresolvedTargets,
       coverage: {
         uniqueCount: items.length,
@@ -2294,7 +2508,7 @@ export class BrowserAgentControl {
         packLimitsIconCollectionV2.fileBytes,
         item.name,
         input.signal,
-        { allowHttpInitial },
+        { allowHttpInitial, owner: this.options.getOwnerToken?.() ?? null, scopeKey: input.scopeKey },
       ),
       input.signal,
       cancelled,
@@ -2585,7 +2799,10 @@ export class BrowserAgentControl {
       throw new Error("The approved icon inventory is stale or no longer matches the shared page.");
     }
     if (!this.tabExists(stored.tabId, stored.browserId)) {
-      throw new Error("The approved icon inventory tab is no longer open.");
+      const currentTabs = this.pages(activeGeneration, activeBrowserId);
+      const replacement = currentTabs.find((page) => page.url() === stored.startAddress);
+      if (!replacement) throw new Error("The approved icon inventory tab is no longer open.");
+      this.tabIds.set(replacement, stored.tabId);
     }
     const storedTab = this.currentPage(activeGeneration, stored.browserId, stored.tabId);
     const storedTabOrigin = new URL(storedTab.address).origin;
@@ -2847,7 +3064,7 @@ export class BrowserAgentControl {
         if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
         this.assertCurrentShare(activeGeneration, activeBrowserId);
         const batch = [...unresolved.values()];
-        const extracted = await extractionPage.evaluate(({ entries, iconSelector }) => {
+        const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
           type Inspected = {
             element: Element;
             kind: "image" | "svg" | null;
@@ -2958,10 +3175,15 @@ export class BrowserAgentControl {
             content: null;
             sourceUrl: string;
           }>();
+          const hashFallbacks = new Set(entries.flatMap((entry, index) =>
+            directMatchesByEntry[index]!.length !== 1 && entry.kind === "svg" && entry.contentHash
+              ? [entry.contentHash]
+              : []));
           for (const candidate of inspected.values()) {
             const key = `${candidate.kind}\0${candidate.sourceId}\0${candidate.name}`;
             if (!fallbackKeys.has(key) &&
-                !directMatchElements.has(candidate.element)) continue;
+                !directMatchElements.has(candidate.element) &&
+                !(hashFallbacks.size && candidate.kind === "svg")) continue;
             if (candidate.kind === "svg") {
               const clone = candidate.element.cloneNode(true) as SVGElement;
               for (const attribute of Array.from(clone.attributes)) {
@@ -2971,12 +3193,23 @@ export class BrowserAgentControl {
                   clone.removeAttribute(attribute.name);
                 }
               }
-              payloadsByElement.set(candidate.element, {
-                kind: "svg",
-                content: candidate.element.outerHTML,
-                identityContent: clone.outerHTML,
-                sourceUrl: null,
-              });
+              const identityContent = clone.outerHTML;
+              const digest = hashFallbacks.size && !fallbackKeys.has(key) &&
+                !directMatchElements.has(candidate.element)
+                ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identityContent))
+                : null;
+              const hash = digest
+                ? Array.from(new Uint8Array(digest), (byte) =>
+                  byte.toString(16).padStart(2, "0")).join("")
+                : null;
+              if (!digest || hashFallbacks.has(hash!)) {
+                payloadsByElement.set(candidate.element, {
+                  kind: "svg",
+                  content: candidate.element.outerHTML,
+                  identityContent,
+                  sourceUrl: null,
+                });
+              }
             } else if (candidate.kind === "image") {
               payloadsByElement.set(candidate.element, {
                 kind: "image",
@@ -3037,6 +3270,17 @@ export class BrowserAgentControl {
                 candidate = candidates[0]!;
               }
             }
+            if (!candidate && directMatches.length !== 1 &&
+                entry.kind === "svg" && entry.contentHash) {
+              results.push({
+                stableId: entry.stableId,
+                svgCandidates: Array.from(payloadsByElement.values()).flatMap((payload) =>
+                  payload.kind === "svg"
+                    ? [{ content: payload.content, identityContent: payload.identityContent }]
+                    : []),
+              } as const);
+              continue;
+            }
             if (!candidate) {
               results.push(directMatches.length !== 1 ? {
                 stableId: entry.stableId,
@@ -3067,6 +3311,7 @@ export class BrowserAgentControl {
           entries: batch.map((item) => ({
             stableId: item.stableId,
             selector: item.selector,
+            contentHash: item.contentHash ?? null,
             sourceId: item.sourceId,
             sourceName: item.sourceIdentityName !== undefined
               ? item.sourceIdentityName
@@ -3144,7 +3389,8 @@ export class BrowserAgentControl {
           } else {
             const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
             if (!isAllowedPublicReferenceUrl(sourceUrl) ||
-                !permittedAssetOrigins.has(new URL(sourceUrl).origin)) {
+                (!(owner?.kind === "pack" && this.isPackAllSitesActive()) &&
+                  !permittedAssetOrigins.has(new URL(sourceUrl).origin))) {
               throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
             }
             imageTasks.push({ item, sourceUrl });
@@ -3167,13 +3413,22 @@ export class BrowserAgentControl {
                 packLimitsIconCollectionV2.fileBytes,
                 item.name,
                 options?.signal,
-                { allowHttpInitial: extractionAllowHttp },
+                { allowHttpInitial: extractionAllowHttp, owner, scopeKey },
               ),
               options?.signal,
               "Icon acquisition was cancelled.",
             );
             return { item, mime, bytes, finalUrl };
           }));
+          if (owner?.kind === "pack") {
+            const neededOrigin = this.unapprovedOriginFor(extractionPage.url(), owner);
+            if (neededOrigin) {
+              throw originApprovalError(
+                neededOrigin,
+                scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+              );
+            }
+          }
           for (const { item, mime, bytes, finalUrl } of fetched) {
             totalBytes += bytes.byteLength;
             if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
@@ -3387,8 +3642,10 @@ export class BrowserAgentControl {
     if (!logical || logical.browserId !== browserId) return false;
     const browser = this.connections.get(browserId);
     if (!browser) return false;
-    return browser.contexts().flatMap((context) => context.pages())
-      .some((page) => !page.isClosed() && this.tabId(page) === tabId);
+    const pages = browser.contexts().flatMap((context) => context.pages())
+      .filter((page) => !page.isClosed());
+    return pages.some((page) => this.tabId(page) === tabId) ||
+      pages.some((page) => page.url() === logical.address);
   }
 
   private clearAdoptableCaches(): void {
@@ -3422,9 +3679,10 @@ export class BrowserAgentControl {
     browserId: string,
     packScopeKey?: string,
   ): Promise<PackBrowserIconInventoryDiscoveryV2 | null> {
+    const owner = this.options.getOwnerToken?.() ?? null;
     const rawScope = packScopeKey
       ? normalizePackScopeKey(packScopeKey)
-      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+      : this.packScopeKeyForOwner(owner);
     const scopeKey = rawScope ? this.resolvePromotedScopeKey(rawScope) : "default";
     const stored = this.discoveredInventoriesByScope.get(scopeKey) ??
       this.discoveredInventory ??
@@ -3432,8 +3690,51 @@ export class BrowserAgentControl {
     if (!stored) {
       return null;
     }
+    const currentBrowserId = browserId || this.browserId || stored.browserId;
+    const currentTabId = this.activeTabId ?? stored.tabId;
+    if (owner && (!this.tabExists(currentTabId, currentBrowserId) || !browserId)) {
+      await this.ensureOriginApproved(stored.rootOrigin, owner);
+      if (!this.options.openTarget) return null;
+      const checkOpenedOrigin = this.openedOriginCheck(owner, stored.startUrl);
+      const opened = await this.options.openTarget(
+        stored.startAddress,
+        owner,
+        () => true,
+        checkOpenedOrigin,
+      );
+      const wasSharing = Boolean(this.browser);
+      const previousBrowser = this.browser;
+      const previousBrowserId = this.browserId;
+      const previousActiveTabId = this.activeTabId;
+      await this.attachTarget(opened, !opened.reused, () => true);
+      const loadedAddress = this.activeTabId
+        ? this.logicalTabs.get(this.activeTabId)?.address
+        : undefined;
+      try {
+        if (loadedAddress) {
+          await checkOpenedOrigin(loadedAddress);
+          const loadedOrigin = new URL(loadedAddress).origin;
+          if (loadedOrigin !== stored.rootOrigin &&
+              !isSameApprovedSite(stored.startUrl, loadedAddress)) {
+            throw new Error("The approved icon inventory tab left the permitted origin.");
+          }
+        }
+      } catch (error) {
+        await this.cleanupUnapprovedTarget({
+          openedTarget: opened,
+          owner,
+          wasSharing,
+          previousBrowser,
+          previousBrowserId,
+          previousActiveTabId,
+        });
+        throw error;
+      }
+    }
+    const activeBrowserId = this.browserId || browserId;
     const tabId = this.activeTabId ?? stored.tabId;
-    const current = this.currentPage(this.generation, browserId, tabId);
+    if (!activeBrowserId) return null;
+    const current = this.currentPage(this.generation, activeBrowserId, tabId);
     const currentAddress = new URL(current.address);
     currentAddress.hash = "";
     const startAddress = new URL(stored.startAddress);
@@ -3444,7 +3745,7 @@ export class BrowserAgentControl {
         timeout: actionTimeoutMs * 3,
       });
     }
-    return this.discoverIconInventory(browserId, {
+    return this.discoverIconInventory(activeBrowserId, {
       ...(stored.discoveryOptions ?? {}),
       tabId,
     });
@@ -3487,6 +3788,7 @@ export class BrowserAgentControl {
       summary: stored.summary,
       ...(stored.categories ? { categories: stored.categories } : {}),
       ...(stored.duplicateCount !== undefined ? { duplicateCount: stored.duplicateCount } : {}),
+      ...(stored.findings ? { findings: stored.findings } : {}),
       ...(scopeKey ? { packScopeKey: scopeKey } : {}),
       ...(stored.discoveryOptions ? { discoveryOptions: stored.discoveryOptions } : {}),
     };
@@ -3534,6 +3836,7 @@ export class BrowserAgentControl {
       summary: loaded.summary,
       ...(loaded.categories ? { categories: loaded.categories } : {}),
       ...(loaded.duplicateCount !== undefined ? { duplicateCount: loaded.duplicateCount } : {}),
+      ...(loaded.findings ? { findings: loaded.findings } : {}),
       packScopeKey: toScopeKey,
       ...(loaded.discoveryOptions ? { discoveryOptions: loaded.discoveryOptions } : {}),
     };
@@ -3648,6 +3951,7 @@ export class BrowserAgentControl {
         owner: raw.owner,
         ...(raw.categories ? { categories: raw.categories } : {}),
         ...(raw.duplicateCount !== undefined ? { duplicateCount: raw.duplicateCount } : {}),
+        ...(raw.findings ? { findings: raw.findings } : {}),
         ...(raw.packScopeKey ? { packScopeKey: raw.packScopeKey } : {}),
         ...(raw.discoveryOptions ? { discoveryOptions: raw.discoveryOptions } : {}),
       };
@@ -3858,7 +4162,7 @@ export class BrowserAgentControl {
     remainingBudget: number,
     name: string,
     signal?: AbortSignal,
-    options?: { allowHttpInitial?: boolean },
+    options?: { allowHttpInitial?: boolean; owner?: BrowserOwnerToken | null; scopeKey?: string | undefined },
   ): Promise<{
     mime: PackBrowserIconAssetV1["mime"];
     bytes: Uint8Array;
@@ -3869,10 +4173,14 @@ export class BrowserAgentControl {
     for (let hop = 0; hop <= 5; hop++) {
       throwIfAborted(signal, "Icon acquisition was cancelled.");
       const parsed = new URL(currentUrl);
+      const allSites = options?.owner?.kind === "pack" && this.isPackAllSitesActive();
       if (!isAllowedPublicReferenceUrl(currentUrl) ||
           isPrivateOrLoopbackHost(parsed.hostname) ||
-          !permittedOrigins.has(parsed.origin)) {
+          (!allSites && !permittedOrigins.has(parsed.origin))) {
         throw new Error(`The approved icon "${name}" redirected outside the permitted origins.`);
+      }
+      if (!allSites && options?.scopeKey && this.isSiteDeniedForScope(options.scopeKey, parsed.origin)) {
+        throw originApprovalError(parsed.origin, "denied");
       }
       if (hop === 0 && parsed.protocol === "http:" && !options?.allowHttpInitial) {
         throw new Error(`The approved icon "${name}" uses HTTP, which is not allowed for an HTTPS site.`);
@@ -3969,7 +4277,8 @@ export class BrowserAgentControl {
     const observed = await page.locator(iconSelector).evaluateAll((elements, control) => {
       const hasMain = !control.includesContainer &&
         Boolean(document.querySelector('main, [role="main"]'));
-      const tiles: string[] = [];
+      let count = 0;
+      let fingerprintHash = 2166136261;
       for (const element of elements) {
         if (!control.includesContainer) {
           if (element.closest('nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) continue;
@@ -3990,16 +4299,29 @@ export class BrowserAgentControl {
           tile?.getAttribute("data-id")?.trim() ||
           tile?.id?.trim() ||
           "";
-        const source = image ? image.currentSrc || image.src :
-          element.namespaceURI === "http://www.w3.org/2000/svg"
-            ? element.outerHTML : "";
+        let source = image ? image.currentSrc || image.src : "";
+        if (element.namespaceURI === "http://www.w3.org/2000/svg") {
+          const shapes = Array.from(element.querySelectorAll("*")).slice(0, 32);
+          source = shapes.map((shape) =>
+            `${shape.localName}:${
+              ["d", "points", "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "fill", "stroke"]
+                .map((attribute) => shape.getAttribute(attribute) ?? "")
+                .join(",")
+            }`).join("|");
+        }
         const name = element.getAttribute("data-icon-name")?.trim() ||
           image?.alt?.trim() ||
           element.getAttribute("aria-label")?.trim() ||
           tile?.getAttribute("aria-label")?.trim() ||
           tile?.textContent?.replace(/\s+/gu, " ").trim() ||
           "";
-        tiles.push(JSON.stringify([sourceId, source, name]));
+        count++;
+        const token = `${sourceId}\0${source}\0${name}`;
+        for (let index = 0; index < token.length; index++) {
+          fingerprintHash ^= token.charCodeAt(index);
+          fingerprintHash = Math.imul(fingerprintHash, 16777619);
+        }
+        fingerprintHash = Math.imul(fingerprintHash ^ count, 2246822519);
       }
       const grid = (control.gridSelector
         ? document.querySelector(control.gridSelector)
@@ -4023,7 +4345,8 @@ export class BrowserAgentControl {
           ["checkbox", "radio"].includes(element.type) && element.checked));
       return {
         supported: Boolean(grid),
-        fingerprint: tiles.length ? tiles.join("\n") : "[]",
+        fingerprint: `${count}:${fingerprintHash >>> 0}`,
+        count,
         address: location.href,
         controlIdentity: active?.getAttribute("data-icon-control-id") ??
           active?.getAttribute("aria-label") ??
@@ -4042,15 +4365,77 @@ export class BrowserAgentControl {
         : null,
     }) as IconGridObservation | undefined;
     if (observed && typeof observed.fingerprint === "string") return observed;
-    const fallback = await page.locator(iconSelector).evaluateAll((elements) =>
-      JSON.stringify(elements.map((element) => element.outerHTML)));
+    const fallback = await page.locator(iconSelector).evaluateAll((elements) => {
+      let hash = 2166136261;
+      for (const element of elements) {
+        const value = `${element.getAttribute("data-icon-id") ?? ""}\0${
+          element.getAttribute("aria-label") ?? ""
+        }\0${element.localName}`;
+        for (let index = 0; index < value.length; index++) {
+          hash ^= value.charCodeAt(index);
+          hash = Math.imul(hash, 16777619);
+        }
+      }
+      return `${elements.length}:${hash >>> 0}`;
+    });
     return {
       supported: true,
       fingerprint: fallback,
+      count: await page.locator(iconSelector).count(),
       address: page.url(),
       controlIdentity: null,
       observationId: null,
     };
+  }
+
+  private async findIconNextPageControl(
+    page: Page,
+    selector: string,
+    iconSelector: string,
+    containerSelector: string | null,
+  ): Promise<number | null> {
+    const locator = page.locator(selector);
+    if (typeof (locator as unknown as { evaluateAll?: unknown }).evaluateAll !== "function") {
+      const first = "first" in locator && typeof locator.first === "function"
+        ? locator.first()
+        : locator;
+      return await first.count() > 0 ? 0 : null;
+    }
+    return locator.evaluateAll((elements, input) => {
+      const icons = Array.from(document.querySelectorAll(input.iconSelector));
+      const iconRoots = new Set<Element>();
+      for (const icon of icons) {
+        const root = icon.closest('[role="grid"], [role="list"]');
+        if (root) iconRoots.add(root);
+      }
+      const configuredRoot = input.containerSelector
+        ? document.querySelector(input.containerSelector)
+        : null;
+      if (configuredRoot) iconRoots.add(configuredRoot);
+      const candidates = elements.map((element, index) => {
+        const style = getComputedStyle(element);
+        const bounds = element.getBoundingClientRect();
+        if (style.display === "none" || style.visibility === "hidden" ||
+            bounds.width <= 0 || bounds.height <= 0) return null;
+        if ([...iconRoots].some((root) => root.contains(element))) return null;
+        const tile = element.closest(
+          'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
+        );
+        const looksLikeIconTile = tile && (
+          tile.matches('.icon-tile, [data-icon-id], [data-id]') ||
+          Boolean(tile.closest('[role="gridcell"], [role="listitem"]'))
+        );
+        if (looksLikeIconTile) return null;
+        if (element.matches('[rel="next"]')) return { index, score: 100 };
+        if (element.closest("nav, [role='navigation']")) return { index, score: 80 };
+        if (element.matches(
+          '[data-testid="next-page"], [data-next-page], [aria-label*="next" i]',
+        )) return { index, score: 40 };
+        return { index, score: 0 };
+      }).filter((item): item is { index: number; score: number } => item !== null);
+      candidates.sort((left, right) => right.score - left.score || left.index - right.index);
+      return candidates[0]?.index ?? null;
+    }, { iconSelector, containerSelector }) as Promise<number | null>;
   }
 
   private async waitForSettledIconGrid(input: {
@@ -4188,7 +4573,8 @@ export class BrowserAgentControl {
         const activated = contentChanged || relevantMutationObserved || navigated;
         if (!observer && activated && !current.busy) {
           if (Date.now() - quietSince < requiredQuietMs) {
-            await new Promise((resolve) => setTimeout(resolve, 25));
+            await new Promise((resolve) => setTimeout(resolve,
+              current.count > 1_000 ? 100 : current.count > 250 ? 50 : 25));
             continue;
           }
           return current;
@@ -4197,7 +4583,8 @@ export class BrowserAgentControl {
             Date.now() - quietSince >= requiredQuietMs) {
           return current;
         }
-        await new Promise((resolve) => setTimeout(resolve, 25));
+        await new Promise((resolve) => setTimeout(resolve,
+          current.count > 1_000 ? 100 : current.count > 250 ? 50 : 25));
       }
     } finally {
       await this.disconnectGridObserver(input.page, observer);
@@ -4903,6 +5290,8 @@ export class BrowserAgentControl {
             pageUrl: inventory.pageUrl,
             inventoryHash: inventory.inventoryHash,
             totalCount: inventory.totalCount,
+            observedCount: inventory.observedCount ?? inventory.totalCount,
+            findings: inventory.findings,
             expectedTotal: inventory.expectedTotal,
             countGap: inventory.countGap,
             duplicateCount: inventory.duplicateCount,
@@ -5363,12 +5752,19 @@ export class BrowserAgentControl {
     if (requestedTabId && logical?.browserId !== browserId) {
       throw new Error("The requested browser tab is not attached to this browser.");
     }
-    const page = logical
+    let page = logical
       ? pages.find((candidate) => this.tabId(candidate) === effectiveTabId) ??
           (requestedTabId ? undefined : pages[0])
       : requestedTabId
         ? pages.find((candidate) => this.tabId(candidate) === requestedTabId)
         : pages.find((candidate) => this.tabId(candidate) === this.activeTabId) ?? pages[0]!;
+    if (!page && requestedTabId && logical) {
+      const replacement = pages.find((candidate) => candidate.url() === logical.address);
+      if (replacement) {
+        this.tabIds.set(replacement, requestedTabId);
+        page = replacement;
+      }
+    }
     if (!page) throw new Error("The requested browser tab is no longer open.");
     if (!logical) this.activeTabId = this.tabId(page);
     if (requestedTabId && logical && page) this.tabIds.set(page, requestedTabId);
@@ -5753,6 +6149,8 @@ export class BrowserAgentControl {
   ): boolean {
     const targetOrigin = safeOrigin(targetUrl);
     if (!targetOrigin) return false;
+    if (isPrivateOrLoopbackHost(new URL(targetOrigin).hostname)) return false;
+    if (this.isPackAllSitesActive()) return true;
     const resolved = this.resolvePromotedScopeKey(normalizePackScopeKey(scopeKey));
     if (this.isSiteDeniedForScope(resolved, targetOrigin)) return false;
     if (this.isOriginApprovedForPack(targetOrigin, resolved)) return true;
@@ -5831,7 +6229,7 @@ export class BrowserAgentControl {
     ];
   }
 
-  private isSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
+  private isStoredSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
     const origin = safeOrigin(urlOrOrigin);
     if (!origin) return true;
     const resolved = this.resolvePromotedScopeKey(scopeKey);
@@ -5842,6 +6240,13 @@ export class BrowserAgentControl {
       if (isSameApprovedSite(deniedOrigin, origin)) return true;
     }
     return false;
+  }
+
+  private isSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
+    const origin = safeOrigin(urlOrOrigin);
+    if (!origin) return true;
+    if (this.isPackAllSitesActive()) return false;
+    return this.isStoredSiteDeniedForScope(scopeKey, origin);
   }
 
   /**
@@ -5863,8 +6268,10 @@ export class BrowserAgentControl {
     const scopeKey = this.packScopeKeyForOwner(owner);
     if (scopeKey && this.isSiteDeniedForScope(scopeKey, origin)) return false;
     const approved = this.approvedSetForSession(owner);
-    if (!approved.has(top)) return false;
+    const topApproved = approved.has(top) || (owner?.kind === "pack" && this.isPackAllSitesActive());
+    if (!topApproved) return false;
     const trusted = [
+      ...(owner?.kind === "pack" && this.isPackAllSitesActive() ? [top] : []),
       ...approved,
       ...(scopeKey ? this.getPackDownloadPermittedOrigins(scopeKey, top) : []),
     ];
@@ -5893,6 +6300,9 @@ export class BrowserAgentControl {
     return async (landedUrl: string) => {
       if (!isAllowedPublicReferenceUrl(landedUrl)) {
         throw new Error("Only an http or https page without embedded credentials can be shared.");
+      }
+      if (owner?.kind === "pack" && this.isPackAllSitesActive()) {
+        return;
       }
       if (this.canAutoApproveSameSite(owner, requestedUrl, landedUrl)) {
         this.approveOrigin(landedUrl, owner);
@@ -6342,10 +6752,15 @@ export class BrowserAgentControl {
     if (expectedOwner?.kind !== "pack") return null;
     const origin = safeOrigin(urlOrOrigin);
     if (!origin) throw new Error("Use an http or https address without embedded credentials.");
+    if (this.isPackAllSitesActive()) return null;
     const scopeKey = this.packScopeKeyForOwner(expectedOwner);
     if (this.approvedSetForSession(expectedOwner).has(origin)) return null;
     if (scopeKey && this.deniedOriginsByScope.get(scopeKey)?.has(origin)) {
-      throw originApprovalError(origin, "denied");
+      void Promise.resolve(this.options.onOriginApprovalOutcome?.({
+        origin,
+        outcome: "previously-denied",
+      })).catch(() => undefined);
+      throw originApprovalError(origin, "previously-denied");
     }
     // One approval covers the site: another host in the same registrable domain
     // (for example, a sign-in redirect to a regional host) needs no second card.
@@ -6385,8 +6800,18 @@ export class BrowserAgentControl {
   ): Promise<BrowserOriginApprovalResult> {
     const initialScopeKey = this.sessionKey(owner);
     const packScope = this.packScopeKeyForOwner(owner);
-    if (packScope && this.deniedOriginsByScope.get(packScope)?.has(origin)) {
-      return { approved: false, reason: "denied" };
+    const reportOutcome = (result: BrowserOriginApprovalResult): BrowserOriginApprovalResult => {
+      const sanitizedOrigin = safeOrigin(origin);
+      if (sanitizedOrigin) {
+        void Promise.resolve(this.options.onOriginApprovalOutcome?.({
+          origin: sanitizedOrigin,
+          outcome: result.approved ? "approved" : result.reason,
+        })).catch(() => undefined);
+      }
+      return result;
+    };
+    if (packScope && !this.isPackAllSitesActive() && this.deniedOriginsByScope.get(packScope)?.has(origin)) {
+      return reportOutcome({ approved: false, reason: "previously-denied" });
     }
     const key = `${initialScopeKey}\0${origin}`;
     const existing = this.pendingOriginApprovals.get(key);
@@ -6410,16 +6835,6 @@ export class BrowserAgentControl {
         set.add(origin);
         await this.persistPackDenial(resolvedScope, origin).catch(() => undefined);
       }
-    };
-    const reportOutcome = (result: BrowserOriginApprovalResult): BrowserOriginApprovalResult => {
-      const sanitizedOrigin = safeOrigin(origin);
-      if (sanitizedOrigin) {
-        void Promise.resolve(this.options.onOriginApprovalOutcome?.({
-          origin: sanitizedOrigin,
-          outcome: result.approved ? "approved" : result.reason,
-        })).catch(() => undefined);
-      }
-      return result;
     };
     const promise = (async (): Promise<BrowserOriginApprovalResult> => {
       if (isSignalAborted()) {
@@ -6505,6 +6920,10 @@ function originApprovalError(
   switch (reason) {
     case "denied":
       return new Error(`The user did not approve access to ${origin}`);
+    case "previously-denied":
+      return new Error(
+        `Access to ${origin} was previously denied for this Pack. Allow ${origin} in Pack Chat or turn on Allow all in chat permissions.`,
+      );
     case "ui-unavailable":
       return new Error(`The browser access prompt for ${origin} could not be shown.`);
     case "request-ended":
@@ -6747,6 +7166,75 @@ function normalizeFilesystemPath(value: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const safeReplayQueryKeys = new Set([
+  "category",
+  "filter",
+  "page",
+  "pageSize",
+  "search",
+  "size",
+  "sort",
+  "style",
+  "theme",
+  "variant",
+  "variants",
+  "view",
+]);
+
+export function iconDiscoveryScrollBudgetMs(expectedTotal?: number): number {
+  return Math.min(
+    10 * 60_000,
+    Math.max(120_000, (expectedTotal ?? packLimitsIconCollectionV2.assets) * 30),
+  );
+}
+
+export function canContinueIconDiscoveryScroll(input: {
+  now: number;
+  deadline: number;
+  round: number;
+  maxRounds: number;
+  uniqueCount: number;
+  expectedTotal?: number;
+  limitReached: boolean;
+}): boolean {
+  return input.round < input.maxRounds &&
+    input.now < input.deadline &&
+    !input.limitReached &&
+    (input.expectedTotal === undefined || input.uniqueCount < input.expectedTotal);
+}
+
+function sanitizeReplaySearchParams(source: URL): URLSearchParams {
+  const result = new URLSearchParams();
+  for (const [key, value] of source.searchParams) {
+    if (safeReplayQueryKeys.has(key) && isSafeReplayQueryValue(key, value)) {
+      result.append(key, value);
+    }
+  }
+  return result;
+}
+
+function isSafeReplayQueryValue(key: string, value: string): boolean {
+  if (value.length > 64) return false;
+  if (["page", "pageSize", "size"].includes(key)) {
+    return /^\d{1,6}$/u.test(value) || value === "all";
+  }
+  return /^[a-z0-9][a-z0-9._~-]{0,63}$/iu.test(value);
+}
+
+function hasUnreplayableQuery(source: URL): boolean {
+  return [...source.searchParams].some(([key, value]) =>
+    !safeReplayQueryKeys.has(key) || !isSafeReplayQueryValue(key, value));
+}
+
+function sanitizedReplayPageUrl(source: URL): URL {
+  const result = new URL(source.href);
+  result.username = "";
+  result.password = "";
+  result.search = sanitizeReplaySearchParams(source).toString();
+  result.hash = "";
+  return result;
+}
+
 function buildInventoryDiscoveryResult(
   stored: StoredDiscoveredInventory,
 ): PackBrowserIconInventoryDiscoveryV2 {
@@ -6771,11 +7259,15 @@ function buildInventoryDiscoveryResult(
     pageUrl: stored.summary.pageUrl,
     inventoryHash: stored.inventoryHash,
     totalCount: stored.summary.totalCount,
+    ...(stored.summary.observedCount !== undefined
+      ? { observedCount: stored.summary.observedCount }
+      : {}),
     expectedTotal: stored.summary.expectedTotal,
     countGap: stored.summary.countGap,
     duplicateCount,
     uniqueContentCount: stored.summary.uniqueContentCount,
     partial: stored.summary.partial,
+    findings: stored.summary.findings ?? stored.findings ?? [],
     unresolvedTargets,
     unresolved: unresolvedTargets,
     coverage: {

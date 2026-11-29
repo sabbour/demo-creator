@@ -1037,7 +1037,7 @@ function syntheticPreviewInput(rendererProbeUrl: string): {
       stateId: "default",
       values: { clickCount: 0, typedValue: "", selectedValue: "red" },
     }],
-    dependencies: { shells: [], tokens: [], themes: [], layouts: [] },
+    dependencies: { shells: [], tokens: [], themes: [], layouts: [], icons: [] },
     evidenceIds: [],
     assetIds: [],
   };

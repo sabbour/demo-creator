@@ -9,6 +9,7 @@ import {
   packAuthorableFileRoleSchemaV1,
   packLimitsIconCollectionV2,
   packLimitsV1,
+  packLimitsDependencyV1,
   packPathSchema,
   packSourceFileSchemaV1,
   type PackBuildResultV1,
@@ -1440,7 +1441,7 @@ function validateOutcome(
       throw new Error("The Pack build worker returned an invalid file inventory.");
     }
     totalBytes += file.bytes.byteLength;
-    if (totalBytes > packLimitsV1.outputBytes + packLimitsV1.sourceBytes) {
+    if (totalBytes > packLimitsDependencyV1.packageBytes) {
       throw new Error("The Pack build worker output exceeds its byte limit.");
     }
     fileMap.set(file.path, file.bytes);

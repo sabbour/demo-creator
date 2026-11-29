@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { chatModelPreferenceSchema, requestDiagnosticsSettingSchema, type ChatModelPreference } from "../shared/app-settings.js";
+import {
+  chatModelPreferenceSchema,
+  packBrowserAllSitesSettingSchema,
+  requestDiagnosticsSettingSchema,
+  type ChatModelPreference,
+  type PackBrowserAllSitesStatus
+} from "../shared/app-settings.js";
 import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
 import { parseProjectSettings } from "./project-settings-format.js";
 import { isSavedTools } from "./video-tools-settings-format.js";
@@ -22,6 +29,7 @@ interface DocumentV2 {
   projects?: Record<string, unknown>;
   packPreview?: unknown;
   showRequestDiagnostics?: boolean;
+  packBrowserAllSites?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -36,10 +44,40 @@ function code(error: unknown): string | undefined {
   return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
+function validateSettingsDocument(raw: unknown): DocumentV2 {
+  if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
+  const allowed = raw.schemaVersion === 1
+    ? ["schemaVersion", "copilot"]
+    : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics", "packBrowserAllSites"];
+  if (Object.keys(raw).some(key => !allowed.includes(key)) ||
+      (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
+      (raw.packBrowserAllSites !== undefined && typeof raw.packBrowserAllSites !== "boolean") ||
+      (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
+      (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
+      (raw.projects !== undefined && (!isRecord(raw.projects) ||
+        (!isInvalidLegacy(raw.projects) && Object.entries(raw.projects).some(
+          ([identity, entry]) => !identityPattern.test(identity) || !isRecord(entry)))))) {
+    throw new Error();
+  }
+  return {
+    schemaVersion: 2,
+    ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
+    ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
+    ...(raw.voice === undefined ? {} : { voice: raw.voice }),
+    ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
+    ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
+    ...(typeof raw.packBrowserAllSites === "boolean" ? { packBrowserAllSites: raw.packBrowserAllSites } : {}),
+    ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
+  };
+}
+
 export class AppSettingsStore {
   private readonly file: string;
   private document: DocumentV2 = { schemaVersion: 2 };
   private failed = false;
+  private loaded = false;
+  private packBrowserAllSitesForcedOff = false;
+  private packBrowserAllSitesGeneration = 0;
   private migrationWarning: string | null = null;
   private loading: Promise<void> | undefined;
   private queue: Promise<void> = Promise.resolve();
@@ -58,30 +96,12 @@ export class AppSettingsStore {
         const bytes = await readFile(this.file);
         if (bytes.length > maxBytes) throw new Error();
         const raw: unknown = JSON.parse(bytes.toString("utf8"));
-        if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
-        const allowed = raw.schemaVersion === 1
-          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics"];
-        if (Object.keys(raw).some(key => !allowed.includes(key)) ||
-            (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
-            (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
-            (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
-            (raw.projects !== undefined && (!isRecord(raw.projects) ||
-              (!isInvalidLegacy(raw.projects) && Object.entries(raw.projects).some(
-                ([identity, entry]) => !identityPattern.test(identity) || !isRecord(entry)))))) {
-          throw new Error();
-        }
-        document = {
-          schemaVersion: 2,
-          ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
-          ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
-          ...(raw.voice === undefined ? {} : { voice: raw.voice }),
-          ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
-          ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
-          ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
-        };
-        if (raw.schemaVersion === 2) {
+        const rawVersion = isRecord(raw) ? raw.schemaVersion : undefined;
+        document = validateSettingsDocument(raw);
+        if (rawVersion === 2) {
           this.document = document;
           this.failed = false;
+          this.loaded = true;
           return;
         }
         upgrade = true;
@@ -104,8 +124,10 @@ export class AppSettingsStore {
         }
       }
       this.failed = false;
+      this.loaded = true;
     } catch {
       this.failed = true;
+      this.loaded = true;
     }
   }
 
@@ -196,6 +218,63 @@ export class AppSettingsStore {
   setRequestDiagnostics(enabled: boolean): Promise<void> {
     const validated = requestDiagnosticsSettingSchema.parse(enabled);
     return this.update(document => { document.showRequestDiagnostics = validated; });
+  }
+
+  isPackBrowserAllSitesEnabledSync(): boolean {
+    if (this.packBrowserAllSitesForcedOff) return false;
+    if (this.loaded) {
+      return !this.failed && this.document.packBrowserAllSites === true;
+    }
+    try {
+      const info = lstatSync(this.file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) return false;
+      const bytes = readFileSync(this.file);
+      if (bytes.length > maxBytes) return false;
+      const raw: unknown = JSON.parse(bytes.toString("utf8"));
+      if (!isRecord(raw) || raw.schemaVersion !== 2) return false;
+      const validated = validateSettingsDocument(raw);
+      return validated.packBrowserAllSites === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getPackBrowserAllSites(): Promise<PackBrowserAllSitesStatus> {
+    await this.loadIfNeeded();
+    if (this.failed) {
+      return { enabled: false, storageError: appSettingsReadErrorMessage };
+    }
+    if (this.packBrowserAllSitesForcedOff) {
+      return { enabled: false, storageError: null };
+    }
+    return { enabled: this.document.packBrowserAllSites === true, storageError: null };
+  }
+
+  async setPackBrowserAllSites(enabled: boolean): Promise<PackBrowserAllSitesStatus> {
+    const validated = packBrowserAllSitesSettingSchema.parse(enabled);
+    const generation = ++this.packBrowserAllSitesGeneration;
+    if (!validated) {
+      // Disable immediately in memory even if durable storage fails.
+      this.packBrowserAllSitesForcedOff = true;
+      this.document.packBrowserAllSites = false;
+      await this.update(document => { document.packBrowserAllSites = false; });
+      if (this.packBrowserAllSitesGeneration === generation) {
+        this.packBrowserAllSitesForcedOff = false;
+      }
+      return { enabled: false, storageError: null };
+    }
+    await this.update(document => {
+      if (this.packBrowserAllSitesGeneration !== generation) {
+        document.packBrowserAllSites = false;
+        return;
+      }
+      document.packBrowserAllSites = true;
+    });
+    if (this.packBrowserAllSitesGeneration !== generation) {
+      return { enabled: false, storageError: null };
+    }
+    this.packBrowserAllSitesForcedOff = false;
+    return { enabled: true, storageError: null };
   }
 
   async getVoicePreferences(): Promise<VoicePreferences> {

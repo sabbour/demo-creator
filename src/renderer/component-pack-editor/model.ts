@@ -3,10 +3,11 @@ import { componentPackCoverage } from "../../shared/pack-component-coverage.js";
 import {
   packPatternsSchemaV1,
   type PackComponentV1,
+  type PackDependencyPinV1,
   type PackPatternsV1,
 } from "../../shared/packs.js";
 
-export type ComponentPackEditorView = "overview" | "design" | "components" | "patterns" | "coverage";
+export type ComponentPackEditorView = "overview" | "design" | "components" | "patterns" | "dependencies" | "coverage";
 export type ComponentPackPreviewSide = "original" | "rebuild";
 
 export interface ComponentPackEditorState {
@@ -51,6 +52,7 @@ export interface ComponentPackEditorModel {
   patternResults: Map<string, NonNullable<PackWorkspaceSnapshotV1["patternFidelity"]>[number]>;
   evidenceById: Map<string, PackWorkspaceSnapshotV1["selectedEvidence"][number]>;
   sampleValue: boolean;
+  dependencies: PackDependencyPinV1[];
 }
 
 const componentStateLabels: Record<string, string> = {
@@ -141,6 +143,7 @@ export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): Com
     patternResults,
     evidenceById: new Map(snapshot.selectedEvidence.map((item) => [item.evidenceId, item])),
     sampleValue: JSON.stringify(parsedValues ?? snapshot.candidate?.output ?? "").includes("valueReplaced"),
+    dependencies: snapshot.candidate?.output.dependencies ?? [],
   };
 }
 

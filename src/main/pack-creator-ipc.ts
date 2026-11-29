@@ -66,6 +66,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       packIdSchema.parse(args[0]),
       packVersionSchema.parse(args[1]),
     ));
+  handle(packCreatorIpcChannels.listPackDependencies, 1, (_window, args) =>
+    options.workspaces.listPackDependencies(typeof args[0] === "string" ? args[0] : ""));
+  handle(packCreatorIpcChannels.listPackDependents, 1, (_window, args) =>
+    options.workspaces.listPackDependents(packIdSchema.parse(args[0])));
   handle(packCreatorIpcChannels.saveBrief, 1, (window, args) =>
     options.workspaces.saveBrief(window, args[0]));
   handle(packCreatorIpcChannels.saveCandidate, 1, (window, args) =>

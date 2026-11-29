@@ -2412,6 +2412,21 @@ summary:focus-visible {
   line-height: var(--lineHeightCaption);
 }
 
+.composer-text-trigger-active {
+  color: var(--colorBrandForeground1);
+  font-weight: 600;
+}
+
+.composer-menu-error {
+  padding: var(--size80) var(--size120);
+  color: var(--colorPaletteRedForeground1);
+  font-size: var(--fontSizeCaption);
+}
+
+.fui-MenuPopover.pack-permissions-menu {
+  max-width: 340px;
+}
+
 .model-provider-icon {
   width: 14px;
   height: 14px;

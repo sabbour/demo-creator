@@ -51,7 +51,7 @@ interface AuditRecord {
   target: string;
   workspace?: string;
   policyReason?: PermissionPolicyReason;
-  decision?: PermissionChoice | "existing";
+  decision?: PermissionChoice | "existing" | "allow-all";
   scope?: PermissionGrantScope | "once";
   outcome?: "succeeded" | "failed";
 }
@@ -77,6 +77,7 @@ export interface PermissionServiceDependencies {
   fileSystem?: Partial<PermissionFileSystem>;
   now?: () => Date;
   createId?: () => string;
+  isToolPermissionsAllowAllEnabled?: () => boolean;
 }
 
 const maximumTargetLength = 2048;
@@ -94,6 +95,7 @@ export class PermissionService {
   private readonly now: () => Date;
   private readonly createId: () => string;
   private readonly prompt: PermissionPrompt;
+  private readonly isToolPermissionsAllowAllEnabled: (() => boolean) | undefined;
   private sessionGrants: PermissionGrant[] = [];
   private policyPromise: Promise<PolicyEvaluator> | undefined;
   private queue: Promise<void> = Promise.resolve();
@@ -122,6 +124,7 @@ export class PermissionService {
     this.now = dependencies.now ?? (() => new Date());
     this.createId = dependencies.createId ?? randomUUID;
     this.prompt = prompt;
+    this.isToolPermissionsAllowAllEnabled = dependencies.isToolPermissionsAllowAllEnabled;
     this.packApprovals = new PackSiteApprovalStore(
       path.join(this.permissionsDirectory, "pack-source-approvals.json"),
       { fileSystem: this.fileSystem, now: this.now }
@@ -225,6 +228,35 @@ export class PermissionService {
           }))
         });
         throw permissionDenial(policyDecision.reason);
+      }
+
+      if (this.isToolPermissionsAllowAllEnabled?.() === true) {
+        document = await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: "allow-all",
+            policyReason: policyDecision.reason,
+            ...auditWorkspace
+          }))
+        });
+        if (this.isToolPermissionsAllowAllEnabled?.() === true) {
+          if (!isCurrent(stillCurrent)) {
+            await this.saveDocument({
+              ...document,
+              audit: appendAudit(document.audit, this.auditRecord({
+                event: "stale",
+                capability,
+                target: request.target,
+                ...auditWorkspace
+              }))
+            });
+            throw new Error("The permission request is no longer current.");
+          }
+          return;
+        }
       }
 
       let choice: PermissionChoice;
@@ -786,7 +818,7 @@ function parseAuditRecord(value: unknown): AuditRecord {
     throw new Error("The permission file has an invalid workspace hash.");
   }
   if (value.decision !== undefined &&
-      !(isPermissionChoice(value.decision) || value.decision === "existing")) {
+      !(isPermissionChoice(value.decision) || value.decision === "existing" || value.decision === "allow-all")) {
     throw new Error("The permission file has an invalid decision.");
   }
   if (value.policyReason !== undefined && !isPermissionPolicyReason(value.policyReason)) {

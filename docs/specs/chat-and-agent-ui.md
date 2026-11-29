@@ -94,6 +94,15 @@ is Planned.
 clauses of CHAT-69 through CHAT-72 and CHAT-77. **Acceptance:** Planned.
 See the [simplified Pack flow](./product-packs.md#simplified-pack-flow).
 
+**Mode menu, Pack Autopilot acceptance, and shared Tool permissions → Allow all
+amendment:** Proposed on 2026-11-29. **Acceptance:** Planned. Extends
+CHAT-43 and CHAT-63 with active **Interactive**, **Plan**, and **Autopilot**
+execution semantics (including automatic library acceptance and save of
+validated Packs in **Autopilot**), one shared **Tool permissions → Allow all**
+choice in the in-chat menu (governing browser access and other tool approvals
+together under [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)),
+and discoverable local slash commands for mode and **Tool permissions**.
+
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
 contract is in
@@ -1089,6 +1098,29 @@ below changes these three boundaries through the existing
   Return focus to the composer and announce **New chat started** once.
   Neither autocomplete nor reset starts a model request.
 
+  **Mode and Tool permissions slash commands (Proposed — 2026-11-29):** Extend
+  the `/` slash-command autocomplete (`listbox` / `option` keyboard and
+  pointer behavior above) with discoverable local commands to:
+  1. switch the active chat mode between **Interactive**, **Plan**, and
+     **Autopilot**; and
+  2. inspect, opt into, or turn off the shared **Tool permissions → Allow
+     all** setting (**Default** per-rule approvals vs **Allow all** for
+     browser access and other tool approvals until turned off).
+
+  Both slash commands share the exact same host-owned state as the in-chat
+  menu controls in CHAT-43 and keep displayed state synchronized. Submitting a
+  mode or **Tool permissions** slash command runs locally in the host without
+  starting or saving a model turn. Mode commands and enabling **Allow all**
+  follow CHAT-43's active-request lock (blocked while a request runs); turning
+  **Allow all** off via the slash command or in-chat menu remains available
+  during an active request for immediate revocation under `PERM-11`. Enabling
+  **Allow all** via slash command requires explicit author confirmation
+  disclosing tool approvals and signed-in browser sessions (Windows SSO and
+  WebView2 cookies) plus the exclusions in
+  [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed);
+  turning it off applies immediately. Do not place an Allow-all toggle on the
+  application Settings page.
+
 #### One-step send and keyboard
 
 - **CHAT-40:** In Interactive mode, selecting **Send** or pressing Enter sends
@@ -1584,6 +1616,39 @@ and [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-han
   supplies those modes. Switching mode never sends, discards a candidate, or
   changes the project. Disable context/model/mode switches during a request;
   stop or finish it first. Do not copy Copilot app-only Fusion behavior.
+
+  **In-chat mode menu, execution semantics, and separate Tool permissions
+  choice (Proposed — 2026-11-29):** In the composer's in-chat menu, keep the
+  **Mode** group (**Interactive**, **Plan**, **Autopilot**) and add a
+  **separate** **Tool permissions** choice (**Default** per-rule tool and
+  site approvals vs **Allow all** across sessions until turned off), matching
+  GitHub Copilot's separated mode and permission menu rather than placing an
+  Allow-all toggle on the application Settings page. Browser access is a tool,
+  so this single **Tool permissions** choice governs browser access and other
+  tool approvals together under
+  [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
+  instead of a browser-only switch. Both controls stay independent: choosing
+  **Autopilot** never turns on **Tool permissions → Allow all**, and turning on
+  **Allow all** never switches mode to **Autopilot**, bypasses technical
+  checks or credential blocks, or grants offline MXC network access, OS
+  permissions, destructive actions, explicit **Send**, **rights
+  declarations**, or **publishing**. Disable mode switches and enabling
+  **Allow all** while a request runs; keep turning **Tool permissions → Allow
+  all** off accessible during an active request so revocation takes effect
+  immediately and stops in-flight operations authorized only by **Allow all**.
+
+  | Mode | Execution semantics (Proposed) |
+  | --- | --- |
+  | **Interactive** (default) | In Story and Project Chat, proposes at most one candidate per request and requires explicit inline acceptance before Apply (`PERM-9`). In Pack Chat, runs creation, edits, builds, and draft saves under host checks without automatically accepting the built Pack into the local library; library acceptance, publishing, and rights declarations remain separate author actions. |
+  | **Plan** | Read-only planning and analysis. Returns a plan without writing Story, Project, or Pack drafts, without writing workspace, component, or icon files, without downloading Pack assets into drafts, and without running `pack_build`, Pack library acceptance, publishing, or rights declarations. Read-only inspection tools run only within active host and **Tool permissions** rules. In Story Chat, produces no candidate and no Apply action. |
+  | **Autopilot** | Multi-step autonomous execution within host-enforced validation, permission, and cancellation boundaries (**Stop** and tool loop guards remain active). In Story and Project Chat, applies validated change sets automatically only when the Autopilot runner and matching `PermissionService` (or **Tool permissions → Allow all**) and technical checks permit (`PERM-9`). In Pack Chat, continues multi-step authoring, acquisition (under the separate **Tool permissions** setting), and `pack_build` without intermediate continuation prompts, and **automatically accepts and saves a validated Pack to the local library** once all host validation gates pass. Failed builds or failed validation stop without accepting and keep the last valid saved or accepted Pack intact. Publishing (`ADR 0033`) and rights declarations remain separate explicit author approvals. |
+
+  See [Scoped permissions (`PERM-11`)](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
+  and [Sandboxed Pack agent tools](./sandboxed-pack-agent-tools.md#all-sites-pack-browser-access-proposed)
+  for the shared **Tool permissions → Allow all** contract, signed-in session
+  disclosure, and failure rules, and
+  [Product Packs](./product-packs.md#simplified-pack-flow) for Pack
+  acceptance boundaries.
 
 - **CHAT-44:** The model/settings popup has a search field and shows the
   [filtered model list](#copilot-model-filter--accepted). Search locally
@@ -4276,7 +4341,9 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Genuine pinned A2UI messages render through the bounded catalog (CHAT-7–13, 42). | Verify the pinned 1.0 schema/catalog/fixture digests; validate the app catalog and official fixture against upstream schemas. Feed supported `createSurface`/`updateComponents`/`updateDataModel`/`deleteSurface` batches through the strict response and host candidate boundary. Verify Fluent components and main-authorized accessible Button actions. | Planned |
 | Invalid A2UI cannot render executable content or act (CHAT-42). | Test wrong version/catalog/request/revision/sequence, unknown fields/types/actions, raw markup, dynamic paths outside the active profile, cycles, missing/duplicate/shared/unreachable nodes, invalid lifecycle, hostile action context, and limits at/over each ceiling. Verify inert notice and content-free diagnostics; a valid Story still opens in the editor. | Planned |
 | UI actions cannot cross request or approval boundaries (CHAT-42). | Forge/replay action IPC requests, change source or Button bindings, delete the surface, Stop, Apply, Discard, switch project, and reopen. Assert no dispatch, send, mic access, external effect, or implicit Apply/Undo. Valid navigation actions affect only the bound existing canvas. | Planned |
-| Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states, and an `Auto` entry. Check local search, real IDs/names, `Auto` is never offered, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Plan cannot produce a candidate; Autopilot is disabled. | Planned |
+| Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states, and an `Auto` entry. Check local search, real IDs/names, `Auto` is never offered, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Verify the baseline mode labels until the active `Plan` and `Autopilot` amendment below is delivered. | Planned |
+| In-chat menu separates Mode and shared Tool permissions, synchronized with local slash commands (CHAT-43, CHAT-63, PERM-11). | Open the composer menu and verify **Interactive / Plan / Autopilot** sit in the Mode group while **Tool permissions** (**Default** vs **Allow all**) is a separate choice covering browser access and other tool approvals, absent from the application Settings page. Exercise `/` autocomplete and submission for both mode and **Tool permissions** commands while offline and verify zero model calls, signed-in-session and tool-approval confirmation before enabling **Allow all**, synchronized menu/command state, visible active indicator, active-request locking for mode switches and enabling **Allow all**, and that turning **Allow all** off stays accessible during an active request and revokes immediately. Verify choosing **Autopilot** does not enable **Allow all** and enabling **Allow all** does not enable **Autopilot** or bypass technical checks, credential blocks, rights declarations, or publishing. | Planned |
+| Mode execution semantics enforce read-only Plan, explicit Interactive review, and Pack Autopilot acceptance (CHAT-43 amendment). | In **Plan** mode across Story and Pack Chat, verify planning/inspection completes with zero Story writes, Pack draft writes, asset imports, `pack_build`, library acceptance, or publishing. In **Interactive** mode, verify Story changes require inline acceptance and Pack builds save drafts/ready builds without automatic library acceptance. In Pack **Autopilot**, verify multi-step creation and validation automatically accept and save a passing Pack to the library, failing validation leaves prior library entries intact without acceptance, undecided sites still prompt when **Tool permissions → Allow all** is off, and publishing and rights declarations remain separate approvals. | Planned |
 | Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header, chip, or per-message Copilot mark; verify the chat's Copilot mark appears only in the chat status. This placement rule does not restrict icons in validated A2UI content or other Copilot-specific app surfaces. Verify pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
 | Composer and editor review are accessible and responsive (CHAT-32, 41, 43–44). | Keyboard and screen-reader checks at 640/720/800/1280 CSS pixels and 200% zoom, in light/dark/high-contrast/forced-colors. Verify toolbar order, text growth, visible Send/Stop/mic state, focus, no page overflow, and understandable diff labels without color. | Planned |
 | Fluent UI 2 covers the complete app (CHAT-46). | Inventory all existing screens and control states, including editors, resources, navigation, Settings, dialogs, badges/icons, and A2UI output. Check mounted official Fluent components, provider/tokens, and Fluent System Icons against the inventory. Fail completion for custom lookalikes, emoji, or unstyled app `<select>` controls; exclude only documented system UI. | Planned |
@@ -4303,9 +4370,9 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | One edition canvas preserves editing and Browser navigation (amended CHAT-48). | Assert no edition Changes tab. Open and close in-editor review while an edit buffer, selected item, and scroll position exist; preserve all three. Follow single-edition, batch, A2UI, and restored review navigation to the same Editor identity. Switch to Browser and back without losing work. Show no inactive Activity, Preview, Renders, or history controls. | Planned |
 | Editor review retains the separate Changes view's functions (amended CHAT-49). | Use a candidate with added, changed, removed, moved, and moved-and-edited items. Verify grouped filtering, complete values, counts, Before/Proposed and Before/Saved labels, Next/Previous, and inline field/order decorations. Test no matches, collapsed parents, removed-item fallback, retained applied review, and no-change results. Follow Chat and batch review links, close the list, and close the edition; check opener focus and unchanged candidate/source. | Planned |
 | Consolidated review preserves whole-set authority and recovery (amended CHAT-49). | Assert explicit inline approval before normal-mode Apply, whole-batch controls only in Chat, guarded Undo, and a pending-proposal gate on Mark reviewed. Exercise duplicate gestures, dirty or local form buffers, stale revision, failed source save, failed metadata save, and expired Undo. Preserve the existing source-first order, atomic whole-set save, other editions, and exact stored component references. | Planned |
-| Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57, 60–61). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Story candidate, send a disclosed CHAT-61 refinement and assert its replacement/retention rules. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact input with the visible message and CHAT-60/61's disclosed history/proposal fields. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
+| Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57, 60–61). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Under the proposed active **Autopilot** amendment, **Interactive** still requires explicit inline acceptance and only explicit **Autopilot** selection permits automatic Apply under the same permission and validation checks. With a pending Story candidate, send a disclosed CHAT-61 refinement and assert its replacement/retention rules. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact input with the visible message and CHAT-60/61's disclosed history/proposal fields. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
 | Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project and Pack question variants before a candidate exists. Reject malformed content, stale or foreign controls, and replay. Dispatch one disclosed request for a valid answer without a second Send. For Pack cards, change an unrelated revision and resolve the same card. Keep acceptance for later proposed changes separate. | Planned |
-| Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant and with a matching remembered grant; require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Verify Autopilot is disabled until delivered and that only its future explicit enablement can permit automatic Apply under the same permission and validation checks. | Planned |
+| Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant, with a matching remembered grant, and with **Tool permissions → Allow all** on; in **Interactive** mode, require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Confirm that **Interactive** keeps inline acceptance mandatory while explicit **Autopilot** mode selection permits automatic Apply under the same permission and validation checks. | Planned |
 | No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
 | Navigation respects project and edition ownership (CHAT-53, amended CHAT-48/49). | Open project details and References, then open edition-owned Editor review regions and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: Type `@` and confirm that the small scrollable suggestion list appears directly, without a dropdown or select control. Use enough items to verify scrolling. Select an item by pointer and keyboard; confirm that its removable mention tag appears, its readable label is inserted at the caret, and focus returns to the composer. Use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |

@@ -11,7 +11,13 @@ import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
-import { appSettingsChannels, chatModelPreferenceResultSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
+import {
+  appSettingsChannels,
+  chatModelPreferenceResultSchema,
+  packBrowserAllSitesSettingSchema,
+  packBrowserAllSitesStatusSchema,
+  requestDiagnosticsSettingSchema
+} from "../shared/app-settings.js";
 import { chatStreamChannel, chatStreamEventSchema, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
@@ -49,6 +55,16 @@ const api: DesktopApi = {
     await ipcRenderer.invoke(appSettingsChannels.getRequestDiagnostics)),
   setRequestDiagnostics: (enabled) => ipcRenderer.invoke(
     appSettingsChannels.setRequestDiagnostics, requestDiagnosticsSettingSchema.parse(enabled)),
+  getPackBrowserAllSites: async () => packBrowserAllSitesStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getPackBrowserAllSites)),
+  setPackBrowserAllSites: async (enabled) => packBrowserAllSitesStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.setPackBrowserAllSites, packBrowserAllSitesSettingSchema.parse(enabled))),
+  onPackBrowserAllSitesChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) =>
+      listener(packBrowserAllSitesStatusSchema.parse(value));
+    ipcRenderer.on(appSettingsChannels.packBrowserAllSitesChanged, handler);
+    return () => ipcRenderer.removeListener(appSettingsChannels.packBrowserAllSitesChanged, handler);
+  },
   getPackPreviewSettings: async () => packPreviewSettingsStatusSchemaV1.parse(await ipcRenderer.invoke(previewChannels.status)),
   setPackPreviewSandbox: async (enabled, expectedRevision) => packPreviewSettingsStatusSchemaV1.parse(
     await ipcRenderer.invoke(previewChannels.change, { schemaVersion: 1, enabled, expectedRevision })),
@@ -91,6 +107,8 @@ const api: DesktopApi = {
   deletePack: (id) => ipcRenderer.invoke(packChannels.deletePack, id),
   listAcceptedPacks: () => ipcRenderer.invoke(packChannels.listAcceptedPacks),
   loadAcceptedPack: (id, version) => ipcRenderer.invoke(packChannels.loadAcceptedPack, id, version),
+  listPackDependencies: (query) => ipcRenderer.invoke(packChannels.listPackDependencies, query),
+  listPackDependents: (packId) => ipcRenderer.invoke(packChannels.listPackDependents, packId),
   savePackBrief: (binding) => ipcRenderer.invoke(packChannels.saveBrief, binding),
   savePackCandidate: (binding) => ipcRenderer.invoke(packChannels.saveCandidate, binding),
   startPackCreationTask: (binding, modelId) =>
@@ -366,9 +384,9 @@ const api: DesktopApi = {
   ensureChatSession: (editionIds) => ipcRenderer.invoke("chat-state:session", editionIds),
   startNewChat: (editionIds) => ipcRenderer.invoke("chat-state:new", editionIds),
   saveChatState: (state) => ipcRenderer.invoke("chat-state:save", state),
-  sendChatRequest: (message, editionId, modelId, reasoningEffort, sessionId, userMessageId) =>
-    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort, sessionId, userMessageId),
-  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references, sessionId, userMessageId) =>
+  sendChatRequest: (message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode) =>
+    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode),
+  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references, sessionId, userMessageId, mode) =>
     invokeCopilot(
       chatBatchIpcChannels.send,
       message,
@@ -378,7 +396,8 @@ const api: DesktopApi = {
       reasoningEffort,
       references,
       sessionId,
-      userMessageId
+      userMessageId,
+      mode
     ),
   cancelChatRequest: () => ipcRenderer.invoke("chat:cancel-current"),
   refreshChatCandidate: (candidateId) => ipcRenderer.invoke("chat:candidate-refresh", candidateId),

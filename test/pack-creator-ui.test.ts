@@ -574,6 +574,8 @@ function createMounted(options: {
   const commands: PackCreatorCommandV1[] = [];
   let iconChangeListener: ((snapshot: PackIconCollectionWorkspaceSnapshotV2) => void) | null = null;
   const api: PackCreatorOptions["api"] = {
+    listPackDependencies: async () => [],
+    listPackDependents: async () => [],
     acceptPackChatChangeSet: async (request) => makePackChatState(request.binding.workspaceId),
     rejectPackChatChangeSet: async (request) => makePackChatState(request.binding.workspaceId),
     openPackIntake: options.onOpenPackIntake ?? (async () => {
@@ -1624,6 +1626,54 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
     element.className === "pack-removed-heading"));
 });
 
+test("validated icon candidate can be accepted from the contact sheet", async (t) => {
+  const snapshot = makeIconSnapshot("icon-contact-sheet-accept");
+  addIconAssets(snapshot, 1);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-accept",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash: "b".repeat(64),
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-accept",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-accept", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-accept"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+  let acceptedHash = "";
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    acceptPackIconCollection: async (request) => {
+      acceptedHash = request.packageContentHash;
+      return {
+        schemaVersion: 1,
+        packId: "product-icon-accept",
+        version: "1.0.0",
+        contentHash: request.packageContentHash,
+      } as Awaited<ReturnType<PackCreatorOptions["api"]["acceptPackIconCollection"]>>;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  findButton(mounted.root, "Accept Pack").click();
+  await flushPromises();
+
+  assert.equal(acceptedHash, "b".repeat(64));
+  assert.match(mounted.root.textContent, /Icon Pack version accepted into the library/u);
+});
+
 test("a 1,435-icon contact sheet does not mount a Fluent root per rendered tile", async (t) => {
   const snapshot = makeIconSnapshot("icon-contact-sheet-large");
   addIconAssets(snapshot, 1435);
@@ -1889,6 +1939,8 @@ test("Pack preview controls share the current-session mode and show the warning 
   };
   const listeners: Array<(status: PackPreviewSettingsStatusV1) => void> = [];
   const api = {
+    listPackDependencies: async () => [],
+    listPackDependents: async () => [],
     getPackPreviewSettings: async () => settings,
     setPackPreviewSandbox: async (enabled: boolean, expectedRevision: number) => {
       assert.equal(expectedRevision, settings.revision);
@@ -2018,6 +2070,7 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
 
 test("Pack starter prefills Chat without sending", async () => {
   const intake = createPackIntakeState("intake-starter");
+  const startedKinds: Array<PackIntakeStateV1["kind"]> = [];
   let chatContext: string | undefined;
   let submit: boolean | undefined;
   const mounted = createMounted({
@@ -2029,7 +2082,10 @@ test("Pack starter prefills Chat without sending", async () => {
       selectedModelId: "model-live",
     }),
     getPackIntakeState: () => intake,
-    onStartPackIntake: async () => intake,
+    onStartPackIntake: async (kind) => {
+      startedKinds.push(kind ?? "components");
+      return intake;
+    },
     onFocusPackChat: (context, shouldSubmit) => {
       chatContext = context;
       submit = shouldSubmit;
@@ -2040,9 +2096,11 @@ test("Pack starter prefills Chat without sending", async () => {
   findButton(mounted.root, "New Pack").click();
   await flushPromises();
   findButton(mounted.root, "Icon Pack from a website").click();
+  await flushPromises();
 
   assert.equal(chatContext, "Create an icon Pack from ");
   assert.equal(submit, false);
+  assert.deepEqual(startedKinds, ["components", "icons"]);
   mounted.dispose();
 });
 

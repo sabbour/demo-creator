@@ -3,18 +3,24 @@ import { mkdir, lstat, readFile, readdir, realpath, rename, rm, stat, unlink, wr
 import path from "node:path";
 import {
   packLimitsV1,
+  packLimitsDependencyV1,
   packLimitsIconCollectionV2,
   packLibraryRecordSchemaV1,
   type PackLibraryRecordV1,
   type PackManifestV1,
+  type PackDependencyPinV1,
+  type PackBundledDependencyIconV1,
+  type PackManifest,
 } from "../shared/packs.js";
 import {
   computePackContentHashV2IconCollection,
   comparePackVersionPrecedence,
   parsePackManifestYamlForFormat,
   parsePackManifestYaml,
+  stringifyPackManifestYamlForFormat,
   validatePackLibraryRecord,
   validatePackManifestV2IconCollection,
+  validatePackManifest,
   validatePackPackageBytes,
   validatePackVersionChange,
   validatePaths,
@@ -27,6 +33,7 @@ import {
 import type { PackIconCollectionDraftPackageV2 } from "../shared/pack-icon-collection.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
 import { transformSafeSvgIds } from "./safe-media.js";
+import { packDependencyConsumerManifestSchemaV2, type PackDependencyConsumerManifestV2 } from "../shared/pack-dependency.js";
 
 export interface PackLibraryFileSystem {
   mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>;
@@ -68,6 +75,29 @@ export interface PackIconCollectionLibraryPackageV2 {
   manifest: PackManifestV2IconCollection;
   manifestYaml: string;
   files: PackDraftPackageV1["files"];
+}
+
+export interface PackDependencyUseV1 {
+  kind: "draft" | "accepted";
+  packId: string;
+  version: string;
+}
+
+export interface PackResolvedDependencyIconV1 {
+  packId: string;
+  version: string;
+  iconId: string;
+  assetId: string;
+  name?: string;
+  category?: string;
+  keywords?: string[];
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
+  bytes: Uint8Array;
+  originalPath: string;
+  evidenceId: string;
+  originalBytes: Uint8Array;
+  acceptedAt: string;
+  capturedAt: string;
 }
 
 interface PackLibraryPackageContents {
@@ -210,6 +240,7 @@ export class PackLibraryStore {
   private readonly recordRoot: string;
   private readonly stagingRoot: string;
   private readonly writing = new Set<string>();
+  private readonly resolvedPinCache = new Map<string, PackResolvedDependencyIconV1[]>();
 
   constructor(
     userDataDirectory: string,
@@ -245,6 +276,7 @@ export class PackLibraryStore {
     try {
       const record = this.makeRecord(inspected, authorId, acceptedAt, key);
       const validatedRecord = validatePackLibraryRecord(record, inspected, this.sha256);
+      await this.verifyComponentPackDependencies(inspected.manifest, draft.files);
       if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
       const recordPath = path.join(this.recordRoot, `${key}.json`);
       const packageDirectory = path.join(this.packageRoot, key);
@@ -440,8 +472,359 @@ export class PackLibraryStore {
       this.sha256,
     );
     const validated = validatePackLibraryRecord(record, inspected, this.sha256);
+    await this.verifyComponentPackDependencies(inspected.manifest, stored.files);
     return { ...stored, record: validated };
   }
+
+  private async verifyComponentPackDependencies(
+    manifest: PackManifestV1,
+    files: readonly { path: string; bytes: Uint8Array }[],
+  ): Promise<void> {
+    if (!manifest.dependencies.length) return;
+    const resolved = await this.resolveDependencyPins(manifest.dependencies);
+    const expected = new Map(resolved.map((icon) => [
+      `${icon.packId}\0${icon.iconId}`,
+      icon,
+    ]));
+    if (manifest.bundledDependencyIcons.length !== expected.size) {
+      throw new Error("The Component Pack dependency inventory is incomplete.");
+    }
+    for (const record of manifest.bundledDependencyIcons) {
+      const source = expected.get(`${record.packId}\0${record.iconId}`);
+      const original = files.find((file) => file.path === record.originalFilePath)?.bytes;
+      const packaged = files.find((file) => file.path === record.filePath)?.bytes;
+      if (!source) {
+        throw new Error(`Bundled dependency icon "${record.packId}/${record.iconId}" is outside the pinned inventory.`);
+      }
+      if (!original || !packaged || this.sha256(original) !== this.sha256(source.originalBytes)) {
+        throw new Error(`Bundled dependency icon "${record.packId}/${record.iconId}" changed original bytes.`);
+      }
+      const packagedExpected = source.mime === "image/svg+xml"
+        ? transformSafeSvgIds(Buffer.from(source.originalBytes),
+          `dep-${this.sha256(new TextEncoder().encode(`${record.packId}\0${record.iconId}`)).slice(0, 32)}`)
+        : source.originalBytes;
+      if (!Buffer.from(packaged).equals(Buffer.from(packagedExpected))) {
+        throw new Error(`Bundled dependency icon "${record.packId}/${record.iconId}" changed packaged bytes.`);
+      }
+    }
+  }
+
+  async resolveDependencyPins(
+    pins: readonly PackDependencyPinV1[],
+  ): Promise<PackResolvedDependencyIconV1[]> {
+    const resolved: PackResolvedDependencyIconV1[] = [];
+    const seen = new Set<string>();
+    if (new Set(pins.map((pin) => pin.packId)).size !== pins.length) {
+      throw new Error("A Pack dependency appears more than once.");
+    }
+
+    for (const pin of pins) {
+      const cacheKey = `${pin.packId}@${pin.version}:${pin.contentHash}`;
+      const cached = this.resolvedPinCache.get(cacheKey);
+      if (cached) {
+        resolved.push(...cached.map((icon) => ({
+          ...icon,
+          ...(icon.name !== undefined ? { name: icon.name } : {}),
+          ...(icon.category !== undefined ? { category: icon.category } : {}),
+          bytes: new Uint8Array(icon.bytes),
+          ...(icon.keywords ? { keywords: [...icon.keywords] } : {}),
+          originalBytes: new Uint8Array(icon.originalBytes),
+        })));
+        continue;
+      }
+      const dependency = await this.loadIconCollection(pin.packId, pin.version);
+      if (!dependency) {
+        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" is missing.`);
+      }
+      if (dependency.record.contentHash !== pin.contentHash) {
+        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" changed content.`);
+      }
+      const files = new Map(dependency.files.map((file) => [file.path, file.bytes]));
+      const receipts = new Map(dependency.manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
+      const inventory = new Map(dependency.manifest.files.map((file) => [file.path, file]));
+      const pinIcons: PackResolvedDependencyIconV1[] = [];
+      for (const asset of dependency.manifest.assets) {
+        const key = `${pin.packId}\0${asset.assetId}`;
+        if (seen.has(key)) throw new Error(`Duplicate dependency icon "${pin.packId}/${asset.assetId}".`);
+        seen.add(key);
+        const receipt = receipts.get(asset.evidenceId);
+        const file = files.get(asset.filePath);
+        const original = receipt ? files.get(receipt.filePath) : undefined;
+        const record = inventory.get(asset.filePath);
+        if (!receipt || !file || !original || !record || receipt.assetId !== asset.assetId) {
+          throw new Error(`Dependency icon "${pin.packId}/${asset.assetId}" is missing or changed.`);
+        }
+        if (file.byteLength !== record.byteCount ||
+            this.sha256(file) !== record.sha256 ||
+            original.byteLength !== receipt.byteCount ||
+            this.sha256(original) !== receipt.sha256) {
+          throw new Error(`Dependency icon "${pin.packId}/${asset.assetId}" failed its byte check.`);
+        }
+        const receiptTimestamp = "capturedAt" in receipt
+          ? receipt.capturedAt
+          : receipt.recordedAt;
+        const resolvedIcon: PackResolvedDependencyIconV1 = {
+          packId: pin.packId,
+          version: pin.version,
+          iconId: asset.assetId,
+          assetId: `dependency-${this.sha256(new TextEncoder().encode(key)).slice(0, 32)}`,
+          ...(asset.name !== undefined ? { name: asset.name } : {}),
+          ...(asset.category !== undefined ? { category: asset.category } : {}),
+          ...(asset.keywords ? { keywords: [...asset.keywords] } : {}),
+          mime: record.mime as PackResolvedDependencyIconV1["mime"],
+          bytes: new Uint8Array(file),
+          originalPath: receipt.filePath,
+          evidenceId: receipt.evidenceId,
+          originalBytes: new Uint8Array(original),
+          acceptedAt: dependency.record.acceptance.acceptedAt,
+          capturedAt: receiptTimestamp,
+        };
+        pinIcons.push(resolvedIcon);
+        resolved.push({
+          ...resolvedIcon,
+          ...(resolvedIcon.name !== undefined ? { name: resolvedIcon.name } : {}),
+          ...(resolvedIcon.category !== undefined ? { category: resolvedIcon.category } : {}),
+          bytes: new Uint8Array(resolvedIcon.bytes),
+          ...(resolvedIcon.keywords ? { keywords: [...resolvedIcon.keywords] } : {}),
+          originalBytes: new Uint8Array(resolvedIcon.originalBytes),
+        });
+      }
+      this.resolvedPinCache.set(cacheKey, pinIcons);
+    }
+    return resolved;
+  }
+
+  async listDependencyChoices(query = ""): Promise<Array<{
+    packId: string; version: string; contentHash: string; name: string; iconCount: number;
+  }>> {
+    const needle = query.trim().toLocaleLowerCase();
+    const records = await this.listRecords();
+    const result = [];
+    for (const record of records) {
+      const manifest = await this.readLibraryManifest(record);
+      if (manifest.schemaVersion !== 2 || manifest.kind !== "icon-collection") continue;
+      if (needle && !manifest.identity.name.toLocaleLowerCase().includes(needle) &&
+          !manifest.identity.packId.toLocaleLowerCase().includes(needle)) continue;
+      result.push({
+        packId: record.packId,
+        version: record.version,
+        contentHash: record.contentHash,
+        name: manifest.identity.name,
+        iconCount: manifest.assets.length,
+      });
+    }
+    return result;
+  }
+
+  async listDependents(packId: string): Promise<Array<{ packId: string; version: string }>> {
+    const dependents = [];
+    for (const record of await this.listRecords()) {
+      const manifest = await this.readLibraryManifest(record);
+      if (manifest.schemaVersion === 1 &&
+          manifest.dependencies.some((pin) => pin.packId === packId)) {
+        dependents.push({ packId: record.packId, version: record.version });
+      }
+    }
+    return dependents;
+  }
+
+  private async readLibraryManifest(record: PackLibraryRecordV1): Promise<PackManifest> {
+    const key = packageKey(record.packId, record.version, this.sha256);
+    const bytes = await this.readRegularFile(path.join(this.packageRoot, key, "manifest.yaml"));
+    if (!bytes) throw new Error(`Accepted Pack ${record.packId} version ${record.version} is missing its manifest.`);
+    const manifest = parsePackManifestYamlForFormat(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      this.sha256,
+    );
+    if (manifest.identity.packId !== record.packId ||
+        manifest.identity.version !== record.version) {
+      throw new Error("The accepted Pack manifest identity changed.");
+    }
+    return manifest;
+  }
+
+  async materializeComponentPackDependencies(
+    draft: PackDraftPackageV1,
+  ): Promise<PackDraftPackageV1> {
+    const icons = await this.resolveDependencyPins(draft.manifest.dependencies);
+      if (icons.length > packLimitsDependencyV1.icons) {
+        throw new Error("The Component Pack dependency icon limit was reached.");
+      }
+    const files = draft.files.filter((file) => !file.path.startsWith("dependencies/") &&
+        file.path !== "consumer/manifest.json" && !file.path.startsWith("checks/"));
+    const inventory = draft.manifest.files.filter((file) => !file.path.startsWith("dependencies/") &&
+        file.path !== "consumer/manifest.json" && !file.path.startsWith("checks/"));
+    const references = draft.manifest.references.filter((receipt) =>
+        !receipt.filePath.startsWith("dependencies/"));
+    const assets = draft.manifest.assets.filter((asset) =>
+        !asset.filePath.startsWith("dependencies/"));
+    const bundled: PackBundledDependencyIconV1[] = [];
+    for (const icon of icons) {
+        const directory = `dependencies/${icon.packId}`;
+        const extension = icon.mime === "image/svg+xml" ? "svg"
+          : icon.mime === "image/png" ? "png"
+            : icon.mime === "image/jpeg" ? "jpg" : "webp";
+        const originalPath = `${directory}/original/${icon.iconId}.${extension}`;
+        let packagedBytes = icon.originalBytes;
+        let filePath = originalPath;
+        let role: "icon-original" | "icon-transformed" = "icon-original";
+        if (icon.mime === "image/svg+xml") {
+          packagedBytes = new Uint8Array(transformSafeSvgIds(
+            Buffer.from(icon.originalBytes),
+            `dep-${this.sha256(new TextEncoder().encode(`${icon.packId}\0${icon.iconId}`)).slice(0, 32)}`,
+          ));
+          filePath = `${directory}/transformed/${icon.iconId}.svg`;
+          role = "icon-transformed";
+        }
+        files.push(
+          { path: originalPath, bytes: new Uint8Array(icon.originalBytes) },
+          ...(filePath === originalPath ? [] : [{ path: filePath, bytes: packagedBytes }]),
+        );
+        inventory.push(
+          {
+            path: originalPath,
+            role: "icon-original",
+            mime: icon.mime,
+            byteCount: icon.originalBytes.byteLength,
+            sha256: this.sha256(icon.originalBytes),
+          },
+          ...(filePath === originalPath ? [] : [{
+            path: filePath,
+            role,
+            mime: "image/svg+xml" as const,
+            byteCount: packagedBytes.byteLength,
+            sha256: this.sha256(packagedBytes),
+          }]),
+        );
+        const evidenceId = `dependency-evidence-${this.sha256(
+          new TextEncoder().encode(`${icon.packId}\0${icon.iconId}\0${icon.evidenceId}`),
+        ).slice(0, 32)}`;
+        references.push({
+          schemaVersion: 1,
+          evidenceId,
+          sourceId: icon.packId,
+          assetId: icon.assetId,
+          representation: "icon",
+          filePath: originalPath,
+          byteCount: icon.originalBytes.byteLength,
+          sha256: this.sha256(icon.originalBytes),
+          sourceRevision: 1,
+          captureRevision: 1,
+          locator: { kind: "opaque", value: `accepted-pack:${icon.packId}@${icon.version}` },
+          capturedAt: icon.capturedAt,
+          productBuild: `dependency:${icon.version}`,
+          renderProfile: null,
+          redaction: "not-required",
+          review: "reviewed",
+          supplyPurposes: ["pack-asset"],
+          provenance: {
+            kind: "accepted-pack",
+            packId: icon.packId,
+            version: icon.version,
+            contentHash: draft.manifest.dependencies.find((pin) =>
+              pin.packId === icon.packId && pin.version === icon.version)!.contentHash,
+          },
+        });
+        assets.push({
+          assetId: icon.assetId,
+          filePath,
+          evidenceId,
+          ...(icon.name !== undefined ? { name: icon.name } : {}),
+          ...(icon.category !== undefined ? { category: icon.category } : {}),
+          ...(icon.keywords ? { keywords: icon.keywords } : {}),
+        });
+        bundled.push({
+          packId: icon.packId,
+          iconId: icon.iconId,
+          assetId: icon.assetId,
+          filePath,
+          originalFilePath: originalPath,
+          sourceEvidenceId: evidenceId,
+          sourceReceiptHash: this.sha256(new TextEncoder().encode(JSON.stringify(
+            references.find((receipt) => receipt.evidenceId === evidenceId)))),
+          ...(icon.name !== undefined ? { name: icon.name } : {}),
+          ...(icon.category !== undefined ? { category: icon.category } : {}),
+          ...(icon.keywords ? { keywords: icon.keywords } : {}),
+        });
+      }
+      const componentIconUsage = draft.manifest.components.flatMap((component) =>
+        component.dependencies.icons.map((icon) => ({
+          componentId: component.componentId,
+          packId: icon.packId,
+          iconId: icon.iconId,
+        })));
+      const inventoryKeys = new Set(bundled.map((icon) => `${icon.packId}\0${icon.iconId}`));
+      for (const usage of componentIconUsage) {
+        if (!inventoryKeys.has(`${usage.packId}\0${usage.iconId}`)) {
+          throw new Error(`Dependency icon "${usage.packId}/${usage.iconId}" is missing from the pinned inventory.`);
+        }
+      }
+      const consumer: PackDependencyConsumerManifestV2 = {
+        schemaVersion: 2,
+        packId: draft.manifest.identity.packId,
+        packVersion: draft.manifest.identity.version,
+        dependencies: draft.manifest.dependencies,
+        dependencyIcons: bundled.map((icon) => ({
+          packId: icon.packId,
+          iconId: icon.iconId,
+          assetId: icon.assetId,
+          filePath: icon.filePath,
+        })),
+        componentIconUsage,
+        templateIconUsage: [],
+      };
+      const consumerBytes = new TextEncoder().encode(JSON.stringify(
+        packDependencyConsumerManifestSchemaV2.parse(consumer), null, 2));
+      files.push({ path: "consumer/manifest.json", bytes: consumerBytes });
+      inventory.push({
+        path: "consumer/manifest.json",
+        role: "layout",
+        mime: "application/json",
+        byteCount: consumerBytes.byteLength,
+        sha256: this.sha256(consumerBytes),
+      });
+      if (files.length > packLimitsV1.files ||
+          files.reduce((sum, file) => sum + file.bytes.byteLength, 0) >
+            packLimitsDependencyV1.packageBytes) {
+        throw new Error("The Component Pack dependency package exceeds its package limit.");
+      }
+      const inventoryByPath = new Map(inventory.map((file) => [file.path, file]));
+      const build = {
+        ...draft.manifest.build,
+        binding: {
+          ...draft.manifest.build.binding,
+          assetHash: this.sha256(new TextEncoder().encode(JSON.stringify(assets.map((asset) => [
+            asset.assetId, asset.filePath, inventoryByPath.get(asset.filePath)?.sha256,
+          ])))),
+        },
+      };
+      const baseManifest = {
+        ...draft.manifest,
+        files: inventory,
+        references,
+        assets,
+        build,
+        bundledDependencyIcons: bundled,
+        consumerManifestPath: "consumer/manifest.json",
+      } satisfies Partial<PackManifestV1>;
+      const manifest = validatePackManifest({
+        ...baseManifest,
+        validation: baseManifest.validation.map((record) => ({
+          ...record,
+          status: "not-run" as const,
+          evidencePaths: [],
+          reason: "Rerun this check after resolving the Pack dependencies.",
+          decisionRecordId: null,
+        })),
+      }, this.sha256);
+      const manifestYaml = stringifyPackManifestYamlForFormat(manifest, this.sha256);
+      validatePackPackageBytes(
+        new TextEncoder().encode(manifestYaml),
+        files.map((file) => ({ ...file, kind: "file" as const })),
+        this.sha256,
+      );
+      return { manifest, manifestYaml, files };
+    }
 
   async listRecords(): Promise<PackLibraryRecordV1[]> {
     if (!await this.isRegularDirectory(this.recordRoot)) return [];
@@ -487,6 +870,11 @@ export class PackLibraryStore {
     if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
     this.writing.add(lockKey);
     try {
+      const dependents = await this.listDependents(packId);
+      if (dependents.length) {
+        throw new Error(`Cannot delete ${packId}. These exact Pack versions depend on it: ` +
+          dependents.map((item) => `${item.packId}@${item.version}`).join(", ") + ".");
+      }
       for (const record of records) {
         const key = packageKey(record.packId, record.version, this.sha256);
         await this.removeInside(this.packageRoot, path.join(this.packageRoot, key), true);

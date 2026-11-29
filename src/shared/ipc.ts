@@ -6,6 +6,7 @@ import type {
   ChatBatchCandidate,
   ChatBatchSendResult,
   ChatCandidate,
+  ChatExecutionMode,
   ChatSendResult,
   ChatReferenceContext,
   ChatUiState,
@@ -17,7 +18,7 @@ import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./reso
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
 import type { PermissionGrant } from "./permissions.js";
 import type { SandboxStatus } from "./sandbox-status.js";
-import type { ChatModelPreferenceResult } from "./app-settings.js";
+import type { ChatModelPreferenceResult, PackBrowserAllSitesStatus } from "./app-settings.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
 import type {
   SdkCanvasNavigationHandler,
@@ -218,6 +219,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   deletePack(id: string): Promise<boolean>;
   listAcceptedPacks(): Promise<Array<import("./packs.js").PackLibraryRecordV1 & { usedByProjectCount?: number }>>;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
+  listPackDependencies(query: string): Promise<import("./pack-creator-api.js").PackDependencyChoiceV1[]>;
+  listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>>;
   savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
   savePackCandidate(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
   startPackCreationTask(
@@ -396,6 +399,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   getChatModelPreference(): Promise<ChatModelPreferenceResult>;
   getRequestDiagnostics(): Promise<boolean>;
   setRequestDiagnostics(enabled: boolean): Promise<void>;
+  getPackBrowserAllSites(): Promise<PackBrowserAllSitesStatus>;
+  setPackBrowserAllSites(enabled: boolean): Promise<PackBrowserAllSitesStatus>;
+  onPackBrowserAllSitesChanged(listener: (status: PackBrowserAllSitesStatus) => void): () => void;
   setChatModelPreference(modelId: string, reasoningEffort: string): Promise<void>;
   retryCopilotCheck(): Promise<CopilotStatus>;
   getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
@@ -416,7 +422,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     modelId: string,
     reasoningEffort?: string,
     sessionId?: string,
-    userMessageId?: string
+    userMessageId?: string,
+    mode?: ChatExecutionMode
   ): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
   sendChatBatchRequest(
     message: string,
@@ -426,7 +433,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     reasoningEffort?: string,
     references?: ChatReferenceContext[],
     sessionId?: string,
-    userMessageId?: string
+    userMessageId?: string,
+    mode?: ChatExecutionMode
   ): Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>;
   cancelChatRequest(): Promise<void>;
   refreshChatCandidate(candidateId: string): Promise<ChatCandidate>;

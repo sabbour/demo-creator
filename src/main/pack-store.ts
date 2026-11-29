@@ -20,6 +20,7 @@ import {
   packHashSchema,
   packIdSchema,
   packLimitsV1,
+  packLimitsDependencyV1,
   packPathSchema,
   packRevisionSchema,
   packRuntimeProfileV1,
@@ -110,14 +111,15 @@ type StoredEvidenceEnvelope = z.infer<typeof storedEvidenceSchema>;
 const storedSnapshotSchema = z.strictObject({
   schemaVersion: z.literal(1),
   snapshot: z.unknown(),
-  evidence: z.array(storedEvidenceSchema).max(128).optional(),
+  evidence: z.array(storedEvidenceSchema).max(
+    128 + packLimitsDependencyV1.icons).optional(),
 });
 const storedDraftSchema = z.strictObject({
   schemaVersion: z.literal(1),
   candidateId: packIdSchema,
   candidateRevision: packRevisionSchema,
   candidateHash: packHashSchema,
-  manifestYaml: z.string().min(1).max(packLimitsV1.sourceBytes),
+  manifestYaml: z.string().min(1).max(packLimitsDependencyV1.manifestBytes),
   files: z.array(z.strictObject({
     path: packPathSchema,
     contentBase64: z.string().max(44_739_244),
@@ -765,6 +767,9 @@ export class PackStore {
       ...manifest.files.filter((file) => file.role === "license").map((file) => file.path),
       ...manifest.build.outputs.map((output) => output.path),
       ...manifest.files.filter((file) => file.role === "test-evidence").map((file) => file.path),
+      ...manifest.bundledDependencyIcons.flatMap((icon) =>
+        [icon.filePath, icon.originalFilePath]),
+      ...(manifest.consumerManifestPath ? [manifest.consumerManifestPath] : []),
     ]);
     if (JSON.stringify(authorableComponents) !== JSON.stringify(candidate.output.components) ||
         expectedPaths.size !== manifest.files.length ||
@@ -783,8 +788,10 @@ export class PackStore {
         throw new Error("The Pack product build does not match its reviewed references.");
       }
     }
-    if (manifest.references.length !== candidate.output.selectedEvidenceIds.length ||
-        manifest.assets.length !== candidate.output.selectedAssetIds.length) {
+    if (manifest.references.filter((receipt) => candidate.output.selectedEvidenceIds.includes(
+      receipt.evidenceId)).length !== candidate.output.selectedEvidenceIds.length ||
+        manifest.assets.filter((asset) => candidate.output.selectedAssetIds.includes(
+          asset.assetId)).length !== candidate.output.selectedAssetIds.length) {
       throw new Error("The Pack evidence inventory does not match the editable candidate.");
     }
     for (const evidenceId of candidate.output.selectedEvidenceIds) {
@@ -803,6 +810,15 @@ export class PackStore {
           receipt.evidenceId === asset.evidenceId && receipt.assetId === assetId &&
           receipt.filePath === asset.filePath))) {
         throw new Error("A Pack asset is not backed by its selected receipt.");
+      }
+    }
+    for (const icon of manifest.bundledDependencyIcons) {
+      if (!manifest.dependencies.some((pin) => pin.packId === icon.packId) ||
+          !manifest.assets.some((asset) => asset.assetId === icon.assetId &&
+            asset.filePath === icon.filePath) ||
+          !manifest.references.some((receipt) => receipt.evidenceId === icon.sourceEvidenceId &&
+            receipt.filePath === icon.originalFilePath)) {
+        throw new Error("The Pack dependency icon inventory changed during materialization.");
       }
     }
     const fidelityRecord = manifest.validation.find((record) => record.check === "fidelity");

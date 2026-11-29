@@ -86,6 +86,8 @@ export interface PackCreatorOptions {
     | "savePackCandidate"
     | "listAcceptedPacks"
     | "loadAcceptedPack"
+    | "listPackDependencies"
+    | "listPackDependents"
     | "selectPackEvidence"
     | "capturePackBrowserEvidence"
     | "discardPackBrowserCapture"
@@ -3479,7 +3481,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ["Pack from the browser tab I open", "Create a Pack from the browser tab I open"],
       ] as const) {
         prompts.append(actionButton(label, () => {
-          options.onFocusPackChat?.(prompt, false);
+          if (label === "Icon Pack from a website") {
+            void options.onStartPackIntake?.("icons").then(() => {
+              options.onFocusPackChat?.(prompt, false);
+            }).catch((error: unknown) => {
+              setNotice(errorText(error), true);
+              render();
+            });
+          } else {
+            options.onFocusPackChat?.(prompt, false);
+          }
         }, { disabled: !copilotReady }));
       }
       empty.append(prompts);
@@ -3673,6 +3684,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     status.setAttribute("role", "status");
     const actions = node("div", undefined, "pack-sheet-header-actions");
     actions.append(status);
+    if (snapshot.candidate?.status === "validated-candidate" &&
+        snapshot.candidate.packageContentHash) {
+      actions.append(actionButton("Accept Pack", () => {
+        void acceptIconCollection();
+      }, {
+        disabled: Boolean(busy),
+        appearance: "primary",
+        focusKey: "accept-icon-pack",
+      }));
+    }
     const reference = snapshot.references.find((item) => /^https?:/u.test(item.url));
     if (reference && options.openReference) {
       const sourceLink = actionButton("Open source site", () => {
@@ -4034,6 +4055,33 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const editor = renderComponentPackEditor(componentEditorHost, snapshot, {
       ...(componentEditorState ? { state: componentEditorState } : {}),
       onDraftChat: (text) => options.onFocusPackChat?.(text, false),
+      listDependencies: (query) => options.api.listPackDependencies(query),
+      onSetDependencies: async (dependencies) => {
+        const active = current;
+        if (!active?.candidate) return;
+        busy = "Saving Pack dependencies…";
+        render();
+        try {
+          const updated = await options.api.sendPackCreatorCommand({
+            schemaVersion: 1,
+            kind: "replace-source",
+            binding: packWorkspaceBinding(active),
+            candidate: {
+              ...active.candidate.output,
+              dependencies,
+            },
+          });
+          installSnapshot(updated);
+          await options.api.savePackCandidate(packWorkspaceBinding(updated));
+          installSnapshot(updated);
+          setNotice("Pack dependencies saved.");
+        } catch (error) {
+          setNotice(errorText(error), true);
+        } finally {
+          busy = "";
+          render();
+        }
+      },
       onOpenReferences: () => options.onOpenPackReferences?.(),
       onOpenBrowser: () => {
         const reference = options.getPackReferences?.()[0];
@@ -5445,6 +5493,20 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
       }
       section.append(checks);
+      const dependentList = node("ul", undefined, "pack-icon-checks");
+      void options.api.listPackDependents(iconPack.record.packId).then((dependents) => {
+        dependentList.replaceChildren();
+        if (!dependents.length) {
+          dependentList.append(node("li", "No accepted Component Packs depend on this icon Pack."));
+          return;
+        }
+        for (const dependent of dependents) {
+          dependentList.append(node("li", `${dependent.packId} · version ${dependent.version}`));
+        }
+      }).catch(() => {
+        dependentList.replaceChildren(node("li", "Dependents could not be loaded."));
+      });
+      section.append(node("h4", "Used by Component Packs"), dependentList);
     }
     host.append(section);
   }

@@ -203,7 +203,7 @@ export function toolCallDiagnostic(
 }
 
 const allowedBrowserOriginOutcomes = new Set<string>([
-  "approved", "denied", "ui-unavailable", "request-ended", "owner-changed"
+  "approved", "denied", "previously-denied", "ui-unavailable", "request-ended", "owner-changed"
 ]);
 
 function safeDiagnosticOrigin(value: unknown): string | undefined {

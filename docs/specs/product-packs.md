@@ -12,7 +12,17 @@
 3. The agent finds the requested icons or components, downloads the assets,
    and builds the Pack. Assets are usable as soon as download and safety
    checks succeed.
-4. The app saves the Pack automatically. Choose it in a demo when it is **Ready**.
+4. The app saves the Pack automatically. In **Interactive** mode, explicit
+   library acceptance, publishing, and rights declarations stay separate
+   author actions; in **Autopilot** mode, a Pack that passes all host
+   validation gates is automatically accepted and saved to the local library
+   while publishing and rights declarations stay separate explicit approvals.
+   In **Plan** mode, Pack Chat produces a plan only with no draft writes,
+   downloads, builds, saves, or acceptance. See
+   [CHAT-43](./chat-and-agent-ui.md#unified-composer) for mode semantics and
+   [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
+   plus [Pack browser access](./sandboxed-pack-agent-tools.md#all-sites-pack-browser-access-proposed)
+   for the separate in-chat **Tool permissions → Allow all** control.
 
 The Pack has three states: **Building** (including discovery and download),
 **Ready**, and **Failed**. Show a short reason and next action on failure.
@@ -2448,6 +2458,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-37, PACK-39, and PACK-43 keep the Icon Pack Canvas live. | Edit through Chat and remove an icon in the Canvas. Preserve focus, text selection, and scroll as discovery and download progress update. Exercise composer **Stop**, local file intake, and the three Inspector sizes. | Planned |
 | PACK-38 through PACK-41 link surface evidence to the intended component. | Capture a declared profile on a controlled surface. Link it to the component, build, and preview locally. Reject stale bindings and stop at a tenant sign-in prompt. | Planned |
 | PACK-45 rejects filler and no-op responses. | Return `"placeholder"`, an unchanged `set-source-label`, and an unchanged `update-brief` in separate turns. Each gets one validation retry. Accept a meaningful reply with `changeSet: null`; after a second invalid response, retain the draft and publish the failure. | Planned |
+| Pack modes enforce Interactive draft saving, read-only Plan, and Autopilot library acceptance. | Run Pack creation in **Plan** mode and verify no draft writes, downloads, builds, or acceptance occur. Run in **Interactive** mode and verify validated builds stay unaccepted until explicit author acceptance. Run in **Autopilot** mode with valid and failing builds; confirm that a Pack passing all host validation gates is accepted and saved automatically, a Pack failing validation leaves prior library entries unchanged without acceptance, and publishing, rights declarations, and undecided-site prompts (when **Tool permissions → Allow all** is off) remain separate. | Planned |
 | PACK-47 excludes the site search icon from Compute and Storage discovery. | Discover Compute and Storage on `https://iconcloud.design`. Expect icons from both categories and no site search icon in either result. | Planned |
 | PACK-47 uses at most one screenshot per category scope. | Use a controlled grid whose first result includes site interface icons. Expect one discovery retry with a narrower `containerSelector` and no second screenshot for that scope. | Planned |
 | Icon collection previews and validation use the asset boundary, while component behavior is preserved. | Reject active/external SVG, unknown kinds, invented receipts, stale checks, and executable files in a collection. Verify required asset checks and explicit component-check applicability. Run existing component schema/build/control/isolation cases unchanged. | Planned |

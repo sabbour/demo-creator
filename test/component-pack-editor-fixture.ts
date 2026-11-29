@@ -63,7 +63,7 @@ const components = componentNames.map(([componentId, name], index) => ({
   }],
   targets: [`${componentId}-target`],
   supportedStates: stateIds.map((stateId) => ({ stateId, values: { stateId } })),
-  dependencies: { shells: [], tokens: ["design/values.json"], themes: [], layouts: [] },
+  dependencies: { shells: [], tokens: ["design/values.json"], themes: [], layouts: [], icons: [] },
   evidenceIds: stateIds.map((stateId) => `evidence-${componentId}-${stateId}-desktop`),
   assetIds: [],
 }));
@@ -173,6 +173,7 @@ const output: PackCandidateOutputV1 = {
     product: { productId: "azure-storage", name: "Azure Storage Portal" },
   },
   compatibility: { runtime: packRuntimeProfileV1, renderProfiles: profiles },
+  dependencies: [],
   components,
   files: [
     ...components.flatMap((component) => [
@@ -311,7 +312,7 @@ export function componentPackEditorFixture(): PackWorkspaceSnapshotV1 {
       candidateId: "candidate-fixture",
       revision: 3,
       contentHash: "f".repeat(64),
-      output,
+      output: structuredClone(output),
     },
     runtime: packRuntimeProfileV1,
     build: null,

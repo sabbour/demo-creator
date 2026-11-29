@@ -50,6 +50,140 @@ test("nested dialogs wait for acknowledged hide and release only after both clos
   assert.deepEqual(calls, ["hide", "release:browser"]);
 });
 
+test("renderer overlays hide once and release after the last popup closes", async () => {
+  const calls: string[] = [];
+  const manager = new ReferenceBrowserDialogs({
+    waitForOpening: async () => {},
+    hide: async () => { calls.push("hide"); return "browser"; },
+    release: async (id) => { calls.push(`release:${id}`); },
+    onError: (error) => { throw error; }
+  });
+  const mode = {};
+  const model = {};
+  await manager.openOverlay(mode);
+  await manager.openOverlay(model);
+  manager.closeOverlay(mode);
+  await tick();
+  assert.deepEqual(calls, ["hide"]);
+  manager.closeOverlay(model);
+  await tick();
+  assert.deepEqual(calls, ["hide", "release:browser"]);
+});
+
+test("duplicate popup opens wait for one successful hide", async () => {
+  let finishHide!: () => void;
+  const hideGate = new Promise<void>((resolve) => { finishHide = resolve; });
+  const calls: string[] = [];
+  const manager = new ReferenceBrowserDialogs({
+    waitForOpening: async () => {},
+    hide: async () => { calls.push("hide"); await hideGate; return "browser"; },
+    release: async () => { calls.push("release"); },
+    onError: () => { calls.push("error"); }
+  });
+  const token = {};
+  let firstDone = false;
+  let secondDone = false;
+  const first = manager.openOverlay(token).then(() => { firstDone = true; });
+  const second = manager.openOverlay(token).then(() => { secondDone = true; });
+  await tick();
+  assert.equal(firstDone, false);
+  assert.equal(secondDone, false);
+  assert.deepEqual(calls, ["hide"]);
+  finishHide();
+  await Promise.all([first, second]);
+  assert.equal(firstDone, true);
+  assert.equal(secondDone, true);
+  assert.deepEqual(calls, ["hide"]);
+});
+
+test("duplicate popup opens fail together when the hide fails", async () => {
+  let failHide!: (error: Error) => void;
+  const hideGate = new Promise<void>((_resolve, reject) => { failHide = reject; });
+  const errors: unknown[] = [];
+  const manager = new ReferenceBrowserDialogs({
+    waitForOpening: async () => {},
+    hide: async () => { await hideGate; return "browser"; },
+    release: async () => {},
+    onError: (error) => { errors.push(error); }
+  });
+  const token = {};
+  const first = manager.openOverlay(token);
+  const second = manager.openOverlay(token);
+  await tick();
+  const error = new Error("hide failed");
+  failHide(error);
+  await assert.rejects(first, error);
+  await assert.rejects(second, error);
+  await tick();
+  assert.deepEqual(errors, [error]);
+  assert.equal(manager.busy, false);
+});
+
+test("closing a popup while hide is pending restores the browser before opening settles", async () => {
+  let finishHide!: () => void;
+  const hideGate = new Promise<void>((resolve) => { finishHide = resolve; });
+  const calls: string[] = [];
+  const manager = new ReferenceBrowserDialogs({
+    waitForOpening: async () => {},
+    hide: async () => { calls.push("hide"); await hideGate; return "browser"; },
+    release: async () => { calls.push("release"); },
+    onError: () => { calls.push("error"); }
+  });
+  const token = {};
+  const first = manager.openOverlay(token);
+  const second = manager.openOverlay(token);
+  await tick();
+  manager.closeOverlay(token);
+  let settled = false;
+  void Promise.all([first, second]).then(() => { settled = true; });
+  await tick();
+  assert.equal(settled, false);
+  finishHide();
+  await Promise.all([first, second]);
+  await tick();
+  assert.equal(settled, true);
+  assert.deepEqual(calls, ["hide", "release"]);
+  assert.equal(manager.busy, false);
+});
+
+test("reopening a popup while hide is pending keeps the browser hidden", async () => {
+  let finishHide!: () => void;
+  const hideGate = new Promise<void>((resolve) => { finishHide = resolve; });
+  const calls: string[] = [];
+  const manager = new ReferenceBrowserDialogs({
+    waitForOpening: async () => {},
+    hide: async () => { calls.push("hide"); await hideGate; return "browser"; },
+    release: async () => { calls.push("release"); },
+    onError: () => { calls.push("error"); }
+  });
+  const token = {};
+  const first = manager.openOverlay(token);
+  await tick();
+  manager.closeOverlay(token);
+  const reopened = manager.openOverlay(token);
+  finishHide();
+  await Promise.all([first, reopened]);
+  await tick();
+  assert.deepEqual(calls, ["hide"]);
+  assert.equal(manager.busy, true);
+  manager.closeOverlay(token);
+  await tick();
+  assert.deepEqual(calls, ["hide", "release"]);
+  assert.equal(manager.busy, false);
+});
+
+test("Fluent menus and dropdowns use the browser overlay handoff", async () => {
+  const fluent = await readFile("src/renderer/fluent.ts", "utf8");
+  const composer = await readFile("src/renderer/composer-settings.ts", "utf8");
+  const index = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(fluent, /setFluentOverlayVisibilityHandler/);
+  assert.match(fluent, /onOpenChange:\s*overlay\.onOpenChange/);
+  assert.match(composer, /onMenuOpenChange\?\.\(token\.current, true\)/);
+  assert.match(composer, /onMenuOpenChange\?\.\(token\.current, false\)/);
+  assert.match(index, /m1dDialogs\.openOverlay\(token\)/);
+  assert.match(index, /m1dDialogs\.closeOverlay\(token\)/);
+});
+
 test("removed pending dialogs never open and failed hide never exposes a modal", async () => {
   let finishHide!: () => void;
   const gate = new Promise<void>((resolve) => { finishHide = resolve; });
@@ -126,7 +260,10 @@ test("browser-origin approval dialog has no automatic close timer", async () => 
   assert.ok(callbackStart >= 0 && callbackEnd > callbackStart);
   const approvalCallback = source.slice(callbackStart, callbackEnd);
   assert.doesNotMatch(approvalCallback, /setTimeout|autoCloseTimer/);
-  assert.match(approvalCallback, /deny\.addEventListener\("click", \(\) => finish\(false\)\)/);
+  assert.match(
+    approvalCallback,
+    /deny\.addEventListener\("click", \(\) => finish\(false, "denied"\)\)/
+  );
   assert.match(approvalCallback, /allow\.addEventListener\("click", \(\) => finish\(true\)\)/);
   assert.match(approvalCallback, /pendingBrowserOriginApprovals\.set/);
   assert.match(source, /onOriginApprovalCancelled/);

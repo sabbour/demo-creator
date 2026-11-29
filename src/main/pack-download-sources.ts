@@ -1440,6 +1440,14 @@ export class PackDownloadSourceService {
             context.onToolProgress?.(toolCallId, Math.min(receivedBytes, totalBytes), totalBytes);
           }
         },
+        isOriginPermitted: (origin: string) =>
+          permittedOrigins.has(origin) ||
+          this.options.browserHost.isPackDownloadOriginPermitted(
+            window,
+            pageCtx.scopeKey,
+            pageCtx.origin,
+            origin,
+          ),
         assertStillCurrent: () => {
           const latest = this.options.resolveWorkspaceContext(window);
           if (!latest || latest.workspaceId !== context.workspaceId ||
@@ -1459,17 +1467,32 @@ export class PackDownloadSourceService {
         },
       });
 
+      const finalParsed = new URL(result.finalUrl);
       try {
+        const latest = this.options.resolveWorkspaceContext(window);
+        if (!latest || latest.workspaceId !== context.workspaceId ||
+            latest.ownerGeneration !== context.ownerGeneration) {
+          throw new PackDownloadSourceError("CANCELLED", "The Pack workspace changed during download.");
+        }
+        this.assertBoundSiteApprovalsCurrent(window, {
+          scopeKey: pageCtx.scopeKey,
+          pageOrigin: pageCtx.origin,
+          targetOrigin,
+          finalOrigin: finalParsed.origin,
+          tabId: args.tabId,
+          browserId: pageCtx.browserId,
+          shareGeneration: pageCtx.generation,
+          pageUrl: pageCtx.pageUrl,
+        });
         await rename(tempPath, finalPath);
       } catch (error) {
         await this.safeDeleteEntry(tempPath).catch(() => undefined);
+        if (error instanceof PackDownloadSourceError) throw error;
         throw new PackDownloadSourceError(
           "DOWNLOAD_FAILED",
           error instanceof Error ? error.message : "Could not save downloaded file to scratch.",
         );
       }
-
-      const finalParsed = new URL(result.finalUrl);
       const finalName = safeDownloadDisplayName(result.finalUrl, args.format);
       const record: DownloadedSourceFile = {
         fileId,
@@ -1534,6 +1557,7 @@ export class PackDownloadSourceService {
     }>) | undefined;
     createConnection?: http.ClientRequestArgs["createConnection"];
     onProgress: (receivedBytes: number, totalBytes: number | null) => void;
+    isOriginPermitted?: (origin: string) => boolean;
     assertStillCurrent: () => void;
   }): Promise<{ finalUrl: string; sizeBytes: number; sha256: string }> {
     const startMs = Date.now();
@@ -1569,7 +1593,10 @@ export class PackDownloadSourceService {
           host: parsed.hostname,
         });
       }
-      if (!params.permittedOrigins.has(parsed.origin)) {
+      const originPermitted = params.isOriginPermitted
+        ? params.isOriginPermitted(parsed.origin)
+        : params.permittedOrigins.has(parsed.origin);
+      if (!originPermitted) {
         throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download redirected outside the permitted sites.", {
           host: parsed.hostname,
         });

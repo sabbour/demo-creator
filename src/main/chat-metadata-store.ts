@@ -180,7 +180,11 @@ export class ChatMetadataStore {
     userMessageId: string,
     message: string,
     response: string,
-    requestId: string
+    requestId: string,
+    options?: {
+      outcome?: "candidate" | "applied" | "sent";
+      omitCardKind?: boolean;
+    }
   ): Promise<{ state: ChatUiState; assistantMessageId: string; metadataError?: string }> {
     const operation = this.saveQueue.then(async () => {
       const scope = normalizeScope(context.project, editionIds);
@@ -205,8 +209,8 @@ export class ChatMetadataStore {
         role: "assistant",
         text: response.slice(0, 16_000),
         createdAt: new Date().toISOString(),
-        outcome: "candidate",
-        cardKind: "candidate-diff",
+        outcome: options?.outcome ?? "candidate",
+        ...(options?.omitCardKind ? {} : { cardKind: "candidate-diff" }),
         sessionId,
         targetEditionIds: scope,
         requestId,

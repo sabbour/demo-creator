@@ -24,6 +24,14 @@ and [Linked-file icon sources](#linked-file-icon-sources).
 See [ADR 0029](../architecture/decisions/0029-bounded-tools-for-download-based-icon-sources.md)
 and [Download-based icon sources](#download-based-icon-sources).
 
+**Shared Tool permissions → Allow all, separated chat mode/permission controls,
+and previously-denied site messaging amendment:** Proposed on 2026-11-29.
+**Acceptance:** Planned. See
+[ADR 0034](../architecture/decisions/0034-persistent-all-sites-pack-browser-access.md),
+[PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed),
+[Pack browser access under Tool permissions → Allow all](#all-sites-pack-browser-access-proposed),
+and [CHAT-43 / CHAT-63](./chat-and-agent-ui.md#unified-composer).
+
 ## Problem and goals
 
 Pack authors need the agent to package collected icons and create templates.
@@ -39,7 +47,8 @@ single sign-on (SSO) available in the shared browser.
 ## Non-goals
 
 - Move the Copilot runtime, model authentication, browser, or canvas into MXC.
-- Give workspace tools network access or replace the browser's origin approval.
+- Give MXC workspace tools network access, or remove per-site Pack browser
+  approval as the default.
 - Change build and preview isolation settings.
 
 ## Intended behavior and requirements
@@ -70,9 +79,18 @@ adapters and the host's WebView2 control for Windows SSO.
   shared hosting suffixes such as `github.io` and `azurewebsites.net`
   separate. Main resolves the stored card
   under the [Pack Chat card contract](./chat-and-agent-ui.md#pack-choice-and-approval-cards-proposed).
-  Plain chat text and page content are not approval. Denial stops work on
-  that site and leaves the draft intact. A later author request to allow
-  access starts a fresh decision.
+  Plain chat text and page content are not approval. Only an explicit author
+  **Do not allow** or **Deny** response on an active site prompt saves a
+  denial for that Pack; cancelled requests, owner changes, unavailable UI,
+  timeouts, and navigation or network errors never save a denial. Preserve
+  stored intentional denials across turns and restarts. When a Pack request
+  is blocked by a previously saved denial while **Tool permissions → Allow
+  all** is off (with no new prompt shown), report clearly that the site was
+  previously denied for this Pack rather than claiming a current refusal, and
+  provide an actionable re-allow path (explicit inline re-approval when
+  requested, or enabling **Tool permissions → Allow all** in chat) without
+  automatically approving the site. Denial stops work on that site and leaves
+  the draft intact.
 - **Navigation.** The saved approval covers opening the site and discovering
   icons or components. Native browser open applies the Pack redirect rules
   at each step of navigation, before handing over an active agent target.
@@ -98,7 +116,123 @@ adapters and the host's WebView2 control for Windows SSO.
 - **Enforcement.** Main checks the Pack, source, current tab/share, operation
   and cancellation before dispatch and again before committing imported
   files. Keep workspace network access denied and enforce model disclosure
-  separately.
+  separately. When the author opts into the shared
+  [Tool permissions → Allow all](#all-sites-pack-browser-access-proposed)
+  setting (`PERM-11`), Main skips per-Pack site prompting and prior per-Pack
+  **Do not allow** denials for eligible targets and enforces every other
+  check above.
+
+<a id="all-sites-pack-browser-access-proposed"></a>
+<a id="tool-permissions-allow-all-proposed"></a>
+
+#### Pack browser access under shared Tool permissions → Allow all (Proposed)
+
+**Status:** Proposed. **Acceptance:** Planned. Browser access is a tool, so it
+is governed by the shared
+[Tool permissions → Allow all policy](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
+(`PERM-11`) rather than a separate browser-only switch. On 2026-11-29, the
+product owner selected persistent **Allow all** across sessions until turned
+off.
+
+- **Default:** Off by default. New and existing installations without this
+  saved setting require per-site Pack approval (**Allow for this Pack** or
+  **Do not allow**, keyed by registrable domain per Pack). A missing setting
+  on a new or existing profile is normal default-off behavior, not a storage
+  error.
+- **Scope for Pack browser tools:** When **Tool permissions → Allow all** is
+  turned on, the Pack agent can open, navigate, read, capture, and fetch HTTP
+  and HTTPS websites, readable embedded frames, and linked icon or archive
+  files across Pack setup (`pack-intake`), Icon Pack workspaces
+  (`pack-icons-chat`), and Component Pack workspaces (`pack-components-chat`)
+  without per-site **Allow for this Pack** cards. While enabled, this mode
+  overrides prior per-Pack **Do not allow** denials across all Pack sessions
+  without deleting those saved records. Existing URL, redirect, frame, and
+  download security checks remain active unchanged.
+- **Signed-in sessions:** Turning **Tool permissions → Allow all** on lets
+  browser tools access websites using the browser's signed-in sessions,
+  including Windows single sign-on (SSO) and cookies held in the app-owned
+  WebView2 profile, in addition to bypassing other tool approval prompts under
+  `PERM-11`. Display this warning plainly in the in-chat **Tool permissions**
+  menu and slash-command opt-in confirmation before the author enables it.
+- **Exclusions:** **Tool permissions → Allow all** preserves existing URL,
+  credential, and security restrictions without adding blocks that reject
+  currently supported targets, and never grants:
+  - non-HTTP or non-HTTPS schemes, URLs with embedded credentials, protocol
+    downgrades, public-to-loopback or public-to-private-IP redirects, or
+    private/loopback targets where existing frame, byte-fetch, or download
+    rules already block them;
+  - bypass of `PERM-2` technical checks or MXC probe rules (`PERM-10`);
+  - passwords, one-time codes, payment fields, or stored credentials
+    (existing WebView2/Playwright field blocks and redaction stay active);
+  - unrelated operating-system permissions (such as microphone or host
+    filesystem access outside existing boundaries);
+  - network access for offline MXC workspace tools (`PERM-8`);
+  - one-time destructive confirmations (`PERM-9`) or explicit user **Send**;
+  - rights declarations, **publishing** (`ADR 0033`), or **Mode**-governed
+    Pack library acceptance (`Interactive` keeps acceptance manual; only
+    `Autopilot` accepts and saves validated Packs automatically); or
+  - bypass of manual browser takeover (**Take over**), **Stop**, request
+    cancellation, or the four-tab limit.
+- **Persistence:** Electron main stores the single opt-in boolean in existing
+  host-owned preference storage (`userData`) outside Pack files, project
+  files, and MXC workspaces. The setting persists across Pack setup, workspace
+  handoff, Pack reopen, new Packs, and app restarts until the author turns it
+  off. Web pages, agents, and imported Packs cannot enable or carry this
+  authority. Saved per-Pack approvals and denials and saved `PermissionService`
+  grants remain stored separately while this setting is on or off.
+- **Toggle:** Provide one shared, accessible **Tool permissions** control
+  inside the in-chat menu (separate from the **Interactive / Plan /
+  Autopilot** Mode group, matching GitHub Copilot's separated mode and
+  permission controls) and a discoverable local chat slash command with `/`
+  autocomplete, rather than placing an Allow-all toggle on the application
+  Settings page. See [CHAT-43](./chat-and-agent-ui.md#unified-composer) and
+  [CHAT-63](./chat-and-agent-ui.md#clear-chat-with-slash-command-autocomplete--proposed)
+  for the mode menu, execution semantics, and slash-command behavior. Both
+  affordances read and update the same host-owned **Tool permissions → Allow
+  all** preference, stay independent from **Interactive / Plan / Autopilot**
+  mode selection, and keep their visible state synchronized across sessions.
+  - Turning **Allow all** on requires explicit author confirmation that names
+    the persistent scope (**until turned off**), discloses that tool
+    approvals and signed-in browser sessions (Windows SSO and WebView2
+    cookies) are used without per-action prompts, and names the exclusions
+    above.
+  - Turning **Allow all** off from either the in-chat menu or the slash
+    command stays accessible during an active request and applies immediately.
+  - Invoking the slash command runs locally in the host and never starts a
+    model turn or saves a model conversation turn.
+  - Show the active **Allow all** mode visibly in chat while enabled so the
+    author can see it is active and turn it off directly from the in-chat menu
+    or the slash command.
+  - Choosing **Autopilot** never turns on **Tool permissions → Allow all**;
+    turning on **Tool permissions → Allow all** never enables **Autopilot**,
+    Pack library acceptance, publishing, or rights declarations.
+- **Disable behavior:** Turning **Allow all** off takes effect immediately for
+  all subsequent browser, frame, download, and tool authorization checks and
+  persists across restarts. Disabling cannot undo browser actions, captures,
+  downloads, or tool calls that already finished. Existing saved per-Pack
+  approvals and denials and saved `PermissionService` grants stay intact and
+  regain effect. In an active Pack session after disable, Main checks the next
+  tool dispatch, navigation, capture, or before-commit import against the
+  default per-Pack rules: previously approved sites for that Pack continue,
+  undecided sites require **Allow for this Pack**, previously denied sites for
+  that Pack stop again, and in-flight operations authorized only by **Allow
+  all** stop before committing unapproved data.
+- **Error behavior:** Fail closed on storage, validation, or security errors.
+  - If Main cannot read or validate an existing stored setting (corrupt data,
+    wrong type, symbolic link, or unsafe file), keep **Allow all** **off**,
+    fall back to default per-Pack and scoped-grant approvals, and report the
+    storage error in chat. Never infer or default to enabled on read failure.
+  - If saving an **on** change fails, keep **Allow all** **off** in memory
+    and show the save error in chat; never activate **Allow all** before
+    durable storage succeeds.
+  - If saving an **off** change fails, disable **Allow all** immediately in
+    memory for the running app session and show the save error in chat so the
+    author knows the off state could not be saved to disk.
+  - Reject non-boolean payloads, untrusted windows, and agent or page claims
+    with no state change.
+  - While **Allow all** is on, targets blocked by existing URL, redirect,
+    frame, download, or technical checks still fail immediately with their
+    existing error codes and no prompt.
 
 ### Browser sharing indicator
 
@@ -790,6 +924,22 @@ identity and cancellation through the adapter. Update
 `resources/agent-runtime/skills/pack-icon-target/SKILL.md` with the mode
 table, the partial-inventory choices, and the acquisition bindings.
 
+### Shared Tool permissions → Allow all boundary (Proposed)
+
+Electron main owns reading, validating, and persisting the single **Tool
+permissions → Allow all** boolean preference in existing host-owned preference
+storage (`userData`) and checking it across both `PermissionService` and the
+Pack browser and download-source gates (`BrowserAgentControl`,
+`PackBrowserOwnerAdapter`, and `pack-download-sources`). Keep this preference
+separate from stored individual grants and per-Pack site records so turning
+**Allow all** off restores prior records unchanged. Renderer IPC accepts only
+trusted-window requests from the in-chat **Tool permissions** control or local
+slash command to read or set the boolean preference (never from an Allow-all
+toggle on the application Settings page) and never decides tool authorization
+in the renderer or agent. See
+[PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed)
+for the cross-capability rules.
+
 ### Process launch and policy
 
 Define the Pack tool handlers in Electron main's Pack workspace registration
@@ -872,6 +1022,12 @@ canvas stay on the host. Clear the previous task's status when the task changes.
   cleanup handle, and retry cleanup. Do not extract from or reuse that
   workspace. A stopped process does not turn a failed or canceled call into
   a successful one.
+- If an existing **Tool permissions → Allow all** preference cannot be read or
+  fails validation, fall back to **off** (default per-Pack and scoped-grant
+  approvals) and display the storage error in chat. A missing preference
+  defaults to **off** without error. If enabling fails to save, keep the
+  setting **off**; if disabling fails to save, turn it **off** in memory for
+  the current session and display the save error in chat.
 
 ## Acceptance and validation
 
@@ -913,14 +1069,19 @@ Windows tests cover OS enforcement.
 | Pack Chat stays active without progress and stops browser work on cancellation. | Advance a controlled clock past 120 seconds with a pending site card and with active browser work. Both requests stay active. Exercise **Stop**, task or session replacement, and window close. Browser work stops, the request's pending card becomes stale, and the active browser status clears. | Planned |
 | The Browser glow shows that the Browser is shared with and controllable by the Pack agent. | Open the Browser without sharing and verify there is no glow. Share it and verify a subtle glow appears when the agent can control it. Verify there is no glow if the Browser is shared but the agent cannot control it. Verify the glow disappears when sharing ends and when the Browser closes while shared. | Planned |
 | The Pack Chat indicator reports workspace isolation, not build or preview. | Exercise idle, active, unavailable, and task-switch states. Run build and preview alone and verify they do not activate the Pack workspace indicator. Check its accessible text. | Planned |
+| Pack browser access follows shared Tool permissions → Allow all while keeping default off and preserving exclusions. | Verify Pack browser and download behavior against [PERM-11](./scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed): default off prompts per Pack with **Allow for this Pack** and **Do not allow**; opt-in via the in-chat **Tool permissions** menu or slash command persists across Pack sessions and restart, overrides prior per-Pack denials while on without deleting them, preserves URL/redirect/frame/download/credential-field checks, offline MXC containment, **Take over**/**Stop**, rights, publishing, and Mode boundaries; disabling takes effect immediately and restores saved per-Pack records; corrupt or unwritable storage fails closed in chat. | Planned |
+| Previously saved site denials report accurately and offer an actionable re-allow path. | Persist a per-Pack **Do not allow** decision, then run a later request while **Tool permissions → Allow all** is off. Verify no new prompt opens automatically, the error states that the site was previously denied for this Pack (not a fresh refusal), and an explicit re-allow path (inline re-approval when requested or enabling **Tool permissions → Allow all** in chat) restores access. Cancel, abort, close, and fail an undecided prompt and verify no denial is saved. | Planned |
 
 ## Rollout and compatibility
 
 Keep existing Pack formats. Open older drafts with their saved inventory
 and work. Treat request-scoped origin grants as historical; use the inline
-site card when an older draft has no saved site decision. On Windows hosts
-without a supported MXC tier, leave approved browser and canvas operations
-available and report the workspace tool as unavailable.
+site card when an older draft has no saved site decision. Existing
+preference profiles without the **Tool permissions → Allow all** flag default
+to **off**. Existing per-Pack site records remain intact when the author
+turns **Tool permissions → Allow all** on or off. On Windows hosts without a
+supported MXC tier, leave approved browser and canvas operations available
+and report the workspace tool as unavailable.
 
 ## Open questions and decisions
 

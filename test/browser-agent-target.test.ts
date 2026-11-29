@@ -4,6 +4,44 @@ import {
   completeAgentBrowserTargetOpen,
   restoreReusedAgentBrowserTarget,
 } from "../src/main/browser-agent-target.js";
+import { BrowserSession } from "../src/main/browser-session.js";
+
+test("browser open retries a cleanup-pending tab before reporting failure", async () => {
+  const calls: string[] = [];
+  const owner = {
+    token: { kind: "pack", id: "pack-1", generation: 1 },
+    assertCurrent: async () => {},
+    open: async () => {
+      calls.push("open");
+      if (calls.filter((call) => call === "open").length === 1) {
+        return { kind: "cleanup-pending" as const, browserId: "closing-browser" };
+      }
+      throw new Error("sentinel");
+    },
+  };
+  const controller = {
+    ownedControlTarget: () => null,
+    listOwnedTabs: () => [],
+    retryCleanup: async (_window: unknown, browserId: string) => {
+      calls.push(`cleanup:${browserId}`);
+      return { kind: "closed" as const };
+    },
+  };
+  const session = new BrowserSession({
+    controller: controller as never,
+    window: {} as never,
+    packOwners: {} as never,
+    projectOwners: {} as never,
+    isSharing: () => false,
+  });
+  session.resolveOwner = async () => owner as never;
+
+  await assert.rejects(
+    session.openTarget("https://iconcloud.design/icons/azure", owner.token as never, () => true),
+    /sentinel/u,
+  );
+  assert.deepEqual(calls, ["open", "cleanup:closing-browser", "open"]);
+});
 
 test("native handoff ignores transient blank pages and runs returnControl only after settled origin approval", async () => {
   let address: string | null = "about:blank";
