@@ -671,6 +671,35 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1Hover);
 }
 
+.canvas-tab:focus-visible {
+  outline: 2px solid var(--colorBrandStroke1);
+  outline-offset: -2px;
+}
+
+.canvas-browser-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--size40);
+  padding-right: var(--size40);
+}
+
+.canvas-browser-tab-control {
+  align-self: stretch;
+  min-width: 0;
+  padding: 0 var(--size20);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.canvas-browser-tab-control:focus-visible {
+  outline: 2px solid var(--colorBrandStroke1);
+  outline-offset: -2px;
+}
+
 .canvas-tab-label,
 .composer-trigger-label {
   display: block;
@@ -715,12 +744,56 @@ summary:focus-visible {
 }
 
 .canvas-tab-close {
-  width: 32px;
-  min-width: 32px;
-  height: 32px;
-  min-height: 32px;
-  margin: 4px 4px 0 -8px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  min-height: 24px;
+  margin-left: var(--size40);
   padding: 0;
+  border-radius: var(--borderRadiusSmall);
+}
+
+.canvas-tab-close:hover,
+.canvas-tab-close:focus-visible {
+  background: var(--colorNeutralBackground1Pressed);
+}
+
+.pack-reference-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size120);
+}
+
+.pack-evidence-review-item {
+  display: grid;
+  gap: var(--size40);
+  padding: var(--size120);
+  border: 1px solid var(--line);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--surface);
+}
+
+.pack-evidence-review-item + .pack-evidence-review-item {
+  margin-top: var(--size80);
+}
+
+.pack-evidence-review-content {
+  overflow: auto;
+}
+
+.pack-evidence-review-content img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  object-fit: contain;
+}
+
+.pack-evidence-review-content pre {
+  max-height: 420px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 
 .canvas-work-area[hidden] {
@@ -1846,6 +1919,7 @@ summary:focus-visible {
   min-width: 0;
   flex-wrap: wrap;
   gap: var(--size40);
+  align-items: center;
 }
 
 .chat-mention-tokens:empty {
@@ -1918,7 +1992,9 @@ summary:focus-visible {
   max-width: 100%;
   align-items: center;
   gap: var(--size40);
-  padding: 0 var(--size40) 0 var(--size80);
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 var(--size20) 0 var(--size80);
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusCircular);
   background: var(--colorNeutralBackground2);
@@ -1947,19 +2023,38 @@ summary:focus-visible {
 }
 
 .chat-mention-label {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1;
+  align-items: baseline;
+  gap: var(--size40);
   overflow: hidden;
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeCaption);
-  text-overflow: clip;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.chat-mention-name { overflow: hidden; text-overflow: ellipsis; }
+.chat-mention-version { color: var(--colorNeutralForeground3); flex: none; }
+
 .chat-mention-remove {
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 2px;
+  border-radius: var(--borderRadiusCircular);
+}
+
+.chat-mention-remove svg {
+  width: 12px;
+  height: 12px;
+}
+
+.chat-mention-remove:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: 1px;
 }
 
 .chat-mention-picker {
@@ -5183,11 +5278,18 @@ svg.empty-state-icon {
   display: flex;
   min-height: 56px;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: var(--size120);
   padding: 0 var(--size200);
   padding-right: var(--size480);
   background: var(--colorNeutralBackground1);
+}
+
+.settings-header .workspace-breadcrumb {
+  flex: 1 1 auto;
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
 }
 
 .settings-header h2 {

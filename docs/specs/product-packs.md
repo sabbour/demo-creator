@@ -286,6 +286,23 @@ return. Reuse the same component for repeated patterns where the evidence
 supports shared structure. Verify the whole selected set, fix differences in
 one batch, then confirm in one final pass.
 
+The Component Pack agent's own profile instructions own the normal
+end-to-end build defaults. A short request, such as `@IconPack build the
+Product Pack`, applies the complete workflow; the author does not need to
+repeat it in the message. The agent captures every required viewport and UI
+scale case, including `desktop-100` and `desktop-125` when those profiles
+are in the declared matrix. Main automatically masks dynamic or sensitive
+content in each capture. The agent builds the Pack, compares every case,
+and repairs each fidelity difference until its reported pixel difference is
+below 1%. It reports a percentage result for every state and profile.
+
+When the request contains an exact selected or referenced Icon Pack, the
+agent uses that Pack automatically for icon reuse. It does not ask the
+author to repeat a selection that the host already validated. The agent
+never publishes, declares rights, accepts terms, grants permissions, or
+navigates to another site without an explicit author action for that
+operation. These rules apply to all Component Pack targets.
+
 Reuse the shared Browser and Canvas skills. Add three Component Pack skills:
 
 | Skill | Job |
@@ -754,6 +771,13 @@ eligible versions or Packs, ask the author to choose. If a requested Pack
 is missing, name it and keep the draft. A suggestion never changes a pin
 without an author action.
 
+**Display pinned dependencies.** Show the Pack display name and pinned
+version. Resolve the name from the accepted local library by exact Pack ID,
+version, and content hash. Put the ID and full hash in details. If the
+library has no exact match, show **Pinned Pack version not found** and the
+pinned version. Keep the saved pin and its details. Never show another
+Pack or version as the match.
+
 **Chat `@` references — Proposed.** In Component Pack Chat, type `@` and
 select an accepted local icon Pack by name and version. If entries have the
 same name and version, show the Pack ID so the author can choose. The author
@@ -852,14 +876,18 @@ The Component Pack editor opens with an overview of the Pack. A demo author can
 inspect a component in each state, compare a complete page or form, and go
 from a gap to the evidence needed to resolve it.
 
-**Workspace.** Keep **Editor**, **References**, and **Browser** at the
-workspace level. The left navigator lists **Overview**, **Design**,
-**Components**, **Pages and forms**, and **Coverage**. Open **Overview**
-when the author opens a Pack. Keep the searchable inventory at the left
-and use the rest of the editor for the selected view. When the author
-returns from References or Browser, restore the view, item, filters,
-and scroll position. In narrow windows, collapse the navigator to
-**Browse Pack**. Use an **Original capture** / **Pack rebuild** switch
+**Workspace hierarchy — Accepted.** Keep **Editor** and **Browser** as
+the workspace tabs. In the shared header, show **Packs › \<Pack name>** under the
+[shared breadcrumb rules](./chat-and-agent-ui.md#shared-workspace-breadcrumbs).
+The **Packs** link returns to the list through PACK-40. Keep workspace
+notices and the leave decision below the header, outside both tab bodies and
+above the browser viewport. The Editor navigator lists **Overview**,
+**Design**, **Components**, **Pages and forms**, **Dependencies**,
+**Coverage**, and **Sources and evidence**. Open **Overview** when the author
+opens a Pack. Keep the searchable inventory at the left and show the selected
+section in the editor. When the author returns from Browser, restore the
+section, item, filters, and scroll position. In narrow windows, collapse the
+navigator to **Browse Pack**. Use an **Original capture** / **Pack rebuild** switch
 instead of stacking the previews. Keep the zoom and scroll position when
 the author switches. Keep Pack Chat beside the workspace above 720 CSS
 pixels and below it at 720 CSS pixels or less.
@@ -871,10 +899,12 @@ pixels and below it at 720 CSS pixels or less.
 | **Components** | Search by name or part. Filter by category or result, including **Differences found** and **Evidence missing**. Select a component to inspect its variants, named parts, and slots. Render the selected variant in isolated preview using the Pack's fixtures. Show a full state grid: default, hover, focus-visible (visible keyboard focus), pressed, open, selected, disabled, error, loading, and empty. Mark unavailable states as **Not applicable** when they do not apply, or give the reason and an evidence link when capture is blocked. Selecting a sample shows the original capture and rebuild below the grid for that exact state and profile. |
 | **Pages and forms** | Browse captured lists, overviews, create wizard steps, settings, side panels or blades, dialogs, and empty or error examples. Select a pattern, step, state, and viewport width. Give the side-by-side comparison most of the editor space. Turn on **Regions** to outline and label comparable regions in both panes, or **Pixel overlay** to see changed pixels. Below the previews, list structural differences with links to highlight affected regions or fields. For forms, show section and field order, label placement, required markers, help and validation placement, field states, and step and action order. |
 | **Coverage** | Read counts for reviewed examples by page type, measured design categories, and compared component and pattern cases. Separate **Blocks completion** from remaining differences or evidence gaps. Show counts as checked or measured, not passed, where the gate counts evidence rather than matches. Each gap opens the affected item and offers **Ask to recapture**, or shows the reviewed evidence for **Not present on this site**. Confirmed absence is not a captured example. Use the completeness gate's verdict; the editor does not define a second gate. |
+| **Dependencies** | Inspect, add, upgrade, or remove exact icon Pack pins under PACK-55. |
+| **Sources and evidence** | Inspect reference addresses, their capture status, and saved evidence. Continue source changes in Pack Chat, open a reference in Browser, or follow the review actions under PACK-41. |
 
 **Compare and act.** Show **Original capture** and **Pack rebuild** side by
 side at the same display scale. The original links to its reviewed capture
-in References. The rebuild runs in the existing isolated Pack preview
+in **Sources and evidence**. The rebuild runs in the existing isolated Pack preview
 under [ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
 Use Pack-owned assets and local fixture state, not the live site. **Pixel
 overlay** highlights changed pixels on the rebuild. Show the differing-pixel
@@ -1210,7 +1240,7 @@ retain their approved roles.
 | Action | Placement |
 | --- | --- |
 | New Pack | One host action opens Pack Chat and the live Pack Canvas. Main creates the workspace automatically; the library has no separate **New icon collection** entry. |
-| Add, remove, and open a reference | Fixed host actions with URL and metadata collection through contextual A2UI in Pack Chat and the bound Pack References Canvas. File selection uses the existing host picker. |
+| Add, remove, and open a reference | Fixed host actions with URL and metadata collection through contextual A2UI in Pack Chat and the bound reference surface. For Component Pack editing, the surface is **Sources and evidence**. File selection uses the existing host picker. |
 | Browser navigation, takeover, return, and close | Fixed controls in the app-owned browser host. |
 | Capture and evidence review | Use contextual A2UI and the bound Canvas. Keep scope, brief, and source edits in Chat and direct Canvas controls; remove static setup and brief forms and duplicate workspace dropdown and checkbox forms. |
 | Questions and refinement | Pack Chat and validated A2UI. An explicit answer or Send starts only the disclosed request. |
@@ -1231,8 +1261,8 @@ conversations that reuse controls and each support Canvas and A2UI.
    Chat beside an empty Pack Canvas, without a required setup form. The author
    describes the desired Pack; the agent asks for missing information through
    validated A2UI under PACK-37. Confirmed answers appear in the Canvas scope
-   summary. Show **Add reference** during intake and in the Pack References
-   canvas afterward. List each added address with **Remove** and its actual
+   summary. Show **Add reference** during intake and on the Pack reference
+   surface afterward. List each added address with **Remove** and its actual
    reference state. A URL is a reference location, not a visited or captured
    page. Normal Send or an explicit CHAT-57 answer authorizes each disclosed
    intake request. Preserve answers, references, and unsent text on failure;
@@ -1348,14 +1378,16 @@ proposal. Until those boundaries are specified and supported, do not dispatch
 the discovery operation or transmit its query. Report discovery unavailable
 and offer the reference path above; this does not remove the discovery goal.
 
-**Canvas and browser.** The gallery and Pack references have separate canvas
-tabs. The reference browser uses the shared workspace pane in
+**Canvas and browser.** In a Component Pack, **Editor** contains the gallery
+and **Sources and evidence**. Component Pack intake and Icon Packs keep their
+existing reference paths. The reference browser uses the shared workspace pane in
 [ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md),
 which replaces ADR 0018's browser-tab placement. Opening a reference opens or
 focuses that pane while preserving the selected canvas and Pack Chat.
 The pane retains its address, visible status, and applicable manual controls.
-Show the active canvas tab and Pack name in the canvas header. The References tab
-shows each address and whether it is only added, captured, or awaiting review;
+Show the active workspace tab and the Pack breadcrumb in the shared header.
+The reference surface shows each address and whether it is only added,
+captured, or awaiting review;
 these labels must follow actual receipts and consent, not agent claims. Its
 **Open in browser** action focuses the shared pane for an added reference.
 A captured reference awaiting applicable evidence review offers **Review
@@ -1369,7 +1401,8 @@ The browser toolbar shows only the takeover action applicable to its current
 control state, not both choices at once. If the browser fails or the viewport
 is blank, show its reported state and the available retry or close action;
 do not declare a cause or record a successful capture.
-Switching canvases under the same owner preserves the browser pane and page.
+Switching editor sections or tabs under the same owner preserves the browser
+pane and page.
 Hiding or closing the pane hides and disables its native viewport and input.
 An owner change revokes access and closes the old host before replacement.
 Closing the pane returns focus to its opener when possible, without losing
@@ -1386,8 +1419,8 @@ narrow widths use the existing responsive canvas/chat arrangement, keeping
 the selected tab, current task, and unsent chat text. Use existing Fluent
 controls, visible keyboard focus, accessible names and live status messages.
 Keep one primary action per state; put browser controls in the shared pane
-and contextual review actions with their findings. The gallery is the first
-canvas tab, followed by References; chat stays visible beside the
+and contextual review actions with their findings. **Editor** is the first
+Component Pack tab, followed by **Browser**. Chat stays visible beside the
 active tab when space permits. The Pack header names the draft and its status.
 Keyboard users can move to the tabs, enter the active surface, and return to
 chat without a focus trap. Generated content must not cover trusted labels
@@ -1668,9 +1701,11 @@ inline accept/reject decision before changing the current draft. Keep draft
 change acceptance separate from library acceptance. Support further
 refinement without requiring library acceptance or a raw source edit.
 
-References use their own canvas. The shared browser pane follows ADR 0020
-and CAP-26; it is neither the gallery nor another Pack editor. Preserve the
-page under the same owner when switching between gallery and References.
+In a Component Pack, **Sources and evidence** is an Editor section, not a
+separate tab. The shared browser pane follows ADR 0020 and CAP-26. It is
+neither the gallery nor another Pack editor. Preserve the page under the
+same owner when switching between Editor and Browser. Preserve the editor
+section and its state when the author returns.
 Keep trusted labels, findings, and actions outside generated preview code.
 Announce state changes without moving focus. Preserve visible focus, selected
 states, reduced motion, and keyboard access at 720 CSS pixels and 200% zoom.
@@ -1703,11 +1738,15 @@ from a main acknowledgement of the exact saved revision. A late save cannot
 mark newer edits saved. A saved brief is a saved draft even before a
 candidate exists. Draft persistence is not library acceptance.
 
-Route every exit through one host-owned decision: editor Close, host Back,
-Home/Project navigation, opening another Pack or project, and normal app
-window close. Do not destroy the editor or clear its text first.
+Route every exit through one host-owned decision: the **Packs** breadcrumb,
+editor Close, host Back, Home or Projects navigation, opening another Pack
+or project, and normal app window close. Do not destroy the editor or clear
+its text first.
 Show the exit decision before cancelling active work. While the decision is
 open, keep the current task running and show its current state.
+Show the decision in the common Pack notice area without switching from
+Browser to Editor. Keep it visible and reachable by keyboard when the
+browser viewport is active. Switching tabs or editor sections is not an exit.
 
 - If local changes exist, show one inline decision with **Save and leave**,
   **Discard changes and leave**, and **Stay**. Apply the same decision to an
@@ -1720,11 +1759,14 @@ open, keep the current task running and show its current state.
   discards changes since the last acknowledged save. Keep the saved draft
   in the inventory. Leaving is not deletion of saved work.
 - **Stay** preserves the workspace, unsent text, and active task without
-  stopping or restarting it, and cancels the navigation. Begin task
-  cancellation only after **Save and leave** or **Discard changes and leave**.
-- With no local changes but an active task, show the same inline decision
-  and state that leaving stops the task. With neither, close directly after
-  confirmed resource cleanup.
+  stopping or restarting it, and cancels the navigation. Keep the active tab
+  and section and return focus to the action that opened the decision.
+  Begin task cancellation only after the author chooses a leave action.
+- With no local changes but an active task, say that leaving stops the
+  task. Offer **Stop task and leave** and **Stay**. Do not ask the author to
+  save or discard a saved revision. When the current revision is saved and
+  there are no local changes or active work, close directly after confirmed
+  resource cleanup.
 
 Do not remember the discard choice. If library acceptance is committing,
 wait for its result before leaving; do not report an installed version as
@@ -1814,7 +1856,7 @@ freshness state, not a new serialized passing result.
 | Preview blocked by fixtures, assets, or unsupported profile/control | **Edit test fixtures**, **Capture missing evidence**, or **Ask for a change**, attached to the named finding. | Valid labelled test fixtures, safe assets, and declared supported controls/profiles. |
 | Preview crash, timeout, lost owner, or incomplete cleanup | **Review preview findings**, **Close preview**, and **Retry cleanup**; offer **Retry preview** after cleanup and correction. | Confirmed cleanup and a fresh current preview. Keep the last saved candidate. |
 | Controls not run, failing, or stale | **Run control checks** after current preview/fixtures are ready; failures offer the affected control and **Ask for a change**. | Recorded reset, payload, precondition, target, transition, and visible-result checks for declared controls. Clicking a control once is not a full passing check. |
-| Product evidence missing, incomplete, unreviewed, or stale | **Capture missing evidence** opens the exact surface/state/profile gap in References. Follow PACK-41 to link local draft evidence and review it for acceptance. | Current reviewed product captures and source mappings, including required DOM/styles/original assets and 100%/125% comparisons. A URL, synthetic fixture, or screenshot alone cannot clear unsupported claims. |
+| Product evidence missing, incomplete, unreviewed, or stale | **Capture missing evidence** opens the exact surface, state, and profile gap in **Sources and evidence**. Follow PACK-41 to link local draft evidence and review it for acceptance. | Current reviewed product captures and source mappings, including required DOM/styles/original assets and 100%/125% comparisons. A URL, synthetic fixture, or screenshot alone cannot clear unsupported claims. |
 | Fidelity threshold or required capture unavailable | **View fidelity requirements** names the missing threshold/capture and its owner; **Capture missing evidence** or **Save draft** remains available. | Approved per-surface thresholds and complete matching product captures. Do not invent a numeric threshold. |
 | Fidelity not run, failing, or stale | **Run fidelity checks** after prerequisites pass. A failure opens the side-by-side, overlay/style/icon differences, and **Ask for a change**. | Current deterministic PACK-12/13 results and required DEC-7 findings. Neither a model grade nor an author override clears a failed deterministic test. |
 | Isolation unavailable, unknown, or native acceptance pending | **Preview settings** shows the actual capability and PACK-28's explicit mode choices. **Save draft** and other review remain usable. | The isolated native gate and current runtime evidence required by ADR 0017. Non-isolated selection does not mark isolation passing or silently enable library acceptance. |
@@ -2411,6 +2453,7 @@ late result after Stop, owner replacement, or window close.
 | The Pack list shows Building, Ready, or Failed. | Follow an in-progress build, a completed build, and a failed build. Reopen the app and use the ready Pack. Use the delete command from the Pack list. | Planned |
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
 | PACK-48 selects the Component Pack profile and keeps the current Pack conversation. | Start each Pack type in shared intake. Confirm that component generation gets its three specialist skills and icon generation retains its existing profile. Verify that handoff and reopen preserve the same Chat, Canvas scope, unsent text, and site approval. | Offline agent-runtime tests verify the `pack-component` profile, its three specialist skills, capture-only tool list, unchanged icon tools, and task-text/tool consistency. Live handoff, reopen, and approval preservation remain Planned. |
+| PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Inspect the assembled profile and task prompt, then verify that they require all declared captures, including `desktop-100` and `desktop-125`, automatic masking, build and repair below 1%, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
@@ -2425,13 +2468,14 @@ late result after Stop, owner replacement, or window close.
 | PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | Planned |
 | PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | Planned |
 | PACK-55 pins dependencies from Chat and the editor. | Add accepted icon Packs through the editor and a controlled Pack Chat session. Deny network access during dependency resolution. Verify saved IDs, versions, and hashes. Exercise an ambiguous name, a suggestion, a missing Pack, a draft icon Pack, and an unsupported Pack kind. Verify no pin changes without the author's selection. | Planned |
+| PACK-55 identifies each pinned dependency. | Verify that an exact match shows the display name and version and that details show the ID and full hash. Remove the exact match, then supply a record with the same ID and version and a different hash. In both cases verify the missing-match message, retained pin, and no substitution. | Planned |
 | PACK-55 `@` references bind exact accepted icon Pack versions in Component Pack Chat. | Use local fixtures with duplicate names and multiple versions. Select by keyboard and pointer without entering a hash. Reopen the draft and verify the binding is unchanged. Check that selection does not send or pin, pasted labels stay plain text, and Send alone does not pin. Verify the review shows the Pack and version and the agent receives the exact reference. Test conflicting selections and a version removed or changed before Send or pin save. Verify the draft stays available, with no pin change or substitution. | Planned |
 | PACK-55 `@` pin edits and searches follow existing mode and cancellation rules. | Request a replacement for a pinned version. Check Interactive review where required, no writes in Plan, and the existing validated save and acceptance path in Autopilot. While the replacement is pending, verify search does not return old-version results for it. After its exact pin is saved, find an icon unique to the new version. Delay pin save and search completion; exercise Stop, an owner or draft binding change, revocation of a permission the action requires, and rejection in the existing review. Verify no late pin write, search, or result from the invalidated request. | Planned |
 | PACK-55 finds and bundles every icon from each pinned icon Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG, including one that no component uses. Compare the bundle and consumer inventory with the pinned icon inventories. Verify original bytes, provenance, and unique transformed IDs. Reject missing icons, conflicting pins, and usage references outside the inventory. Build a prototype offline that uses a bundled icon absent from all component and template usage records. | Planned |
 | PACK-55 protects pinned versions and refuses invalid dependencies. | Verify that the library lists saved draft and accepted dependents and blocks deletion. Test a missing Pack and the right ID/version with changed content. Verify the error, gate refusal, and no fallback. Upgrade deliberately, rerun the build and comparisons, and verify that earlier accepted pins stay unchanged. Repeat with a version that removes a used icon; verify that no replacement is chosen silently. | Planned |
 | PACK-55 bundles Azure Icons, Fluent Regular, and Fluent Filled in the finished Azure portal Pack. | Reconcile each accepted inventory and its named safety exclusions with the corresponding IconCloud source. Verify the finished Component Pack bundles every icon from all three pinned versions, including unreferenced icons. Record package size. Verify that exceeding a limit or missing any of the three exact accepted versions blocks the build rather than truncating or substituting an inventory. | Planned |
 | PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified use of Azure and Fluent icons and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
-| The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
+| The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify the breadcrumb, Editor and Browser tabs, and all Browse Pack sections. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
 | The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
 | Authors can compare pages and forms and distinguish pixel and structural differences. | Compare a list, an overlay, and a two-step form at desktop and narrow widths. Toggle regions and the pixel overlay. At narrow width, verify that the switch shows one preview at a time and preserves zoom and scroll. Use a case at exactly 1% and one below 1% with reordered fields. Verify that the text explains both outcomes. | Planned |
 | Coverage counts and actions reflect the completeness gate. | Open a fixture with a blocking gap, a remaining mismatch, and reviewed absence evidence. Confirm that recapture drafts a request in the current Pack Chat without starting capture. Return from Browser and verify the selected case and updated counts. | Planned |
@@ -2463,7 +2507,7 @@ late result after Stop, owner replacement, or window close.
 | Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Use the real-app scenarios below for native handoff and Azure access. | Planned |
 | The Azure portal is the first live target for the Component Pack agent (PACK-48–51). | Use an approved, controlled Azure portal session in the native Browser. The author signs in if required. Capture the shell and one blade with a command menu and populated and empty table states. Require every case in the declared matrix to pass at 100% and 125% UI scale, including a narrow supported width. Verify the design record and local controls in the Canvas. Reopen offline and reuse the same version with different fixtures. | Planned |
 | Pack actions stay in Chat and its Canvas. | Use the site approval card, a revision-bound component target, and an icon removal action. Preserve separate Pack and Project conversations. Reject forged and stale actions. | Planned |
-| References and browser have clear, separate workspace paths. | Add a URL before and after creation; open it in the shared browser pane under ADR 0020. Test canvas switches, native viewport visibility, keyboard focus, manual control, resize, close, stale ownership and recovery. No URL alone counts as capture evidence. | Planned |
+| Sources and evidence and Browser have distinct roles. | Add a URL before and after creation. In the Component Pack editor, open **Sources and evidence** from **Browse Pack**. Verify there is no peer References tab. Verify the URL and saved evidence, open the URL in Browser, and return to Editor. Verify the selected section, item, filters, and scroll. Test native viewport visibility, keyboard focus, manual control, resize, close, stale ownership, and recovery. No URL alone counts as capture evidence. | Planned |
 | The gallery and Pack Chat preserve privacy during iteration. | Exercise live controls, screenshot redaction, explicit Send, and a later Chat edit. Keep undisclosed captures local. | Planned |
 | Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no automatic switch to non-isolated preview, and preserved drafts. | Planned |
 | The workspace shows the reason for a failed build. | Stop a run, fail a save, and fail a new build after an earlier success. Show the stage and recovery action. | Planned |
@@ -2473,7 +2517,9 @@ late result after Stop, owner replacement, or window close.
 | PACK-38 keeps creation in one stoppable task. | Follow automatic authoring, build, preview, and save. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
 | PACK-39 puts a gallery beside Pack Chat. | Select components and 100%/125% profiles. Check fixture and reset behavior. Switch during preview and reject stale results after cleanup. Edit through Chat and show the result after build. Keep Pack messages separate and support keyboard use at 720 CSS pixels and 200% zoom. | Planned |
 | PACK-40 reopens saved Packs from one list. | Open a ready Pack from the list. Leave during build and reject late writes after the owner changes. Preserve saved work, prior library bytes, and unsent text. | Planned |
+| PACK-40 shows one leave decision across the Pack workspace. | Activate **Packs** from Editor, **Sources and evidence**, and Browser. With unsaved work, check Save, Discard, and Stay. With a saved active task, check that the decision names task stop, not unsaved changes. With a clean idle draft, check direct return after cleanup. Verify Stay keeps the current tab, section, and draft and restores focus. Check that failed save or cleanup keeps the workspace open and that the browser viewport does not cover the decision. | Planned |
 | PACK-41 retains capture privacy and correct source binding. | Add a URL, capture its current surface, and reopen it. Reject failed frames and stale or foreign owners. Disclose reviewed and redacted bytes before Send. | Planned |
+| PACK-42 opens the correct evidence gap. | Activate **Capture missing evidence** for a known surface, state, and profile. Verify **Sources and evidence** opens at that gap and offers the applicable action without granting capture or Send access. | Planned |
 | PACK-41 capture redaction works without a pointer. | By keyboard, add/edit/remove/clear rectangles on a scaled capture; verify masks, source-pixel bounds, rejected invalid rectangles, focus, and status announcements. Compare the saved masked pixels with pointer redaction. Mask changes invalidate content review. Discard, failed redaction, and stale capture binding save/send no original bytes. | Planned |
 | Website Pack inputs and Send-review images remain usable at narrow widths. | Measure enabled input border contrast against adjacent backgrounds at 3:1 or higher. At 720 CSS pixels and 200% zoom, show a wide evidence image in Send review and verify container fit, aspect ratio, no horizontal overflow, and visible keyboard focus. | Planned |
 | PACK-43 automatically saves and reopens an icon-only collection. | Build from original icons and reopen the exact saved version. Require at least one asset and zero components or source files. Package local icons without a model request, component build, or generated-code preview. | Planned |

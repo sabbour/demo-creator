@@ -36,6 +36,23 @@ export const packDesignValuesSchemaV1 = z.strictObject({
 const minimumExamples = 2;
 const maxComparisons = 128;
 const key = (...parts: string[]) => parts.join("\0");
+const stateLabels: Record<(typeof packCoverageStates)[number], string> = {
+  default: "default",
+  hover: "hover",
+  "focus-visible": "keyboard focus",
+  pressed: "pressed",
+  open: "open",
+  selected: "selected",
+  disabled: "disabled",
+  invalid: "error",
+  loading: "loading",
+  empty: "empty",
+};
+
+const displayId = (id: string) => id
+  .replaceAll("-", " ")
+  .replace(/\b\w/gu, (character) => character.toUpperCase());
+const stateLabel = (id: string) => stateLabels[id as keyof typeof stateLabels] ?? id;
 
 function readJson(content?: string): unknown {
   try { return content ? JSON.parse(content) : null; } catch { return null; }
@@ -73,7 +90,12 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const entry = plan?.pages[type];
       const captured = patterns.filter((pattern) => pattern.type === type);
       if (entry?.status === "not-present" && !captured.length && hasEvidence(entry.evidenceIds)) {
-        return { label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}` };
+        return { label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}`, gap: null };
+      }
+      let gap: string | null = null;
+      if (!entry) gap = `${label}: plan two examples or confirm that this page type is not used.`;
+      else if (entry.status === "not-present") {
+        gap = `${label}: review evidence that this page type is not used.`;
       }
       if (!entry) blockers.push(`${label}: plan two examples or record evidence that this type is not present.`);
       else if (entry.status === "not-present") {
@@ -88,9 +110,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const distinct = new Set(examples.flat()).size;
       const count = Math.min(examples.length, distinct, minimumExamples);
       if (entry?.status === "planned" && count < minimumExamples) {
+        gap = `${label}: add ${minimumExamples - count} more page ${minimumExamples - count === 1 ? "example" : "examples"}.`;
         blockers.push(`${label}: ${count} of ${minimumExamples} distinct reviewed examples.`);
       }
-      return { label, count, target: minimumExamples, note: null };
+      return { label, count, target: minimumExamples, note: null, gap };
     });
   if (!pages.some((page) => page.count > 0)) blockers.push("Capture at least one page type.");
   if (patterns.some((pattern) => pattern.type === "dialog-side-panel")) {
@@ -102,20 +125,33 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const label = packDesignCategories[id];
       const count = (values?.[id] ?? []).filter((value) =>
         value.evidenceId !== null && selected.has(value.evidenceId) && reviewed.has(value.evidenceId)).length;
+      const gap = count ? null : `${label}: add a design value and review its evidence.`;
       if (!count) blockers.push(`${label}: add a measured value linked to reviewed evidence.`);
-      return { label, count };
+      return { label, count, gap };
     });
 
   const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
   const matrix = new Map((plan?.components ?? []).map((item) => [item.componentId, item.states]));
   const componentIds = new Set([...components.keys(), ...matrix.keys()]);
+  const componentStates: Array<{
+    componentId: string;
+    label: string;
+    count: number;
+    total: number;
+    gap: string | null;
+  }> = [];
   let stateCount = 0;
   if (!components.size) blockers.push("Save a candidate with at least one reusable component.");
   for (const id of componentIds) {
     const component = components.get(id);
     const states = matrix.get(id);
+    const label = component?.name ?? displayId(id);
     if (!states || !component) {
+      const gap = `${label}: ${states ? "save the planned component" : "add a plan for its states"}.`;
       blockers.push(`${id}: ${states ? "save the planned component" : "add a state matrix"}.`);
+      componentStates.push({
+        componentId: id, label, count: 0, total: packCoverageStates.length, gap,
+      });
       continue;
     }
     const missing: string[] = [];
@@ -131,11 +167,21 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           (state.evidenceIds.length > 0 && !hasEvidence(state.evidenceIds))) {
         missing.push(name);
       } else if (state.status === "blocked") {
-        residualGaps.push(`${id} / ${name}: ${state.reason}`);
+        residualGaps.push(`${label}: ${state.reason}`);
       }
     }
     stateCount += packCoverageStates.length - missing.length;
+    const gap = missing.length
+      ? `${label}: review ${missing.map(stateLabel).join(", ")}.`
+      : null;
     if (missing.length) blockers.push(`${id}: resolve these state matrix entries: ${missing.join(", ")}.`);
+    componentStates.push({
+      componentId: id,
+      label,
+      count: packCoverageStates.length - missing.length,
+      total: packCoverageStates.length,
+      gap,
+    });
   }
 
   const componentResults = new Map((snapshot.fidelity ?? []).map((result) =>
@@ -154,15 +200,16 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     for (const { profileId } of profiles) {
       const usedEvidence = new Set<string>();
       for (const { stateId } of component.supportedStates) {
-        const label = `${id} / ${profileId} / ${stateId}`;
         const result = componentResults.get(key(id, profileId, stateId));
         if (!result || !component.evidenceIds.includes(result.evidenceId) ||
             !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId)) {
-          fidelityMissing.push(`Component ${label}: compare a separate reviewed screenshot for this state.`);
+          fidelityMissing.push(`${component.name}: add a current comparison for the ${stateLabel(stateId)} state.`);
         } else {
           componentCount++;
           usedEvidence.add(result.evidenceId);
-          if (result.status !== "matched") residualGaps.push(`Component ${label}: ${result.reason ?? result.status}.`);
+          if (result.status !== "matched") {
+            residualGaps.push(`${component.name}: ${result.reason ?? `the ${stateLabel(stateId)} state differs`}`);
+          }
         }
       }
     }
@@ -176,21 +223,20 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const replayState = root?.stateId ??
         (defaultState?.status === "capture" ? defaultState.stateId : undefined);
       if (!root || !components.get(root.componentId)?.supportedStates.some((state) => state.stateId === replayState)) {
-        blockers.push(`${pattern.patternId} / ${layout.profileId} / ${layout.stateId}: link a replay component and state.`);
+        blockers.push(`${pattern.name}: choose the component and state to rebuild.`);
       }
       if (!pattern.evidence.some((item) =>
         item.profileId === layout.profileId && item.stateId === layout.stateId)) {
-        blockers.push(`${pattern.patternId} / ${layout.profileId} / ${layout.stateId}: link a reviewed screenshot.`);
+        blockers.push(`${pattern.name}: add a reviewed screenshot for this state.`);
       }
     }
     for (const item of examples.values()) {
-      const label = `${pattern.patternId} / ${item.profileId} / ${item.stateId} / ${item.evidenceId}`;
       const result = patternResults.get(key(pattern.patternId, item.profileId, item.stateId, item.evidenceId));
       if (!result || !screenshot(item.evidenceId, item.profileId, item.stateId)) {
-        fidelityMissing.push(`Pattern ${label}: compare the reviewed screenshot.`);
+        fidelityMissing.push(`${pattern.name}: add a current comparison for this page state.`);
       } else {
         patternCount++;
-        if (result.status !== "matched") residualGaps.push(`Pattern ${label}: ${result.reason ?? result.status}.`);
+        if (result.status !== "matched") residualGaps.push(`${pattern.name}: ${result.reason ?? "the page differs from the reviewed screenshot"}`);
       }
     }
   }
@@ -198,7 +244,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
   return {
-    pages, design, blockers, fidelityMissing, residualGaps,
+    pages, design, componentStates, blockers, fidelityMissing, residualGaps,
     states: { count: stateCount, total: componentIds.size * packCoverageStates.length },
     components: { count: componentCount, total: componentTotal },
     patterns: { count: patternCount, total: patternTotal },

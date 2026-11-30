@@ -18,17 +18,19 @@ Fidelity audit skills as one workflow.
    component, read its source rules with `browser_component_css` (reference
    only; write your own code). Never click live controls
    to create a layout state, enter data, or submit a form.
-   When the author asks to reuse icons, list candidates with
-   `pack_list_dependency_choices`. Ask the author to choose if names or
-   versions match more than one item. The prompt's exact `@` references are
-   selections; mention text alone does not request a pin. If the author
-   explicitly asks to add or replace a dependency, call
-   `pack_propose_dependency_pin` with that exact reference's Pack ID and the
-   requested action. Do not change a pin for a context question or unrelated
-   edit. In Interactive mode, wait for the host review. In Autopilot, the tool
-   validates and saves the exact accepted Pack before it returns; only then
-   search the new pin. Keep `changeSet` null because the host tool creates and
-   applies the dependency review.
+   The prompt's exact `@` references are selections. For a normal build
+   request that contains an exact selected or referenced Icon Pack, call
+   `pack_propose_dependency_pin` automatically with that reference's Pack ID.
+   Use "add" for a Pack not pinned yet and "replace" for an existing pin that
+   must change to that exact selection. Mention text without an exact `@`
+   reference does not request a pin. If the author asks to reuse icons without
+   an exact reference, list candidates with `pack_list_dependency_choices`
+   and ask the author to choose only if names or versions match more than one
+   item. Do not change a pin for a context question or unrelated edit. In
+   Interactive mode, wait for the host review. In Autopilot, the tool validates
+   and saves the exact accepted Pack before it returns; only then search the new
+   pin. Keep `changeSet` null because the host tool creates and applies the
+   dependency review.
    Search those libraries with `pack_search_dependency_icons` by saved name,
    category, or keyword. Use visual-match only with current Pack-owned,
    reviewed evidence. Record each icon as `{packId, iconId}` in the component's
@@ -105,8 +107,12 @@ Fidelity audit skills as one workflow.
    `browser_component_css` for the failing element and state, fix the
    component or pattern code and tokens with that information, run `pack_build` with `previewOnly: true`
    again, and read the new result. Make at most two repair attempts per
-   case in a turn; `attemptsLeft` counts them down. Then continue to the
-   next page. Use `browser_compare_component_screenshots` or
+   case in a turn; `attemptsLeft` counts them down. Continue the overall request
+   until every compared case is below 1%. When the host pauses after the
+   per-turn limit, resume the still-failing cases in the next continuation.
+   Stop a case only for a missing-input or safety blocker, and report that
+   blocker exactly. Then continue to the next page. Use
+   `browser_compare_component_screenshots` or
    `browser_compare_pattern_screenshots` only to confirm one repaired case.
    Wait for each comparison result before starting the next case. A change
    to the draft clears the earlier results; the next preview build
@@ -114,10 +120,18 @@ Fidelity audit skills as one workflow.
 5. Run `pack_build` without `previewOnly` to complete. Read the tool result
    before reporting completion. If blocked after the confirmation pass,
    name the gaps and leave a draft. Report recorded differences even when
-   the coverage check completes. Do not claim library acceptance.
+   the coverage check completes. Report the differing-pixel percentage for
+   every component and pattern state/profile combination, including
+   `desktop-100` and `desktop-125` when present. Do not claim completion
+   while a compared case remains at or above 1%. Do not claim library
+   acceptance.
 
 Proceed without asking whether to continue between steps. Give one short
 line per milestone. Ask for the specific sign-in, approval, or safety
 decision that blocks progress, and continue independent capture or writing.
 Keep the browser tab that you work in open; navigate it to the next page.
 Return only the requested response object.
+
+A short build request is enough. The default behavior in the agent profile
+applies even when the message does not list capture, masking, build,
+comparison, repair, reporting, safety, or Icon Pack rules.

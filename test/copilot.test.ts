@@ -2848,7 +2848,7 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const copilot = new CopilotService(directory.path, () => fake);
-  const request = JSON.stringify({ message: "Review this Pack." });
+  const request = JSON.stringify({ message: "@Azure Icons build the Azure portal Pack" });
   const response = { message: "The Pack has a clear opening.", changeSet: null };
   fake.chatResponse = response;
   try {
@@ -2875,6 +2875,22 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
       "pack-component-extract",
       "pack-component-fidelity-audit",
     ]);
+    assert.match(
+      fake.sessionConfig?.customAgents?.[0]?.prompt ?? "",
+      /A short request.*without requiring the author|Default build contract|Capture every required viewport/u,
+    );
+    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /desktop-100.*desktop-125/u);
+    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /automatic\s+masking/u);
+    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /below 1%/u);
+    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /state and profile result as a percentage/u);
+    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /selected or referenced Icon Pack/u);
+    assert.match(
+      fake.sessionConfig?.customAgents?.[0]?.prompt ?? "",
+      /Never publish, declare rights, accept terms, grant permissions, or navigate/u,
+    );
+    assert.match(expectedPackChat.taskInstructions, /short build request is enough/iu);
+    assert.match(expectedPackChat.taskInstructions, /exact selected or referenced Icon Pack/iu);
+    assert.match(expectedPackChat.taskInstructions, /differing-pixel percentage/iu);
   } finally {
     await copilot.stop();
     await directory.cleanup();

@@ -7,7 +7,8 @@ import {
   type PackPatternsV1,
 } from "../../shared/packs.js";
 
-export type ComponentPackEditorView = "overview" | "design" | "components" | "patterns" | "dependencies" | "coverage";
+export type ComponentPackEditorView =
+  "overview" | "design" | "components" | "patterns" | "dependencies" | "coverage" | "sources";
 export type ComponentPackPreviewSide = "original" | "rebuild";
 
 export interface ComponentPackEditorState {
@@ -53,6 +54,61 @@ export interface ComponentPackEditorModel {
   evidenceById: Map<string, PackWorkspaceSnapshotV1["selectedEvidence"][number]>;
   sampleValue: boolean;
   dependencies: PackDependencyPinV1[];
+}
+
+export interface ComponentPackCoverageGroup {
+  title: string;
+  summary: string;
+  missing: string[];
+  complete: string[];
+  prompt: string;
+}
+
+export function componentPackCoverageGroups(
+  coverage: ReturnType<typeof componentPackCoverage>,
+): ComponentPackCoverageGroup[] {
+  const pagesComplete = coverage.pages.filter((item) => item.count >= item.target);
+  const designComplete = coverage.design.filter((item) => item.count > 0);
+  const statesComplete = coverage.componentStates.filter((item) => item.count >= item.total);
+  const groupedPrefixes = [
+    ...coverage.pages.map((item) => `${item.label}:`),
+    ...coverage.design.map((item) => `${item.label}:`),
+    ...coverage.componentStates.flatMap((item) => [`${item.label}:`, `${item.componentId}:`]),
+  ];
+  const otherChecks = [
+    ...coverage.blockers.filter((gap) => !groupedPrefixes.some((prefix) => gap.startsWith(prefix))),
+    ...coverage.fidelityMissing,
+  ];
+  return [
+    {
+      title: "Page types",
+      summary: `${pagesComplete.length} of ${coverage.pages.length} page types have enough examples`,
+      missing: coverage.pages.flatMap((item) => item.gap ? [item.gap] : []),
+      complete: pagesComplete.map((item) => `${item.label}: complete`),
+      prompt: "Recapture the missing page-type examples in Coverage. Ask me which page to use before capturing.",
+    },
+    {
+      title: "Design values",
+      summary: `${designComplete.length} of ${coverage.design.length} design value groups are complete`,
+      missing: coverage.design.flatMap((item) => item.gap ? [item.gap] : []),
+      complete: designComplete.map((item) => item.label),
+      prompt: "Capture the missing design values and link each value to reviewed evidence.",
+    },
+    {
+      title: "Component states",
+      summary: `${statesComplete.length} of ${coverage.componentStates.length} components have all required states`,
+      missing: coverage.componentStates.flatMap((item) => item.gap ? [item.gap] : []),
+      complete: statesComplete.map((item) => `${item.label}: all states complete`),
+      prompt: "Review or capture the missing component states in Coverage. Use the component display names.",
+    },
+    {
+      title: "Comparison checks",
+      summary: `${otherChecks.length ? `${otherChecks.length} checks need attention` : "All comparison checks are complete"}`,
+      missing: otherChecks,
+      complete: otherChecks.length ? [] : ["All saved cases have a current comparison."],
+      prompt: "Review the missing comparison checks in Coverage and recapture only the required evidence.",
+    },
+  ];
 }
 
 const componentStateLabels: Record<string, string> = {

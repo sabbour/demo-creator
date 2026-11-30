@@ -2785,9 +2785,11 @@ test("candidate Canvas preserves conflicting Chat and local source edits", async
 test("closing an untouched workspace asks for a Save, Discard, or Stay decision", async () => {
   const mounted = createMounted({ getPackWorkspace: async () => makeSnapshot("workspace-close", 2, null) });
   await flushPromises();
-  findButton(mounted.root, "Back to Packs").click();
+  const decision = mounted.dispose.openList();
   assert.match(mounted.root.textContent, /Save changes before leaving\?/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
+  findButton(mounted.root, "Stay").click();
+  assert.equal(await decision, false);
   mounted.dispose();
 });
 
@@ -2830,11 +2832,16 @@ test("choosing Stay for a running Pack task does not stop the task", async (t) =
   });
   t.after(mounted.dispose);
   await flushPromises();
-
-  findButton(mounted.root, "Back to Packs").click();
-  assert.match(mounted.root.textContent, /Save changes before leaving\?/u);
-  findButton(mounted.root, "Stay").click();
+  mounted.emit({ ...initial, creationTask: task }, true);
   await flushPromises();
+
+  const decision = mounted.dispose.openList();
+  assert.match(mounted.root.textContent, /Leave while this Pack task is active\?/u);
+  const closeHeadings = mounted.root.querySelectorAll("#pack-close-confirm-title");
+  assert.equal(closeHeadings.length, 1);
+  assert.doesNotMatch(closeHeadings[0]!.textContent, /Save changes before leaving/u);
+  findButton(mounted.root, "Stay").click();
+  assert.equal(await decision, false);
 
   assert.equal(stopCalls, 0);
   assert.match(mounted.root.textContent, /Creating the candidate/u);
@@ -2846,8 +2853,7 @@ test("a saved icon workspace leaves without a close prompt", async (t) => {
   t.after(mounted.dispose);
   await flushPromises();
 
-  findButton(mounted.root, "Back to Packs").click();
-  await flushPromises();
+  assert.equal(await mounted.dispose.openList(), true);
 
   assert.doesNotMatch(mounted.root.textContent, /Icon Collection/);
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack draft\?/);
@@ -2884,7 +2890,7 @@ test("closing an icon Pack draft does not show a closed-draft banner", async () 
   });
   await flushPromises();
 
-  findButton(mounted.root, "Back to Packs").click();
+  void mounted.dispose.openList();
   await flushPromises();
 
   assert.doesNotMatch(mounted.root.textContent, /Saved icon Pack draft closed/u);
@@ -2908,8 +2914,8 @@ test("workspace changes reach the reference view and close waits for browser cle
   assert.equal(changes.at(-1)?.revision, 2);
   mounted.emit(makeSnapshot("workspace-close", 3, null));
   assert.equal(changes.at(-1)?.revision, 3);
-  findButton(mounted.root, "Back to Packs").click();
-  findButton(mounted.root, "Discard changes").click();
+  void mounted.dispose.openList();
+  findButton(mounted.root, "Discard changes and leave").click();
   await flushPromises();
   assert.equal(closes, 0);
   release();
@@ -2927,8 +2933,8 @@ test("failed browser cleanup keeps the workspace open", async () => {
     closePackWorkspace: async () => { closes++; return true; },
   });
   await flushPromises();
-  findButton(mounted.root, "Back to Packs").click();
-  findButton(mounted.root, "Discard changes").click();
+  void mounted.dispose.openList();
+  findButton(mounted.root, "Discard changes and leave").click();
   await flushPromises();
   assert.equal(closes, 0);
   assert.match(mounted.root.textContent, /Browser cleanup is still pending/);
@@ -2943,8 +2949,8 @@ test("closing the Pack editor rejects a replaced workspace owner", async () => {
     closePackWorkspace: async () => { closes++; return true; },
   });
   await flushPromises();
-  findButton(mounted.root, "Back to Packs").click();
-  findButton(mounted.root, "Discard changes").click();
+  void mounted.dispose.openList();
+  findButton(mounted.root, "Discard changes and leave").click();
   await flushPromises();
   assert.equal(closes, 0);
   assert.match(mounted.root.textContent, /The Pack workspace owner changed/);
@@ -3017,7 +3023,7 @@ test("saved drafts open by name and keep a newer workspace event", async () => {
 
   assert.match(mounted.root.textContent, /Candidate draft saved\./);
   assert.doesNotMatch(mounted.root.textContent, /workspace-loaded/);
-  findButton(mounted.root, "Back to Packs").click();
+  void mounted.dispose.openList();
   assert.match(mounted.root.textContent, /This revision is saved/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
@@ -3074,7 +3080,7 @@ test("a create event before its result allows the authoritative same-workspace r
 
   assert.match(mounted.root.textContent, /Product New/);
   assert.doesNotMatch(mounted.root.textContent, /workspace-create-race|product-new|surface-1/);
-  findButton(mounted.root, "Back to Packs").click();
+  void mounted.dispose.openList();
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });

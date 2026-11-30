@@ -103,6 +103,17 @@ function packReferencePinIntent(
     ? "replace"
     : "add";
 }
+
+function isShortPackBuildReference(
+  message: string,
+  reference: PackChatPackReferenceV1,
+): boolean {
+  const clause = message.slice(0, reference.start);
+  const tail = message.slice(reference.end);
+  return !/[?]/u.test(message) &&
+    !/\b(add|pin|include|replace|upgrade|switch|change|update|use|reuse)\b/iu.test(clause) &&
+    /\b(build|create|continue|rebuild)\b/iu.test(tail);
+}
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
@@ -2942,7 +2953,7 @@ export class PackCreatorWorkspaceService {
             throw new Error("Choose the exact accepted icon Pack with @ before proposing a pin.");
           }
           const intent = packReferencePinIntent(active.review.message, reference);
-          if (intent !== action) {
+          if (intent !== action && !isShortPackBuildReference(active.review.message, reference)) {
             throw new Error(
               "The message only references the Pack. Ask explicitly to add or replace that exact pin.",
             );
@@ -5037,7 +5048,9 @@ export class PackCreatorWorkspaceService {
           other.start < reference.end && other.end > reference.start)) {
         throw new Error("Pack mentions overlap. Choose each accepted Pack version again.");
       }
-      if (message.slice(reference.start, reference.end) !== `@${reference.label}`) {
+      const chipOnly = reference.start === reference.end;
+      if (reference.start > message.length ||
+          (!chipOnly && message.slice(reference.start, reference.end) !== `@${reference.label}`)) {
         throw new Error(`The ${reference.name} version ${reference.version} mention changed. Select it again.`);
       }
       const previous = byPack.get(reference.packId);
@@ -5065,9 +5078,13 @@ export class PackCreatorWorkspaceService {
       const duplicateNameVersion = choices.filter((choice) =>
         choice.name === reference.name && choice.version === reference.version).length > 1;
       const expectedLabel = duplicateNameVersion
+        ? `${reference.name} ${reference.version} (${reference.packId})`
+        : `${reference.name} ${reference.version}`;
+      const legacyLabel = duplicateNameVersion
         ? `${reference.name} @ ${reference.version} (${reference.packId})`
         : `${reference.name} @ ${reference.version}`;
-      if (reference.label !== expectedLabel) {
+      if (reference.label !== expectedLabel &&
+          !(reference.end > reference.start && reference.label === legacyLabel)) {
         throw new Error(`The ${reference.name} version ${reference.version} mention is ambiguous. Choose it again.`);
       }
       const loaded = await this.options.library!.loadIconCollection(
@@ -7422,7 +7439,8 @@ export class PackCreatorWorkspaceService {
             ]);
             const dependencyReferences = active.packReferences.filter((reference) =>
               changedDependencyIds.has(reference.packId) &&
-              packReferencePinIntent(review.message, reference) !== null);
+              (packReferencePinIntent(review.message, reference) !== null ||
+               isShortPackBuildReference(review.message, reference)));
             if ([...changedDependencyIds].some((packId) =>
               !dependencyReferences.some((reference) => reference.packId === packId))) {
               throw new Error(
@@ -7917,7 +7935,7 @@ export class PackCreatorWorkspaceService {
     const workspace = this.requireWorkspace(window);
     const receipt = workspace.service.currentSnapshot().selectedEvidence
       .find((item) => item.evidenceId === evidenceId);
-    if (!receipt || receipt.representation !== "screenshot") {
+    if (!receipt) {
       throw new Error("The reviewed Pack capture is not available.");
     }
     const content = await workspace.evidenceStore.read(receipt);

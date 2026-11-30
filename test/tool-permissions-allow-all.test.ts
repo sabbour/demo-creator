@@ -14,7 +14,11 @@ import { registerBrowserAgentIpc } from "../src/main/browser-agent-ipc.js";
 import { PackDownloadSourceService } from "../src/main/pack-download-sources.js";
 import { appSettingsChannels } from "../src/shared/app-settings.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
-import { ComposerSettings } from "../src/renderer/composer-settings.js";
+import {
+  ComposerSettings,
+  ComposerModeMenuList,
+  ComposerToolPermissionItems,
+} from "../src/renderer/composer-settings.js";
 import {
   getPackSlashCommandSuggestions,
   parsePackSlashCommand,
@@ -401,6 +405,68 @@ test("Slash commands and ComposerSettings synchronize mode, Allow all, and allow
   assert.doesNotMatch(html, /Approve all/u);
   assert.doesNotMatch(html, /id="chat-mode-trigger"[^>]*disabled=""/u);
   assert.match(html, /id="chat-model-trigger"[^>]*disabled=""/u);
+  const permissions = renderToStaticMarkup(
+    React.createElement(ComposerToolPermissionItems, {
+      state: { disabled: false },
+      toolPermissions: {
+        allSitesEnabled: false,
+        allSitesBusy: false,
+        allSitesError: null,
+        onAllSitesChange: () => {},
+      },
+    }),
+  );
+  assert.match(permissions, /id="pack-browser-access-per-site"/u);
+  assert.match(permissions, /id="pack-browser-access-all-sites"/u);
+  assert.match(permissions, /Ask before running \(default\)/u);
+  assert.match(permissions, /Allow all/u);
+});
+
+test("mode menu keeps permission radio choices inside one keyboard list", () => {
+  const changes: boolean[] = [];
+  const toolPermissions = {
+        allSitesEnabled: false,
+        allSitesBusy: false,
+        allSitesError: null,
+        onAllSitesChange: (enabled: boolean) => { changes.push(enabled); },
+      };
+  const list = ComposerModeMenuList({
+    state: { disabled: false },
+    packControls: { mode: "interactive", onMode: () => {} },
+    toolPermissions,
+  }) as React.ReactElement<{
+    checkedValues: Record<string, string[]>;
+    children: React.ReactNode[];
+  }>;
+  const menu = renderToStaticMarkup(list);
+  assert.deepEqual(list.props.checkedValues.packBrowserAccess, ["ask-per-site"]);
+  assert.match(menu, /role="menu"/u);
+  assert.match(menu, /aria-label="Mode and tool permissions"/u);
+  assert.match(menu, /id="chat-mode-interactive"/u);
+  assert.match(menu, /id="pack-browser-access-per-site"/u);
+  assert.match(menu, /id="pack-browser-access-all-sites"/u);
+  assert.equal((menu.match(/role="menuitemradio"/gu) ?? []).length, 5);
+
+  const permissionElement = list.props.children.at(-1) as React.ReactElement;
+  assert.equal(permissionElement.type, ComposerToolPermissionItems);
+  const items = ComposerToolPermissionItems({
+    state: { disabled: false },
+    toolPermissions,
+  }) as React.ReactElement<{ children: React.ReactElement[] }>;
+  const radios = items.props.children
+    .flatMap((item) => Array.isArray(item) ? item : [item])
+    .filter((item) => item?.props?.id === "pack-browser-access-per-site" ||
+      item?.props?.id === "pack-browser-access-all-sites");
+  (radios[0] as React.ReactElement<{ onClick(): void }>).props.onClick();
+  (radios[1] as React.ReactElement<{ onClick(): void }>).props.onClick();
+  assert.deepEqual(changes, [false, true]);
+
+  const enabled = ComposerModeMenuList({
+    state: { disabled: false },
+    packControls: { mode: "interactive", onMode: () => {} },
+    toolPermissions: { ...toolPermissions, allSitesEnabled: true },
+  }) as React.ReactElement<{ checkedValues: Record<string, string[]> }>;
+  assert.deepEqual(enabled.props.checkedValues.packBrowserAccess, ["approve-all"]);
 });
 
 test("Regression (1 & 2): sync read validates full document and concurrent enable+failed-disable stays off", async () => {

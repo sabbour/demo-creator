@@ -645,10 +645,10 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
   };
   const insert = loadFunction(source, "insertChatMention", context);
   insert(options[0]!.value);
-  assert.equal(input.value, "Use @Shared Icons @ 1.0.0 (pack-one) ");
+  assert.equal(input.value, "Use ");
   assert.deepEqual(JSON.parse(JSON.stringify(mentions))[0], {
     kind: "pack", packId: "pack-one", version: "1.0.0", contentHash: hash,
-    packName: "Shared Icons", label: "Shared Icons @ 1.0.0 (pack-one)", start: 4, end: 36,
+    packName: "Shared Icons", label: "Shared Icons 1.0.0 (pack-one)", start: 4, end: 4,
   });
   const serialize = loadFunction(source, "currentPackReferences", {
     chatMessageInput: { value: input.value },
@@ -659,9 +659,9 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
     version: "1.0.0",
     contentHash: hash,
     name: "Shared Icons",
-    label: "Shared Icons @ 1.0.0 (pack-one)",
+    label: "Shared Icons 1.0.0 (pack-one)",
     start: 4,
-    end: 36,
+    end: 4,
   }]);
 });
 
@@ -1006,13 +1006,13 @@ test("choosing a mention replaces the typed token with a removable stable-ID tag
   const insert = loadFunction(source, "insertChatMention", context);
   insert("edition:edition-1");
 
-  assert.equal(input.value, "Add @Launch ");
+  assert.equal(input.value, "Add ");
   assert.equal(chatMentions.length, 1);
   assert.deepEqual(
     JSON.parse(JSON.stringify(chatMentions[0])),
-    { kind: "edition", editionId: "edition-1", label: "Launch", start: 4, end: 11 }
+    { kind: "edition", editionId: "edition-1", label: "Launch", start: 4, end: 4 }
   );
-  assert.match(source, /Remove @\$\{mention\.label\} \$\{mention\.kind\} mention/);
+  assert.match(source, /Remove @\$\{mention\.label\}/);
   assert.match(source, /inputType === "insertText"[\s\S]*?inputEvent\.data === "@"/);
 });
 
@@ -1060,7 +1060,7 @@ test("choosing a Pack browser mention keeps its tab stamp and serializes the sha
   const insert = loadFunction(source, "insertChatMention", context);
   insert("browser:browser-tab");
 
-  assert.equal(input.value, "Create @Shared browser tab ");
+  assert.equal(input.value, "Create ");
   assert.deepEqual(JSON.parse(JSON.stringify(mentions)), [{
     kind: "browser",
     browserId: "browser-tab",
@@ -1070,7 +1070,7 @@ test("choosing a Pack browser mention keeps its tab stamp and serializes the sha
     address: "https://example.test/icons",
     label: "Shared browser tab",
     start: 7,
-    end: 26,
+    end: 7,
   }]);
   const serialize = loadFunction(source, "packMessageBrowserContext", context);
   assert.equal(serialize(), "\n\nShared browser tab: https://example.test/icons");
@@ -1150,6 +1150,9 @@ test("mention picker and response feedback keep bounded, truthful states", async
   assert.match(picker, /filterChatMentionOptions/);
   assert.match(picker, /aria-activedescendant/);
   assert.match(css, /\.chat-mention-listbox\s*\{[^}]*max-height:[^;]+;[^}]*overflow-y:\s*auto/s);
+  assert.match(css, /\.chat-mention-chip\s*\{[^}]*min-height:[^;]+/s);
+  assert.match(css, /\.chat-mention-label\s*\{[^}]*white-space:\s*nowrap/s);
+  assert.match(css, /\.chat-mention-remove\s*\{[^}]*width:\s*20px/s);
   assert.doesNotMatch(css, /\.chat-mention-picker\s+\[role="combobox"\]/);
 
   const pending = loadFunction(source, "chatPendingLabel", {

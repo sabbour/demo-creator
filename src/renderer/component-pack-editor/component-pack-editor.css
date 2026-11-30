@@ -38,6 +38,32 @@
   gap: var(--size40);
 }
 
+.component-pack-section {
+  margin-top: var(--size200);
+  padding-top: var(--size160);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-evidence-card {
+  margin-top: var(--size120);
+  padding: var(--size160);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-evidence-image {
+  max-width: 560px;
+  margin-top: var(--size100);
+}
+
+.component-pack-evidence-image img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--colorNeutralStroke2);
+}
+
 .component-pack-inventory {
   margin-top: var(--size160);
   padding-top: var(--size120);
@@ -606,14 +632,60 @@
   font-size: var(--fontSizeCaption);
 }
 
+.component-pack-coverage-group {
+  margin-top: var(--size160);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  overflow: hidden;
+}
+
+.component-pack-coverage-group-heading {
+  display: flex;
+  min-height: 56px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size120);
+  padding: var(--size80);
+  background: var(--colorNeutralBackground2);
+}
+
+.component-pack-coverage-group-heading h3,
+.component-pack-coverage-group-heading p {
+  margin: 0;
+}
+
+.component-pack-coverage-group-heading .component-pack-link {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .component-pack-coverage-gap {
   display: flex;
   min-height: 40px;
   align-items: center;
-  justify-content: space-between;
   gap: var(--size120);
   padding: var(--size60) var(--size80);
   border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-coverage-gap.missing {
+  color: var(--colorStatusWarningForeground1);
+  background: var(--colorStatusWarningBackground1);
+}
+
+.component-pack-coverage-complete {
+  border-top: 1px solid var(--colorNeutralStroke2);
+  padding: var(--size80);
+}
+
+.component-pack-coverage-complete summary {
+  color: var(--colorNeutralForeground2);
+  cursor: pointer;
+}
+
+.component-pack-coverage-complete ul {
+  margin: var(--size80) 0 0;
+  padding-left: var(--size200);
 }
 
 .component-pack-coverage-table {
@@ -643,6 +715,11 @@
 }
 
 @media (max-width: 1040px) {
+  .component-pack-coverage-group-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
   .component-pack-layout {
     grid-template-columns: 1fr;
   }

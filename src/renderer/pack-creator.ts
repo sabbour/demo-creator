@@ -125,6 +125,7 @@ export interface PackCreatorOptions {
   getPackReferences?(): Array<{ referenceId: string; url: string }>;
   getPackBrowserId?(): string | null;
   onOpenPackReferences?(): void;
+  setWorkspaceNotice?(content: HTMLElement | null): void;
   openReference?(referenceId: string): Promise<void>;
   addPackToDemo(
     projectId: string,
@@ -370,6 +371,7 @@ function disclosureEvidenceCanBeReviewed(item: PackSendDisclosureV1["evidence"][
 export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
   openIntake(): void;
+  openList(): Promise<boolean>;
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
 };
@@ -1745,8 +1747,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return exitDecision;
     }
     if (exitDecision) return exitDecision;
-    // On app exit, a saved component draft has nothing to lose, so the app closes without asking.
-    if (appExit && current && candidateSaved === "saved" &&
+    const taskActive = current?.creationTask?.status === "running" ||
+      current?.creationTask?.status === "paused";
+    if (current && candidateSaved === "saved" && !taskActive &&
+        !hasUnsavedWorkspaceChanges() &&
         !hasUnsavedPackChatCanvasDrafts(current.workspaceId)) {
       return true;
     }
@@ -3293,8 +3297,44 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     };
   }
 
+  function renderSharedWorkspaceNotice(): HTMLElement | null {
+    const host = node("div", undefined, "pack-workspace-notice-content");
+    if (busy) {
+      const busyStatus = node("p", busy, "pack-notice");
+      busyStatus.setAttribute("role", "status");
+      busyStatus.setAttribute("aria-live", "polite");
+      host.append(busyStatus);
+    }
+    if (notice) {
+      const message = node("p", notice, `pack-notice${noticeIsError ? " pack-notice-error" : ""}`);
+      message.setAttribute("role", noticeIsError ? "alert" : "status");
+      message.setAttribute("aria-live", noticeIsError ? "assertive" : "polite");
+      host.append(message);
+      if (noticeIsError && current) {
+        host.append(actionButton("Reload workspace state", () => { void refreshCurrent(); }, {
+          disabled: Boolean(busy),
+          focusKey: "refresh-workspace",
+        }));
+      }
+    }
+    if ((current || iconSnapshot) && options.getPackIntakeState?.() && options.onCreatePackIntake) {
+      host.append(node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"));
+      host.append(actionButton("Retry saving Pack Chat", () => {
+        void retryPackIntakeMigration();
+      }, {
+        disabled: Boolean(busy),
+        focusKey: "retry-pack-intake-migration",
+      }));
+    }
+    if (closeConfirmation) renderCloseConfirmation(host);
+    const content = host.children.length ? host : null;
+    options.setWorkspaceNotice?.(content);
+    return content;
+  }
+
   function render(): void {
     if (!mounted) return;
+    const sharedNotice = renderSharedWorkspaceNotice();
     const activeIntake = options.getPackIntakeState?.() ?? null;
     if (activeIntake && !current && !iconSnapshot) {
       selectedKind = activeIntake.kind;
@@ -3303,7 +3343,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const focus = focusState();
     if (iconSnapshot) {
       renderIconWorkspace(root);
-      if (closeConfirmation) renderCloseConfirmation(root);
+      if (sharedNotice && !options.setWorkspaceNotice) {
+        root.insertBefore(sharedNotice, root.firstChild);
+      }
       if (!busy && pendingPackagedPreview) {
         const pending = pendingPackagedPreview;
         if (pending.workspaceId === iconSnapshot.workspaceId &&
@@ -3381,45 +3423,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         disabled: Boolean(busy),
         focusKey: "cancel-create",
       }));
-    } else if (current || iconSnapshot) {
-      headerActions.append(actionButton("Back to Packs", () => {
-        if (iconSnapshot) void closeIconWorkspace();
-        else void closeWorkspace();
-      }, {
-        disabled: Boolean(busy),
-        focusKey: "close-workspace",
-      }));
     }
     pageHeader.append(headerActions);
     root.append(pageHeader);
-
-    if (busy) {
-      const busyStatus = node("p", busy, "pack-notice");
-      busyStatus.setAttribute("role", "status");
-      busyStatus.setAttribute("aria-live", "polite");
-      root.append(busyStatus);
-    }
-    if (notice) {
-      const message = node("p", notice, `pack-notice${noticeIsError ? " pack-notice-error" : ""}`);
-      message.setAttribute("role", noticeIsError ? "alert" : "status");
-      message.setAttribute("aria-live", noticeIsError ? "assertive" : "polite");
-      root.append(message);
-      if (noticeIsError && current) {
-        root.append(actionButton("Reload workspace state", () => { void refreshCurrent(); }, {
-          disabled: Boolean(busy),
-          focusKey: "refresh-workspace",
-        }));
-      }
-    }
-    if ((current || iconSnapshot) && options.getPackIntakeState?.() && options.onCreatePackIntake) {
-      root.append(node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"));
-      root.append(actionButton("Retry saving Pack Chat", () => {
-        void retryPackIntakeMigration();
-      }, {
-        disabled: Boolean(busy),
-        focusKey: "retry-pack-intake-migration",
-      }));
-    }
+    if (sharedNotice && !options.setWorkspaceNotice) root.append(sharedNotice);
 
     if (loading && !current && !iconSnapshot) {
       const loadingStatus = node("p", "Checking for an open Pack workspace…");
@@ -3430,8 +3437,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } else {
       renderStart(root);
     }
-    if (!current && !iconSnapshot && createOpen && closeConfirmation) renderCloseConfirmation(root);
-
     if (focus) {
       const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
         .find((element) => element.dataset.packFocus === focus.key);
@@ -3731,9 +3736,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     moreButton.append(fluentIcon("more", "pack-sheet-glyph"));
     more.append(moreButton);
     const menu = node("div", undefined, "pack-sheet-menu");
-    menu.append(actionButton("Back to Packs", () => { void closeIconWorkspace(); }, {
-      disabled: Boolean(busy), focusKey: "close-workspace",
-    }));
     more.append(menu);
     actions.append(more);
     header.append(identity, actions);
@@ -4062,14 +4064,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     toolbar.append(toolbarActions);
     host.append(toolbar);
 
-    if (closeConfirmation) renderCloseConfirmation(host);
-
     const componentEditorHost = node("div", undefined, "component-pack-editor-host");
     host.append(componentEditorHost);
     const editor = renderComponentPackEditor(componentEditorHost, snapshot, {
       ...(componentEditorState ? { state: componentEditorState } : {}),
       onDraftChat: (text) => options.onFocusPackChat?.(text, false),
       listDependencies: (query) => options.api.listPackDependencies(query),
+      getReferences: () => options.getPackReferences?.() ?? [],
+      onOpenReference: (referenceId) => { void options.openReference?.(referenceId); },
       onSetDependencies: async (dependencies) => {
         const active = current;
         if (!active?.candidate) return;
@@ -4096,7 +4098,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           render();
         }
       },
-      onOpenReferences: () => options.onOpenPackReferences?.(),
       onOpenBrowser: () => {
         const reference = options.getPackReferences?.()[0];
         if (reference) void options.openReference?.(reference.referenceId);
@@ -4172,7 +4173,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           finishExitDecision(true);
         }, { disabled: Boolean(busy), focusKey: "discard-close" }));
       } else if (hasPendingCanvasEdits) {
-        actions.append(actionButton("Discard changes", () => { void discardBeforeExit(); }, {
+        actions.append(actionButton("Discard changes and leave", () => { void discardBeforeExit(); }, {
           disabled: Boolean(busy),
           focusKey: "discard-close",
         }));
@@ -4184,6 +4185,25 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         () => { void saveBeforeExit(); },
         { appearance: "primary", disabled: Boolean(busy), focusKey: "save-and-leave" },
       ));
+      dialog.append(actions);
+      host.append(dialog);
+      return;
+    }
+    const taskActive = current?.creationTask?.status === "running" ||
+      current?.creationTask?.status === "paused";
+    if (taskActive && !hasUnsavedWorkspaceChanges() &&
+        candidateSaved === "saved") {
+      heading(dialog, "pack-close-confirm-title", "Leave while this Pack task is active?");
+      dialog.append(node("p", "Leaving stops the active Pack task. Your saved revision stays in the Pack list."));
+      const actions = node("div", undefined, "pack-actions");
+      actions.append(actionButton("Stay", () => finishExitDecision(false), {
+        focusKey: "cancel-close",
+      }));
+      actions.append(actionButton("Stop task and leave", () => { void saveBeforeExit(); }, {
+        appearance: "primary",
+        disabled: Boolean(busy),
+        focusKey: "save-and-leave",
+      }));
       dialog.append(actions);
       host.append(dialog);
       return;
@@ -4201,7 +4221,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     ));
     const actions = node("div", undefined, "pack-actions");
     actions.append(actionButton("Stay", () => finishExitDecision(false), { focusKey: "cancel-close" }));
-    actions.append(actionButton("Discard changes", () => { void discardBeforeExit(); }, {
+    actions.append(actionButton("Discard changes and leave", () => { void discardBeforeExit(); }, {
       disabled: Boolean(busy),
       focusKey: "discard-close",
     }));
@@ -5897,6 +5917,22 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }).catch(() => undefined);
   };
   dispose.refresh = render;
+  dispose.openList = async () => {
+    if (busy) return false;
+    if (current) {
+      await closeWorkspace();
+      return current === null;
+    }
+    if (iconSnapshot) {
+      await closeIconWorkspace();
+      return iconSnapshot === null;
+    }
+    if (createOpen) {
+      await cancelCreate();
+      return !createOpen;
+    }
+    return true;
+  };
   dispose.openIntake = () => {
     const intake = options.getPackIntakeState?.() ?? null;
     if (current || iconSnapshot || !intake) return;

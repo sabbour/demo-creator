@@ -22,7 +22,7 @@ export const packChatPackReferenceSchemaV1 = z.strictObject({
   label: packTextSchema,
   start: z.number().int().nonnegative().max(16_384),
   end: z.number().int().nonnegative().max(16_384),
-}).refine((reference) => reference.end > reference.start, {
+}).refine((reference) => reference.end >= reference.start, {
   message: "The Pack mention range is invalid.",
 });
 export type PackChatPackReferenceV1 = z.infer<typeof packChatPackReferenceSchemaV1>;

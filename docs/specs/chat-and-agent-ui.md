@@ -2070,6 +2070,59 @@ and [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-han
   Popover, and Tooltip components where those roles apply; static markup or a
   custom popup built around Fluent buttons is not equivalent.
 
+#### Shared workspace breadcrumbs
+
+**Status: Proposed.** This section extends CHAT-65 and CHAT-47. It uses
+the existing [project navigation hierarchy](./demo-authoring-pipeline.md#project-navigation-and-settings-extension-proposed)
+and [Pack exit rules](./product-packs.md#pack-40--find-drafts-and-leave-without-losing-work).
+
+Show one breadcrumb trail at the start of the shared workspace header,
+above the tabs. When Settings is open, show the same pattern in the Settings
+header. Keep the sidebar for changing areas and the tabs for changing views
+within the current workspace. The trail shows where the author is, not how
+the author arrived there.
+
+| Screen | Trail | Ancestor links |
+| --- | --- | --- |
+| Home | **Home** | None |
+| Pack list, including Drafts and Accepted Packs | **Packs** | None |
+| Pack intake before a workspace is saved | **Packs › New Pack** | **Packs** opens the Pack list |
+| Open Component or Icon Pack, draft or accepted | **Packs › \<Pack name>** | **Packs** opens the Pack list |
+| Project overview (Project details) | **Projects › \<Project name>** | None. **Projects** is a sidebar group, not a separate page. |
+| Project references, including the selected item or preview | **Projects › \<Project name> › References** | **\<Project name>** opens Project details |
+| Edition story, including Editor and change review | **Projects › \<Project name> › Editions › \<Edition name>** | **\<Project name>** opens Project details. **Editions** is a group, not a separate page. |
+| Default Settings section | **Settings › Copilot** | None. Copilot is the default Settings section. |
+| Voice input, Pack preview, Video tools, or Permissions Settings | **Settings › Voice input**, **Settings › Pack preview**, **Settings › Video tools**, or **Settings › Permissions** | **Settings** opens the default section |
+| Settings for a project | **Settings › Projects › \<Project name>** | **Settings** opens the default section. **Projects** is a Settings group. |
+
+Use the display names from the current workspace. Do not expose file paths
+or internal IDs as breadcrumb labels. Keep the same trail when the author
+switches to the shared Browser tab, changes a Browse Pack section, selects a
+cue or action, or opens a review within the current workspace. Inline
+previews, menus, creation dialogs, and full-screen playback do not add
+breadcrumb segments. With no open project, the Projects group stays in the
+sidebar and Home keeps its own trail.
+
+Use a navigation landmark named **Breadcrumb**, an ordered list, and
+standard links for ancestors with a different destination. Make the current
+segment text and mark it as the current page. Leave group labels as text.
+Keep separators out of the accessible names. Tab and Shift+Tab move between
+links. Enter activates the focused link. Show the keyboard focus indicator.
+
+Send each link through its existing destination action and leave guard.
+For the **Packs** link, use the guarded return to the Pack list. Keep the
+current trail, selection, and draft until the guard allows navigation.
+On **Stay** or cancel, return
+focus to the link that started navigation. On a failure, keep the current
+workspace and focus the recovery action when one is available. After a
+successful move, focus the destination heading.
+
+At narrow widths and 200% zoom, allow the trail to wrap without horizontal
+scroll. Keep the current segment and every ancestor link visible and in
+order. Break long names across lines instead of hiding a link or shortening
+its accessible name. Keep the leave decision and its controls outside the
+active tab body.
+
 #### Three-panel workspace and canvases
 
 - **CHAT-47:** Show three panels: Projects on the left, the tabbed canvas
@@ -4264,6 +4317,7 @@ Failure and recovery checks remain Planned.
 | --- | --- | --- |
 | Home Chat resolves the backend destination before becoming actionable (CHAT-64). | In deferred main/renderer fixtures, enter Home at startup and with a project loaded. Hold and fail destination resolution; assert disabled Send/setup actions, readable status, Retry, and a working Return to project action when applicable. After resolution, explicitly Send and assert the exact CHAT-55 input with no loaded-project content or project history. Navigate during preparation and deliver late results; assert no stale action, dispatch, or retargeting and no raw internal context error. | Planned |
 | Home and project navigation stay distinct and preserve local work (CHAT-64/65). | With project Chat history, an unsent draft, and editor state, activate Home and return through the project label and recovery action. Assert the project remains loaded, each conversation and target stays separate, and save/busy/review guards preserve work. Exercise pointer, Tab/Enter/Space, and tree arrow keys. Assert persistent Home and Packs outside the collapsed Projects tree, Packs opens the existing workspace, project-label overview navigation, disclosure-only expansion, distinct accessible names, visible selected destination/focus, and announced selected/expanded state. | Planned |
+| Breadcrumbs show the current workspace and use its navigation guards. | Open each screen in the breadcrumb table. Verify the trail, exact link targets, current marker, and non-interactive groups. Switch tabs, select an editor item, and open Browser; verify the trail still names the workspace. Try an ancestor link with unsaved edits. Verify Stay restores link focus and preserves work; verify successful navigation focuses the destination heading. Test narrow widths and 200% zoom with long names by keyboard and screen reader. | Planned |
 | Default looks and behaves like an Editions child (CHAT-66). | Inspect the expanded tree in light/dark/forced-colors modes and at 200% zoom. Compare Default with sibling-edition indentation. Assert the Editions parent, semantic tree levels, selection, screen-reader output, and keyboard traversal remain correct. | Planned |
 | The post-create overview offers one clear first-story action (CHAT-67). | Create a project without References. Assert one primary Draft your first story action, secondary manual creation, optional References, and examples in Chat. Activate the primary action with a fake SDK; assert the existing description-only request, one visible request, exact disclosure, and unchanged review/Apply guards. Inspect overview and empty Chat at supported widths and 200% zoom for duplicate guidance and excess blank space. With diagnostics off and on, inspect data-sharing details by keyboard and screen reader; assert visible scope, correct included content, and preserved context removal and model controls. | Planned |
 | Expected empty chat history is success; restore failures remain actionable (CHAT-68). | Return absent metadata for a freshly created project; assert successful creation, empty project Chat, the normal edition target, and no warning. Separately return unreadable, corrupt, incompatible, and mismatched metadata, and fail a metadata write. Assert the specific recovery warning, preserved valid source, and metadata-only retry with no repeated project creation or replayed request. | Planned |

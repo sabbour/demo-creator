@@ -31,9 +31,12 @@ type HostNode = {
   textContent: string;
   dataset: Record<string, string>;
   children: HostNode[];
+  parentElement: HostNode | null;
+  isConnected: boolean;
   classList: { toggle(name: string, force?: boolean): void; add(...names: string[]): void };
   append(...items: HostNode[]): void;
   replaceChildren(...items: HostNode[]): void;
+  addEventListener(name: string, listener: (event: { target?: HostNode; key?: string; preventDefault(): void }) => void): void;
   setAttribute(name: string, value: string): void;
   contains(node: unknown): boolean;
 };
@@ -47,9 +50,19 @@ function hostNode(): HostNode {
     textContent: "",
     dataset: {},
     children: [],
+    parentElement: null,
+    isConnected: true,
     classList: { toggle() {}, add() {} },
-    append(...items) { this.children.push(...items); },
-    replaceChildren(...items) { this.children = [...items]; },
+    append(...items) {
+      for (const item of items) item.parentElement = this;
+      this.children.push(...items);
+    },
+    replaceChildren(...items) {
+      for (const item of this.children) item.parentElement = null;
+      for (const item of items) item.parentElement = this;
+      this.children = [...items];
+    },
+    addEventListener() {},
     setAttribute() {},
     contains: () => false
   };
@@ -154,6 +167,10 @@ function findTab(node: HostNode, id: string): HostNode | undefined {
   return undefined;
 }
 
+function nodeText(node: HostNode): string {
+  return `${node.textContent}${node.children.map(nodeText).join("")}`;
+}
+
 test("renderCanvasHost keeps Home and Pack content visible and switches to the active browser", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const canvasTabs = hostNode();
@@ -162,6 +179,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   const canvasTitle = hostNode();
   const closeCanvas = hostNode();
   const canvasHost = hostNode();
+  const canvasBreadcrumb = hostNode();
   const context: TestContext = {
     project: null,
     homeSelected: false,
@@ -187,19 +205,24 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     HTMLElement: class HTMLElement {},
     HTMLInputElement: class HTMLInputElement {},
     HTMLTextAreaElement: class HTMLTextAreaElement {},
-    mustGet: (selector: string) => selector === "#close-canvas" ? closeCanvas : canvasHost,
+    mustGet: (selector: string) => selector === "#close-canvas"
+      ? closeCanvas
+      : selector === "#canvas-breadcrumb" ? canvasBreadcrumb : canvasHost,
     button: (label: string, _onClick: unknown, options: { className?: string; disabled?: boolean } = {}) =>
       Object.assign(hostNode(), {
         textContent: label,
         className: options.className ?? "",
         disabled: options.disabled ?? false,
       }),
-    browserIconButton: () => hostNode(),
+    browserIconButton: (_label: string, _icon: string, _action: unknown, _disabled: boolean, id: string) =>
+      Object.assign(hostNode(), { id }),
     packView: "editor",
     packIntakeState: null,
     packChatWorkspaceSnapshot: null,
     packOwner: null,
     selectPackViewTab: () => {},
+    runPackOperation: () => {},
+    closePackWorkspace: async () => true,
     fluentTextElement: (_tag: string, text: string) => Object.assign(hostNode(), { textContent: text }),
     updateFluentButton: () => {},
     canvasLabel: () => "Editor",
@@ -211,33 +234,44 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   };
   const renderCanvasHost = loadFunction(source, "renderCanvasHost", context);
   const renderSharedBrowserPane = loadFunction(source, "renderSharedBrowserPane", context);
+  context.renderBreadcrumb = loadFunction(source, "renderBreadcrumb", context);
+  context.leavePackForList = () => {};
+  context.openProjectOverview = () => {};
+  context.renderWorkspaceBreadcrumb = loadFunction(source, "renderWorkspaceBreadcrumb", context);
   const render = () => {
     renderCanvasHost();
     renderSharedBrowserPane();
   };
 
   render();
+  assert.equal(nodeText(canvasBreadcrumb), "Home");
   assert.equal(canvasTitle.textContent, "Welcome");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
 
   context.packScreen = true;
   render();
+  assert.equal(nodeText(canvasBreadcrumb), "Packs");
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
   assert.deepEqual(tabIds(canvasTabs), [
     "canvas-tab-pack-editor",
-    "canvas-tab-pack-references",
     "canvas-tab-browser",
   ]);
   assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, false);
 
-  context.packChatWorkspaceSnapshot = { workspaceId: "workspace-1", revision: 0 };
+  context.packChatWorkspaceSnapshot = {
+    workspaceId: "workspace-1",
+    revision: 0,
+    brief: { product: { name: "Azure Portal" } },
+  };
   render();
+  assert.equal(nodeText(canvasBreadcrumb), "Packs›Azure Portal");
+  const packsLink = canvasBreadcrumb.children[0]?.children[0]?.children[0];
+  assert.equal(packsLink?.className, "workspace-breadcrumb-link");
   assert.deepEqual(tabIds(canvasTabs), [
     "canvas-tab-pack-editor",
-    "canvas-tab-pack-references",
     "canvas-tab-browser",
   ]);
   assert.match(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
@@ -253,9 +287,12 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, true);
   assert.equal(browserHost.hidden, false);
-  const browserGroup = canvasTabs.children.find((child) => child.className === "canvas-tab-group");
+  const browserTab = findTab(canvasTabs, "canvas-tab-browser")!;
+  const browserGroup = browserTab.parentElement;
   assert.ok(browserGroup);
-  assert.match(findTab(browserGroup, "canvas-tab-browser")!.className, /active/u);
+  assert.match(browserGroup.className, /canvas-browser-tab.*active/u);
+  assert.equal(browserGroup.children.length, 2);
+  assert.equal(browserGroup.children[1]!.id, "close-browser-tab");
   assert.doesNotMatch(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
   context.packChatWorkspaceSnapshot = null;
   context.packOwner = null;
@@ -263,6 +300,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   context.packScreen = false;
   context.project = {
     id: "project-1",
+    name: "Demo",
     editions: [{ id: "edition-1", name: "Launch" }]
   };
   context.view = { kind: "edition", id: "edition-1" };
@@ -276,6 +314,173 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   };
   render();
   assert.equal(canvasTitle.textContent, "Launch");
+  assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo›Editions›Launch");
   assert.equal(canvasWorkArea.hidden, true);
   assert.equal(browserHost.hidden, false);
+  context.view = { kind: "references" };
+  render();
+  assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo›References");
+  context.view = { kind: "project" };
+  render();
+  assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo");
+});
+
+test("Pack evidence view explains an empty result and returns to the editor", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const page = hostNode();
+  const context: TestContext = {
+    packScreen: true,
+    packView: "references",
+    packSnapshot: { selectedEvidence: [] },
+    packChatWorkspaceSnapshot: null,
+    packOwner: null,
+    packNotice: "",
+    packReferences: [],
+    packIntakeState: null,
+    document: {
+      createElement: () => hostNode(),
+    },
+    window: { demoCreator: { readPackEvidence: async () => ({ mimeType: "text/plain", bytes: new Uint8Array() }) } },
+    textElement: (_tag: string, text: string, className = "") =>
+      Object.assign(hostNode(), { textContent: text, className }),
+    button: (label: string, action: () => void, options: { className?: string } = {}) =>
+      Object.assign(hostNode(), {
+        textContent: label,
+        className: options.className ?? "",
+        action,
+      }),
+    makeSection: (label: string) => Object.assign(hostNode(), { textContent: label }),
+    runPackOperation: () => {},
+    openPackReference: () => {},
+    updatePackWorkspace: () => {},
+    updateIconPackChat: () => {},
+    packBusy: false,
+  };
+  context.selectPackViewTab = (target: string) => {
+    context.packView = target;
+  };
+  const render = loadFunction(source, "renderPackReferencePanel", context);
+  const goBack = loadFunction(source, "returnFromPackReferences", context);
+  render(page);
+  assert.ok(page.children.some((child) => child.textContent.includes("No Pack evidence is saved")));
+  goBack();
+  assert.equal(context.packView, "editor");
+});
+
+test("Settings breadcrumb follows the shared hierarchy", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const breadcrumb = hostNode();
+  const context: TestContext = {
+    activeSettingsSection: "copilot",
+    settingsProjectFilePath: null,
+    project: null,
+    document: { createElement: () => hostNode() },
+    mustGet: () => breadcrumb,
+    knownProjects: () => [{ name: "Demo", projectFilePath: "Q:\\projects\\demo.json" }],
+    projectPathIdentity: (value: string) => value.toLowerCase(),
+    isActiveProjectPath: () => false,
+    selectSettingsSection: () => {},
+  };
+  context.renderBreadcrumb = loadFunction(source, "renderBreadcrumb", context);
+  const renderSettingsBreadcrumb = loadFunction(source, "renderSettingsBreadcrumb", context);
+
+  renderSettingsBreadcrumb();
+  assert.equal(nodeText(breadcrumb), "Settings›Copilot");
+
+  context.activeSettingsSection = "voice";
+  renderSettingsBreadcrumb();
+  assert.equal(nodeText(breadcrumb), "Settings›Voice input");
+
+  context.activeSettingsSection = "project";
+  context.settingsProjectFilePath = "Q:\\projects\\demo.json";
+  renderSettingsBreadcrumb();
+  assert.equal(nodeText(breadcrumb), "Settings›Projects›Demo");
+});
+
+test("Pack evidence view displays saved evidence content", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const page = hostNode();
+  let requestedEvidence = "";
+  const receipt = {
+    evidenceId: "evidence-1",
+    representation: "document",
+    review: "reviewed",
+    capturedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const context: TestContext = {
+    packScreen: true,
+    packView: "references",
+    packSnapshot: { selectedEvidence: [receipt] },
+    packChatWorkspaceSnapshot: null,
+    packOwner: null,
+    packNotice: "",
+    packReferences: [],
+    packIntakeState: null,
+    document: { createElement: () => hostNode() },
+    window: {
+      demoCreator: {
+        readPackEvidence: async (evidenceId: string) => {
+          requestedEvidence = evidenceId;
+          return { mimeType: "text/plain", bytes: new TextEncoder().encode("Saved evidence") };
+        },
+      },
+    },
+    textElement: (_tag: string, text: string, className = "") =>
+      Object.assign(hostNode(), { textContent: text, className }),
+    button: (label: string, _action: () => void, options: { className?: string } = {}) =>
+      Object.assign(hostNode(), { textContent: label, className: options.className ?? "" }),
+    makeSection: (label: string) => Object.assign(hostNode(), { textContent: label }),
+    runPackOperation: () => {},
+    openPackReference: () => {},
+    updatePackWorkspace: () => {},
+    updateIconPackChat: () => {},
+    packBusy: false,
+    TextDecoder,
+    returnFromPackReferences: () => {},
+  };
+  const render = loadFunction(source, "renderPackReferencePanel", context);
+  render(page);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(requestedEvidence, "evidence-1");
+  const descendants = (node: HostNode): HostNode[] =>
+    node.children.flatMap((child) => [child, ...descendants(child)]);
+  assert.ok(descendants(page).some((child) => child.textContent === "Saved evidence"));
+});
+
+test("Pack navigation leaves Escape available to the active editor", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  let prevented = false;
+  let returned = 0;
+  const context: TestContext = {
+    packScreen: true,
+    packView: "references",
+    m1dBrowserTabActive: false,
+    returnFromPackReferences: () => { returned++; },
+  };
+  const handle = loadFunction(source, "handlePackReferenceBackKeydown", context);
+  handle({
+    defaultPrevented: false,
+    key: "Escape",
+    preventDefault: () => { prevented = true; },
+  });
+  assert.equal(returned, 0);
+  assert.equal(prevented, false);
+  context.m1dBrowserTabActive = true;
+  prevented = false;
+  handle({
+    defaultPrevented: false,
+    key: "Escape",
+    preventDefault: () => { prevented = true; },
+  });
+  assert.equal(returned, 0);
+  assert.equal(prevented, false);
+  context.m1dBrowserTabActive = false;
+  handle({
+    defaultPrevented: false,
+    altKey: true,
+    key: "ArrowLeft",
+    preventDefault: () => { prevented = true; },
+  });
+  assert.equal(returned, 0);
+  assert.equal(prevented, false);
 });

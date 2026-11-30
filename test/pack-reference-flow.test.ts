@@ -20,6 +20,7 @@ const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
   "markPackChatMessageAccepted",
   "insertChatMention", "removeChatMention", "currentPackReferences",
+  "getPackReferenceMessageError",
   "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
@@ -108,7 +109,7 @@ test("Pack mention insertion and removal use the real draft-save path before ren
   actions.insertChatMention(
     `pack:fixture-icons-primary@2.0.0:${"a".repeat(64)}`,
   );
-  assert.equal(input.value, "Add @Shared Icons @ 2.0.0 ");
+  assert.equal(input.value, "Add ");
   assert.equal(context.packChatState.draft, input.value);
   if (timer) (timer as () => void)();
   await context.packChatDraftSaveOperation;
@@ -118,6 +119,103 @@ test("Pack mention insertion and removal use the real draft-save path before ren
   actions.removeChatMention(context.chatMentions[0]!);
   assert.equal(input.value, "Add ");
   assert.equal(context.packChatState.draft, "Add ");
+});
+
+test("chip-only Pack mentions pass renderer Send validation", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const validation = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "getPackReferenceMessageError");
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "preparePackChatMessage");
+  assert.ok(validation && declaration);
+  const code = ts.transpileModule(
+    `${validation.getText()}\n${declaration.getText()}`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const mention = {
+    kind: "pack", packId: "fixture-icons", version: "1.0.0",
+    contentHash: "a".repeat(64), packName: "Fixture Icons",
+    label: "Fixture Icons 1.0.0", start: 4, end: 4,
+  };
+  const context: any = {
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packChatState: { workspaceId: "workspace", draft: "Use ", messages: [] },
+    packChatBusy: false,
+    packChatRequestActive: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    chatMessageInput: { value: "Use " },
+    chatMentions: [mention],
+    packChatExecutionMode: "interactive",
+    packChatDraftSaveTimer: null,
+    packChatDraftSaveOperation: null,
+    packMentionChoicesLoaded: true,
+    packMentionChoices: [{
+      packId: mention.packId, version: mention.version,
+      contentHash: mention.contentHash, name: mention.packName,
+    }],
+    disposePackCreator: { flushCanvasEdits: async () => true },
+    getPackBrowserMessageError: () => null,
+    currentPackReferences: () => [{
+      packId: mention.packId, version: mention.version,
+      contentHash: mention.contentHash, name: mention.packName,
+      label: mention.label, start: 4, end: 4,
+    }],
+    packMessageBrowserContext: () => "",
+    packChatWorkspaceBinding: (snapshot: unknown) => snapshot,
+    replacePackChatState: () => {},
+    renderChatPanel: () => {},
+    resizeChatComposer: () => {},
+    sendReviewedPackChat: async () => { context.sent = true; },
+    window: { demoCreator: {
+      preparePackChat: async () => ({
+        prepared: true,
+        reviewId: "review", binding: context.packChatWorkspaceSnapshot,
+        message: "Use ",
+      }),
+      loadPackChat: async () => context.packChatState,
+    } },
+  };
+  const prepare = runInNewContext(`${code}; preparePackChatMessage`, context) as
+    () => Promise<void>;
+  const validate = runInNewContext(
+    `${code}; getPackReferenceMessageError`, context,
+  ) as (message: string) => string | null;
+  assert.equal(validate("Use "), null);
+  await prepare();
+  assert.equal(context.sent, true);
+  assert.equal(context.packChatNotice, "");
+});
+
+test("legacy Pack mentions keep original offsets when Send trims leading whitespace", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "getPackReferenceMessageError");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const raw = "  Use @Azure Icons @ 1.0.0";
+  const label = "Azure Icons @ 1.0.0";
+  const context = {
+    chatMessageInput: { value: raw },
+    chatMentions: [{
+      kind: "pack", packId: "azure-icons", version: "1.0.0",
+      contentHash: "a".repeat(64), packName: "Azure Icons",
+      label, start: 6, end: 6 + label.length + 1,
+    }],
+    packMentionChoicesLoaded: true,
+    packMentionChoices: [{
+      packId: "azure-icons", version: "1.0.0",
+      contentHash: "a".repeat(64), name: "Azure Icons",
+    }],
+  };
+  const validate = runInNewContext(`${code}; getPackReferenceMessageError`, context) as
+    (message: string) => string | null;
+  assert.equal(validate(raw.trim()), null);
 });
 
 type IntakeState = { intakeId: string; revision: number; draft: string };

@@ -33,6 +33,46 @@ export interface ComposerSettingsState {
 
 const h = React.createElement;
 
+export function ComposerToolPermissionItems({
+  state,
+  toolPermissions,
+}: {
+  state: Pick<ComposerSettingsState, "disabled">;
+  toolPermissions: ComposerToolPermissionsState;
+}): ReactElement {
+  return h(React.Fragment, null,
+    h(MenuItemRadio, {
+      key: "ask-per-site",
+      id: "pack-browser-access-per-site",
+      name: "packBrowserAccess",
+      value: "ask-per-site",
+      disabled: toolPermissions.allSitesBusy,
+      onClick: () => toolPermissions.onAllSitesChange(false),
+    }, h("span", { className: "composer-menu-item-copy" },
+      h("span", null, "Ask before running (default)"),
+      h("span", { className: "composer-menu-subtitle" },
+        "Approve tools and websites per request."))),
+    h(MenuItemRadio, {
+      key: "approve-all",
+      id: "pack-browser-access-all-sites",
+      name: "packBrowserAccess",
+      value: "approve-all",
+      disabled: state.disabled || toolPermissions.allSitesBusy,
+      onClick: () => {
+        if (!state.disabled) toolPermissions.onAllSitesChange(true);
+      },
+    }, h("span", { className: "composer-menu-item-copy" },
+      h("span", null, "Allow all"),
+      h("span", { className: "composer-menu-subtitle" },
+        "Allow tool approvals (fetch links, open links, clipboard, apply changes) and Pack browser access to all websites across sessions until turned off. Uses your browser's signed-in sessions (Windows SSO and cookies)."))),
+    h("div", { className: "composer-context-readonly" },
+      "Keeps URL, redirect, frame, download, credential-field, takeover, rights declaration, and publishing approvals active."),
+    ...(toolPermissions.allSitesError ? [
+      h("div", { key: "error", className: "composer-menu-error", role: "alert" },
+        toolPermissions.allSitesError),
+    ] : []));
+}
+
 function OverlayMenu({
   state,
   trigger,
@@ -75,6 +115,55 @@ function OverlayMenu({
   });
 }
 
+export function ComposerModeMenuList({
+  state,
+  packControls,
+  toolPermissions,
+}: {
+  state: Pick<ComposerSettingsState, "disabled">;
+  packControls?: ComposerPackControlsState;
+  toolPermissions?: ComposerToolPermissionsState;
+}): ReactElement {
+  const activeMode = packControls?.mode ?? "interactive";
+  const modeItems: Array<[string, string, string, boolean]> = packControls
+    ? [
+        ["interactive", "Interactive", "Step-by-step collaboration", false],
+        ["plan", "Plan", "Plan first, execute when ready", false],
+        ["autopilot", "Autopilot", "End-to-end execution without interruption", false],
+      ]
+    : [
+        ["interactive", "Interactive", "Step-by-step collaboration", false],
+        ["plan", "Plan", "Unavailable: no candidate output.", true],
+        ["autopilot", "Autopilot", "Unavailable: no multi-step execution.", true],
+      ];
+  return h(MenuList, {
+    checkedValues: {
+      mode: [activeMode],
+      packBrowserAccess: [toolPermissions?.allSitesEnabled ? "approve-all" : "ask-per-site"],
+    },
+    "aria-label": "Mode and tool permissions",
+  },
+  h(MenuGroupHeader, null, "Mode"),
+  ...modeItems.map(([value, name, subtitle, disabled]) => h(MenuItemRadio, {
+    key: value,
+    id: `chat-mode-${value}`,
+    name: "mode",
+    value,
+    disabled: disabled || state.disabled,
+    onClick: () => {
+      if (!disabled && !state.disabled && packControls) {
+        packControls.onMode(value as PackChatExecutionMode);
+      }
+    },
+  }, h("span", { className: "composer-menu-item-copy" },
+    h("span", null, name), h("span", { className: "composer-menu-subtitle" }, subtitle)))),
+  ...(toolPermissions ? [
+    h(MenuDivider, { key: "pack-permissions-divider" }),
+    h(MenuGroupHeader, { key: "pack-permissions-heading" }, "Tool permissions"),
+    h(ComposerToolPermissionItems, { state, toolPermissions }),
+  ] : []));
+}
+
 export function ComposerSettings({ state }: { state: ComposerSettingsState }): ReactElement {
   const [query, setQuery] = React.useState("");
   const menu = (
@@ -115,85 +204,14 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
         ? `Mode: ${activeModeLabel}. Tool permissions: ${toolPermissions.allSitesEnabled ? "Allow all" : "Ask before running"}`
         : "Choose mode",
     }, h("span", { className: "composer-trigger-label" }, modeLabel)));
-  const modeItems: Array<[string, string, string, boolean]> = packControls
-    ? [
-        ["interactive", "Interactive", "Step-by-step collaboration", false],
-        ["plan", "Plan", "Plan first, execute when ready", false],
-        ["autopilot", "Autopilot", "End-to-end execution without interruption", false],
-      ]
-    : [
-        ["interactive", "Interactive", "Step-by-step collaboration", false],
-        ["plan", "Plan", "Unavailable: no candidate output.", true],
-        ["autopilot", "Autopilot", "Unavailable: no multi-step execution.", true],
-      ];
   const mode = menu({ positioning: { position: "above", align: "start" } },
     modeTrigger,
     h(MenuPopover, { className: "composer-menu mode-menu" },
-      h(MenuList, { checkedValues: { mode: [activeMode] }, "aria-label": "Mode" },
-        h(MenuGroupHeader, null, "Mode"),
-        ...modeItems.map(([value, name, subtitle, disabled]) => h(MenuItemRadio, {
-          key: value,
-          id: `chat-mode-${value}`,
-          name: "mode",
-          value,
-          disabled: disabled || state.disabled,
-          onClick: () => {
-            if (!disabled && !state.disabled && packControls) {
-              packControls.onMode(value as PackChatExecutionMode);
-            }
-          },
-        }, h("span", { className: "composer-menu-item-copy" },
-          h("span", null, name), h("span", { className: "composer-menu-subtitle" }, subtitle))))
-      ),
-      ...(toolPermissions ? [
-        h(MenuDivider, { key: "pack-permissions-divider" }),
-        menu({
-          key: "pack-tool-permissions",
-          positioning: { position: "after", align: "end", fallbackPositions: ["before"] },
-        },
-        h(MenuTrigger, { disableButtonEnhancement: true },
-          h(MenuItem, {
-            id: "pack-tool-permissions-trigger",
-            secondaryContent: toolPermissions.allSitesEnabled ? "Allow all" : "Ask",
-            "aria-label": "Tool permissions",
-          }, "Tool permissions")),
-        h(MenuPopover, { className: "composer-menu pack-permissions-menu" },
-          h(MenuList, {
-            checkedValues: {
-              packBrowserAccess: [toolPermissions.allSitesEnabled ? "approve-all" : "ask-per-site"],
-            },
-            "aria-label": "Tool permissions",
-          },
-          h(MenuGroupHeader, null, "Tool permissions"),
-          h(MenuItemRadio, {
-            key: "ask-per-site",
-            id: "pack-browser-access-per-site",
-            name: "packBrowserAccess",
-            value: "ask-per-site",
-            disabled: toolPermissions.allSitesBusy,
-            onClick: () => toolPermissions.onAllSitesChange(false),
-          }, h("span", { className: "composer-menu-item-copy" },
-            h("span", null, "Ask before running (default)"),
-            h("span", { className: "composer-menu-subtitle" }, "Approve tools and websites per request."))),
-          h(MenuItemRadio, {
-            key: "approve-all",
-            id: "pack-browser-access-all-sites",
-            name: "packBrowserAccess",
-            value: "approve-all",
-            disabled: state.disabled || toolPermissions.allSitesBusy,
-            onClick: () => {
-              if (!state.disabled) toolPermissions.onAllSitesChange(true);
-            },
-          }, h("span", { className: "composer-menu-item-copy" },
-            h("span", null, "Allow all"),
-            h("span", { className: "composer-menu-subtitle" },
-              "Allow tool approvals (fetch links, open links, clipboard, apply changes) and Pack browser access to all websites across sessions until turned off. Uses your browser's signed-in sessions (Windows SSO and cookies).")))),
-          h("div", { className: "composer-context-readonly" },
-            "Keeps URL, redirect, frame, download, credential-field, takeover, rights declaration, and publishing approvals active."),
-          ...(toolPermissions.allSitesError ? [
-            h("div", { key: "error", className: "composer-menu-error", role: "alert" }, toolPermissions.allSitesError)
-          ] : [])))
-      ] : [])));
+      h(ComposerModeMenuList, {
+        state,
+        ...(packControls ? { packControls } : {}),
+        ...(toolPermissions ? { toolPermissions } : {}),
+      })));
   const models = state.models.filter((item) =>
     `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const settings = menu({

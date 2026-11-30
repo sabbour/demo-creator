@@ -282,6 +282,8 @@ root.innerHTML = `
         </div>
         <div class="workspace-body">
           <section id="canvas-host" class="canvas-host" aria-label="Project canvases">
+            <nav id="canvas-breadcrumb" class="workspace-breadcrumb" aria-label="Breadcrumb" hidden></nav>
+            <div id="pack-workspace-notice" class="pack-workspace-notice" hidden></div>
             <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Workspace tabs"></div>
             <div class="canvas-work-area">
               <header id="canvas-header" class="canvas-header">
@@ -485,7 +487,8 @@ root.innerHTML = `
       </nav>
       <section class="settings-panel" aria-labelledby="settings-title">
         <header class="settings-header">
-          <h2 id="settings-title">Copilot</h2>
+          <nav id="settings-breadcrumb" class="workspace-breadcrumb" aria-label="Breadcrumb"></nav>
+          <h2 id="settings-title" class="visually-hidden">Copilot</h2>
         </header>
         <div class="settings-content">
           <section id="settings-copilot-results" class="settings-results" aria-label="Copilot settings">
@@ -1056,7 +1059,7 @@ let packNotice = "";
 let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
 let packOwner: PackWorkspaceOwner | null = null;
 let packReferences: Array<{ referenceId: string; url: string }> = [];
-let packView: "editor" | "references" = "editor";
+let packView: "editor" = "editor";
 let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
@@ -3260,6 +3263,7 @@ function renderCanvasHost(): void {
   const canvasHeader = mustGet<HTMLElement>("#canvas-header");
   canvasHeader.classList.toggle("pack-mode", packScreen);
   canvasTitle.hidden = packScreen;
+  renderWorkspaceBreadcrumb();
   const ownsActiveCanvas = Boolean(
     selectedEdition &&
     active?.type === "edition" &&
@@ -3268,20 +3272,18 @@ function renderCanvasHost(): void {
   const showEditionTabs = Boolean(selectedEdition && ownsActiveCanvas && !packScreen);
   if (packScreen) {
     canvasTabs.setAttribute("aria-label", "Pack workspace views");
-    for (const [label, target] of [["Editor", "editor"], ["References", "references"]] as const) {
-      const active = packView === target && !(browserOpen && m1dBrowserTabActive);
-      const tab = button(label, () => {
-        selectPackViewTab(target);
-      }, { className: `canvas-tab${active ? " active" : ""}` });
-      tab.id = `canvas-tab-pack-${target}`;
-      tab.dataset.packView = target;
-      tab.setAttribute("role", "tab");
-      tab.setAttribute("aria-selected", String(active));
-      tab.setAttribute("tabindex", active ? "0" : "-1");
-      tab.setAttribute("aria-controls", "content");
-      if (active) tab.setAttribute("aria-current", "page");
-      canvasTabs.append(tab);
-    }
+    const editorActive = !(browserOpen && m1dBrowserTabActive);
+    const editorTab = button("Editor", () => selectPackViewTab("editor"), {
+      className: `canvas-tab${editorActive ? " active" : ""}`,
+    });
+    editorTab.id = "canvas-tab-pack-editor";
+    editorTab.dataset.packView = "editor";
+    editorTab.setAttribute("role", "tab");
+    editorTab.setAttribute("aria-selected", String(editorActive));
+    editorTab.setAttribute("tabindex", editorActive ? "0" : "-1");
+    editorTab.setAttribute("aria-controls", "content");
+    if (editorActive) editorTab.setAttribute("aria-current", "page");
+    canvasTabs.append(editorTab);
     if (!browserOpen) {
       const tab = button("Browser", selectBrowserCanvasTab, {
         className: "canvas-tab",
@@ -3333,16 +3335,27 @@ function renderCanvasHost(): void {
     if (!m1dBrowserTabActive) tab.setAttribute("aria-current", "page");
   }
   if (browserOpen) {
-    const tab = button("Browser", selectBrowserCanvasTab, {
-      className: `canvas-tab${m1dBrowserTabActive ? " active" : ""}`
-    });
-    updateFluentButton(tab, { children: fluentTextElement("span", "Browser", "canvas-tab-label") });
+    const group = document.createElement("div");
+    group.className = `canvas-tab canvas-browser-tab${m1dBrowserTabActive ? " active" : ""}`;
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "canvas-browser-tab-control";
+    const label = document.createElement("span");
+    label.className = "canvas-tab-label";
+    label.textContent = "Browser";
+    tab.append(label);
     tab.id = "canvas-tab-browser";
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(m1dBrowserTabActive));
     tab.setAttribute("tabindex", m1dBrowserTabActive ? "0" : "-1");
     tab.setAttribute("aria-controls", "browser-host");
     if (m1dBrowserTabActive) tab.setAttribute("aria-current", "page");
+    tab.addEventListener("click", selectBrowserCanvasTab);
+    tab.addEventListener("keydown", (event) => {
+      if (event.target !== tab || !["Enter", " "].includes(event.key)) return;
+      event.preventDefault();
+      selectBrowserCanvasTab();
+    });
 
     const close = browserIconButton(
       "Close browser",
@@ -3352,8 +3365,6 @@ function renderCanvasHost(): void {
       "close-browser-tab"
     );
     close.classList.add("canvas-tab-close");
-    const group = document.createElement("div");
-    group.className = "canvas-tab-group";
     group.append(tab, close);
     canvasTabs.append(group);
   }
@@ -3375,6 +3386,116 @@ function renderCanvasHost(): void {
     "aria-label",
     showEditionTabs ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
   );
+}
+
+type WorkspaceBreadcrumbPart = {
+  label: string;
+  destination?: () => void | Promise<void>;
+};
+
+function renderBreadcrumb(
+  breadcrumb: HTMLElement,
+  parts: WorkspaceBreadcrumbPart[],
+): void {
+  breadcrumb.replaceChildren();
+  const list = document.createElement("ol");
+  for (const [index, part] of parts.entries()) {
+    if (index > 0) {
+      const separator = document.createElement("li");
+      separator.className = "workspace-breadcrumb-separator";
+      separator.setAttribute("aria-hidden", "true");
+      separator.textContent = "›";
+      list.append(separator);
+    }
+    const item = document.createElement("li");
+    if (index === parts.length - 1) {
+      item.className = "workspace-breadcrumb-current";
+      item.setAttribute("aria-current", "page");
+      item.textContent = part.label;
+    } else if (part.destination) {
+      const link = document.createElement("a");
+      link.href = `#${part.label.toLowerCase().replace(/\s+/gu, "-")}`;
+      link.className = "workspace-breadcrumb-link";
+      link.textContent = part.label;
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        void part.destination?.();
+      });
+      item.append(link);
+    } else {
+      item.textContent = part.label;
+    }
+    list.append(item);
+  }
+  breadcrumb.append(list);
+}
+
+function renderWorkspaceBreadcrumb(): void {
+  const breadcrumb = mustGet<HTMLElement>("#canvas-breadcrumb");
+  breadcrumb.hidden = false;
+  if (packScreen) {
+    const savedTitle = packChatWorkspaceSnapshot?.brief.product.name;
+    const currentTitle = savedTitle ??
+      (packIntakeState ? packIntakeState.scope.productName.trim() || "New Pack" : "");
+    if (!currentTitle) {
+      renderBreadcrumb(breadcrumb, [{ label: "Packs" }]);
+      return;
+    }
+    renderBreadcrumb(breadcrumb, [
+      { label: "Packs", destination: leavePackForList },
+      { label: currentTitle },
+    ]);
+    return;
+  }
+  if (isHomeDestination() || !project) {
+    renderBreadcrumb(breadcrumb, [{ label: "Home" }]);
+    return;
+  }
+  const projectName = project.name || "Untitled project";
+  if (view.kind === "project") {
+    renderBreadcrumb(breadcrumb, [
+      { label: "Projects" },
+      { label: projectName },
+    ]);
+  } else if (view.kind === "references") {
+    renderBreadcrumb(breadcrumb, [
+      { label: "Projects" },
+      { label: projectName, destination: openProjectOverview },
+      { label: "References" },
+    ]);
+  } else {
+    const editionId = view.id;
+    const edition = project.editions.find((item) => item.id === editionId);
+    renderBreadcrumb(breadcrumb, [
+      { label: "Projects" },
+      { label: projectName, destination: openProjectOverview },
+      { label: "Editions" },
+      { label: edition ? getMentionDisplayLabel("edition", edition.id) ?? edition.name : "Missing edition" },
+    ]);
+  }
+}
+
+async function leavePackForList(): Promise<void> {
+  const trigger = document.activeElement as HTMLElement | null;
+  await runPackOperation(async () => {
+    const left = disposePackCreator?.openList
+      ? await disposePackCreator.openList()
+      : await closePackWorkspace();
+    if (!left) {
+      requestAnimationFrame(() => trigger?.focus());
+    } else {
+      packView = "editor";
+      render();
+      requestAnimationFrame(() => packCreatorHost?.querySelector<HTMLElement>("h1")?.focus());
+    }
+  });
+}
+
+function setPackWorkspaceNotice(content: HTMLElement | null): void {
+  const host = mustGet<HTMLElement>("#pack-workspace-notice");
+  host.hidden = content === null;
+  host.replaceChildren();
+  if (content) host.append(content);
 }
 
 function selectBrowserCanvasTab(): void {
@@ -3402,7 +3523,7 @@ function selectWorkspaceCanvasTab(): void {
   });
 }
 
-function selectPackViewTab(target: "editor" | "references"): void {
+function selectPackViewTab(target: "editor"): void {
   suppressCanvasAutoFollow();
   leaveBrowserBeforeCanvasChange(() => {
     m1dBrowserTabActive = false;
@@ -3410,6 +3531,19 @@ function selectPackViewTab(target: "editor" | "references"): void {
     render();
     document.getElementById(`canvas-tab-pack-${target}`)?.focus();
   });
+}
+
+function openPackReferences(): void {
+  selectPackViewTab("editor");
+}
+
+function returnFromPackReferences(): void {
+  if (!packScreen) return;
+  selectPackViewTab("editor");
+}
+
+function handlePackReferenceBackKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || !packScreen) return;
 }
 
 function leaveBrowserBeforeCanvasChange(changeCanvas: () => void): void {
@@ -3443,9 +3577,8 @@ function handleEditionCanvasTabKeydown(event: KeyboardEvent): void {
       : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
   event.preventDefault();
   const selectedTab = tabs[next];
-  if (packScreen && (selectedTab?.dataset.packView === "editor" ||
-      selectedTab?.dataset.packView === "references")) {
-    selectPackViewTab(selectedTab.dataset.packView);
+  if (packScreen && selectedTab?.dataset.packView === "editor") {
+    selectPackViewTab("editor");
   } else if (selectedTab?.id === "canvas-tab-browser") {
     selectBrowserCanvasTab();
   } else if (selectedTab?.id === "canvas-tab-workspace") {
@@ -5261,7 +5394,9 @@ function getPackBrowserMentionError(): string | null {
     return "Choose only one shared browser tab for this message.";
   }
   const mention = browserMentions[0]!;
-  if (chatMessageInput.value.slice(mention.start, mention.end) !== `@${mention.label}`) {
+  if (mention.start > chatMessageInput.value.length ||
+      (mention.end > mention.start &&
+        chatMessageInput.value.slice(mention.start, mention.end) !== `@${mention.label}`)) {
     return "The shared browser mention changed. Choose the tab again.";
   }
   return sameValidPackBrowserMention(mention)
@@ -5293,24 +5428,37 @@ function currentPackReferences(message = chatMessageInput.value): PackChatPackRe
   return chatMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "pack" }> =>
       mention.kind === "pack")
-    .map((mention) => ({
-      packId: mention.packId,
-      version: mention.version,
-      contentHash: mention.contentHash,
-      name: mention.packName,
-      label: mention.label,
-      start: mention.start - shift,
-      end: mention.end - shift,
-    }));
+    .map((mention) => {
+      const start = Math.min(message.length, Math.max(0, mention.start - shift));
+      const end = mention.end > mention.start
+        ? Math.min(message.length, Math.max(start, mention.end - shift))
+        : start;
+      return {
+        packId: mention.packId,
+        version: mention.version,
+        contentHash: mention.contentHash,
+        name: mention.packName,
+        label: mention.label,
+        start,
+        end,
+      };
+    });
 }
 
 function getPackReferenceMessageError(message: string): string | null {
+  const source = chatMessageInput.value;
+  const sourceOffset = source.indexOf(message);
   const references = chatMentions.filter(
     (mention): mention is Extract<ChatMention, { kind: "pack" }> => mention.kind === "pack",
   );
   const byPack = new Map<string, Extract<ChatMention, { kind: "pack" }>>();
   for (const mention of references) {
-    if (chatMessageInput.value.slice(mention.start, mention.end) !== `@${mention.label}`) {
+    const chipOnly = mention.start === mention.end;
+    if (mention.start > source.length ||
+        (!chipOnly && (sourceOffset < 0 ||
+          mention.start < sourceOffset ||
+          message.slice(mention.start - sourceOffset, mention.end - sourceOffset) !==
+            `@${mention.label}`))) {
       return `The ${mention.packName} version ${mention.version} mention changed. Choose it again.`;
     }
     const previous = byPack.get(mention.packId);
@@ -5351,8 +5499,8 @@ function getMentionOptions(): FluentMentionOption[] {
         return {
           value: `pack:${choice.packId}@${choice.version}:${choice.contentHash}`,
           label: duplicate
-            ? `${choice.name} @ ${choice.version} (${choice.packId})`
-            : `${choice.name} @ ${choice.version}`,
+            ? `${choice.name} ${choice.version} (${choice.packId})`
+            : `${choice.name} ${choice.version}`,
           kind: "pack" as const,
           detail: duplicate ? `${choice.packId} · ${choice.iconCount} icons` : `${choice.iconCount} icons`,
         };
@@ -5720,8 +5868,8 @@ function insertChatMention(value: string): void {
   const packLabel = selectedPack
     ? (packMentionChoices.filter((choice) =>
         choice.name === selectedPack.name && choice.version === selectedPack.version).length > 1
-      ? `${selectedPack.name} @ ${selectedPack.version} (${selectedPack.packId})`
-      : `${selectedPack.name} @ ${selectedPack.version}`)
+      ? `${selectedPack.name} ${selectedPack.version} (${selectedPack.packId})`
+      : `${selectedPack.name} ${selectedPack.version}`)
     : null;
   const label = browser && browser.browserId === id
     ? browser.label
@@ -5742,11 +5890,11 @@ function insertChatMention(value: string): void {
     return;
   }
   const previous = chatMessageInput.value;
-  const token = `@${label}`;
-  const insertion = `${token} `;
+  const insertion = "";
   const next = previous.slice(0, range.start) + insertion + previous.slice(range.end);
   markComposerDraftChange(previous, next);
-  if (!isHomeDestination()) updateMentionRanges(previous, next);
+  if ((typeof packScreen !== "undefined" && packScreen) ||
+      !isHomeDestination()) updateMentionRanges(previous, next);
   chatMessageInput.value = next;
   composerValueBeforeInput = next;
   if (kind === "browser") {
@@ -5755,9 +5903,9 @@ function insertChatMention(value: string): void {
     }
   }
   chatMentions.push(kind === "edition"
-    ? { kind, editionId: id, label, start: range.start, end: range.start + token.length }
+    ? { kind, editionId: id, label, start: range.start, end: range.start }
     : kind === "reference"
-      ? { kind, referenceId: id, label, start: range.start, end: range.start + token.length }
+      ? { kind, referenceId: id, label, start: range.start, end: range.start }
       : kind === "pack"
         ? {
             kind,
@@ -5767,7 +5915,7 @@ function insertChatMention(value: string): void {
             packName: selectedPack!.name,
             label,
             start: range.start,
-            end: range.start + token.length,
+            end: range.start,
           }
       : {
           kind,
@@ -5778,10 +5926,10 @@ function insertChatMention(value: string): void {
           address: browser!.address,
           label,
           start: range.start,
-          end: range.start + token.length,
+          end: range.start,
         });
   closeMentionPicker(false);
-  const cursor = range.start + insertion.length;
+  const cursor = range.start;
   chatMessageInput.focus();
   chatMessageInput.setSelectionRange(cursor, cursor);
   recordComposerSelection();
@@ -5803,7 +5951,9 @@ function removeChatMention(mention: ChatMention): void {
         typeof queuePackChatDraftSave === "function") queuePackChatDraftSave();
     return;
   }
-  const removeEnd = mention.end + (previous[mention.end] === " " ? 1 : 0);
+  const removeEnd = mention.end === mention.start
+    ? mention.end
+    : mention.end + (previous[mention.end] === " " ? 1 : 0);
   const next = previous.slice(0, mention.start) + previous.slice(removeEnd);
   const mentionIndex = chatMentions.indexOf(mention);
   if (mentionIndex >= 0) {
@@ -5856,10 +6006,21 @@ function renderMentionTokens(): void {
           ? "Reference content is not available for chat."
           : "Edition is no longer available.";
     }
-    item.append(textElement("span", `@${mention.label}`, "chat-mention-label"));
+    const label = textElement("span", "", "chat-mention-label");
+    label.title = mention.kind === "pack" ? mention.label : `@${mention.label}`;
+    label.setAttribute("aria-label", label.title);
+    if (mention.kind === "pack") {
+      label.append(textElement("span", mention.packName, "chat-mention-name"));
+      label.append(textElement("span", mention.version, "chat-mention-version"));
+    } else {
+      label.textContent = `@${mention.label}`;
+    }
+    item.append(label);
     item.append(button("", () => removeChatMention(mention), {
       className: "button button-quiet chat-mention-remove",
-      ariaLabel: `Remove @${mention.label} ${mention.kind} mention`,
+      ariaLabel: mention.kind === "pack"
+        ? `Remove ${mention.packName} ${mention.version}`
+        : `Remove @${mention.label}`,
       iconName: "dismiss"
     }));
     chatMentionTokensContainer.append(item);
@@ -11779,6 +11940,40 @@ function applySettingsSearch(): void {
   if (activeSettingsSection !== previousSection) {
     refreshSettingsSection(activeSettingsSection);
   }
+  renderSettingsBreadcrumb();
+}
+
+function renderSettingsBreadcrumb(): void {
+  const breadcrumb = mustGet<HTMLElement>("#settings-breadcrumb");
+  if (activeSettingsSection === "project") {
+    const entry = settingsProjectFilePath ? knownProjects().find((item) =>
+      projectPathIdentity(item.projectFilePath) === projectPathIdentity(settingsProjectFilePath!)
+    ) : undefined;
+    const name = settingsProjectFilePath
+      ? isActiveProjectPath(settingsProjectFilePath)
+        ? project?.name ?? entry?.name ?? "Project"
+        : entry?.name ?? "Project"
+      : "Project";
+    renderBreadcrumb(breadcrumb, [
+      { label: "Settings", destination: () => selectSettingsSection("copilot") },
+      { label: "Projects" },
+      { label: name },
+    ]);
+    return;
+  }
+  const current = ({
+    copilot: "Copilot",
+    voice: "Voice input",
+    "pack-preview": "Pack preview",
+    video: "Video tools",
+    permissions: "Permissions",
+  } as const)[activeSettingsSection];
+  renderBreadcrumb(breadcrumb, activeSettingsSection === "copilot"
+    ? [{ label: "Settings" }, { label: current }]
+    : [
+        { label: "Settings", destination: () => selectSettingsSection("copilot") },
+        { label: current },
+      ]);
 }
 
 function refreshSettingsSection(section: SettingsSection): void {
@@ -12949,22 +13144,12 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
 }
 
 async function closePackWorkspace(appExit = false): Promise<boolean> {
-  const previousView = packView;
-  const previousBrowserTabActive = m1dBrowserTabActive;
   let browserCloseHandled = false;
   if (packIntakeStartPromise) {
     await packIntakeStartPromise.catch(() => undefined);
   }
   if (packScreen && packExitGuard) {
-    if (packView !== "editor" || m1dBrowserTabActive) {
-      packView = "editor";
-      m1dBrowserTabActive = false;
-      render();
-    }
     if (!await packExitGuard(appExit)) {
-      packView = previousView;
-      m1dBrowserTabActive = previousBrowserTabActive;
-      render();
       return false;
     }
     browserCloseHandled = appExit;
@@ -13015,6 +13200,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   disposePackCreator?.();
   disposePackCreator = null;
   packCreatorHost = null;
+  setPackWorkspaceNotice(null);
   packEditorPanel = null;
   packReferencePanel = null;
   packReferenceGeneration++;
@@ -13419,6 +13605,14 @@ async function updateIconPackChat(
 
 function renderPackReferencePanel(page: HTMLElement): void {
   page.replaceChildren();
+  const heading = document.createElement("div");
+  heading.className = "pack-reference-heading";
+  heading.append(textElement("h2", "Evidence"),
+    button("Back", returnFromPackReferences, {
+      className: "button button-quiet",
+      ariaLabel: "Back to the Pack editor",
+    }));
+  page.append(heading);
   if (packNotice) {
     const notice = textElement("p", packNotice);
     notice.setAttribute("role", "status");
@@ -13450,6 +13644,60 @@ function renderPackReferencePanel(page: HTMLElement): void {
       page.append(textElement("p", "Open a Pack workspace to manage references."));
     }
   } else {
+    const selectedEvidence = packSnapshot?.selectedEvidence ?? [];
+    if (!selectedEvidence.length) {
+      page.append(textElement("p",
+        "No Pack evidence is saved. Capture and save a reference page to add evidence.",
+        "pack-panel-hint"));
+    } else {
+      const evidenceSection = makeSection(`Selected evidence (${selectedEvidence.length})`);
+      for (const receipt of selectedEvidence) {
+        const card = document.createElement("article");
+        card.className = "pack-evidence-review-item";
+        card.append(
+          textElement("strong", `${receipt.representation} evidence`),
+          textElement("span", `Review: ${receipt.review}`, "pack-muted"),
+          textElement("span", `Captured: ${new Date(receipt.capturedAt).toLocaleString()}`, "pack-muted"),
+        );
+        const content = document.createElement("div");
+        content.className = "pack-evidence-review-content";
+        content.append(textElement("span", "Loading evidence…", "pack-muted"));
+        card.append(content);
+        evidenceSection.append(card);
+        void window.demoCreator.readPackEvidence(receipt.evidenceId).then((result) => {
+          if (!content.isConnected) return;
+          if (result.mimeType.startsWith("image/")) {
+            const image = document.createElement("img");
+            let binary = "";
+            for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
+              binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
+            }
+            image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+            image.alt = `${receipt.representation} evidence`;
+            content.replaceChildren(image);
+          } else if (/^(text\/|application\/(json|xml|yaml))/u.test(result.mimeType)) {
+            const text = document.createElement("pre");
+            text.textContent = new TextDecoder().decode(result.bytes);
+            content.replaceChildren(text);
+          } else {
+            content.replaceChildren(textElement(
+              "span",
+              `Saved evidence is ${result.mimeType || "an unknown format"}.`,
+              "pack-muted",
+            ));
+          }
+        }).catch(() => {
+          if (content.isConnected) {
+            content.replaceChildren(textElement(
+              "span",
+              "This saved evidence could not be loaded. Return to the editor and refresh evidence.",
+              "pack-notice-warning",
+            ));
+          }
+        });
+      }
+      page.append(evidenceSection);
+    }
     const references = makeSection("References");
     references.append(textElement("p",
       "Add or remove reference URLs in Pack Chat. Accepted changes update this Canvas."));
@@ -13491,9 +13739,9 @@ function renderContent(): void {
           renderChatPanel();
         },
         onOpenPackReferences: () => {
-          packView = "references";
-          render();
+          openPackReferences();
         },
+        setWorkspaceNotice: setPackWorkspaceNotice,
         onBeforeCanvasEdit: async () => {
           if (packChatRequestActive) await stopPackChatRequest();
           if (packIntakeRequestActive) await stopPackIntakeRequest();
@@ -13632,18 +13880,15 @@ function renderContent(): void {
         })),
         getPackBrowserId: () => m1dReferenceBrowserState?.browserId ?? null,
         openReference: async (referenceId) => {
-          packView = "references";
-          render();
           await openPackReference(referenceId);
         },
         addPackToDemo
       });
     }
     if (packCreatorHost.parentElement !== content) content.replaceChildren(packCreatorHost);
-    if (packEditorPanel) packEditorPanel.hidden = packView !== "editor";
+    if (packEditorPanel) packEditorPanel.hidden = false;
     if (packReferencePanel) {
-      packReferencePanel.hidden = packView === "editor";
-      renderPackReferencePanel(packReferencePanel);
+      packReferencePanel.hidden = true;
     }
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
     return;
@@ -15106,6 +15351,9 @@ async function closeM1dReferenceBrowser(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
     if (!state) {
+      m1dBrowserPaneOpen = false;
+      m1dBrowserTabActive = false;
+      render();
       return;
     }
     m1dBrowserCleanup.remember(state.browserId);
@@ -18589,6 +18837,7 @@ mustGet<HTMLButtonElement>("#show-canvas").addEventListener("click", () =>
 mustGet<HTMLButtonElement>("#show-chat").addEventListener("click", () =>
   setPanelCollapsed("chat", false));
 canvasTabs.addEventListener("keydown", handleEditionCanvasTabKeydown);
+document.addEventListener("keydown", handlePackReferenceBackKeydown);
 configurePanelSplitter(projectsSplitter, "projects");
 configurePanelSplitter(chatSplitter, "chat");
 window.addEventListener("resize", syncPanelLayout);

@@ -42,8 +42,11 @@ Check distinct component states against separate reviewed screenshots.
    original contrast and hierarchy. Rebuild when source or evidence changes.
 4. **Confirm once and finish.** Rerun affected cases and any cases cleared
    by the host. Use the host result for every case: `Matched`,
-   `Differences found`, or `Evidence missing`. Stop after this pass. List
-   residual gaps by case and explain what evidence would resolve them.
+   `Differences found`, or `Evidence missing`. Confirm a repaired case once
+   after it falls below 1%. If it still fails after this turn's repair limit,
+   resume that case in the next host continuation until it falls below 1%
+   or the host reports a missing-input or safety blocker. List residual
+   gaps by case and explain what evidence or decision would resolve them.
    If the host refuses completion, report the blockers and leave a draft.
    A recorded difference is not a match or library approval.
 

@@ -6,6 +6,7 @@ import { fluentIcon, type FluentIconName } from "../fluent.js";
 import {
   componentCategory,
   componentPackEditorModel,
+  componentPackCoverageGroups,
   componentPackStateLabels,
   componentResultStatus,
   createComponentPackEditorState,
@@ -23,7 +24,9 @@ export interface ComponentPackEditorOptions {
   onDraftChat(text: string): void;
   listDependencies?(query: string): Promise<PackDependencyChoiceV1[]>;
   onSetDependencies?(dependencies: PackDependencyPinV1[]): Promise<void>;
-  onOpenReferences(): void;
+  getReferences?(): Array<{ referenceId: string; url: string }>;
+  onOpenReference?(referenceId: string): void;
+  onOpenReferences?(): void;
   onOpenBrowser(): void;
   onPreview(componentId: string, profileId: string, stateId: string): Promise<void>;
   onRetryPreview(): Promise<void>;
@@ -51,7 +54,27 @@ const viewLabels: Array<[ComponentPackEditorView, string, string]> = [
   ["patterns", "Pages and forms", "document"],
   ["dependencies", "Dependencies", "link"],
   ["coverage", "Coverage", "check"],
+  ["sources", "Sources and evidence", "document"],
 ];
+
+export function dependencyDisplay(
+  pin: PackDependencyPinV1,
+  choices: PackDependencyChoiceV1[],
+): { label: string; detail: string } {
+  const exact = choices.find((choice) =>
+    choice.packId === pin.packId &&
+    choice.version === pin.version &&
+    choice.contentHash === pin.contentHash);
+  return exact
+    ? {
+        label: `${exact.name} · ${exact.version}`,
+        detail: `Pack ID ${pin.packId} · ${pin.contentHash}`,
+      }
+    : {
+        label: "Pinned Pack version not found",
+        detail: `Version ${pin.version} · Pack ID ${pin.packId} · ${pin.contentHash}`,
+      };
+}
 
 function renderDependencies(
   host: HTMLElement,
@@ -104,11 +127,18 @@ function renderDependencies(
     for (const pin of model.dependencies) {
       const row = element("div", "component-pack-queue-row");
       const copy = element("div");
+      const initial = dependencyDisplay(pin, []);
+      const name = element("strong", "", initial.label);
+      const details = element("span", "component-pack-muted", initial.detail);
       copy.append(
-        element("strong", "", pin.packId),
-        element("span", "component-pack-muted",
-          `Version ${pin.version} · ${pin.contentHash.slice(0, 12)}…`),
+        name,
+        details,
       );
+      void options.listDependencies?.("").then((choices) => {
+        const display = dependencyDisplay(pin, choices);
+        name.textContent = display.label;
+        details.textContent = display.detail;
+      }).catch(() => undefined);
       row.append(copy,
         button("Upgrade", () => options.onDraftChat(
           `Upgrade ${pin.packId} from version ${pin.version}. Ask me to choose a replacement version before changing the pin.`
@@ -121,6 +151,117 @@ function renderDependencies(
     }
   }
   host.append(page);
+}
+
+function openSources(
+  state: ComponentPackEditorState,
+  options: ComponentPackEditorOptions,
+  render: () => void,
+): void {
+  state.view = "sources";
+  state.navigatorOpen = false;
+  render();
+  options.onOpenReferences?.();
+}
+
+function renderSources(
+  host: HTMLElement,
+  model: ComponentPackEditorModel,
+  options: ComponentPackEditorOptions,
+): void {
+  const page = element("section", "component-pack-page");
+  page.append(
+    element("h2", "", "Sources and evidence"),
+    element("p", "component-pack-muted",
+      "Inspect reference addresses and saved evidence. Change sources in Pack Chat."),
+  );
+
+  const references = element("section", "component-pack-section");
+  references.append(element("h3", "", "Reference addresses"));
+  const savedReferences = options.getReferences?.() ?? [];
+  if (!savedReferences.length) {
+    references.append(element("p", "component-pack-muted", "No reference addresses are saved."));
+  }
+  for (const reference of savedReferences) {
+    const row = element("div", "component-pack-queue-row");
+    row.append(element("span", "", reference.url));
+    if (options.onOpenReference) {
+      row.append(button("Open in browser",
+        () => options.onOpenReference?.(reference.referenceId), "component-pack-link"));
+    }
+    references.append(row);
+  }
+  page.append(references);
+
+  const evidence = element("section", "component-pack-section");
+  evidence.append(element("h3", "", "Saved evidence"));
+  if (!model.snapshot.selectedEvidence.length) {
+    evidence.append(element("p", "component-pack-muted",
+      "No evidence is saved. Capture and review a page in Browser."));
+  }
+  for (const receipt of model.snapshot.selectedEvidence) {
+    const card = element("article", "component-pack-evidence-card");
+    const title = element("div", "component-pack-heading-row");
+    title.append(
+      element("strong", "", `${receipt.representation} evidence`),
+      badge(receipt.review === "reviewed" ? "Reviewed" : receipt.review === "rejected" ? "Rejected" : "Needs review",
+        receipt.review === "reviewed" ? "positive" : receipt.review === "rejected" ? "danger" : "warning"),
+    );
+    card.append(title,
+      element("span", "component-pack-muted",
+        `Captured ${new Date(receipt.capturedAt).toLocaleString()}`));
+    const preview = element("div", "component-pack-evidence-preview");
+    renderEvidencePreview(preview, receipt.evidenceId, options,
+      `${receipt.representation} evidence`);
+    card.append(preview);
+    evidence.append(card);
+  }
+  page.append(evidence);
+  host.append(page);
+}
+
+export function evidencePreviewKind(mimeType: string): "image" | "text" | "unsupported" {
+  if (/^image\/(?:png|jpeg|webp|gif)$/iu.test(mimeType)) return "image";
+  if (/^(?:text\/|application\/(?:json|xml|yaml))/u.test(mimeType)) return "text";
+  return "unsupported";
+}
+
+function renderEvidencePreview(
+  host: HTMLElement,
+  evidenceId: string,
+  options: ComponentPackEditorOptions,
+  alt: string,
+): void {
+  host.replaceChildren(element("span", "component-pack-loading", "Loading evidence…"));
+  void options.loadEvidence(evidenceId).then((result) => {
+    if (!host.isConnected) return;
+    const kind = evidencePreviewKind(result.mimeType);
+    if (kind === "image") {
+      let binary = "";
+      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
+      }
+      const image = element("img", "component-pack-evidence-image");
+      image.alt = alt;
+      image.loading = "lazy";
+      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      host.replaceChildren(image);
+      return;
+    }
+    if (kind === "text") {
+      const text = element("pre", "component-pack-evidence-text");
+      text.textContent = new TextDecoder().decode(result.bytes);
+      host.replaceChildren(text);
+      return;
+    }
+    host.replaceChildren(element("span", "component-pack-muted",
+      `Saved evidence is ${result.mimeType || "an unknown format"}.`));
+  }).catch(() => {
+    if (host.isConnected) {
+      host.replaceChildren(element("span", "component-pack-notice-error",
+        "This saved evidence could not be loaded."));
+    }
+  });
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(
@@ -485,7 +626,12 @@ function renderOverview(
       title: gap,
       detail: "Review the affected comparison",
       action: "View comparison",
-      run: () => { state.view = /Pattern/u.test(gap) ? "patterns" : "components"; render(); },
+      run: () => {
+        state.view = model.patterns.some((pattern) => gap.startsWith(`${pattern.name}:`))
+          ? "patterns"
+          : "components";
+        render();
+      },
     })),
   ];
   const reviewedAbsence = model.coverage.pages.find((item) => item.note?.startsWith("Not present"));
@@ -496,7 +642,7 @@ function renderOverview(
       title: reviewedAbsence.label,
       detail: reviewedAbsence.note!,
       action: "View evidence",
-      run: options.onOpenReferences,
+      run: () => openSources(state, options, render),
     });
   }
   if (!items.length) {
@@ -602,14 +748,17 @@ function renderOverview(
 function renderDesign(
   host: HTMLElement,
   model: ComponentPackEditorModel,
+  state: ComponentPackEditorState,
   options: ComponentPackEditorOptions,
+  render: () => void,
 ): void {
   const page = element("section", "component-pack-page");
   const heading = element("div", "component-pack-heading-row");
   const title = element("div");
   title.append(element("h2", "", "Design values"),
     element("p", "component-pack-muted", "Measured values from the captured interface."));
-  heading.append(title, button("View evidence", options.onOpenReferences, "component-pack-link"));
+  heading.append(title, button("View evidence",
+    () => openSources(state, options, render), "component-pack-link"));
   page.append(heading);
   const grid = element("div", "component-pack-design-grid");
   for (const [categoryId, label] of Object.entries(packDesignCategories)) {
@@ -633,7 +782,7 @@ function renderDesign(
         }
         row.append(element("span", "", value.role), element("code", "", value.value));
         if (value.evidenceId) {
-          row.append(button("Evidence", options.onOpenReferences, "component-pack-link"));
+          row.append(button("Evidence", () => openSources(state, options, render), "component-pack-link"));
         }
         section.append(row);
       }
@@ -660,6 +809,7 @@ function previewPanes(
   state: ComponentPackEditorState,
   options: ComponentPackEditorOptions,
   kind: "component" | "pattern",
+  onOpenSources: () => void,
 ): { host: HTMLElement; previewTarget: HTMLElement } {
   const wrapper = element("div", "component-pack-comparison-wrap");
   wrapper.classList.add(`component-pack-${kind}-comparison`);
@@ -688,7 +838,7 @@ function previewPanes(
   original.dataset.side = "original";
   const originalBar = element("header", "component-pack-pane-bar");
   originalBar.append(element("strong", "", "Original capture"),
-    button("View evidence", options.onOpenReferences, "component-pack-link"));
+    button("View evidence", onOpenSources, "component-pack-link"));
   const evidenceId = kind === "component"
     ? [...model.componentResults.values()].find((item) =>
         item.componentId === state.componentId && item.profileId === state.profileId &&
@@ -866,7 +1016,8 @@ function renderComponents(
   pixels.setAttribute("aria-pressed", String(state.showPixels));
   comparisonHeading.append(pixels);
   page.append(comparisonHeading);
-  const panes = previewPanes(model, state, options, "component");
+  const panes = previewPanes(model, state, options, "component",
+    () => openSources(state, options, render));
   if (state.showPixels) panes.host.classList.add("show-pixels");
   page.append(panes.host);
 
@@ -937,7 +1088,8 @@ function renderPatterns(
   toolbar.append(regions, pixels);
   page.append(toolbar);
 
-  const panes = previewPanes(model, state, options, "pattern");
+  const panes = previewPanes(model, state, options, "pattern",
+    () => openSources(state, options, render));
   if (state.showRegions) panes.host.classList.add("show-regions");
   if (state.showPixels) panes.host.classList.add("show-pixels");
   page.append(panes.host);
@@ -991,24 +1143,45 @@ function renderCoverage(
   const coverage = model.coverage;
   const summary = element("div", "component-pack-summary");
   summary.append(
-    element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design categories measured`),
-    element("span", "", `${coverage.components.count} / ${coverage.components.total} component cases compared`),
-    element("span", "", `${coverage.patterns.count} / ${coverage.patterns.total} pattern cases compared`),
+    element("span", "", `${coverage.pages.filter((item) => item.count >= item.target).length} / ${coverage.pages.length} page types complete`),
+    element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design value groups complete`),
+    element("span", "", `${coverage.componentStates.filter((item) => item.count >= item.total).length} / ${coverage.componentStates.length} components complete`),
   );
   page.append(summary);
-  const sections: Array<[string, string[]]> = [
-    ["Blocks completion", [...coverage.blockers, ...coverage.fidelityMissing]],
-    ["Remaining differences or evidence gaps", coverage.residualGaps],
-  ];
-  for (const [label, gaps] of sections) {
-    if (!gaps.length) continue;
-    page.append(element("h3", "", `${label} (${gaps.length})`));
-    for (const gap of gaps) {
-      const row = element("div", "component-pack-coverage-gap");
-      row.append(element("span", "", gap), button("Ask to recapture", () =>
-        options.onDraftChat(`Recapture evidence for: ${gap}`), "component-pack-link"));
-      page.append(row);
+  for (const group of componentPackCoverageGroups(coverage)) {
+    const section = element("section", "component-pack-coverage-group");
+    const heading = element("div", "component-pack-coverage-group-heading");
+    const title = element("div");
+    title.append(element("h3", "", group.title), element("p", "component-pack-muted", group.summary));
+    heading.append(title);
+    if (group.missing.length) {
+      heading.append(button("Ask to capture missing evidence", () =>
+        options.onDraftChat(group.prompt), "component-pack-link"));
     }
+    section.append(heading);
+    for (const gap of group.missing) {
+      const row = element("div", "component-pack-coverage-gap missing");
+      row.append(element("span", "", gap));
+      section.append(row);
+    }
+    if (group.complete.length) {
+      const complete = element("details", "component-pack-coverage-complete");
+      complete.append(element("summary", "", `Show ${group.complete.length} complete ${group.complete.length === 1 ? "item" : "items"}`));
+      const list = element("ul");
+      for (const item of group.complete) list.append(element("li", "", item));
+      complete.append(list);
+      section.append(complete);
+    }
+    page.append(section);
+  }
+  if (coverage.residualGaps.length) {
+    const section = element("section", "component-pack-coverage-group");
+    section.append(element("h3", "", "Differences after comparison"),
+      element("p", "component-pack-muted", `${coverage.residualGaps.length} saved items differ from the reviewed evidence.`));
+    for (const gap of coverage.residualGaps) {
+      section.append(element("div", "component-pack-coverage-gap missing", gap));
+    }
+    page.append(section);
   }
   page.append(element("h3", "component-pack-section-heading", "Page types"));
   const table = element("table", "component-pack-coverage-table");
@@ -1023,7 +1196,7 @@ function renderCoverage(
       element("td", "", item.note ?? `${item.count} / ${item.target}`),
       element("td"));
     const action = item.note?.startsWith("Not present")
-      ? button("View evidence", options.onOpenReferences, "component-pack-link")
+      ? button("View evidence", () => openSources(state, options, render), "component-pack-link")
       : button("Open patterns", () => { state.view = "patterns"; render(); }, "component-pack-link");
     row.lastElementChild?.append(action);
     body.append(row);
@@ -1056,7 +1229,7 @@ export function renderComponentPackEditor(
     renderNavigator(layout, model, state, render);
     const content = element("div", "component-pack-content");
     if (state.view === "overview") renderOverview(content, model, state, options, render);
-    else if (state.view === "design") renderDesign(content, model, options);
+    else if (state.view === "design") renderDesign(content, model, state, options, render);
     else if (state.view === "components") {
       const result = renderComponents(content, model, state, options, render);
       previewTarget = result.previewTarget;
@@ -1076,7 +1249,8 @@ export function renderComponentPackEditor(
         void options.onPreview(component.componentId, state.profileId,
           component.stateId ?? state.patternStateId);
       }
-    } else if (state.view === "dependencies") renderDependencies(content, model, options);
+    }     else if (state.view === "dependencies") renderDependencies(content, model, options);
+    else if (state.view === "sources") renderSources(content, model, options);
     else renderCoverage(content, model, state, options, render);
     layout.append(content);
     host.append(layout);
