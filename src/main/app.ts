@@ -1,4 +1,5 @@
 import { showInNormalState } from "./window-show.js";
+import { registerOutputStreamErrorHandlers } from "./output-stream-errors.js";
 import {
   app,
   BrowserWindow,
@@ -154,6 +155,7 @@ import {
   createElectronSmokeDraftClientFactory
 } from "./electron-smoke.js";
 
+registerOutputStreamErrorHandlers();
 registerPackPreviewScheme(protocol);
 
 const electronSmoke = process.argv.includes("--m1-electron-smoke");

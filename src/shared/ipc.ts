@@ -257,6 +257,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   savePackChatDraft(
     binding: import("./pack-creator.js").PackWorkspaceBindingV1,
     draft: string,
+    packReferences?: import("./pack-chat.js").PackChatPackReferenceV1[],
   ): Promise<import("./pack-chat.js").PackChatStateV1>;
   preparePackChat(
     request: import("./pack-chat.js").PackChatPrepareRequestV1,

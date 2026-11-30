@@ -3022,23 +3022,29 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         acceptedPackDetails = null;
       }
 
+      const iconChoices = await options.api.listPackDependencies("");
+      if (!mounted || token !== acceptedLibraryGeneration) return;
+      const iconVersions = new Set(iconChoices.map((choice) =>
+        `${choice.packId}@${choice.version}:${choice.contentHash}`));
+      acceptedPackSummaries = new Map([
+        ...acceptedPackSummaries,
+        ...iconChoices.map((choice) => [
+          `${choice.packId}@${choice.version}:${choice.contentHash}`,
+          { name: choice.name, kind: "Icon collection" },
+        ] as const),
+      ]);
       acceptedLibraryLoading = false;
       render();
       const summaries = await Promise.all(records.map(async (record) => {
         const key = `${record.packId}@${record.version}:${record.contentHash}`;
         const cached = acceptedPackSummaries.get(key);
         if (cached) return [key, cached] as const;
-        try {
-          const pack = await options.api.loadAcceptedPack(record.packId, record.version);
-          if (pack && pack.record.packId === record.packId &&
-              pack.record.version === record.version &&
-              pack.record.contentHash === record.contentHash) {
-            return [key, { name: pack.name, kind: "Component Pack" }] as const;
-          }
-          return [key, { name: "Accepted icon collection", kind: "Icon collection" }] as const;
-        } catch {
-          return [key, { name: "Accepted Pack", kind: "Pack" }] as const;
+        if (iconVersions.has(key)) return [key, acceptedPackSummaries.get(key)!] as const;
+        const pack = await options.api.loadAcceptedPack(record.packId, record.version);
+        if (pack && pack.record.contentHash === record.contentHash) {
+          return [key, { name: pack.name, kind: "Component Pack" }] as const;
         }
+        throw new Error(`Accepted Pack ${record.packId} version ${record.version} is missing.`);
       }));
       if (!mounted || token !== acceptedLibraryGeneration) return;
       acceptedPackSummaries = new Map(summaries);
@@ -3062,12 +3068,31 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     render();
     try {
       let loadedComponent: AcceptedPackBrowserItemV1 | null = null;
-      let componentError: unknown = null;
-      try {
-        loadedComponent = await options.api.loadAcceptedPack(record.packId, record.version);
-      } catch (error) {
-        componentError = error;
+      const key = `${record.packId}@${record.version}:${record.contentHash}`;
+      const kind = acceptedPackSummaries.get(key)?.kind;
+      let loadedIcon:
+        NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
+      if (kind === "Icon collection") {
+        loadedIcon = await options.api.loadAcceptedPackIconCollection(
+          record.packId, record.version);
+        if (!loadedIcon) {
+          throw new Error(
+            `Accepted icon Pack version ${record.version} was not found. Refresh the library and try again.`,
+          );
+        }
       }
+      if (!mounted || token !== acceptedLibraryGeneration) return;
+      if (loadedIcon) {
+        if (loadedIcon.record.packId !== record.packId ||
+            loadedIcon.record.version !== record.version ||
+            loadedIcon.record.contentHash !== record.contentHash ||
+            loadedIcon.manifest.kind !== "icon-collection") {
+          throw new Error("The accepted icon Pack changed while it was being opened. Refresh the library and try again.");
+        }
+        acceptedIconPackDetails = loadedIcon;
+        return;
+      }
+      loadedComponent = await options.api.loadAcceptedPack(record.packId, record.version);
       if (!mounted || token !== acceptedLibraryGeneration) return;
       if (loadedComponent) {
         if (loadedComponent.record.packId !== record.packId ||
@@ -3077,20 +3102,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
         acceptedPackDetails = loadedComponent;
         acceptedLibraryComponentId = loadedComponent.components[0]?.componentId ?? "";
-      } else {
-        const iconPack = await options.api.loadAcceptedPackIconCollection(record.packId, record.version);
-        if (!mounted || token !== acceptedLibraryGeneration) return;
-        if (!iconPack) {
-          if (componentError instanceof Error) throw componentError;
-          throw new Error(`Accepted Pack version ${record.version} was not found. Refresh the library and try again.`);
-        }
-        if (iconPack.record.packId !== record.packId ||
-            iconPack.record.version !== record.version ||
-            iconPack.record.contentHash !== record.contentHash ||
-            iconPack.manifest.kind !== "icon-collection") {
-          throw new Error("The accepted icon Pack changed while it was being opened. Refresh the library and try again.");
-        }
-        acceptedIconPackDetails = iconPack;
+      }
+      if (!loadedComponent) {
+        throw new Error(`Accepted Pack version ${record.version} was not found. Refresh the library and try again.`);
       }
     } catch (error) {
       if (!mounted || token !== acceptedLibraryGeneration) return;

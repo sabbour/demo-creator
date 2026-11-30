@@ -169,6 +169,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { workspaceId: "workspace-1" },
     "draft",
+    [],
   ), "chat-draft");
   assert.equal(await handlers.get(packCreatorIpcChannels.chatPrepare)!(
     "trusted",

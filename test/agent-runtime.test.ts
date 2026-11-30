@@ -175,6 +175,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_build",
       "pack_workspace_run",
       "pack_list_dependency_choices",
+      "pack_propose_dependency_pin",
       "pack_search_dependency_icons",
       "pack_fetch_source_file",
       "pack_list_archive_entries",
@@ -277,12 +278,13 @@ test("ignores profile front matter configuration and scopes tools and skills per
       agentRuntimeDirectory: runtimeDir,
       browserTools: allBrowserTools,
     });
-    assert.deepEqual(packComponents.tools.map((tool) => tool.name).slice(-6), [
+    assert.deepEqual(packComponents.tools.map((tool) => tool.name).slice(-7), [
       "pack_workspace_list",
       "pack_workspace_read",
       "pack_workspace_write",
       "pack_build",
       "pack_list_dependency_choices",
+      "pack_propose_dependency_pin",
       "pack_search_dependency_icons",
     ]);
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_screenshot"), false);
@@ -407,6 +409,7 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
     "pack_build",
     "pack_workspace_run",
     "pack_list_dependency_choices",
+    "pack_propose_dependency_pin",
     "pack_search_dependency_icons",
   ].map(fakeTool);
   const toolNames = (taskName: Parameters<typeof assembleAgentTaskRuntime>[0]) =>
@@ -453,6 +456,7 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(components.includes("browser_compare_component_screenshots"), true);
   assert.equal(components.includes("browser_compare_pattern_screenshots"), true);
   assert.equal(components.includes("pack_list_dependency_choices"), true);
+  assert.equal(components.includes("pack_propose_dependency_pin"), true);
   assert.equal(components.includes("pack_search_dependency_icons"), true);
 
   const candidate = toolNames("pack-candidate");

@@ -31,6 +31,8 @@ import {
   packIconAcquisitionChangeSchemaV2,
   packIconChatResponseSchemaV2,
   packChatReviewSchemaV1,
+  packChatPackReferenceSchemaV1,
+  type PackChatPackReferenceV1,
   packChatSendRequestSchemaV1,
   packChatStateSchemaV1,
   packChatStopRequestSchemaV1,
@@ -80,6 +82,27 @@ const componentCandidateContinuationMessage =
   "The first candidate is saved. Continue the coverage plan with the workspace tools: capture the " +
   "remaining pages, components, and states, write the records, build the preview, compare every case, " +
   "repair the differences, and run pack_build to complete the Pack.";
+
+function packReferencePinIntent(
+  message: string,
+  reference: PackChatPackReferenceV1,
+): "add" | "replace" | null {
+  const before = message.slice(0, reference.start);
+  const separators = [...before.matchAll(/[\n!?]|\.\s/gu)];
+  const boundary = separators.at(-1)?.index ?? -1;
+  const clause = before.slice(boundary + 1);
+  const afterReference = message.slice(reference.end);
+  const sentenceTail = afterReference.split(/[\n!]|\.\s/u, 1)[0]!;
+  if (sentenceTail.includes("?")) return null;
+  const verbs = [...clause.matchAll(
+    /\b(use|reuse|add|pin|include|replace|upgrade|switch|change|update)\b/giu,
+  )];
+  const verb = verbs.at(-1)?.[1]?.toLocaleLowerCase();
+  if (!verb) return null;
+  return ["replace", "upgrade", "switch", "change", "update"].includes(verb)
+    ? "replace"
+    : "add";
+}
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
@@ -257,6 +280,7 @@ interface PendingPackChatReview {
   context: string;
   preserveDraft: boolean;
   mode: PackChatExecutionMode;
+  packReferences: PackChatPackReferenceV1[];
   attachments: import("../shared/resources.js").ResourceBlob[];
   evidence: Map<string, PreparedPackEvidenceV1>;
   /** The request that this host-made continuation extends. Its Stop also stops the continuation. */
@@ -267,6 +291,7 @@ interface ActivePackChatRequest extends PendingPackChatReview {
   controller: AbortController;
   completion: Promise<PackChatStateV1> | null;
   canvasToolUpdated: boolean;
+  dependencyChangeSetId?: string;
   selfCommitDepth?: number;
   requestedDownload?: {
     inventory: PackBrowserIconInventorySummaryV2;
@@ -1812,7 +1837,6 @@ export class PackCreatorWorkspaceService {
       name: state.scope.productName.trim() || (state.kind === "icons" ? "Icon collection setup" : "Pack setup"),
     }));
   }
-
   private requirePackIntake(window: ReferenceBrowserWindow, intakeId: string): PackIntakeStateV1 {
     const state = this.packIntakes.get(window);
     if (window.isDestroyed() || !state || state.intakeId !== intakeId) {
@@ -2886,6 +2910,128 @@ export class PackCreatorWorkspaceService {
         },
       ),
       tool(
+        "pack_propose_dependency_pin",
+        "Propose an explicit add or replacement using only an exact accepted icon Pack reference selected in this request.",
+        {
+          action: { type: "string", enum: ["add", "replace"] },
+          packId: { type: "string" },
+        },
+        ["action", "packId"],
+        async (raw, signal) => {
+          const { action, packId } = z.strictObject({
+            action: z.enum(["add", "replace"]),
+            packId: packIdSchema,
+          }).parse(raw);
+          const active = this.activePackChatRequests.get(window);
+          if (!active || active.workspace.kind !== "component") {
+            throw new Error("Pin an icon Pack only from the active Component Pack Chat request.");
+          }
+          if (active.mode === "plan") {
+            throw new Error("Plan mode cannot propose or save dependency pins.");
+          }
+          if (active.dependencyChangeSetId) {
+            throw new Error("This request already proposed an exact dependency pin.");
+          }
+          const references = await this.validatePackChatReferences(
+            active.review.message,
+            active.packReferences,
+            signal,
+          );
+          const reference = references.find((item) => item.packId === packId);
+          if (!reference) {
+            throw new Error("Choose the exact accepted icon Pack with @ before proposing a pin.");
+          }
+          const intent = packReferencePinIntent(active.review.message, reference);
+          if (intent !== action) {
+            throw new Error(
+              "The message only references the Pack. Ask explicitly to add or replace that exact pin.",
+            );
+          }
+          const { workspace, snapshot, binding } = assertCurrent();
+          if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+          const currentPin = snapshot.candidate!.output.dependencies.find((pin) => pin.packId === packId);
+          if (action === "add" && currentPin) {
+            throw new Error("The Pack already has this dependency. Use replace to change its exact version.");
+          }
+          if (action === "replace" && !currentPin) {
+            throw new Error("The Pack has no dependency to replace. Use add for a new pin.");
+          }
+          const candidate = validatePackCandidateOutput({
+            ...snapshot.candidate!.output,
+            dependencies: [
+              ...snapshot.candidate!.output.dependencies.filter((pin) => pin.packId !== packId),
+              {
+                packId: reference.packId,
+                version: reference.version,
+                contentHash: reference.contentHash,
+              },
+            ],
+          }, candidateSelection(snapshot));
+          const changeSet: PackChatChangeSetV1 = {
+            changeSetId: `change-${randomUUID()}`,
+            requestId: active.review.reviewId,
+            binding,
+            summary: `${action === "add" ? "Pin" : "Replace with"} ${reference.name} version ${reference.version}.`,
+            candidate,
+            candidateHash: computePackCandidateHash(candidate, sha256),
+            contentHash: computePackCandidateHash(candidate, sha256),
+            status: "proposed",
+            mode: active.mode,
+            packReferences: [reference],
+          };
+          await this.mutatePackChat(window, snapshot.workspaceId, (state) => {
+            this.assertPackChatWorkspaceCurrent(window, {
+              kind: "component",
+              workspace,
+            }, active.review.binding);
+            if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+            active.dependencyChangeSetId = changeSet.changeSetId;
+            return {
+              ...state,
+              changeSets: [
+                ...state.changeSets.map((item) => item.status === "proposed"
+                  ? { ...item, status: "stale" as const }
+                  : item),
+                changeSet,
+              ].slice(-50),
+            };
+          });
+          if (active.mode === "autopilot") {
+            const accepted = await this.withActivePackToolWrite(window, () =>
+              this.acceptPackChatChangeSetCore(window, {
+                binding: this.bindingForPackChatWorkspace(window, {
+                  kind: "component",
+                  workspace,
+                }),
+                changeSetId: changeSet.changeSetId,
+                contentHash: packChatStoredContentHash(changeSet),
+              }, undefined, active));
+            delete active.dependencyChangeSetId;
+            return JSON.stringify({
+              status: "accepted",
+              action,
+              pin: {
+                packId: reference.packId,
+                version: reference.version,
+                contentHash: reference.contentHash,
+              },
+              changeSetId: changeSet.changeSetId,
+              revision: accepted.revision,
+            });
+          }
+          return JSON.stringify({
+            status: "proposed",
+            action,
+            pin: {
+              packId: reference.packId,
+              version: reference.version,
+              contentHash: reference.contentHash,
+            },
+            changeSetId: changeSet.changeSetId,
+          });
+        },
+      ),
+      tool(
         "pack_search_dependency_icons",
         "Search the exact pinned icon Pack dependencies by saved name, category, or keyword. " +
           "Use visual-match with current reviewed Pack evidence to rank safe SVG and PNG candidates.",
@@ -2906,7 +3052,7 @@ export class PackCreatorWorkspaceService {
           limit: { type: "integer", minimum: 1, maximum: 64 },
         },
         ["mode"],
-        async (raw) => this.searchPackDependencyIcons(window, raw),
+        async (raw, signal) => this.searchPackDependencyIcons(window, raw, signal),
       ),
       tool(
         "pack_workspace_list",
@@ -3718,6 +3864,7 @@ export class PackCreatorWorkspaceService {
           }
           const workspace = this.requireWorkspace(window);
           const snapshot = workspace.service.currentSnapshot();
+          const binding = workspaceBinding(snapshot);
           if (!snapshot.coveragePlan) {
             throw new Error("Save the coverage plan in the Canvas before capturing screenshots.");
           }
@@ -4878,6 +5025,93 @@ export class PackCreatorWorkspaceService {
     return this.options.library.listDependencyChoices(query);
   }
 
+  private async validatePackChatReferences(
+    message: string,
+    values: readonly PackChatPackReferenceV1[],
+    signal?: AbortSignal,
+  ): Promise<PackChatPackReferenceV1[]> {
+    const references = z.array(packChatPackReferenceSchemaV1).max(32).parse(values);
+    const byPack = new Map<string, PackChatPackReferenceV1>();
+    for (const reference of references) {
+      if (references.some((other) => other !== reference &&
+          other.start < reference.end && other.end > reference.start)) {
+        throw new Error("Pack mentions overlap. Choose each accepted Pack version again.");
+      }
+      if (message.slice(reference.start, reference.end) !== `@${reference.label}`) {
+        throw new Error(`The ${reference.name} version ${reference.version} mention changed. Select it again.`);
+      }
+      const previous = byPack.get(reference.packId);
+      if (previous && (previous.version !== reference.version ||
+          previous.contentHash !== reference.contentHash)) {
+        throw new Error(
+          `The message selects conflicting versions of "${reference.name}". Choose one version.`);
+      }
+      byPack.set(reference.packId, reference);
+    }
+    if (!references.length) return references;
+    if (!this.options.library) throw new Error("The local Pack library is unavailable.");
+    const choices = await this.listPackDependencies("");
+    for (const reference of references) {
+      if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+      const matches = choices.filter((choice) =>
+        choice.packId === reference.packId && choice.version === reference.version);
+      if (!matches.length) {
+        throw new Error(`Accepted Pack "${reference.name}" version ${reference.version} is no longer available. Choose it again.`);
+      }
+      if (matches.length !== 1 || matches[0]!.contentHash !== reference.contentHash ||
+          matches[0]!.name !== reference.name) {
+        throw new Error(`Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`);
+      }
+      const duplicateNameVersion = choices.filter((choice) =>
+        choice.name === reference.name && choice.version === reference.version).length > 1;
+      const expectedLabel = duplicateNameVersion
+        ? `${reference.name} @ ${reference.version} (${reference.packId})`
+        : `${reference.name} @ ${reference.version}`;
+      if (reference.label !== expectedLabel) {
+        throw new Error(`The ${reference.name} version ${reference.version} mention is ambiguous. Choose it again.`);
+      }
+      const loaded = await this.options.library!.loadIconCollection(
+        reference.packId,
+        reference.version,
+      );
+      if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+      if (!loaded || loaded.record.contentHash !== reference.contentHash ||
+          loaded.manifest.identity.name !== reference.name ||
+          loaded.manifest.identity.packId !== reference.packId ||
+          loaded.manifest.identity.version !== reference.version) {
+        throw new Error(`Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`);
+      }
+    }
+    return references;
+  }
+
+  private async validatePackPinReferences(
+    candidate: PackChatStateV1["changeSets"][number],
+    state: PackChatStateV1,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!("candidate" in candidate) || !candidate.packReferences?.length) return;
+    const userMessage = state.messages.find((message) =>
+      message.requestId === candidate.requestId && message.role === "user")?.text;
+    if (!userMessage) throw new Error("The Pack mention request is no longer available.");
+    const references = await this.validatePackChatReferences(
+      userMessage,
+      candidate.packReferences,
+      signal,
+    );
+    for (const reference of references) {
+      const pin = candidate.candidate.dependencies.find((item) => item.packId === reference.packId);
+      if (pin && (pin.version !== reference.version || pin.contentHash !== reference.contentHash)) {
+        throw new Error(
+          `The proposed pin conflicts with @${reference.label}. Keep the exact ${reference.version} selection or choose another Pack version.`);
+      }
+      if (!pin) {
+        throw new Error(
+          `The proposed change does not pin @${reference.label}. Ask for that exact Pack version.`);
+      }
+    }
+  }
+
   async listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>> {
     if (!this.options.library) throw new Error("The local Pack library is unavailable.");
     return this.options.library.listDependents(packId);
@@ -4886,16 +5120,33 @@ export class PackCreatorWorkspaceService {
   async searchPackDependencyIcons(
     window: ReferenceBrowserWindow,
     requestValue: unknown,
+    signal?: AbortSignal,
   ): Promise<string> {
+    if (signal?.aborted) throw new Error("Pack Chat request stopped.");
     const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
+    const binding = workspaceBinding(snapshot);
     const request = packDependencySearchRequestSchemaV1.parse(requestValue);
     if (!this.options.library || !snapshot.candidate?.output.dependencies.length) {
       throw new Error("Add an accepted icon Pack dependency before searching dependency icons.");
     }
-    const icons = await this.options.library.resolveDependencyPins(
-      snapshot.candidate.output.dependencies,
+    const chat = await this.options.store.loadChat(snapshot.workspaceId, "components");
+    const pendingReferences = chat.changeSets
+      .filter((item): item is PackChatChangeSetV1 =>
+        item.status === "proposed" && "candidate" in item)
+      .flatMap((item) => item.packReferences ?? []);
+    const pendingPackIds = new Set(pendingReferences.map((reference) => reference.packId));
+    const searchablePins = snapshot.candidate.output.dependencies.filter(
+      (pin) => !pendingPackIds.has(pin.packId),
     );
+    const icons = await this.options.library.resolveDependencyPins(
+      searchablePins,
+    );
+    if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+    if (this.requireWorkspace(window) !== workspace ||
+        !sameBinding(workspaceBinding(workspace.service.currentSnapshot()), binding)) {
+      throw new Error("The Pack workspace changed before dependency icon search completed.");
+    }
     if (request.mode === "search") {
       const terms = request.query.toLocaleLowerCase().split(/\s+/u).filter(Boolean);
       const matched = icons.filter((icon) =>
@@ -4921,6 +5172,7 @@ export class PackCreatorWorkspaceService {
       throw new Error("The dependency icon comparison needs current reviewed Pack evidence.");
     }
     const evidence = await workspace.evidenceStore.read(receipt);
+    if (signal?.aborted) throw new Error("Pack Chat request stopped.");
     if (evidence.mimeType !== "image/png") throw new Error("Visual icon matching needs PNG evidence.");
     if (request.region.width * request.region.height > packLimitsDependencyV1.visualPixels) {
       throw new Error("The dependency icon region exceeds the visual-match pixel limit.");
@@ -5497,14 +5749,17 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     bindingValue: unknown,
     draftValue: unknown,
+    referencesValue: unknown = [],
   ): Promise<PackChatStateV1> {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
     const workspace = this.requirePackChatWorkspace(window, binding);
     this.assertPackChatMigrationComplete(window, binding.workspaceId);
     const draft = z.string().max(16_384).parse(draftValue);
+    const packReferences = z.array(packChatPackReferenceSchemaV1).max(32).parse(referencesValue);
     const state = await this.mutatePackChat(window, binding.workspaceId, (current) => ({
       ...current,
       draft,
+      packReferences,
     }));
     this.assertPackChatWorkspaceCurrent(window, workspace, binding);
     return state;
@@ -5578,9 +5833,17 @@ export class PackCreatorWorkspaceService {
     if (!this.options.model.isModelAvailable(request.modelId) || !generateResponse) {
       throw new Error("Select a current available model before sending Pack Chat.");
     }
+    if (workspace.kind === "icons" && request.packReferences?.length) {
+      throw new Error("Icon Pack references are available only in Component Pack Chat.");
+    }
+    const packReferences = await this.validatePackChatReferences(
+      request.message,
+      request.packReferences ?? [],
+    );
     await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
       ...current,
       draft: request.preserveDraft ? current.draft : request.message,
+      packReferences,
     }));
     const state = await this.options.store.loadChat(
       request.binding.workspaceId,
@@ -5616,7 +5879,7 @@ export class PackCreatorWorkspaceService {
         "no original icon bytes",
       ].join(", ");
       prompt = JSON.stringify({
-        executionMode: mode,
+        ...(mode !== "interactive" ? { executionMode: mode } : {}),
         ...(executionModeDirective ? { executionModeDirective } : {}),
         brief: snapshot.brief,
         selectedIcons: snapshot.assets.filter((asset) => asset.selected).map((asset) => ({
@@ -5678,9 +5941,10 @@ export class PackCreatorWorkspaceService {
         "Pack brief",
         ...(hasCandidate ? ["current candidate"] : []),
         ...(context.selected.length ? [`${context.selected.length} selected evidence ${context.selected.length === 1 ? "item" : "items"}`] : []),
+        ...(packReferences.length ? [`${packReferences.length} exact icon Pack references`] : []),
       ].join(", ");
       prompt = JSON.stringify({
-        executionMode: mode,
+        ...(mode !== "interactive" ? { executionMode: mode } : {}),
         ...(executionModeDirective ? { executionModeDirective } : {}),
         brief: snapshot.brief,
         references: selectedReferences,
@@ -5699,6 +5963,11 @@ export class PackCreatorWorkspaceService {
           receipt.representation === "screenshot" || receipt.representation === "icon")
           .map((receipt) => receipt.evidenceId),
         message: request.message,
+        ...(packReferences.length ? {
+          packReferences: packReferences.map(({ packId, version, contentHash, name }) => ({
+            packId, version, contentHash, name,
+          })),
+        } : {}),
       });
       attachments = context.attachments;
       evidence = context.evidence;
@@ -5716,6 +5985,7 @@ export class PackCreatorWorkspaceService {
       contextSummary,
       evidence: reviewEvidence,
       prompt: request.message,
+      packReferences,
     });
     this.assertPackChatWorkspaceCurrent(window, workspace, request.binding);
     this.clearPendingPackChatReview(window);
@@ -5728,6 +5998,7 @@ export class PackCreatorWorkspaceService {
       context: prompt,
       preserveDraft: request.preserveDraft ?? false,
       mode,
+      packReferences,
     });
     return review;
   }
@@ -5772,6 +6043,21 @@ export class PackCreatorWorkspaceService {
     active: ActivePackChatRequest,
   ): Promise<PackChatStateV1> {
     const { review } = pending;
+    try {
+      active.packReferences = await this.validatePackChatReferences(
+        review.message,
+        pending.packReferences,
+        active.controller.signal,
+      );
+      this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
+      if (this.activePackChatRequests.get(window) !== active ||
+          active.controller.signal.aborted) {
+        throw new Error("The Pack Chat request changed before admission.");
+      }
+    } catch (error) {
+      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      throw error;
+    }
     const saved = await this.options.store.loadChat(
       review.binding.workspaceId,
       this.packChatKind(workspace),
@@ -5780,6 +6066,11 @@ export class PackCreatorWorkspaceService {
       throw error;
     });
     try {
+      if (this.activePackChatRequests.get(window) !== active ||
+          active.controller.signal.aborted) {
+        throw new Error("The Pack Chat request changed before admission.");
+      }
+      this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
       if (saved.revision !== pending.stateRevision ||
           (!pending.preserveDraft && saved.draft !== review.message)) {
         throw new Error("The Pack Chat task changed. Review it again before sending.");
@@ -5787,6 +6078,7 @@ export class PackCreatorWorkspaceService {
       await this.mutatePackChat(window, review.binding.workspaceId, (current) => ({
         ...current,
         draft: pending.preserveDraft ? current.draft : "",
+        packReferences: pending.preserveDraft ? current.packReferences : [],
         messages: [
           ...current.messages.map((message) => message.choice?.status === "pending"
             ? { ...message, choice: { ...message.choice, status: "superseded" as const } }
@@ -5798,6 +6090,7 @@ export class PackCreatorWorkspaceService {
             text: review.message,
             status: "sending" as const,
             createdAt: new Date().toISOString(),
+            ...(pending.packReferences.length ? { packReferences: pending.packReferences } : {}),
           },
         ].slice(-200),
         changeSets: current.changeSets.map((changeSet) => changeSet.status === "proposed"
@@ -5925,7 +6218,23 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     requestValue: unknown,
     ownedChoiceId?: string,
+    guardedRequest?: ActivePackChatRequest,
   ): Promise<PackChatStateV1> {
+    const requestGuard = guardedRequest
+      ? {
+          active: guardedRequest,
+          requestId: guardedRequest.review.reviewId,
+          signal: guardedRequest.controller.signal,
+        }
+      : undefined;
+    const assertRequestCurrent = () => {
+      if (!requestGuard) return;
+      if (requestGuard.signal.aborted ||
+          this.activePackChatRequests.get(window) !== requestGuard.active ||
+          requestGuard.active.review.reviewId !== requestGuard.requestId) {
+        throw new Error("Pack Chat request stopped or changed.");
+      }
+    };
     const request = {
       ...packChatChangeSetRequestSchemaV1.partial({ contentHash: true }).parse(requestValue),
       contentHash: (requestValue as { contentHash?: unknown } | null)?.contentHash,
@@ -5950,6 +6259,8 @@ export class PackCreatorWorkspaceService {
     }
     const stale = changeSet.binding.workspaceId !== request.binding.workspaceId ||
       !hasCurrentContentHash(request, packChatStoredContentHash(changeSet)) ||
+      ("candidate" in changeSet && Boolean(changeSet.packReferences?.length) &&
+        !samePackChatBinding(changeSet.binding, request.binding)) ||
       ("brief" in changeSet && changeSet.briefHash !== packBriefHash(changeSet.brief)) ||
       ("change" in changeSet && changeSet.changeHash !== packChatChangeHash(changeSet.change));
     if (stale) {
@@ -5958,6 +6269,26 @@ export class PackCreatorWorkspaceService {
         changeSets: current.changeSets.map((item) =>
           item.changeSetId === changeSet.changeSetId ? { ...item, status: "stale" } : item),
       }));
+    }
+    assertRequestCurrent();
+    await this.validatePackPinReferences(
+      changeSet,
+      state,
+      requestGuard?.signal,
+    );
+    assertRequestCurrent();
+    if ("candidate" in changeSet && changeSet.mode === "interactive") {
+      const owner = this.options.browserOwners.getBinding(window);
+      if (!owner || owner.workspaceId !== request.binding.workspaceId ||
+          owner.revision !== request.binding.expectedWorkspaceRevision) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+    }
+    if ("candidate" in changeSet && this.activePackChatRequests.get(window)?.controller.signal.aborted) {
+      throw new Error("Pack Chat request stopped.");
+    }
+    if ("candidate" in changeSet && changeSet.mode === "plan") {
+      throw new Error("Plan mode does not change Pack pins. Switch mode before approving the exact dependency edit.");
     }
     if (workspace.kind === "icons") {
       if (!("change" in changeSet)) throw new Error("The icon Pack response is invalid.");
@@ -6097,8 +6428,35 @@ export class PackCreatorWorkspaceService {
         throw new Error("The Pack change set does not match the current product brief.");
       }
       workspace.workspace.service.replaceCandidate(candidate, request.binding);
+      const proposedHash = changeSet.candidateHash;
       if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace.workspace) {
         throw new Error("The Pack workspace owner changed.");
+      }
+      if ("packReferences" in changeSet && changeSet.packReferences?.length) {
+        const updated = workspace.workspace.service.currentSnapshot();
+        const updatedBinding = workspaceBinding(updated);
+        const previousCandidate = snapshot.candidate?.output;
+        try {
+          await workspace.workspace.service.saveDraft(
+            updatedBinding,
+            () => {
+              assertRequestCurrent();
+              this.assertSaveOwnerCurrent(window, workspace.workspace, updatedBinding);
+            },
+          );
+        } catch (error) {
+          const currentWorkspace = this.openWorkspaces.get(window);
+          if (currentWorkspace === workspace.workspace && previousCandidate) {
+            const current = currentWorkspace.service.currentSnapshot();
+            if (current.candidate?.contentHash === proposedHash) {
+              currentWorkspace.service.replaceCandidate(
+                previousCandidate,
+                workspaceBinding(current),
+              );
+            }
+          }
+          throw error;
+        }
       }
     }
     return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
@@ -7052,15 +7410,40 @@ export class PackCreatorWorkspaceService {
                 JSON.stringify(candidate.compatibility) !== JSON.stringify(snapshot.brief.requestedCompatibility)) {
               throw new Error("The Pack response does not match the current product brief.");
             }
+            const currentDependencies = new Map(snapshot.candidate?.output.dependencies
+              .map((pin) => [pin.packId, pin]) ?? []);
+            const changedDependencyIds = new Set([
+              ...candidate.dependencies.filter((pin) =>
+                JSON.stringify(currentDependencies.get(pin.packId)) !== JSON.stringify(pin))
+                .map((pin) => pin.packId),
+              ...snapshot.candidate?.output.dependencies.filter((pin) =>
+                !candidate.dependencies.some((next) => next.packId === pin.packId))
+                .map((pin) => pin.packId) ?? [],
+            ]);
+            const dependencyReferences = active.packReferences.filter((reference) =>
+              changedDependencyIds.has(reference.packId) &&
+              packReferencePinIntent(review.message, reference) !== null);
+            if ([...changedDependencyIds].some((packId) =>
+              !dependencyReferences.some((reference) => reference.packId === packId))) {
+              throw new Error(
+                "Select each changed dependency with @ and explicitly request its add or replacement.",
+              );
+            }
             changeSet = {
               changeSetId: `change-${randomUUID()}`,
               requestId: review.reviewId,
               binding: review.binding,
-              summary: response.changeSet.summary,
+              summary: dependencyReferences.length
+                ? `${response.changeSet.summary} Exact references: ${dependencyReferences
+                    .map((reference) => `${reference.name} ${reference.version}`)
+                    .join(", ")}.`
+                : response.changeSet.summary,
               candidate,
               candidateHash: computePackCandidateHash(candidate, sha256),
               contentHash: computePackCandidateHash(candidate, sha256),
               status: "proposed",
+              mode: active.mode,
+              ...(dependencyReferences.length ? { packReferences: dependencyReferences } : {}),
             };
           } else if ("brief" in response.changeSet) {
             const brief = packBriefSchemaV1.parse(response.changeSet.brief);
@@ -7155,6 +7538,24 @@ export class PackCreatorWorkspaceService {
             : state.changeSets,
         };
       });
+      if (active.mode === "autopilot" && workspace.kind === "component") {
+        const dependencyChangeSetId = active.dependencyChangeSetId;
+        const requestedChangeSet = dependencyChangeSetId
+          ? committed.changeSets.find((item) => item.changeSetId === dependencyChangeSetId)
+          : changeSet && "candidate" in changeSet && changeSet.packReferences?.length
+            ? committed.changeSets.find((item) => item.changeSetId === changeSet.changeSetId)
+            : undefined;
+        if (requestedChangeSet && requestedChangeSet.status === "proposed") {
+          if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
+          const accepted = await this.acceptPackChatChangeSetCore(window, {
+            binding: this.bindingForPackChatWorkspace(window, workspace),
+            changeSetId: requestedChangeSet.changeSetId,
+            contentHash: packChatStoredContentHash(requestedChangeSet),
+          }, undefined, active);
+          activity.emitTerminal("complete", responseMessage);
+          return accepted;
+        }
+      }
       activity.emitTerminal("complete", responseMessage);
       if (active.mode === "autopilot" && workspace.kind === "icons") {
         const iconWorkspace = this.options.getIconCollections?.();

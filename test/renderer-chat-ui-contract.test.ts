@@ -7,7 +7,9 @@ import { runInNewContext } from "node:vm";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Listbox, Option } from "@fluentui/react-components";
-import { DocumentRegular, GlobeRegular, LinkRegular } from "@fluentui/react-icons";
+import {
+  DocumentRegular, GlobeRegular, LinkRegular, SquareMultipleRegular,
+} from "@fluentui/react-icons";
 import * as ts from "typescript";
 import { buildStoryDiff } from "../src/shared/chat.js";
 import type { Story } from "../src/shared/model.js";
@@ -424,7 +426,8 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
     Option,
     DocumentRegular,
     GlobeRegular,
-    LinkRegular
+    LinkRegular,
+    SquareMultipleRegular,
   }) as (props: unknown) => React.ReactElement<{
     id: string;
     "aria-label": string;
@@ -436,7 +439,9 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
       options: [
         { value: "edition:one", label: "Launch", kind: "edition", detail: "saved story" },
         { value: "reference:brief", label: "Brief", kind: "reference", detail: "document · context only" },
-        { value: "browser:tab", label: "Shared browser tab", kind: "browser", detail: "shared page" }
+        { value: "browser:tab", label: "Shared browser tab", kind: "browser", detail: "shared page" },
+        { value: `pack:icons@1.0.0:${"a".repeat(64)}`, label: "Icons @ 1.0.0",
+          kind: "pack", detail: "12 icons" }
       ],
       activeValue: "edition:one",
       disabled: false,
@@ -447,10 +452,14 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
   assert.equal(element.props["aria-label"], "Available chat context");
   assert.equal(element.props.id, "chat-mention-listbox");
   const options = React.Children.toArray(element.props.children) as React.ReactElement[];
-  assert.equal(options.length, 3);
+  assert.equal(options.length, 4);
   assert.ok(options.every((option) => option.type === Option));
   element.props.onOptionSelect({}, { optionValue: "reference:brief" });
-  assert.deepEqual(selected, ["reference:brief"]);
+  element.props.onOptionSelect({}, { optionValue: `pack:icons@1.0.0:${"a".repeat(64)}` });
+  assert.deepEqual(selected, [
+    "reference:brief",
+    `pack:icons@1.0.0:${"a".repeat(64)}`,
+  ]);
 
   const markup = renderToStaticMarkup(element);
   assert.match(markup, /role="listbox"/);
@@ -461,6 +470,8 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
   assert.match(markup, /Reference/);
   assert.match(markup, /Shared browser tab/);
   assert.match(markup, /Browser/);
+  assert.match(markup, /Icons @ 1.0.0/);
+  assert.match(markup, /Icon Pack/);
 });
 
 test("mention options keep stable IDs, disambiguate duplicate names, and filter by name or type", async () => {
@@ -528,6 +539,7 @@ test("Pack mentions use the actual shared browser and reject stale or unshared t
     isAllowedPublicReferenceUrl: (value: string) => /^https?:\/\//u.test(value),
     URL,
     project: null,
+    packMentionChoices: [],
     chatMentions: [],
     chatMessageInput: { value: "Create from @Shared browser tab" },
   };
@@ -584,6 +596,202 @@ test("Pack mentions use the actual shared browser and reject stale or unshared t
     loadFunction(source, "getPackBrowserMentionError", context)() as string,
     /closed, unshared, or changed/u,
   );
+});
+
+test("Component Pack mention picker selects exact icon Pack versions by keyboard and pointer", async () => {
+  const source = await readSource("index.ts");
+  const hash = "a".repeat(64);
+  const choices = [
+    { packId: "pack-one", version: "1.0.0", contentHash: hash, name: "Shared Icons", iconCount: 10 },
+    { packId: "pack-two", version: "1.0.0", contentHash: "b".repeat(64), name: "Shared Icons", iconCount: 20 },
+  ];
+  const options = loadFunction(source, "getMentionOptions", {
+    packScreen: true,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packMentionChoices: choices,
+    validPackBrowserMention: () => null,
+    project: null,
+  })() as Array<{ value: string; label: string; detail: string }>;
+  assert.equal(options.length, 2);
+  assert.match(options[0]!.detail, /pack-one/u);
+  assert.match(options[1]!.detail, /pack-two/u);
+  assert.notEqual(options[0]!.value, options[1]!.value);
+
+  const mentions: unknown[] = [];
+  const input = {
+    value: "Use @",
+    focus() {},
+    setSelectionRange() {},
+  };
+  const context = {
+    mentionInsertionRange: { start: 4, end: 5 },
+    chatMentions: mentions,
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    packScreen: true,
+    packMentionChoices: choices,
+    validPackBrowserMention: () => null,
+    project: null,
+    isHomeDestination: () => false,
+    updateMentionRanges: () => {},
+    markComposerDraftChange: () => {},
+    closeMentionPicker: () => {},
+    resizeChatComposer: () => {},
+    recordComposerSelection: () => {},
+    renderChatPanel: () => {},
+    setNotice: () => {},
+    getMentionDisplayLabel: () => null,
+    getReferenceRepresentation: () => null,
+  };
+  const insert = loadFunction(source, "insertChatMention", context);
+  insert(options[0]!.value);
+  assert.equal(input.value, "Use @Shared Icons @ 1.0.0 (pack-one) ");
+  assert.deepEqual(JSON.parse(JSON.stringify(mentions))[0], {
+    kind: "pack", packId: "pack-one", version: "1.0.0", contentHash: hash,
+    packName: "Shared Icons", label: "Shared Icons @ 1.0.0 (pack-one)", start: 4, end: 36,
+  });
+  const serialize = loadFunction(source, "currentPackReferences", {
+    chatMessageInput: { value: input.value },
+    chatMentions: mentions,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(serialize(input.value))), [{
+    packId: "pack-one",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Shared Icons",
+    label: "Shared Icons @ 1.0.0 (pack-one)",
+    start: 4,
+    end: 36,
+  }]);
+});
+
+test("delayed accepted Pack choices cannot update another workspace", async () => {
+  const source = await readSource("index.ts");
+  let finish!: (value: unknown[]) => void;
+  const pending = new Promise<unknown[]>((resolve) => { finish = resolve; });
+  const context: TestContext = {
+    packScreen: true,
+    packReferenceGeneration: 1,
+    packChatWorkspaceSnapshot: {
+      workspaceId: "workspace-a", revision: 1,
+      schemaVersion: 1,
+    },
+    packMentionChoices: [],
+    packMentionChoicesLoaded: false,
+    packChatNotice: "",
+    chatMentionPicker: { hidden: true },
+    renderChatMentionPicker: () => {},
+    renderMentionTokens: () => {},
+    renderChatPanel: () => {},
+    rendererErrorText: (error: unknown) => String(error),
+    window: { demoCreator: { listPackDependencies: () => pending } },
+  };
+  loadFunction(source, "packChatWorkspaceBinding", context);
+  const refresh = loadFunction(source, "refreshPackMentionChoices", context);
+  const work = refresh({
+    workspaceId: "workspace-a",
+    expectedWorkspaceRevision: 1,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  }, 1) as Promise<void>;
+  context.packReferenceGeneration = 2;
+  context.packChatWorkspaceSnapshot = {
+    workspaceId: "workspace-b", revision: 0, schemaVersion: 1,
+  };
+  finish([{ packId: "late", version: "1.0.0", contentHash: "a".repeat(64) }]);
+  await work;
+  assert.equal((context.packMentionChoices as unknown[]).length, 0);
+  assert.equal(context.packMentionChoicesLoaded, false);
+});
+
+test("same-workspace revisions refresh accepted Pack choices after Chat is loaded", async () => {
+  const source = await readSource("index.ts");
+  const refreshes: Array<{ workspaceId: string; expectedWorkspaceRevision: number }> = [];
+  const snapshot = { workspaceId: "workspace", revision: 2, schemaVersion: 1 };
+  const context: TestContext = {
+    packReferenceGeneration: 0,
+    packSnapshot: null,
+    packOwner: null,
+    packReferences: [],
+    packScreen: true,
+    packIntakeState: null,
+    packChatWorkspaceId: "workspace",
+    packChatWorkspaceSnapshot: snapshot,
+    packChatState: { workspaceId: "workspace", draft: "", revision: 1 },
+    packChatReview: null,
+    packView: "editor",
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    packChatNotice: "",
+    render: () => {},
+    refreshPackMentionChoices: async (
+      binding: { workspaceId: string; expectedWorkspaceRevision: number },
+    ) => { refreshes.push(binding); },
+    packChatWorkspaceBinding: (value: typeof snapshot) => ({
+      workspaceId: value.workspaceId,
+      expectedWorkspaceRevision: value.revision,
+    }),
+    window: { demoCreator: {
+      packWorkspace: {
+        owner: async () => ({
+          workspaceId: "workspace", revision: 2, ownerGeneration: 3,
+        }),
+        references: async () => [],
+      },
+    } },
+  };
+  const update = loadFunction(source, "updatePackWorkspace", context);
+  await update(snapshot);
+  assert.equal(refreshes.length, 1);
+  assert.equal(refreshes[0]!.workspaceId, "workspace");
+  assert.equal(refreshes[0]!.expectedWorkspaceRevision, 2);
+});
+
+test("loading Pack choices rerenders controls to enable the mention action", async () => {
+  const source = await readSource("index.ts");
+  let renders = 0;
+  const snapshot = { workspaceId: "workspace", revision: 1, schemaVersion: 1 };
+  const context: TestContext = {
+    packScreen: true,
+    packReferenceGeneration: 7,
+    packChatWorkspaceSnapshot: snapshot,
+    packMentionChoices: [],
+    packMentionChoicesLoaded: false,
+    packChatNotice: "",
+    packChatWorkspaceBinding: (value: typeof snapshot) => ({
+      workspaceId: value.workspaceId,
+      expectedWorkspaceRevision: value.revision,
+      requestId: null,
+      candidateId: null,
+      expectedCandidateRevision: null,
+      candidateHash: null,
+      browserEpoch: null,
+    }),
+    window: { demoCreator: {
+      listPackDependencies: async () => [{
+        packId: "fixture-icons",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Fixture Icons",
+        iconCount: 1,
+      }],
+    } },
+    renderChatMentionPicker: () => {},
+    renderMentionTokens: () => {},
+    renderChatPanel: () => { renders++; },
+    rendererErrorText: (error: unknown) => String(error),
+  };
+  const refresh = loadFunction(source, "refreshPackMentionChoices", context);
+  const binding = (context.packChatWorkspaceBinding as (
+    value: typeof snapshot,
+  ) => unknown)(snapshot);
+  await refresh(binding, 7);
+  assert.equal(context.packMentionChoicesLoaded, true);
+  assert.equal((context.packMentionChoices as unknown[]).length, 1);
+  assert.equal(renders, 1);
 });
 
 test("switching Pack canvas tabs keeps the shared browser active", async () => {

@@ -140,7 +140,8 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(packChannels.chatToolStatusChanged, handler);
   },
   loadPackChat: (binding) => ipcRenderer.invoke(packChannels.chatLoad, binding),
-  savePackChatDraft: (binding, draft) => ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft),
+  savePackChatDraft: (binding, draft, packReferences) =>
+    ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft, packReferences),
   preparePackChat: (request) => ipcRenderer.invoke(packChannels.chatPrepare, request),
   sendPackChat: (request) => ipcRenderer.invoke(packChannels.chatSend, request),
   stopPackChat: (request) => ipcRenderer.invoke(packChannels.chatStop, request),

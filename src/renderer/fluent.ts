@@ -972,7 +972,7 @@ export interface FluentDropdownOption {
 export interface FluentMentionOption {
   value: string;
   label: string;
-  kind: "edition" | "reference" | "browser";
+  kind: "edition" | "reference" | "browser" | "pack";
   detail: string;
 }
 
@@ -1090,9 +1090,11 @@ function FluentMentionListView({
 }): ReactElement {
   const options = controller.options.map((option) => {
     const Icon = option.kind === "edition" ? DocumentRegular
-      : option.kind === "browser" ? GlobeRegular : LinkRegular;
+      : option.kind === "browser" ? GlobeRegular
+        : option.kind === "pack" ? SquareMultipleRegular : LinkRegular;
     const type = option.kind === "edition" ? "Edition"
-      : option.kind === "browser" ? "Browser" : "Reference";
+      : option.kind === "browser" ? "Browser"
+        : option.kind === "pack" ? "Icon Pack" : "Reference";
     return React.createElement(
       Option,
       {

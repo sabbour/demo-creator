@@ -14,6 +14,19 @@ import {
   packVersionSchema,
 } from "./packs.js";
 
+export const packChatPackReferenceSchemaV1 = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+  name: packTextSchema,
+  label: packTextSchema,
+  start: z.number().int().nonnegative().max(16_384),
+  end: z.number().int().nonnegative().max(16_384),
+}).refine((reference) => reference.end > reference.start, {
+  message: "The Pack mention range is invalid.",
+});
+export type PackChatPackReferenceV1 = z.infer<typeof packChatPackReferenceSchemaV1>;
+
 export const packChatReviewSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   reviewId: packIdSchema,
@@ -23,6 +36,7 @@ export const packChatReviewSchemaV1 = z.strictObject({
   contextSummary: packTextSchema,
   evidence: z.array(z.strictObject({ evidenceId: packIdSchema, sha256: packHashSchema })).max(128),
   prompt: z.string().min(1).max(8 * 1024 * 1024),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional().default([]),
 });
 export type PackChatReviewV1 = z.infer<typeof packChatReviewSchemaV1>;
 
@@ -211,6 +225,7 @@ export const packChatMessageSchemaV1 = z.strictObject({
   }).optional(),
   a2uiUnavailable: z.boolean().optional(),
   choice: packChoiceCardSchemaV1.optional(),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
 });
 export type PackChatMessageV1 = z.infer<typeof packChatMessageSchemaV1>;
 
@@ -222,6 +237,8 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
   candidate: packCandidateOutputSchemaV1,
   candidateHash: packHashSchema,
   contentHash: packHashSchema.optional(),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
+  mode: z.enum(["interactive", "plan", "autopilot"]).optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale", "superseded"]),
 });
 export type PackChatChangeSetV1 = z.infer<typeof packChatChangeSetSchemaV1>;
@@ -287,6 +304,7 @@ export const packChatStateSchemaV1 = z.strictObject({
   workspaceId: packIdSchema,
   revision: z.number().int().nonnegative(),
   draft: z.string().max(16_384),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
   messages: z.array(packChatMessageSchemaV1).max(200),
   changeSets: z.array(packChatChangeSetSchema).max(50),
 });
@@ -343,6 +361,7 @@ export const packChatPrepareRequestSchemaV1 = z.strictObject({
   modelId: packIdSchema,
   preserveDraft: z.boolean().optional(),
   mode: packChatExecutionModeSchema.optional(),
+  packReferences: z.array(packChatPackReferenceSchemaV1).max(32).optional(),
 });
 export type PackChatPrepareRequestV1 = z.infer<typeof packChatPrepareRequestSchemaV1>;
 
@@ -372,6 +391,7 @@ export function createPackChatState(workspaceId: string): PackChatStateV1 {
     workspaceId,
     revision: 0,
     draft: "",
+    packReferences: [],
     messages: [],
     changeSets: [],
   });

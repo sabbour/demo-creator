@@ -30,6 +30,7 @@ import type {
   PackLibraryAcceptancePreviewV1,
 } from "../src/shared/pack-creator-api.js";
 import type { PackCreatorOptions, PackDemoTarget } from "../src/renderer/pack-creator.js";
+import { createPackIconCollectionManifestV2 } from "./pack-creator-fixtures.js";
 import {
   packPreviewExecutionModeText,
   packPreviewStatusText,
@@ -532,7 +533,9 @@ function createMounted(options: {
   sendPackCreatorCommand?: PackCreatorOptions["api"]["sendPackCreatorCommand"];
   listPackEvidence?: PackCreatorOptions["api"]["listPackEvidence"];
   listAcceptedPacks?: PackCreatorOptions["api"]["listAcceptedPacks"];
+  listPackDependencies?: PackCreatorOptions["api"]["listPackDependencies"];
   loadAcceptedPack?: PackCreatorOptions["api"]["loadAcceptedPack"];
+  loadAcceptedPackIconCollection?: PackCreatorOptions["api"]["loadAcceptedPackIconCollection"];
   selectPackEvidence?: PackCreatorOptions["api"]["selectPackEvidence"];
   capturePackBrowserEvidence?: PackCreatorOptions["api"]["capturePackBrowserEvidence"];
   discardPackBrowserCapture?: PackCreatorOptions["api"]["discardPackBrowserCapture"];
@@ -574,7 +577,7 @@ function createMounted(options: {
   const commands: PackCreatorCommandV1[] = [];
   let iconChangeListener: ((snapshot: PackIconCollectionWorkspaceSnapshotV2) => void) | null = null;
   const api: PackCreatorOptions["api"] = {
-    listPackDependencies: async () => [],
+    listPackDependencies: options.listPackDependencies ?? (async () => []),
     listPackDependents: async () => [],
     acceptPackChatChangeSet: async (request) => makePackChatState(request.binding.workspaceId),
     rejectPackChatChangeSet: async (request) => makePackChatState(request.binding.workspaceId),
@@ -616,7 +619,7 @@ function createMounted(options: {
     acceptPackIconCollection: options.acceptPackIconCollection ?? (async () => {
       throw new Error("No icon acceptance is configured for this test.");
     }),
-    loadAcceptedPackIconCollection: async () => null,
+    loadAcceptedPackIconCollection: options.loadAcceptedPackIconCollection ?? (async () => null),
     onPackIconCollectionChanged: (listener) => {
       iconChangeListener = listener;
       return () => { iconChangeListener = null; };
@@ -3735,6 +3738,56 @@ test("reopens an accepted Pack by exact version and saves its component referenc
     projectVersion: "demo-library-version",
   }]);
   assert.match(mounted.root.textContent, /Already in this cue/);
+  mounted.dispose();
+});
+
+test("accepted icon collections use the icon loader for library summaries", async () => {
+  const record = {
+    ...makeAcceptedPackRecord(),
+    packId: "fixture-icons-primary",
+  };
+  let componentLoads = 0;
+  let iconLoads = 0;
+  const mounted = createMounted({
+    listAcceptedPacks: async () => [record],
+    listPackDependencies: async () => [{
+      packId: record.packId,
+      version: record.version,
+      contentHash: record.contentHash,
+      name: "Fixture Icons Primary",
+      iconCount: 1,
+    }],
+    loadAcceptedPackIconCollection: async (packId, version) => {
+      iconLoads++;
+      assert.equal(packId, record.packId);
+      assert.equal(version, record.version);
+      return {
+        record,
+        manifest: {
+          ...createPackIconCollectionManifestV2(record.packId, record.version),
+          identity: {
+            ...createPackIconCollectionManifestV2(record.packId, record.version).identity,
+            name: "Fixture Icons Primary",
+          },
+        },
+        manifestYaml: "",
+        files: [],
+      } as unknown as Awaited<ReturnType<PackCreatorOptions["api"]["loadAcceptedPackIconCollection"]>>;
+    },
+    loadAcceptedPack: async () => {
+      componentLoads++;
+      throw new Error("The v2 icon collection is not a Component Pack.");
+    },
+  });
+  await flushPromises();
+  assert.equal(iconLoads, 0);
+  assert.equal(componentLoads, 0);
+  assert.match(mounted.root.textContent, /Fixture Icons Primary/u);
+  assert.doesNotMatch(mounted.root.textContent, /Accepted Pack/u);
+  findButton(mounted.root, "Open").click();
+  await flushPromises();
+  assert.equal(iconLoads, 1);
+  assert.equal(componentLoads, 0);
   mounted.dispose();
 });
 

@@ -108,8 +108,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.currentPackChatToolStatus(window));
   handle(packCreatorIpcChannels.chatLoad, 1, (window, args) =>
     options.workspaces.loadPackChat(window, args[0]));
-  handle(packCreatorIpcChannels.chatSaveDraft, 2, (window, args) =>
-    options.workspaces.savePackChatDraft(window, args[0], args[1]));
+  handle(packCreatorIpcChannels.chatSaveDraft, 3, (window, args) =>
+    options.workspaces.savePackChatDraft(window, args[0], args[1], args[2]));
   handle(packCreatorIpcChannels.chatPrepare, 1, (window, args) =>
     options.workspaces.preparePackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatSend, 1, (window, args) =>

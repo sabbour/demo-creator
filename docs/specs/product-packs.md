@@ -754,6 +754,36 @@ eligible versions or Packs, ask the author to choose. If a requested Pack
 is missing, name it and keep the draft. A suggestion never changes a pin
 without an author action.
 
+**Chat `@` references — Proposed.** In Component Pack Chat, type `@` and
+select an accepted local icon Pack by name and version. If entries have the
+same name and version, show the Pack ID so the author can choose. The author
+does not enter a hash. On selection, the host binds a removable mention to
+the exact accepted Pack ID, version, and content hash. Keep that binding with
+the draft. Selection does not send a request or change a pin. Typing or
+pasting the label does not select a Pack.
+
+The host revalidates the binding at Send and before saving a pin. The
+existing request review shows the Pack and version. The agent receives the
+exact reference, not just the label. If the bound version is missing or its
+content changed, stop the Send or pin save, name the affected Pack and
+version, and keep the draft so the author can choose again. If the selection
+is ambiguous or requests conflicting versions of the same Pack, ask the
+author to choose. Do not substitute another Pack or version.
+
+Send submits the request; it does not pin. An explicit request to add or
+replace a pin follows the existing Pack Chat edit and review flow and
+[CHAT-43 mode rules](./chat-and-agent-ui.md#unified-composer). **Interactive**
+keeps the existing review where required. **Plan** never writes pins.
+**Autopilot** uses the existing validated save and acceptance rules. Do not
+add a confirmation or change tool permissions.
+
+Search a newly requested version through the pinned-dependency tool after
+the host saves its exact pin. While the request is pending, do not return
+results from the old version in its place. If the author selects **Stop**,
+the owner or draft binding changes, a permission required for the action is
+revoked, or the author rejects the edit, do not save the pending pin, start a
+search for it, or use a late result from that request.
+
 **Resolve exact versions.** The package manifest declares each dependency
 as a Pack ID, exact version, and package content hash. It has at most one
 pin per Pack ID, so `{packId, iconId}` always identifies one asset in the
@@ -2395,6 +2425,8 @@ late result after Stop, owner replacement, or window close.
 | PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | Planned |
 | PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | Planned |
 | PACK-55 pins dependencies from Chat and the editor. | Add accepted icon Packs through the editor and a controlled Pack Chat session. Deny network access during dependency resolution. Verify saved IDs, versions, and hashes. Exercise an ambiguous name, a suggestion, a missing Pack, a draft icon Pack, and an unsupported Pack kind. Verify no pin changes without the author's selection. | Planned |
+| PACK-55 `@` references bind exact accepted icon Pack versions in Component Pack Chat. | Use local fixtures with duplicate names and multiple versions. Select by keyboard and pointer without entering a hash. Reopen the draft and verify the binding is unchanged. Check that selection does not send or pin, pasted labels stay plain text, and Send alone does not pin. Verify the review shows the Pack and version and the agent receives the exact reference. Test conflicting selections and a version removed or changed before Send or pin save. Verify the draft stays available, with no pin change or substitution. | Planned |
+| PACK-55 `@` pin edits and searches follow existing mode and cancellation rules. | Request a replacement for a pinned version. Check Interactive review where required, no writes in Plan, and the existing validated save and acceptance path in Autopilot. While the replacement is pending, verify search does not return old-version results for it. After its exact pin is saved, find an icon unique to the new version. Delay pin save and search completion; exercise Stop, an owner or draft binding change, revocation of a permission the action requires, and rejection in the existing review. Verify no late pin write, search, or result from the invalidated request. | Planned |
 | PACK-55 finds and bundles every icon from each pinned icon Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG, including one that no component uses. Compare the bundle and consumer inventory with the pinned icon inventories. Verify original bytes, provenance, and unique transformed IDs. Reject missing icons, conflicting pins, and usage references outside the inventory. Build a prototype offline that uses a bundled icon absent from all component and template usage records. | Planned |
 | PACK-55 protects pinned versions and refuses invalid dependencies. | Verify that the library lists saved draft and accepted dependents and blocks deletion. Test a missing Pack and the right ID/version with changed content. Verify the error, gate refusal, and no fallback. Upgrade deliberately, rerun the build and comparisons, and verify that earlier accepted pins stay unchanged. Repeat with a version that removes a used icon; verify that no replacement is chosen silently. | Planned |
 | PACK-55 bundles Azure Icons, Fluent Regular, and Fluent Filled in the finished Azure portal Pack. | Reconcile each accepted inventory and its named safety exclusions with the corresponding IconCloud source. Verify the finished Component Pack bundles every icon from all three pinned versions, including unreferenced icons. Record package size. Verify that exceeding a limit or missing any of the three exact accepted versions blocks the build rather than truncating or substituting an inventory. | Planned |

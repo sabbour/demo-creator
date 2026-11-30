@@ -20,7 +20,15 @@ Fidelity audit skills as one workflow.
    to create a layout state, enter data, or submit a form.
    When the author asks to reuse icons, list candidates with
    `pack_list_dependency_choices`. Ask the author to choose if names or
-   versions match more than one item. Use only exact selected pins in the candidate.
+   versions match more than one item. The prompt's exact `@` references are
+   selections; mention text alone does not request a pin. If the author
+   explicitly asks to add or replace a dependency, call
+   `pack_propose_dependency_pin` with that exact reference's Pack ID and the
+   requested action. Do not change a pin for a context question or unrelated
+   edit. In Interactive mode, wait for the host review. In Autopilot, the tool
+   validates and saves the exact accepted Pack before it returns; only then
+   search the new pin. Keep `changeSet` null because the host tool creates and
+   applies the dependency review.
    Search those libraries with `pack_search_dependency_icons` by saved name,
    category, or keyword. Use visual-match only with current Pack-owned,
    reviewed evidence. Record each icon as `{packId, iconId}` in the component's

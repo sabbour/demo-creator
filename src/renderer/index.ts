@@ -71,6 +71,7 @@ import type {
   PackChatMessageV1,
   PackChatReviewV1,
   PackChatStateV1,
+  PackChatPackReferenceV1,
   ResolvePackChoiceResultV1,
 } from "../shared/pack-chat.js";
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
@@ -1889,8 +1890,22 @@ type ChatMention =
       label: string;
       start: number;
       end: number;
+    }
+  | {
+      kind: "pack";
+      packId: string;
+      version: string;
+      contentHash: string;
+      packName: string;
+      label: string;
+      start: number;
+      end: number;
     };
 const chatMentions: ChatMention[] = [];
+let packMentionChoices: Array<{
+  packId: string; version: string; contentHash: string; name: string; iconCount: number;
+}> = [];
+let packMentionChoicesLoaded = false;
 let voiceMentionState: {
   projectId: string | null;
   contextId: string;
@@ -4249,7 +4264,7 @@ function chatAgentLabel(
 }
 
 function renderChatPanel(): void {
-  const isWelcome = isHomeDestination();
+  const isWelcome = isHomeDestination() && !packScreen;
   const isPackChat = packScreen;
   updateM1dReferenceBrowserPanel();
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
@@ -4790,6 +4805,7 @@ async function runSlashToolOrModeCommand(command: PackSlashCommand): Promise<voi
       await window.demoCreator.savePackChatDraft(
         packChatWorkspaceBinding(packChatWorkspaceSnapshot),
         "",
+        [],
       ).catch(() => undefined);
     } else if (packIntakeState) {
       packIntakeState = await window.demoCreator.savePackIntakeDraft(
@@ -5271,15 +5287,77 @@ function getPackBrowserMessageError(
     : "The shared page is closed, unshared, or changed. Share the current page again.";
 }
 
+function currentPackReferences(message = chatMessageInput.value): PackChatPackReferenceV1[] {
+  const offset = chatMessageInput.value.indexOf(message);
+  const shift = offset >= 0 ? offset : 0;
+  return chatMentions
+    .filter((mention): mention is Extract<ChatMention, { kind: "pack" }> =>
+      mention.kind === "pack")
+    .map((mention) => ({
+      packId: mention.packId,
+      version: mention.version,
+      contentHash: mention.contentHash,
+      name: mention.packName,
+      label: mention.label,
+      start: mention.start - shift,
+      end: mention.end - shift,
+    }));
+}
+
+function getPackReferenceMessageError(message: string): string | null {
+  const references = chatMentions.filter(
+    (mention): mention is Extract<ChatMention, { kind: "pack" }> => mention.kind === "pack",
+  );
+  const byPack = new Map<string, Extract<ChatMention, { kind: "pack" }>>();
+  for (const mention of references) {
+    if (chatMessageInput.value.slice(mention.start, mention.end) !== `@${mention.label}`) {
+      return `The ${mention.packName} version ${mention.version} mention changed. Choose it again.`;
+    }
+    const previous = byPack.get(mention.packId);
+    if (previous && (previous.version !== mention.version ||
+        previous.contentHash !== mention.contentHash)) {
+      return `Choose only one version of "${mention.packName}" for this message.`;
+    }
+    byPack.set(mention.packId, mention);
+    if (packMentionChoicesLoaded && !packMentionChoices.some((choice) =>
+      choice.packId === mention.packId && choice.version === mention.version &&
+      choice.contentHash === mention.contentHash && choice.name === mention.packName)) {
+      return `Accepted icon Pack "${mention.packName}" version ${mention.version} is no longer available. Choose it again.`;
+    }
+  }
+  return null;
+}
+
 function getMentionOptions(): FluentMentionOption[] {
   if (packScreen) {
     const browser = validPackBrowserMention();
-    return browser ? [{
+    const browserOption = browser ? [{
       value: `browser:${browser.browserId}`,
       label: browser.label,
       kind: "browser" as const,
       detail: "shared page",
     }] : [];
+    const duplicateNameVersions = new Map<string, number>();
+    for (const choice of packMentionChoices) {
+      const key = `${choice.name}\0${choice.version}`;
+      duplicateNameVersions.set(key, (duplicateNameVersions.get(key) ?? 0) + 1);
+    }
+    const componentWorkspace = Boolean(packChatWorkspaceSnapshot &&
+      !("kind" in packChatWorkspaceSnapshot));
+    return [
+      ...browserOption,
+      ...(componentWorkspace ? packMentionChoices.map((choice) => {
+        const duplicate = (duplicateNameVersions.get(`${choice.name}\0${choice.version}`) ?? 0) > 1;
+        return {
+          value: `pack:${choice.packId}@${choice.version}:${choice.contentHash}`,
+          label: duplicate
+            ? `${choice.name} @ ${choice.version} (${choice.packId})`
+            : `${choice.name} @ ${choice.version}`,
+          kind: "pack" as const,
+          detail: duplicate ? `${choice.packId} · ${choice.iconCount} icons` : `${choice.iconCount} icons`,
+        };
+      }) : []),
+    ];
   }
   if (!project) {
     return [];
@@ -5408,11 +5486,11 @@ function proposalMatchesChatScope(selection = getChatSelection()): boolean {
 }
 
 function refreshChatMentions(): void {
-  if (!project || !chatMentions.length) {
+  if (!project || !chatMentions.length || chatMentions.every((mention) => mention.kind === "pack")) {
     return;
   }
   const replacements = chatMentions.flatMap((mention) => {
-    if (mention.kind === "browser") return [];
+    if (mention.kind === "browser" || mention.kind === "pack") return [];
     const label = getMentionDisplayLabel(
       mention.kind,
       mention.kind === "edition" ? mention.editionId : mention.referenceId
@@ -5622,23 +5700,44 @@ function closeMentionPicker(returnFocus: boolean): void {
 
 function insertChatMention(value: string): void {
   const range = mentionInsertionRange;
-  const [kind, id] = value.split(":", 2);
-  if (!range || !id || (kind !== "edition" && kind !== "reference" && kind !== "browser")) {
+  const separator = value.indexOf(":");
+  const kind = separator >= 0 ? value.slice(0, separator) : "";
+  const id = separator >= 0 ? value.slice(separator + 1) : "";
+  if (!range || !id || (kind !== "edition" && kind !== "reference" &&
+      kind !== "browser" && kind !== "pack")) {
     closeMentionPicker(true);
     return;
   }
   const browser = kind === "browser" ? validPackBrowserMention() : null;
+  const [packIdentity = "", contentHash = ""] = kind === "pack" ? id.split(":", 2) : ["", ""];
+  const packSeparator = packIdentity.lastIndexOf("@");
+  const selectedPack = kind === "pack"
+    ? packMentionChoices.find((choice) =>
+        choice.packId === packIdentity.slice(0, packSeparator) &&
+        choice.version === packIdentity.slice(packSeparator + 1) &&
+        choice.contentHash === contentHash)
+    : null;
+  const packLabel = selectedPack
+    ? (packMentionChoices.filter((choice) =>
+        choice.name === selectedPack.name && choice.version === selectedPack.version).length > 1
+      ? `${selectedPack.name} @ ${selectedPack.version} (${selectedPack.packId})`
+      : `${selectedPack.name} @ ${selectedPack.version}`)
+    : null;
   const label = browser && browser.browserId === id
     ? browser.label
-    : kind === "edition" || kind === "reference" ? getMentionDisplayLabel(kind, id) : null;
+    : packLabel ?? (kind === "edition" || kind === "reference"
+      ? getMentionDisplayLabel(kind, id) : null);
   const reference = kind === "reference"
     ? project?.references.find((item) => item.id === id)
     : undefined;
   if (!label || (kind === "browser" && !browser) ||
-      (kind === "reference" && (!reference || !getReferenceRepresentation(reference)))) {
+      (kind === "reference" && (!reference || !getReferenceRepresentation(reference))) ||
+      (kind === "pack" && !selectedPack)) {
     closeMentionPicker(true);
     setNotice(kind === "browser"
       ? "The shared page is no longer available. Share the page again."
+      : kind === "pack"
+        ? "That accepted icon Pack is no longer available. Choose it again."
       : "That edition or Reference is no longer available. Choose it again.", true);
     return;
   }
@@ -5659,6 +5758,17 @@ function insertChatMention(value: string): void {
     ? { kind, editionId: id, label, start: range.start, end: range.start + token.length }
     : kind === "reference"
       ? { kind, referenceId: id, label, start: range.start, end: range.start + token.length }
+      : kind === "pack"
+        ? {
+            kind,
+            packId: selectedPack!.packId,
+            version: selectedPack!.version,
+            contentHash: selectedPack!.contentHash,
+            packName: selectedPack!.name,
+            label,
+            start: range.start,
+            end: range.start + token.length,
+          }
       : {
           kind,
           browserId: browser!.browserId,
@@ -5676,6 +5786,8 @@ function insertChatMention(value: string): void {
   chatMessageInput.setSelectionRange(cursor, cursor);
   recordComposerSelection();
   resizeChatComposer();
+  if (typeof packScreen !== "undefined" && packScreen &&
+      typeof queuePackChatDraftSave === "function") queuePackChatDraftSave();
   renderChatPanel();
 }
 
@@ -5687,6 +5799,8 @@ function removeChatMention(mention: ChatMention): void {
       chatMentions.splice(mentionIndex, 1);
     }
     renderMentionTokens();
+    if (typeof packScreen !== "undefined" && packScreen &&
+        typeof queuePackChatDraftSave === "function") queuePackChatDraftSave();
     return;
   }
   const removeEnd = mention.end + (previous[mention.end] === " " ? 1 : 0);
@@ -5709,6 +5823,8 @@ function removeChatMention(mention: ChatMention): void {
   chatMessageInput.setSelectionRange(mention.start, mention.start);
   recordComposerSelection();
   resizeChatComposer();
+  if (typeof packScreen !== "undefined" && packScreen &&
+      typeof queuePackChatDraftSave === "function") queuePackChatDraftSave();
   renderChatPanel();
 }
 
@@ -5718,7 +5834,11 @@ function renderMentionTokens(): void {
     const item = document.createElement("span");
     item.className = "chat-mention-chip";
     item.setAttribute("role", "listitem");
-    const unavailable = mention.kind === "browser"
+    const unavailable = mention.kind === "pack"
+      ? packMentionChoicesLoaded && !packMentionChoices.some((choice) =>
+          choice.packId === mention.packId && choice.version === mention.version &&
+          choice.contentHash === mention.contentHash && choice.name === mention.packName)
+      : mention.kind === "browser"
       ? !sameValidPackBrowserMention(mention)
       : mention.kind === "edition"
         ? project?.editions.filter((entry) => entry.id === mention.editionId).length !== 1
@@ -5730,6 +5850,8 @@ function renderMentionTokens(): void {
       item.classList.add("chat-mention-unavailable");
       item.title = mention.kind === "browser"
         ? "The shared page is closed, unshared, or changed. Share the current page again."
+        : mention.kind === "pack"
+          ? "This accepted icon Pack version is missing or changed. Choose it again."
         : mention.kind === "reference"
           ? "Reference content is not available for chat."
           : "Edition is no longer available.";
@@ -6016,6 +6138,8 @@ function replacePackChatState(state: PackChatStateV1): void {
   if (state.workspaceId !== packChatWorkspaceId ||
       (packChatState && state.revision < packChatState.revision)) return;
   packChatState = state;
+  if (state.draft === chatMessageInput.value &&
+      typeof restorePackDraftReferences === "function") restorePackDraftReferences(state);
 }
 
 function queuePackChatDraftSave(): void {
@@ -6040,7 +6164,9 @@ function queuePackChatDraftSave(): void {
     if (draft === undefined || !packScreen) return;
     const save = intakeId
       ? window.demoCreator.savePackIntakeDraft(intakeId, draft)
-      : snapshot ? window.demoCreator.savePackChatDraft(packChatWorkspaceBinding(snapshot), draft) : null;
+      : snapshot ? window.demoCreator.savePackChatDraft(
+          packChatWorkspaceBinding(snapshot), draft,
+          typeof currentPackReferences === "function" ? currentPackReferences() : []) : null;
     if (!save) return;
     const operation = save.then((state) => {
       if (generation !== packChatDraftGeneration) return;
@@ -6081,8 +6207,10 @@ async function preparePackChatMessage(
   const serializedBrowserContext = messageOverride !== undefined &&
     message.includes("\n\nShared browser tab: ");
   const mentionError = getPackBrowserMessageError(message, validatedBrowser);
-  if (mentionError) {
-    packChatNotice = mentionError;
+  const packReferenceError = typeof getPackReferenceMessageError === "function"
+    ? getPackReferenceMessageError(message) : null;
+  if (mentionError || packReferenceError) {
+    packChatNotice = mentionError ?? packReferenceError!;
     renderChatPanel();
     return;
   }
@@ -6103,7 +6231,10 @@ async function preparePackChatMessage(
       binding,
       message: messageWithBrowser,
       modelId,
-      mode: packChatExecutionMode,
+      ...(typeof packChatExecutionMode !== "undefined"
+        ? { mode: packChatExecutionMode } : {}),
+      ...(typeof currentPackReferences === "function"
+        ? { packReferences: currentPackReferences(message) } : {}),
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     replacePackChatState(await window.demoCreator.loadPackChat(binding));
@@ -6155,7 +6286,8 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
       revision: intake.revision,
       message: messageWithBrowser,
       modelId: selectedModelId,
-      mode: packChatExecutionMode,
+      ...(typeof packChatExecutionMode !== "undefined"
+        ? { mode: packChatExecutionMode } : {}),
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     packIntakeState = await window.demoCreator.getPackIntake() ?? packIntakeState;
@@ -6584,8 +6716,10 @@ async function sendReviewedPackChat(
   const review = packChatReview;
   if (!review || packChatBusy || localVoiceController?.sendBlocked) return;
   const mentionError = getPackBrowserMessageError(review.message, validatedBrowser);
-  if (mentionError) {
-    packChatNotice = mentionError;
+  const packReferenceError = typeof getPackReferenceMessageError === "function"
+    ? getPackReferenceMessageError(review.message) : null;
+  if (mentionError || packReferenceError) {
+    packChatNotice = mentionError ?? packReferenceError!;
     renderChatPanel();
     return;
   }
@@ -6599,6 +6733,7 @@ async function sendReviewedPackChat(
   packChatNotice = "";
   packChatReview = null;
   const draft = chatMessageInput.value;
+  const draftMentions = chatMentions.map((mention) => ({ ...mention }));
   let admitted = false;
   let activityOutcome: "complete" | "error" | "stopped" | undefined;
   const workspaceKind = packChatWorkspaceSnapshot && "kind" in packChatWorkspaceSnapshot ? "icons" : "components";
@@ -6657,6 +6792,7 @@ async function sendReviewedPackChat(
     if (!admitted && !preserveDraft && chatMessageInput.value === "") {
       chatMessageInput.value = draft;
       composerValueBeforeInput = draft;
+      chatMentions.splice(0, chatMentions.length, ...draftMentions);
       resizeChatComposer();
     }
     packChatNotice = rendererErrorText(error, "Pack Chat could not send this message.");
@@ -12903,6 +13039,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   packChatState = null;
   packChatWorkspaceSnapshot = null;
   packChatWorkspaceId = "";
+  packMentionChoices = [];
   packChatReview = null;
   packChatRequestActive = false;
   packChatRequestId = null;
@@ -12932,7 +13069,9 @@ async function flushPackChatDraft(): Promise<void> {
     const state = intake
       ? await window.demoCreator.savePackIntakeDraft(intake.intakeId, draft)
       : snapshot && packChatState
-        ? await window.demoCreator.savePackChatDraft(packChatWorkspaceBinding(snapshot), draft)
+        ? await window.demoCreator.savePackChatDraft(
+            packChatWorkspaceBinding(snapshot), draft,
+            typeof currentPackReferences === "function" ? currentPackReferences() : [])
         : null;
     if (!state) return;
     if (generation === packChatDraftGeneration && draft === chatMessageInput.value) {
@@ -13066,6 +13205,60 @@ function packChatWorkspaceBinding(
   };
 }
 
+async function refreshPackMentionChoices(
+  binding: PackWorkspaceBindingV1,
+  generation: number,
+): Promise<void> {
+  if (!packScreen || !packChatWorkspaceSnapshot ||
+      "kind" in packChatWorkspaceSnapshot ||
+      packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId !== binding.workspaceId) {
+    packMentionChoices = [];
+    packMentionChoicesLoaded = false;
+    return;
+  }
+  packMentionChoices = [];
+  packMentionChoicesLoaded = false;
+  try {
+    const choices = await window.demoCreator.listPackDependencies("");
+    if (!packScreen || generation !== packReferenceGeneration ||
+        !packChatWorkspaceSnapshot || "kind" in packChatWorkspaceSnapshot ||
+        JSON.stringify(packChatWorkspaceBinding(packChatWorkspaceSnapshot)) !==
+          JSON.stringify(binding)) return;
+    packMentionChoices = choices;
+    packMentionChoicesLoaded = true;
+    renderChatMentionPicker();
+    renderMentionTokens();
+    renderChatPanel();
+  } catch (error) {
+    if (!packScreen || generation !== packReferenceGeneration ||
+        !packChatWorkspaceSnapshot || "kind" in packChatWorkspaceSnapshot ||
+        packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId !== binding.workspaceId) return;
+    packMentionChoices = [];
+    packMentionChoicesLoaded = true;
+    packChatNotice = rendererErrorText(error, "Accepted icon Packs could not be loaded.");
+    renderChatPanel();
+  }
+}
+
+function restorePackDraftReferences(state: PackChatStateV1): void {
+  for (let index = chatMentions.length - 1; index >= 0; index--) {
+    if (chatMentions[index]!.kind === "pack") chatMentions.splice(index, 1);
+  }
+  for (const reference of state.packReferences ?? []) {
+    chatMentions.push({
+      kind: "pack",
+      packId: reference.packId,
+      version: reference.version,
+      contentHash: reference.contentHash,
+      packName: reference.name,
+      label: reference.label,
+      start: reference.start,
+      end: reference.end,
+    });
+  }
+  renderMentionTokens();
+}
+
 function iconWorkspaceBinding(
   snapshot: PackIconCollectionWorkspaceSnapshotV2,
 ): PackWorkspaceBindingV1 {
@@ -13140,9 +13333,13 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
       packChatState = state;
       packChatWorkspaceId = snapshot.workspaceId;
       packChatReview = null;
+      if (typeof restorePackDraftReferences === "function") restorePackDraftReferences(state);
       chatMessageInput.value = packChatState.draft;
       composerValueBeforeInput = packChatState.draft;
       resizeChatComposer();
+    }
+    if (typeof refreshPackMentionChoices === "function") {
+      void refreshPackMentionChoices(packChatWorkspaceBinding(snapshot), generation);
     }
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;

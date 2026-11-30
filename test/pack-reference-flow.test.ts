@@ -19,6 +19,7 @@ const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
   "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
   "markPackChatMessageAccepted",
+  "insertChatMention", "removeChatMention", "currentPackReferences",
   "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
@@ -29,6 +30,95 @@ const declarations = names.map((name) => {
 const code = ts.transpileModule(declarations, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
 }).outputText;
+
+test("Pack mention insertion and removal use the real draft-save path before render", async () => {
+  let timer: (() => void) | null = null;
+  const saves: unknown[] = [];
+  const input = {
+    value: "Add @",
+    selectionStart: 5,
+    selectionEnd: 5,
+    focus() {},
+    setSelectionRange(start: number, end: number) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+  };
+  const snapshot = { workspaceId: "workspace-pack", revision: 4 };
+  const context: any = {
+    packScreen: true,
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: snapshot,
+    packChatState: {
+      schemaVersion: 1, workspaceId: snapshot.workspaceId,
+      revision: 1, draft: "Add @", messages: [], changeSets: [],
+    },
+    packChatDraftGeneration: 0,
+    packChatDraftSaveTimer: null as number | null,
+    packChatDraftSaveOperation: null as Promise<void> | null,
+    packLandingChatDraft: "",
+    packMentionChoices: [{
+      packId: "fixture-icons-primary",
+      version: "2.0.0",
+      contentHash: "a".repeat(64),
+      name: "Shared Icons",
+      iconCount: 1,
+    }],
+    mentionInsertionRange: { start: 4, end: 5 },
+    chatMentions: [] as Record<string, unknown>[],
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    packChatWorkspaceBinding: () => ({
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+    }),
+    window: {
+      setTimeout: (callback: () => void) => { timer = callback; return 9; },
+      clearTimeout: () => { timer = null; },
+      demoCreator: {
+        savePackChatDraft: async (...args: unknown[]) => {
+          saves.push(args);
+          return context.packChatState;
+        },
+      },
+    },
+    markComposerDraftChange: () => {},
+    isHomeDestination: () => true,
+    updateMentionRanges: () => {},
+    validPackBrowserMention: () => null,
+    getMentionDisplayLabel: () => null,
+    project: null,
+    getReferenceRepresentation: () => null,
+    closeMentionPicker: () => {},
+    recordComposerSelection: () => {},
+    resizeChatComposer: () => {},
+    renderChatPanel: () => {
+      assert.notEqual(context.chatMessageInput.value, "Add @");
+    },
+    renderMentionTokens: () => {},
+    setNotice: () => {},
+    replacePackChatState: (state: typeof context.packChatState) => {
+      context.packChatState = state;
+    },
+  };
+  const actions = runInNewContext(`${code}; ({ insertChatMention, removeChatMention })`, context) as {
+    insertChatMention(value: string): void;
+    removeChatMention(mention: Record<string, unknown>): void;
+  };
+  actions.insertChatMention(
+    `pack:fixture-icons-primary@2.0.0:${"a".repeat(64)}`,
+  );
+  assert.equal(input.value, "Add @Shared Icons @ 2.0.0 ");
+  assert.equal(context.packChatState.draft, input.value);
+  if (timer) (timer as () => void)();
+  await context.packChatDraftSaveOperation;
+  assert.equal((saves[0] as unknown[])[1], input.value);
+  assert.equal(((saves[0] as unknown[])[2] as unknown[]).length, 1);
+
+  actions.removeChatMention(context.chatMentions[0]!);
+  assert.equal(input.value, "Add ");
+  assert.equal(context.packChatState.draft, "Add ");
+});
 
 type IntakeState = { intakeId: string; revision: number; draft: string };
 
@@ -1749,9 +1839,13 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     packChatRequestBinding: null,
     packChatNotice: "",
     rendererErrorText,
-    chatMessageInput: { value: "Use the edited Canvas values." },
-    chatMentions: [],
-    composerValueBeforeInput: "Use the edited Canvas values.",
+    chatMessageInput: { value: "Add @Icons @ 1.0.0" },
+    chatMentions: [{
+      kind: "pack", packId: "icons", version: "1.0.0",
+      contentHash: "a".repeat(64), packName: "Icons",
+      label: "Icons @ 1.0.0", start: 4, end: 18,
+    }],
+    composerValueBeforeInput: "Add @Icons @ 1.0.0",
     resizeChatComposer: () => {},
     packChatWorkspaceBinding: (value: typeof snapshot) => ({
       workspaceId: value.workspaceId,
@@ -1768,6 +1862,11 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     },
     getPackBrowserMentionError: () => null,
     getPackBrowserMessageError: () => null,
+    getPackReferenceMessageError: () => null,
+    currentPackReferences: () => [{
+      packId: "icons", version: "1.0.0", contentHash: "a".repeat(64),
+      name: "Icons", label: "Icons @ 1.0.0", start: 4, end: 18,
+    }],
     packMessageBrowserContext: () => "",
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
@@ -1779,8 +1878,12 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
   await actions.preparePackChatMessage();
   assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{
     binding: { workspaceId: "workspace", expectedWorkspaceRevision: 2 },
-    message: "Use the edited Canvas values.",
+    message: "Add @Icons @ 1.0.0",
     modelId: "model-live",
+    packReferences: [{
+      packId: "icons", version: "1.0.0", contentHash: "a".repeat(64),
+      name: "Icons", label: "Icons @ 1.0.0", start: 4, end: 18,
+    }],
   }]);
   assert.equal(sends, 1);
   assert.equal(composerAtSend, "");
@@ -2163,6 +2266,7 @@ test("the bound icon workspace retains the original shared-tab request", async (
     binding,
     message: original,
     modelId: "model-live",
+    packReferences: [],
     preserveDraft: true,
   }]);
   assert.equal(context.chatMessageInput.value, draft);

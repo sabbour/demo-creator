@@ -130,6 +130,7 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
       "pack_component_remove",
       "pack_record_schema",
       "pack_list_dependency_choices",
+      "pack_propose_dependency_pin",
       "pack_search_dependency_icons",
     ],
     laterToolsNote: "Use `browser_component_snapshot` for scrubbed component structure and `pack_capture_evidence` for reviewed image evidence.",
