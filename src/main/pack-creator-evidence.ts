@@ -56,15 +56,25 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     this.evidence.set(receipt.evidenceId, next);
   }
 
-  restoreDraft(draft: PackDraftPackageV1): void {
+  restoreDraft(
+    draft: PackDraftPackageV1,
+    sourceReceipts: readonly PackEvidenceReceiptV1[] = draft.manifest.references,
+  ): void {
     const files = new Map(draft.files.map((file) => [file.path, file.bytes]));
+    const selected = new Map(sourceReceipts.map((receipt) => [receipt.evidenceId, receipt]));
     for (const receipt of draft.manifest.references) {
       const bytes = files.get(receipt.filePath);
       const file = draft.manifest.files.find((entry) => entry.path === receipt.filePath);
       if (!bytes || !file) {
         throw new Error("The saved Pack evidence files are incomplete.");
       }
-      this.register(receipt, {
+      const sourceReceipt = selected.get(receipt.evidenceId) ?? receipt;
+      const { filePath: _storedPath, rights: _storedRights, ...storedMetadata } = receipt;
+      const { filePath: _sourcePath, rights: _sourceRights, ...sourceMetadata } = sourceReceipt;
+      if (JSON.stringify(storedMetadata) !== JSON.stringify(sourceMetadata)) {
+        throw new Error("The saved Pack evidence receipt changed.");
+      }
+      this.register(sourceReceipt, {
         bytes,
         mimeType: file.mime,
       });

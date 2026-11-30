@@ -7,7 +7,7 @@ import {
   packRuntimePinsV1, packLimitsV1, packLimitsIconCollectionV2, packIconAcquisitionTimeoutMs,
   packLibraryRecordSchemaV1, packCandidateOutputSchemaV2IconCollection,
   packCandidateOutputJsonSchemaV2IconCollection,
-  packManifestSchemaV2IconCollection, packAssetRefSchema,
+  packManifestSchemaV2IconCollection, packAssetRefSchema, packValidationChecksV1,
   type PackCandidateOutputV1, type PackManifestV1, type PackLocalSchemaV1, type PackFileV1,
   type PackLibraryRecordV1, type PackEvidenceReceiptV1,
 } from "../src/shared/packs.js";
@@ -868,4 +868,153 @@ test("an invalid Pack record names each problem, so one rewrite can fix all of t
     assert.match(error.message, /Also: patterns\.0\.layouts\.0\.stateId: [^;]+; patterns\.0\.layouts\.0\.breakpoint: /u);
     return true;
   });
+});
+
+test("dependency-bearing v1 manifests above 32,768 nodes round-trip and preserve lower/upper JSON node bounds", () => {
+  const { manifest, fileBytes } = createPackDraftFixtureV1();
+  const iconCount = 1500;
+  const iconHash = packSha256("<svg/>");
+  const dependencyPin = { packId: "azure-icons", version: "1.0.0", contentHash: "a".repeat(64) } as const;
+  const iconFiles: PackFileV1[] = [];
+  const suppliedIconFiles: PackSuppliedFileV1[] = [];
+  const references: PackEvidenceReceiptV1[] = [];
+  const assets: PackManifestV1["assets"] = [];
+  const bundledDependencyIcons: PackManifestV1["bundledDependencyIcons"] = [];
+
+  for (let index = 0; index < iconCount; index += 1) {
+    const iconId = `icon-${index}`;
+    const assetId = `asset-${index}`;
+    const evidenceId = `evidence-${index}`;
+    const originalFilePath = `assets/icons/azure-icons/${iconId}.original.svg`;
+    const filePath = `assets/icons/azure-icons/${iconId}.svg`;
+    iconFiles.push(
+      { path: originalFilePath, role: "icon-original", mime: "image/svg+xml", byteCount: 6, sha256: iconHash },
+      { path: filePath, role: "icon-transformed", mime: "image/svg+xml", byteCount: 6, sha256: iconHash },
+    );
+    suppliedIconFiles.push(
+      { path: originalFilePath, kind: "file", bytes: Buffer.from("<svg/>") },
+      { path: filePath, kind: "file", bytes: Buffer.from("<svg/>") },
+    );
+    const receipt: PackEvidenceReceiptV1 = {
+      schemaVersion: 1,
+      evidenceId,
+      sourceId: "azure-icons",
+      assetId,
+      representation: "icon",
+      filePath: originalFilePath,
+      byteCount: 6,
+      sha256: iconHash,
+      sourceRevision: 1,
+      captureRevision: 1,
+      locator: { kind: "opaque", value: `pack://azure-icons/1.0.0/${iconId}` },
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      productBuild: "1.0.0",
+      renderProfile: null,
+      redaction: "not-required",
+      review: "reviewed",
+      supplyPurposes: ["pack-asset"],
+    };
+    references.push(receipt);
+    assets.push({ assetId, evidenceId, filePath });
+    bundledDependencyIcons.push({
+      packId: dependencyPin.packId,
+      iconId,
+      assetId,
+      filePath,
+      originalFilePath,
+      sourceEvidenceId: evidenceId,
+      sourceReceiptHash: packSha256(JSON.stringify(receipt)),
+    });
+  }
+
+  const consumerBytes = Buffer.from(JSON.stringify({
+    schemaVersion: 2,
+    packId: manifest.identity.packId,
+    packVersion: manifest.identity.version,
+    dependencies: [dependencyPin],
+    dependencyIcons: bundledDependencyIcons.map((icon) => ({
+      packId: icon.packId,
+      iconId: icon.iconId,
+      assetId: icon.assetId,
+      filePath: icon.filePath,
+    })),
+    componentIconUsage: [],
+    templateIconUsage: [],
+  }));
+  const consumerHash = packSha256(consumerBytes);
+  const dependencyManifest: PackManifestV1 = {
+    ...manifest,
+    dependencies: [dependencyPin],
+    consumerManifestPath: "consumer/manifest.json",
+    files: [
+      ...manifest.files,
+      {
+        path: "consumer/manifest.json",
+        role: "layout",
+        mime: "application/json",
+        byteCount: consumerBytes.byteLength,
+        sha256: consumerHash,
+      },
+      ...iconFiles,
+    ],
+    references,
+    assets,
+    bundledDependencyIcons,
+  };
+
+  const validated = validatePackManifestForFormat(dependencyManifest, packSha256);
+  assert.equal(validated.schemaVersion, 1);
+  assert.equal(validated.bundledDependencyIcons.length, iconCount);
+
+  const yaml = stringifyPackManifestYamlForFormat(dependencyManifest, packSha256);
+  const parsed = parsePackManifestYamlForFormat(yaml, packSha256);
+  assert.deepEqual(parsed, dependencyManifest);
+  validatePackPackageBytes(Buffer.from(yaml), [
+    ...fileBytes,
+    { path: "consumer/manifest.json", kind: "file", bytes: consumerBytes },
+    ...suppliedIconFiles,
+  ]);
+
+  const applicability = getPackValidationApplicability(dependencyManifest);
+  assert.deepEqual(
+    applicability,
+    packValidationChecksV1.map((check) => ({ check, applicability: "required", reason: null })),
+  );
+
+  const noDependencyOversized = {
+    ...manifest,
+    dependencies: [],
+    extra: Array.from({ length: 33_000 }, (_, i) => i),
+  };
+  assert.throws(() => validatePackManifest(noDependencyOversized), /JSON limit reached/u);
+  assert.throws(() => validatePackManifestForFormat(noDependencyOversized), /JSON limit reached/u);
+  assert.throws(() => getPackValidationApplicability(noDependencyOversized), /JSON limit reached/u);
+  assert.throws(() => stringifyPackManifestYamlForFormat(noDependencyOversized), /JSON limit reached/u);
+  assert.throws(() => parsePackManifestYamlForFormat(
+    `schemaVersion: 1\nextra:\n${Array.from({ length: 33_000 }, (_, i) => `  - ${i}`).join("\n")}\n`,
+  ), /JSON limit reached/u);
+
+  let candidateMarkerVisited = false;
+  const candidateMarker = new Proxy({}, {
+    ownKeys(target) {
+      candidateMarkerVisited = true;
+      return Reflect.ownKeys(target);
+    },
+  });
+  const oversizedCandidateWithDependency = {
+    ...createPackCandidateFixtureV1(),
+    dependencies: [dependencyPin],
+    extra: [...Array.from({ length: 33_000 }, (_, i) => i), candidateMarker],
+  };
+  assert.throws(() => validatePackCandidateOutputForFormat(oversizedCandidateWithDependency, selection), /JSON limit reached/u);
+  assert.equal(candidateMarkerVisited, false);
+
+  const dependencyOverUpperLimit = {
+    ...manifest,
+    dependencies: [dependencyPin],
+    extra: Array.from({ length: packLimitsIconCollectionV2.jsonNodes + 1 }, (_, i) => i),
+  };
+  assert.throws(() => validatePackManifest(dependencyOverUpperLimit), /JSON limit reached/u);
+  assert.throws(() => validatePackManifestForFormat(dependencyOverUpperLimit), /JSON limit reached/u);
+  assert.throws(() => getPackValidationApplicability(dependencyOverUpperLimit), /JSON limit reached/u);
 });

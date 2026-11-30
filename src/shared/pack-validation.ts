@@ -449,11 +449,19 @@ export interface PackCandidateSelectionV2IconCollection {
   assetEvidence: readonly { assetId: string; evidenceId: string }[];
 }
 
-function packFormatBranch(value: unknown, field: string): "component-v1" | "icon-collection-v2" {
+function packJsonNodeLimitV1(value: unknown): number {
+  const hasDependencies = value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.hasOwn(value, "dependencies") &&
+    Array.isArray((value as { dependencies?: unknown }).dependencies) &&
+    (value as { dependencies: unknown[] }).dependencies.length > 0;
+  return hasDependencies ? packLimitsIconCollectionV2.jsonNodes : 32_768;
+}
+
+function packFormatBranch(value: unknown, field: "candidate" | "manifest"): "component-v1" | "icon-collection-v2" {
   requireThat(value !== null && typeof value === "object" && !Array.isArray(value), field, "A Pack record is required.");
   const record = value as Record<string, unknown>;
   if (record.schemaVersion === 1) {
-    assertBoundedJson(value);
+    assertBoundedJson(value, false, field === "manifest" ? packJsonNodeLimitV1(value) : 32_768);
     requireThat(!Object.hasOwn(record, "kind"), "kind", "Format version 1 does not define a kind.");
     return "component-v1";
   }
@@ -521,12 +529,10 @@ export function validatePackBuildResult(value: unknown): PackBuildResultV1 {
 }
 
 export function validatePackManifest(value: unknown, sha256?: PackSha256V1): PackManifestV1 {
-  const hasDependencies = typeof value === "object" && value !== null &&
-    ("dependencies" in value && Array.isArray(value.dependencies) && value.dependencies.length > 0);
   const manifest = parse(
     packManifestSchemaV1,
     value,
-    hasDependencies ? packLimitsIconCollectionV2.jsonNodes : 32_768,
+    packJsonNodeLimitV1(value),
     packLimitsV1.jsonDepth + 12,
   );
   validateFileRoles(manifest.files);
@@ -785,7 +791,12 @@ const iconCollectionNotApplicableChecksV2 = [
 export function getPackValidationApplicability(value: unknown): PackValidationApplicability[] {
   const branch = packFormatBranch(value, "manifest");
   if (branch === "component-v1") {
-    parse(packManifestSchemaV1, value);
+    parse(
+      packManifestSchemaV1,
+      value,
+      packJsonNodeLimitV1(value),
+      packLimitsV1.jsonDepth + 12,
+    );
     return packValidationChecksV1.map((check) => ({ check, applicability: "required", reason: null }));
   }
   parse(
@@ -1195,7 +1206,20 @@ export function validatePackPackageBytes(
       catch { throw new PackContractError(file.path, "Invalid UTF-8."); }
       requireThat(file.bytes.byteLength <= packLimitsV1.textBytes, file.path, "Text byte limit reached.");
       if (["tokens", "theme", "layout", "test-fixture"].includes(expected.role)) {
-        try { assertBoundedJson(JSON.parse(content), true); } catch { throw new PackContractError(file.path, "Invalid bounded JSON."); }
+        try {
+          const isConsumerManifest = Boolean(manifest.consumerManifestPath) &&
+            file.path === manifest.consumerManifestPath;
+          if (isConsumerManifest) {
+            assertBoundedJson(
+              JSON.parse(content),
+              true,
+              packLimitsIconCollectionV2.jsonNodes,
+              packLimitsIconCollectionV2.jsonDepth,
+            );
+          } else {
+            assertBoundedJson(JSON.parse(content), true);
+          }
+        } catch { throw new PackContractError(file.path, "Invalid bounded JSON."); }
       }
     }
   }

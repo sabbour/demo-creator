@@ -4,6 +4,7 @@ import test from "node:test";
 import type { BuildOptions, BuildResult } from "esbuild";
 import { stringify as stringifyYaml } from "yaml";
 import { PackBuildService } from "../src/main/pack-build-service.js";
+import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
@@ -761,6 +762,79 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     "passing",
   );
   assert.ok(loaded?.draftPackage?.files.some((file) => file.path === "checks/fidelity.json"));
+});
+
+test("reopening a saved screenshot capture restores its source receipt and packaged bytes", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l2eWgQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    filePath: "references/evidence-primary.png",
+    byteCount: png.byteLength,
+    sha256: sha256(png),
+    renderProfile: {
+      profileId: "desktop-light",
+      width: 1280,
+      height: 800,
+      dpr: 1,
+      uiScale: 100 as const,
+      theme: "light" as const,
+    },
+    provenance: {
+      kind: "public-web" as const,
+      workspaceId: "workspace-main",
+      workspaceRevision: 0,
+      workspaceGeneration: 1,
+      browserId: "b8b3b9ef-8ea8-45b5-ac03-d2a6b83eab94",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateDescription: "Default overview",
+      },
+      url: "https://example.test/resource",
+    },
+    autoMask: { version: 1 as const, status: "masked" as const, reason: null, framesChecked: 1, masks: [] },
+    captureGeometry: {
+      cssWidth: 1280,
+      cssHeight: 800,
+      pixelRatio: 1,
+      crop: null,
+    },
+  };
+  const workspace = makeWorkspace([receipt]);
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-evidence-reopen-test-root", fileSystem);
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return makeCandidate(workspace); },
+    },
+    evidenceReader: {
+      async read() { return { bytes: new Uint8Array(png), mimeType: "image/png" }; },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service);
+  await service.saveDraft(makeBinding(generated));
+
+  const reopened = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(reopened?.draftPackage);
+  const packaged = reopened.draftPackage.manifest.references[0]!;
+  assert.notEqual(packaged.filePath, receipt.filePath);
+  assert.equal(packaged.sha256, receipt.sha256);
+
+  const evidence = new PackCreatorEvidenceStore();
+  evidence.restoreDraft(reopened.draftPackage, reopened.snapshot.selectedEvidence);
+  const restored = await evidence.read(receipt);
+  assert.deepEqual(restored.bytes, new Uint8Array(png));
+  assert.deepEqual(evidence.reviewItems([receipt.evidenceId])[0]?.receipt, receipt);
 });
 
 test("persists page-pattern fidelity around 1% only when pixels and structure match", async () => {

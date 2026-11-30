@@ -2733,8 +2733,10 @@ export class PackCreatorWorkspaceService {
       if (!loaded) return null;
       const evidenceStore = this.options.createEvidenceStore(window);
       try {
-        if (loaded.draftPackage) evidenceStore.restoreDraft(loaded.draftPackage);
-        else evidenceStore.restoreEvidence(loaded.evidence ?? []);
+        if (loaded.draftPackage) {
+          evidenceStore.restoreDraft(loaded.draftPackage, loaded.snapshot.selectedEvidence);
+        }
+        if (loaded.evidence?.length) evidenceStore.restoreEvidence(loaded.evidence);
         return this.attach(window, loaded.snapshot, loaded.draftPackage, evidenceStore);
       } catch (error) {
         evidenceStore.clear();
@@ -3696,8 +3698,13 @@ export class PackCreatorWorkspaceService {
       },
       defer: "never",
       skipPermission: true,
-      handler: async (raw) => this.runWorkspaceToolInOrder(window, async () => {
+      handler: async (raw, invocation) => this.runWorkspaceToolInOrder(window, async () => {
+        const signal = invocation.signal;
+        const assertNotStopped = () => {
+          if (signal?.aborted) throw new Error("The Pack capture stopped.");
+        };
         try {
+          assertNotStopped();
           const input = z.strictObject({
             referenceId: packIdSchema.optional(),
             surfaceId: packIdSchema,
@@ -3728,15 +3735,19 @@ export class PackCreatorWorkspaceService {
           const restoreView = this.options.applyCaptureProfile
             ? await this.options.applyCaptureProfile(window, renderProfile)
             : null;
+          assertNotStopped();
           let scanBefore!: CaptureMaskScan | null;
           let capture!: PackBrowserCapturePreviewV1;
           let scanAfter!: CaptureMaskScan | null;
           let elementBox: { x: number; y: number; width: number; height: number } | null = null;
           const takeCapture = async () => {
+            assertNotStopped();
             scanBefore = await this.scanCaptureMasksSafely(window);
+            assertNotStopped();
             if (input.selector) {
               if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
               elementBox = await this.options.captureElementBox(window, input.selector);
+              assertNotStopped();
             }
             capture = await this.captureBrowserEvidence(window, {
             schemaVersion: 1,
@@ -3750,7 +3761,9 @@ export class PackCreatorWorkspaceService {
               : `Evidence for ${input.surfaceId} at ${profileId}.`,
             ...(input.stateId ? { stateId: input.stateId } : {}),
           });
+            assertNotStopped();
             scanAfter = await this.scanCaptureMasksSafely(window);
+            assertNotStopped();
           };
           try {
             if (input.interaction) {
@@ -3792,6 +3805,7 @@ export class PackCreatorWorkspaceService {
           const active = this.activePackChatRequests.get(window);
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
+            assertNotStopped();
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const followUp = input.selector
@@ -3802,7 +3816,9 @@ export class PackCreatorWorkspaceService {
               kind: "component",
               workspace,
             });
+            assertNotStopped();
             await this.saveComponentWorkspaceForAgent(window, workspace);
+            assertNotStopped();
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
@@ -3825,6 +3841,7 @@ export class PackCreatorWorkspaceService {
           }
 
         } catch (error) {
+          if (signal?.aborted) throw new Error("The Pack capture stopped.");
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure" as const,
@@ -5834,8 +5851,13 @@ export class PackCreatorWorkspaceService {
       if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
         active.controller.abort();
+        this.activePackChatRequests.delete(window);
+        this.clearPreparedPackChat(active);
+        this.clearPackChatToolStatus(window);
+        this.componentContinuations.delete(window);
+        return this.markPackChatRequestStopped(window, active);
       }
-      await continuation.done;
+      this.componentContinuations.delete(window);
       return this.options.store.loadChat(request.binding.workspaceId, "components");
     }
     if (!active || active.review.reviewId !== request.requestId ||
@@ -5844,11 +5866,15 @@ export class PackCreatorWorkspaceService {
     }
     this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
     active.controller.abort();
-    if (active.completion) await active.completion;
-    return this.options.store.loadChat(
-      request.binding.workspaceId,
-      this.packChatKind(active.workspace),
-    );
+    if (active.completion) void active.completion.catch(() => undefined);
+    if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+    this.clearPreparedPackChat(active);
+    this.clearPackChatToolStatus(window);
+    if (continuation) {
+      continuation.stopped = true;
+      this.componentContinuations.delete(window);
+    }
+    return this.markPackChatRequestStopped(window, active);
   }
 
   async cancelIconPackChatForClose(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<void> {
@@ -7166,6 +7192,7 @@ export class PackCreatorWorkspaceService {
         this.loopGuardStops.set(review.reviewId, message);
       }
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
+      if (stopped) return this.markPackChatRequestStopped(window, active);
       return this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
         ...state,
         draft: active.preserveDraft
@@ -7195,6 +7222,39 @@ export class PackCreatorWorkspaceService {
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
       this.clearPreparedPackChat(active);
     }
+  }
+
+  private markPackChatRequestStopped(
+    window: ReferenceBrowserWindow,
+    active: ActivePackChatRequest,
+  ): Promise<PackChatStateV1> {
+    return this.mutatePackChat(window, active.review.binding.workspaceId, (state) => {
+      const terminal = state.messages.some((message) =>
+        message.requestId === active.review.reviewId &&
+        message.role === "assistant" &&
+        ["complete", "failed", "stopped"].includes(message.status));
+      if (terminal) return state;
+      return {
+        ...state,
+        draft: active.preserveDraft
+          ? state.draft
+          : state.draft === active.review.message ? "" : state.draft,
+        messages: [
+          ...state.messages.map((entry) =>
+            entry.requestId === active.review.reviewId && entry.role === "user"
+              ? { ...entry, status: "stopped" as const }
+              : entry),
+          {
+            messageId: `message-${randomUUID()}`,
+            requestId: active.review.reviewId,
+            role: "assistant" as const,
+            text: "Pack Chat request stopped.",
+            status: "stopped" as const,
+            createdAt: new Date().toISOString(),
+          },
+        ].slice(-200),
+      };
+    });
   }
 
   private createPackChatActivityEmitter(

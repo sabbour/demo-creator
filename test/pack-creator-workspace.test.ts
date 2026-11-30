@@ -3313,6 +3313,52 @@ test("stopping Pack Chat aborts the request and preserves its draft", async () =
   ]);
 });
 
+test("stopping Pack Chat returns before an abort-ignoring model request settles", async () => {
+  const modelStarted = deferred<void>();
+  const response = deferred<unknown>();
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async (_prompt, _modelId, _attachments) => {
+      modelStarted.resolve();
+      return response.promise;
+    });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Stop this request immediately.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+
+  let timeout: NodeJS.Timeout | undefined;
+  const stopped = await Promise.race([
+    harness.service.stopPackChat(harness.window, {
+      binding,
+      requestId: review.reviewId,
+    }),
+    new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error("Pack Chat Stop waited for the model.")), 1_000);
+    }),
+  ]);
+  if (timeout) clearTimeout(timeout);
+  assert.deepEqual(stopped.messages.map(({ role, status }) => [role, status]), [
+    ["user", "stopped"],
+    ["assistant", "stopped"],
+  ]);
+
+  response.resolve(null);
+  await sending;
+  const saved = await harness.store.loadChat(workspace.workspaceId, "components");
+  assert.deepEqual(saved.messages.map(({ role, status }) => [role, status]), [
+    ["user", "stopped"],
+    ["assistant", "stopped"],
+  ]);
+});
+
 test("Pack Chat rejects a response after its Pack workspace binding changes", async () => {
   const response = deferred<unknown>();
   const modelStarted = deferred<void>();
