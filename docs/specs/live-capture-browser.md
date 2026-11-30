@@ -1079,7 +1079,91 @@ Do not expose the port number or a raw CDP connection action in the toolbar.
   classification, approval, denial, takeover, and stored capture, with time
   and actor.
 
+### CAP-28: Component open-state capture — Proposed
+
+**Status:** Proposed. Applies to `browser_component_state` and the
+interaction path of [Pack evidence capture](./sandboxed-pack-agent-tools.md#pack-capture-evidence).
+
+**Problem and goal.** An Azure Pack capture requested `open` on
+`[data-testid="global-search-container"]` and stopped at the safety check.
+The run recorded the selector and refusal, not the rule that caused it.
+`captureComponentState` inspects the crop region as the action target when
+it receives no `actionSelector`. Its current check includes descendant form
+fields, links, and labels. `browser_component_state` accepts a separate
+action selector; the Pack tool does not pass one. An uncertain result throws
+a tool error instead of offering a choice. The goal is to capture a visible
+state without mistaking the region for its opener or bypassing browser safety.
+
+**Intended behavior.** Keep `selector` for the region and add an optional
+`actionSelector` to `pack_capture_evidence`. Use the region as the action
+target when it is itself a suitable control and no action selector was
+supplied. For a container, request a specific opener or offer manual
+capture; do not guess by clicking the container or choosing a descendant.
+Resolve the region with its Playwright locator. Require exactly one match
+and check that the resolved element is visible in the intended document.
+Apply the same checks to the action control before sending input. Inspect
+the resolved elements directly; do not pass Playwright selectors to
+`document.querySelector`.
+Inspect the control's effective behavior, role, accessible name, form
+association, and relationship to the state. Inspect the event target and
+relevant ancestors for conflicting link or form behavior. Use the control's
+own accessible name, including explicit label references, rather than all
+the region's text. A nearby link, search field, or command label is not a
+reason to refuse a different control. A button role or a generic `data-state`
+attribute alone is not evidence that the control opens a presentation state.
+
+Apply the current share, owner, site and frame rules first. Then classify
+the proposed input in Main, before focus or click. For example, a control
+linked to a panel with an observable open state has a bounded target even
+when the control lacks an expansion attribute. A generic button with no
+such relationship stays outside the approval path.
+
+| Classification | Result |
+| --- | --- |
+| State already shown, or no interaction requested | Read the current state without browser input. A capture without `interaction` can retain `actionSelector` for a read-only state check. Require an observable open signal before linking the capture as open-state evidence. |
+| Bounded presentation action with clear open semantics | Run the permitted input without a new prompt. Check that the requested state appears before recording it. |
+| Identified presentation control with incomplete open semantics | Pause before input. Use the existing Pack inline Chat card or the trusted Project modal dialog where Project approvals appear today. Show the site, the exact control, the proposed input, and why Main needs a decision. Offer **Approve once**, **Open it myself**, or **Skip**. The first choice authorizes one focus or click, not a series. |
+| Outside capture policy or no bounded action target | Send no input. This includes actual link navigation, form submit or reset (including default submit), and controls that make an external change or handle credentials. Uniqueness, actionability, and the ability to check the resulting state are technical gates, not approval choices. Offer a specific selector or manual capture when applicable. |
+
+Use the existing host-owned **Tool permissions** setting
+([PERM-11](./scoped-permissions.md#intended-behavior-and-requirements);
+[ADR 0034](../architecture/decisions/0034-persistent-all-sites-pack-browser-access.md)).
+**Allow all** resolves the eligible one-action prompt automatically while
+enabled. Main applies the same classification and technical checks.
+With **Allow all** off, **Interactive** and **Autopilot** use the same
+prompt for eligible uncertainty. Autopilot follows its existing Pack
+continuation rules except for the manual handoff below; it does not turn
+on Allow all. **Plan** keeps
+its read-only tool list: no focus, hover, click, capture-profile changes,
+action prompts, or Pack evidence writes. Existing read-only browser tools
+keep their current approvals. Site access is a separate decision and is
+not approval to act on a control.
+
+This amendment covers presentation-only open actions. The external
+mutations in CAP-16 and [CHAT-6](./chat-and-agent-ui.md#chat-steering) remain
+outside the tool's open-state path, even if the author approves once or
+enables Allow all. Keep the existing capture, masking, evidence review,
+and Send boundaries.
+
 ## Contracts and boundaries
+
+#### CAP-28 implementation handoff — Integrations
+
+| Touchpoint | Proposed change |
+| --- | --- |
+| `src/main/component-capture-tools.ts`: `componentCaptureToolDefinitions`, `captureComponentState`, `CaptureFrameOptions` | Use one inspection and state check for both tools. Check match count and visibility separately, then inspect the resolved region and control with locator evaluation or element handles. Carry the exact, preselected input and element identity through the decision. Recheck before dispatch; do not let selector retries choose a replacement. Preserve approved frame reads; frame read access alone is not action approval. |
+| `src/main/browser-agent-control.ts`: `componentCaptureTools`, `tool`, `withComponentState`, `currentPage`, `applyCaptureProfile` | Pass the invocation and request cancellation into the shared gate. Pin the owner ID and generation, share generation, browser ID, logical tab, page and frame document, origin, selectors, exact input, and current element identity. Use current site/frame checks (`unapprovedOriginFor`, `isCaptureFrameOriginAllowed`) without treating their result as action authority. Pin the same capture page through the profile, crop and capture callback; do not resolve a new active tab after a wait. |
+| `src/main/pack-creator-workspace.ts`: `componentEvidenceTools`, `guardQueuedDownloadTools`, `stopPackChat`, `continueComponentPackWhileProgressing`, `recordCapturedState`; `src/main/app.ts`: `withComponentState` adapter and browser tool provider | Extend the tool schema and validator, and pass the action selector and request/binding through the adapter. Keep the Plan guard. Make the manual handoff stop the request and its continuation before viewport cleanup can release the capture call. Keep cleanup cancellation-aware from profile setup through restoration. Pass the observed open-state result to the evidence path. Bypass automatic state linking and coverage in `recordCapturedState` when a manual follow-up has no open signal. A skipped or invalidated interaction earns no coverage. |
+| `src/main/copilot.ts`: `sessionOptions`, `planReadOnlyBrowserTools`; `src/main/browser-agent-ipc.ts`: `BrowserOriginApprovalManager`, `registerBrowserAgentIpc`; `src/shared/browser-agent.ts`; `src/renderer/index.ts`: `renderInlineBrowserOriginApprovals` and trusted dialog; `src/renderer/browser-canvas.ts`: **Take control** | Both capture tools currently use `skipPermission: true`. Keep the in-handler gate after target inspection, rather than adding a blanket approval before each call. Reuse the existing approval surfaces and Take control's stop-sharing path. Use `AppSettingsStore.isPackBrowserAllSitesEnabledSync()` for Allow all, as `PermissionService.authorize` and `BrowserAgentControl.isPackAllSitesActive` do through their options. Do not write a site grant, site denial or remembered tool grant for the action. |
+
+The host owns the decision. Bind the response to the pending tool request and
+the inspected target. Store it in memory, consume it once and expire it on
+timeout. Show a short, scrubbed control label, not raw page content. The
+renderer returns the request ID and choice, never the control to execute.
+Recheck the binding, actionability, relevant semantics and authority at
+input dispatch and before collecting or linking evidence. A same-URL reload,
+changed route or replaced element invalidates the old decision even when
+the selector still matches.
 
 ### Accepted live browser tool boundary (CAP-25)
 
@@ -1822,6 +1906,37 @@ The existing response timeout and candidate validation remain unchanged.
 
 ## Failure and recovery
 
+For CAP-28, **Skip** or denial ends the affected capture. **Open it myself**
+ends the current request and its automatic continuation, including Autopilot,
+before cleanup can return control to the continuation loop. Use the existing
+**Take control** path: revoke sharing before restoring manual browser input,
+as CAP-27 requires. Then tell the author to open the state, select **Share**
+again, and request a new capture in Chat. Sharing again does not resume the
+old request.
+
+The new capture omits `interaction` and sends no synthetic page input.
+It can keep `actionSelector` to read a signal such as `aria-expanded` or
+the visibility of the associated popup. Link open-state evidence and count
+it toward coverage when the host observes the requested open state on the
+capture page. Without an observable signal, save the capture unlinked and
+give it no state coverage credit. Direct the author to the existing manual
+link action in Canvas. The requested `stateId` names the state; it does not
+establish that the state is open.
+
+Stop, cancellation, timeout, dismissal, loss of sharing, changed owner,
+navigation, target replacement, and revocation of a required permission
+invalidate pending decisions. Turning off Allow all also invalidates a
+pending automatic approval based on that setting. Dismiss the question,
+discard any uncommitted evidence, and ignore late answers. Do not retry
+input, queue a late click, or apply a cleanup click to a different or
+revoked target. Once input is sent, cancellation cannot undo an external
+effect. If the page moves or the state is not observed, report what happened
+without recording success. Restore the viewport for the current capture
+binding. For the page state, use a separately checked safe restore path;
+**Approve once** does not authorize the existing second toggle click.
+If safe restoration is unavailable, report the remaining state and return
+control to the author.
+
 For CAP-27, a denial stops the affected action. A closed approval surface,
 ended request, or changed owner stops the action with its own outcome, not
 a saved denial. Revoke the share before restoring manual input. If agent
@@ -1873,6 +1988,9 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| CAP-28 inspects the opener, not the crop. | In `test/component-capture-tools.test.ts`, use a search region with a separate opener, a field, links, and unrelated labels. Resolve a region through Playwright `text=` or `:has-text()` syntax. Reject a single hidden match and multiple matches for each selector. Verify the opener shows the requested state without a prompt, an already-open state gets no input, and a container without a suitable opener gets no click. Cover an actual link, default submit, reset, and a control that changes data; no setting or response permits those actions. | Planned |
+| CAP-28 follows the current mode and permission. | In `test/browser-agent-control.test.ts`, `test/pack-creator-workspace.test.ts`, and `test/reference-browser-dialogs.test.ts`, check the Pack inline card and Project modal. Assert one prompt and one input after **Approve once**. Test **Interactive** and **Autopilot** with Allow all off and on, **Plan** with either setting, existing read-only paths, and distinct site and action decisions. | Planned |
+| CAP-28 never replays input or invents evidence. | In the controller and Pack workspace tests, hold the decision or dispatch, then exercise denial, Skip, manual open, dismissal, Stop, cancellation, timeout, owner/tab change, same-URL reload, navigation, replacement with the same selector, and permission revocation. Deliver late and duplicate responses. Count input and cleanup clicks; assert no stale capture, state link or coverage credit. Stop during profile setup and check bounded restoration. For **Open it myself**, assert share revocation before manual input and no continuation during or after cleanup, even after re-sharing. For a fresh capture with read-only `actionSelector`, assert zero synthetic input and compare open-signal evidence with the unlinked, no-credit result when the signal is absent. Check that failed open or cleanup reports the actual outcome. | Planned |
 | Pack and Project use the same Browser contract (CAP-27). | Run the same open, history, tab, and handoff sequence with Pack intake, both Pack workspaces, and a Project. Assert one tab list and matching renderer state. Switch owner during startup, approval, and capture; reject late calls and results and close every old-owner tab before replacement. | Planned |
 | One canvas follows the approved layout (CAP-27). | In the packaged Windows app, open Browser in Pack and Project screens. Exercise one and two tabs, keyboard navigation, popup dismissal, narrow bounds, viewport changes, and takeover during an agent action. Assert the displayed scale matches the page fit and native page bounds stay inside the page slot. | Planned |
 | Tool availability and approvals follow their own scopes (CAP-27). | Compare Project Chat, Pack intake, Icon Pack Chat, and candidate generation tool exposure. Reopen an approved Pack and exercise a redirect, asset fetch, and denial. Keep decisions with that Pack; reject a stale grant and keep cancelled or unavailable prompts distinct from denial. | Planned |
@@ -1997,6 +2115,25 @@ The first-release platform is defined in the
 Support for other browsers or operating systems is an open question.
 
 ## Open questions and decisions
+
+### CAP-28 implementation checks
+
+- **Approval transport:** The pinned Copilot software development kit
+  exposes `SessionConfig.onPermissionRequest` for approval before tool
+  execution and `onUserInputRequest` for an agent's `ask_user` call.
+  `sessionOptions` configures neither. Integrations must check whether the
+  kit supports a typed, cancellable decision from inside the pending tool
+  handler. Use it if it preserves the one-action binding and the existing
+  tool list. Otherwise, reuse the trusted-window request, cancellation, and existing approval surfaces
+  with a distinct action payload. Do not ask the model to
+  broker the approval or retry the click.
+- **State checks and restoration:** Use an observable state signal on the
+  control or its associated region, such as `aria-expanded` or a linked
+  popup's visibility. Integrations must check the live search opener and
+  state signal before enabling it. For custom controls without a clear
+  signal, keep the evidence unlinked. Recommend no second click after
+  **Approve once**; leave the state visible and report it when there is no
+  verified safe restore path.
 
 ### Known issue: Real Chat did not use the shared browser
 

@@ -1,7 +1,12 @@
 import { z } from "zod";
 import { packWorkspaceBindingSchemaV1, type PackWorkspaceBindingV1 } from "./pack-creator.js";
 import { packIdSchema, packRevisionSchema } from "./packs.js";
-import type { ChatStreamEvent, ChatTaskBinding } from "./chat-stream.js";
+import {
+  chatToolExecutionContextSchema,
+  type ChatStreamEvent,
+  type ChatTaskBinding,
+  type ChatToolExecutionContext,
+} from "./chat-stream.js";
 
 const maxActivityTextLength = 160;
 const maxToolCallIdLength = 128;
@@ -168,6 +173,7 @@ export const packChatActivityPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-start"),
     toolCallId: boundedToolCallIdSchema,
     label: boundedActivityTextSchema,
+    executionContext: chatToolExecutionContextSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("tool-progress"),
@@ -180,6 +186,7 @@ export const packChatActivityPayloadSchema = z.discriminatedUnion("type", [
     toolCallId: boundedToolCallIdSchema,
     success: z.boolean(),
     reason: boundedActivityTextSchema.optional(),
+    executionContext: chatToolExecutionContextSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("skill-invoked"),
@@ -193,9 +200,9 @@ export type PackChatActivityPayload = z.infer<typeof packChatActivityPayloadSche
 
 export type PackChatActivityUpdate =
   | { type: "intent"; intent: string }
-  | { type: "tool-start"; toolCallId: string; label: string }
+  | { type: "tool-start"; toolCallId: string; label: string; executionContext?: ChatToolExecutionContext }
   | { type: "tool-progress"; toolCallId: string; completed: number; total: number }
-  | { type: "tool-complete"; toolCallId: string; success: boolean; reason?: string }
+  | { type: "tool-complete"; toolCallId: string; success: boolean; reason?: string; executionContext?: ChatToolExecutionContext }
   | { type: "skill-invoked"; skillName: string };
 
 export const packChatActivityEventSchema = z.intersection(
@@ -212,6 +219,7 @@ export interface PackChatActivityToolItem {
   toolCallId: string;
   label: string;
   status: "running" | "complete" | "failed" | "stopped" | "unknown";
+  executionContext?: ChatToolExecutionContext;
   progressMessage?: string;
   /** Short reason that a host tool returned for a failed call. */
   failureReason?: string;
@@ -246,6 +254,7 @@ export function finalizePackChatActivity(
             toolCallId: tool.toolCallId,
             label: tool.label,
             status: toolStatus,
+            ...(tool.executionContext ? { executionContext: tool.executionContext } : {}),
           }
         : tool,
     ),
@@ -325,11 +334,33 @@ export function applyPackChatActivityEvent(
       const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
       const label = sanitizePackChatActivityText(event.label);
       if (!toolCallId || !label) return base;
-      if (base.tools.some((tool) => tool.toolCallId === toolCallId)) return base;
+      const existing = base.tools.find((tool) => tool.toolCallId === toolCallId);
+      if (existing) {
+        if (existing.status === "running" && event.executionContext === "sandbox" &&
+            existing.executionContext !== "sandbox") {
+          return {
+            ...base,
+            tools: base.tools.map((tool) =>
+              tool.toolCallId === toolCallId
+                ? { ...tool, executionContext: "sandbox" as const }
+                : tool,
+            ),
+          };
+        }
+        return base;
+      }
       if (base.tools.length >= maxTrackedTools) return base;
       return {
         ...base,
-        tools: [...base.tools, { toolCallId, label, status: "running" }],
+        tools: [
+          ...base.tools,
+          {
+            toolCallId,
+            label,
+            status: "running",
+            ...(event.executionContext === "sandbox" ? { executionContext: "sandbox" as const } : {}),
+          },
+        ],
       };
     }
     case "tool-progress": {
@@ -356,6 +387,9 @@ export function applyPackChatActivityEvent(
           toolCallId: tool.toolCallId,
           label: tool.label,
           status: event.success ? ("complete" as const) : ("failed" as const),
+          ...(tool.executionContext === "sandbox" || event.executionContext === "sandbox"
+            ? { executionContext: "sandbox" as const }
+            : {}),
           ...(failureReason ? { failureReason } : {}),
         };
       });

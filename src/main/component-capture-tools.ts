@@ -1,5 +1,5 @@
 import { deflateSync, inflateSync } from "node:zlib";
-import type { Frame, Page } from "playwright-core";
+import type { ElementHandle, Frame, Page } from "playwright-core";
 import {
   redactCapturedComponentNodes,
   redactComponentLayoutResult,
@@ -279,6 +279,8 @@ export interface ComponentCaptureToolOptions {
   }>;
   /** Decides whether a frame on another origin is readable. Without it, only same-origin frames are read. */
   isFrameAllowed?: CaptureFrameOriginCheck;
+  /** Provides host-owned pinning, cancellation, and one-action approval for `browser_component_state`. */
+  componentStateGate?: (invocation?: { signal?: AbortSignal }, page?: Page) => ComponentStateGateOptions;
 }
 
 export interface ComponentCaptureToolDefinition {
@@ -286,7 +288,11 @@ export interface ComponentCaptureToolDefinition {
   description: string;
   properties: Record<string, unknown>;
   required: string[];
-  run(page: Page, args: Record<string, unknown>): Promise<string | ComponentScreenshotComparison | {
+  run(
+    page: Page,
+    args: Record<string, unknown>,
+    invocation?: { signal?: AbortSignal },
+  ): Promise<string | ComponentScreenshotComparison | {
     status: "matched" | "differences-found" | "evidence-missing";
     differingPixelRatio: number | null;
     structureDifferences: PatternStructureComparison["differences"];
@@ -357,7 +363,7 @@ export function componentCaptureToolDefinitions(
         tabId: { type: "string" },
       },
       required: ["selector", "state"],
-      run: async (page, args) => captureComponentState(
+      run: async (page, args, invocation) => captureComponentState(
         page,
         requireText(args.selector, "selector"),
         args.state as "hover" | "focus" | "open",
@@ -365,6 +371,8 @@ export function componentCaptureToolDefinitions(
           ? requireText(args.actionSelector, "actionSelector")
           : undefined,
         frameOptions(args),
+        undefined,
+        options.componentStateGate?.(invocation, page),
       ),
     },
     {
@@ -1387,6 +1395,196 @@ async function captureComponentLayout(scope: CaptureScope, selector: string) {
   return redactComponentLayoutResult(result as unknown as RawLayoutResult);
 }
 
+export interface ComponentStateActionDecisionRequest {
+  site: string;
+  controlLabel: string;
+  action: "hover" | "focus" | "open";
+  inputKind: "hover" | "focus" | "click";
+  reason: string;
+}
+
+export type ComponentStateActionDecisionResult =
+  | { decision: "approve-once" }
+  | { decision: "open-myself" }
+  | { decision: "skip" }
+  | { decision: "cancelled"; reason: string };
+
+export interface ComponentStateGateOptions {
+  signal?: AbortSignal | undefined;
+  isAutoApproveEnabled?: (() => boolean) | undefined;
+  assertValid?: (() => void) | undefined;
+  requestActionApproval?: ((
+    request: ComponentStateActionDecisionRequest,
+  ) => Promise<ComponentStateActionDecisionResult>) | undefined;
+  onManualOpenRequested?: (() => Promise<void> | void) | undefined;
+  /** Receives whether the open state was observed before capture/evidence runs. */
+  onStateObserved?: ((observedOpen: boolean) => void) | undefined;
+}
+
+async function evaluateOpenStateHandles(
+  actionHandle: ElementHandle<Element>,
+  regionHandle: ElementHandle<Element>,
+): Promise<{
+  alreadyOpen: boolean;
+  signal: string | null;
+  hasClearOpenSemantics: boolean;
+  hasAssociatedPanel: boolean;
+  blockReasons: string[];
+  shortLabel: string;
+}> {
+  return actionHandle.evaluate((element, regionEl) => {
+    const destructivePattern = /\b(delete|remove|stop|restart|create|save|submit|apply|purchase|sign\s*out|log\s*out)\b/iu;
+    const isVisibleEl = (el: Element | null): boolean => {
+      if (!el || el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return false;
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    const typeAttr = element.getAttribute("type")?.toLowerCase() ?? "";
+    const propType = element instanceof HTMLInputElement
+      ? element.type.toLowerCase()
+      : "";
+    const hasExplicitForm = Boolean(element.closest("form")) ||
+      element.hasAttribute("form") ||
+      Boolean((element as { form?: unknown }).form);
+    const autocomplete = element.getAttribute("autocomplete") ?? "";
+    const isCredential = typeAttr === "password" ||
+      /\b(password|passcode|otp|one-time-code|cc-number|cc-csc|current-password|new-password)\b/iu.test(autocomplete);
+
+    const ownFormAssoc = hasExplicitForm ||
+      typeAttr === "submit" || typeAttr === "reset" ||
+      propType === "submit" || propType === "reset" ||
+      element.matches("form, input:not([type='button']), select, textarea") ||
+      Boolean(element.querySelector("form, input, select, textarea, button[type='submit'], button[type='reset']"));
+
+    const hasLink = element.matches("a, [role='link']") ||
+      Boolean(element.closest("a[href], [role='link']")) ||
+      Boolean(element.querySelector("a[href], [role='link']"));
+
+    const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
+      .split(/\s+/u)
+      .map((id) => (id ? element.ownerDocument.getElementById(id)?.textContent ?? "" : ""))
+      .join(" ")
+      .replace(/\s+/gu, " ")
+      .trim();
+    const ariaLabel = (element.getAttribute("aria-label") ?? "").replace(/\s+/gu, " ").trim();
+    const titleAttr = (element.getAttribute("title") ?? "").replace(/\s+/gu, " ").trim();
+    const valueAttr = (element instanceof HTMLInputElement || element instanceof HTMLButtonElement)
+      ? element.value.replace(/\s+/gu, " ").trim()
+      : "";
+    const ownText = (element.textContent ?? "").replace(/\s+/gu, " ").trim();
+    const accessibleName = labelledBy || ariaLabel || valueAttr || ownText || titleAttr;
+    const labelCheckText = [accessibleName, titleAttr, valueAttr].filter(Boolean).join(" ");
+    const hasDestructiveLabel = destructivePattern.test(labelCheckText);
+
+    const tag = element.tagName.toLowerCase();
+    const role = element.getAttribute("role")?.toLowerCase() ?? "";
+    const isControl = element instanceof HTMLButtonElement ||
+      tag === "summary" ||
+      (element instanceof HTMLInputElement && propType === "button") ||
+      ["button", "combobox", "tab", "menuitem"].includes(role);
+
+    const ariaControlsId = element.getAttribute("aria-controls");
+    const ariaControlsEl = ariaControlsId ? element.ownerDocument.getElementById(ariaControlsId) : null;
+    const ariaOwnsId = element.getAttribute("aria-owns");
+    const ariaOwnsEl = ariaOwnsId ? element.ownerDocument.getElementById(ariaOwnsId) : null;
+    const dataTargetId = element.getAttribute("data-controls") || element.getAttribute("data-target");
+    const dataTargetEl = dataTargetId ? element.ownerDocument.getElementById(dataTargetId) : null;
+    const popoverTargetId = element.getAttribute("popovertarget");
+    const popoverTargetEl = popoverTargetId ? element.ownerDocument.getElementById(popoverTargetId) : null;
+
+    const hasClearOpenSemantics = isControl && (
+      element.hasAttribute("aria-expanded") ||
+      element.hasAttribute("aria-haspopup") ||
+      Boolean(ariaControlsEl) ||
+      Boolean(popoverTargetEl) ||
+      role === "combobox" ||
+      (tag === "summary" && Boolean(element.closest("details")))
+    );
+
+    const popupSelector = "[role='menu'], [role='listbox'], [role='dialog'], [role='tooltip'], [popover], [data-open]";
+    const adjacentPopup = element.nextElementSibling?.matches(popupSelector)
+      ? element.nextElementSibling
+      : null;
+    const directParentPopup = element.hasAttribute("data-state") && element.parentElement
+      ? Array.from(element.parentElement.children).find((child) =>
+          child !== element && child.matches(popupSelector)) ?? null
+      : null;
+
+    const hasAssociatedPanel = isControl && (
+      Boolean(ariaOwnsEl) ||
+      Boolean(dataTargetEl) ||
+      Boolean(adjacentPopup) ||
+      Boolean(directParentPopup)
+    );
+
+    let signal: string | null = null;
+    if (element.getAttribute("aria-expanded") === "true") signal = "aria-expanded";
+    else if (element.getAttribute("data-state") === "open") signal = "data-state";
+    else if (element.matches("details[open]") || element.closest("details[open]") || regionEl.matches("details[open]")) {
+      signal = "details[open]";
+    } else if (regionEl.getAttribute("data-open") === "true" || regionEl.getAttribute("data-state") === "open") {
+      signal = "region-open-attribute";
+    } else if (ariaControlsEl && isVisibleEl(ariaControlsEl)) signal = "controlled-popup-visible";
+    else if (ariaOwnsEl && isVisibleEl(ariaOwnsEl)) signal = "owned-popup-visible";
+    else if (dataTargetEl && isVisibleEl(dataTargetEl)) signal = "target-popup-visible";
+    else if (popoverTargetEl && isVisibleEl(popoverTargetEl)) signal = "popover-visible";
+    else if (adjacentPopup && isVisibleEl(adjacentPopup)) signal = "adjacent-popup-visible";
+    else if (directParentPopup && isVisibleEl(directParentPopup)) signal = "parent-popup-visible";
+
+    const alreadyOpen = signal !== null;
+
+    const blockReasons: string[] = [];
+    if (isCredential) blockReasons.push("it is a credential field");
+    if (ownFormAssoc) blockReasons.push("it is in a form or contains a form field");
+    if (hasLink) blockReasons.push("it is or contains a link");
+    if (hasDestructiveLabel) blockReasons.push("its label names an action that changes data or the session");
+    if (!alreadyOpen && !isControl) blockReasons.push("it is not a button");
+    else if (!alreadyOpen && !hasClearOpenSemantics && !hasAssociatedPanel) {
+      blockReasons.push("it has no aria-expanded, aria-haspopup, aria-controls, or associated presentation panel");
+    }
+
+    const shortLabel = (accessibleName || element.getAttribute("data-testid") || tag).slice(0, 64);
+    return {
+      alreadyOpen,
+      signal,
+      hasClearOpenSemantics,
+      hasAssociatedPanel,
+      blockReasons,
+      shortLabel,
+    };
+  }, regionHandle);
+}
+
+export async function observeComponentOpenState(
+  page: Page,
+  selector: string,
+  actionSelector?: string,
+  frameOptions: CaptureFrameOptions = {},
+): Promise<{ observedOpen: boolean; signal: string | null }> {
+  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const target = scope.locator;
+  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible element.");
+  if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
+  const action = actionSelector ? scope.target.locator(actionSelector) : target;
+  if (await action.count() !== 1) throw new Error("The state action selector must match exactly one visible element.");
+  if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
+  const regionHandle = await target.elementHandle();
+  const actionHandle = await action.elementHandle();
+  try {
+    if (!regionHandle || !actionHandle) {
+      return { observedOpen: false, signal: null };
+    }
+    const evaluated = await evaluateOpenStateHandles(actionHandle, regionHandle);
+    return { observedOpen: evaluated.alreadyOpen, signal: evaluated.signal };
+  } finally {
+    await regionHandle?.dispose().catch(() => undefined);
+    await actionHandle?.dispose().catch(() => undefined);
+  }
+}
+
 export async function captureComponentState(
   page: Page,
   selector: string,
@@ -1395,101 +1593,176 @@ export async function captureComponentState(
   frameOptions: CaptureFrameOptions = {},
   /** Runs while the state is shown, before the page is restored. */
   whileApplied?: () => Promise<void>,
+  gateOptions?: ComponentStateGateOptions,
 ): Promise<string> {
   if (!["hover", "focus", "open"].includes(state)) throw new Error("The component state is not supported.");
+  const assertNotAbortedOrInvalid = () => {
+    if (gateOptions?.signal?.aborted) throw new Error("The capture request stopped.");
+    gateOptions?.assertValid?.();
+  };
+  assertNotAbortedOrInvalid();
   const scope = await resolveCaptureScope(page, selector, frameOptions);
   const target = scope.locator;
   if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible element.");
+  if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
   const action = actionSelector ? scope.target.locator(actionSelector) : target;
   if (await action.count() !== 1) throw new Error("The state action selector must match exactly one visible element.");
+  if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
+
   const scopeFrame = scope.target === page ? null : scope.target as Frame;
   const address = page.url();
   const frameAddress = scopeFrame?.url() ?? null;
   const initialHistoryLength = await page.evaluate(() => window.history.length);
-  const before = await snapshotInScope(scope, selector);
-  if (state === "open") {
-    const inspection = await action.evaluate((element, rootSelector) => {
-      const destructivePattern = /\b(delete|remove|stop|restart|create|save|submit|apply|purchase|sign\s*out|log\s*out)\b/iu;
-      const subtree = [element, ...Array.from(element.querySelectorAll("*"))];
-      let hasFormControl = Boolean(element.closest("form"));
-      let hasDestructiveLabel = false;
-      for (const candidate of subtree) {
-        const typeAttr = candidate.getAttribute("type")?.toLowerCase();
-        const propType = candidate instanceof HTMLInputElement ? candidate.type.toLowerCase() : "";
-        if (Boolean((candidate as { form?: unknown }).form) ||
-            candidate.hasAttribute("form") ||
-            typeAttr === "submit" || typeAttr === "reset" ||
-            propType === "submit" || propType === "reset" ||
-            candidate.matches("form, input, select, textarea")) {
-          hasFormControl = true;
-        }
-        const labelledBy = (candidate.getAttribute("aria-labelledby") ?? "")
-          .split(/\s+/u)
-          .map((id) => (id ? document.getElementById(id)?.textContent ?? "" : ""))
-          .join(" ");
-        const labelText = [
-          candidate.textContent ?? "",
-          candidate.getAttribute("aria-label") ?? "",
-          candidate.getAttribute("title") ?? "",
-          labelledBy,
-          candidate instanceof HTMLInputElement || candidate instanceof HTMLButtonElement ? candidate.value : "",
-        ].join(" ").replace(/\s+/gu, " ").trim();
-        if (destructivePattern.test(labelText)) {
-          hasDestructiveLabel = true;
-        }
-      }
-      const hasLink = Boolean(element.closest("a, [role='link']")) ||
-        Boolean(element.querySelector("a, [role='link']"));
-
-      const root = document.querySelector(rootSelector);
-      const isControl = element instanceof HTMLButtonElement ||
-        element.getAttribute("role") === "button";
-      const hasExpansion = element.hasAttribute("aria-expanded") ||
-        element.hasAttribute("aria-haspopup") ||
-        element.hasAttribute("aria-controls") ||
-        element.hasAttribute("data-state");
-      const alreadyOpen = element.getAttribute("aria-expanded") === "true" ||
-        element.getAttribute("data-state") === "open" ||
-        element.matches("details[open]") ||
-        Boolean(element.closest("details[open]")) ||
-        Boolean(root?.matches("details[open]"));
-
-      return {
-        alreadyOpen,
-        unsafe: hasFormControl ||
-          hasLink ||
-          hasDestructiveLabel ||
-          (!alreadyOpen && (!isControl || !hasExpansion)),
-      };
-    }, selector);
-    if (inspection.unsafe) {
-      throw new Error("The host cannot establish that this open action is safe. Open the state by hand, then capture again.");
-    }
-    if (inspection.alreadyOpen) {
-      await whileApplied?.();
-      return boundedResult(
-        redactToolJsonValue({ selector, state, before: JSON.parse(before), after: JSON.parse(before), source: "existing-open-state" }),
-        componentCaptureLimits.stylesChars,
-      );
-    }
+  const regionHandle = await target.elementHandle();
+  const actionHandle = await action.elementHandle();
+  if (!regionHandle || !actionHandle) {
+    await regionHandle?.dispose().catch(() => undefined);
+    await actionHandle?.dispose().catch(() => undefined);
+    throw new Error("The target element is no longer attached to the page.");
   }
+
+  let approvedOnce = false;
   let openedByFocus = false;
   let clickedToOpen = false;
   let navigationOrHistoryChanged = false;
-  try {
-    if (state === "hover") {
-      await action.hover({ timeout: 5_000 });
-    } else if (state === "focus") {
-      await action.focus();
-    } else {
-      await action.focus().catch(() => undefined);
-      await page.waitForTimeout(50);
-      openedByFocus = await action.evaluate((element) =>
-        element.getAttribute("aria-expanded") === "true" ||
-        element.getAttribute("data-state") === "open",
+
+  const verifyPinnedTarget = async () => {
+    assertNotAbortedOrInvalid();
+    if (page.isClosed()) throw new Error("The shared browser page closed.");
+    if (page.url() !== address) throw new Error("The page navigated during the capture.");
+    if (scopeFrame && (scopeFrame.isDetached() || scopeFrame.url() !== frameAddress)) {
+      throw new Error("The target frame changed during the capture.");
+    }
+    if ((await target.count().catch(() => 0)) !== 1 || !(await target.isVisible().catch(() => false))) {
+      throw new Error("The component selector no longer matches one visible element.");
+    }
+    if ((await action.count().catch(() => 0)) !== 1 || !(await action.isVisible().catch(() => false))) {
+      throw new Error("The state action selector no longer matches one visible element.");
+    }
+    const currentActionHandle = await action.elementHandle().catch(() => null);
+    try {
+      if (!currentActionHandle) throw new Error("The target control was replaced or removed.");
+      const sameElement = await scope.target.evaluate(
+        ([pinned, current]) => pinned === current && pinned.isConnected,
+        [actionHandle, currentActionHandle] as const,
       ).catch(() => false);
+      if (!sameElement) throw new Error("The target control was replaced or reloaded before input.");
+    } finally {
+      await currentActionHandle?.dispose().catch(() => undefined);
+    }
+  };
+
+  try {
+    const before = await snapshotInScope(scope, selector);
+    if (state === "open") {
+      const inspectControl = () => evaluateOpenStateHandles(actionHandle, regionHandle);
+
+      const inspection = await inspectControl();
+      if (inspection.alreadyOpen) {
+        await verifyPinnedTarget();
+        gateOptions?.onStateObserved?.(true);
+        await whileApplied?.();
+        assertNotAbortedOrInvalid();
+        return boundedResult(
+          redactToolJsonValue({
+            selector,
+            state,
+            before: JSON.parse(before),
+            after: JSON.parse(before),
+            ...(scope.info ? { frame: scope.info } : {}),
+            source: "existing-open-state",
+            observedOpen: true,
+          }),
+          componentCaptureLimits.stylesChars,
+        );
+      }
+      if (inspection.blockReasons.length > 0) {
+        throw new Error(
+          `The host cannot establish that this open action is safe: ${inspection.blockReasons.join("; ")}. ` +
+          "Ask the author to open the state by hand, then capture it again without an interaction.",
+        );
+      }
+
+      if (!inspection.hasClearOpenSemantics) {
+        // Identified presentation control with incomplete open semantics + observable bounded panel.
+        if (!gateOptions?.requestActionApproval && !gateOptions?.isAutoApproveEnabled?.()) {
+          throw new Error(
+            "The host cannot establish that this open action is safe: it lacks explicit aria-expanded, aria-haspopup, or aria-controls semantics. " +
+            "Ask the author to approve the action or open the state by hand, then capture it again without an interaction.",
+          );
+        }
+        const autoApproved = Boolean(gateOptions.isAutoApproveEnabled?.());
+        if (!autoApproved) {
+          let site = address;
+          try { site = new URL(address).origin; } catch {}
+          const decision = await gateOptions.requestActionApproval!({
+            site,
+            controlLabel: inspection.shortLabel,
+            action: "open",
+            inputKind: "click",
+            reason: "This control has an associated panel, but lacks explicit expansion attributes.",
+          });
+          if (decision.decision === "open-myself") {
+            await gateOptions.onManualOpenRequested?.();
+            throw new Error(
+              "Manual capture requested. Open the state in the browser, select Share again, and request a new capture in Chat.",
+            );
+          }
+          if (decision.decision !== "approve-once") {
+            throw new Error(
+              decision.decision === "skip"
+                ? "The author skipped the component open action."
+                : `The component open approval ended (${decision.reason}).`,
+            );
+          }
+        }
+        approvedOnce = true;
+        // Recheck pinning, Allow all, and classification immediately before dispatch.
+        await verifyPinnedTarget();
+        if (autoApproved && !gateOptions?.isAutoApproveEnabled?.()) {
+          throw new Error("Tool permissions Allow all was turned off before the capture action ran.");
+        }
+        const rechecked = await inspectControl();
+        if (rechecked.alreadyOpen) {
+          await verifyPinnedTarget();
+          gateOptions?.onStateObserved?.(true);
+          await whileApplied?.();
+          assertNotAbortedOrInvalid();
+          return boundedResult(
+            redactToolJsonValue({
+              selector,
+              state,
+              before: JSON.parse(before),
+              after: JSON.parse(before),
+              ...(scope.info ? { frame: scope.info } : {}),
+              source: "existing-open-state",
+              observedOpen: true,
+            }),
+            componentCaptureLimits.stylesChars,
+          );
+        }
+        if (rechecked.blockReasons.length > 0) {
+          throw new Error(`The control is no longer eligible: ${rechecked.blockReasons.join("; ")}.`);
+        }
+      }
+    }
+
+    await verifyPinnedTarget();
+    if (state === "hover") {
+      await actionHandle.hover({ timeout: 5_000 });
+    } else if (state === "focus") {
+      await actionHandle.focus();
+    } else {
+      if (!approvedOnce) {
+        await actionHandle.focus().catch(() => undefined);
+        await page.waitForTimeout(50);
+        await verifyPinnedTarget();
+        const afterFocus = await evaluateOpenStateHandles(actionHandle, regionHandle).catch(() => null);
+        openedByFocus = Boolean(afterFocus?.alreadyOpen);
+      }
       if (!openedByFocus) {
-        await action.click({ timeout: 5_000 });
+        await verifyPinnedTarget();
+        await actionHandle.click({ timeout: 5_000 });
         clickedToOpen = true;
         await page.waitForTimeout(100);
         const currentUrl = page.url();
@@ -1517,11 +1790,20 @@ export async function captureComponentState(
           );
         }
       }
+      // Observe that the open state actually appeared on the pinned control/panel before running capture/evidence.
+      const observed = await evaluateOpenStateHandles(actionHandle, regionHandle);
+      if (!observed.alreadyOpen) {
+        throw new Error("The open action ran, but the requested open state was not observed on the page.");
+      }
+      gateOptions?.onStateObserved?.(true);
     }
+
+    assertNotAbortedOrInvalid();
     await whileApplied?.();
+    assertNotAbortedOrInvalid();
     const after = await snapshotInScope(scope, selector);
     const focusVisible = state === "focus"
-      ? await action.evaluate((element) => element.matches(":focus-visible"))
+      ? await actionHandle.evaluate((element) => element.matches(":focus-visible"))
       : null;
     return boundedResult(
       redactToolJsonValue({
@@ -1532,18 +1814,33 @@ export async function captureComponentState(
         ...(scope.info ? { frame: scope.info } : {}),
         ...(focusVisible !== null ? { focusVisible } : {}),
         ...(openedByFocus ? { source: "keyboard-focus" } : {}),
+        ...(approvedOnce ? { restored: false, remainingState: "open" } : {}),
       }),
       componentCaptureLimits.stylesChars,
     );
   } finally {
-    if (state === "hover") await page.mouse.move(0, 0);
-    if (state === "focus" || openedByFocus) {
-      await action.evaluate((element) => (element as HTMLElement).blur?.()).catch(() => undefined);
-    }
-    if (state === "open" && clickedToOpen && !navigationOrHistoryChanged && page.url() === address) {
-      await action.click({ timeout: 5_000 }).catch(async () =>
-        page.keyboard.press("Escape").catch(() => undefined));
-      await page.waitForTimeout(50);
+    try {
+      if (state === "hover") await page.mouse.move(0, 0);
+      if (state === "focus" || openedByFocus) {
+        await actionHandle.evaluate((element) => (element as HTMLElement).blur?.()).catch(() => undefined);
+      }
+      // Approve once authorizes one click only; never send a second toggle click under the same approval.
+      if (state === "open" && clickedToOpen && !approvedOnce && !gateOptions?.signal?.aborted &&
+          !navigationOrHistoryChanged && page.url() === address) {
+        const currentHandle = await action.elementHandle().catch(() => null);
+        const sameTarget = currentHandle
+          ? await scope.target.evaluate(([pinned, current]) => pinned === current && pinned.isConnected, [actionHandle, currentHandle] as const).catch(() => false)
+          : false;
+        await currentHandle?.dispose().catch(() => undefined);
+        if (sameTarget) {
+          await actionHandle.click({ timeout: 5_000 }).catch(async () =>
+            page.keyboard.press("Escape").catch(() => undefined));
+          await page.waitForTimeout(50);
+        }
+      }
+    } finally {
+      await regionHandle.dispose().catch(() => undefined);
+      await actionHandle.dispose().catch(() => undefined);
     }
   }
 }

@@ -7,6 +7,9 @@ export const chatStreamChannel = "chat:stream";
 export const chatAgentSchema = z.enum(["Pack", "Demo"]);
 export type ChatAgent = z.infer<typeof chatAgentSchema>;
 
+export const chatToolExecutionContextSchema = z.literal("sandbox");
+export type ChatToolExecutionContext = z.infer<typeof chatToolExecutionContextSchema>;
+
 export const chatTaskBindingSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("pack-intake"),
@@ -43,6 +46,7 @@ export const chatStreamPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-start"),
     toolCallId: z.string().min(1).max(128),
     label: z.string().min(1).max(160),
+    executionContext: chatToolExecutionContextSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("tool-progress"),
@@ -55,6 +59,7 @@ export const chatStreamPayloadSchema = z.discriminatedUnion("type", [
     toolCallId: z.string().min(1).max(128),
     success: z.boolean(),
     reason: z.string().min(1).max(160).optional(),
+    executionContext: chatToolExecutionContextSchema.optional(),
   }),
   z.strictObject({
     type: z.literal("skill-invoked"),

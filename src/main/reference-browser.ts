@@ -83,6 +83,10 @@ export interface ReferenceBrowserOwnerPort {
 }
 
 type CanonicalOwner = ReferenceBrowserProjectOwner | {
+  kind: "pack-library";
+  revision: number;
+  requestId: string;
+} | {
   kind: "pack-workspace";
   workspaceId: string;
   revision: number;
@@ -1219,7 +1223,7 @@ export class ReferenceBrowserController {
       if (resolver.getBinding(window) !== binding) {
         throw new Error("The project browser owner changed.");
       }
-    } else if (input?.kind === "pack" || input?.kind === "pack-intake") {
+    } else if (input?.kind === "pack" || input?.kind === "pack-intake" || input?.kind === "pack-library") {
       const registry = this.options.packOwners;
       const current = registry?.getBrowserBinding(window);
       if (!current || !Number.isSafeInteger(input.expectedRevision) ||
@@ -1228,7 +1232,8 @@ export class ReferenceBrowserController {
           input.expectedOwnerGeneration < 1 ||
           current.revision !== input.expectedRevision ||
           current.ownerGeneration !== input.expectedOwnerGeneration ||
-          (input.kind === "pack") !== (current.kind === "pack-workspace")) {
+          (input.kind === "pack") !== (current.kind === "pack-workspace") ||
+          (input.kind === "pack-library") !== (current.kind === "pack-library")) {
         throw new Error("The Pack workspace owner changed.");
       }
       registry!.assertCurrent(current);
@@ -1573,7 +1578,13 @@ export class ReferenceBrowserController {
     const binding = this.options.packOwners?.getBrowserBinding(window);
     if (!binding) throw new Error("The Pack browser owner is unavailable.");
     this.options.packOwners!.assertCurrent(binding);
-    return binding.kind === "pack-intake"
+    return binding.kind === "pack-library"
+      ? {
+          kind: "pack-library",
+          revision: 0,
+          ownerGeneration: binding.ownerGeneration,
+        }
+      : binding.kind === "pack-intake"
       ? {
           kind: "pack-intake",
           intakeId: binding.intakeId,
@@ -4374,6 +4385,13 @@ function ownerFromBinding(
     if (!owner) throw new Error("The project browser owner is unavailable.");
     return owner;
   }
+  if (binding.kind === "pack-library") {
+    return {
+      kind: "pack-library",
+      revision: binding.revision,
+      requestId: binding.ownerRequestId,
+    };
+  }
   if (binding.kind === "pack-intake") {
     return {
       kind: "pack-intake",
@@ -4392,6 +4410,9 @@ function ownerFromBinding(
 
 function sameOwner(left: CanonicalOwner, right: CanonicalOwner | null): boolean {
   if (!right || left.kind !== right.kind) return false;
+  if (left.kind === "pack-library" && right.kind === "pack-library") {
+    return left.requestId === right.requestId;
+  }
   if (left.kind === "pack-intake" && right.kind === "pack-intake") {
     return left.intakeId === right.intakeId && left.revision === right.revision &&
       left.requestId === right.requestId;

@@ -52,5 +52,10 @@ export const packCreatorIpcChannels = {
   intakeCancel: "pack-creator:intake-cancel",
   intakeCreate: "pack-creator:intake-create",
   intakeChanged: "pack-creator:intake-changed",
+  libraryChatCurrent: "pack-creator:library-chat-current",
+  libraryChatSaveDraft: "pack-creator:library-chat-save-draft",
+  libraryChatPrepare: "pack-creator:library-chat-prepare",
+  libraryChatSend: "pack-creator:library-chat-send",
+  libraryChatStop: "pack-creator:library-chat-stop",
   changed: "pack-creator:changed",
 } as const;

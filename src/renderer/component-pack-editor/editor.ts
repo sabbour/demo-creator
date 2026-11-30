@@ -27,6 +27,7 @@ export interface ComponentPackEditorOptions {
   getReferences?(): Array<{ referenceId: string; url: string }>;
   onOpenReference?(referenceId: string): void;
   onOpenReferences?(): void;
+  onComponentSelectionChange?(componentName: string | null): void;
   onOpenBrowser(): void;
   onPreview(componentId: string, profileId: string, stateId: string): Promise<void>;
   onRetryPreview(): Promise<void>;
@@ -903,6 +904,7 @@ function renderComponents(
     : model.components.find((item) => item.componentId === state.componentId) ?? model.components[0];
   if (!component) {
     const shown = planned ?? model.plannedComponents[0];
+    options.onComponentSelectionChange?.(shown?.componentId ?? null);
     const heading = element("div", "component-pack-heading-row");
     heading.append(element("h2", "", "Components"), element("span", "component-pack-muted",
       `${model.components.length} in Pack · ${model.plannedComponents.length} planned`));
@@ -918,6 +920,7 @@ function renderComponents(
     return { previewTarget: element("div") };
   }
   if (state.componentId !== component.componentId) state.componentId = component.componentId;
+  options.onComponentSelectionChange?.(component.name);
   const profile = model.snapshot.candidate?.output.compatibility.renderProfiles.find(
     (item) => item.profileId === state.profileId,
   ) ?? model.snapshot.candidate?.output.compatibility.renderProfiles[0];
@@ -1138,8 +1141,11 @@ function renderCoverage(
   render: () => void,
 ): void {
   const page = element("section", "component-pack-page");
+  const completed = coverageCompletion(model.coverage);
   page.append(element("h2", "", "Coverage"),
-    element("p", "component-pack-muted", "Review the evidence that the Pack needs to complete."));
+    element("p", "component-pack-muted",
+      `${completed.covered} of ${completed.total} required checks are covered. ${
+        coverageNextAction(model.coverage, model.snapshot.build?.status === "succeeded")}`));
   const coverage = model.coverage;
   const summary = element("div", "component-pack-summary");
   summary.append(
@@ -1158,6 +1164,7 @@ function renderCoverage(
       heading.append(button("Ask to capture missing evidence", () =>
         options.onDraftChat(group.prompt), "component-pack-link"));
     }
+
     section.append(heading);
     for (const gap of group.missing) {
       const row = element("div", "component-pack-coverage-gap missing");
@@ -1206,6 +1213,47 @@ function renderCoverage(
   host.append(page);
 }
 
+export function coverageCompletion(
+  coverage: ComponentPackEditorModel["coverage"],
+): { covered: number; total: number } {
+  const covered = coverage.pages.filter((item) => item.count >= item.target).length
+    + coverage.design.filter((item) => item.count > 0).length
+    + coverage.componentStates.filter((item) => item.count >= item.total).length
+    + coverage.components.count
+    + coverage.patterns.count;
+  const total = coverage.pages.length
+    + coverage.design.length
+    + coverage.componentStates.length
+    + coverage.components.total
+    + coverage.patterns.total;
+  return { covered, total };
+}
+
+export function coverageNextAction(
+  coverage: ComponentPackEditorModel["coverage"],
+  buildSucceeded = false,
+): string {
+  if (coverage.blockers.length || coverage.fidelityMissing.length) {
+    return "Open an incomplete group and resolve the remaining evidence gaps.";
+  }
+
+  if (coverage.residualGaps.length) {
+    return "Review the remaining differences after comparison.";
+  }
+  return buildSucceeded
+    ? "Review the completed Pack."
+    : "Build the Pack preview.";
+}
+
+export function coverageReadyStatus(
+  coverage: ComponentPackEditorModel["coverage"],
+  buildSucceeded: boolean,
+): string | null {
+  if (coverage.blockers.length || coverage.fidelityMissing.length ||
+      coverage.residualGaps.length) return null;
+  return buildSucceeded ? "The Pack preview is ready." : "No coverage gaps remain.";
+}
+
 export function renderComponentPackEditor(
   host: HTMLElement,
   snapshot: PackWorkspaceSnapshotV1,
@@ -1228,6 +1276,7 @@ export function renderComponentPackEditor(
     const layout = element("div", `component-pack-layout${state.navigatorOpen ? " nav-open" : ""}`);
     renderNavigator(layout, model, state, render);
     const content = element("div", "component-pack-content");
+    if (state.view !== "components") options.onComponentSelectionChange?.(null);
     if (state.view === "overview") renderOverview(content, model, state, options, render);
     else if (state.view === "design") renderDesign(content, model, state, options, render);
     else if (state.view === "components") {

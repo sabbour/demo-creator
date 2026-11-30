@@ -151,6 +151,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     draftPackage: PackDraftPackageV1,
     signal: AbortSignal,
     onStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackBuildOutcomeV1> {
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
@@ -216,7 +217,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
         await lease.pipe.write(frame, controller.signal);
       }
-      responseBytes = await readTransfer(lease, binding, controller.signal);
+      responseBytes = await readTransfer(lease, binding, controller.signal, undefined, onExecutionStarted);
     } catch (caught) {
       error = caught;
       failed = true;
@@ -264,6 +265,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     operationValue: PackWorkspaceOperationV1,
     signal: AbortSignal,
     onStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackWorkspaceOperationResultV1> {
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
@@ -324,7 +326,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
         await lease.pipe.write(frame, controller.signal);
       }
-      responseBytes = await readTransfer(lease, binding, controller.signal);
+      responseBytes = await readTransfer(lease, binding, controller.signal, undefined, onExecutionStarted);
     } catch (caught) {
       error = caught;
       failed = true;
@@ -377,6 +379,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     operationValue: PackWorkspaceOperationV1,
     signal: AbortSignal,
     onStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackWorkspaceOperationResultV1> {
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
@@ -445,7 +448,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
         await lease.pipe.write(frame, controller.signal);
       }
-      responseBytes = await readTransfer(lease, binding, controller.signal);
+      responseBytes = await readTransfer(lease, binding, controller.signal, undefined, onExecutionStarted);
     } catch (caught) {
       error = caught;
       failed = true;
@@ -500,6 +503,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     signal: AbortSignal,
     onStatus?: PackChatToolWorkerStatusListenerV1,
     onProgress?: (completed: number, total: number) => void,
+    onExecutionStarted?: () => void,
   ): Promise<PackIconRunResultV1> {
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
@@ -575,7 +579,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
         await lease.pipe.write(frame, controller.signal);
       }
-      responseBytes = await readTransfer(lease, binding, controller.signal, onProgress);
+      responseBytes = await readTransfer(lease, binding, controller.signal, onProgress, onExecutionStarted);
     } catch (caught) {
       error = caught;
       failed = true;
@@ -623,6 +627,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     assets: PackIconStoredAssetV2[],
     signal: AbortSignal,
     onStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackIconCollectionDraftPackageV2> {
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
@@ -678,7 +683,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
         await lease.pipe.write(frame, controller.signal);
       }
-      responseBytes = await readTransfer(lease, binding, controller.signal);
+      responseBytes = await readTransfer(lease, binding, controller.signal, undefined, onExecutionStarted);
     } catch (caught) {
       error = caught;
       failed = true;
@@ -817,6 +822,17 @@ export async function runPackBuildWorker(
           | SerializedIconWorkspaceRequest
           | SerializedIconRunRequest;
         validateRequest(request, binding);
+        if (signal.aborted) {
+          throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack build worker was cancelled.");
+        }
+        await pipe.write(
+          encodePackBuildWorkerFrameV1({
+            schemaVersion: 1,
+            binding,
+            kind: "execution-started",
+          }),
+          signal,
+        );
         let progressWrites = Promise.resolve();
         const emitProgress = (completed: number, total: number) => {
           const frame = encodePackBuildWorkerFrameV1({
@@ -875,12 +891,14 @@ async function readTransfer(
   expectedBinding: PackBuildWorkerBindingV1,
   signal: AbortSignal,
   onProgress?: (completed: number, total: number) => void,
+  onExecutionStarted?: () => void,
 ): Promise<Uint8Array> {
   const decoder = new PackBuildWorkerDecoderV1();
   let bytes: Uint8Array | undefined;
   let expectedHash = "";
   let offset = 0;
   let complete = false;
+  let executionStarted = false;
   let lastCompleted = 0;
   let declaredTotal: number | undefined;
   let progressEvents = 0;
@@ -899,6 +917,25 @@ async function readTransfer(
         throw new Error("The Pack build worker returned a stale binding.");
       }
       if (header.kind === "failure") throw new Error(header.reason);
+      if (header.kind === "execution-started") {
+        if (bytes || executionStarted) {
+          throw new Error("The Pack build worker sent an unexpected execution acknowledgment.");
+        }
+        if (lease.mode === "non-sandboxed" ||
+            lease.generation !== expectedBinding.generation ||
+            lease.binding.workspaceId !== expectedBinding.workspaceId ||
+            lease.binding.workspaceRevision !== expectedBinding.workspaceRevision ||
+            lease.binding.requestId !== expectedBinding.requestId ||
+            lease.binding.candidateId !== expectedBinding.candidateId ||
+            lease.binding.candidateRevision !== expectedBinding.candidateRevision ||
+            lease.binding.candidateHash !== expectedBinding.candidateHash ||
+            lease.binding.epoch !== expectedBinding.previewEpoch) {
+          throw new Error("The Pack build worker lease does not match the isolated execution.");
+        }
+        executionStarted = true;
+        onExecutionStarted?.();
+        continue;
+      }
       if (header.kind === "progress") {
         if (!onProgress || bytes || header.completed < 1 || header.completed > header.total ||
             header.total > packLimitsIconCollectionV2.assets ||

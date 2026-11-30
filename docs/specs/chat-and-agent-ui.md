@@ -400,6 +400,82 @@ conversation. The next turn follows the existing Send and approval rules.
 See [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-chat-control-and-activity--proposed)
 for the implementation plan.
 
+### CHAT-82 — Show sandbox execution in the tool call log
+
+**Status:** Proposed. **Implementation owner:** Pipeline, from the worker
+event through the Chat label.
+
+Show **Sandbox** beside the tool name in Chat activity as soon as the tool
+starts work in the sandbox. Make the label part of the row's accessible text.
+Keep the label on that row after success, failure, or Stop and when Chat
+redisplays the row. Keep the existing tool name, progress, outcome, and
+controls. Leave host calls and rows without execution evidence unlabeled.
+The label describes where the work ran. Site approval remains a separate
+decision.
+
+**Execution source.** The current GitHub Copilot tool-start event identifies
+the call at dispatch. [`MxcPackPreviewIsolation.launch`](../../src/main/mxc-pack-preview-isolation.ts#L613)
+returns a worker lease after checking the required process policy. The
+[worker service's `running` callback](../../src/main/pack-build-worker.ts#L548-L580)
+fires before the service sends the operation request.
+
+Require both the verified lease and a worker acknowledgment. In
+[`runPackBuildWorker`](../../src/main/pack-build-worker.ts#L805-L841), send
+one typed acknowledgment on the existing worker pipe after validating the
+request and immediately before dispatching the operation. In
+[`readTransfer`](../../src/main/pack-build-worker.ts#L873-L939), use the
+[worker frame schema](../../src/shared/pack-build-worker-protocol.ts#L11-L55)
+to validate the acknowledgment and match its binding to the request on that
+lease. Main links that worker request to the original Chat request and
+tool call. A launch, progress update, or result does not substitute for the
+acknowledgment. If cancellation, a pipe failure, or worker exit prevents
+Main from receiving a valid acknowledgment for the live call, leave the
+row unlabeled.
+
+**Call ownership.** In [`workspaceTools`](../../src/main/pack-creator-workspace.ts#L2901-L2925),
+capture the originating Chat request and the SDK invocation's `toolCallId`
+before the component tool enters the queue. Pass that pair through the
+queued handler to the worker acknowledgment callback. Keep the queue's
+ordering and scheduling unchanged. Use the same request and call binding
+at entry to `iconWorkspaceTools` handlers. Publish evidence when the
+original request is still active and the original call is still open.
+[Stop](../../src/main/pack-creator-workspace.ts#L6207-L6251) invalidates the
+old request. A later request in the same workspace cannot receive that
+evidence, even if it uses the same tool call ID.
+
+Cover file list, read, and write through
+`operateWorkspace` or `operateIconWorkspace`; the icon script through
+`runIconWorkspace`; and builds through `buildForComponentAgent` or
+`buildForAgent` when the isolated worker acknowledges the request. A call
+can do host work before or after the sandbox work. The icon builder's host
+branch, browser reads and controls, and host-only Pack and Canvas tools
+have no label. Follow the
+[Pack worker boundary](sandboxed-pack-agent-tools.md#process-launch-and-policy),
+not a tool name, argument, result text, or workspace shield.
+
+**Activity contract.** In [`copilot.ts`](../../src/main/copilot.ts), join the
+host callback with `onPackActivity` by request and call ID. Use one optional
+typed value, `executionContext: "sandbox"`, on the existing tool-start and
+tool-complete updates. If the SDK start arrives first, send the same start
+with the confirmed context when Main receives the acknowledgment. Enrich
+the running row without duplicating it or resetting its progress. Ignore
+updates for a stale request or finished call. Validate the value in
+[`chat-stream.ts`](../../src/shared/chat-stream.ts) and
+[`pack-chat-activity.ts`](../../src/shared/pack-chat-activity.ts). Keep the
+existing delivery path through `createPackChatActivityEmitter` in Main
+and `onChatStream` in [preload](../../src/preload/index.ts). Preserve the context
+in `PackChatActivityToolItem` through `applyPackChatActivityEvent` and
+`finalizePackChatActivity`. Render it in
+[`PackChatActivity`](../../src/renderer/pack-chat-activity.ts).
+
+**Replay.** The current Chat view retains activity rows in memory for
+redisplay. The [Pack](../../src/main/pack-store.ts),
+[project](../../src/main/chat-metadata-store.ts), and
+[Welcome](../../src/main/welcome-chat-store.ts) stores save messages,
+not tool rows. Retain the context wherever Chat already retains or replays
+rows. Keep saved transcripts readable as they are; do not reconstruct tool
+rows or give older rows a sandbox label without stored evidence.
+
 ### Chat request lifetime
 
 Pack Chat, Demo Chat, Welcome Setup Chat, and Description Chat requests have
@@ -4296,6 +4372,9 @@ Failure and recovery checks remain Planned.
 | Agent assembly keeps profile, system instructions, and request data separate (CHAT-77). | Inspect SDK configuration and outbound requests for Pack intake, component and icon Packs, Welcome, and project and edition Chat. Assert the selected agent, separate role and system instructions, task template and schema, and exact disclosed context. Seed the other owner and local configuration with identifiable values; assert none enter the request. Repeat description-only M1 drafting and assert it still sends only its approved inputs and has no tools or skills. | Planned |
 | Skills load without expanding capabilities (CHAT-77). | In source and the Windows package, check the selected profile, exact eligible skill inventory, and activation evidence under the real runtime tool filters. Assert that unrelated local skills and disallowed built-in and MCP tools stay unavailable. Remove a required asset and assert that the affected request stops without fallback or data loss. | Planned |
 | The request owns tool execution and output validation (CHAT-77). | Attempt a cross-agent tool call, a wrong-target call, and a call after revocation, cancellation, or revision change. Assert no protected effect and no extra data sent to the model. Submit malformed and valid-but-unapproved structured results; assert invalid results never stage and valid candidates follow the existing review and save gates. Assert activity and the terminal result stay on their original request. | Planned |
+| Chat labels the running row after the worker acknowledges the operation (CHAT-82). | Hold the acknowledgment after lease acquisition. Expect no label. Deliver a valid acknowledgment and hold the operation open. Expect one accessible **Sandbox** label on the same row. Cancel, fail the pipe, or exit the worker after lease acquisition and before acknowledgment. Expect no label. Repeat with a mismatched acknowledgment, a host build or browser read, and spoofed tool arguments. Expect no label. | Planned |
+| Queued tool calls keep their original request binding (CHAT-82). | Hold a component call in the queue, stop its request, then start a request in the same workspace with the same tool call ID. Give the new row progress. Release the old handler and deliver its acknowledgment. Expect no label, duplicate row, or progress reset on the new request. Deliver the new call's acknowledgment and expect its label with progress intact. | Planned |
+| Chat retains confirmed sandbox context and leaves older rows unlabeled (CHAT-82). | Pass tool events through the stream parser and activity reducer. Verify success, failure, and Stop retain the label on redisplay. Replay a row without context and load an older saved transcript. Expect no inferred label and no loss of existing messages. | Planned |
 | Agents open independent live target browsers (CHAT-77). | Send Pack and Demo requests with and without URLs. Assert the same browser tool names are disclosed, each open creates a separate visible native host for the current owner, switching preserves each page's input and identity, owner and generation checks reject stale tools, and all hosts close with the workspace. Exercise agent tools and keyboard-accessible author controls. | Planned |
 | Both agents use one Canvas tool contract (CHAT-77). | Inspect Demo single-edition and Pack intake, component, icon, and candidate sessions. Assert the same three Canvas tool names and outer schemas. List valid actions, read current state, invoke an immediate action, reject stale revisions and another owner, and assert approval-gated actions return pending without an effect. Check tool events in the existing activity stream. | Planned |
 

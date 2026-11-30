@@ -22,6 +22,9 @@ export const packIntakeScopeUpdateRequestSchemaV1 = z.strictObject({
   intakeId: packIdSchema,
   revision: z.number().int().nonnegative(),
   scope: packIntakeScopeSchemaV1,
+  confirmedFields: z.array(
+    z.enum(["productName", "surfaces", "references", "version", "intendedContents"]),
+  ).max(5).optional(),
 });
 export type PackIntakeScopeUpdateRequestV1 = z.infer<typeof packIntakeScopeUpdateRequestSchemaV1>;
 
@@ -56,6 +59,10 @@ export const packIntakeStateSchemaV1 = z.strictObject({
   revision: z.number().int().nonnegative(),
   draft: z.string().max(16_384),
   scope: packIntakeScopeSchemaV1,
+  confirmedScopeFields: z.array(
+    z.enum(["productName", "surfaces", "references", "version", "intendedContents"]),
+  ).max(5).optional(),
+  admittedFromLibrary: z.boolean().optional(),
   messages: z.array(packIntakeMessageSchemaV1).max(200),
   changeSets: z.array(z.strictObject({
     changeSetId: packIdSchema,
@@ -85,6 +92,10 @@ export const packIntakeResponseSchemaV1 = z.strictObject({
     version: z.string().trim().min(1).max(128).nullable().optional(),
     intendedContents: z.string().trim().min(1).max(4096).nullable().optional(),
   }),
+  continuation: z.enum(["answer", "clarify", "request-creation"]).optional(),
+  confirmedScopeFields: z.array(
+    z.enum(["productName", "surfaces", "references", "version", "intendedContents"]),
+  ).max(5).optional(),
   changeSet: z.strictObject({
     summary: z.string().trim().min(1).max(2048).describe("A meaningful summary of the proposed workspace change."),
     change: packIconAcquisitionChangeSchemaV2,
@@ -169,6 +180,8 @@ export function createPackIntakeState(
       version: "",
       intendedContents: "",
     },
+    confirmedScopeFields: [],
+    admittedFromLibrary: false,
     messages: [],
   });
 }

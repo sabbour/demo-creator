@@ -87,6 +87,10 @@ import type {
   PackIntakeStateV1,
 } from "../shared/pack-intake.js";
 import { composePackAnswerDraft } from "../shared/pack-intake.js";
+import type {
+  PackLibraryChatReviewV1,
+  PackLibraryChatStateV1,
+} from "../shared/pack-library-chat.js";
 import {
   applyPackChatActivityEvent,
   endsAdoptedPackChatRequest,
@@ -267,6 +271,7 @@ root.innerHTML = `
       <div class="main-panel">
         <div class="workspace-commandbar">
           <div class="workspace-command-status">
+            <nav id="canvas-breadcrumb" class="workspace-breadcrumb" aria-label="Breadcrumb" hidden></nav>
             <span id="project-label" class="visually-hidden">No project open</span>
             <span id="save-state" class="save-state"></span>
             <button id="retry-project-save" class="button button-quiet" type="button" hidden>Retry</button>
@@ -282,7 +287,6 @@ root.innerHTML = `
         </div>
         <div class="workspace-body">
           <section id="canvas-host" class="canvas-host" aria-label="Project canvases">
-            <nav id="canvas-breadcrumb" class="workspace-breadcrumb" aria-label="Breadcrumb" hidden></nav>
             <div id="pack-workspace-notice" class="pack-workspace-notice" hidden></div>
             <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Workspace tabs"></div>
             <div class="canvas-work-area">
@@ -1060,6 +1064,7 @@ let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
 let packOwner: PackWorkspaceOwner | null = null;
 let packReferences: Array<{ referenceId: string; url: string }> = [];
 let packView: "editor" = "editor";
+let packComponentName: string | null = null;
 let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
@@ -1104,6 +1109,10 @@ let packReturnComposer: {
   mentions: ChatMention[];
 } | null = null;
 let packIntakeStartPromise: Promise<PackIntakeStateV1> | null = null;
+let packLibraryChatState: PackLibraryChatStateV1 | null = null;
+let packLibraryChatReview: PackLibraryChatReviewV1 | null = null;
+let packLibraryChatRequestActive = false;
+let packLibraryChatRequestId: string | null = null;
 let packChoiceResolutionInFlight = false;
 let packChoiceActiveRequestId: string | null = null;
 let packChoiceFocusId: string | null = null;
@@ -1384,7 +1393,7 @@ void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catc
 
 type InlineBrowserOriginApproval = {
   request: BrowserOriginApprovalRequest;
-  status: "pending" | "approved" | "blocked";
+  status: "pending" | "approved" | "blocked" | "open-myself" | "skipped";
 };
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
 const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
@@ -1448,29 +1457,76 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   dialog.setAttribute("aria-describedby", descriptionId);
   dialog.setAttribute("data-initial-focus-container", "");
 
+  const isComponentAction = request.kind === "component-action" && Boolean(request.componentAction);
   const heading = document.createElement("div");
   heading.className = "dialog-heading";
   const title = document.createElement("h2");
   title.id = titleId;
-  title.textContent = "Allow browser access?";
+  title.textContent = isComponentAction
+    ? "Allow one browser input?"
+    : "Allow browser access?";
   const description = document.createElement("p");
   description.id = descriptionId;
-  description.textContent =
-    `The Pack agent wants to open ${request.origin} in the browser. ` +
-    "The browser uses your Windows sign-in on sites that ask for it.";
+  if (isComponentAction && request.componentAction) {
+    const action = request.componentAction;
+    description.textContent =
+      `Site: ${action.site}. Control: ${action.controlLabel}. ` +
+      `Action: ${action.inputKind} (${action.action}). ${action.reason}`;
+  } else {
+    description.textContent =
+      `The Pack agent wants to open ${request.origin} in the browser. ` +
+      "The browser uses your Windows sign-in on sites that ask for it.";
+  }
   heading.append(title, description);
 
   const actions = document.createElement("div");
   actions.className = "dialog-actions";
-  const deny = document.createElement("button");
-  deny.className = "button button-quiet";
-  deny.type = "button";
-  deny.textContent = "Deny";
-  const allow = document.createElement("button");
-  allow.className = "button button-primary";
-  allow.type = "button";
-  allow.textContent = packScreen ? "Allow for this Pack" : "Allow once for this session";
-  actions.append(deny, allow);
+  let resolved = false;
+  const finish = (
+    approved: boolean,
+    reason: "denied" | "ui-unavailable" = "denied",
+    choice?: "approve-once" | "open-myself" | "skip",
+  ) => {
+    if (resolved) return;
+    resolved = true;
+    pendingBrowserOriginApprovals.delete(request.requestId);
+    host.close();
+    host.remove();
+    void window.demoCreator.browserAgent.resolveOriginApproval(
+      request.requestId,
+      choice ? { choice } : approved ? true : { approved: false, reason },
+    );
+  };
+  if (isComponentAction) {
+    const skip = document.createElement("button");
+    skip.className = "button button-quiet";
+    skip.type = "button";
+    skip.textContent = "Skip";
+    const openMyself = document.createElement("button");
+    openMyself.className = "button button-quiet";
+    openMyself.type = "button";
+    openMyself.textContent = "Open it myself";
+    const approveOnce = document.createElement("button");
+    approveOnce.className = "button button-primary";
+    approveOnce.type = "button";
+    approveOnce.textContent = "Approve once";
+    skip.addEventListener("click", () => finish(false, "denied", "skip"));
+    openMyself.addEventListener("click", () => finish(false, "denied", "open-myself"));
+    approveOnce.addEventListener("click", () => finish(true, "denied", "approve-once"));
+    actions.append(skip, openMyself, approveOnce);
+  } else {
+    const deny = document.createElement("button");
+    deny.className = "button button-quiet";
+    deny.type = "button";
+    deny.textContent = "Deny";
+    const allow = document.createElement("button");
+    allow.className = "button button-primary";
+    allow.type = "button";
+    allow.textContent = packScreen ? "Allow for this Pack" : "Allow once for this session";
+    deny.addEventListener("click", () => finish(false, "denied"));
+    allow.addEventListener("click", () => finish(true));
+    actions.append(deny, allow);
+  }
 
   dialog.append(heading, actions);
   document.body.append(dialog);
@@ -1485,18 +1541,6 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
     });
     return;
   }
-  let resolved = false;
-  const finish = (approved: boolean, reason: "denied" | "ui-unavailable" = "denied") => {
-    if (resolved) return;
-    resolved = true;
-    pendingBrowserOriginApprovals.delete(request.requestId);
-    host.close();
-    host.remove();
-    void window.demoCreator.browserAgent.resolveOriginApproval(
-      request.requestId,
-      approved ? true : { approved: false, reason },
-    );
-  };
   const cancelWithoutResolve = () => {
     if (resolved) return;
     resolved = true;
@@ -1505,8 +1549,6 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
     host.remove();
   };
   pendingBrowserOriginApprovals.set(request.requestId, cancelWithoutResolve);
-  deny.addEventListener("click", () => finish(false, "denied"));
-  allow.addEventListener("click", () => finish(true));
   m1dDialogs.guard(host, () => finish(false, "ui-unavailable"));
   host.addEventListener("close", () => finish(false, "ui-unavailable"));
   host.showModal();
@@ -1534,51 +1576,108 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
     card.className = "pack-chat-origin-approval chat-card";
     card.dataset.originApproval = approval.request.requestId;
     card.setAttribute("role", "group");
+    const isComponentAction = approval.request.kind === "component-action" &&
+      Boolean(approval.request.componentAction);
     let host = approval.request.origin;
     try { host = new URL(approval.request.origin).host; } catch {}
-    const heading = textElement("h3", `Allow access to ${host}?`);
+    const heading = textElement(
+      "h3",
+      isComponentAction && approval.request.componentAction
+        ? `Allow ${approval.request.componentAction.inputKind} on ${approval.request.componentAction.controlLabel}?`
+        : `Allow access to ${host}?`,
+    );
     heading.id = `origin-approval-${approval.request.requestId}`;
     card.setAttribute("aria-labelledby", heading.id);
-    card.append(
-      heading,
-      textElement("p", `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`, "chat-card-context"),
-    );
+    if (isComponentAction && approval.request.componentAction) {
+      const action = approval.request.componentAction;
+      card.append(
+        heading,
+        textElement(
+          "p",
+          `Site: ${action.site} · Control: ${action.controlLabel} · Action: ${action.inputKind} (${action.action}). ${action.reason}`,
+          "chat-card-context",
+        ),
+      );
+    } else {
+      card.append(
+        heading,
+        textElement("p", `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`, "chat-card-context"),
+      );
+    }
     const actions = document.createElement("div");
     actions.className = "chat-card-actions";
     if (approval.status === "pending") {
-      const allow = button("Allow for this Pack", () => {
+      if (isComponentAction) {
+        const resolveChoice = (
+          choice: "approve-once" | "open-myself" | "skip",
+          nextStatus: InlineBrowserOriginApproval["status"],
+        ) => {
           void window.demoCreator.browserAgent.resolveOriginApproval(
             approval.request.requestId,
-            { approved: true },
+            { choice },
           ).then(() => {
-            approval.status = "approved";
-            pendingBrowserOriginApprovals.delete(approval.request.requestId);
-            renderChatPanel();
-              }).catch(() => {
-                approval.status = "pending";
-                renderChatPanel();
-              });
-        }, { className: "button button-primary" });
-      allow.dataset.originApprovalAllow = "";
-      actions.append(
-        allow,
-        button("Do not allow", () => {
-          void window.demoCreator.browserAgent.resolveOriginApproval(
-            approval.request.requestId,
-            { approved: false, reason: "denied" },
-          ).then(() => {
-            approval.status = "blocked";
+            approval.status = nextStatus;
             pendingBrowserOriginApprovals.delete(approval.request.requestId);
             renderChatPanel();
           }).catch(() => {
             approval.status = "pending";
             renderChatPanel();
           });
-        }, { className: "button button-quiet" }),
-      );
+        };
+        const approveOnce = button("Approve once", () => resolveChoice("approve-once", "approved"), {
+          className: "button button-primary",
+        });
+        approveOnce.dataset.originApprovalAllow = "";
+        actions.append(
+          approveOnce,
+          button("Open it myself", () => resolveChoice("open-myself", "open-myself"), {
+            className: "button button-quiet",
+          }),
+          button("Skip", () => resolveChoice("skip", "skipped"), {
+            className: "button button-quiet",
+          }),
+        );
+      } else {
+        const allow = button("Allow for this Pack", () => {
+            void window.demoCreator.browserAgent.resolveOriginApproval(
+              approval.request.requestId,
+              { approved: true },
+            ).then(() => {
+              approval.status = "approved";
+              pendingBrowserOriginApprovals.delete(approval.request.requestId);
+              renderChatPanel();
+                }).catch(() => {
+                  approval.status = "pending";
+                  renderChatPanel();
+                });
+          }, { className: "button button-primary" });
+        allow.dataset.originApprovalAllow = "";
+        actions.append(
+          allow,
+          button("Do not allow", () => {
+            void window.demoCreator.browserAgent.resolveOriginApproval(
+              approval.request.requestId,
+              { approved: false, reason: "denied" },
+            ).then(() => {
+              approval.status = "blocked";
+              pendingBrowserOriginApprovals.delete(approval.request.requestId);
+              renderChatPanel();
+            }).catch(() => {
+              approval.status = "pending";
+              renderChatPanel();
+            });
+          }, { className: "button button-quiet" }),
+        );
+      }
     } else {
-      actions.append(textElement("p", approval.status === "approved"
-        ? "Approved for this Pack" : "Blocked", "chat-message-outcome"));
+      const outcomeText = approval.status === "approved"
+        ? (isComponentAction ? "Approved once" : "Approved for this Pack")
+        : approval.status === "open-myself"
+          ? "Opening manually — open the state, select Share again, and request a new capture."
+          : approval.status === "skipped"
+            ? "Skipped"
+            : "Blocked";
+      actions.append(textElement("p", outcomeText, "chat-message-outcome"));
     }
     card.append(actions);
     cards.push(card);
@@ -3273,7 +3372,10 @@ function renderCanvasHost(): void {
   if (packScreen) {
     canvasTabs.setAttribute("aria-label", "Pack workspace views");
     const editorActive = !(browserOpen && m1dBrowserTabActive);
-    const editorTab = button("Editor", () => selectPackViewTab("editor"), {
+    const packEditorLabel = packChatWorkspaceSnapshot || packIntakeState || packSnapshot
+      ? "Editor"
+      : "Packs";
+    const editorTab = button(packEditorLabel, () => selectPackViewTab("editor"), {
       className: `canvas-tab${editorActive ? " active" : ""}`,
     });
     editorTab.id = "canvas-tab-pack-editor";
@@ -3368,6 +3470,16 @@ function renderCanvasHost(): void {
     group.append(tab, close);
     canvasTabs.append(group);
   }
+  content.setAttribute("role", "tabpanel");
+  if (packScreen) {
+    content.setAttribute("aria-labelledby", "canvas-tab-pack-editor");
+  } else if (showEditionTabs) {
+    content.setAttribute("aria-labelledby", "canvas-tab-editor");
+  } else {
+    content.removeAttribute("aria-labelledby");
+  }
+  browserHost.setAttribute("role", "tabpanel");
+  browserHost.setAttribute("aria-labelledby", "canvas-tab-browser");
   const homeView = isHomeDestination() && !packScreen;
   const browserVisible = !homeView && browserOpen && m1dBrowserTabActive;
   canvasTabs.hidden = !packScreen && (homeView || (!showEditionTabs && !browserOpen));
@@ -3441,10 +3553,16 @@ function renderWorkspaceBreadcrumb(): void {
       renderBreadcrumb(breadcrumb, [{ label: "Packs" }]);
       return;
     }
-    renderBreadcrumb(breadcrumb, [
-      { label: "Packs", destination: leavePackForList },
-      { label: currentTitle },
-    ]);
+    const parts: WorkspaceBreadcrumbPart[] = [{ label: "Packs", destination: leavePackForList }];
+    if (packComponentName) {
+      parts.push(
+        { label: currentTitle, destination: () => disposePackCreator?.openOverview() },
+        { label: packComponentName },
+      );
+    } else {
+      parts.push({ label: currentTitle });
+    }
+    renderBreadcrumb(breadcrumb, parts);
     return;
   }
   if (isHomeDestination() || !project) {
@@ -3485,6 +3603,7 @@ async function leavePackForList(): Promise<void> {
       requestAnimationFrame(() => trigger?.focus());
     } else {
       packView = "editor";
+      packComponentName = null;
       render();
       requestAnimationFrame(() => packCreatorHost?.querySelector<HTMLElement>("h1")?.focus());
     }
@@ -3501,11 +3620,7 @@ function setPackWorkspaceNotice(content: HTMLElement | null): void {
 function selectBrowserCanvasTab(): void {
   suppressCanvasAutoFollow();
   if (packScreen && !m1dBrowserPaneOpen && m1dReferenceBrowserState === null) {
-    const opening = packIntakeState || packChatWorkspaceSnapshot
-      ? openSharedBrowser()
-      : ensurePackIntake().then((intake) =>
-          packScreen && intake ? openSharedBrowser() : undefined);
-    void opening
+    void openSharedBrowser()
       .then(() => document.getElementById("canvas-tab-browser")?.focus());
     return;
   }
@@ -3727,8 +3842,9 @@ function renderSharedBrowserPane(): void {
 }
 
 async function openSharedBrowser(): Promise<void> {
-  if (packScreen && !packChatWorkspaceSnapshot && !packIntakeState &&
-      !(await ensurePackIntake())) return;
+  if (packScreen && !packChatWorkspaceSnapshot && !packIntakeState) {
+    if (!packLibraryChatState) packLibraryChatState = await window.demoCreator.getPackLibraryChat();
+  }
   m1dBrowserPaneOpen = true;
   m1dBrowserTabActive = true;
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
@@ -3783,17 +3899,27 @@ async function openSharedBrowser(): Promise<void> {
             owner.revision !== intake.revision) {
           throw new Error("The Pack intake owner changed.");
         }
+      } else if (owner.kind === "pack-library") {
+        if (packIntakeState || packChatWorkspaceSnapshot) {
+          throw new Error("The Pack workspace owner changed.");
+        }
       } else if (!packChatWorkspaceSnapshot ||
           owner.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
           owner.revision !== packChatWorkspaceSnapshot.revision) {
         throw new Error("The Pack workspace owner changed.");
       }
       expectedOwnerGeneration = owner.ownerGeneration;
-      request = {
-        kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
-        expectedRevision: owner.revision,
-        expectedOwnerGeneration: owner.ownerGeneration
-      };
+      request = owner.kind === "pack-library"
+        ? {
+            kind: "pack-library",
+            expectedRevision: 0,
+            expectedOwnerGeneration: owner.ownerGeneration,
+          }
+        : {
+            kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
+            expectedRevision: owner.revision,
+            expectedOwnerGeneration: owner.ownerGeneration,
+          };
     } else {
       const owner = await api.projectOwner();
       if (owner.projectVersion !== projectVersion) {
@@ -3853,6 +3979,8 @@ async function openSharedBrowser(): Promise<void> {
         ((livePackOwner.kind === "pack-intake" &&
           packIntakeState?.intakeId === livePackOwner.intakeId &&
           !packChatWorkspaceSnapshot) ||
+          (livePackOwner.kind === "pack-library" &&
+            !packIntakeState && !packChatWorkspaceSnapshot) ||
           (livePackOwner.kind === "pack-workspace" &&
             Boolean(packChatWorkspaceSnapshot &&
               packChatWorkspaceSnapshot.workspaceId === livePackOwner.workspaceId)))
@@ -4496,7 +4624,8 @@ function renderChatPanel(): void {
   chatEffortSelect.disabled = !activeModel?.supportsReasoningEffort || chatBusy ||
     (isWelcome && welcomeBusy) || checkingCopilot;
   const requestInFlight = chatBusy || (isWelcome && welcomeBusy) || checkingCopilot ||
-    packChatBusy || packChatRequestActive || packIntakeRequestActive;
+    packChatBusy || packChatRequestActive || packIntakeRequestActive ||
+    packLibraryChatRequestActive;
   composerSettings.update({
     models: modelChoices, modelId: selectedModelId, effort: selectedReasoningEffort,
     disabled: requestInFlight,
@@ -5353,7 +5482,8 @@ function validPackBrowserMention(): {
   const state = m1dReferenceBrowserState;
   const hasPackOwner = Boolean(
     (packIntakeState && !packChatWorkspaceSnapshot) ||
-    (packChatWorkspaceSnapshot && packOwner),
+    (packChatWorkspaceSnapshot && packOwner) ||
+    (packLibraryChatState && !packIntakeState && !packChatWorkspaceSnapshot),
   );
   if (!packScreen || !hasPackOwner || !state || state.kind !== "ready" ||
       state.navigationStatus !== "loaded" || !state.address ||
@@ -6306,6 +6436,12 @@ function replacePackChatState(state: PackChatStateV1): void {
 function queuePackChatDraftSave(): void {
   if (packScreen && !packIntakeState && !packChatWorkspaceSnapshot) {
     packLandingChatDraft = chatMessageInput.value;
+    void window.demoCreator.savePackLibraryChatDraft(chatMessageInput.value).then((state) => {
+      packLibraryChatState = state;
+    }).catch((error: unknown) => {
+      packChatNotice = rendererErrorText(error, "Pack library Chat draft could not be saved.");
+      renderChatPanel();
+    });
     return;
   }
   if (packIntakeState && packChatWorkspaceSnapshot &&
@@ -6416,6 +6552,7 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
       typeof packChatDraftSaveOperation !== "undefined" && packChatDraftSaveOperation) {
     await flushPackChatDraft();
   }
+
   if (disposePackCreator && !await disposePackCreator.flushCanvasEdits()) return;
   const intake = packIntakeState;
   if (!intake || packChatWorkspaceSnapshot || packChatBusy || !copilotReady ||
@@ -6463,6 +6600,76 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
   }
 }
 
+  async function preparePackLibraryChatMessage(
+    messageOverride?: string,
+  ): Promise<void> {
+    if (packChatWorkspaceSnapshot || packIntakeState || packChatBusy ||
+        !copilotReady || !selectedModelId || localVoiceController?.sendBlocked) return;
+    const state = packLibraryChatState ?? await window.demoCreator.getPackLibraryChat();
+    packLibraryChatState = state;
+    const message = (messageOverride ?? chatMessageInput.value).trim();
+    if (!message) return;
+    const browser = validPackBrowserMention();
+    packChatBusy = true;
+    packChatNotice = "";
+    try {
+      packLibraryChatReview = await window.demoCreator.preparePackLibraryChat({
+        revision: state.revision,
+        message,
+        modelId: selectedModelId,
+        mode: packChatExecutionMode,
+        ...(browser ? { browser } : {}),
+      });
+      packChatBusy = false;
+      await sendReviewedPackLibraryChat();
+    } catch (error) {
+      packChatNotice = rendererErrorText(error, "Pack library Chat could not prepare this message.");
+    } finally {
+      if (!packLibraryChatRequestActive) packChatBusy = false;
+      renderChatPanel();
+    }
+  }
+
+  async function sendReviewedPackLibraryChat(): Promise<void> {
+    const review = packLibraryChatReview;
+    if (!review || packChatBusy || localVoiceController?.sendBlocked) return;
+    packChatBusy = true;
+    packLibraryChatRequestActive = true;
+    packLibraryChatRequestId = review.reviewId;
+    const draft = chatMessageInput.value;
+    try {
+      const outcome = await window.demoCreator.sendPackLibraryChat({
+        reviewId: review.reviewId,
+        revision: review.revision,
+      });
+      packLibraryChatState = outcome.state;
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+      if (outcome.admittedIntake) {
+        packIntakeState = outcome.admittedIntake;
+        chatMessageInput.value = outcome.admittedIntake.draft;
+        composerValueBeforeInput = outcome.admittedIntake.draft;
+        disposePackCreator?.openIntake();
+        packChatBusy = false;
+        await preparePackIntakeMessage();
+      }
+    } catch (error) {
+      if (!packLibraryChatState?.messages.some((message) =>
+        message.requestId === review.reviewId && message.role === "user" &&
+        message.status === "sending") && chatMessageInput.value === "") {
+        chatMessageInput.value = draft;
+        composerValueBeforeInput = draft;
+      }
+      packChatNotice = rendererErrorText(error, "Pack library Chat could not send this message.");
+    } finally {
+      packChatBusy = false;
+      packLibraryChatRequestActive = false;
+      packLibraryChatRequestId = null;
+      packLibraryChatReview = null;
+      disposePackCreator?.refresh();
+      renderChatPanel();
+    }
+  }
 function packMessageBrowserContext(): string {
   const browser = chatMentions.find(
     (mention): mention is Extract<ChatMention, { kind: "browser" }> =>
@@ -7364,7 +7571,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   const intake = !snapshot ? packIntakeState : null;
   const messages = snapshot
     ? packChatState?.workspaceId === snapshot.workspaceId ? packChatState.messages : []
-    : intake?.messages ?? [];
+    : intake?.messages ?? packLibraryChatState?.messages ?? [];
   const activityState = packChatActivityState;
   const activeRequestId = packIntakeRequestActive ? packIntakeRequestId : packChatRequestId;
   const activeActivity = Boolean(
@@ -7392,9 +7599,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     : iconSnapshot && failedAssistant
       ? failedAssistant.text
       : "";
-  if (!snapshot && !intake) {
-    const empty = emptyState("copilot", "Describe the Pack",
-      "Start from a request, or open the Browser, share a page, and mention that tab.");
+  if (!snapshot && !intake && !messages.length) {
+    const empty = emptyState("copilot", "Ask about Packs",
+      "Ask about the library, or explicitly ask Pack Chat to create a Pack.");
     empty.classList.add("chat-empty");
     nodes.push(empty);
   } else if (snapshot && (!packChatState || packChatState.workspaceId !== snapshot.workspaceId)) {
@@ -7489,7 +7696,10 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
         body.append(textElement("p", "Answer in Chat. The interactive choices are unavailable.",
           "chat-message-outcome"));
       }
-      if (entry.choice) body.append(renderPackChoiceCard(entry.choice));
+      if ("choice" in entry && entry.choice &&
+          typeof entry.choice === "object" && "choiceId" in entry.choice) {
+        body.append(renderPackChoiceCard(entry.choice as PackChoiceCardV1));
+      }
     }
     const acceptedWhileSending = entry.role === "user" &&
       entry.status === "sending" &&
@@ -7526,7 +7736,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           textElement("span", outcome, "chat-message-outcome"),
           button("Retry", () => void run(() => snapshot
             ? preparePackChatMessage(retryTarget.text, true)
-            : preparePackIntakeMessage(retryTarget.text, true)), {
+            : intake ? preparePackIntakeMessage(retryTarget.text, true)
+              : preparePackLibraryChatMessage(retryTarget.text)), {
             className: "button button-quiet",
             disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
             ariaLabel: "Retry failed Pack Chat message",
@@ -7568,8 +7779,12 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
         !messages.some((message) =>
           message.role === "assistant" &&
           message.requestId === entry.requestId &&
-          message.choice?.changeSetId === item.changeSetId &&
-          (message.choice.status === "pending" || message.choice.status === "resolving"),
+          "choice" in message &&
+          message.choice !== null && typeof message.choice === "object" &&
+          "changeSetId" in message.choice &&
+          message.choice.changeSetId === item.changeSetId &&
+          ("status" in message.choice &&
+            (message.choice.status === "pending" || message.choice.status === "resolving")),
         )) ?? []
       : []) {
       body.append(renderPackChatChangeSet(changeSet));
@@ -7842,8 +8057,9 @@ function renderPackChatControls(): void {
   const chatReady = intakeReady || workspaceChatReady || (!packIntakeState && !packChatWorkspaceSnapshot);
   const draft = intakeReady ? packIntakeState!.draft
     : workspaceChatReady ? packChatState!.draft
-      : packLandingChatDraft;
+      : packLibraryChatState?.draft ?? packLandingChatDraft;
   const requestActive = packIntakeRequestActive || packChatRequestActive ||
+    packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
   if (!requestActive && chatMessageInput.value !== draft) {
     markComposerDraftChange(chatMessageInput.value, draft);
@@ -13119,6 +13335,15 @@ async function openPackWorkspace(): Promise<void> {
   packChatReview = null;
   packChatNotice = "";
   packScreen = true;
+  void window.demoCreator.getPackLibraryChat().then((state) => {
+    packLibraryChatState = state;
+    chatMessageInput.value = state.draft || chatMessageInput.value;
+    composerValueBeforeInput = chatMessageInput.value;
+    renderChatPanel();
+  }).catch((error: unknown) => {
+    packChatNotice = rendererErrorText(error, "Pack library Chat could not load.");
+    renderChatPanel();
+  });
   render();
 }
 
@@ -13132,6 +13357,7 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
       await action();
     } catch (error) {
       packNotice = rendererErrorText(error, "The Pack workspace could not complete the action.");
+      disposePackCreator?.showNotice(packNotice, true);
     } finally {
       packBusy = false;
       render();
@@ -13205,6 +13431,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   packReferencePanel = null;
   packReferenceGeneration++;
   packView = "editor";
+  packComponentName = null;
   packSnapshot = null;
   packOwner = null;
   packReferences = [];
@@ -13236,6 +13463,10 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   packChoiceResolutionInFlight = false;
   packChoiceActiveRequestId = null;
   packChoiceFocusId = null;
+  packLibraryChatState = null;
+  packLibraryChatReview = null;
+  packLibraryChatRequestActive = false;
+  packLibraryChatRequestId = null;
   packLandingChatDraft = "";
   packScreen = false;
   return true;
@@ -13530,6 +13761,7 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
     packNotice = rendererErrorText(error, "The references could not be loaded.");
+    disposePackCreator?.showNotice(packNotice, true);
   }
   if (packScreen) render();
   if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
@@ -13598,6 +13830,7 @@ async function updateIconPackChat(
     const message = rendererErrorText(error, "");
     if (message.endsWith("The Pack workspace owner changed.")) return;
     packNotice = message || "Pack Chat could not load this icon draft.";
+    disposePackCreator?.showNotice(packNotice, true);
   }
   if (packScreen) render();
   if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
@@ -13607,11 +13840,7 @@ function renderPackReferencePanel(page: HTMLElement): void {
   page.replaceChildren();
   const heading = document.createElement("div");
   heading.className = "pack-reference-heading";
-  heading.append(textElement("h2", "Evidence"),
-    button("Back", returnFromPackReferences, {
-      className: "button button-quiet",
-      ariaLabel: "Back to the Pack editor",
-    }));
+  heading.append(textElement("h2", "Sources and evidence"));
   page.append(heading);
   if (packNotice) {
     const notice = textElement("p", packNotice);
@@ -13740,6 +13969,11 @@ function renderContent(): void {
         },
         onOpenPackReferences: () => {
           openPackReferences();
+        },
+        onComponentSelectionChange: (componentName) => {
+          if (packComponentName === componentName) return;
+          packComponentName = componentName;
+          renderWorkspaceBreadcrumb();
         },
         setWorkspaceNotice: setPackWorkspaceNotice,
         onBeforeCanvasEdit: async () => {
@@ -17739,18 +17973,27 @@ async function sendCurrentChatRequest(
       await stopPackChatRequest();
       return;
     }
+    if (packLibraryChatRequestActive) {
+      if (packLibraryChatRequestId) {
+        packLibraryChatState = await window.demoCreator.stopPackLibraryChat({
+          reviewId: packLibraryChatRequestId,
+        });
+      }
+      packLibraryChatRequestActive = false;
+      packLibraryChatRequestId = null;
+      renderChatPanel();
+      return;
+    }
     if (slashCommand) {
       await runSlashToolOrModeCommand(slashCommand);
       return;
     }
-    if (!packIntakeState && !packChatWorkspaceSnapshot) {
-      const intake = await ensurePackIntake();
-      if (!intake) return;
-    }
     if (packIntakeState && !packChatWorkspaceSnapshot) {
       await preparePackIntakeMessage();
-    } else {
+    } else if (packChatWorkspaceSnapshot) {
       await preparePackChatMessage();
+    } else {
+      await preparePackLibraryChatMessage();
     }
     return;
   }

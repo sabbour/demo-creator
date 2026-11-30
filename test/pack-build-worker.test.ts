@@ -1371,3 +1371,162 @@ function createPipePair(): { main: PackPreviewProcessPipeV1; worker: PackPreview
 function createQueue(): Queue {
   return { items: [], waiters: [], ended: false };
 }
+
+test("worker emits execution-started ACK after request validation and before operation dispatch", async () => {
+  const snapshot = await createCandidateSnapshot();
+  const { main, worker } = createPipePair();
+  let ackedWhilePending = false;
+  let resultDispatched = false;
+  const controller = new AbortController();
+  let capturedRequest: unknown;
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      capturedRequest = request;
+      const workerPromise = runPackBuildWorker(worker, {
+        async build() {
+          assert.equal(ackedWhilePending, true, "ACK must arrive before build dispatch completes");
+          resultDispatched = true;
+          throw new Error("stop after dispatch check");
+        },
+      } as unknown as PackBuildService, new AbortController().signal).catch(() => undefined);
+      void workerPromise;
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-ack-timing",
+        pipe: main,
+        async terminateAndWait() { return true; },
+      };
+    },
+  }, "accepted");
+
+  await assert.rejects(
+    service.operateWorkspace(
+      snapshot,
+      { kind: "list" },
+      controller.signal,
+      undefined,
+      () => {
+        assert.equal(resultDispatched, false);
+        ackedWhilePending = true;
+      },
+    ),
+    /closed before returning a result|failed/u,
+  );
+  assert.ok(capturedRequest);
+  assert.equal(ackedWhilePending, true);
+
+  // Invalid request fails validation before ACK is sent.
+  const invalidPair = createPipePair();
+  const invalidDecoder = new PackBuildWorkerDecoderV1();
+  const invalidFrames: string[] = [];
+  const invalidWorker = runPackBuildWorker(invalidPair.worker, {
+    async build() { throw new Error("Invalid request must not reach builder."); },
+  } as unknown as PackBuildService, new AbortController().signal).catch(() => undefined);
+  for (const frame of packBuildWorkerTransferFramesV1(workerBinding, "request", Buffer.from("not-valid-json"))) {
+    await invalidPair.main.write(frame, new AbortController().signal);
+  }
+  while (true) {
+    const chunk = await invalidPair.main.read(new AbortController().signal);
+    if (!chunk) break;
+    for (const frame of invalidDecoder.push(chunk)) {
+      invalidFrames.push(frame.header.kind);
+    }
+  }
+  await invalidWorker;
+  assert.deepEqual(invalidFrames, ["failure"]);
+});
+
+test("worker suppresses execution-started callback on pre-ACK cancellation, pipe failure, and lease mismatch", async () => {
+  const snapshot = await createCandidateSnapshot();
+
+  // Pre-ACK cancellation: ACK is never received.
+  let ackCount = 0;
+  const cancelController = new AbortController();
+  const cancelService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main } = createPipePair();
+      cancelController.abort();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-pre-ack-cancel",
+        pipe: main,
+        async terminateAndWait() { return true; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    cancelService.operateWorkspace(snapshot, { kind: "list" }, cancelController.signal, undefined, () => {
+      ackCount += 1;
+    }),
+    /cancelled/u,
+  );
+  assert.equal(ackCount, 0);
+
+  // Pipe failure before ACK.
+  const pipeFailService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-pre-ack-pipe-fail",
+        pipe: {
+          async read() { throw new Error("pipe broken"); },
+          async write() {},
+          async close() {},
+        },
+        async terminateAndWait() { return true; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    pipeFailService.operateWorkspace(snapshot, { kind: "list" }, new AbortController().signal, undefined, () => {
+      ackCount += 1;
+    }),
+    /pipe broken/u,
+  );
+  assert.equal(ackCount, 0);
+
+  // Lease mode non-sandboxed or mismatched binding rejects ACK.
+  const mismatchService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      void (async () => {
+        const decoder = new PackBuildWorkerDecoderV1();
+        let reqBinding: PackBuildWorkerBindingV1 | undefined;
+        while (true) {
+          const chunk = await worker.read(new AbortController().signal);
+          if (!chunk) break;
+          for (const frame of decoder.push(chunk)) {
+            reqBinding = frame.header.binding;
+            if (frame.header.kind === "transfer-end") {
+              await worker.write(encodePackBuildWorkerFrameV1({
+                schemaVersion: 1,
+                binding: reqBinding,
+                kind: "execution-started",
+              }), new AbortController().signal);
+              await worker.close();
+              return;
+            }
+          }
+        }
+      })();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-non-sandboxed",
+        mode: "non-sandboxed",
+        pipe: main,
+        async terminateAndWait() { return true; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    mismatchService.operateWorkspace(snapshot, { kind: "list" }, new AbortController().signal, undefined, () => {
+      ackCount += 1;
+    }),
+    /does not match the isolated execution/u,
+  );
+  assert.equal(ackCount, 0);
+});

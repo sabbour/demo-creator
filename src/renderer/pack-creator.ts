@@ -7,7 +7,11 @@ import {
 } from "../shared/pack-creator.js";
 import { componentPackCoverage } from "../shared/pack-component-coverage.js";
 import type { ComponentPackEditorState } from "./component-pack-editor/model.js";
-import { renderComponentPackEditor } from "./component-pack-editor/editor.js";
+import {
+  coverageReadyStatus,
+  coverageNextAction,
+  renderComponentPackEditor,
+} from "./component-pack-editor/editor.js";
 import type {
   PackIntakeCreateRequestV1,
   PackIntakeReferenceRequestV1,
@@ -127,6 +131,7 @@ export interface PackCreatorOptions {
   onOpenPackReferences?(): void;
   setWorkspaceNotice?(content: HTMLElement | null): void;
   openReference?(referenceId: string): Promise<void>;
+  onComponentSelectionChange?(componentName: string | null): void;
   addPackToDemo(
     projectId: string,
     editionId: string,
@@ -374,6 +379,8 @@ export type PackCreatorDisposer = (() => void) & {
   openList(): Promise<boolean>;
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
+  openOverview(): void;
+  showNotice(message: string, isError?: boolean): void;
 };
 
 export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions): PackCreatorDisposer {
@@ -809,6 +816,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         intakeId: draft.intakeId,
         revision: latest.revision,
         scope,
+        confirmedFields: [...draft.fields],
       });
       if (intakeCanvasDraft === draft) intakeCanvasDraft = null;
       setNotice("Pack task values updated in the Canvas.");
@@ -4102,6 +4110,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         const reference = options.getPackReferences?.()[0];
         if (reference) void options.openReference?.(reference.referenceId);
       },
+      onComponentSelectionChange: (componentName) =>
+        options.onComponentSelectionChange?.(componentName),
       onPreview: openComponentEditorPreview,
       onRetryPreview: async () => {
         if (componentEditorState) {
@@ -5066,6 +5076,22 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const coverage = componentPackCoverage(snapshot);
+    const completedChecks = coverage.pages.filter((page) => page.count >= page.target).length
+      + coverage.design.filter((value) => value.count > 0).length
+      + coverage.componentStates.filter((component) => component.count >= component.total).length
+      + coverage.components.count
+      + coverage.patterns.count;
+    const totalChecks = coverage.pages.length
+      + coverage.design.length
+      + coverage.componentStates.length
+      + coverage.components.total
+      + coverage.patterns.total;
+    section.append(node(
+      "p",
+      `${completedChecks} of ${totalChecks} required checks are covered. ${
+        coverageNextAction(coverage, snapshot.build?.status === "succeeded")}`,
+      "pack-panel-hint",
+    ));
     const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
     const detail = (title: string, rows: string[]) => {
       const list = node("ul");
@@ -5088,9 +5114,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       node("p", `Pattern fidelity: ${coverage.patterns.count} of ${coverage.patterns.total} cases checked.`),
     );
     if (gaps.length) detail(`Gaps that block completion: ${gaps.length}`, gaps);
-    else section.append(node("p", snapshot.build?.status === "succeeded"
-      ? "Coverage checks complete."
-      : "Coverage checklist complete. Build the preview to complete the Pack."));
+    else {
+      const readyStatus = coverageReadyStatus(
+        coverage,
+        snapshot.build?.status === "succeeded",
+      );
+      if (readyStatus) section.append(node("p", readyStatus));
+    }
     if (coverage.residualGaps.length) {
       detail(`Remaining differences or evidence gaps: ${coverage.residualGaps.length}`, coverage.residualGaps);
     }
@@ -5962,5 +5992,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     render();
   };
   dispose.flushCanvasEdits = flushCanvasEdits;
+  dispose.openOverview = () => {
+    if (!componentEditorState) return;
+    componentEditorState.view = "overview";
+    options.onComponentSelectionChange?.(null);
+    render();
+  };
+  dispose.showNotice = (message: string, isError = false) => {
+    setNotice(message, isError);
+    render();
+  };
   return dispose;
 }

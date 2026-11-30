@@ -10,11 +10,23 @@ export const browserAgentChannels = {
   allowPackSite: "browser-agent:allow-pack-site"
 } as const;
 
+export type BrowserComponentActionChoice = "approve-once" | "open-myself" | "skip";
+
+export interface BrowserComponentActionApprovalPayload {
+  site: string;
+  controlLabel: string;
+  action: "hover" | "focus" | "open";
+  inputKind: "hover" | "focus" | "click";
+  reason: string;
+}
+
 export interface BrowserOriginApprovalRequest {
   requestId: string;
   origin: string;
   ownerKind?: "pack" | "resource" | "reference";
   packScopeKey?: string;
+  kind?: "origin" | "component-action";
+  componentAction?: BrowserComponentActionApprovalPayload;
 }
 
 export interface BrowserAgentState {
@@ -62,7 +74,23 @@ export type BrowserOriginApprovalResult =
 export type BrowserOriginApprovalResolution =
   | boolean
   | { approved: true }
-  | { approved: false; reason: "denied" | "ui-unavailable" };
+  | { approved: false; reason: "denied" | "ui-unavailable" }
+  | { choice: BrowserComponentActionChoice };
+
+export type BrowserComponentActionApprovalResult =
+  | { decision: "approve-once" }
+  | { decision: "open-myself" }
+  | { decision: "skip" }
+  | {
+      decision: "cancelled";
+      reason:
+        | "ui-unavailable"
+        | "request-ended"
+        | "owner-changed"
+        | "timeout"
+        | "permission-revoked"
+        | "target-invalidated";
+    };
 
 export interface BrowserAgentApi {
   share(browserId: string, enabled: boolean): Promise<BrowserAgentState>;

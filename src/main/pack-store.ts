@@ -973,6 +973,10 @@ export class PackStore {
           ? { ...stored, choice: parseStoredPackChoiceCardV1(stored.choice) }
           : message;
       }),
+      confirmedScopeFields: Array.isArray(record.confirmedScopeFields)
+        ? record.confirmedScopeFields
+        : [],
+      admittedFromLibrary: record.admittedFromLibrary === true,
     });
   }
 

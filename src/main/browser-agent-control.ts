@@ -13,6 +13,8 @@ import { parse as parsePublicSuffix } from "tldts";
 import {
   browserViewportPresets,
   type BrowserAgentState,
+  type BrowserComponentActionApprovalPayload,
+  type BrowserComponentActionApprovalResult,
   type BrowserOriginApprovalFailureReason,
   type BrowserOriginApprovalResult,
   type BrowserViewport,
@@ -39,7 +41,9 @@ import {
   componentCaptureToolDefinitions,
   captureComponentState,
   componentCaptureToolNames,
+  observeComponentOpenState,
   type ComponentScreenshotComparison,
+  type ComponentStateGateOptions,
 } from "./component-capture-tools.js";
 import { listReadableFrames } from "./capture-frames.js";
 import { callPathOf } from "./call-path.js";
@@ -86,6 +90,14 @@ export interface BrowserAgentControlOptions {
     packScopeKey?: string;
     signal?: AbortSignal | undefined;
   }): Promise<boolean | BrowserOriginApprovalResult>;
+  requestComponentActionApproval?(request: {
+    origin: string;
+    componentAction: BrowserComponentActionApprovalPayload;
+    owner: BrowserOwnerToken | null;
+    ownerKind?: "pack" | "resource" | "reference";
+    packScopeKey?: string;
+    signal?: AbortSignal | undefined;
+  }): Promise<BrowserComponentActionApprovalResult>;
   onOriginApprovalOutcome?(entry: {
     origin: string;
     outcome: "approved" | BrowserOriginApprovalFailureReason;
@@ -5462,14 +5474,19 @@ export class BrowserAgentControl {
       },
       isFrameAllowed: (frameOrigin, topOrigin) =>
         this.isCaptureFrameOriginAllowed(expectedOwner, frameOrigin, topOrigin),
+      componentStateGate: (invocation, page) => this.buildComponentStateGate(expectedOwner, {
+        signal: invocation?.signal ?? this.options.getRequestSignal?.(),
+        assertOwner: ownerGuard,
+        ...(page ? { pinnedPage: page, pinnedTabId: this.tabId(page) } : {}),
+      }),
     });
     return definitions.map((definition) =>
       this.tool(
         definition.name,
         definition.description,
         definition.properties,
-        async (page, args) => {
-          const result = await definition.run(page, args);
+        async (page, args, invocation) => {
+          const result = await definition.run(page, args, invocation);
           if (typeof result === "string") return result;
           if (!("overlayPng" in result)) return JSON.stringify(result);
           const { overlayPng: _overlayPng, ...summary } = result;
@@ -5919,45 +5936,145 @@ export class BrowserAgentControl {
     };
   }
 
+  private buildComponentStateGate(
+    expectedOwner: BrowserOwnerToken | null,
+    options?: {
+      signal?: AbortSignal | undefined;
+      assertOwner?: (() => void) | undefined;
+      pinnedPage?: Page;
+      pinnedTabId?: string | null;
+      pinnedBrowserId?: string;
+      pinnedGeneration?: number;
+      onManualOpenRequested?: (() => Promise<void> | void) | undefined;
+      onStateObserved?: ((observedOpen: boolean) => void) | undefined;
+    },
+  ): ComponentStateGateOptions {
+    const pinnedGeneration = options?.pinnedGeneration ?? this.generation;
+    const pinnedBrowserId = options?.pinnedBrowserId ?? this.browserId ?? "";
+    const pinnedTabId = options?.pinnedTabId !== undefined ? options.pinnedTabId : this.activeTabId;
+    const pinnedPage = options?.pinnedPage;
+    const signal = options?.signal;
+    const assertValid = () => {
+      if (signal?.aborted) throw new Error("The capture request stopped.");
+      options?.assertOwner?.();
+      if (!this.browser || !this.browserId ||
+          this.generation !== pinnedGeneration || this.browserId !== pinnedBrowserId) {
+        throw new Error("The shared browser session changed or stopped.");
+      }
+      if (expectedOwner && this.options.getOwnerToken) {
+        const currentOwner = this.options.getOwnerToken() ?? null;
+        if (!this.isSameLogicalOwner(expectedOwner, currentOwner)) {
+          throw new Error("The browser owner changed.");
+        }
+        if (expectedOwner.generation !== undefined && currentOwner?.generation !== expectedOwner.generation) {
+          throw new Error("The browser owner generation changed.");
+        }
+      }
+      if (pinnedPage) {
+        const current = this.currentPage(pinnedGeneration, pinnedBrowserId, pinnedTabId ?? undefined);
+        if (current.page !== pinnedPage) {
+          throw new Error("The active browser tab changed during the capture.");
+        }
+      }
+    };
+    return {
+      signal,
+      assertValid,
+      isAutoApproveEnabled: () => this.isPackAllSitesActive(),
+      onStateObserved: options?.onStateObserved,
+      requestActionApproval: async (componentAction) => {
+        if (!this.options.requestComponentActionApproval) {
+          return { decision: "cancelled", reason: "ui-unavailable" };
+        }
+        const currentOwner = this.options.getOwnerToken?.() ?? expectedOwner;
+        const packScopeKey = currentOwner ? this.packScopeKeyForOwner(currentOwner) ?? undefined : undefined;
+        return this.options.requestComponentActionApproval({
+          origin: componentAction.site,
+          componentAction,
+          owner: currentOwner,
+          ownerKind: currentOwner?.kind === "pack" ? "pack" : "reference",
+          ...(packScopeKey ? { packScopeKey } : {}),
+          signal,
+        });
+      },
+      onManualOpenRequested: async () => {
+        await options?.onManualOpenRequested?.();
+        if (this.browserId === pinnedBrowserId && this.browser) {
+          await this.share(pinnedBrowserId, false).catch(() => undefined);
+        }
+      },
+    };
+  }
+
   /**
    * Shows the active shared Pack tab at a render profile's CSS viewport, so a capture
    * reflects that profile. Returns a function that restores the earlier viewport.
    */
   async applyCaptureProfile(profile: {
     profileId: string; width: number; height: number; uiScale: number;
-  }): Promise<() => Promise<void>> {
+  }, signal?: AbortSignal): Promise<() => Promise<void>> {
     const owner = this.options.getOwnerToken?.() ?? null;
     if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
     if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
     const browserId = this.browserId;
+    const generation = this.generation;
+    const tabId = this.activeTabId ?? undefined;
+    const previous = this.viewports.get(browserId) ?? browserViewportPresets[0];
     const width = Math.round(profile.width * 100 / profile.uiScale);
     const height = Math.round(profile.height * 100 / profile.uiScale);
-    const previous = this.viewports.get(browserId) ?? browserViewportPresets[0];
     const show = async (viewport: BrowserViewport) => {
-      this.viewports.set(browserId, viewport);
-      await this.options.onViewportChanged?.(browserId);
-      this.emit();
-      const deadline = Date.now() + 5_000;
-      for (;;) {
-        const { page } = this.currentPage(this.generation, browserId);
-        const size = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
-          .catch(() => null);
-        if (size && Math.abs(size.width - viewport.width) <= 2 && Math.abs(size.height - viewport.height) <= 2) {
-          await page.waitForTimeout(150);
-          return;
+      if (signal?.aborted) throw new Error("The Pack capture stopped.");
+      // Only a visible Browser pane sizes the native view, so ask the renderer to show it.
+      const actionId = this.setAgentAction("browser_set_viewport");
+      this.visibleBrowserActions.add(actionId);
+      try {
+        this.viewports.set(browserId, viewport);
+        await this.options.onViewportChanged?.(browserId);
+        this.refreshAction();
+        const deadline = Date.now() + 5_000;
+        for (;;) {
+          if (signal?.aborted) throw new Error("The Pack capture stopped.");
+          const { page } = this.currentPage(generation, browserId, tabId);
+          const size = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+            .catch(() => null);
+          if (size && Math.abs(size.width - viewport.width) <= 2 && Math.abs(size.height - viewport.height) <= 2) {
+            await page.waitForTimeout(150);
+            return;
+          }
+          if (Date.now() > deadline) {
+            throw new Error(`The browser could not show the ${viewport.label} view ` +
+              `(${viewport.width} × ${viewport.height} CSS pixels).`);
+          }
+          await page.waitForTimeout(100);
         }
-        if (Date.now() > deadline) {
-          throw new Error(`The browser could not show the ${viewport.label} view ` +
-            `(${viewport.width} × ${viewport.height} CSS pixels).`);
-        }
-        await page.waitForTimeout(100);
+      } finally {
+        this.clearAgentAction(actionId);
       }
     };
     const restore = async () => {
-      if (this.browserId !== browserId) return;
-      await show(previous).catch(() => undefined);
+      if (this.browserId !== browserId || !this.browser) return;
+      const actionId = this.setAgentAction("browser_set_viewport");
+      this.visibleBrowserActions.add(actionId);
+      try {
+        this.viewports.set(browserId, previous);
+        await this.options.onViewportChanged?.(browserId);
+        this.refreshAction();
+      } catch {
+        // Best-effort restore on stop/cancel.
+      } finally {
+        this.clearAgentAction(actionId);
+      }
     };
-    if (previous.width === width && previous.height === height) return async () => {};
+    if (previous.width === width && previous.height === height) {
+      // The stored size can match while the hidden pane has not laid out the page yet.
+      try {
+        await show(previous);
+      } catch (error) {
+        await restore();
+        throw error;
+      }
+      return async () => {};
+    }
     try {
       await show({
         id: `profile-${profile.profileId}`,
@@ -5995,17 +6112,78 @@ export class BrowserAgentControl {
     selector: string,
     state: "hover" | "focus" | "open",
     operation: () => Promise<T>,
+    options?: {
+      actionSelector?: string | undefined;
+      mode?: "interactive" | "autopilot" | "plan" | undefined;
+      signal?: AbortSignal | undefined;
+      onManualOpenRequested?: (() => Promise<void> | void) | undefined;
+      onStateObserved?: ((observedOpen: boolean) => void) | undefined;
+    },
   ): Promise<T> {
+    if (options?.mode === "plan") {
+      throw new Error("Plan mode is read-only and cannot change component states.");
+    }
     const owner = this.options.getOwnerToken?.() ?? null;
     if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
     if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
-    const { page } = this.currentPage(this.generation, this.browserId);
-    let result: { value: T } | null = null;
-    await captureComponentState(page, requireText(selector, "selector"), state, undefined, {}, async () => {
-      result = { value: await operation() };
+    const pinnedGeneration = this.generation;
+    const pinnedBrowserId = this.browserId;
+    const pinnedTabId = this.activeTabId;
+    const { page, address } = this.currentPage(pinnedGeneration, pinnedBrowserId, pinnedTabId ?? undefined);
+    const neededOrigin = this.unapprovedOriginFor(address, owner);
+    if (neededOrigin) {
+      await this.requireOriginApproval(neededOrigin, owner);
+    }
+    const gate = this.buildComponentStateGate(owner, {
+      signal: options?.signal ?? this.options.getRequestSignal?.(),
+      pinnedPage: page,
+      pinnedTabId,
+      pinnedBrowserId,
+      pinnedGeneration,
+      onManualOpenRequested: options?.onManualOpenRequested,
+      onStateObserved: options?.onStateObserved,
     });
+    let result: { value: T } | null = null;
+    await captureComponentState(
+      page,
+      requireText(selector, "selector"),
+      state,
+      options?.actionSelector ? requireText(options.actionSelector, "actionSelector") : undefined,
+      {
+        isFrameAllowed: (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
+      },
+      async () => {
+        result = { value: await operation() };
+      },
+      gate,
+    );
     if (!result) throw new Error("The component state could not be shown.");
     return (result as { value: T }).value;
+  }
+
+  /** Read-only check for whether a component open state is already visible on the shared Pack tab. */
+  async observeComponentOpenState(
+    selector: string,
+    actionSelector?: string,
+  ): Promise<{ observedOpen: boolean; signal: string | null }> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    const neededOrigin = this.unapprovedOriginFor(address, owner);
+    if (neededOrigin) {
+      await this.requireOriginApproval(neededOrigin, owner);
+    }
+    return observeComponentOpenState(
+      page,
+      requireText(selector, "selector"),
+      actionSelector ? requireText(actionSelector, "actionSelector") : undefined,
+      {
+        isFrameAllowed: (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
+      },
+    );
   }
 
   /** True while this control closes one of its own tabs, which does not end browser sharing. */

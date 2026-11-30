@@ -534,3 +534,118 @@ test("an adopted Pack Chat request ends only on its own terminal stream event", 
   assert.equal(endsAdoptedPackChatRequest("request-1", { type: "complete", requestId: "request-2" }), false);
   assert.equal(endsAdoptedPackChatRequest(null, { type: "complete", requestId: "request-1" }), false);
 });
+
+test("sandbox executionContext enriches a running tool row without duplicating or resetting progress and survives terminal outcomes", async () => {
+  const { chatStreamEventSchema } = await import("../src/shared/chat-stream.js");
+  assert.throws(() => chatStreamEventSchema.parse({
+    agent: "Pack",
+    requestId: "req-1",
+    sequence: 1,
+    binding: { kind: "pack-intake", intakeId: "intake-1", intakeRevision: 1 },
+    type: "tool-start",
+    toolCallId: "call-1",
+    label: "Building Pack",
+    executionContext: "host",
+  }));
+
+  let state = createPackChatActivityState("req-sandbox", workspaceScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, {
+    type: "tool-start",
+    toolCallId: "call-1",
+    label: "Building Pack",
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+  state = applyPackChatActivityEvent(state, makeEvent(2, {
+    type: "tool-progress",
+    toolCallId: "call-1",
+    completed: 3,
+    total: 10,
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+  // ACK arrives while running: enrich in-place without duplicating or resetting progress.
+  state = applyPackChatActivityEvent(state, makeEvent(3, {
+    type: "tool-start",
+    toolCallId: "call-1",
+    label: "Building Pack",
+    executionContext: "sandbox",
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+  assert.equal(state.tools.length, 1);
+  assert.equal(state.tools[0]?.executionContext, "sandbox");
+  assert.equal(state.tools[0]?.progressMessage, "3 of 10");
+
+  // Host tool without executionContext stays unlabeled.
+  state = applyPackChatActivityEvent(state, makeEvent(4, {
+    type: "tool-start",
+    toolCallId: "call-host",
+    label: "Inspecting shared page",
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+
+  const runningMarkup = renderToStaticMarkup(React.createElement(PackChatActivity, { state }));
+  assert.match(runningMarkup, /data-tool-call-id="call-1"[^>]*>.*Building Pack.*Sandbox/u);
+  assert.doesNotMatch(runningMarkup, /data-tool-call-id="call-host"[^>]*>.*Sandbox/u);
+
+  // Retained across complete, failed, and stopped.
+  const completedState = applyPackChatActivityEvent(state, makeEvent(5, {
+    type: "tool-complete",
+    toolCallId: "call-1",
+    success: true,
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+  assert.equal(completedState.tools[0]?.executionContext, "sandbox");
+
+  const failedState = applyPackChatActivityEvent(state, makeEvent(5, {
+    type: "tool-complete",
+    toolCallId: "call-1",
+    success: false,
+    reason: "Build failed",
+  }, { requestId: "req-sandbox", scope: workspaceScope }));
+  assert.equal(failedState.tools[0]?.executionContext, "sandbox");
+
+  const stoppedState = finalizePackChatActivity(state, "stopped");
+  assert.equal(stoppedState.tools[0]?.executionContext, "sandbox");
+  assert.equal(stoppedState.tools[1]?.executionContext, undefined);
+});
+
+test("CopilotService.reportPackToolExecutionContext joins open calls by requestId and toolCallId and ignores stale or finished calls", async () => {
+  sessionHandlers.clear();
+  const { CopilotService } = await copilotModule;
+  const service = new CopilotService("unused-test-dir");
+  await service.check();
+
+  const updates: PackChatActivityUpdate[] = [];
+  let releaseSend!: () => void;
+  const sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+
+  const originalSend = FakeSdkSession.prototype.sendAndWait;
+  FakeSdkSession.prototype.sendAndWait = async () => {
+    emitSdkEvent("tool.execution_start", { data: { toolCallId: "call-1", toolName: "pack_build" } });
+    // Mismatched requestId is ignored.
+    service.reportPackToolExecutionContext("wrong-req", "call-1", "sandbox");
+    // Matching requestId enriches open call.
+    service.reportPackToolExecutionContext("req-live", "call-1", "sandbox");
+    emitSdkEvent("tool.execution_complete", { data: { toolCallId: "call-1", success: true } });
+    // Finished call is ignored.
+    service.reportPackToolExecutionContext("req-live", "call-1", "sandbox");
+    await sendGate;
+    return { message: "Done.", changeSet: null, a2uiMessages: [] };
+  };
+  try {
+    const promise = service.generatePackChatResponse(
+      "Build the pack.",
+      "model-live",
+      [],
+      new AbortController().signal,
+      undefined,
+      (update) => updates.push(update),
+      undefined,
+      "req-live",
+    );
+    releaseSend();
+    await promise;
+  } finally {
+    FakeSdkSession.prototype.sendAndWait = originalSend;
+  }
+
+  assert.deepEqual(updates, [
+    { type: "tool-start", toolCallId: "call-1", label: "Building Pack" },
+    { type: "tool-start", toolCallId: "call-1", label: "Building Pack", executionContext: "sandbox" },
+    { type: "tool-complete", toolCallId: "call-1", success: true, executionContext: "sandbox" },
+  ]);
+});

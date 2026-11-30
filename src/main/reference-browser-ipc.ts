@@ -366,6 +366,17 @@ function requireOwnedOpenAction(value: unknown): ReferenceBrowserOwnerOpenReques
       expectedOwnerGeneration: generation
     };
   }
+  if (action.kind === "pack-library") {
+    if (Object.keys(action).sort().join(",") !== "expectedOwnerGeneration,expectedRevision,kind" ||
+        action.expectedRevision !== 0) {
+      throw new Error("The browser owner request is invalid.");
+    }
+    return {
+      kind: "pack-library",
+      expectedRevision: 0,
+      expectedOwnerGeneration: generation,
+    };
+  }
   throw new Error("The browser owner request is invalid.");
 }
 

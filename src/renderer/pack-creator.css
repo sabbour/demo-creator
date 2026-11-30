@@ -27,10 +27,6 @@
   overflow: auto;
 }
 
-.workspace.pack-creator-open #canvas-breadcrumb {
-  display: block;
-}
-
 .workspace-breadcrumb {
   min-width: 0;
   padding: var(--size100) var(--size160);

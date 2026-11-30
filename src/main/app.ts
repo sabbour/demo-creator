@@ -750,10 +750,12 @@ packWorkspaces = new PackCreatorWorkspaceService({
   },
   captureBrowser: (window, browserId) => referenceBrowser.capturePackEvidence(window, browserId),
   scanCaptureMasks: (window) => getBrowserAgentControl(window as BrowserWindow).scanCaptureMasks(),
-  applyCaptureProfile: (window, profile) =>
-    getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile),
-  withComponentState: (window, selector, state, operation) =>
-    getBrowserAgentControl(window as BrowserWindow).withComponentState(selector, state, operation),
+  applyCaptureProfile: (window, profile, signal) =>
+    getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile, signal),
+  withComponentState: (window, selector, state, operation, options) =>
+    getBrowserAgentControl(window as BrowserWindow).withComponentState(selector, state, operation, options),
+  observeComponentOpenState: (window, selector, actionSelector) =>
+    getBrowserAgentControl(window as BrowserWindow).observeComponentOpenState(selector, actionSelector),
   captureElementBox: (window, selector) =>
     getBrowserAgentControl(window as BrowserWindow).captureElementBox(selector),
   capturePreviewAt: (_window, binding, target) => packPreviewRendererHost.captureAtViewport(binding, target),
@@ -841,6 +843,8 @@ packWorkspaces = new PackCreatorWorkspaceService({
   },
   onToolProgress: (toolCallId, completed, total) =>
     copilot.reportBrowserToolProgress(toolCallId, completed, total),
+  onToolExecutionContext: (requestId, toolCallId, executionContext) =>
+    copilot.reportPackToolExecutionContext(requestId, toolCallId, executionContext),
   onIntakeSnapshot: (window, state) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.intakeChanged, state);
@@ -1556,6 +1560,15 @@ function createWindow(): void {
       browserOriginApprovals.requestApproval(
         window,
         origin,
+        signal,
+        ownerKind,
+        packScopeKey,
+      ),
+    requestComponentActionApproval: ({ origin, componentAction, ownerKind, packScopeKey, signal }) =>
+      browserOriginApprovals.requestComponentActionApproval(
+        window,
+        origin,
+        componentAction,
         signal,
         ownerKind,
         packScopeKey,

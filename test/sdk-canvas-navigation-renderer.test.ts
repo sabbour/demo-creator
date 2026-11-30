@@ -31,6 +31,8 @@ type HostNode = {
   textContent: string;
   dataset: Record<string, string>;
   children: HostNode[];
+  attributes: Record<string, string>;
+  listeners: Record<string, Array<(event: { preventDefault(): void }) => void>>;
   parentElement: HostNode | null;
   isConnected: boolean;
   classList: { toggle(name: string, force?: boolean): void; add(...names: string[]): void };
@@ -38,6 +40,9 @@ type HostNode = {
   replaceChildren(...items: HostNode[]): void;
   addEventListener(name: string, listener: (event: { target?: HostNode; key?: string; preventDefault(): void }) => void): void;
   setAttribute(name: string, value: string): void;
+  getAttribute(name: string): string | null;
+  removeAttribute(name: string): void;
+  click(): void;
   contains(node: unknown): boolean;
 };
 
@@ -62,8 +67,25 @@ function hostNode(): HostNode {
       for (const item of items) item.parentElement = this;
       this.children = [...items];
     },
-    addEventListener() {},
-    setAttribute() {},
+    addEventListener(name, listener) {
+      (this.listeners[name] ??= []).push(listener);
+    },
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+    getAttribute(name) {
+      return this.attributes[name] ?? null;
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+    },
+    attributes: {},
+    listeners: {},
+    click() {
+      for (const listener of this.listeners.click ?? []) {
+        listener({ preventDefault() {} });
+      }
+    },
     contains: () => false
   };
 }
@@ -180,6 +202,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   const closeCanvas = hostNode();
   const canvasHost = hostNode();
   const canvasBreadcrumb = hostNode();
+  let openedPackList = 0;
   const context: TestContext = {
     project: null,
     homeSelected: false,
@@ -195,6 +218,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     canvasTabs,
     canvasWorkArea,
     browserHost,
+    content: canvasWorkArea,
     canvasTitle,
     isHomeDestination: () => !context.project || context.homeSelected,
     document: {
@@ -217,8 +241,11 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     browserIconButton: (_label: string, _icon: string, _action: unknown, _disabled: boolean, id: string) =>
       Object.assign(hostNode(), { id }),
     packView: "editor",
+    packSnapshot: null,
     packIntakeState: null,
     packChatWorkspaceSnapshot: null,
+    packComponentName: null,
+    disposePackCreator: null,
     packOwner: null,
     selectPackViewTab: () => {},
     runPackOperation: () => {},
@@ -235,7 +262,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   const renderCanvasHost = loadFunction(source, "renderCanvasHost", context);
   const renderSharedBrowserPane = loadFunction(source, "renderSharedBrowserPane", context);
   context.renderBreadcrumb = loadFunction(source, "renderBreadcrumb", context);
-  context.leavePackForList = () => {};
+  context.leavePackForList = () => { openedPackList++; };
   context.openProjectOverview = () => {};
   context.renderWorkspaceBreadcrumb = loadFunction(source, "renderWorkspaceBreadcrumb", context);
   const render = () => {
@@ -255,10 +282,17 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
+  assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Packs");
+  assert.equal(findTab(canvasTabs, "canvas-tab-pack-editor")!.getAttribute("aria-selected"), "true");
+  assert.equal(findTab(canvasTabs, "canvas-tab-pack-editor")!.getAttribute("tabindex"), "0");
   assert.deepEqual(tabIds(canvasTabs), [
     "canvas-tab-pack-editor",
     "canvas-tab-browser",
   ]);
+  assert.equal(canvasWorkArea.getAttribute("role"), "tabpanel");
+  assert.equal(canvasWorkArea.getAttribute("aria-labelledby"), "canvas-tab-pack-editor");
+  assert.equal(browserHost.getAttribute("role"), "tabpanel");
+  assert.equal(browserHost.getAttribute("aria-labelledby"), "canvas-tab-browser");
   assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, false);
 
   context.packChatWorkspaceSnapshot = {
@@ -268,6 +302,18 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   };
   render();
   assert.equal(nodeText(canvasBreadcrumb), "Packs›Azure Portal");
+  assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Editor");
+  context.packChatWorkspaceSnapshot = null;
+  context.packIntakeState = { intakeId: "intake-1", kind: "component", scope: { productName: "New Pack" } };
+  render();
+  assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Editor");
+  context.packIntakeState = null;
+  context.packChatWorkspaceSnapshot = {
+    workspaceId: "workspace-1",
+    revision: 0,
+    brief: { product: { name: "Azure Portal" } },
+  };
+  render();
   const packsLink = canvasBreadcrumb.children[0]?.children[0]?.children[0];
   assert.equal(packsLink?.className, "workspace-breadcrumb-link");
   assert.deepEqual(tabIds(canvasTabs), [
@@ -276,6 +322,24 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   ]);
   assert.match(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
   assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, true);
+  context.packComponentName = "Button";
+  let openedOverview = 0;
+  context.disposePackCreator = {
+    openOverview: () => { openedOverview++; },
+  };
+  render();
+  assert.equal(nodeText(canvasBreadcrumb), "Packs›Azure Portal›Button");
+  assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Editor");
+  const packLink = canvasBreadcrumb.children[0]?.children[2]?.children[0];
+  assert.equal(packLink?.className, "workspace-breadcrumb-link");
+  const currentItem = canvasBreadcrumb.children[0]?.children.at(-1);
+  assert.equal(currentItem?.getAttribute("aria-current"), "page");
+  packLink?.click();
+  assert.equal(openedOverview, 1);
+  const componentTrailPacksLink = canvasBreadcrumb.children[0]?.children[0]?.children[0];
+  componentTrailPacksLink?.click();
+  assert.equal(openedPackList, 1);
+  context.packComponentName = null;
 
   context.packOwner = { workspaceId: "workspace-1", revision: 0, ownerGeneration: 1 };
   render();
@@ -297,6 +361,13 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   context.packChatWorkspaceSnapshot = null;
   context.packOwner = null;
 
+  context.m1dBrowserPaneOpen = false;
+  context.m1dBrowserTabActive = false;
+  render();
+  assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Packs");
+  assert.match(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
+  assert.equal(findTab(canvasTabs, "canvas-tab-pack-editor")!.getAttribute("aria-controls"), "content");
+
   context.packScreen = false;
   context.project = {
     id: "project-1",
@@ -312,6 +383,8 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     }],
     activeCanvasInstanceId: "editor-1"
   };
+  context.m1dBrowserPaneOpen = true;
+  context.m1dBrowserTabActive = true;
   render();
   assert.equal(canvasTitle.textContent, "Launch");
   assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo›Editions›Launch");
@@ -323,6 +396,19 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   context.view = { kind: "project" };
   render();
   assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo");
+});
+
+test("shared breadcrumb lives in the workspace command header", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const commandbarEnd = source.indexOf("</div>\n        <div class=\"workspace-body\">");
+  const workspaceBody = source.indexOf('<div class="workspace-body">');
+  const breadcrumb = source.indexOf('id="canvas-breadcrumb"');
+  const notice = source.indexOf('id="pack-workspace-notice"');
+
+  assert.ok(commandbarEnd >= 0 && workspaceBody > commandbarEnd);
+  assert.ok(breadcrumb > source.indexOf('<div class="workspace-commandbar">'));
+  assert.ok(breadcrumb < commandbarEnd);
+  assert.ok(notice > workspaceBody);
 });
 
 test("Pack evidence view explains an empty result and returns to the editor", async () => {
@@ -363,8 +449,34 @@ test("Pack evidence view explains an empty result and returns to the editor", as
   const goBack = loadFunction(source, "returnFromPackReferences", context);
   render(page);
   assert.ok(page.children.some((child) => child.textContent.includes("No Pack evidence is saved")));
+  assert.doesNotMatch(nodeText(page), /Back/u);
+  assert.match(nodeText(page), /Sources and evidence/u);
   goBack();
   assert.equal(context.packView, "editor");
+});
+
+test("Pack operation errors use the shared workspace notice", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const notices: Array<{ message: string; error: boolean | undefined }> = [];
+  const context: TestContext = {
+    packBusy: false,
+    packNotice: "",
+    packOperation: null,
+    disposePackCreator: {
+      showNotice: (message: string, error?: boolean) => notices.push({ message, error }),
+    },
+    render: () => {},
+    rendererErrorText: (error: Error) => error.message,
+  };
+  const run = loadFunction(source, "runPackOperation", context) as
+    (action: () => Promise<void>) => Promise<void>;
+
+  await run(async () => { throw new Error("Coverage refresh failed."); });
+
+  assert.deepEqual(notices, [{
+    message: "Coverage refresh failed.",
+    error: true,
+  }]);
 });
 
 test("Settings breadcrumb follows the shared hierarchy", async () => {

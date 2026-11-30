@@ -53,7 +53,9 @@ export function browserOwnerToken(
       projectVersion: binding.projectVersion,
     };
   }
-  const id = binding.kind === "pack-intake" ? binding.intakeId : binding.workspaceId;
+  const id = binding.kind === "pack-library"
+    ? "library"
+    : binding.kind === "pack-intake" ? binding.intakeId : binding.workspaceId;
   return {
     kind: "pack",
     id,
@@ -124,11 +126,17 @@ export class PackBrowserOwnerAdapter implements BrowserOwnerAdapter {
     additional: boolean,
   ): Promise<ProjectReferenceOpenResultV3> {
     await this.assertCurrent();
-    const request: ReferenceBrowserOwnerOpenRequestV3 = {
-      kind: this.binding.kind === "pack-intake" ? "pack-intake" : "pack",
-      expectedRevision: this.binding.revision,
-      expectedOwnerGeneration: this.binding.ownerGeneration,
-    };
+    const request: ReferenceBrowserOwnerOpenRequestV3 = this.binding.kind === "pack-library"
+      ? {
+          kind: "pack-library",
+          expectedRevision: 0,
+          expectedOwnerGeneration: this.binding.ownerGeneration,
+        }
+      : {
+          kind: this.binding.kind === "pack-intake" ? "pack-intake" : "pack",
+          expectedRevision: this.binding.revision,
+          expectedOwnerGeneration: this.binding.ownerGeneration,
+        };
     return additional
       ? controller.openAdditionalOwned(window, request)
       : controller.openOwned(window, request);

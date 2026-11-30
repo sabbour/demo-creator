@@ -55,7 +55,10 @@ import {
   type PackChatWorkspaceChangeV1,
   type PackChatWorkspaceChangeSetV1,
 } from "../shared/pack-chat.js";
-import type { PackChatActivityUpdate } from "../shared/pack-chat-activity.js";
+import {
+  sanitizePackChatToolCallId,
+  type PackChatActivityUpdate,
+} from "../shared/pack-chat-activity.js";
 import {
   PackDownloadSourceService,
   type PackDownloadWorkspaceContext,
@@ -69,6 +72,7 @@ import {
   chatStreamEventSchema,
   type ChatStreamPayload,
   type ChatTaskBinding,
+  type ChatToolExecutionContext,
 } from "../shared/chat-stream.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import { agentStopMessage, isAgentStopCause } from "../shared/agent-stop-reasons.js";
@@ -227,6 +231,16 @@ import {
   type PackIntakeReviewV1,
   type PackIntakeStateV1,
 } from "../shared/pack-intake.js";
+import {
+  packLibraryChatDecisionSchemaV1,
+  packLibraryChatPrepareRequestSchemaV1,
+  packLibraryChatReviewSchemaV1,
+  packLibraryChatSendRequestSchemaV1,
+  packLibraryChatStateSchemaV1,
+  packLibraryChatStopRequestSchemaV1,
+  type PackLibraryChatReviewV1,
+  type PackLibraryChatStateV1,
+} from "../shared/pack-library-chat.js";
 import { validateA2UIMessageStrings } from "./a2ui.js";
 import {
   alignPngPair,
@@ -343,6 +357,28 @@ interface PendingPackIntakeWorkspace {
   draft: string;
   state: PackIntakeStateV1;
   sourceOwner: PackIntakeBrowserOwnerBinding;
+}
+
+interface PendingPackLibraryChatReview {
+  review: PackLibraryChatReviewV1;
+  context: string;
+  browser: {
+    browserId: string;
+    ownerGeneration: number;
+    navigationGeneration: number;
+    pageRevision: number;
+    address: string;
+  } | null;
+}
+
+interface ActivePackLibraryChatRequest extends PendingPackLibraryChatReview {
+  controller: AbortController;
+  completion: Promise<{
+    state: PackLibraryChatStateV1;
+    decision: z.infer<typeof packLibraryChatDecisionSchemaV1>;
+    admittedIntake: PackIntakeStateV1 | null;
+  }> | null;
+  stateRevision: number;
 }
 
 interface ActivePackChoiceRequest {
@@ -1263,11 +1299,25 @@ export interface PackCreatorWorkspaceOptions {
     selector: string,
     state: "hover" | "focus" | "open",
     operation: () => Promise<T>,
+    options?: {
+      actionSelector?: string | undefined;
+      mode?: "interactive" | "autopilot" | "plan" | undefined;
+      signal?: AbortSignal | undefined;
+      onManualOpenRequested?: (() => Promise<void> | void) | undefined;
+      onStateObserved?: ((observedOpen: boolean) => void) | undefined;
+    },
   ): Promise<T>;
+  /** Read-only check for whether a component open state is already visible on the shared Pack tab. */
+  observeComponentOpenState?(
+    window: ReferenceBrowserWindow,
+    selector: string,
+    actionSelector?: string,
+  ): Promise<{ observedOpen: boolean; signal: string | null }>;
   /** Shows the shared Pack page at a render profile; returns a function that restores the view. */
   applyCaptureProfile?(
     window: ReferenceBrowserWindow,
     profile: { profileId: string; width: number; height: number; uiScale: number },
+    signal?: AbortSignal,
   ): Promise<() => Promise<void>>;
   /** Records lifecycle diagnostics such as a chat stopped by a workspace change. */
   recordLifecycle?(event: string, details: Record<string, string | number | boolean | null>): void;
@@ -1280,7 +1330,7 @@ export interface PackCreatorWorkspaceOptions {
     Partial<Pick<MxcPackBuildWorkerService, "operateIconWorkspace" | "runIconWorkspace">>;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
   library?: Pick<PackLibraryStore,
-    "accept" | "listRecords" | "load" | "loadIconCollection" | "delete" |
+    "accept" | "listRecords" | "listMetadata" | "load" | "loadIconCollection" | "delete" |
     "resolveDependencyPins" | "materializeComponentPackDependencies" | "listDependencyChoices" |
     "listDependents">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
@@ -1305,6 +1355,11 @@ export interface PackCreatorWorkspaceOptions {
     status: PackChatToolStatusV1,
   ): void;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
+  onToolExecutionContext?(
+    requestId: string,
+    toolCallId: string,
+    executionContext: ChatToolExecutionContext,
+  ): void;
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
   forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
   countPackProjectUses?(packId: string): number;
@@ -1337,6 +1392,11 @@ export class PackCreatorWorkspaceService {
   private readonly creatingPackIntakes = new WeakSet<ReferenceBrowserWindow>();
   private readonly autoPromotingPackIntakes = new WeakSet<ReferenceBrowserWindow>();
   private readonly persistedPackIntakeRevisions = new WeakMap<ReferenceBrowserWindow, number>();
+  private readonly packLibraryChatStates = new WeakMap<ReferenceBrowserWindow, PackLibraryChatStateV1>();
+  private readonly pendingPackLibraryChatReviews =
+    new WeakMap<ReferenceBrowserWindow, PendingPackLibraryChatReview>();
+  private readonly activePackLibraryChatRequests =
+    new WeakMap<ReferenceBrowserWindow, ActivePackLibraryChatRequest>();
   private readonly packChatToolStatuses = new WeakMap<
     ReferenceBrowserWindow,
     PackChatToolStatusV1
@@ -1523,6 +1583,281 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+    bindPackLibrary(window: ReferenceBrowserWindow): PackLibraryChatStateV1 {
+      if (window.isDestroyed()) throw new Error("The Pack library is unavailable.");
+      if (this.packIntakes.has(window) || this.openWorkspaces.has(window)) {
+        throw new Error("Close the current Pack workspace before using library Chat.");
+      }
+      this.options.browserOwners.bindLibrary(window);
+      const state = this.packLibraryChatStates.get(window) ??
+        packLibraryChatStateSchemaV1.parse({
+          schemaVersion: 1,
+          revision: 0,
+          draft: "",
+          messages: [],
+        });
+      this.packLibraryChatStates.set(window, state);
+      return structuredClone(state);
+    }
+
+    currentPackLibraryChat(window: ReferenceBrowserWindow): PackLibraryChatStateV1 | null {
+      const state = this.packLibraryChatStates.get(window);
+      return state ? structuredClone(state) : null;
+    }
+
+    savePackLibraryChatDraft(window: ReferenceBrowserWindow, draftValue: unknown): PackLibraryChatStateV1 {
+      const state = this.packLibraryChatStates.get(window) ?? this.bindPackLibrary(window);
+      const draft = z.string().max(16_384).parse(draftValue);
+      this.activePackLibraryChatRequests.get(window)?.controller.abort("library-edited");
+      const updated = packLibraryChatStateSchemaV1.parse({
+        ...state,
+        revision: state.revision + (draft === state.draft ? 0 : 1),
+        draft,
+      });
+      this.packLibraryChatStates.set(window, updated);
+      this.pendingPackLibraryChatReviews.delete(window);
+      return structuredClone(updated);
+    }
+
+    async preparePackLibraryChat(
+      window: ReferenceBrowserWindow,
+      requestValue: unknown,
+    ): Promise<PackLibraryChatReviewV1> {
+      const request = packLibraryChatPrepareRequestSchemaV1.parse(requestValue);
+      const state = this.packLibraryChatStates.get(window) ?? this.bindPackLibrary(window);
+      if (request.revision !== state.revision) {
+        throw new Error("The Pack library conversation changed. Review it again before sending.");
+      }
+      if (!this.options.isCopilotReady() ||
+          !this.options.model.isModelAvailable(request.modelId) ||
+          !this.options.model.generatePackLibraryChatResponse) {
+        throw new Error("Select a current available model before sending Pack Chat.");
+      }
+      const browser = request.browser ?? null;
+      const inventory = await this.readPackLibraryInventory();
+      const updated = packLibraryChatStateSchemaV1.parse({
+        ...state,
+        revision: state.revision + (state.draft === request.message ? 0 : 1),
+        draft: request.message,
+      });
+      this.packLibraryChatStates.set(window, updated);
+      const review = packLibraryChatReviewSchemaV1.parse({
+        schemaVersion: 1,
+        reviewId: `request-${randomUUID()}`,
+        revision: updated.revision,
+        message: request.message,
+        modelId: request.modelId,
+        mode: request.mode ?? "interactive",
+        contextSummary: `${inventory.acceptedPacks.length} accepted Pack metadata records; local read-only inventory`,
+        prompt: request.message,
+      });
+      const context = JSON.stringify({
+        conversation: state.messages.filter((message) => message.status === "complete").slice(-40)
+          .map(({ role, text }) => ({ role, text })),
+        inventory,
+        sharedBrowser: browser ? { address: browser.address } : null,
+        message: request.message,
+        mode: review.mode,
+      });
+      this.pendingPackLibraryChatReviews.set(window, { review, context, browser });
+      return review;
+    }
+
+    async sendPackLibraryChat(
+      window: ReferenceBrowserWindow,
+      requestValue: unknown,
+    ): Promise<{
+      state: PackLibraryChatStateV1;
+      decision: z.infer<typeof packLibraryChatDecisionSchemaV1>;
+      admittedIntake: PackIntakeStateV1 | null;
+    }> {
+      const request = packLibraryChatSendRequestSchemaV1.parse(requestValue);
+      const pending = this.pendingPackLibraryChatReviews.get(window);
+      const state = this.packLibraryChatStates.get(window);
+      if (!pending || !state || pending.review.reviewId !== request.reviewId ||
+          pending.review.revision !== request.revision || state.revision !== request.revision) {
+        throw new Error("Review the current Pack library message before sending.");
+      }
+      if (this.activePackLibraryChatRequests.has(window)) {
+        throw new Error("A Pack library request is already running.");
+      }
+      const active: ActivePackLibraryChatRequest = {
+        ...pending,
+        controller: new AbortController(),
+        completion: null,
+        stateRevision: state.revision + 1,
+      };
+      this.pendingPackLibraryChatReviews.delete(window);
+      this.activePackLibraryChatRequests.set(window, active);
+      const userMessage = {
+        messageId: `message-${randomUUID()}`,
+        requestId: pending.review.reviewId,
+        role: "user" as const,
+        text: pending.review.message,
+        status: "sending" as const,
+        createdAt: new Date().toISOString(),
+      };
+      const sending = packLibraryChatStateSchemaV1.parse({
+        ...state,
+        revision: state.revision + 1,
+        draft: "",
+        messages: [...state.messages, userMessage].slice(-200),
+      });
+      this.packLibraryChatStates.set(window, sending);
+      active.completion = this.runPackLibraryChat(window, active, userMessage.messageId);
+      return active.completion;
+    }
+
+    async stopPackLibraryChat(
+      window: ReferenceBrowserWindow,
+      requestValue: unknown,
+    ): Promise<PackLibraryChatStateV1> {
+      const request = packLibraryChatStopRequestSchemaV1.parse(requestValue);
+      const active = this.activePackLibraryChatRequests.get(window);
+      if (!active || active.review.reviewId !== request.reviewId) {
+        throw new Error("The Pack library request changed before it could stop.");
+      }
+      active.controller.abort("user");
+      if (active.completion) await active.completion.catch(() => undefined);
+      return structuredClone(this.packLibraryChatStates.get(window)!);
+    }
+
+    private async readPackLibraryInventory(): Promise<{
+      acceptedPacks: Array<{
+        packId: string;
+        version: string;
+        name: string;
+        kind: "components" | "icons";
+        acceptedAt: string;
+      }>;
+      componentWorkspaces: Array<{ workspaceId: string; name: string }>;
+      iconDrafts: Array<{ workspaceId: string; name: string }>;
+      intakes: Array<{ intakeId: string; kind: "components" | "icons"; name: string }>;
+    }> {
+      if (!this.options.library) throw new Error("The Pack library inventory is unavailable.");
+      const iconCollections = this.options.getIconCollections?.();
+      const [acceptedPacks, componentItems, iconItems, intakes] = await Promise.all([
+        this.options.library.listMetadata(),
+        this.options.store.listWorkspaces(),
+        iconCollections?.list() ?? Promise.resolve([]),
+        this.options.store.listPackIntakes(),
+      ]);
+      return {
+        acceptedPacks,
+        componentWorkspaces: componentItems
+          .filter((item) => item.kind === "draft")
+          .map((item) => ({ workspaceId: item.workspaceId, name: item.name })),
+        iconDrafts: iconItems
+          .filter((item) => item.status === "draft")
+          .map((item) => ({ workspaceId: item.workspaceId, name: item.name })),
+        intakes: intakes.map((intake) => ({
+          intakeId: intake.intakeId,
+          kind: intake.kind,
+          name: intake.scope.productName.trim() ||
+            (intake.kind === "icons" ? "Icon collection setup" : "Pack setup"),
+        })),
+      };
+    }
+
+    private async runPackLibraryChat(
+      window: ReferenceBrowserWindow,
+      active: ActivePackLibraryChatRequest,
+      userMessageId: string,
+    ): Promise<{
+      state: PackLibraryChatStateV1;
+      decision: z.infer<typeof packLibraryChatDecisionSchemaV1>;
+      admittedIntake: PackIntakeStateV1 | null;
+    }> {
+      const review = active.review;
+      try {
+        const generate = this.options.model.generatePackLibraryChatResponse;
+        if (!generate) throw new Error("Pack library Chat is unavailable.");
+        const raw = await generate(
+          review.message,
+          review.modelId,
+          active.controller.signal,
+          active.context,
+        );
+        if (active.controller.signal.aborted) throw new Error("Pack library Chat stopped.");
+        const decision = packLibraryChatDecisionSchemaV1.parse(raw);
+        const owner = this.options.browserOwners.getBrowserBinding(window);
+        if (!owner || owner.kind !== "pack-library" ||
+            this.activePackLibraryChatRequests.get(window) !== active ||
+            review.revision + 1 !== active.stateRevision) {
+          throw new Error("The Pack library owner changed.");
+        }
+        if (active.browser) {
+          const current = owner.ownerGeneration;
+          if (active.browser.ownerGeneration !== current) {
+            throw new Error("The shared browser tab changed.");
+          }
+        }
+        const state = this.packLibraryChatStates.get(window);
+        if (!state || state.revision !== active.stateRevision) {
+          throw new Error("The Pack library conversation changed.");
+        }
+        const completed = packLibraryChatStateSchemaV1.parse({
+          ...state,
+          messages: [
+            ...state.messages.map((message) => message.messageId === userMessageId
+              ? { ...message, status: "complete" as const }
+              : message),
+            {
+              messageId: `message-${randomUUID()}`,
+              requestId: review.reviewId,
+              role: "assistant" as const,
+              text: decision.message,
+              status: "complete" as const,
+              createdAt: new Date().toISOString(),
+            },
+          ].slice(-200),
+        });
+        this.packLibraryChatStates.set(window, completed);
+        let admittedIntake: PackIntakeStateV1 | null = null;
+        if (decision.kind === "request-creation" && active.review.mode !== "plan") {
+          const intakeId = `intake-${randomUUID()}`;
+          this.options.browserOwners.admitLibraryToIntake(window, intakeId);
+          const intake = packIntakeStateSchemaV1.parse({
+            ...createPackIntakeState(intakeId, decision.packKind),
+            draft: review.message,
+            admittedFromLibrary: true,
+            messages: [],
+          });
+          this.setPackIntake(window, intake);
+          admittedIntake = structuredClone(intake);
+        }
+        return { state: completed, decision, admittedIntake };
+      } catch (error) {
+        const state = this.packLibraryChatStates.get(window);
+        if (state?.revision === active.stateRevision &&
+            this.activePackLibraryChatRequests.get(window) === active) {
+          const stopped = active.controller.signal.aborted;
+          const failed = packLibraryChatStateSchemaV1.parse({
+            ...state,
+            draft: state.messages.find((message) => message.messageId === userMessageId)?.text ?? state.draft,
+            messages: [
+              ...state.messages.map((message) => message.messageId === userMessageId
+                ? { ...message, status: stopped ? "stopped" as const : "failed" as const }
+                : message),
+              {
+                messageId: `message-${randomUUID()}`,
+                requestId: review.reviewId,
+                role: "assistant" as const,
+                text: stopped ? agentStopMessage("user") : copilotErrorMessage(error),
+                status: stopped ? "stopped" as const : "failed" as const,
+                createdAt: new Date().toISOString(),
+              },
+            ].slice(-200),
+          });
+          this.packLibraryChatStates.set(window, failed);
+        }
+        throw error;
+      } finally {
+        if (this.activePackLibraryChatRequests.get(window) === active) {
+          this.activePackLibraryChatRequests.delete(window);
+        }
+      }
+    }
   startPackIntake(
     window: ReferenceBrowserWindow,
     intakeIdValue: unknown,
@@ -1535,6 +1870,7 @@ export class PackCreatorWorkspaceService {
         this.pendingPackIntakeWorkspaces.has(window)) {
       throw new Error("Close the current Pack workspace before starting a new Pack.");
     }
+
     this.clearPackIntake(window);
     this.options.browserOwners.clear(window);
     const state = createPackIntakeState(intakeId, kind);
@@ -1611,6 +1947,10 @@ export class PackCreatorWorkspaceService {
       ...state,
       revision: state.revision + 1,
       scope: normalizedScope,
+      confirmedScopeFields: [...new Set([
+        ...(state.confirmedScopeFields ?? []),
+        ...(request.confirmedFields ?? []),
+      ])],
       messages: stalePackChoiceMessages(state.messages, "The Pack scope changed."),
       ...(state.changeSets
         ? { changeSets: stalePackChoiceChangeSets(state.changeSets, "The Pack scope changed.") }
@@ -2049,6 +2389,10 @@ export class PackCreatorWorkspaceService {
         revision: current.revision + 1,
         draft: active.preserveDraft ? current.draft : "",
         scope: { productName, surfaces, references, version, intendedContents },
+        confirmedScopeFields: [...new Set([
+          ...(current.confirmedScopeFields ?? []),
+          ...(response.confirmedScopeFields ?? []),
+        ])],
         messages: [
           ...(choice ? staleChoiceMessages(current.messages, "A replacement Pack proposal arrived.")
             : current.messages).map((message) => message.messageId === messageId
@@ -2066,11 +2410,12 @@ export class PackCreatorWorkspaceService {
         ? Boolean(this.options.getIconCollections?.() &&
           this.options.model.generateIconPackChatResponse)
         : Boolean(this.options.model.generatePackChatResponse);
+      const creationContinuation = response.continuation === "request-creation";
       if (active.mode === "plan") {
         // Plan mode stops after presenting the plan without executing downloads or workspace promotion.
-      } else if (active.requestedDownload) {
+      } else if (creationContinuation && active.requestedDownload) {
         await this.runRequestedIntakeDownload(window, active, updated);
-      } else if (this.packIntakeReadyForWorkspace(updated) &&
+      } else if (creationContinuation && this.packIntakeReadyForWorkspace(updated) &&
           canContinueWorkspace && !a2uiSurface) {
         active.autoPromotion = true;
         this.autoPromotingPackIntakes.add(window);
@@ -2087,7 +2432,7 @@ export class PackCreatorWorkspaceService {
       const handoffState = this.packIntakes.get(window);
       const handoffReason = active.controller.signal.aborted ? active.controller.signal.reason : null;
       if (!promotedIntake && handoffState?.intakeId === review.intakeId &&
-          (handoffReason === "scope-complete" || (!handoffReason && isToolLoopStopError(error))) &&
+          handoffReason === "scope-complete" &&
           this.intakeScopeReadyForHandoff(handoffState)) {
         return await this.handOffIntakeToPackStage(window, active, messageId, handoffState, activity);
       }
@@ -2208,11 +2553,19 @@ export class PackCreatorWorkspaceService {
   }
 
   private packIntakeReadyForWorkspace(state: PackIntakeStateV1): boolean {
+    const confirmed = new Set(state.confirmedScopeFields ?? []);
     return state.kind === "icons"
       ? Boolean(state.scope.productName.trim() &&
         state.scope.version?.trim() &&
-        state.scope.intendedContents?.trim())
-      : Boolean(state.scope.productName.trim() && state.scope.surfaces.length);
+        state.scope.intendedContents?.trim() &&
+        state.scope.references.length &&
+        confirmed.has("productName") &&
+        confirmed.has("intendedContents") &&
+        confirmed.has("references"))
+      : Boolean(state.scope.productName.trim() &&
+        state.scope.surfaces.length &&
+        confirmed.has("productName") &&
+        confirmed.has("surfaces"));
   }
 
   private async promoteAndContinuePackIntake(
@@ -2829,6 +3182,7 @@ export class PackCreatorWorkspaceService {
     const execute = async (
       operation: PackWorkspaceOperationV1,
       signal?: AbortSignal,
+      onExecutionStarted?: () => void,
     ) => {
       const current = assertCurrent();
       const task = this.activePackChatRequests.get(window);
@@ -2846,6 +3200,7 @@ export class PackCreatorWorkspaceService {
           operation,
           signal ?? new AbortController().signal,
           publish,
+          onExecutionStarted,
         );
       const after = assertCurrent();
       if (JSON.stringify(current.binding) !== JSON.stringify(after.binding)) {
@@ -2884,7 +3239,7 @@ export class PackCreatorWorkspaceService {
       description: string,
       properties: Record<string, unknown>,
       required: string[],
-      handler: (args: unknown, signal?: AbortSignal) => Promise<string>,
+      handler: (args: unknown, signal?: AbortSignal, onExecutionStarted?: () => void) => Promise<string>,
     ): Tool => ({
       name,
       description,
@@ -2897,15 +3252,25 @@ export class PackCreatorWorkspaceService {
       defer: "never",
       skipPermission: true,
       handler: async (args, invocation) => {
+        const capturedRequest = this.activePackChatRequests.get(window);
+        const capturedToolCallId = sanitizePackChatToolCallId(invocation.toolCallId);
+        const execution = this.bindSandboxExecutionCallback(
+          window,
+          capturedRequest,
+          capturedToolCallId,
+        );
         try {
           // The agent can call several tools at once. The isolated worker runs one operation at a
           // time, and each write changes the draft revision, so workspace tools run in call order.
-          return await this.runWorkspaceToolInOrder(window, () => handler(args, invocation.signal));
+          return await this.runWorkspaceToolInOrder(window, () =>
+            handler(args, invocation.signal, execution.onExecutionStarted));
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
+        } finally {
+          execution.close();
         }
       },
     });
@@ -3070,8 +3435,8 @@ export class PackCreatorWorkspaceService {
         "List files in the current Pack task workspace.",
         {},
         [],
-        async (_raw, signal) => {
-          const { result } = await execute({ kind: "list" }, signal);
+        async (_raw, signal, onExecutionStarted) => {
+          const { result } = await execute({ kind: "list" }, signal, onExecutionStarted);
           return JSON.stringify({
             files: result.files.map((file) => ({
               path: file.path,
@@ -3086,9 +3451,9 @@ export class PackCreatorWorkspaceService {
         "Read one relative file from the current Pack task workspace.",
         { path: { type: "string" } },
         ["path"],
-        async (raw, signal) => {
+        async (raw, signal, onExecutionStarted) => {
           const input = z.strictObject({ path: z.string() }).parse(raw);
-          const { result } = await execute({ kind: "read", path: input.path }, signal);
+          const { result } = await execute({ kind: "read", path: input.path }, signal, onExecutionStarted);
           const readResult = result.result;
           if (readResult.kind !== "read") throw new Error("The Pack workspace read did not return a file.");
           const role = result.files.find((file) => file.path === readResult.path)?.role;
@@ -3110,7 +3475,7 @@ export class PackCreatorWorkspaceService {
           content: { type: "string", maxLength: packLimitsV1.textBytes },
         },
         ["path", "content"],
-        async (raw, signal) => {
+        async (raw, signal, onExecutionStarted) => {
           const input = z.strictObject({
             path: z.string(),
             role: packAuthorableFileRoleSchemaV1.optional(),
@@ -3130,7 +3495,7 @@ export class PackCreatorWorkspaceService {
               path: input.path,
               role,
               content: safeContent,
-            }, signal));
+            }, signal, onExecutionStarted));
           await saveDraft();
           return JSON.stringify({
             path: input.path,
@@ -3234,7 +3599,7 @@ export class PackCreatorWorkspaceService {
         "Complete the Component Pack after the coverage and fidelity checks. Set previewOnly to compile an isolated draft at any time after one component exists; the host then compares every case that has matching evidence.",
         { previewOnly: { type: "boolean" } },
         [],
-        async (raw, signal) => {
+        async (raw, signal, onExecutionStarted) => {
           const { previewOnly = false } = z.strictObject({ previewOnly: z.boolean().optional() }).parse(raw);
           const { workspace, binding } = assertCurrent();
           const task = this.activePackChatRequests.get(window);
@@ -3250,7 +3615,13 @@ export class PackCreatorWorkspaceService {
           if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 0) + 1;
           let snapshot;
           try {
-            snapshot = await workspace.service.buildForComponentAgent(binding, previewOnly, signal, publish);
+            snapshot = await workspace.service.buildForComponentAgent(
+              binding,
+              previewOnly,
+              signal,
+              publish,
+              onExecutionStarted,
+            );
           } finally {
             if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 1) - 1;
           }
@@ -3310,6 +3681,7 @@ export class PackCreatorWorkspaceService {
     const executeWorkspace = async (
       operation: PackWorkspaceOperationV1,
       signal?: AbortSignal,
+      onExecutionStarted?: () => void,
     ) => {
       const operate = this.options.workspaceAgent?.operateIconWorkspace;
       if (!operate) throw new Error("The isolated icon Pack workspace is unavailable.");
@@ -3332,6 +3704,7 @@ export class PackCreatorWorkspaceService {
         operation,
         signal ?? new AbortController().signal,
         publish,
+        onExecutionStarted,
       );
       const after = assertCurrent();
       if (after.snapshot.revision !== current.snapshot.revision) {
@@ -3350,7 +3723,12 @@ export class PackCreatorWorkspaceService {
       description: string,
       properties: Record<string, unknown>,
       required: string[],
-      handler: (args: unknown, signal?: AbortSignal, toolCallId?: string) => Promise<string>,
+      handler: (
+        args: unknown,
+        signal?: AbortSignal,
+        toolCallId?: string,
+        onExecutionStarted?: () => void,
+      ) => Promise<string>,
     ): Tool => ({
       name,
       description,
@@ -3363,13 +3741,22 @@ export class PackCreatorWorkspaceService {
       defer: "never",
       skipPermission: true,
       handler: async (args, invocation) => {
+        const capturedRequest = this.activePackChatRequests.get(window);
+        const capturedToolCallId = sanitizePackChatToolCallId(invocation.toolCallId);
+        const execution = this.bindSandboxExecutionCallback(
+          window,
+          capturedRequest,
+          capturedToolCallId,
+        );
         try {
-          return await handler(args, invocation.signal, invocation.toolCallId);
+          return await handler(args, invocation.signal, invocation.toolCallId, execution.onExecutionStarted);
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
+        } finally {
+          execution.close();
         }
       },
     });
@@ -3385,6 +3772,13 @@ export class PackCreatorWorkspaceService {
       defer: "never",
       skipPermission: true,
       handler: async (_args, invocation) => {
+        const capturedRequest = this.activePackChatRequests.get(window);
+        const capturedToolCallId = sanitizePackChatToolCallId(invocation.toolCallId);
+        const execution = this.bindSandboxExecutionCallback(
+          window,
+          capturedRequest,
+          capturedToolCallId,
+        );
         try {
           if (this.isPlanModeRequestActive(window)) {
             throw new Error("Plan mode is active. Return a plan without executing workspace builds.");
@@ -3409,6 +3803,7 @@ export class PackCreatorWorkspaceService {
               iconWorkspaceBinding(current.snapshot),
               invocation.signal,
               publish,
+              execution.onExecutionStarted,
             );
           } finally {
             if (task) task.selfCommitDepth = (task.selfCommitDepth ?? 1) - 1;
@@ -3427,6 +3822,8 @@ export class PackCreatorWorkspaceService {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
+        } finally {
+          execution.close();
         }
       },
     };
@@ -3443,7 +3840,7 @@ export class PackCreatorWorkspaceService {
             "Run a task-authored .js, .mjs, or .cjs entrypoint inside the isolated MXC scratch workspace and return bounded outputs from out/. Long-running scripts can report progress milestones by writing newline-delimited JSON {\"completed\":N,\"total\":M} (1 <= N <= M <= 10000, constant M, increasing N) to fd Number(process.env.PACK_TASK_PROGRESS_FD).",
             { entrypoint: { type: "string" } },
             ["entrypoint"],
-            async (raw, signal, toolCallId) => {
+            async (raw, signal, toolCallId, onExecutionStarted) => {
               const input = z.strictObject({ entrypoint: packPathSchema }).parse(raw);
               if (input.entrypoint === "out" || input.entrypoint.startsWith("out/") ||
                   !/\.(?:mjs|cjs|js)$/u.test(input.entrypoint)) {
@@ -3475,6 +3872,7 @@ export class PackCreatorWorkspaceService {
                 signal ?? new AbortController().signal,
                 publish,
                 onProgress,
+                onExecutionStarted,
               );
               const after = assertCurrent();
               if (after.snapshot.revision !== current.snapshot.revision) {
@@ -3491,8 +3889,8 @@ export class PackCreatorWorkspaceService {
         "List task files in the current icon Pack task workspace.",
         {},
         [],
-        async (_raw, signal) => {
-          const { result } = await executeWorkspace({ kind: "list" }, signal);
+        async (_raw, signal, _toolCallId, onExecutionStarted) => {
+          const { result } = await executeWorkspace({ kind: "list" }, signal, onExecutionStarted);
           return JSON.stringify({
             files: result.files.map((file) => ({
               path: file.path,
@@ -3507,9 +3905,9 @@ export class PackCreatorWorkspaceService {
         "Read one relative task file from the current icon Pack task workspace.",
         { path: { type: "string" } },
         ["path"],
-        async (raw, signal) => {
+        async (raw, signal, _toolCallId, onExecutionStarted) => {
           const input = z.strictObject({ path: packPathSchema }).parse(raw);
-          const { result } = await executeWorkspace({ kind: "read", path: input.path }, signal);
+          const { result } = await executeWorkspace({ kind: "read", path: input.path }, signal, onExecutionStarted);
           const readResult = result.result;
           if (readResult.kind !== "read") throw new Error("The icon Pack workspace read did not return a file.");
           const role = result.files.find((file) => file.path === readResult.path)?.role;
@@ -3531,7 +3929,7 @@ export class PackCreatorWorkspaceService {
           content: { type: "string", maxLength: packLimitsV1.textBytes },
         },
         ["path", "content"],
-        async (raw, signal) => {
+        async (raw, signal, _toolCallId, onExecutionStarted) => {
           const input = z.strictObject({
             path: packPathSchema,
             role: packAuthorableFileRoleSchemaV1.optional(),
@@ -3554,7 +3952,7 @@ export class PackCreatorWorkspaceService {
             path: input.path,
             role,
             content: safeContent,
-          }, signal);
+          }, signal, onExecutionStarted);
           return JSON.stringify({
             path: input.path,
             role,
@@ -3844,10 +4242,14 @@ export class PackCreatorWorkspaceService {
             type: "string",
             description: "Optional Playwright selector of one element in the top page. The capture is cropped to it.",
           },
+          actionSelector: {
+            type: "string",
+            description: "Optional Playwright selector of the separate opener control when the cropped region is a container.",
+          },
           interaction: {
             type: "string",
             enum: ["hover", "focus", "open"],
-            description: "Optional state to show on the selector element during the capture. The page is restored afterward.",
+            description: "Optional state to show on the selector or actionSelector element during the capture. The page is restored afterward.",
           },
         },
         required: ["surfaceId"],
@@ -3868,10 +4270,14 @@ export class PackCreatorWorkspaceService {
             profileId: packIdSchema.optional(),
             stateId: packIdSchema.optional(),
             selector: z.string().trim().min(1).max(2000).optional(),
+            actionSelector: z.string().trim().min(1).max(2000).optional(),
             interaction: z.enum(["hover", "focus", "open"]).optional(),
           }).parse(raw);
           if (input.interaction && !input.selector) {
             throw new Error("Give the selector of the element that shows the interaction state.");
+          }
+          if (input.actionSelector && !input.selector) {
+            throw new Error("Give the region selector when specifying actionSelector.");
           }
           const workspace = this.requireWorkspace(window);
           const snapshot = workspace.service.currentSnapshot();
@@ -3891,15 +4297,30 @@ export class PackCreatorWorkspaceService {
             .find((profile) => profile.profileId === profileId);
           if (!renderProfile) throw new Error(`The Pack has no render profile "${profileId}".`);
           const restoreView = this.options.applyCaptureProfile
-            ? await this.options.applyCaptureProfile(window, renderProfile)
+            ? await this.options.applyCaptureProfile(window, renderProfile, signal)
             : null;
           assertNotStopped();
           let scanBefore!: CaptureMaskScan | null;
           let capture!: PackBrowserCapturePreviewV1;
           let scanAfter!: CaptureMaskScan | null;
           let elementBox: { x: number; y: number; width: number; height: number } | null = null;
+          let observedOpenState = false;
+          let checkedReadOnlyOpenState = false;
+          const activeRequest = this.activePackChatRequests.get(window);
           const takeCapture = async () => {
             assertNotStopped();
+            if (!input.interaction && input.selector &&
+                (input.actionSelector || (input.stateId && input.stateId !== "default")) &&
+                this.options.observeComponentOpenState) {
+              const observed = await this.options.observeComponentOpenState(
+                window,
+                input.selector,
+                input.actionSelector,
+              );
+              observedOpenState = observed.observedOpen;
+              checkedReadOnlyOpenState = true;
+              assertNotStopped();
+            }
             scanBefore = await this.scanCaptureMasksSafely(window);
             assertNotStopped();
             if (input.selector) {
@@ -3926,7 +4347,22 @@ export class PackCreatorWorkspaceService {
           try {
             if (input.interaction) {
               if (!this.options.withComponentState) throw new Error("Interaction captures are not available.");
-              await this.options.withComponentState(window, input.selector!, input.interaction, takeCapture);
+              await this.options.withComponentState(window, input.selector!, input.interaction, takeCapture, {
+                ...(input.actionSelector ? { actionSelector: input.actionSelector } : {}),
+                ...(activeRequest?.mode ? { mode: activeRequest.mode } : {}),
+                signal,
+                onManualOpenRequested: () => {
+                  const continuation = this.componentContinuations.get(window);
+                  if (continuation) {
+                    continuation.stopped = true;
+                    this.componentContinuations.delete(window);
+                  }
+                  activeRequest?.controller.abort();
+                },
+                onStateObserved: (observed) => {
+                  observedOpenState = observed;
+                },
+              });
             } else {
               await takeCapture();
             }
@@ -3966,10 +4402,22 @@ export class PackCreatorWorkspaceService {
             assertNotStopped();
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
-            const followUp = input.selector
-              ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
-              : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
-                input.stateId ?? "default");
+            const missingReadOnlyOpenSignal = Boolean(
+              input.selector &&
+              !input.interaction &&
+              input.stateId &&
+              input.stateId !== "default" &&
+              (checkedReadOnlyOpenState ? !observedOpenState : true),
+            );
+            const followUp = missingReadOnlyOpenSignal
+              ? {
+                  nextStep: `The requested state "${input.stateId}" was not observably open on the page. ` +
+                    "Saved this capture unlinked with no state coverage credit; use the manual link action in Canvas or capture again while the state is open.",
+                }
+              : input.selector
+                ? this.recordCapturedState(workspace, evidence.receipt.evidenceId, input.stateId ?? "default", input.interaction)
+                : patternCaptureFollowUp(workspace.service.currentSnapshot(), evidence.receipt.evidenceId, profileId,
+                  input.stateId ?? "default");
             this.refreshActivePackChatBinding(window, {
               kind: "component",
               workspace,
@@ -4533,14 +4981,18 @@ export class PackCreatorWorkspaceService {
     const ownerKey = initialOwner
       ? initialOwner.kind === "pack-intake"
         ? `intake:${initialOwner.intakeId}`
-        : `workspace:${initialOwner.workspaceId}`
+        : initialOwner.kind === "pack-workspace"
+          ? `workspace:${initialOwner.workspaceId}`
+          : "library"
       : null;
     const assertOwner = () => {
       const current = this.options.browserOwners.getBrowserBinding(window);
       const currentKey = current
         ? current.kind === "pack-intake"
           ? `intake:${current.intakeId}`
-          : `workspace:${current.workspaceId}`
+          : current.kind === "pack-workspace"
+            ? `workspace:${current.workspaceId}`
+            : "library"
         : null;
       if (!ownerKey || currentKey !== ownerKey ||
           current?.ownerGeneration !== ownerGeneration) {
@@ -4888,21 +5340,7 @@ export class PackCreatorWorkspaceService {
    * `pack_download_icons`, has every tool it needs to finish, so main lets it finish.
    */
   private async scheduleIntakeScopeHandoff(window: ReferenceBrowserWindow): Promise<boolean> {
-    const active = this.activePackIntakeRequests.get(window);
-    const state = this.packIntakes.get(window);
-    if (!active || active.requestedDownload || active.downloadCalled || active.scopeHandoff || !state ||
-        !this.intakeScopeReadyForHandoff(state)) return false;
-    const inventory = await this.options.getDiscoveredInventory?.(
-      window, undefined, `intake:${state.intakeId}`);
-    if (inventory || active.requestedDownload || active.downloadCalled || active.scopeHandoff) return false;
-    active.scopeHandoff = true;
-    setImmediate(() => {
-      if (this.activePackIntakeRequests.get(window) === active && !active.autoPromotion &&
-          !active.requestedDownload && !active.downloadCalled && !active.controller.signal.aborted) {
-        active.controller.abort("scope-complete");
-      }
-    });
-    return true;
+    return false;
   }
 
   private intakeScopeReadyForHandoff(state: PackIntakeStateV1): boolean {
@@ -7302,6 +7740,7 @@ export class PackCreatorWorkspaceService {
           active.context,
           (update) => activity.emitUpdate(update),
           (delta) => activity.emitDelta(delta),
+          review.reviewId,
         )
         : await this.options.model.generatePackChatResponse!(
           review.prompt,
@@ -7311,6 +7750,7 @@ export class PackCreatorWorkspaceService {
           active.context,
           (update) => activity.emitUpdate(update),
           (delta) => activity.emitDelta(delta),
+          review.reviewId,
         );
       if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
       this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
@@ -7340,6 +7780,7 @@ export class PackCreatorWorkspaceService {
             active.context + responseValidationCorrection(error),
             (update) => activity.emitUpdate(update),
             (delta) => activity.emitDelta(delta),
+            review.reviewId,
           )
           : await this.options.model.generatePackChatResponse!(
             review.prompt + responseValidationCorrection(error),
@@ -7349,6 +7790,7 @@ export class PackCreatorWorkspaceService {
             active.context + responseValidationCorrection(error),
             (update) => activity.emitUpdate(update),
             (delta) => activity.emitDelta(delta),
+            review.reviewId,
           );
         if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
         this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
@@ -8601,6 +9043,35 @@ export class PackCreatorWorkspaceService {
   }
 
   /** Runs one workspace tool call after the earlier calls for the same window finish. */
+  private bindSandboxExecutionCallback(
+    window: ReferenceBrowserWindow,
+    capturedRequest: ActivePackChatRequest | undefined,
+    capturedToolCallId: string | undefined,
+  ): { onExecutionStarted?: (() => void) | undefined; close(): void } {
+    let callOpen = true;
+    const onExecutionStarted =
+      capturedRequest && capturedToolCallId && this.options.onToolExecutionContext
+        ? () => {
+            if (!callOpen ||
+                this.activePackChatRequests.get(window) !== capturedRequest ||
+                capturedRequest.controller.signal.aborted) {
+              return;
+            }
+            this.options.onToolExecutionContext?.(
+              capturedRequest.review.reviewId,
+              capturedToolCallId,
+              "sandbox",
+            );
+          }
+        : undefined;
+    return {
+      onExecutionStarted,
+      close: () => {
+        callOpen = false;
+      },
+    };
+  }
+
   private runWorkspaceToolInOrder<T>(window: ReferenceBrowserWindow, operation: () => Promise<T>): Promise<T> {
     const previous = this.workspaceToolQueues.get(window) ?? Promise.resolve();
     const result = previous.then(operation, operation);

@@ -26,14 +26,26 @@ export interface PackIntakeBrowserOwnerBinding {
   readonly ownerGeneration: number;
 }
 
+export interface PackLibraryBrowserOwnerBinding {
+  readonly kind: "pack-library";
+  readonly window: ReferenceBrowserWindow;
+  readonly packScopeKey: "library";
+  readonly revision: number;
+  readonly ownerRequestId: string;
+  readonly ownerGeneration: number;
+}
+
 export type PackBrowserOwnerBinding =
   | PackWorkspaceBrowserOwnerBinding
-  | PackIntakeBrowserOwnerBinding;
+  | PackIntakeBrowserOwnerBinding
+  | PackLibraryBrowserOwnerBinding;
 
 export function packScopeKeyForOwner(
   owner: Pick<PackWorkspaceBrowserOwnerBinding, "kind" | "workspaceId">
-    | Pick<PackIntakeBrowserOwnerBinding, "kind" | "intakeId">,
+    | Pick<PackIntakeBrowserOwnerBinding, "kind" | "intakeId">
+    | Pick<PackLibraryBrowserOwnerBinding, "kind">,
 ): string {
+  if (owner.kind === "pack-library") return "library";
   return owner.kind === "pack-intake"
     ? `intake:${owner.intakeId}`
     : `pack:${owner.workspaceId}`;
@@ -108,12 +120,43 @@ export class PackCreatorBrowserOwnerRegistry {
         ownerGeneration: previous.ownerGeneration
       });
     }
+
     return this.publishBinding(window, {
       kind: "pack-intake",
       intakeId,
       packScopeKey: `intake:${intakeId}`,
       revision,
     });
+  }
+
+  bindLibrary(window: ReferenceBrowserWindow): PackLibraryBrowserOwnerBinding {
+    const previous = this.owners.get(window);
+    if (previous?.kind === "pack-library") return previous;
+    if (window.isDestroyed() || window.webContents.isDestroyed()) {
+      throw new Error("A closed window cannot own the Pack library.");
+    }
+    return this.publishBinding(window, {
+      kind: "pack-library",
+      packScopeKey: "library",
+      revision: 0,
+    });
+  }
+
+  admitLibraryToIntake(
+    window: ReferenceBrowserWindow,
+    intakeId: string,
+  ): PackIntakeBrowserOwnerBinding {
+    const previous = this.owners.get(window);
+    if (previous?.kind === "pack-library") {
+      this.assertIdentity(window, intakeId, 0, "intake");
+      return this.publishBinding(window, {
+        kind: "pack-intake",
+        intakeId,
+        packScopeKey: `intake:${intakeId}`,
+        revision: 0,
+      }, previous);
+    }
+    return this.bindIntake(window, intakeId, 0);
   }
 
   adoptIntake(
@@ -168,6 +211,7 @@ export class PackCreatorBrowserOwnerRegistry {
   private publishBinding<T extends
     | Omit<PackWorkspaceBrowserOwnerBinding, "window" | "ownerRequestId" | "ownerGeneration">
     | Omit<PackIntakeBrowserOwnerBinding, "window" | "ownerRequestId" | "ownerGeneration">
+    | Omit<PackLibraryBrowserOwnerBinding, "window" | "ownerRequestId" | "ownerGeneration">
   >(
     window: ReferenceBrowserWindow,
     value: T,
@@ -184,10 +228,14 @@ export class PackCreatorBrowserOwnerRegistry {
       ownerRequestId: retained?.ownerRequestId ?? randomUUID(),
       ownerGeneration: generation
     }    ) as unknown as T & Pick<PackBrowserOwnerBinding, "window" | "ownerRequestId" | "ownerGeneration">;
-    if (previous) this.windows.delete(ownerKey(kindOf(previous), bindingId(previous)));
+    if (previous && previous.kind !== "pack-library") {
+      this.windows.delete(ownerKey(kindOf(previous), bindingId(previous)));
+    }
     this.generations.set(window, generation);
     this.owners.set(window, binding as PackBrowserOwnerBinding);
-    this.windows.set(ownerKey(value.kind === "pack-intake" ? "intake" : "workspace", bindingId(binding as PackBrowserOwnerBinding)), window);
+    if (value.kind !== "pack-library") {
+      this.windows.set(ownerKey(value.kind === "pack-intake" ? "intake" : "workspace", bindingId(binding as PackBrowserOwnerBinding)), window);
+    }
     if (!previous) this.watchLifecycle(window);
     this.publish(window);
     return binding;
@@ -197,8 +245,10 @@ export class PackCreatorBrowserOwnerRegistry {
     const previous = this.owners.get(window);
     if (!previous) return;
     this.owners.delete(window);
-    const key = ownerKey(kindOf(previous), bindingId(previous));
-    if (this.windows.get(key) === window) this.windows.delete(key);
+    if (previous.kind !== "pack-library") {
+      const key = ownerKey(kindOf(previous), bindingId(previous));
+      if (this.windows.get(key) === window) this.windows.delete(key);
+    }
     this.lifecycleCleanup.get(window)?.();
     this.lifecycleCleanup.delete(window);
     this.publish(window);
@@ -238,7 +288,8 @@ export class PackCreatorBrowserOwnerRegistry {
 
   assertCurrent(binding: PackBrowserOwnerBinding): void {
     if (this.getBrowserBinding(binding.window) !== binding ||
-        this.windows.get(ownerKey(kindOf(binding), bindingId(binding))) !== binding.window) {
+        (binding.kind !== "pack-library" &&
+          this.windows.get(ownerKey(kindOf(binding), bindingId(binding))) !== binding.window)) {
       throw new Error("The Pack workspace owner changed.");
     }
     if (binding.kind === "pack-workspace" && binding.canonicalWorkspaceDirectory &&
@@ -302,11 +353,13 @@ function sameDirectory(
 }
 
 function kindOf(binding: PackBrowserOwnerBinding): "workspace" | "intake" {
+  if (binding.kind === "pack-library") throw new Error("The Pack library has no workspace key.");
   return binding.kind === "pack-intake" ? "intake" : "workspace";
 }
 
 function bindingId(binding: PackBrowserOwnerBinding | undefined): string {
   if (!binding) return "";
+  if (binding.kind === "pack-library") return "library";
   return binding.kind === "pack-intake" ? binding.intakeId : binding.workspaceId;
 }
 

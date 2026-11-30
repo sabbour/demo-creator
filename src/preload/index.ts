@@ -164,6 +164,11 @@ const api: DesktopApi = {
   addPackIntakeReference: (request) => ipcRenderer.invoke(packChannels.intakeAddReference, request),
   cancelPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeCancel, intakeId),
   createPackWorkspaceFromIntake: (request) => ipcRenderer.invoke(packChannels.intakeCreate, request),
+  getPackLibraryChat: () => ipcRenderer.invoke(packChannels.libraryChatCurrent),
+  savePackLibraryChatDraft: (draft) => ipcRenderer.invoke(packChannels.libraryChatSaveDraft, draft),
+  preparePackLibraryChat: (request) => ipcRenderer.invoke(packChannels.libraryChatPrepare, request),
+  sendPackLibraryChat: (request) => ipcRenderer.invoke(packChannels.libraryChatSend, request),
+  stopPackLibraryChat: (request) => ipcRenderer.invoke(packChannels.libraryChatStop, request),
   onPackIntakeChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, state: PackIntakeStateV1) => listener(state);
     ipcRenderer.on(packChannels.intakeChanged, handler);

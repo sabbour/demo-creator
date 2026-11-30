@@ -6013,3 +6013,207 @@ test("browser_component_breakpoints restores CDP null viewport through host view
   );
   await control.stop();
 });
+
+test("applyCaptureProfile asks the renderer to show the Browser pane so the profile viewport can be laid out", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: "<main>Portal</main>",
+  }));
+  await page.goto("https://example.test/");
+
+  const owner = { kind: "pack" as const, id: "ws-capture-profile", generation: 1 };
+  const layouts: Promise<void>[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    // Like the renderer: a hidden Browser pane does not size the native view.
+    onStateChanged: (state) => {
+      if (state.action?.requiresVisibleBrowser && state.viewport) {
+        layouts.push(page.setViewportSize({ width: state.viewport.width, height: state.viewport.height }));
+      }
+    },
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+
+  const restore = await control.applyCaptureProfile({ profileId: "desktop-100", width: 1280, height: 800, uiScale: 100 });
+  assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
+    { width: 1280, height: 800 });
+  await restore();
+  await Promise.all(layouts);
+  assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
+    { width: 1440, height: 900 });
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("applyCaptureProfile shows the Browser pane when the stored viewport already matches the profile", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  // The hidden pane has not laid out the page, so its real size differs from the stored preset.
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: "<main>Portal</main>",
+  }));
+  await page.goto("https://example.test/");
+
+  const owner = { kind: "pack" as const, id: "ws-capture-profile-same", generation: 1 };
+  const layouts: Promise<void>[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: (state) => {
+      if (state.action?.requiresVisibleBrowser && state.viewport) {
+        layouts.push(page.setViewportSize({ width: state.viewport.width, height: state.viewport.height }));
+      }
+    },
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+
+  const restore = await control.applyCaptureProfile({ profileId: "desktop-1440", width: 1440, height: 900, uiScale: 100 });
+  assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
+    { width: 1440, height: 900 });
+  await restore();
+  await Promise.all(layouts);
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("CAP-28 BrowserOriginApprovalManager and BrowserAgentControl enforce one-action approval, Allow all, Plan guard, and manual handoff", async () => {
+  const manager = new BrowserOriginApprovalManager();
+  const sent: Array<{ channel: string; payload: unknown }> = [];
+  const fakeWindow = {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => { sent.push({ channel, payload }); },
+    },
+    once: () => fakeWindow,
+    removeListener: () => fakeWindow,
+  } as unknown as import("electron").BrowserWindow;
+
+  // Timeout cancels pending component-action approval and notifies renderer.
+  const timedOut = await manager.requestComponentActionApproval(
+    fakeWindow,
+    "https://example.test",
+    { site: "https://example.test", controlLabel: "Menu", action: "open", inputKind: "click", reason: "Needs approval" },
+    undefined,
+    "pack",
+    "pack:w1",
+    20,
+  );
+  assert.deepEqual(timedOut, { decision: "cancelled", reason: "timeout" });
+  assert.equal(sent.some((m) => m.channel === "browser-agent:origin-approval-cancelled"), true);
+
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html><div id="wrap"><button id="opener" type="button">Menu</button><div id="panel" role="menu" style="display:none">Items</div></div>
+        <script>
+          window.__clicks = 0;
+          document.getElementById("opener").addEventListener("click", () => {
+            window.__clicks++;
+            document.getElementById("panel").style.display = "block";
+          });
+        </script>`,
+    }));
+    await page.goto("https://example.test/");
+
+    let allowAll = false;
+    let actionPrompts = 0;
+    let nextChoice: "approve-once" | "open-myself" | "skip" = "approve-once";
+    const browserId = randomUUID();
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getTargetUrl: () => page.url(),
+      getOwnerToken: () => ({ kind: "pack", id: "w1", generation: 1 }),
+      isPackBrowserAllSitesEnabled: () => allowAll,
+      onStateChanged: () => {},
+      requestOriginApproval: async () => true,
+      requestComponentActionApproval: async () => {
+        actionPrompts++;
+        return { decision: nextChoice };
+      },
+      connect: async () => makeBrowser([page]).browser,
+    });
+    await control.approvePackOrigin("https://example.test");
+    await control.share(browserId, true);
+
+    // Plan mode stays read-only regardless of Allow all.
+    allowAll = true;
+    await assert.rejects(
+      control.withComponentState("#wrap", "open", async () => "ok", { actionSelector: "#opener", mode: "plan" }),
+      /Plan mode is read-only/u,
+    );
+
+    // Allow all auto-resolves eligible uncertainty without prompting.
+    await control.withComponentState("#wrap", "open", async () => "ok", { actionSelector: "#opener", mode: "autopilot" });
+    assert.equal(actionPrompts, 0);
+    assert.equal(await page.evaluate(() => (window as unknown as { __clicks: number }).__clicks), 1);
+
+    // Reset panel and turn Allow all off: Open it myself stops sharing before manual input.
+    await page.evaluate(() => {
+      document.getElementById("panel")!.style.display = "none";
+      (window as unknown as { __clicks: number }).__clicks = 0;
+    });
+    allowAll = false;
+    nextChoice = "open-myself";
+    let manualCallbackRan = false;
+    await assert.rejects(
+      control.withComponentState("#wrap", "open", async () => "ok", {
+        actionSelector: "#opener",
+        mode: "autopilot",
+        onManualOpenRequested: () => { manualCallbackRan = true; },
+      }),
+      /Manual capture requested/u,
+    );
+    assert.equal(manualCallbackRan, true);
+    assert.equal(control.state().sharing, false);
+    assert.equal(await page.evaluate(() => (window as unknown as { __clicks: number }).__clicks), 0);
+
+    // Standalone browser_component_state tool forwards invocation.signal and pins its tab through pending prompt.
+    await control.share(browserId, true);
+    const tools = control.packTools();
+    const stateTool = tools.find((item) => item.name === "browser_component_state");
+    assert.ok(stateTool?.handler);
+    let resolvePendingPrompt!: (res: { decision: "approve-once" | "open-myself" | "skip" | "cancelled"; reason?: string }) => void;
+    let markPromptEntered!: () => void;
+    const promptEntered = new Promise<void>((resolve) => { markPromptEntered = resolve; });
+    const origRequest = control["options"].requestComponentActionApproval;
+    control["options"].requestComponentActionApproval = ({ signal }) => new Promise((resolve) => {
+      resolvePendingPrompt = resolve as never;
+      if (signal?.aborted) {
+        resolve({ decision: "cancelled", reason: "request-ended" });
+        return;
+      }
+      signal?.addEventListener("abort", () => resolve({ decision: "cancelled", reason: "request-ended" }), { once: true });
+      markPromptEntered();
+    });
+    const abortController = new AbortController();
+    const pendingTool = stateTool.handler(
+      { selector: "#wrap", actionSelector: "#opener", state: "open" },
+      { sessionId: "s", toolCallId: "t1", toolName: "browser_component_state", arguments: {}, signal: abortController.signal },
+    );
+    await promptEntered;
+    abortController.abort();
+    const abortedResult = await pendingTool as { resultType?: string; textResultForLlm?: string };
+    if (origRequest) control["options"].requestComponentActionApproval = origRequest;
+    void resolvePendingPrompt;
+    assert.equal(abortedResult.resultType, "failure");
+    assert.match(abortedResult.textResultForLlm ?? "", /stopped|ended|cancelled/iu);
+    assert.equal(await page.evaluate(() => (window as unknown as { __clicks: number }).__clicks), 0);
+    await control.stop();
+  } finally {
+    await browser.close();
+  }
+});

@@ -388,6 +388,12 @@ function harness() {
       close: async (_owner: typeof owner | null) => true
     },
     getPackWorkspace: async () => snapshot,
+    getPackLibraryChat: async () => ({
+      schemaVersion: 1,
+      revision: 0,
+      draft: "",
+      messages: [],
+    }),
     closePackIconCollection: async (binding: unknown) => {
       closedIconBindings.push(binding);
       return true;
@@ -396,6 +402,7 @@ function harness() {
       packOwner: async (): Promise<
         | { kind: "pack-workspace"; workspaceId: string; revision: number; ownerGeneration: number }
         | { kind: "pack-intake"; intakeId: string; revision: number; ownerGeneration: number }
+        | { kind: "pack-library"; revision: 0; ownerGeneration: number }
       > => ({ ...owner, kind: "pack-workspace" }),
       openOwned: async (request: unknown) => {
         ownedRequests.push(request);
@@ -420,6 +427,7 @@ function harness() {
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packIntakeRequestActive: false,
+    packLibraryChatState: null as unknown,
     rendererErrorText,
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
@@ -588,6 +596,45 @@ test("New Pack intake opens the browser with sharing off by default", async () =
     intakeId: intake.intakeId,
     revision: intake.revision,
     ownerGeneration: 11,
+  });
+
+  test("library browser opens without creating a Pack intake", async () => {
+    const h = harness();
+    h.context.packIntakeState = null;
+    h.context.packChatWorkspaceSnapshot = null;
+    h.context.packLibraryChatState = { schemaVersion: 1, revision: 0, draft: "", messages: [] };
+    h.api.referenceBrowser.packOwner = async () => ({
+      kind: "pack-library",
+      revision: 0,
+      ownerGeneration: 11,
+    });
+    h.api.referenceBrowser.openOwned = async (request: unknown) => {
+      h.ownedRequests.push(request);
+      return { ...h.state, ownerGeneration: 11 };
+    };
+    h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const declaration = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true)
+      .statements.find((item) =>
+        ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+    assert.ok(declaration);
+    const code = ts.transpileModule(declaration.getText(), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    h.context.window.demoCreator.getPackLibraryChat = async () =>
+      h.context.packLibraryChatState as Awaited<
+        ReturnType<typeof h.context.window.demoCreator.getPackLibraryChat>
+      >;
+    const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+
+    await open();
+
+    assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
+      kind: "pack-library",
+      expectedRevision: 0,
+      expectedOwnerGeneration: 11,
+    }]);
+    assert.equal(h.context.packIntakeState, null);
   });
   h.api.referenceBrowser.openOwned = async (request: unknown) => {
     h.ownedRequests.push(request);
@@ -940,7 +987,7 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
   );
 });
 
-test("sending from Packs Chat starts one intake before the first real Send", async () => {
+test("sending from Packs Chat uses library conversation before admission", async () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = parsed.statements.find((item) =>
@@ -949,8 +996,7 @@ test("sending from Packs Chat starts one intake before the first real Send", asy
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
-  let starts = 0;
-  let sends = 0;
+  let librarySends = 0;
   const context = {
     localVoiceController: null,
     packScreen: true,
@@ -958,14 +1004,12 @@ test("sending from Packs Chat starts one intake before the first real Send", asy
     packChatWorkspaceSnapshot: null,
     packIntakeRequestActive: false,
     packChatRequestActive: false,
+    packLibraryChatRequestActive: false,
     chatMessageInput: { value: "Create an icon Pack from the shared tab." },
-    ensurePackIntake: async () => {
-      starts += 1;
-      context.packIntakeState = { intakeId: "intake-first-send" };
-      return context.packIntakeState;
-    },
-    preparePackIntakeMessage: async () => { sends += 1; },
+    ensurePackIntake: async () => { throw new Error("library Send created an intake"); },
+    preparePackIntakeMessage: async () => { throw new Error("library Send used intake"); },
     preparePackChatMessage: async () => { throw new Error("The unbound request used workspace Chat."); },
+    preparePackLibraryChatMessage: async () => { librarySends += 1; },
     stopPackIntakeRequest: async () => {},
     stopPackChatRequest: async () => {},
     isClearChatCommand: () => false,
@@ -975,9 +1019,8 @@ test("sending from Packs Chat starts one intake before the first real Send", asy
 
   await send();
 
-  assert.equal(starts, 1);
-  assert.equal(sends, 1);
-  assert.equal(context.packIntakeState?.intakeId, "intake-first-send");
+  assert.equal(librarySends, 1);
+  assert.equal(context.packIntakeState, null);
 });
 
 test("Pack browser sharing controls are enabled for a ready owned page", async () => {

@@ -150,6 +150,16 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.cancelPackIntake(window, args[0]));
   handle(packCreatorIpcChannels.intakeCreate, 1, (window, args) =>
     options.workspaces.createPackWorkspaceFromIntake(window, args[0]));
+  handle(packCreatorIpcChannels.libraryChatCurrent, 0, (window) =>
+    options.workspaces.currentPackLibraryChat(window) ?? options.workspaces.bindPackLibrary(window));
+  handle(packCreatorIpcChannels.libraryChatSaveDraft, 1, (window, args) =>
+    options.workspaces.savePackLibraryChatDraft(window, args[0]));
+  handle(packCreatorIpcChannels.libraryChatPrepare, 1, (window, args) =>
+    options.workspaces.preparePackLibraryChat(window, args[0]));
+  handle(packCreatorIpcChannels.libraryChatSend, 1, (window, args) =>
+    options.workspaces.sendPackLibraryChat(window, args[0]));
+  handle(packCreatorIpcChannels.libraryChatStop, 1, (window, args) =>
+    options.workspaces.stopPackLibraryChat(window, args[0]));
 
   if (options.iconCollections) {
     handle(iconChannels.create, 1, (window, args) =>

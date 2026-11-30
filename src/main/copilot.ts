@@ -11,6 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, rm, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import type { ChatToolExecutionContext } from "../shared/chat-stream.js";
 import {
   normalizeGeneratedChatBatchResult,
   validateChatBatchPrompt,
@@ -57,6 +58,7 @@ import {
   type PackChatActivityUpdate,
 } from "../shared/pack-chat-activity.js";
 import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import { packLibraryChatDecisionSchemaV1 } from "../shared/pack-library-chat.js";
 import { agentStopMessage, type AgentStopCause } from "../shared/agent-stop-reasons.js";
 import { ToolLoopStopError } from "./agent-tool-loop-guard.js";
 import {
@@ -410,6 +412,10 @@ export class CopilotService {
   private activeRequestUsesBrowserTools = false;
   private activeRequestController: AbortController | undefined;
   private activePackActivity?: (update: PackChatActivityUpdate) => void;
+  private activePackToolContext?: {
+    requestId: string | undefined;
+    reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
+  };
   private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
   private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
 
@@ -625,6 +631,17 @@ export class CopilotService {
       return;
     }
     this.activePackActivity?.({ type: "tool-progress", toolCallId: safeToolCallId, completed, total });
+  }
+
+  reportPackToolExecutionContext(
+    requestId: string,
+    toolCallId: string,
+    executionContext: ChatToolExecutionContext,
+  ): void {
+    const safeToolCallId = sanitizePackChatToolCallId(toolCallId);
+    const active = this.activePackToolContext;
+    if (!safeToolCallId || !active || active.requestId !== requestId) return;
+    active.reportExecutionContext(safeToolCallId, executionContext);
   }
 
   canvasTools(): Tool[] {
@@ -1847,6 +1864,7 @@ export class CopilotService {
     context?: string,
     onActivity?: (update: PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    activityRequestId?: string,
   ): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review a Pack Chat message before sending.");
@@ -1870,7 +1888,10 @@ export class CopilotService {
       undefined,
       true,
       onActivity,
-      "pack-components-chat"
+      "pack-components-chat",
+      undefined,
+      false,
+      activityRequestId
     );
   }
 
@@ -1885,6 +1906,7 @@ export class CopilotService {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review a Pack Chat message before sending.");
     }
+
     return this.generateWithSchema(
       context ?? prompt,
       modelId,
@@ -1907,6 +1929,31 @@ export class CopilotService {
     );
   }
 
+  async generatePackLibraryChatResponse(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+    context?: string,
+  ): Promise<unknown> {
+    if (typeof prompt !== "string" || !prompt.trim()) {
+      throw new Error("Review a Pack Chat message before sending.");
+    }
+    return this.generateWithSchema(
+      context ?? prompt,
+      modelId,
+      "Classify the current message semantically as answer, clarify, or request-creation. Do not infer creation from keywords.",
+      packLibraryChatDecisionSchemaV1,
+      (value) => packLibraryChatDecisionSchemaV1.parse(value),
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      false,
+      signal,
+    );
+  }
+
   async generateIconPackChatResponse(
     prompt: string,
     modelId: string,
@@ -1914,6 +1961,7 @@ export class CopilotService {
     context?: string,
     onActivity?: (update: PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    activityRequestId?: string,
   ): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review an icon Pack Chat message before sending.");
@@ -1936,7 +1984,10 @@ export class CopilotService {
       undefined,
       true,
       onActivity,
-      "pack-icons-chat"
+      "pack-icons-chat",
+      undefined,
+      false,
+      activityRequestId
     );
   }
 
@@ -2006,7 +2057,8 @@ export class CopilotService {
     onPackActivity?: (update: PackChatActivityUpdate) => void,
     taskName?: AgentTaskName,
     expectedDisclosure?: string,
-    readOnly = false
+    readOnly = false,
+    activityRequestId?: string
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -2061,6 +2113,10 @@ export class CopilotService {
     let unsubscribeToolCalls: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
+    let requestPackToolContext: {
+      requestId: string | undefined;
+      reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
+    } | undefined;
     let acceptingDeltas = true;
     const logging = { pending: false };
     let canvasRegistration: EditionCanvasRegistration | undefined;
@@ -2127,6 +2183,9 @@ export class CopilotService {
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
       const emittedSkills = new Set<string>();
       const pendingSkillUpdates: PackChatActivityUpdate[] = [];
+      const openCalls = new Map<string, { label: string; executionContext?: ChatToolExecutionContext }>();
+      const confirmedContexts = new Map<string, ChatToolExecutionContext>();
+      const finishedCalls = new Set<string>();
       let activitySubscribed = false;
       let selectedAgentFromEvent: string | null | undefined;
       let agentMismatchError: Error | undefined;
@@ -2146,11 +2205,48 @@ export class CopilotService {
           onPackActivity?.(safeUpdate);
           return;
         }
+        if (update.type === "tool-start") {
+          const executionContext = update.executionContext ?? confirmedContexts.get(update.toolCallId);
+          openCalls.set(update.toolCallId, {
+            label: update.label,
+            ...(executionContext ? { executionContext } : {}),
+          });
+          onPackActivity?.(executionContext ? { ...update, executionContext } : update);
+          return;
+        }
+        if (update.type === "tool-complete") {
+          const open = openCalls.get(update.toolCallId);
+          openCalls.delete(update.toolCallId);
+          finishedCalls.add(update.toolCallId);
+          const executionContext = update.executionContext ?? open?.executionContext;
+          onPackActivity?.(executionContext ? { ...update, executionContext } : update);
+          return;
+        }
         onPackActivity?.(update);
       };
       if (packChatTask) {
         requestPackActivity = emitActivityUpdate;
         this.activePackActivity = emitActivityUpdate;
+        requestPackToolContext = {
+          requestId: activityRequestId,
+          reportExecutionContext: (toolCallId, executionContext) => {
+            if (!acceptingDeltas || this.abortRequested || finishedCalls.has(toolCallId)) return;
+            const open = openCalls.get(toolCallId);
+            if (open) {
+              if (open.executionContext === executionContext) return;
+              open.executionContext = executionContext;
+              onPackActivity?.({
+                type: "tool-start",
+                toolCallId,
+                label: open.label,
+                executionContext,
+              });
+              return;
+            }
+            confirmedContexts.set(toolCallId, executionContext);
+          },
+        };
+        this.activePackToolContext = requestPackToolContext;
       }
       const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime)
         ? (event) => {
@@ -2327,6 +2423,10 @@ export class CopilotService {
       if (requestPackActivity &&
           this.activePackActivity === requestPackActivity) {
         delete this.activePackActivity;
+      }
+      if (requestPackToolContext &&
+          this.activePackToolContext === requestPackToolContext) {
+        delete this.activePackToolContext;
       }
       if (this.activeRequestController === requestController) {
         this.activeRequestController = undefined;

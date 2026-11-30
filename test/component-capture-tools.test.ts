@@ -6,6 +6,7 @@ import {
   captureComponentFonts,
   captureComponentSnapshot,
   captureComponentState,
+  observeComponentOpenState,
   captureComponentStyles,
   compareComponentPngs,
   comparePatternStructure,
@@ -476,6 +477,31 @@ test("captureComponentState rejects form-associated, link, and destructive contr
   }
 });
 
+test("captureComponentState names the open-state refusal reasons and asks for a capture without an interaction", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<div data-testid="search-container"><input aria-label="Search resources"></div>`);
+    await page.evaluate(() => {
+      (window as unknown as { __clicks: number }).__clicks = 0;
+      document.addEventListener("click", () => { (window as unknown as { __clicks: number }).__clicks += 1; }, true);
+    });
+    await assert.rejects(
+      captureComponentState(page, "[data-testid='search-container']", "open"),
+      (error: Error) => {
+        assert.match(error.message, /cannot establish that this open action is safe/u);
+        assert.match(error.message, /contains a form field/u);
+        assert.match(error.message, /it is not a button/u);
+        assert.match(error.message, /capture it again without an interaction/u);
+        return true;
+      },
+    );
+    assert.equal(await page.evaluate(() => (window as unknown as { __clicks: number }).__clicks), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("captureComponentBreakpoints clears CDP override when viewportSize is null and reports restored truthfully", async () => {
   const browser = await chromium.launch({ headless: true, args: ["--window-size=1440,900"] });
   try {
@@ -700,4 +726,274 @@ test("pattern structural comparison names missing, misplaced, and misordered ite
   assert.ok(lines.some((line) => /region grid \(content\) at 0,84 1280x600 => region region-2 \(content\) at 0,140 1280x600 \(misplaced\)/u.test(line)), lines.join("\n"));
   assert.ok(lines.some((line) => /command-bar in region toolbar .* => missing: .*data-component-id="command-bar"/u.test(line)), lines.join("\n"));
   assert.ok(!lines.some((line) => line.includes("top-bar in region header")), "a generated placement ID matches by component");
+});
+
+test("CAP-28 inspects separate opener without tainting by unrelated crop descendants, supports Playwright selectors, and blocks hidden/multiple/unbounded targets", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+    await page.setContent(`<!doctype html>
+      <section id="stage">
+        <div data-testid="global-search-container">
+          <span>Search bar region</span>
+          <input aria-label="Search resources" placeholder="Search">
+          <a href="#delete-link">Delete item</a>
+          <button id="search-opener" type="button" aria-label="Open search suggestions" aria-expanded="false">Search</button>
+          <div id="search-popup" role="listbox" style="display:none">Results</div>
+        </div>
+        <button id="incomplete-opener" type="button">Filter menu</button>
+        <div id="incomplete-panel" role="menu" style="display:none">Filter options</div>
+        <div id="large-crop">
+          <button id="unrelated-generic" type="button">Do unrelated thing</button>
+          <div id="other-area"><div role="menu" style="display:none">Other menu</div></div>
+        </div>
+        <div id="open-with-form" data-open="true"><form><input type="text"></form><a href="#x">Link</a></div>
+        <div id="generic-wrap"><button id="generic-btn" type="button" data-state="closed">Generic action</button></div>
+        <form id="default-form"><button id="default-submit">Open in form</button><div role="menu" style="display:none">Item</div></form>
+        <button id="hidden-btn" type="button" aria-expanded="false" style="display:none">Hidden</button>
+        <button class="dup-btn" type="button" aria-expanded="false">Dup 1</button>
+        <button class="dup-btn" type="button" aria-expanded="false">Dup 2</button>
+      </section>
+      <script>
+        window.__clicks = [];
+        window.__focuses = [];
+        const opener = document.getElementById("search-opener");
+        opener.addEventListener("click", () => {
+          window.__clicks.push("search-opener");
+          const open = opener.getAttribute("aria-expanded") === "true";
+          opener.setAttribute("aria-expanded", String(!open));
+          document.getElementById("search-popup").style.display = open ? "none" : "block";
+        });
+        const inc = document.getElementById("incomplete-opener");
+        inc.addEventListener("focus", () => window.__focuses.push("incomplete-opener"));
+        inc.addEventListener("click", () => {
+          window.__clicks.push("incomplete-opener");
+          document.getElementById("incomplete-panel").style.display = "block";
+        });
+      </script>`);
+
+    // 1. Playwright text= / :has-text() selector works without document.querySelector SyntaxError,
+    // and unrelated <input> / <a> / Delete label in crop region do not taint separate opener.
+    const opened = JSON.parse(await captureComponentState(
+      page,
+      "[data-testid='global-search-container']:has-text('Search bar region')",
+      "open",
+      "#search-opener",
+    ));
+    assert.equal(opened.state, "open");
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), ["search-opener", "search-opener"]);
+
+    // 2. Hidden single match and multiple matches are rejected for both selector and actionSelector.
+    await assert.rejects(
+      captureComponentState(page, "#hidden-btn", "open"),
+      /hidden element/u,
+    );
+    await assert.rejects(
+      captureComponentState(page, "#stage", "open", "#hidden-btn"),
+      /hidden element/u,
+    );
+    await assert.rejects(
+      captureComponentState(page, ".dup-btn", "open"),
+      /match exactly one visible element/u,
+    );
+    await assert.rejects(
+      captureComponentState(page, "#stage", "open", ".dup-btn"),
+      /match exactly one visible element/u,
+    );
+
+    // 3. Generic button with data-state alone, unrelated button in large crop with sibling popup, and default-submit button cannot be approved even with Allow all or approve-once.
+    for (const [regionSel, blockedSelector] of [
+      ["#generic-wrap", "#generic-btn"],
+      ["#large-crop", "#unrelated-generic"],
+      ["#default-form", "#default-submit"],
+    ] as const) {
+      await assert.rejects(
+        captureComponentState(page, regionSel, "open", blockedSelector, {}, undefined, {
+          isAutoApproveEnabled: () => true,
+          requestActionApproval: async () => ({ decision: "approve-once" }),
+        }),
+        /cannot establish that this open action is safe/u,
+      );
+    }
+
+    // 3b. Already-open crop containing a form and link is read without input or prompt.
+    const alreadyOpenWithForm = JSON.parse(await captureComponentState(page, "#open-with-form", "open"));
+    assert.equal(alreadyOpenWithForm.source, "existing-open-state");
+    assert.equal(alreadyOpenWithForm.observedOpen, true);
+
+    // 4. Identified presentation control with incomplete semantics prompts, executes ONE click (no focus, no second toggle), and reports remainingState.
+    await page.evaluate(() => {
+      (window as unknown as { __clicks: string[] }).__clicks = [];
+      (window as unknown as { __focuses: string[] }).__focuses = [];
+    });
+    const prompts: Array<{ controlLabel: string; inputKind: string }> = [];
+    const approved = JSON.parse(await captureComponentState(
+      page,
+      "#stage",
+      "open",
+      "#incomplete-opener",
+      {},
+      undefined,
+      {
+        isAutoApproveEnabled: () => false,
+        requestActionApproval: async (req) => {
+          prompts.push({ controlLabel: req.controlLabel, inputKind: req.inputKind });
+          return { decision: "approve-once" };
+        },
+      },
+    ));
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0]!.controlLabel, "Filter menu");
+    assert.equal(prompts[0]!.inputKind, "click");
+    assert.equal(approved.restored, false);
+    assert.equal(approved.remainingState, "open");
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), ["incomplete-opener"]);
+
+    // 5. Read-only observeComponentOpenState checks visible panel with zero synthetic input.
+    await page.evaluate(() => {
+      (window as unknown as { __clicks: string[] }).__clicks = [];
+      (window as unknown as { __focuses: string[] }).__focuses = [];
+    });
+    const observed = await observeComponentOpenState(page, "#stage", "#incomplete-opener");
+    assert.equal(observed.observedOpen, true);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), []);
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __focuses: string[] }).__focuses), []);
+
+    // 6. Replacement with same selector during pending approval invalidates without clicking.
+    await page.evaluate(() => {
+      document.getElementById("incomplete-panel")!.style.display = "none";
+      (window as unknown as { __clicks: string[] }).__clicks = [];
+    });
+    await assert.rejects(
+      captureComponentState(page, "#stage", "open", "#incomplete-opener", {}, undefined, {
+        isAutoApproveEnabled: () => false,
+        requestActionApproval: async () => {
+          await page.evaluate(() => {
+            const old = document.getElementById("incomplete-opener")!;
+            const replacement = old.cloneNode(true) as HTMLElement;
+            old.replaceWith(replacement);
+          });
+          return { decision: "approve-once" };
+        },
+      }),
+      /replaced or reloaded/u,
+    );
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), []);
+
+    // 7. Stop between focus() and click() rejects with zero clicks.
+    const abortController = new AbortController();
+    await page.evaluate(() => {
+      const btn = document.getElementById("search-opener")!;
+      btn.setAttribute("aria-expanded", "false");
+      document.getElementById("search-popup")!.style.display = "none";
+      (window as unknown as { __clicks: string[] }).__clicks = [];
+      btn.addEventListener("focus", () => {
+        (window as unknown as { __abortOnFocus?: () => void }).__abortOnFocus?.();
+      }, { once: true });
+    });
+    await page.exposeFunction("__triggerAbortOnFocus", () => abortController.abort());
+    await page.evaluate(() => {
+      (window as unknown as { __abortOnFocus: () => void }).__abortOnFocus =
+        () => (window as unknown as { __triggerAbortOnFocus: () => void }).__triggerAbortOnFocus();
+    });
+    await assert.rejects(
+      captureComponentState(page, "[data-testid='global-search-container']", "open", "#search-opener", {}, undefined, {
+        signal: abortController.signal,
+      }),
+      /stopped/u,
+    );
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { __clicks: string[] }).__clicks), []);
+
+    // 8. Iframe clear open, uncertain open, and read-only observation run in owning frame document.
+    await page.route("https://frame.test/**", (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/frame") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: `<!doctype html><div id="f-wrap">
+            <button id="f-clear" type="button" aria-expanded="false">Frame clear</button>
+            <div id="f-clear-panel" role="menu" style="display:none">Clear items</div>
+            <button id="f-uncertain" type="button">Frame uncertain</button>
+            <div id="f-uncertain-panel" role="menu" style="display:none">Uncertain items</div>
+          </div>
+          <script>
+            document.getElementById("f-clear").addEventListener("click", () => {
+              const btn = document.getElementById("f-clear");
+              const open = btn.getAttribute("aria-expanded") === "true";
+              btn.setAttribute("aria-expanded", String(!open));
+              document.getElementById("f-clear-panel").style.display = open ? "none" : "block";
+            });
+            document.getElementById("f-uncertain").addEventListener("click", () => {
+              document.getElementById("f-uncertain-panel").style.display = "block";
+            });
+          </script>`,
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: `<!doctype html><iframe id="f" style="width:600px;height:400px" src="https://frame.test/frame"></iframe>`,
+      });
+    });
+    await page.goto("https://frame.test/");
+    await page.locator("#f").waitFor({ state: "visible" });
+    const frameClear = JSON.parse(await captureComponentState(page, "#f-wrap", "open", "#f-clear", { frame: "1" }));
+    assert.equal(frameClear.frame.id, "1");
+    const frameUncertain = JSON.parse(await captureComponentState(
+      page,
+      "#f-wrap",
+      "open",
+      "#f-uncertain",
+      { frame: "1" },
+      undefined,
+      {
+        isAutoApproveEnabled: () => false,
+        requestActionApproval: async () => ({ decision: "approve-once" }),
+      },
+    ));
+    assert.equal(frameUncertain.restored, false);
+    const frameObserved = await observeComponentOpenState(page, "#f-wrap", "#f-uncertain", { frame: "1" });
+    assert.equal(frameObserved.observedOpen, true);
+
+    // 9. Regression A: fake no-op opener inside region with unrelated open menu must NOT falsely succeed or run whileApplied.
+    await page.setContent(`<!doctype html><section id="region"><button id="opener" type="button" aria-expanded="false">Menu</button><div><div role="menu">Unrelated open menu</div></div></section>`);
+    let evidenceCalled = false;
+    await assert.rejects(
+      captureComponentState(page, "#region", "open", "#opener", {}, async () => { evidenceCalled = true; }),
+      /requested open state was not observed/u,
+    );
+    assert.equal(evidenceCalled, false);
+
+    // 10. Regression B: selector === opener with adjacent sibling panel observes open state and runs whileApplied once with one click.
+    await page.setContent(`<!doctype html><button id="opener" type="button" onclick="window.__bClicks=(window.__bClicks||0)+1;document.getElementById('panel').style.display='block'">Filter menu</button><div id="panel" role="menu" style="display:none">Options</div>`);
+    let bEvidenceCalls = 0;
+    const bResult = JSON.parse(await captureComponentState(
+      page,
+      "#opener",
+      "open",
+      undefined,
+      {},
+      async () => { bEvidenceCalls++; },
+      { requestActionApproval: async () => ({ decision: "approve-once" }) },
+    ));
+    assert.equal(bResult.restored, false);
+    assert.equal(bEvidenceCalls, 1);
+    assert.equal(await page.evaluate(() => (window as unknown as { __bClicks: number }).__bClicks), 1);
+
+    // 11. Regression C: focus-opened adjacent panel is detected by evaluateOpenStateHandles with zero clicks and evidence called once.
+    await page.setContent(`<!doctype html><button id="opener" type="button" aria-haspopup="menu" onfocus="document.getElementById('panel').style.display='block'" onclick="window.__cClicks=(window.__cClicks||0)+1;document.getElementById('panel').style.display='none'">Filter menu</button><div id="panel" role="menu" style="display:none">Options</div>`);
+    let cEvidenceCalls = 0;
+    let cObservedWhileOpen = false;
+    const cResult = JSON.parse(await captureComponentState(page, "#opener", "open", undefined, {}, async () => {
+      cEvidenceCalls++;
+      cObservedWhileOpen = await page.locator("#panel").isVisible();
+    }));
+    assert.equal(cResult.source, "keyboard-focus");
+    assert.equal(cEvidenceCalls, 1);
+    assert.equal(cObservedWhileOpen, true);
+    assert.equal(await page.evaluate(() => (window as unknown as { __cClicks?: number }).__cClicks ?? 0), 0);
+  } finally {
+    await browser.close();
+  }
 });

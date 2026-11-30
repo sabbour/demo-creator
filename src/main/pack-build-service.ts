@@ -377,6 +377,7 @@ export class PackBuildService {
     draftPackage: PackDraftPackageV1,
     signal: AbortSignal,
     _onToolStatus?: PackBuildToolStatusListenerV1,
+    _onExecutionStarted?: () => void,
   ): Promise<PackBuildOutcomeV1> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     const candidate = snapshot.candidate;

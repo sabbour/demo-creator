@@ -863,6 +863,30 @@ export class PackLibraryStore {
       left.version.localeCompare(right.version));
   }
 
+  async listMetadata(): Promise<Array<{
+    packId: string;
+    version: string;
+    name: string;
+    kind: "components" | "icons";
+    acceptedAt: string;
+  }>> {
+    const records = await this.listRecords();
+    const metadata = [];
+    for (const record of records) {
+      const manifest = await this.readLibraryManifest(record);
+      metadata.push({
+        packId: record.packId,
+        version: record.version,
+        name: manifest.identity.name,
+        kind: manifest.schemaVersion === 2 && manifest.kind === "icon-collection"
+          ? "icons" as const
+          : "components" as const,
+        acceptedAt: record.acceptance.acceptedAt,
+      });
+    }
+    return metadata;
+  }
+
   async delete(packId: string): Promise<number> {
     const records = (await this.listRecords()).filter((record) => record.packId === packId);
     if (!records.length) return 0;

@@ -75,6 +75,7 @@ interface ActiveIconTask {
   controller: AbortController;
   completion: Promise<void>;
   onToolStatus?: PackChatToolWorkerStatusListenerV1;
+  onExecutionStarted?: () => void;
 }
 
 function skippedUnsafeSvgReport(
@@ -1440,6 +1441,7 @@ export class PackIconCollectionWorkspaceService {
     bindingValue: unknown,
     signal?: AbortSignal,
     onToolStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
     this.requireWorkspace(window, binding);
@@ -1449,6 +1451,7 @@ export class PackIconCollectionWorkspaceService {
       throw new Error("The icon Pack task changed before it could build.");
     }
     if (onToolStatus) active.onToolStatus = onToolStatus;
+    if (onExecutionStarted) active.onExecutionStarted = onExecutionStarted;
     const cancel = () => active.controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) active.controller.abort();
@@ -1670,6 +1673,7 @@ export class PackIconCollectionWorkspaceService {
             workspace.assets,
             active.controller.signal,
             active.onToolStatus,
+            active.onExecutionStarted,
           )
         : buildPackIconCollectionDraftPackage(workspace.snapshot, workspace.assets);
       const manifest = validatePackManifestV2IconCollection(draftPackage.manifest, sha256);

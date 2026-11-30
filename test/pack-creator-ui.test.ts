@@ -457,6 +457,16 @@ before(async () => {
       }
       if (specifier === "./component-pack-editor/editor.js") {
         return {
+          coverageReadyStatus: (
+            coverage: ReturnType<typeof componentPackCoverage>,
+            buildSucceeded: boolean,
+          ) => coverage.blockers.length || coverage.fidelityMissing.length || coverage.residualGaps.length
+            ? null
+            : buildSucceeded ? "The Pack preview is ready." : "No coverage gaps remain.",
+          coverageNextAction: (coverage: ReturnType<typeof componentPackCoverage>) =>
+            coverage.blockers.length || coverage.fidelityMissing.length || coverage.residualGaps.length
+              ? "Open an incomplete group and resolve the remaining evidence or comparison gaps."
+              : "Build the Pack preview.",
           renderComponentPackEditor: (
             host: MockElement,
             snapshot: PackWorkspaceSnapshotV1,

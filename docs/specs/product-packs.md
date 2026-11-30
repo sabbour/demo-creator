@@ -7,7 +7,8 @@
 **Status:** Proposed. **Acceptance criteria:** Planned. See
 [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
-1. Describe the Pack in Pack Chat.
+1. Ask Pack Chat to create a Pack from the library, or choose **New Pack**
+   and describe the Pack in Chat.
 2. Approve each new site once with **Allow for this Pack**.
 3. The agent finds the requested icons or components, downloads the assets,
    and builds the Pack. Assets are usable as soon as download and safety
@@ -1239,7 +1240,7 @@ retain their approved roles.
 
 | Action | Placement |
 | --- | --- |
-| New Pack | One host action opens Pack Chat and the live Pack Canvas. Main creates the workspace automatically; the library has no separate **New icon collection** entry. |
+| New Pack | One host action opens Pack Chat and the live Pack Canvas. Main creates the workspace automatically when the intake meets [PACK-37](#pack-37--gather-and-confirm-scope-in-pack-chat), subject to the selected mode. The library has no separate **New icon collection** entry. |
 | Add, remove, and open a reference | Fixed host actions with URL and metadata collection through contextual A2UI in Pack Chat and the bound reference surface. For Component Pack editing, the surface is **Sources and evidence**. File selection uses the existing host picker. |
 | Browser navigation, takeover, return, and close | Fixed controls in the app-owned browser host. |
 | Capture and evidence review | Use contextual A2UI and the bound Canvas. Keep scope, brief, and source edits in Chat and direct Canvas controls; remove static setup and brief forms and duplicate workspace dropdown and checkbox forms. |
@@ -1257,9 +1258,11 @@ cannot grant permission or approve a change; the host enforces the explicit
 author decision and required gates. Pack and Project remain separate
 conversations that reuse controls and each support Canvas and A2UI.
 
-1. **Start in Chat.** From the Pack library, choose **New Pack**. Open Pack
-   Chat beside an empty Pack Canvas, without a required setup form. The author
-   describes the desired Pack; the agent asks for missing information through
+1. **Start in Chat.** From the Pack library, ask Chat to create a Pack or
+   choose **New Pack** and describe it. Follow the
+   [library Chat boundary](#library-chat-and-creation-boundary-proposed).
+   Setup shows Pack Chat beside an empty Pack Canvas, without a required
+   form. The agent asks for missing information through
    validated A2UI under PACK-37. Confirmed answers appear in the Canvas scope
    summary. Show **Add reference** during intake and on the Pack reference
    surface afterward. List each added address with **Remove** and its actual
@@ -1519,7 +1522,9 @@ Normal Send or an explicit answer control authorizes its disclosed request.
 Reject stale or invalid actions and retain the author's text for correction.
 Main creates the workspace when it has a name, Pack type, and concrete
 scope: at least one requested surface for UI components, or an identified
-icon source or set for an icon collection. Derive schema defaults and IDs
+icon source or set for an icon collection. Apply the
+[library Send and promotion amendment](#library-chat-and-creation-boundary-proposed)
+before creating a workspace. Derive schema defaults and IDs
 in Main. Save the validated brief and staged reference records before
 candidate work. Show that scope in the Canvas and continue the original
 request under [PACK-45](#pack-45--inline-pack-choices-and-icon-setup-handoff).
@@ -1532,17 +1537,18 @@ views. Before its next action, the agent receives the current permitted
 scope under CHAT-70. A committed author value change pauses affected work.
 Unchanged blur and agent reflection leave the active request running.
 
-When the author opens a browser tab on the Packs screen, shares it, and
+When the author starts or resumes Pack setup, shares a browser tab, and
 messages Pack Chat (including `@`-tagging the shared tab), Pack Chat uses
 the shared browser tools (`browser_snapshot`,
 `browser_discover_icon_inventory`, `browser_icon_candidates`, and page
 navigation or interaction controls) under the saved site decision. The
 agent fills supported scope fields and continues acquisition in the workspace.
-The first Browser open or Pack Chat Send creates one provisional intake owner
-when connected Copilot is ready. The author can start from the Packs landing
-screen; they do not select a content type first. When the request or shared
-page supports icons, Pack Chat infers an icon collection and keeps the
-same Pack owner.
+Opening or sharing Browser from the Packs landing screen binds the browser
+to the library view. It does not start, open, or save an intake. An explicit
+request in library Chat can start a Pack from that shared tab. **New Pack**
+is an alternate entry. Carry the exact shared tab into setup through the
+existing ownership and site checks. When the request or shared page supports
+icons, Pack Chat infers an icon collection.
 A shared-tab mention binds to the exact
 open, loaded, shared browser tab. It stays blocked if the page closes,
 sharing stops, navigation fails, or the tab owner changes.
@@ -1585,6 +1591,89 @@ asset gallery and icon checks in PACK-43, without fabricated screen profiles.
 **Save draft** under PACK-40 keeps unfinished scope. A saved brief differs
 from a generated Pack candidate. Text-only scope questions use the normal
 request path.
+
+###### Library Chat and creation boundary (Proposed)
+
+Send from the Pack library currently starts setup even for an information
+request. Asking how many Packs are available reproduces the bug: the host
+fills in a missing name and surfaces with defaults and can save a draft.
+The proposed flow separates library conversation from Pack setup.
+
+- **Library Send.** Support normal conversation and questions about the
+  library in the current view. List available Pack names, identify available
+  versions, compare requested metadata, and use the conversation to resolve
+  follow-up questions. Use the current view and owner to select library
+  Chat. Decide whether to start setup from what the author asks on this
+  turn, not from count or create keywords. Information and ordinary
+  conversation preserve the current view, Canvas, owner, and Pack data.
+  If a request is unclear about whether to create a Pack, ask in place.
+  Wait for an explicit answer.
+- **Creation from library Chat.** An explicit current request to create a
+  Pack starts the existing setup flow without a **New Pack** click.
+  Carry forward the original request and its exact, still-shared tab
+  binding when selected. The host checks the turn, owner, mode, permissions,
+  and required confirmations before the corresponding action. Opening or
+  sharing Browser, reading the inventory, or returning Pack scope does
+  not authorize creation. Ordinary conversation, quoted examples, and
+  questions about how creation works do not start setup. **New Pack**
+  still starts setup directly; opening a saved intake resumes it.
+- **Inventory.** Use current, host-backed local metadata for library facts,
+  including on follow-up turns. Use earlier messages to resolve references,
+  not as the source of current facts. For “How many packs do we have?”,
+  report distinct accepted Packs by Pack ID. If reporting versions, label
+  them separately and count unique Pack ID and version pairs. If reporting
+  work in progress, label saved
+  component workspaces, icon drafts, and saved intakes separately. Count
+  each by its workspace or intake ID within its category. Never add those
+  counts to the accepted total, even when a draft shares an accepted Pack
+  ID. Names are display labels, not identities. Use only visible local
+  entries within the current owner's access. Send counts and requested
+  display metadata, not draft contents, local paths, or credentials.
+  The inventory read uses no external service. Omit returned entries marked
+  invalid. If a list read or a metadata read needed for the answer fails,
+  show an inventory error in Chat. Do not invent a value, report zero, or
+  present a partial result as the answer. Distinguish a missing Pack or
+  version from a failed read.
+- **Automatic intake promotion.** Main requires explicit setup, a creation
+  continuation in the current turn's validated final reply, and usable
+  scope under PACK-37. Apply this check to normal promotion, tool and
+  reference handoff, and queued acquisition. A `set-scope` call, echoed
+  scope, a discovered reference, or a queued download cannot supply the
+  creation decision. Defer those transitions until the final reply passes
+  the check. A reply that answers a question leaves scope unchanged and
+  never advances creation, even when the intake already has full scope.
+  A component Pack needs a name and a concrete requested surface. An icon Pack
+  needs a name and an identified icon source or set. A valid continuation
+  carries the shared tab, discovery results, and queued acquisition through
+  the existing checks. If usable scope is missing, keep setup open and ask
+  for it; do not run the queued acquisition. Manual Create retains its
+  current validation and can use displayed values the author submits.
+- **Field-level scope.** Main records the source of each required field
+  across turns, save, and reopen. A Canvas save carries the fields the
+  author edited. A name edit leaves the source of unchanged surfaces intact.
+  In a creation continuation, merge validated values from the author or
+  model with the saved scope. Null fields and unchanged tool echoes retain
+  the previous value and its source. To confirm a displayed value without
+  changing it, the author can name that value in Chat or confirm it through
+  an existing scope answer. The model conveys confirmation for that exact
+  field in the validated reply when the request or permitted evidence
+  supports it. A full-object submission alone confirms no unchanged fields.
+  Placeholders and defaults without that support do not supply scope for
+  automatic promotion.
+- **Modes and recovery.** Keep the existing
+  [Chat mode rules](./chat-and-agent-ui.md#unified-composer) and review
+  decisions for valid setup. **Plan** never promotes or writes a Pack draft.
+  **Interactive** and **Autopilot** continue the existing creation flow
+  when its requirements are met, without a new review step. Bind results
+  and actions to the originating turn, owner, and view. Stop, a newer turn,
+  an owner change, or leaving the view invalidates pending results. Carry
+  the binding to the point where each write commits and where the app
+  attaches or publishes the workspace. A stale turn cannot commit a
+  pending write, attach a workspace, or publish a reply or Canvas change.
+  Keep data already committed before invalidation. Report read or response
+  failures in the current Chat and stopped turns through the existing Stop
+  flow. Preserve existing drafts and allow a deliberate retry with current
+  inputs, without falling back to creation.
 
 ##### PACK-38 — One stoppable creation task
 
@@ -1919,7 +2008,8 @@ separate from direct use in demos.
 Use [Pack Exchange](#pack-exchange-in-the-library-accepted) to move a saved
 icon collection to another profile or machine.
 
-**Create and save.** Start with **New Pack**. The agent infers **Icon collection**
+**Create and save.** Ask library Chat to create an icon Pack or choose
+**New Pack**. The agent infers **Icon collection**
 from the request. Gather collection name, version, intended contents, and source
 pages through contextual A2UI in Pack Chat, with two-way Pack Canvas state
 under PACK-37 and CHAT-69 through CHAT-72. Do not open a static icon-start
@@ -2334,6 +2424,20 @@ pending cards stale. A plain chat reply is conversation, not a structured
 decision. Resolve IDs against the
 stored card; the choice request supplies no operation arguments.
 
+### Library Chat and promotion handoff (Proposed)
+
+| Producer and consumer | Recommended change |
+| --- | --- |
+| `src/renderer/index.ts`: `sendCurrentChatRequest`, `selectBrowserCanvasTab`, `openSharedBrowser`, `ensurePackIntake`, and `onStartPackIntake` → Pack request and browser bindings | Remove unconditional `ensurePackIntake` from library Send and remove it from both library Browser entry paths. Do not hydrate `packIntakeState` from a library browser binding. After Main admits a current explicit Chat creation request, continue through existing intake with the original request and validated tab binding. **New Pack** remains a direct entry. Keep setup and workspace sends on their existing paths. |
+| Pack library SDK request in `src/main/copilot.ts` → Main's intake admission | The existing library Send has no pre-intake intent result. In the proposed read-only first turn, return a validated result: answer, clarify, or request creation. Tie the creation result to the author's current message or explicit answer to the bound clarification. A scope object or agent proposal is not author intent. Main checks the result and live turn before starting setup; missing, invalid, ambiguous, or stale results leave setup untouched. Keep library tools read-only until admission, with no new click for a clear request and no change to subsequent intake approvals. |
+| `src/main/pack-creator-workspace.ts`: `listAcceptedPacks`, `listWorkspaces`; `src/main/pack-icon-collection-workspace.ts`: `list` → the Pack library request in `src/main/copilot.ts` | Supply current read-only metadata, not just counts, and reuse library turn history for follow-ups. For display names and kinds, reuse the existing local reads behind `refreshAcceptedLibrary` in `src/renderer/pack-creator.ts` (`listPackDependencies` for icon summaries and `loadAcceptedPack` for component summaries). Project display metadata in Main; never send full briefs, packages, or diagnostics. Separate intakes already included in `listWorkspaces` by record kind and omit returned `invalid` entries. Propagate a failed read needed for the answer. Reuse the Pack SDK, model selection, activity, mode, cancellation, and typed boundary in `src/shared/pack-creator-ipc.ts`, `src/shared/ipc.ts`, `src/main/pack-creator-ipc.ts`, and `src/preload/index.ts`. Give the library task no Canvas, browser, or workspace tools. |
+| `src/renderer/pack-creator.ts`: `saveIntakeCanvasDraftCore`; `src/shared/pack-intake.ts`: scope update, saved scope, and `packIntakeResponseSchemaV1` → `updatePackIntakeScope`, `updatePackIntakeScopeForAgent`, `generatePackIntakeResponse`, and `resources/agent-runtime/tasks/pack-intake.md` | Carry `draft.fields` through the Canvas save so unchanged fields retain their source. In the final reply contract, distinguish an answer from a creation continuation and identify any exact, supported field confirmations. Preserve the nullable field merge and retain field sources after reopen. Unmarked defaults in older records do not become confirmed. |
+| `src/main/pack-creator-workspace.ts`: `runPackIntakeRequest`, `scheduleIntakeScopeHandoff`, `intakeScopeReadyForHandoff`, `packIntakeReadyForWorkspace`, and `runRequestedIntakeDownload` → `createPackWorkspaceFromIntake` | Stage agent `set-scope` values and queued downloads for the current turn. Do not end the model turn or promote on `set-scope`, a reference, a queued download, or a tool-loop stop. In the final-reply handler, apply one continuation, scope, mode, and current-turn check before all automatic transitions. Keep the deliberate `intakeCreate` route and its current validation. |
+| `createPackWorkspaceFromIntake`, `createSaved`, `saveComponentStarterDraft`, and `PackIconCollectionWorkspaceService.create` → `src/main/pack-creator-service.ts`, `src/main/pack-store.ts`, and `src/main/pack-icon-collection-store.ts` | Carry the current-turn guard through the reference, brief, icon, and candidate commits and through attach and publish. Extend `createSaved`'s workspace-only guard for automatic creation. In the icon path, guard both the store commit and `attach`. Do not roll back an earlier commit or delete an existing draft. |
+
+Wait for the shared-file handoff before editing the renderer or Main Pack
+workspace. The scoped library turn does not need a global Chat redesign.
+
 ### Bounded implementation handoff (Proposed)
 
 Historical source baseline for the proposed handoff, before later Pack work:
@@ -2448,7 +2552,7 @@ late result after Stop, owner replacement, or window close.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| A single site approval leads to a ready Pack. | Describe a Pack in Chat, approve the site once, and use the saved result in a demo. Repeat for icons and components. The normal flow asks for no other Pack action. | Planned |
+| A single site approval leads to a ready Pack. | Ask library Chat to create a Pack, approve the site once, and use the saved result in a demo. Repeat for icons and components, including the alternate **New Pack** entry. The normal flow asks for no other Pack action. | Planned |
 | A failed edit leaves the last ready Pack usable. | Edit in Chat, rename the Pack, or remove an icon. Save valid changes automatically. Interrupt or fail a later build and use the previous ready version from an existing Demo pin. | Planned |
 | The Pack list shows Building, Ready, or Failed. | Follow an in-progress build, a completed build, and a failed build. Reopen the app and use the ready Pack. Use the delete command from the Pack list. | Planned |
 | Component and icon setup require connected Copilot under CHAT-73 without making local checks or packaging model-dependent. | Disconnect before setup, during intake, and with a saved draft; assert blocked setup advancement, the connection-required message, preserved answers/references, and no host-authored offline fallback. Reconnect and require deliberate continuation with current readiness and approval bindings. Keep local draft editing/saving, deterministic validation, and icon packaging available under their existing guards, with no artificial model call or replayed creation/acceptance. | Planned |
@@ -2514,6 +2618,14 @@ late result after Stop, owner replacement, or window close.
 | Pack authoring is usable with a keyboard and at narrow widths. | Test canvas tabs, browser takeover, focus return, Stop, unsent chat, and gallery controls at 720 CSS pixels and 200% zoom. Confirm status updates do not steal focus or create a trap. | Planned |
 | Chat uses the current component and control targets. | Change a target while the list is open. Preserve unsent text, reject stale bindings, and allow keyboard selection of a current target. Keep the old preview interactive after a failed build. Normal Send needs no second approval. Metadata views execute no Pack code. | Planned |
 | PACK-37 gathers missing scope and keeps Chat and the Canvas in sync. | Start with missing scope and answer through a choice click, typed reply, and direct Canvas edit. Open the workspace automatically when the minimum scope exists. Cover invalid choices, duplicate or non-ASCII names, version normalization, optional references, failed saves, and a valid shared-tab mention. | Planned |
+| Information and unclear creation requests stay outside setup. | In `test/pack-reference-flow.test.ts`, send both reported count questions and “How do I create a Pack?” from the library. Open Browser through the Canvas tab and the direct open path. Share a tab and ask again. Verify Browser and all answers leave intake and Pack data unchanged. Send “Maybe a Pack for this tab?” and verify Chat asks what the author wants without changing the view or owner or starting setup. Verify a later explicit answer to that clarification can start setup. | Planned |
+| Deliberate library Chat creation keeps the shared tab. | Open and share a library Browser tab. Send “Create an icon Pack from this shared tab.” Verify one setup starts without **New Pack**, with the original message and exact tab binding. With usable scope, verify the existing **Interactive** and **Autopilot** flow and site checks. In **Plan**, verify a plan with no draft write, promotion, or asset download. Stop the turn or change the owner or shared tab before admission; verify no late setup or write and no substitution of another tab. Exercise **New Pack** as the alternate entry. | Planned |
+| Library Chat handles conversation beyond counts. | Send a greeting, ask which Packs are available, ask for a named Pack's versions, and compare the types or acceptance dates of two selected versions. After adding a newer version to the fixture, ask “And what's the latest one for that first Pack?” Verify the named Pack comes from the conversation and the version comes from current local metadata. Ask about a missing version, then repeat with a failed read of needed metadata. Verify distinct answers, no guessed facts, no Canvas or owner change, and no Pack writes. | Planned |
+| Inventory separates accepted Packs, versions, and work in progress. | Use local fixtures with two accepted IDs with the same name, multiple versions of one ID, a draft with an accepted ID, and each work-in-progress category. Verify the labelled counts and no duplicate saved intake. A returned `invalid` row is omitted. When one list read rejects and the others succeed, verify a visible error and no zero or partial count. Verify hidden entries and draft contents never enter the request. | Planned |
+| Tool actions do not authorize creation. | In `test/pack-creator-workspace.test.ts`, reopen a fully scoped intake and ask an explanatory question. Have the model echo the scope via `set-scope` before its final answer. Assert no early handoff, scope change, promotion, or save. Queue an icon download with missing scope and return a creation continuation; verify no workspace or acquisition. Repeat with valid icon scope and a shared tab: the final continuation carries discovery into the existing authorized download flow. | Planned |
+| Automatic promotion uses confirmed fields, not defaults. | Choose **New Pack**, ask to create a Contoso Pack, and return no usable scope. Verify setup stays open with zero workspace or candidate saves. Reopen a defaults-only intake with a reference. Edit only the name in the Canvas, echo scope through `set-scope`, and return a continuation with null surfaces. Verify the name records an author edit, the surfaces retain their default origin, and neither handoff nor save occurs. Explicitly confirm that same surface in Chat and verify a valid continuation can promote. Restore the old default-based readiness condition and check that the defaults-only cases fail. | Planned |
+| Explicit creation preserves scope across turns and modes. | Supply full scope through the model or Canvas scope edits. Verify a later creation continuation with null fields retains earlier confirmed values after save and reopen. Verify valid component and icon creation in **Interactive** and **Autopilot**, with existing review rules. Verify **Plan** does not promote or save. Exercise manual **Create** with valid displayed values. | Planned |
+| Stopped or stale Pack turns have no late effects. | Hold a library read and a model reply; stop or replace the owning turn before releasing them. For component and icon promotion, hold the store operation immediately before the actual write commits. In separate cases, select **Stop** and replace the owner while held, then release the save. Verify zero new commits after invalidation and no late workspace attach, publish, navigation, or reply. Also hold attach or publish after a successful commit; invalidate, release, and verify the saved data remains but does not open or publish. Retry with current inputs. | Planned |
 | PACK-38 keeps creation in one stoppable task. | Follow automatic authoring, build, preview, and save. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
 | PACK-39 puts a gallery beside Pack Chat. | Select components and 100%/125% profiles. Check fixture and reset behavior. Switch during preview and reject stale results after cleanup. Edit through Chat and show the result after build. Keep Pack messages separate and support keyboard use at 720 CSS pixels and 200% zoom. | Planned |
 | PACK-40 reopens saved Packs from one list. | Open a ready Pack from the list. Leave during build and reject late writes after the owner changes. Preserve saved work, prior library bytes, and unsent text. | Planned |

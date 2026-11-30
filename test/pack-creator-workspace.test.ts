@@ -79,7 +79,7 @@ function createHarness(
     PackCreatorWorkspaceOptions,
     "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
     "builder" | "applyCaptureProfile" |
-    "withComponentState" | "captureElementBox"
+    "withComponentState" | "observeComponentOpenState" | "captureElementBox"
   >>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
@@ -206,6 +206,9 @@ function createHarness(
     ...(getIconCollections ? { getIconCollections } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
     library: {
+      listRecords: async () => [],
+      listMetadata: async () => [],
+      listPackDependents: async () => [],
       loadIconCollection: async (packId: string, version: string) => {
         await dependencyLoadGates.get(`${packId}@${version}`);
         const choice = dependencyChoices.find((item) =>
@@ -1829,6 +1832,8 @@ test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates 
       message: "I added the resource overview to the scope.",
       scope: { productName: "Sample product", surfaces: ["Overview"] },
       a2uiMessages: [],
+      continuation: "request-creation",
+      confirmedScopeFields: ["productName", "surfaces"],
     },
   ];
   const harness = createHarness(
@@ -1855,6 +1860,7 @@ test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates 
     message: "Build a Pack for Sample product with an overview.",
     modelId: "model-live",
   });
+
   state = await harness.service.sendPackIntake(harness.window, {
     intakeId,
     reviewId: firstReview.reviewId,
@@ -1932,6 +1938,94 @@ test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates 
   );
   harness.destroy();
 });
+
+test("library Chat keeps information requests read-only and admits only a validated creation result", async () => {
+  let decision: "answer" | "request-creation" = "answer";
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  );
+  Object.assign(harness.service["options"].model, {
+    generatePackLibraryChatResponse: async () => decision === "answer"
+      ? { kind: "answer", message: "There are two accepted Packs." }
+      : { kind: "request-creation", message: "I will gather the Pack scope.", packKind: "icons" },
+  });
+  let state = harness.service.bindPackLibrary(harness.window);
+  state = harness.service.savePackLibraryChatDraft(
+    harness.window,
+    "How many packs do we have?",
+  );
+  let review = await harness.service.preparePackLibraryChat(harness.window, {
+    revision: state.revision,
+    message: state.draft,
+    modelId: "model-live",
+  });
+  let result = await harness.service.sendPackLibraryChat(harness.window, {
+    reviewId: review.reviewId,
+    revision: review.revision,
+  });
+  assert.equal(result.admittedIntake, null);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-library");
+  assert.equal(harness.service.currentPackIntake(harness.window), null);
+
+  decision = "request-creation";
+  state = harness.service.savePackLibraryChatDraft(harness.window, "Create an icon Pack.");
+  review = await harness.service.preparePackLibraryChat(harness.window, {
+    revision: state.revision,
+    message: state.draft,
+    modelId: "model-live",
+  });
+  result = await harness.service.sendPackLibraryChat(harness.window, {
+    reviewId: review.reviewId,
+    revision: review.revision,
+  });
+  assert.equal(result.admittedIntake?.kind, "icons");
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-intake");
+});
+
+test("intake promotion requires a final creation continuation and confirmed scope", async () => {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => ({
+      message: "This explains how Pack creation works.",
+      continuation: "answer",
+      scope: {
+        productName: "Echoed product",
+        surfaces: ["Overview"],
+        references: ["https://example.test"],
+      },
+      a2uiMessages: [],
+    }),
+  );
+  const intake = harness.service.startPackIntake(harness.window, "intake-no-promotion");
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    message: "How do I create a Pack?",
+    modelId: "model-live",
+  });
+  const state = await harness.service.sendPackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    reviewId: review.reviewId,
+  });
+  assert.equal(state.messages.at(-1)?.text, "This explains how Pack creation works.");
+  assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
+  assert.equal(harness.sent.length, 0);
+});
+
 
 test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM draft", async () => {
   type ModelTurn = {
@@ -7623,4 +7717,349 @@ test("pack_download_icons in the Pack stage after a scope handoff downloads inst
   assert.equal(packStageCalls.length, 1);
   assert.equal(JSON.parse(packStageCalls[0] as string).status, "downloaded_and_built");
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+});
+
+test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cleanup, and fresh read-only capture requires observed open signal", async (t) => {
+  let turns = 0;
+  let restoredAfterManual = false;
+  let observedSignal = false;
+  let capturedActionSelector: string | undefined;
+  const browserId = randomUUID();
+  const directory = await makeTestDirectory();
+  t.after(async () => { await directory.cleanup(); });
+  let harness!: ReturnType<typeof createHarness>;
+  const { deflateSync } = await import("node:zlib");
+  const makeSolidPng = (width: number, height: number): Uint8Array<ArrayBuffer> => {
+    const crcTable = new Uint32Array(256).map((_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      return c >>> 0;
+    });
+    const crc32 = (buf: Uint8Array<ArrayBufferLike>) => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type: string, data: Uint8Array<ArrayBufferLike>) => {
+      const out = Buffer.alloc(12 + data.length);
+      out.writeUInt32BE(data.length, 0);
+      out.write(type, 4, 4, "ascii");
+      Buffer.from(data).copy(out, 8);
+      out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+      return out;
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    const raw = Buffer.alloc((width * 4 + 1) * height);
+    const combined = Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", deflateSync(raw)),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+    const out = new Uint8Array(new ArrayBuffer(combined.length));
+    out.set(combined);
+    return out;
+  };
+  let captureSeq = 0;
+  const packStagePrompts: string[] = [];
+  harness = createHarness(
+    async () => null,
+    true,
+    async () => {
+      captureSeq++;
+      const png = makeSolidPng(100, 100);
+      png[png.length - 5] = captureSeq;
+      return {
+        ...makeBrowserCapture(browserId, png),
+        captureId: `browser-capture-fixture-${captureSeq}`,
+        pixelWidth: 100,
+        pixelHeight: 100,
+      };
+    },
+    realpathSync("."),
+    undefined,
+    async (prompt) => {
+      packStagePrompts.push(prompt);
+      turns++;
+      const captureTool = harness.service.componentEvidenceTools(harness.window)[0]!;
+      const res = await captureTool.handler!({
+        referenceId: "synthetic-reference",
+        surfaceId: "overview",
+        stateId: "open",
+        selector: "#search-region",
+        actionSelector: "#search-btn",
+        interaction: "open",
+      }, { sessionId: "s", toolCallId: "cap-1", toolName: "pack_capture_evidence", arguments: {} });
+      assert.match(JSON.stringify(res), /Manual capture requested/u);
+      assert.equal(restoredAfterManual, true, "restoreView cleanup ran after manual handoff");
+      return { message: `Turn ${turns} done.`, changeSet: null, a2uiMessages: [] };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => browserId,
+    {
+      applyCaptureProfile: async () => async () => { restoredAfterManual = true; },
+      captureElementBox: async () => ({ x: 0, y: 0, width: 200, height: 100 }),
+      withComponentState: async (_window, _selector, _state, _operation, options) => {
+        capturedActionSelector = options?.actionSelector;
+        await options?.onManualOpenRequested?.();
+        throw new Error("Manual capture requested. Open the state in the browser, select Share again, and request a new capture in Chat.");
+      },
+      observeComponentOpenState: async () => ({
+        observedOpen: observedSignal,
+        signal: observedSignal ? "aria-expanded" : null,
+      }),
+    },
+  );
+  t.after(() => harness.destroy());
+
+  const brief = makeBrief();
+  const created = harness.service.create(harness.window, {
+    ...brief,
+    sourceIds: [...brief.sourceIds, "synthetic-reference"],
+  });
+  const candidate = makeCandidate(created);
+  candidate.components[0]!.targets = ["overview"];
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.test/");
+
+  const canvas = harness.service.canvasTools(harness.window).find((item) => item.name === "canvas_invoke_action")!;
+  await canvas.handler!({
+    action: "set-coverage-plan",
+    expectedRevision: created.revision,
+    input: {
+      plan: {
+        schemaVersion: 1,
+        pages: { "detail-overview": { status: "planned", patternIds: ["overview-a"] } },
+        components: [{ componentId: "overview", states: { default: { status: "capture", stateId: "default" } } }],
+      },
+    },
+  }, { sessionId: "s", toolCallId: "plan", toolName: "canvas_invoke_action", arguments: {} });
+
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: "Capture open state.",
+    modelId: "model-live",
+    mode: "autopilot",
+  });
+  await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: review.reviewId,
+  });
+
+  assert.equal(capturedActionSelector, "#search-btn");
+  assert.equal(packStagePrompts.length, 1, "Open it myself stops continuation before cleanup releases the call");
+
+  // Fresh capture without interaction: when no open signal is observed, capture stays unlinked with no state coverage.
+  const captureTool = harness.service.componentEvidenceTools(harness.window)[0]!;
+  observedSignal = false;
+  const unlinkedRaw = await captureTool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    stateId: "open",
+    selector: "#search-region",
+    actionSelector: "#search-btn",
+  }, { sessionId: "s", toolCallId: "cap-2", toolName: "pack_capture_evidence", arguments: {} });
+  assert.equal(typeof unlinkedRaw, "string", JSON.stringify(unlinkedRaw));
+  const unlinked = JSON.parse(unlinkedRaw as string);
+  assert.match(unlinked.nextStep, /not observably open/u);
+  assert.equal(unlinked.statesAdded, undefined);
+  assert.equal(
+    harness.service.currentSnapshot(harness.window)!.coveragePlan?.components[0]?.states.open,
+    undefined,
+  );
+
+  // When open signal IS observed, stateId is linked and counted toward coverage.
+  observedSignal = true;
+  const linkedRaw = await captureTool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    stateId: "open",
+    selector: "#search-region",
+    actionSelector: "#search-btn",
+  }, { sessionId: "s", toolCallId: "cap-3", toolName: "pack_capture_evidence", arguments: {} });
+  assert.equal(typeof linkedRaw, "string", JSON.stringify(linkedRaw));
+  const linked = JSON.parse(linkedRaw as string);
+  assert.ok(linked.evidenceId);
+});
+
+test("queued workspace tool keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {
+  const dir = await makeTestDirectory();
+  t.after(() => dir.cleanup());
+
+  let holdFirstOp = deferred<void>();
+  let firstOpEntered = deferred<void>();
+  let secondOpAcked = false;
+  const recordedContexts: Array<{ requestId: string; toolCallId: string; context: string }> = [];
+
+  let turnNumber = 0;
+  let releaseTurn1 = deferred<void>();
+  let releaseTurn2 = deferred<void>();
+  let turn1Started = deferred<void>();
+  let workspace!: PackWorkspaceSnapshotV1;
+
+  const workspaceAgent: PackCreatorWorkspaceOptions["workspaceAgent"] = {
+    async operateWorkspace(snapshot, operation, _signal, _onStatus, onExecutionStarted) {
+      if (operation.kind === "list") {
+        // First operation holds the queue.
+        firstOpEntered.resolve();
+        await holdFirstOp.promise;
+        onExecutionStarted?.();
+        return {
+          schemaVersion: 1,
+          operation: "list",
+          files: snapshot.candidate!.output.files,
+          result: { kind: "list", paths: [] },
+        };
+      }
+      // Second / third operations call onExecutionStarted immediately.
+      onExecutionStarted?.();
+      return {
+        schemaVersion: 1,
+        operation: "read",
+        files: snapshot.candidate!.output.files,
+        result: { kind: "read", path: "src/index.ts", content: "" },
+      };
+    },
+  };
+
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    dir.path,
+    undefined,
+    async () => {
+      turnNumber += 1;
+      if (turnNumber === 1) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded",
+          changeSet: { summary: "Seed candidate", candidate },
+        };
+      }
+      if (turnNumber === 2) {
+        turn1Started.resolve();
+        await releaseTurn1.promise;
+        return { message: "Stopped", changeSet: null, a2uiMessages: [] };
+      }
+      await releaseTurn2.promise;
+      return { message: "Done", changeSet: null, a2uiMessages: [] };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    workspaceAgent,
+  );
+  // Inject builder and onToolExecutionContext onto options for verification.
+  let req2ReviewId = "";
+  const serviceOptions = (harness.service as unknown as { options: PackCreatorWorkspaceOptions }).options;
+  serviceOptions.builder = {
+    async build() {
+      throw new Error("Unexpected build call");
+    },
+  };
+  serviceOptions.onToolExecutionContext =
+    (requestId, toolCallId, executionContext) => {
+      recordedContexts.push({ requestId, toolCallId, context: executionContext });
+      if (requestId === req2ReviewId) secondOpAcked = true;
+    };
+
+  workspace = harness.service.create(harness.window, makeBrief());
+  await harness.service.savePackChatDraft(harness.window, makeBinding(workspace), "Seed", []);
+  const seedReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed",
+    modelId: "model-live",
+  });
+  const seedState = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: seedReview.reviewId,
+  });
+  const changeSet = seedState.changeSets[0]!;
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: changeSet.changeSetId,
+    contentHash: changeSet.contentHash,
+  });
+  workspace = harness.service.currentSnapshot(harness.window)!;
+  const binding = makeBinding(workspace);
+
+  // Start request 1.
+  await harness.service.savePackChatDraft(harness.window, binding, "First request", []);
+  const review1 = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "First request",
+    modelId: "model-live",
+  });
+  const send1 = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review1.reviewId,
+  });
+  await turn1Started.promise;
+
+  const tools = harness.service.workspaceTools(harness.window);
+  const listTool = tools.find((tool) => tool.name === "pack_workspace_list")!;
+  const readTool = tools.find((tool) => tool.name === "pack_workspace_read")!;
+
+  // Hold first operation in queue, then enqueue second operation on request 1 with toolCallId "shared-call-id".
+  const firstCall = listTool.handler!({}, { sessionId: "s", toolCallId: "hold-call", toolName: "pack_workspace_list", arguments: {} });
+  await firstOpEntered.promise;
+  const staleQueuedCall = readTool.handler!(
+    { path: "src/index.ts" },
+    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_read", arguments: {} },
+  );
+
+  // Stop request 1 while staleQueuedCall is still waiting in queue.
+  await harness.service.stopPackChat(harness.window, {
+    binding,
+    requestId: review1.reviewId,
+  });
+  releaseTurn1.resolve();
+  await send1.catch(() => undefined);
+
+  // Start request 2 in the same workspace.
+  await harness.service.savePackChatDraft(harness.window, binding, "Second request", []);
+  const req2Review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Second request",
+    modelId: "model-live",
+  });
+  req2ReviewId = req2Review.reviewId;
+  const send2 = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: req2Review.reviewId,
+  });
+
+  // Release the held first operation so staleQueuedCall executes and fires its onExecutionStarted.
+  holdFirstOp.resolve();
+  await Promise.all([firstCall, staleQueuedCall]);
+
+  // Neither the held call nor the stale queued call may emit context onto request 2.
+  assert.deepEqual(recordedContexts, []);
+
+  // Now run a new call on request 2 with the exact same toolCallId "shared-call-id".
+  await readTool.handler!(
+    { path: "src/index.ts" },
+    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_read", arguments: {} },
+  );
+  assert.equal(secondOpAcked, true);
+  assert.deepEqual(recordedContexts, [
+    { requestId: req2Review.reviewId, toolCallId: "shared-call-id", context: "sandbox" },
+  ]);
+
+  releaseTurn2.resolve();
+  await send2;
 });

@@ -110,6 +110,7 @@ export interface PackCreatorModel {
     context?: string,
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    activityRequestId?: string,
   ): Promise<unknown>;
   generateIconPackChatResponse?(
     prompt: string,
@@ -118,6 +119,7 @@ export interface PackCreatorModel {
     context?: string,
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    activityRequestId?: string,
   ): Promise<unknown>;
   generatePackIntakeResponse?(
     prompt: string,
@@ -126,6 +128,12 @@ export interface PackCreatorModel {
     context?: string,
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+  ): Promise<unknown>;
+  generatePackLibraryChatResponse?(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+    context?: string,
   ): Promise<unknown>;
 }
 
@@ -1247,6 +1255,7 @@ export class PackCreatorService {
     binding: PackWorkspaceBindingV1,
     externalSignal?: AbortSignal,
     onToolStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before building.");
     if (!same(binding, this.currentBinding())) {
@@ -1289,6 +1298,7 @@ export class PackCreatorService {
         materialized,
         active.controller.signal,
         onToolStatus,
+        onExecutionStarted,
       );
       if (materialized.manifest.dependencies.length &&
           outcome.draftPackage.manifest.bundledDependencyIcons.length !==
@@ -1325,6 +1335,7 @@ export class PackCreatorService {
     previewOnly: boolean,
     signal?: AbortSignal,
     onToolStatus?: PackChatToolWorkerStatusListenerV1,
+    onExecutionStarted?: () => void,
   ): Promise<PackWorkspaceSnapshotV1> {
     if (signal?.aborted || !same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Component Pack build stopped or the workspace changed.");
@@ -1349,7 +1360,7 @@ export class PackCreatorService {
     if (!previewOnly) {
       throw new PackCreatorError("build-failure", "Build the isolated preview and compare its fidelity before completing the Pack.");
     }
-    return this.build(binding, signal, onToolStatus);
+    return this.build(binding, signal, onToolStatus, onExecutionStarted);
   }
 
   cancelBuild(): void {

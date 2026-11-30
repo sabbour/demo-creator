@@ -4,6 +4,9 @@ import test from "node:test";
 import {
   dependencyDisplay,
   evidencePreviewKind,
+  coverageCompletion,
+  coverageNextAction,
+  coverageReadyStatus,
 } from "../src/renderer/component-pack-editor/editor.js";
 import {
   componentPackCoverageGroups,
@@ -108,6 +111,65 @@ test("Component Pack editor actions and views are present without inline site ma
   assert.match(source, /text\.textContent = new TextDecoder/u);
   assert.doesNotMatch(source, /host\.innerHTML|preview\.innerHTML/u);
   assert.doesNotMatch(source, /"References", "references"/u);
+  assert.doesNotMatch(source, /component-pack-component-tabs/u);
+  assert.doesNotMatch(source, /\["references", "References"\]/u);
+  assert.match(source, /openSources\(state, options, render\)/u);
+});
+
+test("Component Pack coverage action follows the remaining work", () => {
+  const fixture = componentPackEditorFixture();
+  const model = componentPackEditorModel(fixture);
+  const completion = coverageCompletion(model.coverage);
+  assert.ok(completion.covered >= 0);
+  assert.ok(completion.total >= completion.covered);
+  assert.equal(coverageNextAction({
+    ...model.coverage,
+    blockers: [],
+    fidelityMissing: [],
+    residualGaps: [],
+  }), "Build the Pack preview.");
+  assert.equal(coverageNextAction({
+    ...model.coverage,
+    blockers: [],
+    fidelityMissing: [],
+    residualGaps: [],
+  }, true), "Review the completed Pack.");
+  assert.equal(coverageNextAction({
+    ...model.coverage,
+    blockers: [],
+    fidelityMissing: [],
+    residualGaps: ["Button: the page differs from the reviewed screenshot"],
+  }), "Review the remaining differences after comparison.");
+  assert.equal(coverageNextAction({
+    ...model.coverage,
+    blockers: ["Button: capture the default state."],
+    fidelityMissing: [],
+    residualGaps: ["Button: the page differs from the reviewed screenshot"],
+  }), "Open an incomplete group and resolve the remaining evidence gaps.");
+});
+
+test("Component Pack coverage distinguishes residual-only differences", () => {
+  const coverage = componentPackEditorModel(componentPackEditorFixture()).coverage;
+  const residualOnly = {
+    ...coverage,
+    blockers: [],
+    fidelityMissing: [],
+    residualGaps: ["Button: original and rebuild differ."],
+  };
+
+  assert.equal(
+    coverageNextAction(residualOnly, true),
+    "Review the remaining differences after comparison.",
+  );
+  assert.equal(
+    residualOnly.blockers.length + residualOnly.fidelityMissing.length,
+    0,
+  );
+  assert.equal(coverageReadyStatus(residualOnly, true), null);
+  assert.equal(coverageReadyStatus({
+    ...residualOnly,
+    residualGaps: [],
+  }, true), "The Pack preview is ready.");
 });
 
 test("Component Pack coverage groups missing work and uses display names", () => {

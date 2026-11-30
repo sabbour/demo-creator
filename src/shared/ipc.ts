@@ -301,6 +301,17 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     request: import("./pack-intake.js").PackIntakeCreateRequestV1,
   ): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 |
     import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  getPackLibraryChat(): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
+  savePackLibraryChatDraft(draft: string): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
+  preparePackLibraryChat(
+    request: import("./pack-library-chat.js").PackLibraryChatPrepareRequestV1,
+  ): Promise<import("./pack-library-chat.js").PackLibraryChatReviewV1>;
+  sendPackLibraryChat(
+    request: import("./pack-library-chat.js").PackLibraryChatSendRequestV1,
+  ): Promise<import("./pack-library-chat.js").PackLibraryChatSendResultV1>;
+  stopPackLibraryChat(
+    request: import("./pack-library-chat.js").PackLibraryChatStopRequestV1,
+  ): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
   /** `persisted` is true when the saved workspace on disk matches the snapshot revision. */
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1, persisted?: boolean) => void): () => void;
   onPackIntakeChanged(listener: (state: import("./pack-intake.js").PackIntakeStateV1) => void): () => void;

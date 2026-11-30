@@ -115,6 +115,11 @@ export type ReferenceBrowserOwnerOpenRequestV3 =
       kind: "pack-intake";
       expectedRevision: number;
       expectedOwnerGeneration: number;
+    }
+  | {
+      kind: "pack-library";
+      expectedRevision: 0;
+      expectedOwnerGeneration: number;
     };
 
 export type PackReferenceBrowserOwnerSnapshotV3 =
@@ -128,6 +133,11 @@ export type PackReferenceBrowserOwnerSnapshotV3 =
       kind: "pack-intake";
       intakeId: string;
       revision: number;
+      ownerGeneration: number;
+    }
+  | {
+      kind: "pack-library";
+      revision: 0;
       ownerGeneration: number;
     };
 

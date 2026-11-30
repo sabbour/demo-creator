@@ -124,7 +124,14 @@ export function PackChatActivity({ state }: { state: PackChatActivityState }): R
                       ...(tool.failureReason ? { title: tool.failureReason } : {}),
                     },
                     statusIcon(tool.status),
-                    h("span", { className: "pack-chat-activity-tool-label" }, tool.label),
+                    h(
+                      "span",
+                      { className: "pack-chat-activity-tool-heading" },
+                      h("span", { className: "pack-chat-activity-tool-label" }, tool.label),
+                      tool.executionContext === "sandbox"
+                        ? h("span", { className: "pack-chat-activity-tool-context" }, "Sandbox")
+                        : null,
+                    ),
                     tool.status === "unknown"
                       ? h("span", { className: "pack-chat-activity-tool-outcome" }, "Result unavailable")
                       : null,
