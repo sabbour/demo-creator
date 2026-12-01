@@ -111,7 +111,10 @@ import { registerReviewScriptClipboardHandler } from "./review-script-clipboard.
 import { resourceTransferInputs, windowsCopiedFiles } from "./resource-transfer.js";
 import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
-import { registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
+import { readProjectLayout } from "./project-layout.js";
+import { registerConversationIpc, sameProjectPath } from "./conversation-ipc.js";
+import { AgentTasksAdapter } from "./agent-tasks.js";
+import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
 import { chatStreamChannel } from "../shared/chat-stream.js";
 import {
@@ -367,6 +370,10 @@ const projectLifecycle = new ProjectLifecycleStore({
   projectStore,
   recentProjects,
   settingsStore: projectSettingsStore,
+  onDeleted: async (projectId, filePath) => {
+    const binding = await chatMetadata.readProjectCopilotSession(projectId, filePath);
+    if (binding?.created) await copilot.deleteProjectSession(binding);
+  },
   trashItem: electronSmoke
     ? async (directoryPath) => {
         if (smokeFailNextTrash) {
@@ -479,6 +486,41 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
     }
   }
   await rename(source, destination);
+});
+copilot.setProjectSessionPersistence({
+  binding: async (projectId) => {
+    const context = projectStore.getOpenProjectContext();
+    if (context.project.id !== projectId) {
+      throw new Error("The Project Copilot session belongs to another Project.");
+    }
+    return chatMetadata.projectCopilotSession(context);
+  },
+  created: async (projectId, sessionId) => {
+    const context = projectStore.getOpenProjectContext();
+    if (context.project.id !== projectId) {
+      throw new Error("The Project Copilot session belongs to another Project.");
+    }
+    await chatMetadata.markCopilotSessionCreated(context, sessionId);
+  },
+  canvases: async (projectId, sessionId, openCanvases, bindings) => {
+    const context = projectStore.getOpenProjectContext();
+    if (context.project.id !== projectId) {
+      throw new Error("The Project Copilot session belongs to another Project.");
+    }
+    await chatMetadata.updateCopilotSessionCanvases(context, sessionId, openCanvases, bindings);
+  },
+});
+const agentTasks = new AgentTasksAdapter(copilot, chatMetadata);
+copilot.onAgentTaskEvent((event) => {
+  agentTasks.observe(event);
+  if ((event.event.type === "user.message" || event.event.type === "assistant.message") &&
+      projectStore.hasOpenProject()) {
+    const context = projectStore.getOpenProjectContext();
+    if (context.project.id === event.projectId) {
+      void agentTasks.refresh(context).catch((error: unknown) =>
+        console.error("Agent task history could not be saved:", error));
+    }
+  }
 });
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
@@ -1328,6 +1370,15 @@ async function rememberRecentProject(): Promise<string[]> {
     : [];
 }
 
+async function readProjectContext(filePath: string) {
+  const layout = await readProjectLayout(path.dirname(filePath));
+  return {
+    filePath,
+    project: layout.project,
+    version: layout.version,
+  };
+}
+
 async function withCurrentProjectSettingsLock<T>(action: () => Promise<T>): Promise<T> {
   if (!projectStore.hasOpenProject()) {
     return action();
@@ -1350,6 +1401,7 @@ async function openProjectFile(filePath: string): Promise<OpenProjectResponse> {
     throw new Error("Wait for the current chat request to finish.");
   }
   await autosave.flush();
+  await copilot.retireCanvasOwner();
   const snapshot = await projectStore.withProjectWriteLock(
     () => withCurrentProjectSettingsLock(async () => {
       if (projectOperationBusy()) {
@@ -2001,6 +2053,47 @@ ipcMain.handle("recent:remove", async (event, filePath: unknown) => {
   return recentProjects.remove(requiredString(filePath, "Project file path"));
 });
 
+registerConversationIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  listRecentProjects: () => recentProjects.list(),
+  resolveProject: async (owner, openForRoute) => {
+    let filePath: string;
+    if (projectStore.hasOpenProject() &&
+        sameProjectPath(projectStore.getOpenProjectContext().filePath, owner.projectFilePath)) {
+      filePath = projectStore.getOpenProjectContext().filePath;
+    } else {
+      const entry = await recentProjects.find(owner.projectFilePath);
+      if (!entry) throw new Error("This Project is not open or in recent projects.");
+      filePath = entry.projectFilePath;
+    }
+    if (openForRoute &&
+        (!projectStore.hasOpenProject() ||
+          !sameProjectPath(projectStore.getOpenProjectContext().filePath, filePath))) {
+      await openProjectFile(filePath);
+    }
+    const context = projectStore.hasOpenProject() &&
+      sameProjectPath(projectStore.getOpenProjectContext().filePath, filePath)
+      ? projectStore.getOpenProjectContext()
+      : await readProjectContext(filePath);
+    if (owner.ownerId && owner.ownerId !== context.project.id) {
+      throw new Error("The conversation owner does not match the resolved Project.");
+    }
+    if (openForRoute) {
+      await copilot.resumeProjectSession(context, () => {
+        if (!projectStore.hasOpenProject()) return false;
+        const current = projectStore.getOpenProjectContext();
+        return current.filePath === context.filePath && current.version === context.version;
+      });
+    }
+    return context;
+  },
+  metadata: chatMetadata,
+  agentTasks,
+  listPackConversations: (window) =>
+    packWorkspaces.listConversations(window as ReferenceBrowserWindow),
+});
+
 ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {
   requireTrustedAppWindow(event);
   if (discardUnsaved !== undefined && typeof discardUnsaved !== "boolean") {
@@ -2218,9 +2311,19 @@ ipcMain.handle("copilot:generate", async (_event, modelId: unknown) => {
   return copilot.generate(description, requiredString(modelId, "Model"));
 });
 
-ipcMain.handle("chat-state:load", (event) => {
+ipcMain.handle("chat-state:load", async (event) => {
   requireTrustedAppWindow(event);
-  return chatMetadata.load(projectStore.getOpenProjectContext());
+  chat.beginSessionReset();
+  try {
+    const context = projectStore.getOpenProjectContext();
+    return await loadProjectChatState(chatMetadata, copilot, agentTasks, context, () => {
+      if (!projectStore.hasOpenProject()) return false;
+      const current = projectStore.getOpenProjectContext();
+      return current.filePath === context.filePath && current.version === context.version;
+    });
+  } finally {
+    chat.endSessionReset();
+  }
 });
 
 ipcMain.handle("chat-state:session", async (event, editionIds: unknown) => {
@@ -2236,6 +2339,7 @@ ipcMain.handle("chat-state:new", async (event, editionIds: unknown) => {
   chat.beginSessionReset();
   try {
     await chat.retireOwnerForSessionReset();
+    await chatMetadata.startNewProjectCopilotSession(projectStore.getOpenProjectContext());
     const state = await chatMetadata.resetSession(projectStore.getOpenProjectContext(), targets);
     await chat.clearProposalForTargets(targets);
     return state;

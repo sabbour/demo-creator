@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ResumeSessionConfig } from "@github/copilot-sdk";
 import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
 import type { DemoProject, Story } from "./model.js";
 import { normalizeGeneratedStory, validateStory } from "./validation.js";
@@ -49,6 +50,22 @@ export interface ChatSession {
   id: string;
   editionIds: string[];
   archived: boolean;
+  parentChatId?: string | undefined;
+  agentTaskId?: string | undefined;
+  parentSessionId?: string | undefined;
+  agentStatus?: "running" | "idle" | "completed" | "failed" | "cancelled" | "interrupted" | undefined;
+  agentRevision?: number | undefined;
+  updatedAt?: string | undefined;
+  label?: string | undefined;
+}
+
+export interface ProjectCopilotSessionBinding {
+  id: string;
+  projectId: string;
+  projectFilePath: string;
+  created: boolean;
+  openCanvases: NonNullable<ResumeSessionConfig["openCanvases"]>;
+  canvasBindings?: Record<string, string>;
 }
 
 export interface CanvasContext {
@@ -64,8 +81,13 @@ export interface ChatUiState {
   schemaVersion: 2;
   projectId: string;
   projectVersion: string;
+  parentChatId?: string | undefined;
+  selectedConversationId?: string | undefined;
+  recipientId?: string | undefined;
+  conversationRevision?: number | undefined;
   messages: ChatHistoryEntry[];
   sessions: ChatSession[];
+  copilotSession?: ProjectCopilotSessionBinding | undefined;
   canvases: CanvasContext[];
   activeCanvasInstanceId: string | null;
   selectedEditionId: string | null;
@@ -562,9 +584,20 @@ const chatUiStateV1Schema = z.object({
 
 const chatSessionSchema = z.object({
   id: z.string().uuid(),
-  editionIds: z.array(nonBlank).min(1),
-  archived: z.boolean()
+  editionIds: z.array(nonBlank),
+  archived: z.boolean(),
+  parentChatId: nonBlank.optional(),
+  agentTaskId: nonBlank.optional(),
+  parentSessionId: nonBlank.optional(),
+  agentStatus: z.enum(["running", "idle", "completed", "failed", "cancelled", "interrupted"]).optional(),
+  agentRevision: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().datetime().optional(),
+  label: nonBlank.optional(),
 }).strict().superRefine((session, context) => {
+  if ((!session.agentTaskId && session.editionIds.length === 0) ||
+      (session.agentTaskId && (!session.parentSessionId || !session.agentStatus || session.agentRevision === undefined))) {
+    context.addIssue({ code: "custom", message: "A chat session binding is incomplete." });
+  }
   if (new Set(session.editionIds).size !== session.editionIds.length ||
       session.editionIds.some((id, index) => index > 0 && session.editionIds[index - 1]! > id)) {
     context.addIssue({ code: "custom", message: "Chat session edition IDs must be unique and sorted." });
@@ -575,8 +608,30 @@ const chatUiStateSchema = z.object({
   schemaVersion: z.literal(2),
   projectId: nonBlank,
   projectVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  parentChatId: nonBlank.optional(),
+  selectedConversationId: nonBlank.optional(),
+  recipientId: nonBlank.optional(),
+  conversationRevision: z.number().int().nonnegative().optional(),
   messages: z.array(chatHistoryEntrySchema).max(200),
   sessions: z.array(chatSessionSchema).max(200),
+  copilotSession: z.object({
+    id: z.string().uuid(),
+    projectId: nonBlank,
+    projectFilePath: nonBlank,
+    created: z.boolean(),
+    canvasBindings: z.record(nonBlank, nonBlank).optional(),
+    openCanvases: z.array(z.object({
+      instanceId: nonBlank,
+      extensionId: nonBlank,
+      extensionName: z.string().optional(),
+      canvasId: nonBlank,
+      icon: z.string().optional(),
+      title: z.string().optional(),
+      status: z.string().optional(),
+      url: z.string().optional(),
+      input: z.json().optional()
+    }).strict()).max(100)
+  }).strict().optional(),
   canvases: z.array(canvasContextSchema),
   activeCanvasInstanceId: nonBlank.nullable(),
   selectedEditionId: nonBlank.nullable()
@@ -584,19 +639,29 @@ const chatUiStateSchema = z.object({
   const instanceIds = new Set<string>();
   const canvasKeys = new Set<string>();
   const sessionIds = new Set<string>();
+  const agentTaskIds = new Set<string>();
   const activeScopes = new Set<string>();
   const sessions = new Map<string, ChatSession>();
   for (const session of state.sessions) {
+    if (session.parentChatId && session.parentChatId !== `project:${state.projectId}:chat`) {
+      context.addIssue({ code: "custom", message: "A chat session belongs to another parent chat." });
+    }
     if (sessionIds.has(session.id)) {
       context.addIssue({ code: "custom", message: `Duplicate chat session "${session.id}".` });
     }
     sessionIds.add(session.id);
     sessions.set(session.id, session);
+    if (session.agentTaskId) {
+      if (agentTaskIds.has(session.agentTaskId)) {
+        context.addIssue({ code: "custom", message: `Duplicate agent task "${session.agentTaskId}".` });
+      }
+      agentTaskIds.add(session.agentTaskId);
+    }
     const scope = JSON.stringify(session.editionIds);
-    if (!session.archived && activeScopes.has(scope)) {
+    if (!session.archived && !session.agentTaskId && activeScopes.has(scope)) {
       context.addIssue({ code: "custom", message: "A target scope cannot have more than one current chat session." });
     }
-    if (!session.archived) activeScopes.add(scope);
+    if (!session.archived && !session.agentTaskId) activeScopes.add(scope);
   }
   for (const message of state.messages) {
     if (!message.sessionId) continue;
@@ -604,6 +669,19 @@ const chatUiStateSchema = z.object({
     if (!session || JSON.stringify(session.editionIds) !== JSON.stringify(message.targetEditionIds)) {
       context.addIssue({ code: "custom", message: "A chat message does not match its saved session." });
     }
+  }
+  const allowedConversations = new Set([
+    `project:${state.projectId}:chat`,
+    ...state.sessions
+      .filter((session) => session.agentTaskId && !session.archived)
+      .map((session) => session.id)
+  ]);
+  if (state.selectedConversationId && !allowedConversations.has(state.selectedConversationId)) {
+    context.addIssue({ code: "custom", message: "The selected conversation does not belong to this project." });
+  }
+  if (state.recipientId && state.recipientId !== `project:${state.projectId}:chat` &&
+      !state.sessions.some((session) => session.id === state.recipientId && session.agentTaskId)) {
+    context.addIssue({ code: "custom", message: "The reply recipient does not belong to this project." });
   }
   for (const canvas of state.canvases) {
     if (instanceIds.has(canvas.instanceId)) {
@@ -622,6 +700,9 @@ const chatUiStateSchema = z.object({
   if (state.activeCanvasInstanceId && !instanceIds.has(state.activeCanvasInstanceId)) {
     context.addIssue({ code: "custom", message: "The active canvas instance does not exist." });
   }
+  if (state.copilotSession && state.copilotSession.projectId !== state.projectId) {
+    context.addIssue({ code: "custom", message: "The Copilot session belongs to another Project." });
+  }
 });
 
 export interface StoryDiffEntry {
@@ -638,7 +719,7 @@ export interface StoryDiffEntry {
 export function validateChatUiState(value: unknown): ChatUiState {
   const legacy = chatUiStateV1Schema.safeParse(value);
   if (legacy.success) {
-    return chatUiStateSchema.parse({
+    return validateChatUiState({
       ...legacy.data,
       schemaVersion: 2,
       messages: legacy.data.messages.map((message) => ({
@@ -649,7 +730,42 @@ export function validateChatUiState(value: unknown): ChatUiState {
       sessions: []
     });
   }
-  return chatUiStateSchema.parse(value);
+  const parsed = chatUiStateSchema.parse(value);
+  const parentChatId = `project:${parsed.projectId}:chat`;
+  if (parsed.parentChatId && parsed.parentChatId !== parentChatId) {
+    throw new Error("The parent chat belongs to another project.");
+  }
+  const sessions = parsed.sessions.map((session) => ({
+    ...session,
+    parentChatId
+  }));
+  const selectedConversationId = parsed.selectedConversationId ?? parentChatId;
+  const taskIds = new Set(
+    sessions.filter((session) => session.agentTaskId && !session.archived).map((session) => session.id),
+  );
+  const recipientId = parsed.recipientId ?? parentChatId;
+  if (parsed.selectedConversationId &&
+      parsed.selectedConversationId !== parentChatId &&
+      !taskIds.has(parsed.selectedConversationId)) {
+    throw new Error("The selected conversation does not belong to this project.");
+  }
+  if (parsed.recipientId && parsed.recipientId !== parentChatId && !taskIds.has(parsed.recipientId)) {
+    throw new Error("The reply recipient does not belong to this project.");
+  }
+  return chatUiStateSchema.parse({
+    ...parsed,
+    parentChatId,
+    selectedConversationId,
+    recipientId,
+    conversationRevision: parsed.conversationRevision ?? 0,
+    ...(parsed.copilotSession ? {
+      copilotSession: {
+        ...parsed.copilotSession,
+        openCanvases: structuredClone(parsed.copilotSession.openCanvases)
+      }
+    } : {}),
+    sessions
+  }) as ChatUiState;
 }
 
 function isHttpUrl(value: string): boolean {
@@ -700,6 +816,10 @@ export function defaultChatUiState(projectId: string, projectVersion: string, in
     schemaVersion: 2,
     projectId,
     projectVersion,
+    parentChatId: `project:${projectId}:chat`,
+    selectedConversationId: `project:${projectId}:chat`,
+    recipientId: `project:${projectId}:chat`,
+    conversationRevision: 0,
     messages: [],
     sessions: [],
     canvases: [{ instanceId, type: "project", projectId }],

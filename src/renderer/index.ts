@@ -1,5 +1,16 @@
 import { resetReviewState } from "../shared/drafts.js";
 import { restoreChatModelSelection } from "./chat-model-selection.js";
+import {
+  conversationDeliveryError,
+  conversationStatusLabel,
+  orderConversationInbox,
+  selectedConversationRecipient,
+  type ConversationInboxItem,
+} from "./conversation-model.js";
+import type {
+  ConversationRecord,
+  ConversationTranscript,
+} from "../shared/conversation.js";
 import type { ChatModelPreference } from "../shared/app-settings.js";
 import {
   browserPageArea,
@@ -232,6 +243,77 @@ const root = document.querySelector<HTMLElement>("#app");
 if (!root) {
   throw new Error("The app view could not be loaded.");
 }
+
+function renderChatRecipient(): void {
+  const recipient = document.getElementById("chat-recipient");
+  if (!recipient) return;
+  const isPackChild = Boolean(packChatWorkspaceSnapshot || packIntakeState);
+  const recipientLabel = packScreen
+    ? isPackChild
+      ? packChatWorkspaceSnapshot?.brief.product.name ??
+        packIntakeState?.scope.productName.trim() ?? "Pack"
+      : "Library chat"
+    : isHomeDestination() ? "Setup chat"
+      : `${project?.name || "Project"} chat`;
+  recipient.replaceChildren();
+  recipient.append(
+    textElement("span", "To", "chat-recipient-label"),
+    textElement(
+      "strong",
+      replyToSelectedTask && selectedProjectConversation
+        ? selectedProjectConversation.label
+        : recipientLabel,
+      "chat-recipient-name",
+    ),
+  );
+  if (!packScreen && !isHomeDestination() && selectedProjectConversation?.kind === "agent-task") {
+    recipient.append(
+      button(
+        replyToSelectedTask ? "Replying to task" : "Reply to task",
+        async () => {
+          const task = selectedProjectConversation;
+          const canvasInstanceId = chatState?.activeCanvasInstanceId;
+          if (!task || !task.projectFilePath || !task.projectVersion || !canvasInstanceId) return;
+          try {
+            const route = await window.demoCreator.setConversationRoute({
+              owner: {
+                ownerType: "project",
+                ownerId: task.ownerId,
+                projectFilePath: task.projectFilePath,
+              },
+              conversationId: task.id,
+              recipientId: replyToSelectedTask
+                ? task.parentChatId
+                : selectedConversationRecipient(task, true),
+              canvasInstanceId,
+              expectedProjectVersion: task.projectVersion,
+              expectedConversationRevision: selectedProjectConversationRevision(),
+            });
+            replyToSelectedTask = route.recipientId === task.sessionId;
+            if (chatState) {
+              chatState.selectedConversationId = route.conversationId;
+              chatState.recipientId = route.recipientId;
+              chatState.conversationRevision = route.conversationRevision;
+            }
+            selectedProjectTranscriptError = "";
+            renderChatRecipient();
+          } catch (error) {
+            selectedProjectTranscriptError = rendererErrorText(
+              error,
+              "The reply recipient could not be changed.",
+            );
+            renderChatPanel();
+          }
+        },
+        { className: "button button-quiet chat-recipient-action" },
+      ),
+      button("Back to Project chat", () => { void selectProjectParentConversation(); }, {
+        className: "button button-quiet chat-recipient-action",
+      }),
+    );
+  }
+}
+
 root.innerHTML = `
   <div class="app-shell">
     <header class="app-topbar" aria-label="Demo Creator window">
@@ -341,6 +423,7 @@ root.innerHTML = `
             <div id="chat-history" class="chat-history" role="log" aria-live="polite" aria-relevant="additions text" aria-busy="false"></div>
             <p id="chat-request-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
             <div id="chat-live-card" class="chat-live-card" hidden></div>
+            <div id="chat-recipient" class="chat-recipient" role="status" aria-live="polite"></div>
             <details id="chat-preview" class="chat-preview" hidden>
               <summary>Request details</summary>
               <p id="chat-preview-context" class="chat-card-context"></p>
@@ -669,6 +752,9 @@ async function selectHomeDestination(): Promise<void> {
     if (packScreen) return;
   }
   if (isHomeDestination()) {
+    welcomeSetupOpen = false;
+    void refreshConversationRecords();
+    render();
     if (welcomeChatLoadError || !welcomeChatContextId) await retryWelcomeChatLoad();
     return;
   }
@@ -690,10 +776,133 @@ async function selectHomeDestination(): Promise<void> {
   chatMessageInput.value = welcomeChatState.draft;
   composerValueBeforeInput = welcomeChatState.draft;
   homeSelected = true;
+  welcomeSetupOpen = false;
   welcomeChatLoading = true;
   welcomeChatLoadError = "";
   render();
+  void refreshConversationRecords();
   await retryWelcomeChatLoad();
+}
+
+async function refreshConversationRecords(): Promise<void> {
+  if (conversationRecordsLoading) return;
+  conversationRecordsLoading = true;
+  conversationRecordsError = "";
+  try {
+    conversationRecords = await window.demoCreator.listConversationRecords();
+  } catch (error) {
+    conversationRecordsError = rendererErrorText(error, "Work could not be loaded.");
+  } finally {
+    conversationRecordsLoading = false;
+    if (isHomeDestination() && !welcomeSetupOpen) renderContent();
+    else renderSidebar();
+  }
+}
+
+function projectConversationRecords(): ConversationRecord[] {
+  if (!project || !activeProjectFilePath) return [];
+  return conversationRecords.filter((record) =>
+    record.ownerType === "project" && record.ownerId === project?.id);
+}
+
+async function selectProjectConversation(
+  record: ConversationRecord,
+  replyToTask = false,
+): Promise<void> {
+  if (!project || !activeProjectFilePath || !record.projectVersion) return;
+  selectedProjectTranscriptError = "";
+  selectedProjectTranscriptLoading = true;
+  selectedProjectConversation = record;
+  replyToSelectedTask = replyToTask;
+  selectedProjectTranscript = null;
+  renderChatPanel();
+  try {
+    const transcript = await window.demoCreator.loadConversationTranscript({
+      owner: {
+        ownerType: "project",
+        ownerId: record.ownerId,
+        projectFilePath: activeProjectFilePath,
+      },
+      conversationId: record.id,
+      expectedProjectVersion: record.projectVersion,
+    });
+    selectedProjectTranscript = transcript;
+    const canvasInstanceId = chatState?.activeCanvasInstanceId;
+    if (!canvasInstanceId) throw new Error("Select a Canvas before opening a task.");
+    const route = await window.demoCreator.setConversationRoute({
+      owner: {
+        ownerType: "project",
+        ownerId: record.ownerId,
+        projectFilePath: activeProjectFilePath,
+      },
+      conversationId: record.id,
+      recipientId: selectedConversationRecipient(record, replyToTask),
+      canvasInstanceId,
+      expectedProjectVersion: transcript.projectVersion,
+      expectedConversationRevision: transcript.conversationRevision,
+    });
+    if (chatState) {
+      chatState.selectedConversationId = route.conversationId;
+      chatState.recipientId = route.recipientId;
+      chatState.conversationRevision = route.conversationRevision;
+    }
+  } catch (error) {
+    selectedProjectTranscriptError = rendererErrorText(
+      error,
+      "The task transcript could not be loaded.",
+    );
+  } finally {
+    selectedProjectTranscriptLoading = false;
+    render();
+  }
+}
+
+async function selectProjectParentConversation(): Promise<void> {
+  const task = selectedProjectConversation;
+  const canvasInstanceId = chatState?.activeCanvasInstanceId;
+  if (task?.kind === "agent-task" && task.projectFilePath &&
+      task.projectVersion && canvasInstanceId) {
+    try {
+      const route = await window.demoCreator.setConversationRoute({
+        owner: {
+          ownerType: "project",
+          ownerId: task.ownerId,
+          projectFilePath: task.projectFilePath,
+        },
+        conversationId: task.id,
+        recipientId: task.parentChatId,
+        canvasInstanceId,
+        expectedProjectVersion: task.projectVersion,
+        expectedConversationRevision: selectedProjectConversationRevision(),
+      });
+      if (chatState) {
+        chatState.selectedConversationId = route.conversationId;
+        chatState.recipientId = route.recipientId;
+        chatState.conversationRevision = route.conversationRevision;
+      }
+    } catch (error) {
+      selectedProjectTranscriptError = rendererErrorText(
+        error,
+        "The Project chat recipient could not be restored.",
+      );
+      renderChatPanel();
+      return;
+    }
+  }
+  selectedProjectConversation = projectConversationRecords().find(
+    (record) => record.kind === "parent",
+  ) ?? null;
+  selectedProjectTranscript = null;
+  selectedProjectTranscriptError = "";
+  replyToSelectedTask = false;
+  if (chatState && chatState.parentChatId) chatState.recipientId = chatState.parentChatId;
+  render();
+}
+
+function selectedProjectConversationRevision(): number {
+  return selectedProjectTranscript?.conversationRevision ??
+    selectedProjectConversation?.conversationRevision ??
+    chatState?.conversationRevision ?? 0;
 }
 
 async function selectProjectDestination(): Promise<void> {
@@ -726,6 +935,58 @@ async function selectProjectDestination(): Promise<void> {
     lastComposerSelection = { start, end };
   }
   render();
+  void refreshLibraryConversationItems();
+}
+
+async function refreshLibraryConversationItems(): Promise<void> {
+  const generation = ++libraryConversationGeneration;
+  libraryConversationLoading = true;
+  libraryConversationError = "";
+  renderSidebar();
+  try {
+    const items = await window.demoCreator.listPackWorkspaces();
+    if (generation !== libraryConversationGeneration) return;
+    libraryConversationItems = items;
+  } catch (error) {
+    if (generation === libraryConversationGeneration) {
+      libraryConversationError = rendererErrorText(error, "Library chats could not be loaded.");
+    }
+  } finally {
+    if (generation === libraryConversationGeneration) {
+      libraryConversationLoading = false;
+      renderSidebar();
+    }
+  }
+}
+
+async function openLibraryChat(): Promise<void> {
+  if (!packScreen) {
+    await openPackWorkspace();
+    return;
+  }
+  await leavePackForList();
+}
+
+async function openLibraryConversation(item: PackWorkspaceListItemV1): Promise<void> {
+  if (item.kind === "invalid") return;
+  await openPackWorkspace();
+  if (!packScreen) return;
+  try {
+    if (item.kind === "intake") {
+      packIntakeState = await window.demoCreator.openPackIntake(item.intakeId);
+      packChatWorkspaceSnapshot = null;
+      disposePackCreator?.openIntake();
+    } else {
+      const snapshot = await window.demoCreator.loadPackWorkspace(item.workspaceId);
+      if (!snapshot) throw new Error("The Pack session could not be loaded.");
+      await updatePackWorkspace(snapshot);
+      disposePackCreator?.openWorkspace(snapshot);
+    }
+    render();
+  } catch (error) {
+    packChatNotice = rendererErrorText(error, "The Pack session could not be opened.");
+    renderChatPanel();
+  }
 }
 
 async function openProjectOverview(): Promise<void> {
@@ -734,8 +995,23 @@ async function openProjectOverview(): Promise<void> {
     await runPackOperation(async () => { await closePackWorkspace(); });
     if (packScreen) return;
   }
+
   await selectProjectDestination();
   if (!homeSelected) openCanvas("project", undefined, undefined, undefined, "nav-project");
+}
+
+async function openWelcomeSetup(): Promise<void> {
+  if (packScreen) {
+    if (packBusy) return;
+    await runPackOperation(async () => { await closePackWorkspace(); });
+    if (packScreen) return;
+  }
+  if (!homeSelected) await selectHomeDestination();
+  welcomeSetupOpen = true;
+  homeSelected = true;
+  render();
+  if (!welcomeChatContextId || welcomeChatLoadError) await retryWelcomeChatLoad();
+  requestAnimationFrame(() => chatMessageInput.focus());
 }
 
 const sidebar = mustGet<HTMLElement>("#sidebar");
@@ -1019,6 +1295,7 @@ let savedProject: DemoProject | null = null;
 let activeProjectFilePath: string | null = null;
 let activeProjectLayoutVersion: 1 | 2 | undefined;
 let homeSelected = false;
+let welcomeSetupOpen = false;
 let projectChatDraft = "";
 let projectChatSelection = { start: 0, end: 0 };
 let savedFingerprint = "";
@@ -1067,6 +1344,18 @@ let packView: "editor" = "editor";
 let packComponentName: string | null = null;
 let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
+let libraryConversationItems: PackWorkspaceListItemV1[] = [];
+let libraryConversationLoading = false;
+let libraryConversationError = "";
+let libraryConversationGeneration = 0;
+let conversationRecords: ConversationRecord[] = [];
+let conversationRecordsLoading = false;
+let conversationRecordsError = "";
+let selectedProjectConversation: ConversationRecord | null = null;
+let selectedProjectTranscript: ConversationTranscript | null = null;
+let selectedProjectTranscriptError = "";
+let selectedProjectTranscriptLoading = false;
+let replyToSelectedTask = false;
 let packEditorPanel: HTMLElement | null = null;
 let packChatState: PackChatStateV1 | null = null;
 const usedPackChatA2UIActions = new Set<string>();
@@ -3361,7 +3650,7 @@ function renderCanvasHost(): void {
   const browserOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
   const canvasHeader = mustGet<HTMLElement>("#canvas-header");
   canvasHeader.classList.toggle("pack-mode", packScreen);
-  canvasTitle.hidden = packScreen;
+  canvasTitle.hidden = packScreen || (!welcomeSetupOpen && isHomeDestination());
   renderWorkspaceBreadcrumb();
   const ownsActiveCanvas = Boolean(
     selectedEdition &&
@@ -3550,10 +3839,10 @@ function renderWorkspaceBreadcrumb(): void {
     const currentTitle = savedTitle ??
       (packIntakeState ? packIntakeState.scope.productName.trim() || "New Pack" : "");
     if (!currentTitle) {
-      renderBreadcrumb(breadcrumb, [{ label: "Packs" }]);
+      renderBreadcrumb(breadcrumb, [{ label: "Library" }]);
       return;
     }
-    const parts: WorkspaceBreadcrumbPart[] = [{ label: "Packs", destination: leavePackForList }];
+    const parts: WorkspaceBreadcrumbPart[] = [{ label: "Library", destination: leavePackForList }];
     if (packComponentName) {
       parts.push(
         { label: currentTitle, destination: () => disposePackCreator?.openOverview() },
@@ -3566,7 +3855,7 @@ function renderWorkspaceBreadcrumb(): void {
     return;
   }
   if (isHomeDestination() || !project) {
-    renderBreadcrumb(breadcrumb, [{ label: "Home" }]);
+    renderBreadcrumb(breadcrumb, [{ label: welcomeSetupOpen ? "New project" : "Home" }]);
     return;
   }
   const projectName = project.name || "Untitled project";
@@ -4525,8 +4814,13 @@ function chatAgentLabel(
 }
 
 function renderChatPanel(): void {
-  const isWelcome = isHomeDestination() && !packScreen;
+  const isInbox = isHomeDestination() && !welcomeSetupOpen && !packScreen;
+  const isWelcome = isHomeDestination() && welcomeSetupOpen && !packScreen;
   const isPackChat = packScreen;
+  chatPanel.classList.toggle("chat-panel-inbox", isInbox);
+  workspaceBody.classList.toggle("home-inbox", isInbox);
+  renderChatRecipient();
+  if (isInbox) return;
   updateM1dReferenceBrowserPanel();
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
     Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)));
@@ -4761,7 +5055,19 @@ function renderChatPanel(): void {
         : "No edition story is included.";
   renderChatScopeDisclosure(selection);
 
-  const canSend = (isClearChatCommand(chatMessageInput.value) ||
+  const replyingToTask = Boolean(
+    replyToSelectedTask && selectedProjectConversation?.kind === "agent-task",
+  );
+  const canSend = replyingToTask ? Boolean(
+      selectedProjectTranscript &&
+      chatState?.activeCanvasInstanceId &&
+      chatMessageInput.value.trim() &&
+      !selectedProjectTranscriptLoading &&
+      !selectedProjectTranscriptError &&
+      !chatBusy &&
+      !chatRequestActive &&
+      !localVoiceController?.sendBlocked
+    ) : (isClearChatCommand(chatMessageInput.value) ||
     Boolean(parsePackSlashCommand(chatMessageInput.value)))
     ? Boolean(
       project &&
@@ -5749,6 +6055,10 @@ function findCurrentChatSession(state = chatState): string {
 
 function syncCurrentChatSession(): void {
   currentChatSessionId = findCurrentChatSession();
+}
+
+function displayedProjectSessionId(): string {
+  return currentChatSessionId;
 }
 
 function proposalMatchesChatScope(selection = getChatSelection()): boolean {
@@ -8129,11 +8439,16 @@ function renderChatHistory(): void {
     restoreActivityFocus(activityFocus);
     return;
   }
+  if (selectedProjectConversation?.kind === "agent-task") {
+    renderSelectedProjectTranscript();
+    restoreActivityFocus(activityFocus);
+    return;
+  }
   syncCurrentChatSession();
   chatHistory.setAttribute("aria-busy", String(chatRequestActive || chatTranscriptQuiet));
   chatHistory.setAttribute("aria-live", chatTranscriptQuiet ? "off" : "polite");
   const entries = chatState?.messages.filter((message) =>
-    currentChatSessionId && message.sessionId === currentChatSessionId
+    displayedProjectSessionId() && message.sessionId === displayedProjectSessionId()
   ) ?? [];
   const nodes: HTMLElement[] = [];
   if (!entries.length && !chatStream?.text && !chatBusy && !generating) {
@@ -8148,6 +8463,45 @@ function renderChatHistory(): void {
     empty.classList.add("chat-empty");
     if (target) empty.append(storyPromptExamples());
     nodes.push(empty);
+  }
+
+  function renderSelectedProjectTranscript(): void {
+    const previousScrollTop = chatHistory.scrollTop;
+    chatHistory.replaceChildren();
+    if (selectedProjectTranscriptLoading) {
+      chatHistory.append(fluentChatProgress("Loading task transcript…"));
+      return;
+    }
+    if (selectedProjectTranscriptError) {
+      const error = emptyState(
+        "warning",
+        "Task transcript unavailable",
+        selectedProjectTranscriptError,
+      );
+      error.setAttribute("role", "alert");
+      chatHistory.append(error);
+      return;
+    }
+    const messages = selectedProjectTranscript?.messages ?? [];
+    if (!messages.length) {
+      chatHistory.append(emptyState(
+        "copilot",
+        selectedProjectConversation?.label ?? "Project task",
+        "This task has no transcript messages yet.",
+      ));
+      return;
+    }
+    for (const message of messages) {
+      const article = document.createElement("article");
+      article.className = `chat-message chat-message-${message.role}`;
+      const body = document.createElement("div");
+      body.className = "chat-message-body";
+      body.append(renderChatMarkdown(message.text, (url) =>
+        run(() => window.demoCreator.openExternalLink(url))));
+      article.append(body);
+      chatHistory.append(article);
+    }
+    chatHistory.scrollTop = previousScrollTop || chatHistory.scrollHeight;
   }
   for (const entry of entries) {
     let cached = chatRenderedMessageNodes.get(entry.id);
@@ -8223,8 +8577,10 @@ function renderChatHistoryEntry(
   const disclosure = "\n\nSent: project description only";
   if (entry.role === "assistant" && entry.outcome === "failed") {
     const failure = chatFailure?.messageId === entry.id ? chatFailure : null;
+    const resumeFailed = entry.text.endsWith("Retry or start a new session.");
     body.append(fluentChatError(entry.text, failure?.requestId ?? "",
-        () => { if (failure) run(failure.retry); }, !failure || isWorkspaceBusy()));
+        () => { if (failure) run(failure.retry); }, !failure || isWorkspaceBusy(),
+        resumeFailed ? { run: () => run(startNewStoryChat), disabled: isWorkspaceBusy() } : undefined));
   } else if (entry.role === "assistant") {
     body.append(renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url))));
   } else {
@@ -10436,6 +10792,10 @@ async function loadChatState(freshProject = false): Promise<string> {
   metadataNeedsRetry = restored.needsRetry || chatMetadataRestoreFailure;
   chatSelectedEditionId = restored.state.selectedEditionId ?? project.editions[0]?.id ?? "";
   chatSessionScopeOverride = null;
+  selectedProjectConversation = null;
+  selectedProjectTranscript = null;
+  selectedProjectTranscriptError = "";
+  replyToSelectedTask = false;
   const active = restored.state.canvases.find((canvas) =>
     canvas.instanceId === restored.state.activeCanvasInstanceId
   );
@@ -10455,6 +10815,12 @@ async function loadChatState(freshProject = false): Promise<string> {
     setChatStateMessage("");
   }
   render();
+  if (restored.resumeError) {
+    chatStateStatus.replaceChildren(fluentChatError(
+      restored.resumeError, "", () => run(async () => { await loadChatState(); }),
+      isWorkspaceBusy(), { run: () => run(startNewStoryChat), disabled: isWorkspaceBusy() },
+    ));
+  }
   return notice;
 }
 
@@ -10494,6 +10860,10 @@ function restoreChatStateAfterReload(state: ChatUiState, projectVersion: string)
   chatState = restored;
   chatSelectedEditionId = restored.selectedEditionId ?? project.editions[0]?.id ?? "";
   chatSessionScopeOverride = null;
+  selectedProjectConversation = null;
+  selectedProjectTranscript = null;
+  selectedProjectTranscriptError = "";
+  replyToSelectedTask = false;
   const active = restored.canvases.find((canvas) =>
     canvas.instanceId === restored.activeCanvasInstanceId
   );
@@ -11001,6 +11371,53 @@ async function finishWelcomeProjectCreation(
   setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0 || chatMetadataRestoreFailure);
 }
 
+async function sendSelectedTaskMessage(message: string): Promise<void> {
+  const task = selectedProjectConversation;
+  const transcript = selectedProjectTranscript;
+  const canvasInstanceId = chatState?.activeCanvasInstanceId;
+  if (!task || !transcript || !task.projectFilePath || !task.projectVersion || !canvasInstanceId) {
+    setNotice("The selected task is no longer available. Inspect it again before sending.", true);
+    return;
+  }
+  if (!message.trim()) {
+    setNotice("Enter a message before you send.", true);
+    return;
+  }
+  try {
+    const route = await window.demoCreator.setConversationRoute({
+      owner: {
+        ownerType: "project",
+        ownerId: task.ownerId,
+        projectFilePath: task.projectFilePath,
+      },
+      conversationId: task.id,
+      recipientId: task.sessionId!,
+      canvasInstanceId,
+      expectedProjectVersion: transcript.projectVersion,
+      expectedConversationRevision: transcript.conversationRevision,
+      message,
+    });
+    const deliveryError = conversationDeliveryError(route.delivery);
+    if (deliveryError) throw new Error(deliveryError);
+    chatMessageInput.value = "";
+    composerValueBeforeInput = "";
+    if (chatState) {
+      chatState.selectedConversationId = route.conversationId;
+      chatState.recipientId = route.recipientId;
+      chatState.conversationRevision = route.conversationRevision;
+    }
+    setNotice("Message sent to the task.");
+    await selectProjectConversation(task, true);
+  } catch (error) {
+    selectedProjectTranscriptError = rendererErrorText(
+      error,
+      "The message was not sent to the task.",
+    );
+    setNotice(selectedProjectTranscriptError, true);
+    renderChatPanel();
+  }
+}
+
 async function sendChatRequest(): Promise<void> {
   if (chatRequestActive) {
     await stopChatRequest();
@@ -11016,10 +11433,15 @@ async function sendChatRequest(): Promise<void> {
     renderChatPanel();
     return;
   }
+  if (replyToSelectedTask && selectedProjectConversation?.kind === "agent-task") {
+    await sendSelectedTaskMessage(chatMessageInput.value);
+    return;
+  }
   const message = chatMessageInput.value;
   if (!project || !chatState || isWorkspaceBusy() || !copilotReady || metadataNeedsRetry) {
     return;
   }
+
   if (!message.trim()) {
     throw new Error("Enter a message before you send.");
   }
@@ -12982,12 +13404,12 @@ function recentProjectTreeRow(entry: RecentProject): HTMLElement {
       renderSidebar();
       throw error;
     }
-  }, { className: "nav-item", ariaLabel: `Open ${entry.name}` });
+  }, { className: "nav-item", ariaLabel: `Open ${entry.name} chat and Canvas` });
   open.setAttribute("aria-description", entry.projectFilePath);
   updateFluentButton(open, { children: [
     fluentIconContainerElement("chevron-right", "nav-icon"),
     fluentIconContainerElement("folder", "nav-icon"),
-    fluentTextElement("span", entry.name, "nav-label")
+    fluentTextElement("span", `${entry.name} chat`, "nav-label")
   ] });
   open.querySelector("button")?.setAttribute("aria-expanded", "false");
   open.addEventListener("keydown", event => {
@@ -13037,16 +13459,44 @@ function renderSidebar(): void {
     fluentTextElement("span", "Home", "nav-label")
   ] });
   if (isHomeDestination() && !packScreen) home.setAttribute("aria-current", "page");
-  const packs = button("Packs", openPackWorkspace, {
+  const library = button("Library", () => { void openLibraryChat(); }, {
     className: `nav-item${packScreen ? " active" : ""}`,
-    ariaLabel: "Packs"
+    ariaLabel: "Library"
   });
-  updateFluentButton(packs, { children: [
+  updateFluentButton(library, { children: [
     fluentIconContainerElement("restore", "nav-icon"),
-    fluentTextElement("span", "Packs", "nav-label")
+    fluentTextElement("span", "Library chat", "nav-label")
   ] });
-  if (packScreen) packs.setAttribute("aria-current", "page");
-  appNavigation.append(home, packs);
+  if (packScreen && !packChatWorkspaceSnapshot && !packIntakeState) {
+    library.setAttribute("aria-current", "page");
+  }
+  appNavigation.append(home, library);
+  const libraryChildren = document.createElement("div");
+  libraryChildren.className = "conversation-children";
+  libraryChildren.setAttribute("role", "group");
+  libraryChildren.setAttribute("aria-label", "Library child sessions");
+  for (const item of libraryConversationItems.filter((entry) => entry.kind !== "invalid")) {
+    const child = button(item.name || "Pack", () => { void openLibraryConversation(item); }, {
+      className: `nav-item conversation-child${
+        packScreen && (
+          ("workspaceId" in item && packChatWorkspaceSnapshot?.workspaceId === item.workspaceId) ||
+          ("intakeId" in item && packIntakeState?.intakeId === item.intakeId)
+        ) ? " active" : ""
+      }`,
+      ariaLabel: `Open ${item.name || "Pack"} chat`,
+    });
+    updateFluentButton(child, { children: [
+      fluentIconContainerElement("document", "nav-icon"),
+      fluentTextElement("span", item.name || "Pack", "nav-label"),
+    ] });
+    libraryChildren.append(child);
+  }
+  if (libraryConversationError) {
+    libraryChildren.append(textElement("p", libraryConversationError, "sidebar-empty"));
+  } else if (libraryConversationLoading && libraryConversationItems.length === 0) {
+    libraryChildren.append(textElement("p", "Loading Library chats…", "sidebar-empty"));
+  }
+  appNavigation.append(libraryChildren);
 
   const heading = document.createElement("div");
   heading.className = "sidebar-header";
@@ -13191,6 +13641,35 @@ function renderSidebar(): void {
   });
   addReference.id = "add-reference-nav";
   projectHeading.append(projectToggle, projectFolder, projectTitle);
+  const projectChatRow = navButton(`${projectName} chat`, { kind: "project" }, "project");
+  projectChatRow.id = "nav-project-chat";
+  projectChatRow.addEventListener("click", () => { void selectProjectParentConversation(); });
+  projectChildren.append(projectChatRow);
+  const taskList = document.createElement("div");
+  taskList.className = "conversation-children project-task-list";
+  taskList.setAttribute("role", "group");
+  taskList.setAttribute("aria-label", `${projectName} agent tasks`);
+  const records = projectConversationRecords();
+  for (const task of records.filter((record) => record.kind === "agent-task")) {
+    const row = button("", () => { void selectProjectConversation(task); }, {
+      className: `nav-item conversation-child${
+        selectedProjectConversation?.id === task.id ? " active" : ""
+      }`,
+      ariaLabel: `Open ${task.label}, ${conversationStatusLabel(task.status)}`,
+    });
+    updateFluentButton(row, { children: [
+      fluentIconContainerElement("document", "nav-icon"),
+      fluentTextElement("span", task.label, "nav-label"),
+      fluentTextElement("span", conversationStatusLabel(task.status), "conversation-status"),
+    ] });
+    taskList.append(row);
+  }
+  if (conversationRecordsError) {
+    taskList.append(textElement("p", conversationRecordsError, "sidebar-empty"));
+  } else if (conversationRecordsLoading && records.length === 0) {
+    taskList.append(textElement("p", "Loading Project tasks…", "sidebar-empty"));
+  }
+  projectChildren.append(taskList);
   const referenceRow = document.createElement("div");
   referenceRow.className = "project-nav-row project-reference-group";
   const referenceList = document.createElement("div");
@@ -14138,26 +14617,22 @@ function renderContent(): void {
     return;
   }
   if (isHomeDestination()) {
-    const welcome = document.createElement("div");
-    welcome.className = "welcome";
-    welcome.append(fluentIcon("document", "welcome-icon"));
-    welcome.append(textElement("h1", "Shape your demo story"));
-    welcome.append(textElement(
-      "p",
-      "Select a project in the list, or create a new project.",
-      "welcome-copy"
-    ));
-    const actions = document.createElement("div");
-    actions.className = "welcome-actions";
-    if (project) {
-      actions.append(button("Return to project", openProjectOverview, {
-        className: "button button-primary"
-      }));
+    if (welcomeSetupOpen) {
+      const welcome = document.createElement("div");
+      welcome.className = "welcome welcome-setup";
+      welcome.append(
+        fluentIcon("sparkle", "welcome-icon"),
+        textElement("h1", "Create a project"),
+        textElement("p", "Describe the demo in Setup Chat. The Canvas will show the project draft.", "welcome-copy"),
+      );
+      const actions = document.createElement("div");
+      actions.className = "welcome-actions";
+      actions.append(button("Back to Home", selectHomeDestination, { className: "button button-quiet" }));
+      welcome.append(actions);
+      content.append(welcome);
+      return;
     }
-    actions.append(button("Create a project", openNewProject, { className: "button button-primary" }));
-    actions.append(button("Open a project", openProject, { className: "button button-quiet" }));
-    welcome.append(actions);
-    content.append(welcome);
+    renderHomeInbox(content);
     return;
   }
 
@@ -14167,6 +14642,98 @@ function renderContent(): void {
     renderReferences();
   } else {
     renderEdition(findEdition(view.id));
+  }
+
+  function renderHomeInbox(host: HTMLElement): void {
+    const page = document.createElement("div");
+    page.className = "page home-inbox-page";
+    const header = document.createElement("header");
+    header.className = "home-inbox-header";
+    header.append(textElement("h1", "Home"), textElement("p", "Open work where its chat and Canvas live together."));
+    page.append(header);
+    const items: ConversationInboxItem[] = conversationRecords.map((record) => ({
+      ...record,
+      action: () => { void openConversationRecord(record); },
+    }));
+    if (conversationRecordsError) {
+      page.append(textElement("p", conversationRecordsError, "notice-error"));
+    }
+    const orderedItems = orderConversationInbox(items);
+    for (const sectionName of ["Needs you", "Running"] as const) {
+      const section = document.createElement("section");
+      section.className = "home-inbox-section";
+      section.append(textElement("h2", sectionName));
+      const status = sectionName === "Needs you" ? "needs-you" : "running";
+      const rows = orderedItems.filter((item) => item.status === status);
+      if (!rows.length) {
+        section.append(textElement("p", sectionName === "Needs you" ? "Nothing needs your decision." : "No work is running.", "page-description"));
+      } else {
+        const list = document.createElement("div");
+        list.className = "home-inbox-list";
+        for (const item of rows) {
+          const row = button("", item.action, {
+            className: "home-inbox-row",
+            ariaLabel: `${item.ownerLabel}: ${item.label}`,
+          });
+          row.append(
+            textElement("strong", item.ownerLabel),
+            textElement("span", item.label),
+            fluentIcon("chevron-right", "home-inbox-row-icon"),
+          );
+          list.append(row);
+        }
+        section.append(list);
+      }
+      page.append(section);
+    }
+    const actions = document.createElement("div");
+    actions.className = "home-inbox-actions";
+    actions.append(
+      button("New project", openNewProject, { className: "button button-primary" }),
+      button("Open project", openProject, { className: "button button-quiet" }),
+      button("Open Library", openPackWorkspace, { className: "button button-quiet" }),
+    );
+    page.append(actions);
+    host.append(page);
+  }
+
+  async function openConversationRecord(record: ConversationRecord): Promise<void> {
+    if (record.ownerType === "library") {
+      await openLibraryChat();
+      return;
+    }
+    if (record.ownerType === "pack") {
+      await openPackWorkspace();
+      if (!packScreen || !record.canvas.packWorkspaceId) return;
+      if (packChatWorkspaceSnapshot?.workspaceId &&
+          packChatWorkspaceSnapshot.workspaceId !== record.canvas.packWorkspaceId) {
+        await leavePackForList();
+      }
+      const snapshot = await window.demoCreator.loadPackWorkspace(record.canvas.packWorkspaceId);
+      if (!snapshot) throw new Error("The Pack session is no longer available.");
+      await updatePackWorkspace(snapshot);
+      disposePackCreator?.openWorkspace(snapshot);
+      render();
+      return;
+    }
+    if (!record.projectFilePath) return;
+    if (!isActiveProjectPath(record.projectFilePath)) {
+      await openRecentProject(record.projectFilePath);
+    } else {
+      await selectProjectDestination();
+    }
+    if (!project || project.id !== record.ownerId || !chatState) return;
+    if (record.canvas.type === "edition" && record.canvas.editionId) {
+      openCanvas("edition", record.canvas.editionId, record.canvas.selectedCueId,
+        record.canvas.selectedActionId);
+    } else if (record.canvas.type === "references" || record.canvas.type === "project") {
+      openCanvas(record.canvas.type);
+    }
+    if (record.kind === "agent-task") {
+      await selectProjectConversation(record);
+    } else {
+      await selectProjectParentConversation();
+    }
   }
 }
 
@@ -17862,9 +18429,7 @@ async function generateDraft(): Promise<void> {
 }
 
 function openNewProject(): void {
-  mustGet<HTMLInputElement>("#new-project-name").value = "";
-  mustGet<HTMLTextAreaElement>("#new-project-description").value = "";
-  newProjectDialog.showModal();
+  void openWelcomeSetup();
 }
 
 async function createProject(event: SubmitEvent): Promise<void> {
@@ -19214,6 +19779,8 @@ void welcomeChatLoadPromise.catch((error: unknown) => {
 render();
 void refreshLocalVoiceSetupStatus();
 void refreshRecentProjects();
+void refreshLibraryConversationItems();
+void refreshConversationRecords();
 void run(checkCopilot);
 
 async function initializeRequestDiagnosticsSetting(): Promise<void> {

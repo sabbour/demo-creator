@@ -480,11 +480,22 @@ export function updateFluentDocumentMenu(host: HTMLElement, actions: DocumentMen
   update(actions);
 }
 
-export function fluentChatError(text: string, requestId: string, retry: () => void, disabled: boolean): HTMLElement {
+export function fluentChatError(
+  text: string,
+  requestId: string,
+  retry: () => void,
+  disabled: boolean,
+  startNewSession?: { run: () => void; disabled: boolean },
+): HTMLElement {
   return fluentNode(React.createElement(MessageBar, { intent: "error", layout: "multiline" },
     React.createElement(MessageBarBody, null,
       React.createElement("p", null, text),
       React.createElement(Button, { appearance: "subtle", size: "small", onClick: retry, disabled }, "Retry"),
+      startNewSession
+        ? React.createElement(Button, {
+            appearance: "subtle", size: "small", onClick: startNewSession.run, disabled: startNewSession.disabled,
+          }, "Start new session")
+        : null,
       React.createElement("details", null,
         React.createElement("summary", null, "Details"),
         React.createElement("p", null, requestId ? `Request ID: ${requestId}` : "No request ID was returned.")

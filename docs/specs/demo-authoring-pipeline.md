@@ -1229,12 +1229,17 @@ storage, evidence, and outbound-content rules still apply.
 
 **Status:** Proposed on 2026-11-23. Acceptance is Planned.
 
+The [accepted conversation ownership amendment](./chat-and-agent-ui.md#conversation-ownership-and-canvas-routing--accepted)
+assigns Resource authoring and saved Resources to Library. Existing
+`DemoProject.references` and their edition links keep their current behavior.
+How Projects link to Library Resources remains an
+[open question](./chat-and-agent-ui.md#open-questions-and-decisions).
+
 [ADR 0023](../architecture/decisions/0023-resource-authoring-in-shared-workspace.md)
 replaces the standalone input, drop target, and add-time submission sequence
 in PIPE-RESOURCE-1, -3, -7, and -8 with
 [Resource Chat](./chat-and-agent-ui.md#resource-chat--proposed). The
-author selects inputs, reviews a structured draft, and saves it to the
-existing project library.
+author selects inputs, reviews a structured draft, and saves it in Library.
 
 - **PIPE-RESOURCE-16 — Prepare selected inputs.** Main stages composer file,
   image, and URL selections under the current Resource draft. Use the format,
@@ -1277,9 +1282,9 @@ existing project library.
 
   **Sealed evidence.** Extend `src/main/reference-browser.ts` with a
   draft-owned local capture route keyed by
-  `(projectPath, draftId, tabId, navigationGeneration, pageRevision)`.
-  Main resolves the canonical project path and current tab binding.
-  Capture before save without adding a placeholder to `DemoProject.references`.
+  the Library owner, draft ID, tab ID, navigation generation, and page revision.
+  Main resolves the current Library draft and tab binding. Capture before
+  save and keep the evidence in the draft.
   Reuse [CAP-22](./live-capture-browser.md#cap-22-request-scoped-local-authenticated-page-text-read)
   and [CAP-23](./live-capture-browser.md#cap-23-select-a-fixed-snapshot-and-send-the-request)
   for dual-observation acquisition, redaction, local review, and invalidation.
@@ -1295,17 +1300,15 @@ existing project library.
   evidence identity from its Browser and capture state; model output
   supplies step descriptions.
 - **PIPE-RESOURCE-18 — Assemble and save a Resource draft.** Main binds
-  each draft to the canonical open project path, project version, workspace,
-  conversation, and draft revision. `resource_build_draft` takes selected
+  each draft to the Library owner, workspace, conversation, and draft
+  revision. `resource_build_draft` takes selected
   input and evidence IDs, reference fields, and any ordered workflow steps.
   It returns a validated candidate and a preview for the same revision.
   Render the preview from typed fields and safe evidence previews. Keep
   source and capture identity with the candidate. **Add to Resources**
-  accepts the exact current candidate into the working
-  `DemoProject.references` library. The normal project Save persists it.
+  accepts the exact current candidate and saves it in Library through Main.
 
-  Add optional `workflow` to the strict `referenceSchema` in
-  `src/shared/validation.ts`. The strict `workflow` object has
+  Library Resource records support an optional, strict `workflow` object with
   `schemaVersion: 1` and an ordered `steps` array of 1–64 entries. Each
   strict step has a unique `id` using the existing ID schema, a nonblank
   `title` of up to 160 characters, a nonblank `summary` of up to 2,000
@@ -1314,17 +1317,17 @@ existing project library.
   path, query, or fragment), `capturedAt` (ISO UTC), and `viewport`
   (`widthCss`, `heightCss`, and `dpr` from the capture viewport contract).
   Main sanitizes approved text before save and supplies provenance from
-  its own records. Store those fields in the reference YAML, not capture
-  bytes or transient evidence handles.
+  its own records. Save only the workflow fields in the Resource record.
+  Keep capture bytes and transient evidence handles out of saved Resources.
 
   CAP-22 browser viewport PNGs never go to disk, including `references/`.
-  Selected local files use the exclusive copy paths in PIPE-RESOURCE-5.
-  Preserve existing references without `workflow`, their IDs and edition
-  links, and the safe save and cleanup rules in PIPE-RESOURCE-5 and -7.
+  Apply the safe copy, save, and cleanup rules in PIPE-RESOURCE-5 and -7
+  to Library Resource files under the Library owner. Keep existing Project
+  reference records, IDs, edition links, and saves unchanged.
   A stale candidate, conflict, canceled operation, or failed commit leaves
   the saved library unchanged. Keep recoverable inputs with their original
-  owner. Reopen references without rebuilding or enriching them.
-- **PIPE-RESOURCE-19 — Keep enrichment scoped.** Show the project enrichment
+  owner. Reopen Library Resources without rebuilding or enriching them.
+- **PIPE-RESOURCE-19 — Keep enrichment scoped.** Show the Resource enrichment
   policy, exact inputs, and selected model before Send. Preserve default ON
   and saved OFF. An unreadable policy suspends automatic enrichment. With ON,
   the Resource authoring turn generates titles and descriptions for its
@@ -2981,8 +2984,8 @@ separate from this smoke and from live SDK checks.
 | --- | --- | --- |
 | Resource Chat stages compatible inputs (PIPE-RESOURCE-16). | Paste a native file list with image and URL fallbacks, drop mixed valid and invalid files, choose files with Browse, and remove a chip. Expect one representation per transfer, named failures, no path-string reads, and no library or model effect before the relevant author action. Exercise original-byte `.docx`, unsupported native transport, and local video extraction with a changed decoder hash. | Planned |
 | Live Browser observations are redacted on every result path (PIPE-RESOURCE-17). | Put synthetic emails, IDs, keys, tokens, connection strings, form values, and URL paths, queries, and fragments in a signed-in fixture. Inspect snapshot, open, list, switch, and navigate outputs. Expect masks, origin-only URLs, omitted values, and a tree of at most 20,000 characters. Remove sharing or approval, or inject a redaction failure, and expect no page text or title. | Planned |
-| Sealed Browser evidence stays local until Send (PIPE-RESOURCE-17/20). | Capture two matching observations in an unsaved draft, inject a revision mismatch, and switch the project before another capture completes. Expect no placeholder reference or late result. Select and redact sealed text and a PNG in local review. Compare the selected bytes and SHA-256 with the payload from a fresh explicit Send. Expect zero new evidence bytes on card activation. | Planned |
-| Save persists workflow metadata, not Browser PNGs (PIPE-RESOURCE-18). | Build a two-step draft, accept it, then save and reopen. Inspect the YAML for version, step order, claim kinds, and sanitized origin, capture time, and viewport. Assert no Browser PNG on disk before or after save. Load a reference without `workflow`, preserve edition links, and reject invalid versions, oversized steps, and unknown fields. | Planned |
+| Sealed Browser evidence stays local until Send (PIPE-RESOURCE-17/20). | Capture two matching observations in an unsaved Library draft, inject a revision mismatch, and switch Resource drafts before another capture completes. Expect no saved Resource or late result. Select and redact sealed text and a PNG in local review. Compare the selected bytes and SHA-256 with the payload from a fresh explicit Send. Expect zero new evidence bytes on card activation. | Planned |
+| Library saves workflow metadata, not Browser PNGs (PIPE-RESOURCE-18). | Build a two-step draft, choose **Add to Resources**, and reopen it in Library. Inspect the saved version, step order, claim kinds, and sanitized origin, capture time, and viewport. Verify no Browser PNG reaches disk. Verify the open Project's reference records and edition links remain unchanged. Reject invalid workflow versions, oversized steps, and unknown fields. | Planned |
 | Video and Word use separate evidence routes (PIPE-RESOURCE-16/20). | Extract a local walkthrough with matching decoder hashes, then with changed hashes. Expect review handles and technical metadata from the first run and rejection of the second. Expect no frames or OCR text in the model payload before a fresh disclosed Send, and no Azure Speech dispatch before its separate approval. Reject `.docx` at extraction and compare the native attachment's exact disclosed bytes with the retained file. | Planned |
 | Enrichment and tools respect task boundaries (PIPE-RESOURCE-19/20). | Use a fake model with ON, saved OFF, explicit one-time enrichment, malformed output, and Stop. Expect exact disclosed inputs, one batch, and intact author edits and staged files. Replay a foreign or stale tool call. Expect rejection and no effect. | Planned |
 

@@ -1,5 +1,9 @@
 # Specification: Steer demos through chat with A2UI cards and canvases
 
+**Status of the conversation ownership amendment:** Accepted on 2026-11-30.
+See [Conversation ownership and Canvas routing](#conversation-ownership-and-canvas-routing--accepted).
+Acceptance checks are Planned.
+
 **Status of CHAT-69 through CHAT-73:** Accepted for the author's product-wide
 interaction direction: no static workflow forms, A2UI-driven Chat, two-way
 Canvas binding, agent awareness of Canvas edits before its next action,
@@ -63,11 +67,10 @@ track, and Welcome setup instructions include the exact A2UI form template
 and reject a missing form for a creation request. Acceptance criteria are
 Planned.
 
-**Status of CHAT-64 through CHAT-68:** Accepted on 2026-11-12. Home navigation
-and backend Chat context stay aligned while preserving the loaded project.
-The project tree, root-level Packs destination, first-story workflow, and
-fresh-project chat restoration use the approved fixes below. Implementation
-and acceptance remain Planned.
+**Status of CHAT-64 through CHAT-68:** Accepted on 2026-11-12. The conversation
+ownership amendment updates Home, Welcome, and Library navigation in
+CHAT-64 and CHAT-65. The edition tree, first-story workflow, and fresh-project
+chat restoration keep their approved behavior. Acceptance is Planned.
 The CHAT-44 request diagnostics setting remains Proposed.
 
 **Status of the CHAT-48/49 cue-canvas amendment:** Proposed on 2026-11-12.
@@ -152,7 +155,8 @@ Goals:
    Chat controls. Account quota stays distinct from request tokens, session
    AI credits, and context occupancy.
 
-Home navigation, the canvas, and Chat must agree about the selected destination.
+Home helps authors find work that needs them across Projects and Library.
+Chat shows who receives each message and which Canvas the request affects.
 After project creation, one primary action leads to the first Story. A new
 project's empty chat history is a normal starting state.
 
@@ -300,7 +304,7 @@ The following capability contracts apply this shared rule:
 
 | Workflow | Canonical capability contract | Required interaction change |
 | --- | --- | --- |
-| Welcome and project creation | CHAT-55 and CHAT-64 through CHAT-68 below | Replace the standalone setup-form placement with A2UI in Chat bound to a project-setup Canvas. Retain required name/description validation, explicit Create, folder selection, and guarded creation. |
+| Welcome and project creation | CHAT-55 and CHAT-64 through CHAT-68 below | Open A2UI setup in Welcome from **New project**, beside the project-setup Canvas. Retain required name/description validation, explicit Create, folder selection, and guarded creation. |
 | Project, edition, and reference authoring | [Demo authoring pipeline](./demo-authoring-pipeline.md) and CHAT-34/54 | Use Canvas editors and contextual A2UI over the same typed operations, source revisions, and review boundaries. |
 | Pack creation, reference collection, and icon setup | [Simplified Pack flow](./product-packs.md#simplified-pack-flow) | Use **New Pack** for both Pack types. Chat and the live Pack Canvas share scope and sources. Main creates the workspace from the minimum scope and saves the ready Pack after build. |
 | Settings, connections, and prerequisites | [Setup and connections](./setup-and-connections-wizard.md) | Present progressive A2UI setup in Chat with a bound Settings/connection Canvas, rather than a static wizard or settings form. Preserve sign-in, secrets, cost disclosure, and resource approvals. |
@@ -313,6 +317,78 @@ or catalog expansion still needs its applicable approval. Retain CHAT-50's
 SDK ownership boundary. The accepted choices and proposed implementation
 mechanisms are recorded separately in
 [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-task-state-and-send-policy--accepted).
+
+### Conversation ownership and Canvas routing — Accepted
+
+This amendment defines chat ownership and navigation. It takes precedence
+over older placements that put Welcome Chat on Home, Packs at the root of
+the sidebar, or Resource authoring under a Project. Edition and Story
+selections set the scope of work within the same Project parent chat.
+
+- **Home inbox.** Show **Needs you** first, then **Running**, across all
+  Project parent chats and the Library parent chat, including their child
+  sessions. Each row shows the work and its owner. Activating a row opens
+  the chat that owns the item, including the relevant child session when
+  it owns the work. Home has no conversation or composer of its own.
+  **New project** opens Welcome setup, separate from the inbox.
+- **Projects.** Each Project has exactly one parent chat. Show its child
+  agent sessions under that Project in the sidebar. Show the Project chat
+  beside the Project Canvas. Chat can request an edit, and the Canvas
+  shows the resulting shared state. Opening a task changes the displayed
+  conversation and keeps the selected Project Canvas in place.
+- **Project message recipient.** Opening a Project child session for
+  inspection leaves the composer addressed to the Project parent chat.
+  Show the recipient above the composer. **Reply to task** changes the
+  recipient to that child without sending a message. **Back to Project
+  chat** restores the parent conversation and recipient. Opening a
+  different task for inspection uses the Project parent recipient again.
+- **Library.** One Library parent chat owns Packs and Resources. Show
+  Library chat beside the Library Canvas. Each Pack has one child session
+  under Library; opening a Pack shows its chat and its Pack Canvas
+  together, with the composer addressed to that Pack. Show the results of
+  Pack chat edits on its Canvas. A request from a Project links to the
+  Library-owned Pack session rather than creating a Project child. See
+  [Pack ownership and Project dependencies](./product-packs.md#pack-ownership-and-project-dependencies--accepted).
+
+Keep the selected conversation, selected Canvas, and composer recipient
+distinct. A navigation or recipient change is not a Send or an approval.
+Chat and Canvas follow CHAT-70 in both directions. An author edit during
+a running request pauses affected work, preserves the edit, and waits for
+a fresh, disclosed Send. Reject stale actions and keep the existing
+owner, revision, review, and permission checks. See
+[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#conversation-ownership-and-canvas-routing--accepted).
+Project child tasks use the Copilot SDK session task API; see
+[ADR 0035](../architecture/decisions/0035-native-sdk-child-agent-tasks.md).
+
+**Session resume — Accepted.** Users must be able to continue a Project's
+chat and child tasks after they close the Project or the app. See
+[ADR 0035: Persistent and resumable sessions](../architecture/decisions/0035-native-sdk-child-agent-tasks.md#amendment-persistent-and-resumable-sessions).
+
+- **CHAT-83 — Keep one persistent session per Project.** Each Project parent
+  chat is one persistent Copilot SDK session. Its child tasks stay in that
+  session. The Project record in Main stores the session ID. Main resumes a
+  session only when the Project record being opened owns its ID.
+- **CHAT-84 — Resume with the full configuration.** Opening a Project resumes
+  its session with its history. The resumed session gets the same tools,
+  hooks, permission handler, Canvases, skills, sandbox, and managed settings
+  as a new session, and its open Canvases return. Main saves the session's
+  model, task, and tool settings when it creates the session, and uses them
+  to resume. Resume sends no model request. If the saved settings are missing
+  or the saved Edition no longer exists, resume fails as CHAT-86 describes.
+- **CHAT-85 — Show interrupted work.** After resume, tool calls and
+  permission prompts that were running show as interrupted. A child task that
+  `tasks.list` returns keeps the status that the runtime reports. A child task
+  that `tasks.list` does not return keeps its last known status. If that status
+  was running, it shows as **Interrupted**. Every child task keeps its
+  transcript. Nothing runs again until the user sends a request.
+- **CHAT-86 — Recover from a failed resume.** When resume fails, show the
+  error with **Retry** and **Start new session**. Keep the Project's existing
+  session binding until the user selects **Start new session**.
+- **CHAT-87 — Keep sessions until the Project is deleted.** Closing or
+  archiving a Project keeps its session. Deleting a Project deletes its
+  session after the user confirms and the folder moves to the Recycle Bin.
+  If session deletion fails, the session files stay and the app shows a
+  warning.
 
 ### Shared Chat and workspace agents — Proposed
 
@@ -330,7 +406,7 @@ paths. Pack shows live activity; project chat streams reply text.
   Each path keeps its own task context, draft, history, tools, disclosure,
   A2UI and Canvas bindings, and host-approved actions.
 - **CHAT-75 — Use the workspace's agent.** Pack intake and component or icon
-  Pack workspaces use the **Pack** agent. Home (Welcome project setup) and
+  Pack workspaces use the **Pack** agent. Welcome project setup and
   project workspaces, including edition work, use the **Demo** agent. Show
   the agent name as a non-interactive label in the composer. To use the other
   agent, open its workspace. The workspace determines which task context,
@@ -492,10 +568,10 @@ extends the shared workspace agent contract to Resource creation.
 [PIPE-RESOURCE-16 through PIPE-RESOURCE-20](./demo-authoring-pipeline.md#resource-authoring-in-chat--proposed)
 define the inputs, evidence, build, and save rules.
 
-- **CHAT-78 — Start creation in Resource Chat.** From the project's
+- **CHAT-78 — Start creation in Resource Chat.** From Library's
   **Add Resource** action, focus the shared composer and show the Resource
   Canvas. Show **Resource agent** as the non-interactive agent label. Keep
-  the Resource draft and conversation separate from Demo Story Chat and
+  Resource drafts and requests under Library, separate from Project and
   Pack Chat. Move Browse, copied files and images, and file and URL drops
   to the composer as inspectable, removable chips. Preserve transfer
   precedence and keep pasted prose editable. A pasted URL in the message
@@ -619,8 +695,8 @@ scope differs.
 M1b chat requests changes to one selected edition's story; it is not a
 general-purpose agent or question-answering service.
 
-CHAT-55 proposes a bounded exception for project creation in Home. The accepted
-CHAT-64 amendment keeps Home usable while a project remains loaded. Edition
+CHAT-55 proposes a bounded exception for project creation in Welcome.
+CHAT-64 keeps setup separate from any loaded Project. Edition
 editing retains its accepted baseline; Welcome Chat is for project setup.
 
 The initial cards offer suggestions and choices, display pending approval
@@ -1352,7 +1428,7 @@ creation attempts, but has no saved A2UI form. This amendment replaces the
 native form for new creation responses; edition Chat keeps its separate
 project-owned state.
 
-- **CHAT-55:** In the Home destination, Chat accepts a description of a new
+- **CHAT-55:** In Welcome, Chat accepts a description of a new
   project. The accepted CHAT-64 amendment resolves its app-level backend
   context even while a project remains loaded. This state applies whether
   the saved-project list is empty or populated. Keep the existing Welcome
@@ -1426,7 +1502,7 @@ project-owned state.
   invalidate the Welcome request/proposal before its result can open controls
   or create a project. Require another deliberate action in the new context;
   never retarget the pending request. Merely retaining the same loaded
-  project while Home is selected follows CHAT-64.
+  project while Welcome is selected follows CHAT-64.
 
   This is a bounded exception to the edition-only prerequisite in CHAT-35 and
   CHAT-40. It is not the Chief Director capability, cross-project chat,
@@ -1436,44 +1512,44 @@ project-owned state.
 #### Home, navigation, and first-story fixes — Accepted
 
 CHAT-64 through CHAT-68 are Accepted on 2026-11-12. They refine CHAT-55's
-Home prerequisite, CHAT-53's navigation, CHAT-35's first-draft entry point,
+Welcome prerequisite, CHAT-53's navigation, CHAT-35's first-draft entry point,
 and CHAT-39's fresh-project metadata handling. Their acceptance criteria
 remain Planned.
 
-- **CHAT-64 — Resolve Home Chat context:** Resolve the backend workspace
+- **CHAT-64 — Resolve Welcome Chat context:** Resolve the backend setup
   destination before enabling Welcome Chat Send or setup-form actions.
-  Distinguish the selected Home destination from a loaded project.
-  Home uses the app-level Welcome conversation and CHAT-55 setup request;
-  project destinations use their project-owned Chat. Keep Send disabled with
-  a readable loading status while destination resolution is pending.
+  **New project** opens the Welcome conversation and CHAT-55 setup request
+  separately from Home and any loaded project. Keep Send disabled with
+  a readable loading status while setup context loads.
   Main validates the destination and its current epoch before dispatch,
   after asynchronous preparation, and before accepting results or creation
   gestures. A navigation change invalidates stale work rather than retargeting
-  it. Never send loaded-project content or project Chat history in Home requests.
+  it. Keep loaded-project content and Project chat history out of Welcome
+  requests.
 
   Home works while a project remains loaded. Selecting Home preserves that
   project, its project Chat history and composer draft, and editor state.
-  Returning to the project restores its own conversation and target without
-  copying Welcome turns. Keep existing save, busy, pending-review, and
-  creation guards; Home navigation never silently discards work or grants
-  permission to replace a project. A destination-resolution failure shows a
+  Returning to the project restores its own conversation and target. Keep
+  existing save, busy, pending-review, and creation guards when opening Home
+  or Welcome. A setup-context failure shows a
   plain recovery message and **Retry**. When a project is loaded, also offer
   **Return to project**, which opens that project's overview and Chat.
   Keep raw internal context errors out of the conversation.
 
 - **CHAT-65 — Separate Home and project navigation:** Keep **Home** visible
   outside the project tree, including while a project is open or the tree is
-  collapsed. Keep **Packs** beside Home as a separate app-level destination
-  outside the Projects tree. Activating Packs opens the existing Pack workspace.
-  Activating the project label opens its project overview.
+  collapsed. Keep **Library** outside the Projects tree. Activating Library
+  opens its parent chat and Canvas; activating a Pack child opens its Pack
+  chat and Canvas. Activating a project label opens its parent chat and
+  Project Canvas.
   A separate disclosure arrow expands or collapses the project branch
   without navigating. Show the selected destination visibly and expose it
-  to screen readers. Give Home, Packs, the project label, and disclosure
+  to screen readers. Give Home, Library, the project label, and disclosure
   distinct accessible names, focus targets, and actions. Support keyboard
   activation of each destination and the project overview, plus standard tree
   arrow-key expansion, collapse, and movement. Expose selected and
   expanded/collapsed state and visible keyboard focus.
-  All navigation uses CHAT-64's destination and preservation rules.
+  Navigation retains CHAT-64's local work and context boundaries.
 
 - **CHAT-66 — Show edition hierarchy:** Visually indent **Default** beneath
   **Editions**, using the same child alignment as other editions. Preserve
@@ -3945,8 +4021,8 @@ Read-only outcome reconciliation and opening an already-created matching
 project retain their local recovery contract; new creation writes or a new
 folder choice require the setup prerequisite.
 
-Under the accepted CHAT-64 amendment, main owns a request ID and a Home
-destination epoch for CHAT-55, separate from the retained loaded-project
+Under the accepted CHAT-64 amendment, main owns a request ID and a Welcome
+setup epoch for CHAT-55, separate from the retained loaded-project
 identity. Validate both before dispatch, after asynchronous preparation, and
 before accepting results or creation gestures. Resolve that destination
 before enabling Welcome Chat. Do not use a fake project ID, edition ID, or
@@ -4250,7 +4326,7 @@ the wider CHAT-13 function list.
   dependent agent actions until current state reaches the agent through
   the authorized request path. Revalidate the task and revision before
   resuming. Missing or ambiguous input follows CHAT-71.
-- Home context resolution keeps Send disabled until the backend destination
+- Welcome context resolution keeps Send disabled until the backend setup destination
   is ready. A failure offers **Retry** and, when a project is loaded,
   **Return to project**, preserving each conversation and local work
   (CHAT-64). Expected missing metadata on a newly created project is normal
@@ -4365,7 +4441,7 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Every Chat surface uses the shared control and its workspace's agent (CHAT-74/75). | Open Home, a Demo project and edition, Pack intake, and component and icon Pack workspaces. Assert the agent label is readable and non-interactive. Change the model and assert the agent stays the same. Inspect the next Send for the workspace's task, history, tools, and disclosure. Navigation does not send, create, or approve anything. | Planned |
+| Every Chat surface uses the shared control and its workspace's agent (CHAT-74/75). | Open Welcome via **New project**, a Demo project and edition, Pack intake, and component and icon Pack workspaces. Assert the agent label is readable and non-interactive. Change the model and assert the agent stays the same. Inspect the next Send for the workspace's task, history, tools, and disclosure. Navigation does not send, create, or approve anything. | Planned |
 | The composer provides Stop during a request (CHAT-74). | Start a request in Story Chat, Welcome Chat, Pack setup, and a Pack workspace. Assert `#chat-send` switches to a square Stop icon with `aria-label="Stop response"`. In Story Chat and both Pack Chat modes, assert the composer has the sole visible Stop button. | Planned |
 | Both agents show real activity alongside live text (CHAT-76). | Exercise both agents, including Demo Welcome and single- and multi-edition turns. Assert ordered text, safe tool labels and progress, one final response, a neutral state without progress data, and meaningful screen reader announcements without token-by-token chatter. | Planned |
 | Workspace navigation preserves request ownership and authority (CHAT-74/75/76). | Navigate during a turn. Assert that a blocked exit leaves the original reply and Stop in place, and an allowed exit follows the existing cancellation and cleanup rules. Inject late, duplicate, wrong-agent, wrong-context, and stale-revision events. Assert that no text or activity moves to the destination and no stale action applies. Check that each path retains its existing draft, history, review, and permission behavior. | Planned |
@@ -4390,12 +4466,26 @@ Failure and recovery checks remain Planned.
 | Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, Pack site approval, Demo publishing, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
 | Setup requires connected Copilot; existing local work remains available (CHAT-73). | Exercise signed-out, disconnected, failed/checking readiness, mid-setup disconnect, saved A2UI/legacy proposals, and reconnect across Welcome, new component/icon Packs, and Settings/connections. Assert the connection-required message, no host-authored offline setup path, no new setup effect, preserved drafts, reachable Copilot connection/check actions, and deliberate continuation after a current readiness check. Keep existing-project opening, editing/saving, transaction reconciliation, author browsing, deterministic local validation, and local icon packaging available under their existing guards. Assert no artificial model request, automatic Send, or replayed creation/approval after reconnect. | Planned |
 
+### Conversation ownership and Canvas routing — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Home shows work across Projects and Library. | Create items that need author action and running items in two Projects and a Pack. Open Home and verify both groups, in that order, with no Home composer. Open each row and verify the owning chat and item. | Planned |
+| The sidebar shows one parent chat per Project and one for Library. | Open two Projects with several editions and tasks, then switch editions and reopen each Project. Verify one parent chat per Project and each task under its own Project. Open two Packs, switch versions, and verify one child session per Pack under Library. Open a Resource from Library and verify it stays there when switching Projects. | Planned |
+| Project chat and task inspection share the same Canvas. | Request a narration edit from Project chat and accept it through the applicable review flow. Verify the narration in the Project Canvas. Open the task and verify that the transcript changes but the selected Canvas and its selection remain. Send from inspection and check the parent receives the message. Select **Reply to task**, verify the recipient changes before Send, then verify the child receives the message. Open another task and verify the parent is the default recipient again. | Planned |
+| Library and Pack chat show their own shared Canvas state. | Open Library and check that its chat and Canvas appear together. Open a Pack, request an edit, and verify the result in that Pack's Canvas under the existing review rules. Edit its Canvas during a running request. Verify the edit survives, affected work pauses, no request starts until explicit Send, and that Send uses the current permitted state. Verify Project chat and Canvas remain unchanged. | Planned |
+| A Project resumes its own session with the full configuration (CHAT-83/84). | Create a Project, send a turn, open a Canvas, and start a child task. Restart the app and reopen the Project. Verify the history, open Canvas, and child task. Inspect the resume call with a fake SDK and verify the same tools, hooks, permission handler, Canvases, skills, sandbox, and managed settings as create. Bind a foreign or unknown session ID to the Project and verify that Main rejects it with no resume call. | Planned |
+| Resume shows interrupted work and runs nothing again (CHAT-85). | Restart the app during a tool call and a pending permission prompt. Reopen the Project. Verify each shows as interrupted, no tool or approval runs, and the next user Send continues. | Planned |
+| Resume keeps child task status from the runtime or the last known status (CHAT-85). | Start one running child task and one completed child task. Restart the app. Case 1: `tasks.list` returns both tasks. Verify each shows the status that the runtime reports. Case 2: `tasks.list` returns neither task. Verify the running task shows **Interrupted** and the completed task shows **Completed**. In both cases, verify each task keeps its transcript. | Planned |
+| A failed resume keeps the binding until the user chooses (CHAT-86). | Make resume fail with a missing session and a sandbox policy conflict. Verify the error, **Retry**, and **Start new session**, and that the binding is unchanged. Select **Start new session** and verify a new bound session. | Planned |
+| Close and archive keep sessions; delete removes them (CHAT-87). | Close and archive a Project and verify the session remains and resumes. Delete a Project, cancel, and verify no deletion. Confirm and verify the SDK session is deleted. | Planned |
+
 ### Accepted Home and first-story fixes — all checks Planned
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Home Chat resolves the backend destination before becoming actionable (CHAT-64). | In deferred main/renderer fixtures, enter Home at startup and with a project loaded. Hold and fail destination resolution; assert disabled Send/setup actions, readable status, Retry, and a working Return to project action when applicable. After resolution, explicitly Send and assert the exact CHAT-55 input with no loaded-project content or project history. Navigate during preparation and deliver late results; assert no stale action, dispatch, or retargeting and no raw internal context error. | Planned |
-| Home and project navigation stay distinct and preserve local work (CHAT-64/65). | With project Chat history, an unsent draft, and editor state, activate Home and return through the project label and recovery action. Assert the project remains loaded, each conversation and target stays separate, and save/busy/review guards preserve work. Exercise pointer, Tab/Enter/Space, and tree arrow keys. Assert persistent Home and Packs outside the collapsed Projects tree, Packs opens the existing workspace, project-label overview navigation, disclosure-only expansion, distinct accessible names, visible selected destination/focus, and announced selected/expanded state. | Planned |
+| Welcome resolves setup context before becoming actionable (CHAT-64). | Open **New project** at startup and with a project loaded. Hold and fail setup context resolution. Check disabled Send and setup actions, readable status, Retry, and Return to project when a project is loaded. On recovery, Send and inspect the exact CHAT-55 input for isolation from the loaded project. Navigate during preparation and verify late results cannot dispatch, create, or retarget work. | Planned |
+| Home and project navigation stay distinct and preserve local work (CHAT-64/65). | With Project chat history, an unsent draft, and editor state, open Home and return through the Project label. Verify the Project stays loaded and its chat, draft, and editor state are preserved. Use pointer, Tab/Enter/Space, and tree arrow keys to verify Home and Library stay outside the collapsed Projects tree. Verify the Library, Project, and disclosure controls have distinct accessible names, visible focus, and announced selection or expansion. | Planned |
 | Breadcrumbs show the current workspace and use its navigation guards. | Open each screen in the breadcrumb table. Verify the trail, exact link targets, current marker, and non-interactive groups. Switch tabs, select an editor item, and open Browser; verify the trail still names the workspace. Try an ancestor link with unsaved edits. Verify Stay restores link focus and preserves work; verify successful navigation focuses the destination heading. Test narrow widths and 200% zoom with long names by keyboard and screen reader. | Planned |
 | Default looks and behaves like an Editions child (CHAT-66). | Inspect the expanded tree in light/dark/forced-colors modes and at 200% zoom. Compare Default with sibling-edition indentation. Assert the Editions parent, semantic tree levels, selection, screen-reader output, and keyboard traversal remain correct. | Planned |
 | The post-create overview offers one clear first-story action (CHAT-67). | Create a project without References. Assert one primary Draft your first story action, secondary manual creation, optional References, and examples in Chat. Activate the primary action with a fake SDK; assert the existing description-only request, one visible request, exact disclosure, and unchanged review/Apply guards. Inspect overview and empty Chat at supported widths and 200% zoom for duplicate guidance and excess blank space. With diagnostics off and on, inspect data-sharing details by keyboard and screen reader; assert visible scope, correct included content, and preserved context removal and model controls. | Planned |
@@ -4661,8 +4751,8 @@ remains Planned.
 
 **Home and first-story fixes — Accepted.** Deliver CHAT-64 through CHAT-68
 through the existing navigation, Welcome/project Chat, Pack workspace,
-creation, and metadata paths. Keep Packs as a root-level destination, preserve
-the loaded project, and keep its conversation separate from Home. These fixes
+creation, and metadata paths. Show Packs under Library, preserve the loaded
+Project, and keep Project chat separate from the Home inbox. These fixes
 retain the project schema and existing privacy and approval boundaries. Their
 acceptance remains Planned. The independent CHAT-44 request diagnostics
 amendment retains its Proposed status.
@@ -4785,10 +4875,15 @@ Choose the future project-level history/compare/restore destination before
 delivering PVH. Keep that capability in its canonical specification and
 show no inactive replacement now.
 
-**Home destination binding — implementation owner:** Choose the typed
-main/preload representation of CHAT-64's selected destination and epoch,
-separate from the loaded-project identity. It must preserve the open project
-and its Chat while giving Home requests their app-level context.
+**Welcome setup binding — implementation owner:** Choose the typed
+main/preload representation of the CHAT-64 setup context and epoch.
+Keep that context separate from the loaded Project and its chat.
+
+**Existing Project references — open:** Library owns Resource authoring.
+The approved chat model does not choose how existing `DemoProject.references`
+records would become reusable Library Resources. Keep existing Project
+reference records unchanged. Decide how Projects will link to Library
+Resources before changing saved reference data.
 
 The one-step send, editor-local diff, Fluent UI 2, three-panel workspace,
 edition review consolidation, dynamic two-way session canvases, and bundled-skill and

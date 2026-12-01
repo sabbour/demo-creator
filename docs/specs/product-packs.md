@@ -2,13 +2,17 @@
 
 **Status:** Proposed.
 
+**Status of Pack ownership and Project dependencies:** Accepted on 2026-11-30.
+See [Pack ownership and Project dependencies](#pack-ownership-and-project-dependencies--accepted).
+Acceptance checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
 [ADR 0026](../architecture/decisions/0026-pack-assets-record-source-only.md).
 
-1. Ask Pack Chat to create a Pack from the library, or choose **New Pack**
-   and describe the Pack in Chat.
+1. Ask Library chat to create a Pack, or choose **New Pack** and describe
+   the Pack in Chat. Build and refine it in the Pack child session.
 2. Approve each new site once with **Allow for this Pack**.
 3. The agent finds the requested icons or components, downloads the assets,
    and builds the Pack. Assets are usable as soon as download and safety
@@ -87,6 +91,33 @@ Goals:
 ## Intended behavior and requirements
 
 Requirement IDs use the prefix `PACK`.
+
+### Pack ownership and Project dependencies — Accepted
+
+Library owns Pack builds, drafts, and saved versions. Each Pack has one
+child session under Library, shared across its versions. The Pack chat and
+Pack Canvas follow the
+[conversation ownership and Canvas routing contract](./chat-and-agent-ui.md#conversation-ownership-and-canvas-routing--accepted).
+
+- **Use an existing Pack.** Project chat shows the Pack and its exact
+  ready version. **Use** selects that version for the Project under the
+  existing PACK-30 pin checks. The Project stores a dependency, and the
+  Pack stays in Library.
+- **Request a missing Pack.** Project chat offers **Build** when the
+  required Pack or version is missing. A build request goes through
+  Library's existing setup, permission, and approval rules. Show the
+  Pack child session under Library and link to it from the requesting
+  Project chat. Show the requesting Project and required version in the
+  Pack session. Work that requires the Pack waits for that exact version
+  to be ready and eligible for use under PACK-30. A different ready
+  version does not satisfy the request. If the build fails, show the
+  failure in the Pack session and keep the dependency pending in the Project.
+- **Inspect dependents and update deliberately.** The Pack Canvas shows
+  its versions and a **Used by** list with the exact version for each
+  Project dependency. Label pending requests separately from active pins.
+  A new version leaves existing pins unchanged until the author explicitly
+  updates them. Deleting a Project removes it from **Used by** and keeps
+  the Pack and its saved versions in Library.
 
 ### Remove
 
@@ -1100,6 +1131,8 @@ tool-level consent. Apply the separate runtime validation gate.
   component mapping. It preserves the component path above.
   [PACK-55](#pack-55--pack-to-pack-dependencies) pins belong to a Pack, not
   to the project or edition.
+  See [Pack ownership and Project dependencies](#pack-ownership-and-project-dependencies--accepted)
+  for Project chat actions and pending build links.
 - **PACK-31 — Cross-output compatibility:** The accepted Pack declares the
   runtime API and render profiles it supports. Test the same fixture/control
   sequence in Pack preview, demo preview, published runtime, and frame
@@ -1594,6 +1627,10 @@ request path.
 
 ###### Library Chat and creation boundary (Proposed)
 
+The [accepted ownership contract](#pack-ownership-and-project-dependencies--accepted)
+defines Library and Pack placement. The intake admission behavior below
+retains its Proposed status.
+
 Send from the Pack library currently starts setup even for an information
 request. Asking how many Packs are available reproduces the bug: the host
 fills in a missing name and surfaces with defaults and can save a draft.
@@ -1777,11 +1814,10 @@ draft or supply a target chip for it. Current-target selection follows the
 accepted binding rules above.
 
 Pack Chat reuses the app's composer, model selection, attachments, Send,
-Stop, activity, and inline review controls. Give it its own Pack-owned
-history, request context, and lifecycle. Project and Home conversations
-retain their own text and messages when the author enters or leaves Pack
-work. Merely showing the shared Chat control must not route a Pack message
-to either conversation.
+Stop, activity, and inline review controls. Give each Pack child session
+its own history, request context, and lifecycle under Library. Project and
+Library parent chats retain their own messages when the author enters or
+leaves Pack work. Show the Pack as the recipient in Pack chat.
 
 Place refinement text and the optional current-component/control chip in
 that composer. The initial task produces an unaccepted draft automatically.
@@ -2549,6 +2585,13 @@ late result after Stop, owner replacement, or window close.
   Show the failed stage and the next action.
 
 ## Acceptance and validation
+
+### Pack ownership and Project dependencies — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Projects use exact Library versions. | In a Project chat, use an existing Pack version. Save a newer ready version in Library and verify the pin and resolved content stay unchanged. Update the pin deliberately and verify **Used by** shows the new version. Delete the Project and verify the Pack and both saved versions remain in Library. | Planned |
+| A missing dependency waits on Library work. | Request a missing Pack from a Project. Verify the build appears as a Pack child under Library, not under the Project, and the Project chat links to it. Check the Pack Canvas shows the Project and pending version. Fail the build and make a different version ready; verify dependent work remains blocked. Make the required version ready under the existing acceptance rules and verify it satisfies the dependency. | Planned |
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |

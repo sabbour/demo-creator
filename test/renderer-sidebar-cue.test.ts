@@ -358,6 +358,20 @@ function createHarness(): {
     view: { kind: "edition", id: edition.id },
     homeSelected: false,
     packScreen: false,
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: null,
+    libraryConversationItems: [],
+    libraryConversationLoading: false,
+    libraryConversationError: "",
+    conversationRecords: [],
+    conversationRecordsLoading: false,
+    conversationRecordsError: "",
+    selectedProjectConversation: null,
+    selectProjectParentConversation() {},
+    selectProjectConversation() {},
+    projectConversationRecords: () => [],
+    conversationStatusLabel: (status: string) =>
+      status === "running" ? "Running" : status === "needs-you" ? "Needs you" : "Idle",
     recentProjects: [],
     recentProjectsLoading: false,
     recentProjectsError: null,
@@ -462,6 +476,8 @@ function createHarness(): {
         if (renderer) document.body.append(renderer.renderCue(edition, cue, index));
       }
     },
+    openLibraryChat() { navigationCalls.packs += 1; },
+    openLibraryConversation() {},
     resetReviewState,
     queueProjectEdit() { queuedEdits += 1; },
     updateHeader() {},
@@ -629,7 +645,7 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   assert.match(rendererSource!, /id="show-projects"[^>]*aria-label="Show Projects panel"/);
 });
 
-test("Home and Packs stay at the app level while Projects is collapsed", () => {
+test("Home and Library stay at the app level while Projects is collapsed", () => {
   const harness = createHarness();
   harness.context.homeSelected = true;
   harness.api.renderSidebar();
@@ -639,16 +655,16 @@ test("Home and Packs stay at the app level while Projects is collapsed", () => {
     node => node.classList.contains("sidebar-global-navigation")
   );
   const home = appNavigation?.children[0];
-  const packs = appNavigation?.children[1];
-  assert.ok(appNavigation && home && packs);
+  const library = appNavigation?.children[1];
+  assert.ok(appNavigation && home && library);
   assert.equal(appNavigation.getAttribute("role"), "group");
   assert.equal(home.getAttribute("aria-label"), "Home");
   assert.equal(home.getAttribute("aria-current"), "page");
-  assert.equal(packs.getAttribute("aria-label"), "Packs");
-  assert.equal(packs.getAttribute("aria-current"), null);
+  assert.equal(library.getAttribute("aria-label"), "Library");
+  assert.equal(library.getAttribute("aria-current"), null);
 
   home.click();
-  packs.click();
+  library.click();
   assert.equal(harness.navigationCalls.home, 1);
   assert.equal(harness.navigationCalls.packs, 1);
 
@@ -656,15 +672,15 @@ test("Home and Packs stay at the app level while Projects is collapsed", () => {
   assert.equal(findInTree(harness.sidebar, node =>
     node.classList.contains("sidebar-project-list"))?.hidden, true);
   assert.equal(home.parentElement, appNavigation);
-  assert.equal(packs.parentElement, appNavigation);
+  assert.equal(library.parentElement, appNavigation);
 
   harness.context.packScreen = true;
   harness.api.renderSidebar();
-  const selectedPacks = findInTree(
+  const selectedLibrary = findInTree(
     harness.sidebar,
-    node => node.getAttribute("aria-label") === "Packs"
+    node => node.getAttribute("aria-label") === "Library"
   );
-  assert.equal(selectedPacks?.getAttribute("aria-current"), "page");
+  assert.equal(selectedLibrary?.getAttribute("aria-current"), "page");
 });
 
 test("project overview and project disclosure have separate actions and tree keyboard behavior", () => {

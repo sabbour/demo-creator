@@ -393,6 +393,13 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   openProject(): Promise<OpenProjectResponse | null>;
   openRecentProject(projectFilePath: string): Promise<OpenProjectResponse>;
   getRecentProjects(): Promise<RecentProjectsResult>;
+  listConversationRecords(): Promise<import("./conversation.js").ConversationRecord[]>;
+  loadConversationTranscript(
+    request: import("./conversation.js").ConversationTranscriptRequest,
+  ): Promise<import("./conversation.js").ConversationTranscript>;
+  setConversationRoute(
+    request: import("./conversation.js").ConversationRouteRequest,
+  ): Promise<import("./conversation.js").ConversationRoute>;
   removeRecentProject(projectFilePath: string): Promise<RecentProjectsResult>;
   reloadProject(discardUnsaved?: boolean): Promise<ProjectSnapshot>;
   saveProject(project: DemoProject, expectedVersion: string): Promise<SaveResponse>;
@@ -420,6 +427,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   generateDraft(modelId: string): Promise<Story>;
   generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string, sessionId: string, userMessageId: string): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
   loadChatState(): Promise<{
+    resumeError?: string;
     state: ChatUiState;
     notice: string;
     needsRetry: boolean;

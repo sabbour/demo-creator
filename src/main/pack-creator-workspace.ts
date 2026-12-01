@@ -241,6 +241,10 @@ import {
   type PackLibraryChatReviewV1,
   type PackLibraryChatStateV1,
 } from "../shared/pack-library-chat.js";
+import {
+  validateConversationRecord,
+  type ConversationRecord,
+} from "../shared/conversation.js";
 import { validateA2UIMessageStrings } from "./a2ui.js";
 import {
   alignPngPair,
@@ -1812,9 +1816,18 @@ export class PackCreatorWorkspaceService {
             },
           ].slice(-200),
         });
+        if (this.options.browserOwners.getBrowserBinding(window) !== owner ||
+            this.activePackLibraryChatRequests.get(window) !== active ||
+            this.packLibraryChatStates.get(window)?.revision !== active.stateRevision) {
+          throw new Error("The Pack library owner changed.");
+        }
         this.packLibraryChatStates.set(window, completed);
         let admittedIntake: PackIntakeStateV1 | null = null;
         if (decision.kind === "request-creation" && active.review.mode !== "plan") {
+          if (this.options.browserOwners.getBrowserBinding(window) !== owner ||
+              this.activePackLibraryChatRequests.get(window) !== active) {
+            throw new Error("The Pack library owner changed.");
+          }
           const intakeId = `intake-${randomUUID()}`;
           this.options.browserOwners.admitLibraryToIntake(window, intakeId);
           const intake = packIntakeStateSchemaV1.parse({
@@ -5465,6 +5478,71 @@ export class PackCreatorWorkspaceService {
       this.listPackIntakes(),
     ]);
     return [...workspaces, ...intakes];
+  }
+
+  async listConversations(window: ReferenceBrowserWindow): Promise<ConversationRecord[]> {
+    const records: ConversationRecord[] = [];
+    const library = this.packLibraryChatStates.get(window);
+    if (library) {
+      const active = [...library.messages].reverse().find((message) => message.status === "sending");
+      const failed = [...library.messages].reverse().find((message) => message.status === "failed");
+      if (active || failed) {
+        records.push({
+          id: "library:chat",
+          kind: "parent",
+          ownerType: "library",
+          ownerId: "library",
+          ownerLabel: "Library",
+          parentChatId: "library:chat",
+          sessionId: null,
+          agentTaskId: null,
+          recipientId: "library:chat",
+          status: active ? "running" : "needs-you",
+          label: active ? "Library chat is working" : "Library chat needs attention",
+          updatedAt: (active ?? failed)!.createdAt,
+          canvas: { type: "pack", instanceId: null },
+        });
+      }
+    }
+    const workspaces = await this.listWorkspaces();
+    for (const item of workspaces) {
+      if (item.kind !== "draft") continue;
+      try {
+        const chat = await this.options.store.loadChat(item.workspaceId, "components");
+        const active = [...chat.messages].reverse().find((message) => message.status === "sending");
+        const needsYou = [...chat.changeSets].reverse().find((change) => change.status === "proposed") ??
+          [...chat.messages].reverse().find((message) => message.status === "failed");
+        if (!active && !needsYou) continue;
+        const source = active ?? needsYou;
+        const updatedAt = source && "createdAt" in source
+          ? source.createdAt
+          : [...chat.messages].reverse().find((message) =>
+            "requestId" in source! && message.requestId === source.requestId)?.createdAt ??
+            chat.messages.at(-1)?.createdAt ?? new Date(0).toISOString();
+        records.push({
+          id: `pack:${item.workspaceId}`,
+          kind: "agent-task",
+          ownerType: "pack",
+          ownerId: item.workspaceId,
+          ownerLabel: item.name,
+          parentChatId: "library:chat",
+          sessionId: item.workspaceId,
+          agentTaskId: item.workspaceId,
+          recipientId: item.workspaceId,
+          status: active ? "running" : "needs-you",
+          label: active ? "Pack chat is working" : "Review the Pack change",
+          updatedAt,
+          canvas: {
+            type: "pack",
+            instanceId: item.workspaceId,
+            packWorkspaceId: item.workspaceId,
+          },
+        });
+      } catch {
+        // Invalid or unavailable Pack sessions do not become inbox activity.
+      }
+    }
+    return records.map(validateConversationRecord);
   }
 
   async listPackDependencies(query = ""): Promise<Array<{

@@ -14,6 +14,9 @@ in CHAT-69 through CHAT-73, including the shared, versioned state and
 wait-for-Send choices recorded below. Detailed synchronization mechanisms
 remain Proposed; implementation and acceptance remain Planned.
 
+**Conversation ownership and Canvas routing:** Accepted on 2026-11-30.
+Acceptance is Planned.
+
 ## Context
 
 **Accepted Pack extension:** [ADR 0018](./0018-pack-authoring-in-shared-workspace.md)
@@ -151,6 +154,25 @@ The command/snapshot combination, whole-task conflict rejection,
 command-sequence/watermark algorithm, serialization, abort/cleanup,
 transport, and persistence mechanisms in the following subsection remain
 Proposed.
+
+### Conversation ownership and Canvas routing — Accepted
+
+Use one conversation owner per Project and one for Library, with subordinate
+sessions for Project tasks and Library Packs. Project dependencies link to
+Library builds and pinned versions without transferring ownership. Home
+shows work from these owners and opens their chats; it has no chat owner.
+
+Track conversation selection, Canvas selection, and message recipient
+separately. Binding all three to a sidebar selection would replace the
+Project Canvas during task inspection and could direct an author message to
+the inspected task. Keeping them separate preserves the editing context
+and requires an explicit recipient change for a task reply. The host still
+checks the owner and task state revision for each request and edit.
+
+This decision preserves the [shared-state and explicit Send policy](#shared-task-state-and-send-policy--accepted).
+The [chat specification](../../specs/chat-and-agent-ui.md#conversation-ownership-and-canvas-routing--accepted)
+defines navigation and routing. The [Pack specification](../../specs/product-packs.md#pack-ownership-and-project-dependencies--accepted)
+defines the dependency and build handoff.
 
 ### Shared Chat control and activity — Proposed
 

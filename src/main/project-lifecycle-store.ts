@@ -115,6 +115,7 @@ export interface ProjectLifecycleOptions {
   protectedRoots?: string[];
   protectedSubtrees?: string[];
   renameOwnershipFile?: typeof rename;
+  onDeleted?: (projectId: string, projectFilePath: string) => Promise<void>;
 }
 
 interface RecentProjectsStorePort {
@@ -148,6 +149,7 @@ export class ProjectLifecycleStore {
   private readonly projectStore: ProjectStore;
   private readonly recentProjects: Pick<RecentProjectsStorePort, "find" | "remove">;
   private readonly settingsStore: ProjectSettingsStore;
+  private readonly onDeleted: ProjectLifecycleOptions["onDeleted"];
   private readonly deletePlans = new Map<string, DeletePlanState>();
   private readonly migrationPlans = new Map<string, MigrationPlanState>();
   private ownershipQueue: Promise<void> = Promise.resolve();
@@ -158,6 +160,7 @@ export class ProjectLifecycleStore {
     this.recentProjects = options.recentProjects;
     this.settingsStore = options.settingsStore;
     this.trashItem = options.trashItem;
+    this.onDeleted = options.onDeleted;
     this.protectedPathsConfigured =
       (options.protectedRoots?.length ?? 0) > 0 &&
       (options.protectedSubtrees?.length ?? 0) > 0;
@@ -390,6 +393,11 @@ export class ProjectLifecycleStore {
 
       this.projectStore.closeIfCurrentPath(plan.projectFilePath);
       const warnings: string[] = [];
+      try {
+        await this.onDeleted?.(plan.record.projectId, plan.projectFilePath);
+      } catch (error) {
+        warnings.push(`The folder moved to the Recycle Bin, but Copilot session cleanup failed: ${errorMessage(error)}`);
+      }
       try {
         await this.removeOwnershipRecord(plan.record);
       } catch {

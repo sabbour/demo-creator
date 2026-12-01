@@ -11,6 +11,7 @@ import { ExternalProjectEditError, ProjectStore } from "../src/main/project-stor
 import {
   buildStoryDiff,
   defaultChatUiState,
+  validateChatUiState,
   type ChatSendResult,
   type ChatBatchSendResult,
   type ChatUiState
@@ -1531,6 +1532,36 @@ test("chat metadata restores stable canvas selection and marks pending requests 
   }
 });
 
+test("chat metadata save keeps only the Main-owned Project Copilot session binding", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const forged = {
+      ...metadataState(context.project.id, context.version),
+      copilotSession: {
+        id: "11111111-1111-4111-8111-111111111111",
+        projectId: context.project.id,
+        projectFilePath: context.filePath,
+        created: true,
+        openCanvases: []
+      }
+    };
+
+    await metadata.save(context, forged);
+    assert.equal((await metadata.load(context)).state.copilotSession, undefined);
+
+    const binding = await metadata.projectCopilotSession(context);
+    const loaded = (await metadata.load(context)).state;
+    await metadata.save(context, { ...loaded, copilotSession: { ...binding, id: "11111111-1111-4111-8111-111111111111" } });
+    assert.equal((await metadata.load(context)).state.copilotSession?.id, binding.id);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
 test("missing chat metadata returns an empty missing state without a restore failure", async () => {
   const setup = await setupProject();
   try {
@@ -1545,6 +1576,244 @@ test("missing chat metadata returns an empty missing state without a restore fai
     assert.equal(missing.state.projectId, context.project.id);
     assert.equal(missing.state.messages.length, 0);
     assert.match(missing.notice, /No saved chat and canvas state/);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat metadata validates Project parent ownership and persists recipient routing", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = defaultChatUiState(context.project.id, context.version, randomUUID());
+    await metadata.save(context, state);
+
+    const taskId = randomUUID();
+    const withTask = validateChatUiState({
+      ...state,
+      sessions: [{
+        id: taskId,
+        editionIds: ["edition-1"],
+        archived: false,
+        parentChatId: state.parentChatId,
+        agentTaskId: "agent-task-1",
+        parentSessionId: "parent-session-1",
+        agentStatus: "running",
+        agentRevision: 1,
+      }],
+    });
+
+    test("chat metadata persists runtime-reported agent task status and revision", async () => {
+      const setup = await setupProject();
+      try {
+        const context = setup.store.getOpenProjectContext();
+        const userData = path.join(setup.directory, "user-data");
+        await mkdir(userData);
+        const metadata = new ChatMetadataStore(userData);
+        await metadata.syncAgentTasks(context, "runtime-parent-session", [{
+          task: {
+            id: "runtime-agent-task",
+            displayName: "Inspect project",
+            description: "Inspect the Project",
+            status: "running",
+            startedAt: "2026-11-30T00:00:00.000Z",
+          },
+          progress: { type: "agent", recentActivity: [] },
+        }]);
+        const first = (await metadata.listConversations(context)).find(
+          (record) => record.agentTaskId === "runtime-agent-task",
+        );
+        assert.equal(first?.status, "running");
+
+        await metadata.syncAgentTasks(context, "runtime-parent-session", [{
+          task: {
+            id: "runtime-agent-task",
+            displayName: "Inspect project",
+            description: "Inspect the Project",
+            status: "idle",
+            startedAt: "2026-11-30T00:00:00.000Z",
+          },
+          progress: { type: "agent", recentActivity: [] },
+        }]);
+        const state = (await metadata.load(context)).state;
+        const task = state.sessions.find((session) => session.agentTaskId === "runtime-agent-task");
+        assert.equal(task?.agentStatus, "idle");
+        assert.equal(task?.agentRevision, 2);
+        await metadata.syncAgentTasks(context, "runtime-parent-session", [{
+          task: {
+            id: "runtime-agent-task", description: "Inspect the Project", status: "running",
+            startedAt: "2026-11-30T00:00:00.000Z",
+          },
+          progress: {},
+        }]);
+        const message = {
+          id: randomUUID(), role: "assistant" as const, text: "Saved child response.",
+          createdAt: "2026-11-30T00:01:00.000Z", outcome: "historical" as const,
+        };
+        await metadata.recordAgentTaskMessages(context, "runtime-parent-session", [
+          { agentTaskId: "runtime-agent-task", message },
+        ]);
+        await metadata.syncAgentTasks(context, "runtime-parent-session", []);
+        const restarted = new ChatMetadataStore(userData);
+        const restoredTask = (await restarted.listConversations(context)).find(
+          (record) => record.agentTaskId === "runtime-agent-task",
+        )!;
+        assert.equal(restoredTask.status, "needs-you");
+        assert.match(restoredTask.label, /Interrupted$/);
+        assert.equal((await restarted.load(context)).state.sessions[0]?.agentStatus, "interrupted");
+        const transcript = await restarted.transcript(context, {
+          owner: { ownerType: "project", ownerId: context.project.id, projectFilePath: context.filePath },
+          conversationId: restoredTask.id, expectedProjectVersion: context.version,
+        });
+        assert.equal(transcript.messages[0]?.text, "Saved child response.");
+      } finally {
+        await setup.testDirectory.cleanup();
+      }
+    });
+    const saved = await metadata.save(context, withTask);
+    const records = await metadata.listConversations(context);
+    assert.equal(records.filter((record) => record.kind === "parent").length, 1);
+    assert.equal(records.filter((record) => record.kind === "agent-task").length, 1);
+    assert.equal(records.find((record) => record.kind === "agent-task")?.agentTaskId, "agent-task-1");
+    assert.doesNotMatch(JSON.stringify(records), /messages/);
+
+    const routed = await metadata.setConversationRoute(context, {
+      owner: {
+        ownerType: "project",
+        ownerId: context.project.id,
+        projectFilePath: context.filePath,
+      },
+      conversationId: taskId,
+      recipientId: taskId,
+      canvasInstanceId: saved.activeCanvasInstanceId!,
+      expectedProjectVersion: context.version,
+      expectedConversationRevision: 0,
+    });
+    assert.equal(routed.recipientId, taskId);
+    assert.equal(routed.conversationRevision, 1);
+    assert.equal((await metadata.load(context)).state.recipientId, taskId);
+
+    const routedTranscript = await metadata.transcript(context, {
+      owner: {
+        ownerType: "project",
+        ownerId: context.project.id,
+        projectFilePath: context.filePath,
+      },
+      conversationId: taskId,
+      expectedProjectVersion: context.version,
+    });
+    assert.equal(routedTranscript.sessionId, taskId);
+    assert.equal(routedTranscript.agentTaskId, "agent-task-1");
+    assert.equal(routedTranscript.canvas.instanceId, saved.activeCanvasInstanceId);
+    assert.deepEqual(routedTranscript.messages, []);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat metadata rejects foreign owner, task, recipient, Canvas, and revision bindings", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = defaultChatUiState(context.project.id, context.version, randomUUID());
+    await metadata.save(context, state);
+    const owner = {
+      ownerType: "project" as const,
+      ownerId: context.project.id,
+      projectFilePath: context.filePath,
+    };
+    const base = {
+      owner,
+      conversationId: state.parentChatId!,
+      recipientId: state.parentChatId!,
+      canvasInstanceId: state.activeCanvasInstanceId!,
+      expectedProjectVersion: context.version,
+      expectedConversationRevision: 0,
+    };
+
+    await assert.rejects(
+      () => metadata.setConversationRoute(context, {
+        ...base,
+        owner: { ...owner, ownerId: "another-project" },
+      }),
+      /owner does not match/,
+    );
+    await assert.rejects(
+      () => metadata.setConversationRoute(context, { ...base, conversationId: randomUUID() }),
+      /conversation is no longer available/,
+    );
+    await assert.rejects(
+      () => metadata.setConversationRoute(context, { ...base, recipientId: randomUUID() }),
+      /reply recipient/,
+    );
+    await assert.rejects(
+      () => metadata.setConversationRoute(context, { ...base, canvasInstanceId: "foreign-canvas" }),
+      /Canvas does not belong/,
+    );
+    await assert.rejects(
+      () => metadata.setConversationRoute(context, { ...base, expectedConversationRevision: 1 }),
+      /conversation changed/,
+    );
+    await assert.rejects(
+      () => metadata.transcript(context, {
+        owner: { ...owner, ownerId: "another-project" },
+        conversationId: base.conversationId,
+        expectedProjectVersion: context.version,
+      }),
+      /owner does not match/,
+    );
+    assert.throws(() => validateChatUiState({
+      ...state,
+      sessions: [{
+        id: randomUUID(),
+        editionIds: ["edition-1"],
+        archived: false,
+        parentChatId: "project:another:chat",
+        agentTaskId: "agent-task-2",
+      }],
+    }), /another parent chat/);
+    assert.throws(() => validateChatUiState({
+      ...state,
+      recipientId: randomUUID(),
+    }), /reply recipient/);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("legacy Project chat state still loads through the parent chat migration", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const legacy = {
+      schemaVersion: 2,
+      projectId: context.project.id,
+      projectVersion: context.version,
+      messages: [],
+      sessions: [],
+      canvases: [{
+        instanceId: "legacy-project-canvas",
+        type: "project",
+        projectId: context.project.id,
+      }],
+      activeCanvasInstanceId: "legacy-project-canvas",
+      selectedEditionId: null,
+    };
+    const metadata = new ChatMetadataStore(userData);
+    await metadata.save(context, legacy);
+    const loaded = await metadata.load(context);
+    assert.equal(loaded.state.parentChatId, `project:${context.project.id}:chat`);
+    assert.equal(loaded.state.selectedConversationId, loaded.state.parentChatId);
+    assert.equal(loaded.state.recipientId, loaded.state.parentChatId);
+    assert.equal(loaded.state.conversationRevision, 0);
   } finally {
     await setup.testDirectory.cleanup();
   }

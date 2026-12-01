@@ -812,7 +812,8 @@ export class ReferenceBrowserController {
       sourceKind: projectOpen || (ownedOpen?.binding.kind === "project")
         ? "project"
         : packOpen || ownedOpen?.binding.kind === "pack-workspace" ||
-            ownedOpen?.binding.kind === "pack-intake" ? "pack" : "fixture",
+            ownedOpen?.binding.kind === "pack-intake" ||
+            ownedOpen?.binding.kind === "pack-library" ? "pack" : "fixture",
       window,
       owner,
       ...(referenceOpen ? {
@@ -836,7 +837,8 @@ export class ReferenceBrowserController {
       ...(ownedOpen?.binding.kind === "project"
         ? { projectOwnerBinding: ownedOpen.binding }
         : {}),
-      ...(ownedOpen?.binding.kind === "pack-workspace" || ownedOpen?.binding.kind === "pack-intake"
+      ...(ownedOpen?.binding.kind === "pack-workspace" || ownedOpen?.binding.kind === "pack-intake" ||
+          ownedOpen?.binding.kind === "pack-library"
         ? { packOwnerBinding: ownedOpen.binding }
         : {}),
       ...(ownedOpen ? {

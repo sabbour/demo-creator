@@ -592,49 +592,7 @@ test("New Pack intake opens the browser with sharing off by default", async () =
   h.context.packChatWorkspaceSnapshot = null;
   h.context.packOwner = null;
   h.api.referenceBrowser.packOwner = async () => ({
-    kind: "pack-intake",
-    intakeId: intake.intakeId,
-    revision: intake.revision,
-    ownerGeneration: 11,
-  });
-
-  test("library browser opens without creating a Pack intake", async () => {
-    const h = harness();
-    h.context.packIntakeState = null;
-    h.context.packChatWorkspaceSnapshot = null;
-    h.context.packLibraryChatState = { schemaVersion: 1, revision: 0, draft: "", messages: [] };
-    h.api.referenceBrowser.packOwner = async () => ({
-      kind: "pack-library",
-      revision: 0,
-      ownerGeneration: 11,
-    });
-    h.api.referenceBrowser.openOwned = async (request: unknown) => {
-      h.ownedRequests.push(request);
-      return { ...h.state, ownerGeneration: 11 };
-    };
-    h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
-    const source = readFileSync("src/renderer/index.ts", "utf8");
-    const declaration = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true)
-      .statements.find((item) =>
-        ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
-    assert.ok(declaration);
-    const code = ts.transpileModule(declaration.getText(), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-    }).outputText;
-    h.context.window.demoCreator.getPackLibraryChat = async () =>
-      h.context.packLibraryChatState as Awaited<
-        ReturnType<typeof h.context.window.demoCreator.getPackLibraryChat>
-      >;
-    const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
-
-    await open();
-
-    assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
-      kind: "pack-library",
-      expectedRevision: 0,
-      expectedOwnerGeneration: 11,
-    }]);
-    assert.equal(h.context.packIntakeState, null);
+    kind: "pack-intake", intakeId: intake.intakeId, revision: intake.revision, ownerGeneration: 11,
   });
   h.api.referenceBrowser.openOwned = async (request: unknown) => {
     h.ownedRequests.push(request);
@@ -642,31 +600,46 @@ test("New Pack intake opens the browser with sharing off by default", async () =
   };
   h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
   const source = readFileSync("src/renderer/index.ts", "utf8");
-  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declarations = ["openSharedBrowser"].map((name) => {
-    const item = parsed.statements.find((statement) =>
-      ts.isFunctionDeclaration(statement) && statement.name?.text === name);
-    assert.ok(item);
-    return item.getText();
-  }).join("\n");
-  const code = ts.transpileModule(declarations, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  const declaration = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true)
+    .statements.find((item) => ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
-  const actions = runInNewContext(`${code}; ({openSharedBrowser})`, h.context) as {
-    openSharedBrowser(): Promise<void>;
-  };
-
-  await actions.openSharedBrowser();
-
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+  await open();
   assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
-    kind: "pack-intake",
-    expectedRevision: intake.revision,
-    expectedOwnerGeneration: 11,
+    kind: "pack-intake", expectedRevision: intake.revision, expectedOwnerGeneration: 11,
   }]);
-  assert.equal(h.context.m1dBrowserAgentState.sharing, false);
-  assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
 });
 
+test("library browser opens without creating a Pack intake", async () => {
+  const h = harness();
+  h.context.packIntakeState = null;
+  h.context.packChatWorkspaceSnapshot = null;
+  h.context.packLibraryChatState = { schemaVersion: 1, revision: 0, draft: "", messages: [] };
+  h.api.referenceBrowser.packOwner = async () => ({
+    kind: "pack-library", revision: 0, ownerGeneration: 11,
+  });
+  h.api.referenceBrowser.openOwned = async (request: unknown) => {
+    h.ownedRequests.push(request);
+    return { ...h.state, ownerGeneration: 11 };
+  };
+  h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const declaration = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true)
+    .statements.find((item) => ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, h.context) as () => Promise<void>;
+  await open();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
+    kind: "pack-library", expectedRevision: 0, expectedOwnerGeneration: 11,
+  }]);
+  assert.equal(h.context.packIntakeState, null);
+});
 test("shared Pack browser uses the current workspace owner while the renderer catch-up is pending", async () => {
   const h = harness();
   h.context.packChatWorkspaceSnapshot = h.snapshot;

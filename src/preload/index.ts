@@ -370,6 +370,11 @@ const api: DesktopApi = {
   openRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("project:open-recent", projectFilePath),
   getRecentProjects: () => ipcRenderer.invoke("recent:list"),
+  listConversationRecords: () => ipcRenderer.invoke("conversation:list"),
+  loadConversationTranscript: (request) =>
+    ipcRenderer.invoke("conversation:transcript", request),
+  setConversationRoute: (request) =>
+    ipcRenderer.invoke("conversation:route", request),
   removeRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("recent:remove", projectFilePath),
   reloadProject: (discardUnsaved) => ipcRenderer.invoke("project:reload", discardUnsaved),

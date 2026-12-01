@@ -1,14 +1,18 @@
 import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
+import type { ProjectCopilotSessionBinding } from "../shared/chat.js";
 import type {
   CopilotClientOptions,
   CustomAgentConfig,
   GetAuthStatusResponse,
   ModelInfo,
+  SessionEvent,
   SessionConfig,
+  ResumeSessionConfig,
   Tool
 } from "@github/copilot-sdk";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, rm, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import type { OpenProjectContext } from "./project-store.js";
 import path from "node:path";
 import { z } from "zod";
 import type { ChatToolExecutionContext } from "../shared/chat-stream.js";
@@ -78,6 +82,7 @@ import {
   type ToolCallDiagnostic
 } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
+import type { AgentTaskSession } from "./agent-tasks.js";
 import { responseGrammarBudget, strictResponseSchema } from "./strict-response-schema.js";
 import {
   SdkCanvasAdapter,
@@ -144,6 +149,7 @@ export interface DraftSession {
   onPackActivity?(listener: (update: PackChatActivityUpdate) => void): () => void;
   onToolCall?(listener: (call: ToolCallDiagnostic) => void): () => void;
   canvasSession?: CanvasSessionTransport;
+  agentTaskSession?: AgentTaskSession;
   getActiveAccount?(): Promise<unknown>;
   getSelectedAgent?(): Promise<string | null>;
   sendAndWait(prompt: string, schema: z.ZodType, timeout?: number, responseGrammarBudget?: number): Promise<unknown>;
@@ -157,9 +163,12 @@ export interface DraftSession {
 type ReasoningEffort = NonNullable<SessionConfig["reasoningEffort"]>;
 
 interface CanvasOwnerSession {
-  registration: EditionCanvasRegistration;
+  registration?: EditionCanvasRegistration;
   sessionRoot: string;
+  projectId: string;
+  projectVersion: string;
   session?: DraftSession;
+  persistent: boolean;
 }
 
 interface RetiringCanvasOwner {
@@ -168,11 +177,38 @@ interface RetiringCanvasOwner {
   operation?: Promise<void>;
 }
 
+const projectSessionConfigurationSchema = z.object({
+  modelId: z.string().min(1),
+  reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+  taskName: z.enum(["demo-story-single", "demo-story-batch"]).optional(),
+  includeBrowserTools: z.boolean(),
+  readOnly: z.boolean(),
+  streaming: z.boolean(),
+  canvasEditionId: z.string().min(1).optional(),
+}).strict();
+
 interface CopilotQuotaOwner {
   client: DraftClient;
   session: DraftSession;
   clientGeneration: number;
   ownerGeneration: number;
+}
+
+export interface ProjectSessionPersistence {
+  binding(projectId: string): Promise<ProjectCopilotSessionBinding>;
+  created(projectId: string, sessionId: string): Promise<void>;
+  canvases(
+    projectId: string, sessionId: string,
+    value: ProjectCopilotSessionBinding["openCanvases"], bindings?: Record<string, string>,
+  ): Promise<void>;
+}
+
+export class ProjectSessionResumeError extends Error {
+  readonly code = "resume-failed";
+  constructor(message: string, cause?: unknown) {
+    super(message, { cause });
+    this.name = "ProjectSessionResumeError";
+  }
 }
 
 interface AccountingSession {
@@ -198,6 +234,8 @@ export interface DraftClient {
   listModels(): Promise<ModelInfo[]>;
   getQuota?(selectionId: string): Promise<unknown>;
   createSession(config: SessionConfig): Promise<DraftSession>;
+  resumeSession?(sessionId: string, config: ResumeSessionConfig): Promise<DraftSession>;
+  deleteSession?(sessionId: string): Promise<void>;
 }
 
 export type DraftClientFactory = (options: CopilotClientOptions) => DraftClient;
@@ -416,8 +454,12 @@ export class CopilotService {
     requestId: string | undefined;
     reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
   };
+  private readonly agentTaskEventListeners = new Set<
+    (event: { projectId: string; parentSessionId: string; event: SessionEvent }) => void
+  >();
   private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
   private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
+  private projectSessionPersistence: ProjectSessionPersistence | undefined;
 
   constructor(
     private readonly userDataDirectory: string,
@@ -427,10 +469,25 @@ export class CopilotService {
         start: () => client.start(), stop: () => client.stop(),
         getAuthStatus: () => client.getAuthStatus(), listModels: () => client.listModels(),
         getQuota: (selectionId) => client.rpc.account.getQuota({ selectionId }),
+        deleteSession: (sessionId) => client.deleteSession(sessionId),
         createSession: async (config) => {
           const session = await client.createSession(config);
+          return wrapDraftSession(session);
+        },
+        resumeSession: async (sessionId, config) => {
+          const session = await client.resumeSession(sessionId, config);
+          return wrapDraftSession(session);
+        },
+      };
+
+      function wrapDraftSession(session: Awaited<ReturnType<CopilotClient["createSession"]>>): DraftSession {
           return {
             canvasSession: session,
+            agentTaskSession: {
+              sessionId: session.sessionId,
+              rpc: session.rpc,
+              getEvents: () => session.getEvents(),
+            },
             get workspacePath() { return session.workspacePath; },
             onToolCall: (listener: (call: ToolCallDiagnostic) => void) => {
               const started = new Map<string, { toolName: string; at: number }>();
@@ -549,8 +606,7 @@ export class CopilotService {
               session.sendAndWait({ prompt, attachments }, strictResponseSchema(schema, budget), timeout),
             abort: () => session.abort(), disconnect: () => session.disconnect()
           };
-        }
-      };
+      }
     },
     private readonly packagedResourcesPath?: string,
     private readonly removeRuntimeRoot: typeof rm = rm,
@@ -562,6 +618,10 @@ export class CopilotService {
 
   private get agentRuntimeDirectory(): string {
     return resolveAgentRuntimeDirectory(this.packagedResourcesPath, this.agentRuntimeDirectoryOverride);
+  }
+
+  setProjectSessionPersistence(value: ProjectSessionPersistence): void {
+    this.projectSessionPersistence = value;
   }
 
   private parseMeaningfulPackResponse<T extends { message: string }>(response: T): T {
@@ -752,11 +812,30 @@ export class CopilotService {
   }
 
   async openEditionCanvas(requestId: string, projectVersion: string, instanceId: string) {
-    return this.canvasAdapter.open(requestId, projectVersion, instanceId);
+    const opened = await this.canvasAdapter.open(requestId, projectVersion, instanceId);
+    await this.persistOpenProjectCanvases();
+    return opened;
   }
 
   async closeEditionCanvas(instanceId: string): Promise<void> {
-    return this.canvasAdapter.close(instanceId);
+    await this.canvasAdapter.close(instanceId);
+    await this.persistOpenProjectCanvases();
+  }
+
+  private async persistOpenProjectCanvases(): Promise<void> {
+    const owner = this.canvasOwner;
+    if (!owner?.persistent) return;
+    const sessionId = owner.session?.agentTaskSession?.sessionId;
+    if (!sessionId || !this.projectSessionPersistence) {
+      throw new Error("Project Canvas state persistence is unavailable.");
+    }
+    const open = await this.canvasAdapter.listOpen();
+    if (this.canvasOwner !== owner) {
+      throw new Error("The Project Canvas session changed before its state was saved.");
+    }
+    await this.projectSessionPersistence.canvases(
+      owner.projectId, sessionId, open.openCanvases, this.canvasAdapter.instanceBindings(),
+    );
   }
 
   async selectEditionCanvasItem(
@@ -773,7 +852,7 @@ export class CopilotService {
     const owner = this.canvasOwner;
     if (owner) {
       this.canvasOwner = undefined;
-      owner.registration.invalidate();
+      owner.registration?.invalidate();
       this.retiringCanvasOwner ??= { owner, disconnected: false };
     }
     const retiring = this.retiringCanvasOwner;
@@ -821,10 +900,12 @@ export class CopilotService {
         );
       }
     }
-    try {
-      await rm(retiring.owner.sessionRoot, { recursive: true, force: true });
-    } catch (error) {
-      throw new AggregateError([error], "SDK canvas owner session data cleanup failed.");
+    if (!retiring.owner.persistent) {
+      try {
+        await rm(retiring.owner.sessionRoot, { recursive: true, force: true });
+      } catch (error) {
+        throw new AggregateError([error], "SDK canvas owner session data cleanup failed.");
+      }
     }
   }
 
@@ -1577,13 +1658,15 @@ export class CopilotService {
     modelId: string,
     onMessageDelta?: (delta: string) => void,
     onActivity?: (update: PackChatActivityUpdate) => void,
+    projectId?: string,
   ): Promise<GeneratedChatResponse> {
     if (typeof description !== "string" || !description.trim()) {
       throw new Error("Add a project description before you request a draft.");
     }
     return this.generateWithSchema(description, modelId, descriptionChatInstructions,
       generatedChatResponseSchema, normalizeGeneratedChatResponse, undefined, [], undefined, onMessageDelta,
-      undefined, true, undefined, false, undefined, false, onActivity);
+      undefined, true, undefined, false, undefined, false, onActivity, undefined,
+      undefined, false, undefined, projectId);
   }
 
   async generateChat(
@@ -1595,6 +1678,7 @@ export class CopilotService {
     onActivity?: (update: PackChatActivityUpdate) => void,
     expectedDisclosure?: string,
     readOnly = false,
+    projectId?: string,
   ): Promise<GeneratedChatResponse> {
     if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new Error("Review a chat message before you request a story change.");
@@ -1617,7 +1701,8 @@ export class CopilotService {
       normalizeGeneratedChatResponse,
       reasoningEffort as ReasoningEffort | undefined,
       [], undefined, onMessageDelta, readOnly ? undefined : canvasOwner, true,
-      undefined, false, undefined, true, onActivity, "demo-story-single", expectedDisclosure, readOnly
+      undefined, false, undefined, true, onActivity, "demo-story-single", expectedDisclosure, readOnly,
+      undefined, projectId
     );
   }
 
@@ -1632,6 +1717,7 @@ export class CopilotService {
     onActivity?: (update: PackChatActivityUpdate) => void,
     expectedDisclosure?: string,
     readOnly = false,
+    projectId?: string,
   ): Promise<{ message: string; editions: Array<{ editionId: string; story: Story }> }> {
     if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new Error("Review a chat message before you request a batch story change.");
@@ -1708,7 +1794,9 @@ export class CopilotService {
       onActivity,
       "demo-story-batch",
       expectedDisclosure,
-      readOnly
+      readOnly,
+      undefined,
+      projectId
     );
   }
 
@@ -2000,10 +2088,81 @@ export class CopilotService {
     return choice ? structuredClone(choice) : undefined;
   }
 
+  projectAgentTaskSession(projectId: string): AgentTaskSession | undefined {
+    const owner = this.canvasOwner;
+    if (!owner || owner.projectId !== projectId) return undefined;
+    return owner.session?.agentTaskSession;
+  }
+
+  async resumeProjectSession(context: OpenProjectContext, isCurrent: () => boolean): Promise<void> {
+    if (!this.projectSessionPersistence) throw new Error("Project chat session persistence is unavailable.");
+    const binding = await this.projectSessionPersistence.binding(context.project.id);
+    if (!binding.created) return;
+    const active = this.projectAgentTaskSession(context.project.id);
+    if (active?.sessionId === binding.id) return;
+    if (active) await this.retireCanvasOwner();
+    try {
+      const configuration = projectSessionConfigurationSchema.parse(JSON.parse(await readFile(
+        path.join(this.userDataDirectory, "copilot-m1", "sessions", binding.id, "configuration.json"),
+        "utf8",
+      )));
+      const status = await this.check();
+      if (!status.ready) throw new Error(status.message);
+      if (!isCurrent()) throw new Error("The Project changed before its session could be resumed.");
+      const edition = configuration.canvasEditionId
+        ? context.project.editions.find(({ id }) => id === configuration.canvasEditionId)
+        : undefined;
+      if (configuration.canvasEditionId && !edition) {
+        throw new Error("The session's Edition no longer exists. Start a new session.");
+      }
+      await this.generateWithSchema(
+        "", configuration.modelId,
+        configuration.taskName ? "" : descriptionChatInstructions,
+        z.void(), () => undefined, configuration.reasoningEffort,
+        [], undefined, undefined,
+        edition ? {
+          requestId: randomUUID(), projectId: context.project.id, projectVersion: context.version,
+          editionId: edition.id, sourceStory: structuredClone(edition.story), isCurrent,
+        } : undefined,
+        false, undefined, false, undefined, configuration.includeBrowserTools, undefined,
+        configuration.taskName, undefined, configuration.readOnly, undefined, context.project.id,
+        { streaming: configuration.streaming },
+      );
+    } catch (error) {
+      if (error instanceof ProjectSessionResumeError) throw error;
+      throw new ProjectSessionResumeError(
+        `Project chat resume failed: ${error instanceof Error ? error.message : String(error)} Retry or start a new session.`,
+        error,
+      );
+    }
+  }
+
+  async deleteProjectSession(binding: ProjectCopilotSessionBinding): Promise<void> {
+    const sessionId = z.string().uuid().parse(binding.id);
+    if (this.projectAgentTaskSession(binding.projectId)?.sessionId === sessionId) {
+      await this.retireCanvasOwner();
+    }
+    await this.check();
+    if (!this.client?.deleteSession) {
+      throw new Error("The Copilot runtime cannot delete the Project session.");
+    }
+    await this.client.deleteSession(sessionId);
+    await rm(path.join(this.userDataDirectory, "copilot-m1", "sessions", sessionId), {
+      recursive: true, force: true,
+    });
+  }
+
+  onAgentTaskEvent(
+    listener: (event: { projectId: string; parentSessionId: string; event: SessionEvent }) => void,
+  ): () => void {
+    this.agentTaskEventListeners.add(listener);
+    return () => this.agentTaskEventListeners.delete(listener);
+  }
+
   async abortCurrentRequest(message?: string): Promise<void> {
     this.activeRequestController?.abort();
     if (this.canvasOwner) {
-      this.canvasOwner.registration.invalidate();
+      this.canvasOwner.registration?.invalidate();
     } else {
       this.canvasAdapter.invalidate();
     }
@@ -2058,7 +2217,9 @@ export class CopilotService {
     taskName?: AgentTaskName,
     expectedDisclosure?: string,
     readOnly = false,
-    activityRequestId?: string
+    activityRequestId?: string,
+    projectId?: string,
+    resumeOnly: false | { streaming: boolean } = false,
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -2102,9 +2263,9 @@ export class CopilotService {
 
     const client = this.client;
     const runId = randomUUID();
-    const workDirectory = path.join(this.userDataDirectory, "copilot-m1", "sessions", runId, "work");
-    const configDirectory = path.join(this.userDataDirectory, "copilot-m1", "sessions", runId, "config");
-    const sessionRoot = path.dirname(workDirectory);
+    let sessionRoot = path.join(this.userDataDirectory, "copilot-m1", "sessions", runId);
+    let workDirectory = path.join(sessionRoot, "work");
+    let configDirectory = path.join(sessionRoot, "config");
     let session: DraftSession | undefined;
     let generationError: unknown;
     let generationFailed = false;
@@ -2121,6 +2282,7 @@ export class CopilotService {
     const logging = { pending: false };
     let canvasRegistration: EditionCanvasRegistration | undefined;
     let retainedCanvasOwner = false;
+    let persistentBinding: ProjectCopilotSessionBinding | undefined;
     const abort = () => {
       requestController.abort();
       this.abortRequested = true;
@@ -2153,7 +2315,7 @@ export class CopilotService {
             console.error("Copilot loop-guard stop failed:", { requestId: runId })
           );
         };
-        if (!chatRequest) {
+        if (!chatRequest || resumeOnly) {
           deadline = setTimeout(() => {
             acceptingDeltas = false;
             canvasRegistration?.invalidate();
@@ -2171,13 +2333,36 @@ export class CopilotService {
       if (signal?.aborted) abort();
       await Promise.race([this.retireCanvasOwner(), interrupted]);
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
-      if (canvasOwnerContext) {
-        canvasRegistration = this.canvasAdapter.prepare(canvasOwnerContext);
-        this.canvasOwner = { registration: canvasRegistration, sessionRoot };
+      if (projectId) {
+        if (!this.projectSessionPersistence) {
+          throw new Error("Project chat session persistence is unavailable.");
+        }
+        persistentBinding = await this.projectSessionPersistence.binding(projectId);
+        if (resumeOnly && !persistentBinding.created) {
+          throw new ProjectSessionResumeError("The Project session changed before it could be resumed.");
+        }
+        if (persistentBinding.projectId !== projectId) {
+          throw new Error("The Project Copilot session belongs to another Project.");
+        }
+        sessionRoot = path.join(this.userDataDirectory, "copilot-m1", "sessions", persistentBinding.id);
+        workDirectory = path.join(sessionRoot, "work");
+        configDirectory = path.join(sessionRoot, "config");
+      }
+      if (canvasOwnerContext || persistentBinding) {
+        canvasRegistration = canvasOwnerContext
+          ? this.canvasAdapter.prepare(canvasOwnerContext, persistentBinding)
+          : undefined;
+        this.canvasOwner = {
+          ...(canvasRegistration ? { registration: canvasRegistration } : {}),
+          sessionRoot,
+          projectId: canvasOwnerContext?.projectId ?? projectId!,
+          projectVersion: canvasOwnerContext?.projectVersion ?? "",
+          persistent: Boolean(persistentBinding),
+        };
       }
       await mkdir(workDirectory, { recursive: true });
       await mkdir(configDirectory, { recursive: true });
-      if ((await readdir(workDirectory)).length > 0) {
+      if (!persistentBinding?.created && (await readdir(workDirectory)).length > 0) {
         throw new Error("The Copilot working folder is not empty. No draft was sent.");
       }
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
@@ -2248,9 +2433,20 @@ export class CopilotService {
         };
         this.activePackToolContext = requestPackToolContext;
       }
-      const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime)
+      const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime || projectId)
         ? (event) => {
             canvasRegistration?.onEvent(event);
+            const parentSessionId = session?.agentTaskSession?.sessionId;
+            const eventProjectId = canvasOwnerContext?.projectId ?? projectId;
+            if (event.agentId && eventProjectId && parentSessionId) {
+              for (const listener of this.agentTaskEventListeners) {
+                listener({
+                  projectId: eventProjectId,
+                  parentSessionId,
+                  event,
+                });
+              }
+            }
             if (!agentRuntime || event.agentId) return;
             if (event.type === "subagent.selected") {
               const selected = (event.data as { agentName?: unknown }).agentName;
@@ -2268,23 +2464,80 @@ export class CopilotService {
             }
           }
         : undefined;
-      const creating = this.sdkRequest(runId, "create-session", logging, () => client.createSession(
-        { ...sessionOptions(
+      const baseOptions = sessionOptions(
           modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, browserTools, agentRuntime
-        ),
+        );
+      const configuredOptions = {
+        ...baseOptions,
           ...(canvasRegistration ? {
             canvases: [canvasRegistration.canvas],
             canvasProvider: sdkCanvasProvider,
           } : {}),
           ...(sessionEventHandler ? { onEvent: sessionEventHandler } : {}),
-          ...(onMessageDelta ? { streaming: true } : {}) }
-      ), { taskName, modelId });
+          ...(onMessageDelta || (resumeOnly && resumeOnly.streaming) ? { streaming: true } : {})
+      };
+      const saveConfiguration = async () => {
+        if (!persistentBinding || resumeOnly) return;
+        const configuration = projectSessionConfigurationSchema.parse({
+          modelId, reasoningEffort, taskName, includeBrowserTools, readOnly,
+          streaming: Boolean(onMessageDelta),
+          canvasEditionId: canvasOwnerContext?.editionId,
+        });
+        const configurationPath = path.join(sessionRoot, "configuration.json");
+        const temporaryPath = `${configurationPath}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(temporaryPath, JSON.stringify(configuration), { flag: "wx" });
+          await rename(temporaryPath, configurationPath);
+        } finally {
+          await rm(temporaryPath, { force: true });
+        }
+      };
+      if (persistentBinding && !persistentBinding.created) await saveConfiguration();
+      const resume = Boolean(persistentBinding?.created);
+      if (resume && (!client.resumeSession || !persistentBinding)) {
+        throw new ProjectSessionResumeError("The Copilot runtime cannot resume this Project session. Retry or start a new session.");
+      }
+      const createSession = () => {
+        return resume
+          ? client.resumeSession!(persistentBinding!.id, {
+              ...configuredOptions,
+              continuePendingWork: false,
+              openCanvases: persistentBinding!.openCanvases,
+            })
+          : client.createSession({
+              ...configuredOptions,
+              ...(persistentBinding ? {
+                sessionId: persistentBinding.id,
+                name: `Demo Creator ${persistentBinding.projectId}`,
+              } : {}),
+            });
+      };
+      const creatingRequest = this.sdkRequest(
+        runId, "create-session", logging, createSession, { taskName, modelId }
+      );
+      const creating = resume
+        ? creatingRequest.catch((error: unknown) => {
+            throw new ProjectSessionResumeError(
+              `Project chat resume failed: ${error instanceof Error ? error.message : "The session could not be opened."} Retry or start a new session.`,
+              error,
+            );
+          })
+        : creatingRequest;
       void creating.then((created) => {
         if (!acceptingDeltas || this.abortRequested) {
           void created.disconnect().catch((error: unknown) => console.error("Late Copilot session cleanup failed:", { requestId: runId, error }));
         }
       }, () => {});
       session = await Promise.race([creating, interrupted]);
+      if (persistentBinding && session.agentTaskSession?.sessionId !== persistentBinding.id) {
+        throw new Error("The resumed Project Copilot session did not match its binding.");
+      }
+      if (persistentBinding && this.canvasOwner?.sessionRoot === sessionRoot) {
+        this.canvasOwner.session = session;
+      }
+      if (persistentBinding && !persistentBinding.created) {
+        await this.projectSessionPersistence!.created(projectId!, persistentBinding.id);
+      }
       this.activeSession = session;
       if (session.workspacePath !== undefined && !isInsideDirectory(sessionRoot, session.workspacePath)) {
         throw new Error("The Copilot session workspace is outside the Demo Creator session folder. No request was sent.");
@@ -2327,6 +2580,20 @@ export class CopilotService {
         }
         canvasRegistration.attach(session.canvasSession);
         await Promise.race([this.canvasAdapter.list(), interrupted]);
+        if (persistentBinding) {
+          const open = await Promise.race([this.canvasAdapter.listOpen(), interrupted]);
+          await this.projectSessionPersistence!.canvases(
+            projectId!,
+            persistentBinding.id,
+            open.openCanvases,
+            this.canvasAdapter.instanceBindings(),
+          );
+        }
+      }
+      if (persistentBinding?.created) await saveConfiguration();
+      if (resumeOnly) {
+        retainedCanvasOwner = true;
+        return normalize(undefined);
       }
       if (onMessageDelta && session.onMessageDelta) {
         const stream = new StructuredMessageStream();
@@ -2377,7 +2644,17 @@ export class CopilotService {
             grammarBudget,
           ), { taskName, modelId })]);
       const normalized = normalize(result);
-      if (canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {
+      if ((canvasRegistration && this.canvasOwner?.registration === canvasRegistration) ||
+          (persistentBinding && this.canvasOwner?.session === session)) {
+        if (persistentBinding && canvasRegistration) {
+          const open = await this.canvasAdapter.listOpen();
+          await this.projectSessionPersistence!.canvases(
+            projectId!,
+            persistentBinding.id,
+            open.openCanvases,
+            this.canvasAdapter.instanceBindings(),
+          );
+        }
         retainedCanvasOwner = true;
       }
       return normalized;
@@ -2399,7 +2676,7 @@ export class CopilotService {
         this.activeSession = undefined;
       }
       this.retireQuotaOwner(session);
-      if (!retainedCanvasOwner && canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {
+      if (!retainedCanvasOwner && this.canvasOwner?.sessionRoot === sessionRoot) {
         try {
           await this.retireCanvasOwner();
         } catch (error) {
@@ -2411,10 +2688,12 @@ export class CopilotService {
         } catch (error) {
           cleanupErrors.push(error);
         }
-        try {
-          await rm(sessionRoot, { recursive: true, force: true });
-        } catch (error) {
-          cleanupErrors.push(error);
+        if (!persistentBinding) {
+          try {
+            await rm(sessionRoot, { recursive: true, force: true });
+          } catch (error) {
+            cleanupErrors.push(error);
+          }
         }
       }
       this.requestInFlight = false;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import type { DemoProject } from "../shared/model.js";
 import {
@@ -10,7 +10,16 @@ import {
   type ChatHistoryEntry,
   type ChatUiState
 } from "../shared/chat.js";
+import type { ProjectCopilotSessionBinding } from "../shared/chat.js";
 import type { OpenProjectContext } from "./project-store.js";
+import {
+  validateConversationRecord,
+  type ConversationRecord,
+  type ConversationRoute,
+  type ConversationRouteRequest,
+  type ConversationTranscript,
+  type ConversationTranscriptRequest,
+} from "../shared/conversation.js";
 
 export interface ChatMetadataLoad {
   state: ChatUiState;
@@ -27,6 +36,146 @@ export class ChatMetadataStore {
     private readonly userDataDirectory: string,
     private readonly renameFile: typeof rename = rename
   ) {}
+
+  async readProjectCopilotSession(
+    projectId: string, projectFilePath: string,
+  ): Promise<ProjectCopilotSessionBinding | undefined> {
+    let contents: string;
+    try {
+      contents = await readFile(this.filePath(projectFilePath, projectId), "utf8");
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw error;
+    }
+    const state = validateChatUiState(JSON.parse(contents));
+    const binding = state.copilotSession;
+    if (binding && (state.projectId !== projectId || binding.projectId !== projectId ||
+        pathIdentity(binding.projectFilePath) !== pathIdentity(projectFilePath))) {
+      throw new Error("The Copilot session belongs to another Project.");
+    }
+    return binding;
+  }
+
+  projectCopilotSession(context: OpenProjectContext): Promise<ProjectCopilotSessionBinding> {
+    return this.enqueue(async () => {
+      const loaded = await this.load(context);
+      if (loaded.status === "failed" || loaded.needsRetry) {
+        throw new Error(loaded.notice || "Project chat metadata must be restored before sending.");
+      }
+      const existing = loaded.state.copilotSession;
+      if (existing) {
+        await this.assertCopilotSessionOwner(context, existing.id);
+        return structuredClone(existing);
+      }
+      const binding = this.newBinding(context);
+      await this.assertCopilotSessionOwner(context, binding.id);
+      await this.writeState(context, validateChatUiState({ ...loaded.state, copilotSession: binding }));
+      return binding;
+    });
+  }
+
+  async markCopilotSessionCreated(context: OpenProjectContext, sessionId: string): Promise<void> {
+    await this.updateCopilotSession(context, sessionId, (binding) => ({ ...binding, created: true }));
+  }
+
+  async updateCopilotSessionCanvases(
+    context: OpenProjectContext,
+    sessionId: string,
+    openCanvases: ProjectCopilotSessionBinding["openCanvases"],
+    canvasBindings?: Record<string, string>,
+  ): Promise<void> {
+    await this.updateCopilotSession(context, sessionId, (binding) => ({
+      ...binding,
+      openCanvases: structuredClone(openCanvases),
+      ...(canvasBindings ? { canvasBindings: { ...canvasBindings } } : {})
+    }));
+  }
+
+  startNewProjectCopilotSession(context: OpenProjectContext): Promise<ProjectCopilotSessionBinding> {
+    return this.enqueue(async () => {
+      const loaded = await this.load(context);
+      if (loaded.status === "failed" || loaded.needsRetry) {
+        throw new Error(loaded.notice || "Project chat metadata must be restored before starting a session.");
+      }
+      const binding = this.newBinding(context);
+      await this.assertCopilotSessionOwner(context, binding.id);
+      await this.writeState(context, validateChatUiState({ ...loaded.state, copilotSession: binding }));
+      return binding;
+    });
+  }
+
+  private newBinding(context: OpenProjectContext): ProjectCopilotSessionBinding {
+    return {
+      id: randomUUID(),
+      projectId: context.project.id,
+      projectFilePath: context.filePath,
+      created: false,
+      openCanvases: []
+    };
+  }
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const operation = this.saveQueue.then(work);
+    this.saveQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private async updateCopilotSession(
+    context: OpenProjectContext,
+    sessionId: string,
+    update: (binding: ProjectCopilotSessionBinding) => ProjectCopilotSessionBinding,
+  ): Promise<void> {
+    return this.enqueue(async () => {
+      const loaded = await this.load(context);
+      const binding = loaded.state.copilotSession;
+      if (!binding || binding.id !== sessionId) {
+        throw new Error("The Project Copilot session changed before its state was saved.");
+      }
+      await this.assertCopilotSessionOwner(context, sessionId);
+      await this.writeState(context, validateChatUiState({
+        ...loaded.state,
+        copilotSession: update(binding)
+      }));
+    });
+  }
+
+  private async assertCopilotSessionOwner(
+    context: OpenProjectContext,
+    sessionId: string,
+  ): Promise<void> {
+    const directory = path.join(this.userDataDirectory, "m1b-chat");
+    let entries;
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+      let contents: string;
+      try {
+        contents = await readFile(path.join(directory, entry), "utf8");
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      let binding: unknown;
+      try {
+        binding = (JSON.parse(contents) as { copilotSession?: unknown }).copilotSession;
+      } catch {
+        // Unparseable files cannot hold a usable binding; load() reports them for their own Project.
+        continue;
+      }
+      if (!binding || typeof binding !== "object" || (binding as { id?: unknown }).id !== sessionId) continue;
+      const owner = binding as { projectId?: unknown; projectFilePath?: unknown };
+      if (owner.projectId !== context.project.id ||
+          typeof owner.projectFilePath !== "string" ||
+          pathIdentity(owner.projectFilePath) !== pathIdentity(context.filePath)) {
+        throw new Error("The Project Copilot session belongs to another Project.");
+      }
+    }
+  }
 
   async load(context: OpenProjectContext): Promise<ChatMetadataLoad> {
     const filePath = this.filePath(context.filePath, context.project.id);
@@ -78,6 +227,7 @@ export class ChatMetadataStore {
             ...defaultChatUiState(context.project.id, context.version, randomUUID()),
             messages: validated.messages,
             sessions: validated.sessions,
+            ...(validated.copilotSession ? { copilotSession: validated.copilotSession } : {}),
             selectedEditionId: validated.selectedEditionId
           }
         : validated;
@@ -123,10 +273,15 @@ export class ChatMetadataStore {
     const operation = this.saveQueue.then(async () => {
       const key = this.filePath(context.filePath, context.project.id);
       const pending = this.pendingCompletedTurns.get(key);
-      const stored = pending ?? await this.readState(context).catch(() => undefined);
+      const stored = pending ?? await this.readState(context);
+      if (stored &&
+          (stored.conversationRevision ?? 0) !== (current.conversationRevision ?? 0)) {
+        throw new Error("The conversation changed. Reload chat state before saving.");
+      }
       const state = validateCanvasState(pruneChatHistory({
         ...current,
         projectVersion: context.version,
+        copilotSession: stored.copilotSession,
         sessions: stored?.sessions.length ? stored.sessions : current.sessions,
         messages: mergeMessages(stored?.messages ?? [], current.messages, stored?.sessions.length ? stored.sessions : current.sessions)
       }), context.project);
@@ -144,9 +299,14 @@ export class ChatMetadataStore {
     const loaded = await this.load(context);
     if (loaded.needsRetry) throw new Error("Retry saving chat metadata before sending.");
     const existing = loaded.state.sessions.find((session) =>
-      !session.archived && sameScope(session.editionIds, scope));
+      !session.archived && !session.agentTaskId && sameScope(session.editionIds, scope));
     if (existing) return existing.id;
-    const session = { id: randomUUID(), editionIds: scope, archived: false };
+    const session = {
+      id: randomUUID(),
+      editionIds: scope,
+      archived: false,
+      parentChatId: loaded.state.parentChatId!
+    };
     const next = validateChatUiState({ ...loaded.state, sessions: [...loaded.state.sessions, session] });
     await this.writeState(context, next);
     return session.id;
@@ -158,7 +318,7 @@ export class ChatMetadataStore {
     const loaded = await this.load(context);
     if (loaded.needsRetry) throw new Error("Retry saving chat metadata before starting a new chat.");
     const session = loaded.state.sessions.find((item) =>
-      !item.archived && sameScope(item.editionIds, scope));
+      !item.archived && !item.agentTaskId && sameScope(item.editionIds, scope));
     if (!session || !loaded.state.messages.some((message) => message.sessionId === session.id)) {
       return loaded.state;
     }
@@ -190,7 +350,8 @@ export class ChatMetadataStore {
       const scope = normalizeScope(context.project, editionIds);
       const loaded = await this.load(context);
       const session = loaded.state.sessions.find((item) =>
-        item.id === sessionId && !item.archived && sameScope(item.editionIds, scope));
+        item.id === sessionId && !item.archived && !item.agentTaskId &&
+        sameScope(item.editionIds, scope));
       if (!session) throw new Error("The chat session changed before the response was saved.");
       const user = loaded.state.messages.find((item) => item.id === userMessageId);
       if (!user || user.role !== "user" || user.sessionId !== sessionId ||
@@ -275,7 +436,200 @@ export class ChatMetadataStore {
       characters += entry.text.length;
       selected.unshift({ role: entry.role, text: entry.text });
     }
+
     return selected;
+  }
+
+  async listConversations(context: OpenProjectContext): Promise<ConversationRecord[]> {
+    const loaded = await this.load(context);
+    if (loaded.status === "failed") {
+      throw new Error(loaded.notice || "The saved conversation metadata could not be read.");
+    }
+    return projectConversationRecords(context, loaded.state);
+  }
+
+  async syncAgentTasks(
+    context: OpenProjectContext,
+    parentSessionId: string,
+    tasks: Array<{
+      task: {
+        id: string;
+        displayName?: string;
+        description: string;
+        status: "running" | "idle" | "completed" | "failed" | "cancelled";
+        startedAt: string;
+        completedAt?: string;
+      };
+      progress: unknown;
+    }>,
+  ): Promise<void> {
+    const operation = this.saveQueue.then(async () => {
+      const loaded = await this.load(context);
+      if (loaded.status === "failed" || loaded.needsRetry) {
+        throw new Error(loaded.notice || "Conversation metadata must be restored before syncing tasks.");
+      }
+      const sessions = [...loaded.state.sessions];
+      const reported = new Set(tasks.map(({ task }) => task.id));
+      for (let index = 0; index < sessions.length; index += 1) {
+        const session = sessions[index]!;
+        if (!session.agentTaskId || session.parentSessionId !== parentSessionId ||
+            session.agentStatus !== "running" || reported.has(session.agentTaskId)) continue;
+        sessions[index] = {
+          ...session,
+          agentStatus: "interrupted",
+          agentRevision: (session.agentRevision ?? 0) + 1,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      for (const { task } of tasks) {
+        const existingIndex = sessions.findIndex((session) => session.agentTaskId === task.id);
+        const existing = existingIndex >= 0 ? sessions[existingIndex]! : undefined;
+        const unchanged = existing &&
+          existing.parentSessionId === parentSessionId &&
+          existing.agentStatus === task.status &&
+          existing.label === (task.displayName ?? task.description);
+        if (unchanged) continue;
+        const next = {
+          id: existing?.id ?? randomUUID(),
+          editionIds: existing?.editionIds ?? [],
+          archived: existing?.archived ?? false,
+          parentChatId: loaded.state.parentChatId!,
+          parentSessionId,
+          agentTaskId: task.id,
+          agentStatus: task.status,
+          agentRevision: (existing?.agentRevision ?? 0) + 1,
+          updatedAt: task.completedAt ?? task.startedAt,
+          label: task.displayName ?? task.description,
+        };
+        if (existingIndex >= 0) sessions.splice(existingIndex, 1, next);
+        else sessions.push(next);
+      }
+      if (sessions.length === loaded.state.sessions.length &&
+          sessions.every((session, index) =>
+            JSON.stringify(session) === JSON.stringify(loaded.state.sessions[index]))) {
+        return;
+      }
+      await this.writeState(context, validateChatUiState({ ...loaded.state, sessions }));
+    });
+    this.saveQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  async agentTaskBinding(
+    context: OpenProjectContext,
+    conversationId: string,
+  ): Promise<{
+    sessionId: string;
+    parentChatId: string;
+    parentSessionId: string;
+    agentTaskId: string;
+    conversationRevision: number;
+    canvas: ConversationRecord["canvas"];
+  } | null> {
+    const loaded = await this.load(context);
+    const session = loaded.state.sessions.find((item) =>
+      item.id === conversationId && item.agentTaskId && !item.archived);
+    if (!session) return null;
+    const conversation = projectConversationRecords(context, loaded.state).find(
+      (record) => record.id === conversationId,
+    );
+    if (!conversation) return null;
+    return {
+      sessionId: session.id,
+      parentChatId: loaded.state.parentChatId!,
+      parentSessionId: session.parentSessionId!,
+      agentTaskId: session.agentTaskId!,
+      conversationRevision: loaded.state.conversationRevision ?? 0,
+      canvas: conversation.canvas,
+    };
+  }
+
+  async recordAgentTaskMessages(
+    context: OpenProjectContext,
+    parentSessionId: string,
+    messages: Array<{ agentTaskId: string; message: ChatHistoryEntry }>,
+  ): Promise<void> {
+    await this.enqueue(async () => {
+      const loaded = await this.load(context);
+      if (loaded.status === "failed" || loaded.needsRetry) {
+        throw new Error(loaded.notice || "Restore chat metadata before saving agent messages.");
+      }
+      const sessions = new Map(loaded.state.sessions
+        .filter((session) => session.parentSessionId === parentSessionId && session.agentTaskId)
+        .map((session) => [session.agentTaskId!, session]));
+      const incoming = messages.flatMap(({ agentTaskId, message }) => {
+        const session = sessions.get(agentTaskId);
+        return session ? [{
+          ...message, sessionId: session.id, targetEditionIds: [...session.editionIds],
+        }] : [];
+      });
+      if (!incoming.length) return;
+      const state = validateChatUiState(pruneChatHistory({
+        ...loaded.state,
+        messages: mergeMessages(loaded.state.messages, incoming, loaded.state.sessions),
+      }));
+      await this.writeState(context, state);
+    });
+  }
+
+  async transcript(
+    context: OpenProjectContext,
+    request: ConversationTranscriptRequest,
+  ): Promise<ConversationTranscript> {
+    this.assertConversationOwner(context, request);
+    if (request.expectedProjectVersion !== context.version) {
+      throw new Error("The project changed. Reload its conversations before opening a transcript.");
+    }
+    const loaded = await this.load(context);
+    const record = projectConversationRecords(context, loaded.state).find(
+      (item) => item.id === request.conversationId,
+    );
+    if (!record) throw new Error("The conversation is no longer available.");
+    return projectConversationTranscript(context, loaded.state, record);
+  }
+
+  async setConversationRoute(
+    context: OpenProjectContext,
+    request: ConversationRouteRequest,
+  ): Promise<ConversationRoute> {
+    this.assertConversationOwner(context, request);
+    if (request.expectedProjectVersion !== context.version) {
+      throw new Error("The project changed. Reload its conversations before changing the recipient.");
+    }
+    const loaded = await this.load(context);
+    if (loaded.needsRetry) throw new Error("Retry saving chat metadata before changing the recipient.");
+    if (request.expectedConversationRevision !== (loaded.state.conversationRevision ?? 0)) {
+      throw new Error("The conversation changed. Reload it before changing the recipient.");
+    }
+    if (!loaded.state.canvases.some((canvas) => canvas.instanceId === request.canvasInstanceId)) {
+      throw new Error("The selected Canvas does not belong to this Project conversation.");
+    }
+    const records = projectConversationRecords(context, loaded.state);
+    const conversation = records.find((item) => item.id === request.conversationId);
+    if (!conversation) throw new Error("The conversation is no longer available.");
+    const allowedRecipients = [loaded.state.parentChatId, conversation.sessionId].filter(
+      (value): value is string => Boolean(value),
+    );
+    if (!allowedRecipients.includes(request.recipientId)) {
+      throw new Error("The reply recipient does not belong to the selected conversation.");
+    }
+    const next = validateChatUiState({
+      ...loaded.state,
+      selectedConversationId: conversation.id,
+      recipientId: request.recipientId,
+      activeCanvasInstanceId: request.canvasInstanceId,
+      conversationRevision: (loaded.state.conversationRevision ?? 0) + 1,
+    });
+    await this.writeState(context, next);
+    return {
+      conversationId: next.selectedConversationId!,
+      recipientId: next.recipientId!,
+      parentChatId: next.parentChatId!,
+      canvasInstanceId: next.activeCanvasInstanceId!,
+      projectId: next.projectId,
+      projectVersion: next.projectVersion,
+      conversationRevision: next.conversationRevision!,
+    };
   }
 
   private async writeState(context: OpenProjectContext, state: ChatUiState): Promise<ChatUiState> {
@@ -347,6 +701,135 @@ export class ChatMetadataStore {
       throw error;
     }
   }
+
+  private assertConversationOwner(
+    context: OpenProjectContext,
+    request: Pick<ConversationTranscriptRequest, "owner">,
+  ): void {
+    if (request.owner.ownerType !== "project" ||
+        request.owner.ownerId !== context.project.id ||
+        pathIdentity(request.owner.projectFilePath) !== pathIdentity(context.filePath)) {
+      throw new Error("The conversation owner does not match the open Project.");
+    }
+  }
+}
+
+export function projectConversationRecords(
+  context: OpenProjectContext,
+  input: ChatUiState,
+): ConversationRecord[] {
+  const state = validateChatUiState(input);
+  const activeCanvas = state.canvases.find(
+    (canvas) => canvas.instanceId === state.activeCanvasInstanceId,
+  );
+  const activeSessions = new Set(
+    state.sessions.filter((item) => !item.archived).map((item) => item.id),
+  );
+  const taskSessionIds = new Set(
+    state.sessions.filter((session) => session.agentTaskId && !session.archived).map((session) => session.id),
+  );
+  const messages = state.messages.filter((message) =>
+    message.sessionId && activeSessions.has(message.sessionId));
+  const parentMessages = messages.filter((message) => !taskSessionIds.has(message.sessionId!));
+  const pending = [...parentMessages].reverse().find((message) => message.outcome === "pending");
+  const needsYou = [...parentMessages].reverse().find((message) =>
+    message.outcome === "candidate" || message.outcome === "failed");
+  const source = pending ?? needsYou ?? parentMessages.at(-1);
+  const updatedAt = source?.createdAt ?? new Date(0).toISOString();
+  const canvas = {
+    type: activeCanvas?.type ?? "project",
+    instanceId: activeCanvas?.instanceId ?? null,
+    ...(activeCanvas?.editionId ? { editionId: activeCanvas.editionId } : {}),
+    ...(activeCanvas?.selectedCueId ? { selectedCueId: activeCanvas.selectedCueId } : {}),
+    ...(activeCanvas?.selectedActionId ? { selectedActionId: activeCanvas.selectedActionId } : {}),
+  } as ConversationRecord["canvas"];
+  return [
+    validateConversationRecord({
+      id: state.parentChatId!,
+      kind: "parent",
+      ownerType: "project",
+      ownerId: state.projectId,
+      ownerLabel: context.project.name,
+      parentChatId: state.parentChatId!,
+      sessionId: null,
+      agentTaskId: null,
+      recipientId: state.parentChatId!,
+      status: pending ? "running" : needsYou ? "needs-you" : "idle",
+      label: pending
+        ? "Project chat is working"
+        : needsYou
+          ? "Review the proposed story change"
+          : `${context.project.name} chat`,
+      updatedAt,
+      projectFilePath: context.filePath,
+      projectVersion: context.version,
+      conversationRevision: state.conversationRevision ?? 0,
+      canvas,
+    }),
+    ...state.sessions.filter((session) => session.agentTaskId && !session.archived).map((session) => {
+      const taskMessages = messages.filter((message) => message.sessionId === session.id);
+      const taskPending = [...taskMessages].reverse().find((message) => message.outcome === "pending");
+      const taskNeedsYou = [...taskMessages].reverse().find(
+        (message) => message.outcome === "candidate" || message.outcome === "failed",
+      );
+      return validateConversationRecord({
+        id: session.id,
+        kind: "agent-task",
+        ownerType: "project",
+        ownerId: state.projectId,
+        ownerLabel: context.project.name,
+        parentChatId: state.parentChatId!,
+        sessionId: session.id,
+        agentTaskId: session.agentTaskId,
+        agentRevision: session.agentRevision,
+        recipientId: state.recipientId === session.id ? session.id : state.parentChatId,
+        status: session.agentStatus === "running"
+          ? "running"
+          : session.agentStatus === "idle" || session.agentStatus === "failed" ||
+            session.agentStatus === "interrupted"
+            ? "needs-you"
+            : taskPending ? "running" : taskNeedsYou ? "needs-you" : "idle",
+        label: `${session.label ?? (
+          taskNeedsYou ? "Task needs attention" : taskPending ? "Task is running" : "Project task"
+        )}${session.agentStatus === "interrupted" ? " - Interrupted" : ""}`,
+        updatedAt: session.updatedAt ??
+          (taskPending ?? taskNeedsYou ?? taskMessages.at(-1))?.createdAt ?? updatedAt,
+        projectFilePath: context.filePath,
+        projectVersion: context.version,
+        conversationRevision: state.conversationRevision ?? 0,
+        canvas,
+      });
+    }),
+  ];
+}
+
+export function projectConversationTranscript(
+  context: OpenProjectContext,
+  state: ChatUiState,
+  conversation: ConversationRecord,
+): ConversationTranscript {
+  const sessionIds = conversation.kind === "agent-task"
+    ? new Set([conversation.sessionId!])
+    : new Set(state.sessions.filter((session) => !session.agentTaskId).map((session) => session.id));
+  const messages = state.messages.filter((message) =>
+    message.sessionId ? sessionIds.has(message.sessionId) : conversation.kind === "parent");
+  return {
+    conversationId: conversation.id,
+    ownerType: conversation.ownerType,
+    ownerId: conversation.ownerId,
+    parentChatId: conversation.parentChatId,
+    sessionId: conversation.sessionId,
+    agentTaskId: conversation.agentTaskId,
+    projectVersion: context.version,
+    conversationRevision: state.conversationRevision ?? 0,
+    messages: structuredClone(messages),
+    canvas: structuredClone(conversation.canvas),
+  };
+}
+
+function pathIdentity(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? path.normalize(resolved).toLowerCase() : resolved;
 }
 
 function normalizeScope(project: DemoProject, editionIds: string[]): string[] {

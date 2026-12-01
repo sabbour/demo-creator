@@ -4,6 +4,30 @@ import type { ChatService } from "./chat-service.js";
 import type { ChatApplyResult, ChatBatchSendResult, ChatExecutionMode } from "../shared/chat.js";
 import type { ChatMetadataStore } from "./chat-metadata-store.js";
 import type { OpenProjectContext } from "./project-store.js";
+import { CopilotService, ProjectSessionResumeError } from "./copilot.js";
+import type { ChatMetadataLoad } from "./chat-metadata-store.js";
+import type { AgentTasksAdapter } from "./agent-tasks.js";
+
+export async function loadProjectChatState(
+  metadata: ChatMetadataStore,
+  copilot: Pick<CopilotService, "resumeProjectSession">,
+  tasks: Pick<AgentTasksAdapter, "refresh">,
+  context: OpenProjectContext,
+  isCurrent: () => boolean,
+): Promise<ChatMetadataLoad & { resumeError?: string }> {
+  const loaded = await metadata.load(context);
+  if (loaded.status === "failed" || loaded.needsRetry || !loaded.state.copilotSession?.created) {
+    return loaded;
+  }
+  try {
+    await copilot.resumeProjectSession(context, isCurrent);
+    await tasks.refresh(context);
+  } catch (error) {
+    if (!(error instanceof ProjectSessionResumeError)) throw error;
+    return { ...loaded, resumeError: error.message };
+  }
+  return metadata.load(context);
+}
 
 export async function sendAndRecordChatTurn<T extends {
   candidate: { message: string; requestId: string };

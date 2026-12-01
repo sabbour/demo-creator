@@ -9,6 +9,7 @@ import type {
   CopilotClientOptions,
   GetAuthStatusResponse,
   ModelInfo,
+  ResumeSessionConfig,
   SessionConfig,
   Tool
 } from "@github/copilot-sdk";
@@ -30,6 +31,9 @@ import {
   resolveAgentRuntimeDirectory,
 } from "../src/main/agent-runtime.js";
 import { ChatService } from "../src/main/chat-service.js";
+import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
+import { loadProjectChatState } from "../src/main/chat-ipc.js";
+import { AgentTasksAdapter } from "../src/main/agent-tasks.js";
 import {
   editionEditorCanvasId,
   sdkCanvasProvider,
@@ -153,6 +157,11 @@ class FakeClient implements DraftClient {
   generationError: Error | undefined;
   disconnectError: Error | undefined;
   createdSessions = 0;
+  resumedSessions: string[] = [];
+  resumeConfigs: ResumeSessionConfig[] = [];
+  resumeError: Error | undefined;
+  deletedSessions: string[] = [];
+  deleteError: Error | undefined;
   disconnectCount = 0;
   disconnectGate: Promise<void> | undefined;
   disconnectStarted: (() => void) | undefined;
@@ -228,13 +237,29 @@ class FakeClient implements DraftClient {
 
   async createSession(config: SessionConfig): Promise<DraftSession> {
     this.createdSessions += 1;
+    return this.makeSession(config);
+  }
+
+  async resumeSession(sessionId: string, config: ResumeSessionConfig): Promise<DraftSession> {
+    this.resumedSessions.push(sessionId);
+    this.resumeConfigs.push(config);
+    if (this.resumeError) throw this.resumeError;
+    return this.makeSession({ ...config, sessionId });
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    if (this.deleteError) throw this.deleteError;
+    this.deletedSessions.push(sessionId);
+  }
+
+  private async makeSession(config: SessionConfig): Promise<DraftSession> {
     this.sessionConfig = config;
     this.sessionConfigs.push(config);
     this.workEntries = await readdir(config.workingDirectory ?? "");
     const canvas = config.canvases?.[0];
     const extensionId = config.canvasProvider?.id ?? "";
-    const sessionId = `fake-session-${this.createdSessions}`;
-    const openCanvases: Awaited<ReturnType<CanvasSessionTransport["rpc"]["canvas"]["listOpen"]>>["openCanvases"] = [];
+    const sessionId = config.sessionId ?? `fake-session-${this.createdSessions}`;
+    const openCanvases = structuredClone((config as ResumeSessionConfig).openCanvases ?? []);
     const canvasTransport: CanvasSessionTransport = {
       sessionId,
       rpc: {
@@ -302,6 +327,15 @@ class FakeClient implements DraftClient {
     };
     return {
       canvasSession: canvasTransport,
+      agentTaskSession: {
+        sessionId,
+        rpc: { tasks: {
+          list: async () => ({ tasks: [] }),
+          getProgress: async () => ({}),
+          sendMessage: async () => ({ sent: true })
+        } },
+        getEvents: async () => []
+      },
       getSelectedAgent: async () => config.agent ?? null,
       getActiveAccount: async () => {
         this.activeAccountCalls += 1;
@@ -369,6 +403,27 @@ class FakeClient implements DraftClient {
       }
     };
   }
+}
+
+function bindProjectSessions(service: CopilotService, store: ProjectStore, directory: string): void {
+  const metadata = new ChatMetadataStore(directory);
+  service.setProjectSessionPersistence({
+    binding: async (projectId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      return metadata.projectCopilotSession(context);
+    },
+    created: async (projectId, sessionId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.markCopilotSessionCreated(context, sessionId);
+    },
+    canvases: async (projectId, sessionId, canvases, bindings) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.updateCopilotSessionCanvases(context, sessionId, canvases, bindings);
+    }
+  });
 }
 
 class FakeAttachmentClient extends FakeClient {
@@ -1031,6 +1086,156 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
   }
 });
 
+test("Project chat resumes its bound SDK session after the service restarts", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const store = new ProjectStore();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const first = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(first, store, directory.path);
+  const second = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(second, store, directory.path);
+  try {
+    await first.check();
+    await first.generateDescriptionChat("First message", "model-live", undefined, undefined, project.id);
+    const binding = await new ChatMetadataStore(directory.path).projectCopilotSession(store.getOpenProjectContext());
+    assert.equal(binding.created, true);
+    assert.equal(fake.sessionConfigs[0]?.sessionId, binding.id);
+    const originalDirectory = fake.sessionConfigs[0]?.workingDirectory;
+    await first.stop();
+    const metadata = new ChatMetadataStore(directory.path);
+    await loadProjectChatState(
+      metadata, second, new AgentTasksAdapter(second, metadata), store.getOpenProjectContext(), () => true,
+    );
+    assert.equal(fake.sendCount, 1, "Opening the Project must not send a model request.");
+    assert.equal(second.projectAgentTaskSession(project.id)?.sessionId, binding.id);
+    await second.resumeProjectSession(store.getOpenProjectContext(), () => true);
+    assert.equal(fake.resumedSessions.length, 1, "Repeated loads reuse the connected parent.");
+    await second.generateDescriptionChat("Second message", "model-live", undefined, undefined, project.id);
+    assert.equal(fake.createdSessions, 1);
+    assert.deepEqual(fake.resumedSessions, [binding.id, binding.id]);
+    assert.equal(fake.resumeConfigs[0]?.continuePendingWork, false);
+    assert.equal(fake.resumeConfigs[0]?.workingDirectory, originalDirectory);
+    assert.equal(fake.resumeConfigs[0]?.model, fake.sessionConfigs[0]?.model);
+    assert.deepEqual(fake.resumeConfigs[0]?.tools, fake.sessionConfigs[0]?.tools);
+    assert.deepEqual(fake.resumeConfigs[0]?.openCanvases, []);
+  } finally {
+    await first.stop();
+    await second.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a failed Project session resume keeps the existing binding", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const store = new ProjectStore();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const service = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(service, store, directory.path);
+  try {
+    await service.check();
+    await service.generateDescriptionChat("First message", "model-live", undefined, undefined, project.id);
+    const metadata = new ChatMetadataStore(directory.path);
+    const original = await metadata.projectCopilotSession(store.getOpenProjectContext());
+    fake.resumeError = new Error("Session unavailable");
+    await service.retireCanvasOwner();
+    const loaded = await loadProjectChatState(
+      metadata, service, new AgentTasksAdapter(service, metadata), store.getOpenProjectContext(), () => true,
+    );
+    assert.match(loaded.resumeError ?? "", /Project chat resume failed/);
+    assert.equal(fake.sendCount, 1);
+    await assert.rejects(
+      service.generateDescriptionChat("Second message", "model-live", undefined, undefined, project.id),
+      /Project chat resume failed/
+    );
+    assert.deepEqual(await metadata.projectCopilotSession(store.getOpenProjectContext()), original);
+    assert.equal(fake.createdSessions, 1);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Project reopening restores the SDK Canvas and its local editor identity without a prompt", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  const first = new CopilotService(directory.path, () => fake);
+  const second = new CopilotService(directory.path, () => fake);
+  for (const service of [first, second]) {
+    bindProjectSessions(service, store, directory.path);
+    service.setSdkCanvasListeners({ navigation: async () => {} });
+  }
+  try {
+    await first.check();
+    const result = await new ChatService(store, first).sendMessage("Review this edition.", "edition-1", "model-live");
+    const snapshot = await first.openEditionCanvas(result.candidate.requestId, result.candidate.projectVersion, "editor-one");
+    await first.stop();
+    const metadata = new ChatMetadataStore(directory.path);
+    const loaded = await loadProjectChatState(
+      metadata, second, new AgentTasksAdapter(second, metadata), store.getOpenProjectContext(), () => true,
+    );
+    assert.equal(loaded.resumeError, undefined);
+    assert.deepEqual(fake.resumeConfigs[0]?.openCanvases, [snapshot]);
+    assert.equal(fake.resumeConfigs[0]?.agent, "demo");
+    assert.deepEqual(fake.resumeConfigs[0]?.availableTools, fake.sessionConfigs[0]?.availableTools);
+    assert.equal(fake.sendCount, 1);
+    await second.selectEditionCanvasItem("editor-one", result.candidate.projectVersion, "edition-1", "cue-1");
+    await second.closeEditionCanvas("editor-one");
+    assert.deepEqual((await metadata.load(store.getOpenProjectContext())).state.copilotSession?.openCanvases, []);
+  } finally {
+    await first.stop();
+    await second.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Project session deletion works after restart and retains files on SDK deletion failure", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  const first = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(first, store, directory.path);
+  const second = new CopilotService(directory.path, () => fake);
+  try {
+    await first.check();
+    await first.generateDescriptionChat("First message", "model-live", undefined, undefined, project.id);
+    const binding = (await new ChatMetadataStore(directory.path).readProjectCopilotSession(
+      project.id, store.getOpenProjectContext().filePath,
+    ))!;
+    const sessionRoot = path.join(directory.path, "copilot-m1", "sessions", binding.id);
+    await first.stop();
+    fake.deleteError = new Error("Session deletion failed");
+    await assert.rejects(second.deleteProjectSession(binding), /Session deletion failed/);
+    await access(sessionRoot);
+    fake.deleteError = undefined;
+    await second.deleteProjectSession(binding);
+    assert.deepEqual(fake.deletedSessions, [binding.id]);
+    await assert.rejects(access(sessionRoot), { code: "ENOENT" });
+    assert.equal(fake.createdSessions, 1);
+    assert.equal(fake.sendCount, 1);
+  } finally {
+    await first.stop();
+    await second.stop();
+    await directory.cleanup();
+  }
+});
+
 test("description draft reaches the fake SDK as description-only and returns a trusted chat candidate", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -1042,6 +1247,7 @@ test("description draft reaches the fake SDK as description-only and returns a t
     const project = sampleProject();
     project.description = "Only this description is approved for the draft.";
     const created = await store.create(projectDirectory, project);
+    bindProjectSessions(service, store, directory.path);
     const chat = new ChatService(store, service, undefined, undefined, async () => {});
     await service.check();
     const result = await chat.generateDescriptionDraft("edition-1", "model-live", created.snapshot.version);
@@ -1074,6 +1280,7 @@ test("fake SDK chat Send decodes strict JSON-string A2UI and preserves exact mes
     const store = new ProjectStore();
     const project = sampleProject();
     await store.create(projectDirectory, project);
+    bindProjectSessions(service, store, directory.path);
     const chat = new ChatService(store, service);
     const messages = [{
       version: "1.0", createSurface: { surfaceId: "model_surface", catalogId: a2uiCatalogId }
@@ -1132,6 +1339,7 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
   const fake = new FakeClient();
   const service = new CopilotService(directory.path, () => fake);
   service.setSdkCanvasListeners({ navigation: async () => {} });
+  bindProjectSessions(service, store, directory.path);
   const chat = new ChatService(store, service);
   try {
     await service.check();
@@ -1150,6 +1358,9 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
       "canvas-instance-1"
     );
     assert.notEqual(opened.instanceId, "canvas-instance-1");
+    const metadata = new ChatMetadataStore(directory.path);
+    const context = store.getOpenProjectContext();
+    assert.equal((await metadata.load(context)).state.copilotSession?.openCanvases[0]?.instanceId, opened.instanceId);
     const canvasTools = service.canvasTools();
     const getCanvasState = canvasTools.find((tool) => tool.name === "canvas_get_state")!;
     const invokeCanvas = canvasTools.find((tool) => tool.name === "canvas_invoke_action")!;
@@ -1191,18 +1402,20 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
     ), { status: "selected" });
     await service.closeEditionCanvas("canvas-instance-1");
 
+    assert.deepEqual((await metadata.load(context)).state.copilotSession?.openCanvases, []);
     assert.equal(fake.sendCount, 1);
     assert.deepEqual(store.getSavedProject(), project);
     assert.deepEqual(fake.canvasRpcCalls, [
-      "list", "open", "listOpen", "listOpen", "listOpen", "action.invoke",
-      "listOpen", "listOpen", "listOpen", "action.invoke", "listOpen", "close"
+      "list", "listOpen", "listOpen", "open", "listOpen", "listOpen", "listOpen", "listOpen", "action.invoke",
+      "listOpen", "listOpen", "listOpen", "action.invoke", "listOpen", "close", "listOpen"
     ]);
 
     chat.discardCandidate(first.candidate.candidateId);
     const second = await chat.sendMessage("Review it again.", "edition-1", "model-live");
-    assert.equal(fake.createdSessions, 2);
+    assert.equal(fake.createdSessions, 1);
+    assert.deepEqual(fake.resumedSessions, [fake.sessionConfigs[0]?.sessionId]);
     assert.equal(fake.disconnectCount, 1);
-    assert.notEqual(fake.sessionConfigs[0]?.workingDirectory, fake.sessionConfigs[1]?.workingDirectory);
+    assert.equal(fake.sessionConfigs[0]?.workingDirectory, fake.sessionConfigs[1]?.workingDirectory);
     assert.equal(fake.sendCount, 2);
     assert.deepEqual(store.getSavedProject(), project);
     chat.discardCandidate(second.candidate.candidateId);
@@ -1229,6 +1442,7 @@ test("canvas owner retirement keeps its deadline for a later Chat request", asyn
     releaseDisconnect = resolve;
   });
   const service = new CopilotService(directory.path, () => fake, undefined, undefined, 50);
+  bindProjectSessions(service, store, directory.path);
   const chat = new ChatService(store, service);
   const realSetTimeout = setTimeout;
   const realClearTimeout = clearTimeout;
@@ -1267,7 +1481,7 @@ test("canvas owner retirement keeps its deadline for a later Chat request", asyn
     releaseDisconnect();
     await service.retireCanvasOwner();
     assert.equal(fake.disconnected, true);
-    await assert.rejects(() => access(previousSessionRoot), /ENOENT/);
+    await access(previousSessionRoot);
     await assert.rejects(async () => previousCanvas.open({
       sessionId: "fake-session-1",
       extensionId: sdkCanvasProvider.id,
@@ -1296,6 +1510,7 @@ test("failed SDK canvas discovery retires the owner before any model request", a
   const fake = new FakeClient();
   fake.canvasDiscoveryExtensionId = "unexpected-provider";
   const service = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(service, store, directory.path);
   const chat = new ChatService(store, service);
   try {
     await service.check();
@@ -1325,6 +1540,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
   fake.canvasListStarted = markListStarted;
   fake.canvasListGate = new Promise<void>(() => {});
   const service = new CopilotService(directory.path, () => fake);
+  bindProjectSessions(service, store, directory.path);
   const chat = new ChatService(store, service);
   try {
     await service.check();
@@ -1391,6 +1607,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
   fake.canvasListStarted = markListStarted;
   fake.canvasListGate = new Promise<void>(() => {});
   const service = new CopilotService(directory.path, () => fake, undefined, undefined, 100);
+  bindProjectSessions(service, store, directory.path);
   const chat = new ChatService(store, service);
   try {
     await service.check();
@@ -1477,6 +1694,7 @@ test("ChatService dispatches browser navigation through the shared browser tool 
   });
   const service = new CopilotService(testDirectory.path, () => fake);
   service.setBrowserToolsProvider(() => browserControl.tools());
+  bindProjectSessions(service, store, testDirectory.path);
   const chat = new ChatService(store, service);
   try {
     assert.equal((await service.check()).ready, true);
@@ -1511,6 +1729,7 @@ test("CopilotService keeps a valid story when invalid A2UI reaches ChatService",
     a2uiMessages: { version: "1.0", createSurface: { surfaceId: "broken" } }
   };
   const service = new CopilotService(testDirectory.path, () => fake);
+  bindProjectSessions(service, store, testDirectory.path);
   const chat = new ChatService(store, service);
   try {
     assert.equal((await service.check()).ready, true);

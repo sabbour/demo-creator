@@ -905,7 +905,8 @@ export class ChatService {
           : undefined,
         (update) => stream.activity(update),
         typeof this.copilot.getTaskInstructions === "function" ? request.instructions : undefined,
-        readOnlyPlan
+        readOnlyPlan,
+        request.projectId
       );
       const result = validateChatBatchResult(
         generated,
@@ -1101,7 +1102,9 @@ export class ChatService {
       }
 
       const generated = request.descriptionOnly
-        ? await this.copilot.generateDescriptionChat(request.prompt, request.modelId, stream.delta, stream.activity)
+        ? await this.copilot.generateDescriptionChat(
+            request.prompt, request.modelId, stream.delta, stream.activity, request.projectId
+          )
         : await this.copilot.generateChat(
         request.prompt,
         request.modelId,
@@ -1110,7 +1113,8 @@ export class ChatService {
         readOnlyPlan ? undefined : this.canvasOwnerContext(request),
         stream.activity,
         typeof this.copilot.getTaskInstructions === "function" ? request.instructions : undefined,
-        readOnlyPlan
+        readOnlyPlan,
+        request.projectId
       );
       canvasOwnerCreated = !request.descriptionOnly && !readOnlyPlan;
       if (this.abandonedRequestId === request.requestId) {

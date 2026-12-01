@@ -30,7 +30,10 @@ function makeDeferred<T>() {
 
 async function createHarness(
   root: string,
-  options: { failTrash?: boolean; failSettingsWrite?: boolean; flushPendingProject?: () => Promise<void> } = {}
+  options: {
+    failTrash?: boolean; failSettingsWrite?: boolean; flushPendingProject?: () => Promise<void>;
+    onDeleted?: (projectId: string, projectFilePath: string) => Promise<void>;
+  } = {}
 ) {
   const userDataDirectory = path.join(root, "user-data");
   const projectsDirectory = path.join(root, "projects");
@@ -50,6 +53,7 @@ async function createHarness(
     projectStore,
     recentProjects,
     settingsStore,
+    ...(options.onDeleted ? { onDeleted: options.onDeleted } : {}),
     protectedRoots: [path.join(root, "protected")],
     protectedSubtrees: [path.join(root, "protected")],
     trashItem: async (directoryPath) => {
@@ -360,7 +364,13 @@ test("project settings IPC accepts only active or catalog paths and blocks leavi
 test("Delete IPC shows the exact target and contents, and only trashes after confirmation", async () => {
   const directory = await makeTestDirectory();
   try {
-    const harness = await createHarness(directory.path);
+    const cleanup: string[] = [];
+    const harness = await createHarness(directory.path, {
+      onDeleted: async (_id, filePath) => {
+        await assert.rejects(lstat(filePath), { code: "ENOENT" });
+        cleanup.push(filePath);
+      },
+    });
     await harness.invoke(projectIpcChannels.projectCreate, sampleProject());
     const projectFilePath = harness.projectStore.getOpenProjectContext().filePath;
     const prepared = await harness.invoke(
@@ -375,6 +385,7 @@ test("Delete IPC shows the exact target and contents, and only trashes after con
       prepared.plan.confirmationId
     );
     assert.deepEqual(canceled, { kind: "cancelled" });
+    assert.deepEqual(cleanup, []);
     assert.match(harness.dialogs[0]?.detail ?? "", new RegExp(path.dirname(projectFilePath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.match(harness.dialogs[0]?.detail ?? "", /demo\.yaml/);
     assert.deepEqual(await readdir(harness.recycleDirectory), []);
@@ -392,6 +403,7 @@ test("Delete IPC shows the exact target and contents, and only trashes after con
       next.plan.confirmationId
     ) as { kind: string };
     assert.equal(deleted.kind, "deleted");
+    assert.deepEqual(cleanup, [projectFilePath]);
     assert.equal((await readdir(harness.recycleDirectory)).length, 1);
     assert.deepEqual((await harness.recentProjects.list()).entries, []);
     assert.equal(harness.projectStore.hasOpenProject(), false);

@@ -119,7 +119,13 @@ export class SdkCanvasAdapter {
 
   constructor(private readonly callbacks: SdkCanvasAdapterCallbacks) {}
 
-  prepare(context: EditionCanvasOwnerContext): EditionCanvasRegistration {
+  prepare(
+    context: EditionCanvasOwnerContext,
+    restored?: {
+      openCanvases: Awaited<ReturnType<CanvasSessionTransport["rpc"]["canvas"]["listOpen"]>>["openCanvases"];
+      canvasBindings?: Record<string, string>;
+    },
+  ): EditionCanvasRegistration {
     this.invalidateCurrent();
     const owner: CanvasOwner = {
       context,
@@ -131,6 +137,15 @@ export class SdkCanvasAdapter {
       pendingEvents: []
     };
     this.owner = owner;
+    for (const snapshot of restored?.openCanvases ?? []) {
+      if (snapshot.extensionId !== sdkCanvasProvider.id || snapshot.canvasId !== editionEditorCanvasId) {
+        throw new Error("The saved Canvas does not match the Project editor.");
+      }
+      this.assertBinding(owner, editorInput.parse(snapshot.input));
+      const editorId = restored?.canvasBindings?.[snapshot.instanceId];
+      if (!editorId) throw new Error("The saved Canvas has no editor panel binding.");
+      this.bindInstance(owner, snapshot.instanceId, editorId).state = "open";
+    }
     const open = async (request: Parameters<CanvasOptions["open"]>[0]) => this.handleOpen(owner, request);
     const select = (request: Parameters<NonNullable<CanvasOptions["actions"]>[number]["handler"]>[0]) =>
       this.handleSelect(owner, request);
@@ -206,6 +221,11 @@ export class SdkCanvasAdapter {
       this.reportUnavailable(owner);
       throw error;
     }
+  }
+
+  instanceBindings(): Record<string, string> {
+    const owner = this.requireReadyOwner();
+    return Object.fromEntries([...owner.instances].map(([id, binding]) => [id, binding.editorInstanceId]));
   }
 
   async open(requestId: string, projectVersion: string, editorInstanceId: string) {

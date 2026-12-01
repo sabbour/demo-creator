@@ -4,6 +4,10 @@
 
 **Date:** 2026-11-23
 
+The [accepted conversation ownership amendment](./0008-chat-with-a2ui-surfaces-and-canvases.md#conversation-ownership-and-canvas-routing--accepted)
+assigns new Resource authoring and saved Resources to Library. The workflow
+below remains Proposed.
+
 ## Context
 
 The Resources page uses a separate input for URLs, file Browse, paste, and
@@ -11,23 +15,22 @@ drop. Intake adds project references, then runs metadata enrichment. A URL
 and its public metadata do not describe the steps or visible state of a live
 workflow. Pack creation already uses Chat to gather intent, open a visible
 browser target, present choices, and build a draft beside the conversation.
-Resource creation needs that experience with the project's own reference
-library and evidence rules.
+Library Resource creation needs that experience with the same evidence rules.
 
 ## Options considered
 
 | Choice | Option | Trade-off |
 | --- | --- | --- |
 | Authoring surface | Keep the Resources form and add a browser button | Preserves the import path, but still splits intent, evidence, and review across controls. |
-| Authoring surface | Move Browse, paste, and drop to the shared composer | Lets the author give instructions and select inputs together. Main must stage selected inputs and keep unsaved work separate from the project library. |
+| Authoring surface | Move Browse, paste, and drop to the shared composer | Lets the author give instructions and select inputs together. Main must stage selected inputs and keep drafts separate from saved Library Resources. |
 | Agent identity | Add a task mode to Demo or Pack | Saves one profile file, but puts Resource authority on a profile used for story edits or Pack builds. Each dispatch must still distinguish the tasks and their permissions. |
 | Agent identity | Add a dedicated `resource` profile | Makes the role and tool allowlist explicit. Adds one packaged profile and a separate conversation, while reusing the runtime and UI. |
-| Build boundary | Use typed host tools for reference assembly | Reuses file validation, evidence preparation, and safe project saves. Each tool has a narrow input and a predictable output. |
-| Build boundary | Use Microsoft eXecution Containers (MXC) for all Resource processing | Isolates flexible script execution, but adds staging and startup overhead to fixed operations. The host still owns browser access, model disclosure, and project saves. |
+| Build boundary | Use typed host tools for reference assembly | Reuses file validation, evidence preparation, and save validation. Each tool has a narrow input and a predictable output. |
+| Build boundary | Use Microsoft eXecution Containers (MXC) for all Resource processing | Isolates flexible script execution, but adds staging and startup overhead to fixed operations. The host still owns browser access, model disclosure, and Library saves. |
 
 ## Decision
 
-Use a dedicated `resource` agent in the project-owned Resources workspace.
+Use a dedicated `resource` agent in the Library Resources workspace.
 Reuse Pack's shared composer, streaming activity, single `#chat-send` Stop
 button, structured choice and approval cards, and draft preview pattern. Use
 the same structured-output model filter and versioned two-way Chat and Canvas
@@ -46,10 +49,10 @@ takes over for sign-in, text entry, and site changes.
 Separate live observation from sealed evidence and library acceptance.
 Capture full viewport text and images locally under the Resource draft,
 without creating a placeholder reference. A fresh, disclosed Send supplies
-the exact selected evidence. Project Save writes approved summaries and
-sanitized provenance to the optional, versioned `Reference.workflow` field.
-Browser viewport PNGs stay transient and never go to disk. Author-selected
-local files use the existing project copy rules.
+the exact selected evidence. Main saves the accepted Resource in Library
+with its approved summaries and sanitized provenance in versioned workflow
+metadata. Browser viewport PNGs stay in memory. Apply the existing local
+file validation and safe copy rules when adopting author-selected files.
 
 Put new inspection, extraction, enrichment, and building behavior in
 reusable, typed agent tools and packaged Agent Skills. Main assembles the
@@ -62,8 +65,11 @@ outputs, and rejects the script call when isolation is unavailable.
 This proposal amends ADR 0011 for Resource creation. It replaces static
 intake with Resource Chat and adds a scoped tool-enabled Resource authoring
 turn; ADR 0011's existing no-tools rule still governs the request paths it
-defined. Keep `DemoProject.references` as the library, edition links by
-reference ID, and main-owned validated saves. Keep `.docx` inert and supply
+defined. Existing `DemoProject.references`, edition links by reference ID,
+and Project Save keep their current behavior. How Projects link to Library
+Resources remains an
+[open question](../../specs/chat-and-agent-ui.md#open-questions-and-decisions).
+Main validates Library saves. Keep `.docx` inert and supply
 original bytes for native interpretation under a supported SDK and model
 contract, separate from evidence extraction. Keep hash-verified FFprobe and
 FFmpeg extraction local until the author Sends selected frames or OCR text.
@@ -77,7 +83,7 @@ anonymous link metadata and story context supply.
 - Web, file, and clipboard inputs share one authoring path. Successful
   drafts survive a blocked browser step or a failed enrichment request.
 - A separate agent and versioned draft bind each tool result, approval,
-  attachment, and preview to the correct project and request. Main must
+  attachment, and preview to the correct Library draft and request. Main must
   reject stale results when the author changes the draft or leaves the task.
 - The first version needs no Resource script runner. Fixed tools assemble
   structured data; the Resource Canvas renders it without executing it.
@@ -88,7 +94,7 @@ anonymous link metadata and story context supply.
   UI (A2UI) and shared, versioned task state. An author edit during a turn
   stops the turn and waits for a fresh Send.
 - [ADR 0011](./0011-bounded-resource-context-and-enrichment.md): Retain the
-  bounded data and project ownership rules described above.
+  bounded data rules and existing Project reference behavior.
 - [ADR 0014](./0014-authenticated-reference-capture.md): Retain the native
   browser, author sign-in, and reviewed snapshot boundary.
 - [ADR 0016](./0016-local-portable-permission-policy.md): Keep scoped operation
