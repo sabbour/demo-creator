@@ -1,4 +1,5 @@
 import type { ImageAnnotationBinding, ReferenceLinkMetadata } from "./reference-preview.js";
+import type { PackDependencyPinV1 } from "./packs.js";
 
 export const actionKinds = [
   "click",
@@ -20,6 +21,8 @@ export interface PackComponentRef {
   packVersion: string;
   componentId: string;
 }
+
+export type ProjectPackDependency = PackDependencyPinV1;
 
 export interface PlannedAction {
   id: string;
@@ -62,8 +65,7 @@ export interface Edition {
   description?: string | undefined;
 }
 
-export interface DemoProject {
-  schemaVersion: 1;
+interface DemoProjectBase {
   id: string;
   name: string;
   description: string;
@@ -71,3 +73,8 @@ export interface DemoProject {
   editions: Edition[];
   defaultEditionId?: string | undefined;
 }
+
+export type DemoProject = DemoProjectBase & (
+  | { schemaVersion: 1; packDependencies?: undefined }
+  | { schemaVersion: 3; packDependencies: ProjectPackDependency[] }
+);

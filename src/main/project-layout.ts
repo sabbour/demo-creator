@@ -5,12 +5,13 @@ import { stringify } from "yaml";
 import { z } from "zod";
 import type { DemoProject } from "../shared/model.js";
 import { editionSchema, parsePlainYaml, referenceSchema, validateProject } from "../shared/validation.js";
+import { packDependencyPinSchemaV1 } from "../shared/packs.js";
 
 // IDs become folder names. Reject Windows aliases as well as traversal.
 export const folderIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/)
   .refine((id) => !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(id));
 const text = z.string().refine((value) => value.trim().length > 0);
-const manifestSchema = z.object({
+const manifestBaseSchema = z.object({
   schemaVersion: z.literal(2),
   id: text,
   name: text,
@@ -19,6 +20,10 @@ const manifestSchema = z.object({
   editionIds: z.array(folderIdSchema),
   defaultEditionId: folderIdSchema.optional(),
   revision: text
+}).strict();
+const manifestV3Schema = manifestBaseSchema.extend({
+  schemaVersion: z.literal(3),
+  packDependencies: z.array(packDependencyPinSchemaV1).min(1)
 }).strict();
 const physicalEditionSchema = editionSchema.extend({ schemaVersion: z.literal(2), id: folderIdSchema }).strict();
 
@@ -41,14 +46,23 @@ export function layoutHash(files: Map<string, Buffer>): string {
 
 export function encodePhysicalProject(value: DemoProject): Map<string, Buffer> {
   const project = validateProject(value);
-  const { editions, schemaVersion: _schemaVersion, ...metadata } = project;
-  const manifest = manifestSchema.parse({
-    ...metadata,
-    defaultEditionId: editions.length > 0 ? project.defaultEditionId ?? editions[0]!.id : undefined,
-    schemaVersion: 2,
-    editionIds: editions.map((edition) => edition.id),
-    revision: randomUUID()
-  });
+  const { editions, schemaVersion, packDependencies, ...metadata } = project;
+  const manifest = schemaVersion === 3
+    ? manifestV3Schema.parse({
+        ...metadata,
+        packDependencies,
+        defaultEditionId: editions.length > 0 ? project.defaultEditionId ?? editions[0]!.id : undefined,
+        schemaVersion: 3,
+        editionIds: editions.map((edition) => edition.id),
+        revision: randomUUID()
+      })
+    : manifestBaseSchema.parse({
+        ...metadata,
+        defaultEditionId: editions.length > 0 ? project.defaultEditionId ?? editions[0]!.id : undefined,
+        schemaVersion: 2,
+        editionIds: editions.map((edition) => edition.id),
+        revision: randomUUID()
+      });
   const files = new Map<string, Buffer>();
   for (const edition of editions) {
     const record = physicalEditionSchema.parse({ ...edition, schemaVersion: 2 });
@@ -69,13 +83,33 @@ export function decodeProjectFiles(files: Map<string, Buffer>): ProjectLayout {
     if (files.size !== 1) throw new Error("A legacy project cannot contain indexed edition files.");
     return { project, files, version: layoutHash(files), layoutVersion: 1 };
   }
-  if (data.schemaVersion !== 2) throw new Error("This project layout version is not supported. No files were changed.");
-  const manifest = manifestSchema.parse(data);
+  if (data.schemaVersion === 3 && "editions" in data) {
+    if ("editionIds" in data || "revision" in data) {
+      throw new Error("A linked project cannot mix nested and split layout fields.");
+    }
+    const project = validateProject(data);
+    if (files.size !== 1) throw new Error("A linked nested project cannot contain indexed edition files.");
+    return { project, files, version: layoutHash(files), layoutVersion: 1 };
+  }
+  if (data.schemaVersion === 3 && !("editionIds" in data)) {
+    throw new Error("A linked Project needs either nested editions or a split edition index.");
+  }
+  if (data.schemaVersion !== 2 && data.schemaVersion !== 3) {
+    throw new Error("This project layout version is not supported. No files were changed.");
+  }
+  const manifest = data.schemaVersion === 3
+    ? manifestV3Schema.parse(data)
+    : manifestBaseSchema.parse(data);
   if (new Set(manifest.editionIds.map((id) => id.toLowerCase())).size !== manifest.editionIds.length) {
     throw new Error("Duplicate edition IDs.");
   }
   if ((manifest.editionIds.length > 0 && !manifest.defaultEditionId) ||
       (manifest.editionIds.length === 0 && manifest.defaultEditionId !== undefined)) {
+    throw new Error("The manifest default edition must match its edition list.");
+  }
+  if (manifest.editionIds.length > 0 &&
+      manifest.defaultEditionId &&
+      !manifest.editionIds.includes(manifest.defaultEditionId)) {
     throw new Error("The manifest default edition must match its edition list.");
   }
   const editions = manifest.editionIds.map((id) => {
@@ -87,7 +121,11 @@ export function decodeProjectFiles(files: Map<string, Buffer>): ProjectLayout {
   });
   if (files.size !== editions.length + 1) throw new Error("The project contains an unindexed edition file.");
   const { editionIds: _ids, revision: _revision, ...metadata } = manifest;
-  const project = validateProject({ ...metadata, schemaVersion: 1, editions });
+  const project = validateProject({
+    ...metadata,
+    schemaVersion: manifest.schemaVersion === 3 ? 3 : 1,
+    editions
+  });
   return { project, files, version: layoutHash(files), layoutVersion: 2 };
 }
 
@@ -95,10 +133,15 @@ export async function readProjectLayout(directory: string): Promise<ProjectLayou
   const manifest = await readRegularProjectFile(directory, "demo.yaml");
   const data = parsePlainYaml(manifest.toString("utf8"));
   const files = new Map([["demo.yaml", manifest]]);
-  if (data && typeof data === "object" && "schemaVersion" in data && data.schemaVersion === 2) {
+  if (data && typeof data === "object" && "schemaVersion" in data &&
+      (data.schemaVersion === 2 || (data.schemaVersion === 3 && "editionIds" in data))) {
     for (const relativePath of await editionFilePaths(directory)) {
       files.set(relativePath, await readRegularProjectFile(directory, relativePath));
     }
+  } else if (data && typeof data === "object" && "schemaVersion" in data &&
+      data.schemaVersion === 3 && "editions" in data &&
+      (await editionFilePaths(directory)).length > 0) {
+    throw new Error("A linked nested Project cannot contain indexed edition files.");
   }
   return decodeProjectFiles(files);
 }

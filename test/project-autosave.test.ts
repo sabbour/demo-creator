@@ -85,9 +85,43 @@ class FakeStore {
     this.context = structuredClone(this.disk);
     for (const listener of this.listeners) listener({ kind: "opened", context: this.getOpenProjectContext() });
   }
+
+  changePackDependencies(project: DemoProject, version: string): void {
+    this.context = { ...this.context, project: structuredClone(project), version };
+    this.disk = structuredClone(this.context);
+    for (const listener of this.listeners) listener({
+      kind: "saved",
+      context: this.getOpenProjectContext(),
+      packDependenciesChanged: true
+    });
+  }
 }
 
 function draft(name: string): DemoProject { return { ...sampleProject(), name }; }
+
+test("Pack dependency mutations reset autosave history and reject stale editor snapshots", () => {
+  const store = new FakeStore();
+  const autosave = new ProjectAutosave(store, { debounceMs: 800 });
+  const current = store.getOpenProjectContext();
+  autosave.queue(draft("Pending local edit"), current.version);
+  const linked = {
+    ...current.project,
+    schemaVersion: 3 as const,
+    packDependencies: [{
+      packId: "accepted-icons",
+      version: "1.0.0",
+      contentHash: "a".repeat(64)
+    }]
+  };
+  store.changePackDependencies(linked, "pack-version");
+  assert.equal(autosave.getState().version, "pack-version");
+  assert.equal(autosave.getState().pending, false);
+  assert.throws(
+    () => autosave.queue(draft("Stale local edit"), current.version),
+    ExternalProjectEditError
+  );
+  autosave.dispose();
+});
 
 test("800ms debounce coalesces editor bursts and publishes Saving then Saved with the saved time", async () => {
   const store = new FakeStore();

@@ -12,7 +12,7 @@ import type {
   ChatUiState,
   ChatUndoResult
 } from "./chat.js";
-import type { ProjectLifecycleApi } from "./project-ipc.js";
+import type { ProjectLifecycleApi, ProjectPackApi } from "./project-ipc.js";
 import type { ProjectAutosaveApi } from "./autosave.js";
 import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./resources.js";
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
@@ -170,6 +170,7 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  m2ProjectPacks: ProjectPackApi;
   getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
   setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
   openMicrophonePreferences(): Promise<void>;
@@ -217,7 +218,11 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   closePackWorkspace(owner: import("./pack-workspace-ipc.js").PackWorkspaceOwner): Promise<boolean>;
   listPackWorkspaces(): Promise<import("./pack-creator-api.js").PackWorkspaceListItemV1[]>;
   deletePack(id: string): Promise<boolean>;
-  listAcceptedPacks(): Promise<Array<import("./packs.js").PackLibraryRecordV1 & { usedByProjectCount?: number }>>;
+  listAcceptedPacks(): Promise<Array<import("./packs.js").PackLibraryRecordV1 & {
+    usedByProjectCount?: number;
+    name?: string;
+    kind?: "components" | "icons";
+  }>>;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
   listPackDependencies(query: string): Promise<import("./pack-creator-api.js").PackDependencyChoiceV1[]>;
   listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>>;
@@ -393,7 +398,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   openProject(): Promise<OpenProjectResponse | null>;
   openRecentProject(projectFilePath: string): Promise<OpenProjectResponse>;
   getRecentProjects(): Promise<RecentProjectsResult>;
-  listConversationRecords(): Promise<import("./conversation.js").ConversationRecord[]>;
+  listConversationRecords(
+    request?: import("./conversation.js").ConversationListRequest,
+  ): Promise<import("./conversation.js").ConversationListResult>;
+  onConversationRecordsChanged(listener: () => void): () => void;
   loadConversationTranscript(
     request: import("./conversation.js").ConversationTranscriptRequest,
   ): Promise<import("./conversation.js").ConversationTranscript>;

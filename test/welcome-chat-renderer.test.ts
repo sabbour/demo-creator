@@ -57,6 +57,8 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 
 function loadFunctions(source: string, names: string[], context: TestContext): RendererApi {
   context.rendererErrorText ??= rendererErrorText;
+  context.refreshConversationRecords ??= async () => {};
+  context.refreshLibraryConversationItems ??= async () => {};
   context.welcomeCompletedActivity ??= new Map();
   context.welcomeRenderedMessageNodes ??= new Map();
   context.welcomeChatStream ??= null;
@@ -278,7 +280,7 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
   assert.equal(restoredProjectChatSelection.end, selected.end);
 });
 
-test("fresh missing chat metadata is quiet and a failed restore offers recovery", async () => {
+test("missing chat metadata is a normal restore for existing projects and quiet for fresh projects", async () => {
   const emptyState = {
     projectId: "project-one",
     projectVersion: "version-one",
@@ -287,7 +289,11 @@ test("fresh missing chat metadata is quiet and a failed restore offers recovery"
     canvases: [],
     activeCanvasInstanceId: null
   };
-  const load = async (status: "missing" | "failed", notice: string) => {
+  const load = async (
+    status: "missing" | "failed",
+    notice: string,
+    freshProject = false
+  ) => {
     const notices: Array<[string, boolean | undefined]> = [];
     const stateMessages: string[] = [];
     const context: TestContext = {
@@ -321,11 +327,19 @@ test("fresh missing chat metadata is quiet and a failed restore offers recovery"
       render() {}
     };
     const api = loadFunctions(rendererSource, ["loadChatState"], context);
-    const returnedNotice = await api.loadChatState(true);
+    const returnedNotice = await api.loadChatState(freshProject);
     return { context, notices, stateMessages, returnedNotice };
   };
 
-  const fresh = await load("missing", "No saved chat and canvas state was found.");
+  const missing = await load("missing", "No saved chat and canvas state was found.");
+  assert.equal(missing.returnedNotice, "No saved chat and canvas state was found.");
+  assert.deepEqual(missing.notices, [["No saved chat and canvas state was found.", undefined]]);
+  assert.deepEqual(missing.stateMessages, []);
+  assert.equal(missing.context.chatMetadataRestoreFailure, false);
+  assert.equal(missing.context.metadataNeedsRetry, false);
+  assert.equal(missing.context.chatSelectedEditionId, "edition-default");
+
+  const fresh = await load("missing", "No saved chat and canvas state was found.", true);
   assert.equal(fresh.returnedNotice, "");
   assert.deepEqual(fresh.notices, []);
   assert.deepEqual(fresh.stateMessages, [""]);

@@ -11,6 +11,7 @@ import { registerProjectLifecycleIpcHandlers } from "../src/main/project-lifecyc
 import { ProjectSettingsStore } from "../src/main/project-settings-store.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { RecentProjectsStore } from "../src/main/recent-projects-store.js";
+import type { ProjectPackDependencyInspection } from "../src/shared/project-ipc.js";
 import { isTrustedAppWindow } from "../src/main/trusted-app-window.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
@@ -33,6 +34,7 @@ async function createHarness(
   options: {
     failTrash?: boolean; failSettingsWrite?: boolean; flushPendingProject?: () => Promise<void>;
     onDeleted?: (projectId: string, projectFilePath: string) => Promise<void>;
+    inspectProjectDependency?: (dependency: unknown) => Promise<ProjectPackDependencyInspection>;
   } = {}
 ) {
   const userDataDirectory = path.join(root, "user-data");
@@ -161,7 +163,24 @@ async function createHarness(
     ...(options.flushPendingProject ? { flushPendingProject: options.flushPendingProject } : {}),
     openProjectFile,
     isProjectBusy: () => busy,
-    clearProjectTransient: () => undefined
+    clearProjectTransient: () => undefined,
+    ...(options.inspectProjectDependency
+      ? {
+          packLibrary: {
+            inspectProjectDependency: options.inspectProjectDependency,
+            withVerifiedProjectDependency: async <T>(
+              dependency: unknown,
+              action: (inspection: ProjectPackDependencyInspection) => Promise<T>
+            ): Promise<T> => {
+              const inspection = await options.inspectProjectDependency!(dependency);
+              if (inspection.status !== "available") {
+                throw new Error(inspection.reason ?? "That exact Pack version is unavailable.");
+              }
+              return action(inspection);
+            }
+          }
+        }
+      : {})
   });
 
   const invoke = async (channel: string, ...args: unknown[]) => {
@@ -211,6 +230,119 @@ async function createHarness(
     }
   };
 }
+
+test("Project Pack IPC validates trusted exact library identity and preserves the Project on mismatch", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const exact = {
+      packId: "accepted-icons",
+      version: "1.2.3",
+      contentHash: "a".repeat(64)
+    };
+    let status: ProjectPackDependencyInspection["status"] = "available";
+    let flushes = 0;
+    const harness = await createHarness(directory.path, {
+      flushPendingProject: async () => { flushes++; },
+      inspectProjectDependency: async (value) => ({
+        dependency: value as typeof exact,
+        status,
+        name: status === "available" ? "Accepted icons" : null,
+        kind: status === "available" ? "icons" : null,
+        reason: status === "available" ? null : "The exact accepted Pack version is unavailable."
+      })
+    });
+    const created = await harness.invoke(projectIpcChannels.projectCreate, sampleProject()) as {
+      snapshot: { version: string };
+    };
+    const filePath = harness.projectStore.getOpenProjectContext().filePath;
+    const before = await readFile(filePath);
+
+    status = "hash-mismatch";
+    await assert.rejects(
+      () => harness.invoke(projectIpcChannels.projectPackAdd, created.snapshot.version, exact),
+      /exact accepted Pack version is unavailable/
+    );
+    assert.deepEqual(await readFile(filePath), before);
+
+    status = "available";
+    const linked = await harness.invoke(
+      projectIpcChannels.projectPackAdd,
+      created.snapshot.version,
+      exact
+    ) as { snapshot: { project: ReturnType<typeof sampleProject>; version: string } };
+    assert.equal(linked.snapshot.project.schemaVersion, 3);
+    assert.deepEqual(linked.snapshot.project.packDependencies, [exact]);
+    assert.deepEqual(
+      await harness.invoke(projectIpcChannels.projectPackInspect, linked.snapshot.version),
+      [{
+        dependency: exact,
+        status: "available",
+        name: "Accepted icons",
+        kind: "icons",
+        reason: null
+      }]
+    );
+    const linkedBytes = await readFile(filePath);
+
+    await assert.rejects(
+      () => harness.invoke(
+        projectIpcChannels.projectPackRemove,
+        linked.snapshot.version,
+        { ...exact, contentHash: "b".repeat(64) }
+      ),
+      /no longer exists/
+    );
+    assert.deepEqual(await readFile(filePath), linkedBytes);
+
+    const removed = await harness.invoke(
+      projectIpcChannels.projectPackRemove,
+      linked.snapshot.version,
+      exact
+    ) as { snapshot: { project: ReturnType<typeof sampleProject> } };
+    assert.equal(removed.snapshot.project.schemaVersion, 1);
+    assert.equal(removed.snapshot.project.packDependencies, undefined);
+    assert.equal(flushes >= 4, true);
+  } finally {
+    await directory.cleanup();
+  }
+});
+
+test("Project Pack IPC rejects untrusted senders and invalid dependency fields", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const harness = await createHarness(directory.path, {
+      inspectProjectDependency: async (value) => ({
+        dependency: value as ProjectPackDependencyInspection["dependency"],
+        status: "available",
+        name: "Accepted",
+        kind: "components",
+        reason: null
+      })
+    });
+    const created = await harness.invoke(projectIpcChannels.projectCreate, sampleProject()) as {
+      snapshot: { version: string };
+    };
+    const untrusted = harness.handlers.get(projectIpcChannels.projectPackAdd)!;
+    await assert.rejects(
+      async () => await untrusted(harness.untrustedEvent, created.snapshot.version, {
+        packId: "accepted",
+        version: "1.0.0",
+        contentHash: "a".repeat(64)
+      }),
+      /only available to the Demo Creator window/
+    );
+    await assert.rejects(
+      () => harness.invoke(projectIpcChannels.projectPackAdd, created.snapshot.version, {
+        packId: "../escape",
+        version: "1.0",
+        contentHash: "bad"
+      })
+    );
+    assert.equal(harness.projectStore.getSavedProject().schemaVersion, 1);
+  } finally {
+    await directory.cleanup();
+  }
+});
 
 test("lifecycle flushes before create and Delete, cancels without flushing, and preserves files on flush failure", async () => {
   const directory = await makeTestDirectory();

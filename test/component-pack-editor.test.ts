@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import test from "node:test";
+import path from "node:path";
+import { build } from "esbuild";
+import { chromium } from "playwright-core";
 import {
   dependencyDisplay,
   evidencePreviewKind,
@@ -114,6 +117,226 @@ test("Component Pack editor actions and views are present without inline site ma
   assert.doesNotMatch(source, /component-pack-component-tabs/u);
   assert.doesNotMatch(source, /\["references", "References"\]/u);
   assert.match(source, /openSources\(state, options, render\)/u);
+});
+
+test("Component Pack Canvas rows use container-aware geometry without overlap", async () => {
+  const browser = await chromium.launch({ headless: true });
+  const artifactDirectory = path.join(process.cwd(), "test", "artifacts", "pack-canvas-layout");
+  await mkdir(artifactDirectory, { recursive: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 820, height: 1100 } });
+    const bundle = await build({
+      stdin: {
+        contents: `
+          export { renderComponentPackEditor } from "./src/renderer/component-pack-editor/editor.ts";
+          export { componentPackEditorFixture } from "./test/component-pack-editor-fixture.ts";
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "componentPackFixture",
+      platform: "browser",
+      target: "es2022",
+      keepNames: false,
+      write: false,
+    });
+    const [appCss, packCss, editorCss] = await Promise.all([
+      readFile("src/renderer/styles.css", "utf8"),
+      readFile("src/renderer/pack-creator.css", "utf8"),
+      readFile("src/renderer/component-pack-editor/component-pack-editor.css", "utf8"),
+    ]);
+    await page.setContent(`<!doctype html>
+      <style>${appCss}\n${packCss}\n${editorCss}
+        * { box-sizing: border-box; }
+        html, body { margin: 0; background: #f5f5f5; font: 14px/20px "Segoe UI", sans-serif; }
+        body { display: grid; place-items: start center; }
+        .test-canvas { width: 640px; overflow: hidden; background: #fff; }
+        .test-canvas.workspace { display: block; }
+        .test-library { margin: 0; }
+        .fixture-actions { display: flex; gap: 8px; }
+        .fixture-actions button { min-height: 32px; white-space: nowrap; }
+      </style>
+      <main class="test-canvas workspace pack-creator-open">
+        <div id="canvas-host">
+          <div class="content">
+            <div class="pack-creator-host">
+              <div class="component-pack-editor-mount">
+                <div class="pack-creator">
+                  <header class="pack-creator-header">
+                    <div><h1>Azure Portal Resource Overview (E2E Check 3)</h1></div>
+                  </header>
+                  <section class="pack-workspace-toolbar">
+                    <div><p class="pack-muted">Candidate draft saved.</p></div>
+                    <button class="component-pack-button">Refresh</button>
+                  </section>
+                  <div class="component-pack-editor-host"></div>
+                  <section class="test-library" aria-label="Pack library">
+                    <ul class="pack-library-list">
+                      <li class="pack-library-item">
+                        <div class="pack-library-item-details">
+                          <strong>Azure Portal Resource Overview with a deliberately long title</strong>
+                          <span class="pack-library-kind">Component Pack</span>
+                          <span class="pack-library-status">1.2.0 · saved for demos</span>
+                        </div>
+                        <button class="component-pack-button">Open</button>
+                        <button aria-label="Delete Pack">Delete</button>
+                      </li>
+                    </ul>
+                  </section>
+                  <section class="fixture-variants">
+                    <div class="component-pack-queue-row component-pack-queue-row-no-badge">
+                      <div class="component-pack-queue-copy"><strong>A pinned icon Pack</strong><span class="component-pack-muted">Version details remain on their own line.</span></div>
+                      <div class="component-pack-queue-actions"><button class="component-pack-link">Upgrade</button><button class="component-pack-link">Remove</button></div>
+                    </div>
+                    <div class="component-pack-queue-row component-pack-queue-row-no-badge">
+                      <span>https://portal.azure.com/a/very/long/reference/address</span>
+                      <button class="component-pack-link component-pack-queue-action">Open in browser</button>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>`);
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    await page.evaluate(() => {
+      const fixture = (window as unknown as {
+        componentPackFixture: {
+          componentPackEditorFixture: () => Record<string, unknown>;
+          renderComponentPackEditor: (
+            host: HTMLElement,
+            snapshot: Record<string, unknown>,
+            options: Record<string, unknown>,
+          ) => unknown;
+        };
+      }).componentPackFixture;
+      const snapshot = fixture.componentPackEditorFixture();
+      const evidence = (snapshot as { selectedEvidence?: Array<Record<string, unknown>> })
+        .selectedEvidence;
+      if (evidence?.[0]) evidence[0].review = "pending";
+      fixture.renderComponentPackEditor(
+        document.querySelector<HTMLElement>(".component-pack-editor-host")!,
+        snapshot,
+        {
+          getReferences: () => [],
+          onDraftChat: () => undefined,
+          onOpenBrowser: () => undefined,
+          onPreview: async () => undefined,
+          onRetryPreview: async () => undefined,
+          loadEvidence: async () => ({ mimeType: "text/plain", bytes: new Uint8Array() }),
+        },
+      );
+    });
+
+    for (const width of [320, 480, 640, 720]) {
+      await page.locator(".test-canvas").evaluate((element, nextWidth) => {
+        (element as HTMLElement).style.width = `${nextWidth}px`;
+      }, width);
+      await page.waitForTimeout(50);
+      const geometry = await page.evaluate(() => {
+        const host = document.querySelector<HTMLElement>(".pack-creator-host")!;
+        const creator = document.querySelector<HTMLElement>(".pack-creator")!;
+        const title = creator.querySelector<HTMLElement>("h1")!;
+        const canvas = document.querySelector<HTMLElement>("#canvas-host")!;
+        const content = canvas.querySelector<HTMLElement>(".content")!;
+        const browse = creator.querySelector<HTMLElement>(".component-pack-browse")!;
+        const rows = Array.from(creator.querySelectorAll<HTMLElement>(".component-pack-queue-row"));
+        const rowResults = rows.map((row) => {
+          const copy = row.querySelector<HTMLElement>(".component-pack-queue-copy");
+          const action = row.querySelector<HTMLElement>(".component-pack-queue-action");
+          const children = Array.from(row.children).map((child) =>
+            (child as HTMLElement).getBoundingClientRect());
+          let overlap = false;
+          for (let left = 0; left < children.length; left += 1) {
+            for (let right = left + 1; right < children.length; right += 1) {
+              const a = children[left]!;
+              const b = children[right]!;
+              if (a.left < b.right && a.right > b.left &&
+                  a.top < b.bottom && a.bottom > b.top) overlap = true;
+            }
+          }
+          const copyStyle = copy ? getComputedStyle(copy) : null;
+          return {
+            overlap,
+            copyWidth: copy?.getBoundingClientRect().width ?? null,
+            copyLines: copy && copyStyle
+              ? copy.getBoundingClientRect().height / Number.parseFloat(copyStyle.lineHeight)
+              : null,
+            actionWhitespace: action ? getComputedStyle(action).whiteSpace : null,
+          };
+        });
+        const libraryRow = creator.querySelector<HTMLElement>(".pack-library-item")!;
+        const titleOffset = title.getBoundingClientRect().left - canvas.getBoundingClientRect().left;
+        const libraryOffset = libraryRow.getBoundingClientRect().left - canvas.getBoundingClientRect().left;
+        return {
+          canvasWidth: host.getBoundingClientRect().width,
+          contentPaddingLeft: Number.parseFloat(getComputedStyle(content).paddingLeft),
+          titleOffset,
+          libraryOffset,
+          overflow: Math.max(0, host.scrollWidth - host.clientWidth),
+          titleSize: getComputedStyle(title).fontSize,
+          bodySize: getComputedStyle(rows[0]!.querySelector<HTMLElement>(".component-pack-muted")!)
+            .fontSize,
+          inset: Number.parseFloat(getComputedStyle(creator).paddingLeft),
+          browseVisible: getComputedStyle(browse).display !== "none",
+          rows: rowResults,
+          libraryOverflow: Math.max(0, libraryRow.scrollWidth - libraryRow.clientWidth),
+        };
+      });
+
+      assert.equal(geometry.overflow, 0, `Canvas overflowed at ${width}px.`);
+      assert.equal(geometry.libraryOverflow, 0, `Library row overflowed at ${width}px.`);
+      assert.equal(geometry.titleSize, "28px");
+      assert.equal(geometry.bodySize, "14px");
+      assert.equal(geometry.inset, width <= 520 ? 12 : 24);
+      assert.equal(geometry.contentPaddingLeft, 0);
+      assert.equal(geometry.titleOffset, width <= 520 ? 12 : 24);
+      assert.equal(geometry.libraryOffset, width <= 520 ? 12 : 24);
+      assert.equal(geometry.browseVisible, width <= 720);
+      assert.ok(geometry.rows.every((row) => !row.overlap), `A row overlaps at ${width}px.`);
+      assert.ok(geometry.rows.every((row) => row.copyWidth === null || row.copyWidth >= 160),
+        `Text column became unreadable at ${width}px.`);
+      assert.ok(geometry.rows.every((row) => row.copyLines === null || row.copyLines <= 3.5),
+        `Text exceeded three lines at ${width}px.`);
+      assert.ok(geometry.rows.every((row) =>
+        row.actionWhitespace === null || row.actionWhitespace === "nowrap"));
+    }
+
+    await page.locator(".test-canvas").evaluate((element) =>
+      { (element as HTMLElement).style.width = "640px"; });
+    await page.screenshot({
+      path: path.join(artifactDirectory, "desktop-640.png"),
+      fullPage: true,
+    });
+    await page.locator(".test-canvas").evaluate((element) =>
+      { (element as HTMLElement).style.width = "480px"; });
+    await page.screenshot({
+      path: path.join(artifactDirectory, "narrow-480.png"),
+      fullPage: true,
+    });
+    await page.locator(".component-pack-editor-host").evaluate((element) => {
+      (element as HTMLElement).hidden = true;
+    });
+    await page.locator(".fixture-variants").evaluate((element) => {
+      (element as HTMLElement).hidden = true;
+    });
+    await page.locator(".test-canvas").evaluate((element) =>
+      { (element as HTMLElement).style.width = "640px"; });
+    await page.locator(".test-library").screenshot({
+      path: path.join(artifactDirectory, "library-640.png"),
+    });
+    await page.locator(".test-canvas").evaluate((element) =>
+      { (element as HTMLElement).style.width = "480px"; });
+    await page.locator(".test-library").screenshot({
+      path: path.join(artifactDirectory, "library-480.png"),
+    });
+  } finally {
+    await browser.close();
+  }
 });
 
 test("Component Pack coverage action follows the remaining work", () => {

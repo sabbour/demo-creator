@@ -105,11 +105,54 @@ test("icon workspace creation deduplicates normalized reference URLs", async () 
       intendedContents: "All Azure icons.",
       references: ["https://iconcloud.design", "https://iconcloud.design/"],
     });
+
     assert.equal(created.references.length, 1);
     assert.equal(created.references[0]?.url, "https://iconcloud.design/");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("icon workspace close preserves a replacement opened while task cleanup waits", async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = await service.create(window, {
+    schemaVersion: 2,
+    productName: "Original Icons",
+    version: "1.0.0",
+    intendedContents: "Original icons.",
+    references: [],
+  });
+  let release!: () => void;
+  const completion = new Promise<void>((resolve) => { release = resolve; });
+  const controller = new AbortController();
+  service["tasks"].set(window, {
+    taskId: "task-close-replacement",
+    controller,
+    completion,
+  });
+  const closing = service.close(window, binding(original));
+  await Promise.resolve();
+  const replacement = {
+    snapshot: {
+      ...original,
+      workspaceId: "icon-workspace-replacement",
+      revision: original.revision + 1,
+    },
+    assets: [],
+    draftPackage: null,
+  };
+  service["open"].set(window, replacement);
+  service["byId"].set(replacement.snapshot.workspaceId, {
+    window,
+    workspace: replacement,
+  });
+  release();
+
+  assert.equal(await closing, false);
+  assert.equal(service.currentSnapshot(window), replacement.snapshot);
+  assert.equal(service["byId"].has(replacement.snapshot.workspaceId), true);
+  service["tasks"].delete(window);
 });
 
 async function waitForTask(

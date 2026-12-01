@@ -108,6 +108,9 @@ export interface PackCreatorOptions {
   getPackIntakeState?(): PackIntakeStateV1 | null;
   getPackChatState?(): PackChatStateV1 | null;
   onPackChatStateChange?(state: PackChatStateV1): void;
+  onPackLibraryChange?(source: "component" | "icons" | "accepted" | "all"): void;
+  onAcceptedPackChange?(record: PackLibraryRecordV1 | null): void;
+  onPackDestinationOpening?(): void;
   onBeforeCanvasEdit?(): Promise<void>;
   onFocusPackChat?(context?: string, submit?: boolean): void;
   onStartPackIntake?(kind?: PackIntakeStateV1["kind"]): Promise<PackIntakeStateV1>;
@@ -375,8 +378,11 @@ function disclosureEvidenceCanBeReviewed(item: PackSendDisclosureV1["evidence"][
 
 export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
+  startNew(kind?: PackIntakeStateV1["kind"]): Promise<boolean>;
   openIntake(): void;
   openList(): Promise<boolean>;
+  openAccepted(record: PackLibraryRecordV1 & { kind?: "components" | "icons" }): Promise<boolean>;
+  activeAcceptedPack(): PackLibraryRecordV1 | null;
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
   openOverview(): void;
@@ -488,8 +494,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let stoppingCreationTaskId: string | null = null;
   let acceptedPack: PackLibraryRecordV1 | null = null;
   let acceptedCandidate: NonNullable<PackLibraryAcceptancePreviewV1["candidate"]> | null = null;
-  let acceptedPackRecords: Array<PackLibraryRecordV1 & { usedByProjectCount?: number }> = [];
-  let deletingPackId: { id: string; name: string; usedByProjectCount: number } | null = null;
+  let acceptedPackRecords: Array<PackLibraryRecordV1 & {
+    usedByProjectCount?: number;
+    name?: string;
+    kind?: "components" | "icons";
+  }> = [];
+  let deletingPackId: {
+    id: string;
+    name: string;
+    usedByProjectCount: number;
+    scope: "item" | "saved-versions";
+  } | null = null;
   let acceptedPackSummaries = new Map<string, { name: string; kind: string }>();
   let acceptedPackDetails: AcceptedPackBrowserItemV1 | null = null;
   let acceptedPackLoadingId: string | null = null;
@@ -1712,6 +1727,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         iconMode = false;
         draftsLoaded = false;
         void refreshDrafts();
+        options.onPackLibraryChange?.("component");
         finishExitDecision(true);
         return;
       }
@@ -1727,6 +1743,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         throw new Error("The saved Pack revision changed. Review it before leaving.");
       }
       candidateSaved = "saved";
+      options.onPackLibraryChange?.("component");
       finishExitDecision(true);
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
@@ -2013,6 +2030,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
+  function openReferenceFromPack(referenceId: string): void {
+    options.openReference?.(referenceId).catch((error: unknown) => {
+      setNotice(errorText(error), true);
+      render();
+    });
+  }
+
   async function openReferenceForCapture(): Promise<void> {
     if (!await flushCanvasEdits()) return;
     const setupChange = latestAcceptedCaptureChange("capture-setup");
@@ -2141,6 +2165,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function loadIconCollection(workspaceId: string): Promise<void> {
     if (current || iconSnapshot || busy) return;
+    options.onPackDestinationOpening?.();
     const token = ++iconGeneration;
     busy = "Opening the saved icon Pack draft…";
     setNotice("");
@@ -2630,6 +2655,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
       setNotice("Icon Pack version accepted into the library.");
       void refreshAcceptedLibrary();
+      options.onPackLibraryChange?.("accepted");
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2881,6 +2907,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       acceptancePreview = null;
       setNotice(`Accepted ${expectedName}, version ${record.version}.`);
       void refreshAcceptedLibrary();
+      options.onPackLibraryChange?.("accepted");
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2959,16 +2986,22 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  function deletePackControl(id: string, name: string, usedByProjectCount = 0): HTMLElement {
+  function deletePackControl(
+    id: string,
+    name: string,
+    usedByProjectCount = 0,
+    scope: "item" | "saved-versions" = "item",
+  ): HTMLElement {
     const control = node("button", undefined, "pack-library-delete");
     control.type = "button";
     control.disabled = Boolean(busy);
     control.dataset.packFocus = `delete-pack-${id}`;
-    control.setAttribute("aria-label", `Delete ${name}`);
-    control.title = `Delete ${name}`;
+    const label = scope === "saved-versions" ? `Delete saved versions of ${name}` : `Delete ${name}`;
+    control.setAttribute("aria-label", label);
+    control.title = label;
     control.append(fluentIcon("delete", "pack-sheet-glyph"));
     control.addEventListener("click", () => {
-      deletingPackId = { id, name, usedByProjectCount };
+      deletingPackId = { id, name, usedByProjectCount, scope };
       render();
     });
     return control;
@@ -2978,7 +3011,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (deletingPackId?.id !== id) return;
     const confirmation = node("div", undefined, "pack-library-delete-confirmation");
     confirmation.setAttribute("role", "group");
-    const copy = node("span", `Delete ${deletingPackId.name}? This removes its downloaded files.`);
+    const copy = node("span", deletingPackId.scope === "saved-versions"
+      ? `Delete all saved versions of ${deletingPackId.name}? The draft is kept.`
+      : `Delete ${deletingPackId.name}? This removes its downloaded files.`);
     if (deletingPackId.usedByProjectCount > 0) {
       copy.append(node(
         "span",
@@ -3008,6 +3043,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await options.api.deletePack(target.id);
       deletingPackId = null;
       await Promise.all([refreshDrafts(), refreshIconDrafts(), refreshAcceptedLibrary()]);
+      options.onPackLibraryChange?.("all");
       setNotice(`${target.name} was deleted.`);
     } catch (error) {
       setNotice(errorText(error), true);
@@ -3033,33 +3069,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         record.contentHash === acceptedPackDetails!.record.contentHash)) {
         acceptedPackDetails = null;
       }
-
-      const iconChoices = await options.api.listPackDependencies("");
-      if (!mounted || token !== acceptedLibraryGeneration) return;
-      const iconVersions = new Set(iconChoices.map((choice) =>
-        `${choice.packId}@${choice.version}:${choice.contentHash}`));
-      acceptedPackSummaries = new Map([
-        ...acceptedPackSummaries,
-        ...iconChoices.map((choice) => [
-          `${choice.packId}@${choice.version}:${choice.contentHash}`,
-          { name: choice.name, kind: "Icon collection" },
-        ] as const),
-      ]);
+      acceptedPackSummaries = new Map(records.flatMap((record) => {
+        if (!record.name || !record.kind) return [];
+        return [[
+          `${record.packId}@${record.version}:${record.contentHash}`,
+          {
+            name: record.name,
+            kind: record.kind === "icons" ? "Icon collection" : "Component Pack",
+          },
+        ] as const];
+      }));
       acceptedLibraryLoading = false;
       render();
-      const summaries = await Promise.all(records.map(async (record) => {
-        const key = `${record.packId}@${record.version}:${record.contentHash}`;
-        const cached = acceptedPackSummaries.get(key);
-        if (cached) return [key, cached] as const;
-        if (iconVersions.has(key)) return [key, acceptedPackSummaries.get(key)!] as const;
-        const pack = await options.api.loadAcceptedPack(record.packId, record.version);
-        if (pack && pack.record.contentHash === record.contentHash) {
-          return [key, { name: pack.name, kind: "Component Pack" }] as const;
-        }
-        throw new Error(`Accepted Pack ${record.packId} version ${record.version} is missing.`);
-      }));
-      if (!mounted || token !== acceptedLibraryGeneration) return;
-      acceptedPackSummaries = new Map(summaries);
     } catch (error) {
       if (!mounted || token !== acceptedLibraryGeneration) return;
       acceptedPackError = errorText(error);
@@ -3071,7 +3092,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function openAcceptedPack(record: PackLibraryRecordV1): Promise<void> {
+  async function openAcceptedPack(
+    record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
+  ): Promise<boolean> {
+    options.onPackDestinationOpening?.();
     const token = ++acceptedLibraryGeneration;
     acceptedPackLoadingId = `${record.packId}@${record.version}`;
     acceptedPackError = "";
@@ -3081,7 +3105,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     try {
       let loadedComponent: AcceptedPackBrowserItemV1 | null = null;
       const key = `${record.packId}@${record.version}:${record.contentHash}`;
-      const kind = acceptedPackSummaries.get(key)?.kind;
+      const kind = record.kind === "icons"
+        ? "Icon collection"
+        : acceptedPackSummaries.get(key)?.kind;
       let loadedIcon:
         NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
       if (kind === "Icon collection") {
@@ -3093,7 +3119,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           );
         }
       }
-      if (!mounted || token !== acceptedLibraryGeneration) return;
+      if (!mounted || token !== acceptedLibraryGeneration) return false;
       if (loadedIcon) {
         if (loadedIcon.record.packId !== record.packId ||
             loadedIcon.record.version !== record.version ||
@@ -3102,10 +3128,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           throw new Error("The accepted icon Pack changed while it was being opened. Refresh the library and try again.");
         }
         acceptedIconPackDetails = loadedIcon;
-        return;
+        options.onAcceptedPackChange?.(loadedIcon.record);
+        return true;
       }
       loadedComponent = await options.api.loadAcceptedPack(record.packId, record.version);
-      if (!mounted || token !== acceptedLibraryGeneration) return;
+      if (!mounted || token !== acceptedLibraryGeneration) return false;
       if (loadedComponent) {
         if (loadedComponent.record.packId !== record.packId ||
             loadedComponent.record.version !== record.version ||
@@ -3113,14 +3140,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           throw new Error("The accepted Pack changed while it was being opened. Refresh the library and try again.");
         }
         acceptedPackDetails = loadedComponent;
+        options.onAcceptedPackChange?.(loadedComponent.record);
         acceptedLibraryComponentId = loadedComponent.components[0]?.componentId ?? "";
       }
       if (!loadedComponent) {
         throw new Error(`Accepted Pack version ${record.version} was not found. Refresh the library and try again.`);
       }
+      return true;
     } catch (error) {
-      if (!mounted || token !== acceptedLibraryGeneration) return;
+      if (!mounted || token !== acceptedLibraryGeneration) return false;
       acceptedPackError = errorText(error);
+      return false;
     } finally {
       if (mounted && token === acceptedLibraryGeneration) {
         acceptedPackLoadingId = null;
@@ -3706,7 +3736,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       ? "Failed"
       : snapshot.assets.length > 0
         ? "Ready"
-        : "Building";
+        : snapshot.creationTask?.status === "running"
+          ? "Building"
+          : snapshot.creationTask?.status === "paused"
+            ? "Paused"
+            : snapshot.creationTask?.status === "stopped"
+              ? "Stopped"
+              : "Not started";
     const status = node("span", state, `pack-sheet-status is-${state.toLowerCase()}`);
     status.setAttribute("role", "status");
     const actions = node("div", undefined, "pack-sheet-header-actions");
@@ -3724,7 +3760,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const reference = snapshot.references.find((item) => /^https?:/u.test(item.url));
     if (reference && options.openReference) {
       const sourceLink = actionButton("Open source site", () => {
-        void options.openReference!(reference.referenceId);
+        openReferenceFromPack(reference.referenceId);
       }, { focusKey: "open-pack-source" });
       sourceLink.className = `${sourceLink.className} pack-sheet-source-link`.trim();
       const sourceLinkButton = sourceLink.querySelector<HTMLButtonElement>("button");
@@ -3738,14 +3774,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
       actions.append(sourceLink);
     }
-    const more = node("details", undefined, "pack-sheet-overflow");
-    const moreButton = node("summary", undefined, "pack-sheet-overflow-button");
-    moreButton.setAttribute("aria-label", "More Pack actions");
-    moreButton.append(fluentIcon("more", "pack-sheet-glyph"));
-    more.append(moreButton);
-    const menu = node("div", undefined, "pack-sheet-menu");
-    more.append(menu);
-    actions.append(more);
     header.append(identity, actions);
     host.append(header);
 
@@ -4079,7 +4107,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       onDraftChat: (text) => options.onFocusPackChat?.(text, false),
       listDependencies: (query) => options.api.listPackDependencies(query),
       getReferences: () => options.getPackReferences?.() ?? [],
-      onOpenReference: (referenceId) => { void options.openReference?.(referenceId); },
+      onOpenReference: openReferenceFromPack,
       onSetDependencies: async (dependencies) => {
         const active = current;
         if (!active?.candidate) return;
@@ -4098,6 +4126,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           installSnapshot(updated);
           await options.api.savePackCandidate(packWorkspaceBinding(updated));
           installSnapshot(updated);
+          options.onPackLibraryChange?.("component");
           setNotice("Pack dependencies saved.");
         } catch (error) {
           setNotice(errorText(error), true);
@@ -4108,7 +4137,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       },
       onOpenBrowser: () => {
         const reference = options.getPackReferences?.()[0];
-        if (reference) void options.openReference?.(reference.referenceId);
+        if (reference) openReferenceFromPack(reference.referenceId);
       },
       onComponentSelectionChange: (componentName) =>
         options.onComponentSelectionChange?.(componentName),
@@ -5401,6 +5430,48 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       section.append(empty);
     } else if (hasItems) {
       const list = node("ul", undefined, "pack-library-list");
+      const acceptedByPackId = new Map<string, Array<typeof acceptedPackRecords[number]>>();
+      for (const record of acceptedPackRecords) {
+        const versions = acceptedByPackId.get(record.packId) ?? [];
+        versions.push(record);
+        acceptedByPackId.set(record.packId, versions);
+      }
+      const groupedAcceptedPackIds = new Set<string>();
+      const appendSavedVersions = (
+        row: HTMLElement,
+        packId: string | null,
+        fallbackName: string,
+      ): boolean => {
+        if (!packId || groupedAcceptedPackIds.has(packId)) return false;
+        const versions = acceptedByPackId.get(packId);
+        if (!versions?.length) return false;
+        groupedAcceptedPackIds.add(packId);
+        const versionsList = node("ul", undefined, "pack-library-versions");
+        for (const record of versions) {
+          const version = node("li", undefined, "pack-library-version");
+          const key = `${record.packId}@${record.version}:${record.contentHash}`;
+          const summary = acceptedPackSummaries.get(key);
+          version.append(
+            node("span", `${summary?.name ?? fallbackName} · Version ${record.version}`,
+              "pack-library-version-name"),
+            actionButton(
+              acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
+              () => { void openAcceptedPack(record); },
+              {
+                disabled: acceptedPackLoadingId !== null || Boolean(busy),
+                focusKey: `open-library-pack-${record.packId}-${record.version}`,
+              },
+            ),
+          );
+          versionsList.append(version);
+        }
+        row.append(versionsList);
+        row.append(deletePackControl(packId, fallbackName,
+          versions.reduce((count, record) => Math.max(count, record.usedByProjectCount ?? 0), 0),
+          "saved-versions"));
+        appendPackDeleteConfirmation(row, packId);
+        return true;
+      };
       for (const draft of savedDrafts) {
         const row = node("li", undefined, "pack-library-item");
         const details = node("div", undefined, "pack-library-item-details");
@@ -5410,8 +5481,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           row.append(details, actionButton("Open", () => { void loadWorkspace(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-draft-${draft.workspaceId}`,
-          }), deletePackControl(draft.workspaceId, draft.candidate?.name ?? draft.name));
+          }));
+          row.append(deletePackControl(draft.workspaceId, draft.candidate?.name ?? draft.name));
           appendPackDeleteConfirmation(row, draft.workspaceId);
+          appendSavedVersions(row, draft.packId ?? null, draft.candidate?.name ?? draft.name);
         } else if (draft.kind === "intake") {
           details.append(node("strong", draft.name));
           details.append(node("span", draft.intakeKind === "icons" ? "Icon collection setup" : "Pack setup", "pack-library-kind"));
@@ -5447,18 +5520,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           row.append(details, actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-icon-draft-${draft.workspaceId}`,
-          }), deletePackControl(draft.workspaceId, draft.name));
+          }));
+          row.append(deletePackControl(draft.workspaceId, draft.name));
           appendPackDeleteConfirmation(row, draft.workspaceId);
+          appendSavedVersions(row, draft.packId ?? null, draft.candidateName ?? draft.name);
         }
         list.append(row);
       }
       for (const record of acceptedPackRecords) {
+        if (groupedAcceptedPackIds.has(record.packId)) continue;
         const row = node("li", undefined, "pack-library-item");
         const details = node("div", undefined, "pack-library-item-details");
         const summary = acceptedPackSummaries.get(
           `${record.packId}@${record.version}:${record.contentHash}`,
         );
-        details.append(node("strong", summary?.name ?? "Accepted Pack"));
+        details.append(node("strong", summary?.name ?? `Pack version ${record.version}`));
         details.append(node("span", summary?.kind ?? "Pack", "pack-library-kind"));
         details.append(node(
           "span",
@@ -5469,11 +5545,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
           () => { void openAcceptedPack(record); },
           {
-            disabled: acceptedLibraryLoading || acceptedPackLoadingId !== null || Boolean(busy),
+            disabled: acceptedPackLoadingId !== null || Boolean(busy) ||
+              !acceptedPackSummaries.has(`${record.packId}@${record.version}:${record.contentHash}`),
             focusKey: `open-library-pack-${record.packId}-${record.version}`,
           },
-        ), deletePackControl(record.packId, summary?.name ?? "Accepted Pack",
-          record.usedByProjectCount ?? 0));
+        ), deletePackControl(record.packId, summary?.name ?? `Pack version ${record.version}`,
+          record.usedByProjectCount ?? 0, "saved-versions"));
         appendPackDeleteConfirmation(row, record.packId);
         list.append(row);
       }
@@ -5653,6 +5730,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       } else {
         return;
       }
+      options.onPackLibraryChange?.(
+        snapshot.schemaVersion === 2 ? "icons" : "component",
+      );
       setNotice("Pack Chat history saved.");
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
@@ -5666,6 +5746,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function openPackIntake(intakeId: string): Promise<void> {
     if (current || iconSnapshot || busy || !options.onOpenPackIntake) return;
+    options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
     busy = "Opening the saved Pack setup…";
     setNotice("");
@@ -5688,6 +5769,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function loadWorkspace(workspaceId: string): Promise<void> {
     if (current || busy) return;
+    options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
     busy = "Opening the saved Pack workspace…";
     setNotice("");
@@ -5961,8 +6043,48 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await cancelCreate();
       return !createOpen;
     }
+    acceptedPackDetails = null;
+    acceptedIconPackDetails = null;
+    render();
+    options.onAcceptedPackChange?.(null);
     return true;
   };
+  dispose.openAccepted = async (
+    record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
+  ) => {
+    if (busy || current || iconSnapshot || createOpen) return false;
+    return openAcceptedPack(record);
+  };
+  dispose.startNew = async (kind: PackIntakeStateV1["kind"] = "components") => {
+    if (busy || current || iconSnapshot || createOpen) return false;
+    if (!options.getCopilotState().ready) {
+      setNotice("Connect Copilot to continue setup.", true);
+      render();
+      return false;
+    }
+    createOpen = true;
+    selectedKind = kind;
+    iconMode = kind === "icons";
+    setNotice("");
+    render();
+    try {
+      await options.onStartPackIntake?.(kind);
+      if (mounted) {
+        render();
+        options.onFocusPackChat?.("Describe the Pack, including a source URL when you have one.");
+      }
+      return true;
+    } catch (error) {
+      createOpen = false;
+      if (mounted) {
+        setNotice(errorText(error), true);
+        render();
+      }
+      return false;
+    }
+  };
+  dispose.activeAcceptedPack = () =>
+    acceptedIconPackDetails?.record ?? acceptedPackDetails?.record ?? null;
   dispose.openIntake = () => {
     const intake = options.getPackIntakeState?.() ?? null;
     if (current || iconSnapshot || !intake) return;

@@ -89,7 +89,7 @@ function renderDependencies(
     element("p", "component-pack-muted",
       "Use exact accepted icon Pack versions. Every icon is bundled into the finished Pack."));
   heading.append(title, button("Add dependency", () => {
-    const picker = element("div", "component-pack-queue-row");
+    const picker = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
     picker.append(element("span", "component-pack-muted", "Loading accepted icon Packs…"));
     page.append(picker);
     void options.listDependencies?.("").then((choices) => {
@@ -126,8 +126,8 @@ function renderDependencies(
     page.append(element("p", "component-pack-muted", "No Pack dependencies."));
   } else {
     for (const pin of model.dependencies) {
-      const row = element("div", "component-pack-queue-row");
-      const copy = element("div");
+      const row = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
+      const copy = element("div", "component-pack-queue-copy");
       const initial = dependencyDisplay(pin, []);
       const name = element("strong", "", initial.label);
       const details = element("span", "component-pack-muted", initial.detail);
@@ -140,14 +140,15 @@ function renderDependencies(
         name.textContent = display.label;
         details.textContent = display.detail;
       }).catch(() => undefined);
-      row.append(copy,
-        button("Upgrade", () => options.onDraftChat(
+      const actions = element("div", "component-pack-queue-actions");
+      actions.append(button("Upgrade", () => options.onDraftChat(
           `Upgrade ${pin.packId} from version ${pin.version}. Ask me to choose a replacement version before changing the pin.`
-        ), "component-pack-link"),
+        ), "component-pack-link component-pack-queue-action"),
         button("Remove", () => {
           void options.onSetDependencies?.(
             model.dependencies.filter((item) => item.packId !== pin.packId));
-        }, "component-pack-link"));
+        }, "component-pack-link component-pack-queue-action"));
+      row.append(copy, actions);
       page.append(row);
     }
   }
@@ -184,11 +185,12 @@ function renderSources(
     references.append(element("p", "component-pack-muted", "No reference addresses are saved."));
   }
   for (const reference of savedReferences) {
-    const row = element("div", "component-pack-queue-row");
+    const row = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
     row.append(element("span", "", reference.url));
     if (options.onOpenReference) {
       row.append(button("Open in browser",
-        () => options.onOpenReference?.(reference.referenceId), "component-pack-link"));
+        () => options.onOpenReference?.(reference.referenceId),
+        "component-pack-link component-pack-queue-action"));
     }
     references.append(row);
   }
@@ -658,9 +660,10 @@ function renderOverview(
   }
   for (const item of items) {
     const row = element("div", "component-pack-queue-row");
-    const copy = element("div");
+    const copy = element("div", "component-pack-queue-copy");
     copy.append(element("strong", "", item.title), element("span", "component-pack-muted", item.detail));
-    row.append(badge(item.kind, item.tone), copy, button(item.action, item.run, "component-pack-link"));
+    row.append(badge(item.kind, item.tone), copy,
+      button(item.action, item.run, "component-pack-link component-pack-queue-action"));
     queue.append(row);
   }
   page.append(queue);
@@ -673,7 +676,7 @@ function renderOverview(
     page.append(capturesHeading);
     const list = element("div", "component-pack-queue");
     for (const receipt of captures) {
-      const row = element("div", "component-pack-queue-row");
+      const row = element("div", "component-pack-queue-row component-pack-agent-capture-row");
       const masks = receipt.autoMask?.status === "masked" ? receipt.autoMask.masks.length : 0;
       const [label, tone, detail] = receipt.review === "auto-masked"
         ? [`Auto-masked`, "positive" as const,
@@ -684,14 +687,14 @@ function renderOverview(
             ? ["Rejected", "danger" as const, "This capture does not count for coverage or fidelity."]
             : ["Needs review", "warning" as const,
                 receipt.autoMask?.reason ?? "Automatic masking did not run for this capture."];
-      const copy = element("div");
+      const copy = element("div", "component-pack-queue-copy");
       const surface = receipt.provenance && receipt.provenance.kind !== "accepted-pack"
         ? receipt.provenance.captureContext?.surfaceId ?? receipt.evidenceId
         : receipt.evidenceId;
       copy.append(element("strong", "", surface), element("span", "component-pack-muted", detail));
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
-      const actions = element("div");
+      const actions = element("div", "component-pack-queue-actions");
       if (options.onReviewEvidence && receipt.review !== "rejected") {
         if (receipt.review !== "reviewed") {
           actions.append(button("Accept", () => { void options.onReviewEvidence!(receipt.evidenceId, "accept"); },
@@ -1261,7 +1264,7 @@ export function renderComponentPackEditor(
 ): ComponentPackEditorHandle {
   const model = componentPackEditorModel(snapshot);
   const state = options.state ?? createComponentPackEditorState(snapshot);
-  host.className = "component-pack-editor";
+  host.className = "component-pack-editor-host component-pack-editor";
   let previewTarget: HTMLElement | null = null;
   const render = () => {
     const active = document.activeElement as HTMLElement | null;

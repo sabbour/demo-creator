@@ -6,11 +6,22 @@ import * as ts from "typescript";
 import {
   conversationDeliveryError,
   conversationStatusLabel,
+  conversationTaskStatusLabel,
   orderConversationInbox,
+  parentConversationTasks,
   selectedConversationRecipient,
+  showHomeOnboarding,
 } from "../src/renderer/conversation-model.js";
 import type { ConversationInboxItem } from "../src/renderer/conversation-model.js";
 import { projectConversationRecords } from "../src/main/chat-metadata-store.js";
+
+test("Home onboarding appears only before the user has saved work", () => {
+  assert.equal(showHomeOnboarding(0, 0, 0), true);
+  assert.equal(showHomeOnboarding(1, 0, 0), false);
+  assert.equal(showHomeOnboarding(0, 1, 0), false);
+  assert.equal(showHomeOnboarding(0, 0, 1), false);
+  assert.equal(showHomeOnboarding(0, 0, 0, true), false);
+});
 
 function inboxItem(
   status: ConversationInboxItem["status"],
@@ -71,6 +82,84 @@ test("task inspection leaves the parent recipient until Reply to task", () => {
   assert.equal(conversationStatusLabel(task.status), "Running");
   assert.equal(conversationDeliveryError({ sent: false, error: "Task stopped." }), "Task stopped.");
   assert.equal(conversationDeliveryError({ sent: true }), null);
+});
+
+test("parent task links use only real tasks owned by that Project chat", () => {
+  const task = inboxItem("completed", "Project A");
+  task.parentChatId = "project:project-a:chat";
+  const otherTask = inboxItem("running", "Project B");
+  otherTask.parentChatId = "project:project-b:chat";
+  const unrelatedParent = {
+    ...task,
+    id: "parent",
+    kind: "parent" as const,
+    sessionId: null,
+    agentTaskId: null,
+  };
+  const inspected: string[] = [];
+
+  const links = parentConversationTasks(
+    [task, otherTask, unrelatedParent],
+    task.parentChatId,
+    (record) => inspected.push(record.id),
+  );
+  assert.deepEqual(links.map((record) => record.id), [task.id]);
+  links[0]!.action();
+  assert.deepEqual(inspected, [task.id]);
+});
+
+test("task state labels preserve completed and interrupted lifecycle results", () => {
+  assert.equal(conversationStatusLabel("completed"), "Completed");
+  assert.equal(conversationStatusLabel("interrupted"), "Interrupted");
+});
+
+test("Project task records expose completed runtime state without inbox recategorization", () => {
+  const state = {
+    schemaVersion: 2 as const,
+    projectId: "project-a",
+    projectVersion: "a".repeat(64),
+    messages: [{
+      id: "message-pending",
+      role: "assistant" as const,
+      text: "Old pending message",
+      createdAt: "2026-11-30T00:30:00.000Z",
+      outcome: "pending" as const,
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      targetEditionIds: [],
+      deliveryOutcome: "pending" as const,
+    }],
+    sessions: [{
+      id: "11111111-1111-4111-8111-111111111111",
+      editionIds: [],
+      archived: false,
+      parentChatId: "project:project-a:chat",
+      parentSessionId: "parent-session",
+      agentTaskId: "agent-task-a",
+      agentStatus: "completed" as const,
+      agentRevision: 3,
+      updatedAt: "2026-11-30T01:00:00.000Z",
+      label: "Inspect project",
+    }],
+    canvases: [],
+    activeCanvasInstanceId: null,
+    selectedEditionId: null,
+  };
+  const record = projectConversationRecords({
+    filePath: "C:\\projects\\a\\demo.yaml",
+    version: "a".repeat(64),
+    project: {
+      schemaVersion: 1,
+      id: "project-a",
+      name: "Project A",
+      description: "Demo project",
+      references: [],
+      editions: [],
+    },
+  }, state).find((item) => item.kind === "agent-task");
+
+  assert.equal(record?.status, "completed");
+  assert.equal(record?.taskState, "completed");
+  assert.equal(conversationTaskStatusLabel(record!), "Completed");
 });
 
 test("Project catalog reads parent activity without inventing child tasks", () => {

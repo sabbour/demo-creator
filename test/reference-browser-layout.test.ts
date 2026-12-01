@@ -523,8 +523,8 @@ test("cleanup state does not reopen the browser from Home", async () => {
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    item.name.text === "renderSharedBrowserPane");
-  assert.equal(declarations.length, 1);
+    ["isM1dBrowserVisible", "renderSharedBrowserPane"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
@@ -543,6 +543,7 @@ test("cleanup state does not reopen the browser from Home", async () => {
     m1dBrowserNotice: "",
     browserHost,
     packScreen: false,
+    canvasPanelCollapsed: false,
     document: { activeElement: null },
     HTMLInputElement: class {},
     HTMLTextAreaElement: class {},
@@ -566,11 +567,13 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   assert.match(source, /content\.addEventListener\("scroll",/);
   assert.match(source, /new ResizeObserver\([\s\S]*?\)\.observe\(content\)/);
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const isVisible = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "isM1dBrowserVisible");
   const layout = file.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "layoutM1dReferenceBrowser");
   const sync = file.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "syncPanelLayout");
-  assert.ok(layout && sync);
+  assert.ok(isVisible && layout && sync);
   assert.match(sync.getText(), /layoutM1dReferenceBrowser\(\)/);
   let viewport: { getClientRects(): number[]; getBoundingClientRect(): object } | null = {
     getClientRects: () => [1],
@@ -583,7 +586,12 @@ test("layout follows scroll and view changes without exposing a hidden surface",
       viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 }
     },
     m1dLayoutSequence: 0,
+    m1dBrowserPaneOpen: true,
     m1dBrowserTabActive: true,
+    packScreen: false,
+    canvasPanelCollapsed: false,
+    isHomeDestination: () => false,
+    browserHost: { hidden: false },
     m1dBrowserViewportBounds: null as { x: number; y: number; width: number; height: number } | null,
     visibleBrowserBounds,
     fitBrowserViewport,
@@ -602,7 +610,7 @@ test("layout follows scroll and view changes without exposing a hidden surface",
       layout: async (_id: string, value: typeof calls[number]) => { calls.push(value); }
     } } }
   };
-  const code = ts.transpileModule(layout.getText(), {
+  const code = ts.transpileModule(`${isVisible.getText()}\n${layout.getText()}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;
@@ -632,6 +640,7 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
   const states = new Map<string, { kind: string; browserId: string; ownerGeneration: number }>();
   const context = {
     m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
     canvasPanelCollapsed: false,
     m1dBrowserOperationPending: false,
     m1dBrowserOpening: null as Promise<void> | null,
@@ -766,8 +775,9 @@ test("the browser status bar exposes the driver and share action", async () => {
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
     ["appendBrowserCanvasControls", "browserAgentActionStatus",
-      "browserAgentIsDriving", "createViewportMenu"].includes(item.name.text));
-  assert.equal(declarations.length, 4);
+      "browserAgentIsDriving", "browserDriverStatusText",
+      "browserUserHasControl", "createViewportMenu"].includes(item.name.text));
+  assert.equal(declarations.length, 6);
   class Element {
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -840,8 +850,8 @@ test("the browser status bar exposes the driver and share action", async () => {
     panel: Element, toolbar: Element, props: Record<string, unknown>
   ) => void;
   const state = {
-    kind: "ready", browserId: "browser", controlState: "app", visible: true,
-    overlayHidden: false, navigationStatus: "loaded"
+    kind: "ready", browserId: "browser", controlState: "app", active: true, visible: true,
+    overlayHidden: false, navigationStatus: "loaded", manualInputEnabled: false
   };
   const renderState = () => {
     const toolbar = new Element();
@@ -892,8 +902,17 @@ test("the browser status bar exposes the driver and share action", async () => {
   const endedLabels = ended.statusBar?.children
     .flatMap((child) => child.children)
     .map((child) => child.label) ?? [];
-  assert.match(endedLabels.join(" "), /You are browsing/u);
+  assert.doesNotMatch(endedLabels.join(" "), /You are browsing/u);
+  assert.match(endedLabels.join(" "), /App controls this tab/u);
   assert.equal(ended.takeOver, undefined);
+  state.controlState = "manual";
+  state.manualInputEnabled = true;
+  const manualLabels = renderState().statusBar?.children
+    .flatMap((child) => child.children)
+    .map((child) => child.label) ?? [];
+  assert.match(manualLabels.join(" "), /You are browsing/u);
+  state.controlState = "app";
+  state.manualInputEnabled = false;
   context.packShareEligible = false;
   const packShare = renderState();
   assert.equal(packShare.share?.disabled, true);
@@ -1129,3 +1148,365 @@ test("intake promotion and build updates preserve an active agent browser", asyn
   });
   assert.equal(context.renders, 2);
 });
+
+test("hidden or nonselected browser sends 0x0 and never revives cached bounds", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["isM1dBrowserVisible", "layoutM1dReferenceBrowser"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const calls: Array<{ x: number; y: number; width: number; height: number; zoom: number }> = [];
+  const context = {
+    m1dReferenceBrowserState: { kind: "ready", browserId: "browser-1", overlayEpoch: 0 },
+    m1dBrowserAgentState: {
+      viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 },
+    },
+    m1dLayoutSequence: 0,
+    m1dBrowserPaneOpen: true,
+    m1dBrowserTabActive: false,
+    packScreen: true,
+    canvasPanelCollapsed: false,
+    isHomeDestination: () => false,
+    browserHost: { hidden: true },
+    m1dBrowserViewportBounds: { x: 286, y: 263, width: 1128, height: 705 },
+    fitBrowserViewport,
+    browserPageArea,
+    document: {
+      querySelector: (selector: string) => selector === "#m1d-reference-browser-viewport"
+        ? {
+            getClientRects: () => [1],
+            getBoundingClientRect: () => ({ x: 286, y: 263, width: 1128, height: 705 }),
+          }
+        : null,
+    },
+    window: {
+      devicePixelRatio: 1,
+      demoCreator: {
+        referenceBrowser: {
+          layout: async (_id: string, value: typeof calls[number]) => { calls.push(value); },
+        },
+      },
+    },
+  };
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;
+
+  await run();
+  assert.deepEqual(
+    { x: calls[0]?.x, y: calls[0]?.y, width: calls[0]?.width, height: calls[0]?.height },
+    { x: 0, y: 0, width: 0, height: 0 },
+  );
+
+  // Also when m1dBrowserTabActive is true on Home, hidden browserHost still sends 0x0.
+  context.m1dBrowserTabActive = true;
+  context.packScreen = false;
+  context.isHomeDestination = () => true;
+  await run();
+  assert.deepEqual(
+    { x: calls[1]?.x, y: calls[1]?.y, width: calls[1]?.width, height: calls[1]?.height },
+    { x: 0, y: 0, width: 0, height: 0 },
+  );
+});
+
+test("failed or stale openSharedBrowser restores only its own flags and preserves a newer owner", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+
+  // Case 1: openOwned fails -> flags revert to false/false and no orphan browser stays open.
+  const retired: string[] = [];
+  const failContext = {
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    canvasPanelCollapsed: false,
+    m1dBrowserOperationPending: false,
+    m1dBrowserOpening: null as Promise<void> | null,
+    m1dBrowserCleanup: { remember: () => {}, complete: () => {}, activate: () => {} },
+    m1dDialogs: { busy: false },
+    m1dBrowserNotice: "",
+    packScreen: true,
+    packLibraryChatState: null,
+    packChatWorkspaceSnapshot: { workspaceId: "pack-1", revision: 1 },
+    packIntakeState: null,
+    packOwner: null,
+    project: null,
+    activeProjectFilePath: "",
+    version: "",
+    m1dReferenceBrowserState: null as { kind: string; browserId: string; ownerGeneration: number } | null,
+    m1dReferenceId: null,
+    m1dAddressValue: "",
+    m1dOpeningClosePending: new Set<string>(),
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          packOwner: async () => ({ kind: "pack-workspace", workspaceId: "pack-1", revision: 1, ownerGeneration: 1 }),
+          openOwned: async () => { throw new Error("Failed to open"); },
+          close: async (id: string) => { retired.push(id); return { kind: "closed" }; },
+        },
+      },
+    },
+    setPanelCollapsed: () => {},
+    render: () => {},
+    updateM1dCleanupButton: () => {},
+    clearM1dPageData: () => {},
+    navigationNotice: () => null,
+    layoutM1dReferenceBrowser: async () => {},
+    requestAnimationFrame: () => {},
+    rendererErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    document: { getElementById: () => null },
+  };
+  await (runInNewContext(`${code}; openSharedBrowser`, failContext) as () => Promise<void>)();
+  assert.equal(failContext.m1dBrowserPaneOpen, false);
+  assert.equal(failContext.m1dBrowserTabActive, false);
+  assert.equal(failContext.m1dReferenceBrowserState, null);
+
+  // Case 2: stale owner response arrives after a newer owner's valid browser is already active.
+  let resolveOwned!: (value: unknown) => void;
+  const staleContext = {
+    ...failContext,
+    m1dOpeningClosePending: new Set<string>(),
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          packOwner: async () => ({ kind: "pack-workspace", workspaceId: "pack-1", revision: 1, ownerGeneration: 1 }),
+          openOwned: () => new Promise((resolve) => { resolveOwned = resolve; }),
+          stateV3: async (browserId: string) => ({ kind: "ready", browserId, ownerGeneration: 1 }),
+          close: async (id: string) => { retired.push(id); return { kind: "closed" }; },
+        },
+      },
+    },
+  };
+  const pendingOpen = (runInNewContext(`${code}; openSharedBrowser`, staleContext) as () => Promise<void>)();
+  await new Promise((r) => setTimeout(r, 0));
+  // Simulate newer owner taking over mid-flight.
+  staleContext.m1dReferenceBrowserState = { kind: "ready", browserId: "newer-browser", ownerGeneration: 2 };
+  staleContext.m1dBrowserPaneOpen = true;
+  staleContext.m1dBrowserTabActive = true;
+  resolveOwned({ kind: "ready", browserId: "stale-browser", ownerGeneration: 1 });
+  await pendingOpen;
+  assert.equal(staleContext.m1dBrowserPaneOpen, true);
+  assert.equal(staleContext.m1dBrowserTabActive, true);
+  assert.equal(staleContext.m1dReferenceBrowserState?.browserId, "newer-browser");
+  assert.deepEqual(retired, ["stale-browser"]);
+});
+
+test("app and transition states never report You are browsing and expose truthful Take control", async () => {
+  const source = await readFile("src/renderer/browser-canvas.ts", "utf8");
+  const file = ts.createSourceFile("browser-canvas.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["appendBrowserCanvasControls", "browserAgentActionStatus",
+      "browserAgentIsDriving", "browserDriverStatusText",
+      "browserUserHasControl", "createViewportMenu"].includes(item.name.text));
+  assert.equal(declarations.length, 6);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+
+  class Element {
+    id = "";
+    className = "";
+    hidden = false;
+    disabled = false;
+    label = "";
+    attributes = new Map<string, string>();
+    children: Element[] = [];
+    append(...items: Array<Element | string>) {
+      for (const item of items) if (item instanceof Element) this.children.push(item);
+    }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    addEventListener() {}
+    querySelector() { return null; }
+  }
+  const makeProps = (state: Record<string, unknown>) => ({
+    state,
+    agentState: { sharing: false, browserId: null, error: null, action: null },
+    packShareEligible: true,
+    activeTurn: false,
+    operationPending: false,
+    viewportPresets: [{ id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 }],
+    onShare: () => {},
+    onStopSharing: () => {},
+    onHandoff: () => {},
+    onClosePopup: () => {},
+    onCloseBrowser: () => {},
+    onShowAccessInformation: () => {},
+    onSelectViewport: () => {},
+    dependencies: {
+      button: (label: string, _action: unknown, options: { className?: string; disabled?: boolean } = {}) => {
+        const el = new Element();
+        el.label = label;
+        el.className = options.className ?? "";
+        el.disabled = Boolean(options.disabled);
+        return el;
+      },
+      iconButton: (label: string, _icon: string, _action: unknown, disabled = false, id = "") => {
+        const el = new Element();
+        el.id = id;
+        el.label = label;
+        el.disabled = disabled;
+        return el;
+      },
+      textElement: (_tag: string, text: string, className = "") => {
+        const el = new Element();
+        el.label = text;
+        el.className = className;
+        return el;
+      },
+      fluentIcon: () => new Element(),
+      errorText: (v: string) => v,
+    },
+  });
+  const render = runInNewContext(
+    `${code}; appendBrowserCanvasControls`,
+    { exports: {}, document: { createElement: () => new Element() }, browserViewportPresets: [] },
+  ) as (panel: Element, toolbar: Element, props: Record<string, unknown>) => void;
+
+  const inspect = (state: Record<string, unknown>) => {
+    const panel = new Element();
+    const toolbar = new Element();
+    render(panel, toolbar, makeProps(state));
+    const all = (root: Element): Element[] => [root, ...root.children.flatMap(all)];
+    const nodes = [...all(panel), ...all(toolbar)];
+    const statusLabel = nodes.find((n) => n.className.includes("reference-browser-driver-label"))?.label ?? "";
+    const takeControl = nodes.find((n) => n.id === "m1d-browser-take-control");
+    return { statusLabel, takeControl };
+  };
+
+  for (const [state, expectedLabel] of [
+    [{ kind: "ready", browserId: "b1", controlState: "app", active: true, visible: true, overlayHidden: false, manualInputEnabled: false }, "App controls this tab"],
+    [{ kind: "ready", browserId: "b1", controlState: "taking-over", active: true, visible: true, overlayHidden: false, manualInputEnabled: false }, "Taking control…"],
+    [{ kind: "ready", browserId: "b1", controlState: "returning", active: true, visible: true, overlayHidden: false, manualInputEnabled: false }, "Returning control…"],
+    [{ kind: "ready", browserId: "b1", controlState: "manual", active: true, visible: false, overlayHidden: false, manualInputEnabled: false }, "Browser view is hidden"],
+    [{ kind: "ready", browserId: "b1", controlState: "manual", active: true, visible: true, overlayHidden: false, manualInputEnabled: false }, "Browser input is disabled"],
+    [{ kind: "ready", browserId: "b1", controlState: "manual", active: true, visible: true, overlayHidden: false }, "Browser input is disabled"],
+  ] as const) {
+    const res = inspect(state as Record<string, unknown>);
+    assert.notEqual(res.statusLabel, "You are browsing");
+    assert.equal(res.statusLabel, expectedLabel);
+    if (state.controlState === "app") {
+      assert.equal(res.takeControl?.disabled, false);
+    } else {
+      assert.equal(res.takeControl, undefined);
+    }
+  }
+
+  const manual = inspect({
+    kind: "ready", browserId: "b1", controlState: "manual",
+    active: true, visible: true, overlayHidden: false, manualInputEnabled: true,
+  });
+  assert.equal(manual.statusLabel, "You are browsing");
+});
+
+test("openM1dReferenceBrowser closes new orphan on rejection, preserves reused browser, and leaves newer owner intact", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openM1dReferenceBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+
+  const makeContext = (opts: {
+    existing?: { kind: string; browserId: string; ownerGeneration: number } | null;
+    openOwned: () => Promise<unknown>;
+    openProjectReference: () => Promise<unknown>;
+    closed: string[];
+  }) => ({
+    m1dBrowserOperationPending: false,
+    m1dBrowserPaneOpen: Boolean(opts.existing),
+    m1dBrowserTabActive: Boolean(opts.existing),
+    m1dBrowserOpening: null as Promise<void> | null,
+    m1dBrowserCleanup: { remember: () => {}, complete: () => {}, activate: () => {} },
+    m1dDialogs: { busy: false },
+    m1dBrowserNotice: "",
+    resourceNotice: "",
+    packScreen: false,
+    view: { kind: "references" },
+    project: { id: "p1" },
+    activeProjectFilePath: "C:\\demo.yaml",
+    version: "v1",
+    m1dReferenceBrowserState: opts.existing ?? null,
+    m1dReferenceId: null as string | null,
+    m1dAddressValue: "",
+    m1dOpeningClosePending: new Set<string>(),
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 1 }),
+          openOwned: opts.openOwned,
+          openProjectReference: opts.openProjectReference,
+          stateV3: async (id: string) => ({ kind: "ready", browserId: id, ownerGeneration: 1 }),
+          close: async (id: string) => { opts.closed.push(id); return { kind: "closed" }; },
+        },
+      },
+    },
+    render: () => {},
+    updateM1dCleanupButton: () => {},
+    clearM1dPageData: () => {},
+    navigationNotice: () => null,
+    layoutM1dReferenceBrowser: async () => {},
+    requestAnimationFrame: () => {},
+    rendererErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  });
+
+  // 1. New browser B opened, then openProjectReference rejects -> B must be closed and state cleared.
+  const closed1: string[] = [];
+  const ctx1 = makeContext({
+    existing: null,
+    closed: closed1,
+    openOwned: async () => ({ kind: "ready", browserId: "new-B", ownerGeneration: 1 }),
+    openProjectReference: async () => { throw new Error("Reference failed"); },
+  });
+  await (runInNewContext(`${code}; openM1dReferenceBrowser`, ctx1) as (id: string) => Promise<void>)("ref-1");
+  assert.deepEqual(closed1, ["new-B"]);
+  assert.equal(ctx1.m1dReferenceBrowserState, null);
+  assert.equal(ctx1.m1dBrowserPaneOpen, false);
+  assert.equal(ctx1.m1dBrowserTabActive, false);
+
+  // 2. Reused previous browser A, then openProjectReference rejects -> A must NOT be closed or cleared.
+  const closed2: string[] = [];
+  const reusedA = { kind: "ready", browserId: "reused-A", ownerGeneration: 1 };
+  const ctx2 = makeContext({
+    existing: reusedA,
+    closed: closed2,
+    openOwned: async () => reusedA,
+    openProjectReference: async () => { throw new Error("Reference failed"); },
+  });
+  await (runInNewContext(`${code}; openM1dReferenceBrowser`, ctx2) as (id: string) => Promise<void>)("ref-2");
+  assert.deepEqual(closed2, []);
+  assert.equal(ctx2.m1dReferenceBrowserState?.browserId, "reused-A");
+  assert.equal(ctx2.m1dBrowserPaneOpen, true);
+
+  // 3. Newer owner arrives while openProjectReference is awaiting -> newer owner is never closed or cleared.
+  const closed3: string[] = [];
+  let rejectRef!: (err: Error) => void;
+  const ctx3 = makeContext({
+    existing: null,
+    closed: closed3,
+    openOwned: async () => ({ kind: "ready", browserId: "old-B", ownerGeneration: 1 }),
+    openProjectReference: () => new Promise((_res, rej) => { rejectRef = rej; }),
+  });
+  const pending = (runInNewContext(`${code}; openM1dReferenceBrowser`, ctx3) as (id: string) => Promise<void>)("ref-3");
+  await new Promise((r) => setTimeout(r, 0));
+  ctx3.version = "v2";
+  ctx3.m1dReferenceBrowserState = { kind: "ready", browserId: "newer-C", ownerGeneration: 2 };
+  ctx3.m1dBrowserPaneOpen = true;
+  ctx3.m1dBrowserTabActive = true;
+  rejectRef(new Error("Owner changed"));
+  await pending;
+  assert.deepEqual(closed3, ["old-B"]);
+  assert.equal(ctx3.m1dReferenceBrowserState?.browserId, "newer-C");
+  assert.equal(ctx3.m1dBrowserPaneOpen, true);
+  assert.equal(ctx3.m1dBrowserTabActive, true);
+});
+

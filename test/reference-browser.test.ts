@@ -6007,3 +6007,142 @@ test("agent tab handoff that never comes on screen tells the agent the next step
     /the Browser tab is not on screen\. Do not call browser_open_tab again\. Ask the author to select the Browser tab/u,
   );
 });
+
+test("failed openAdditionalOwned keeps prior host hidden until layout and completed takeover enables manual input", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const first = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (first.kind !== "ready") throw new Error("The first Pack browser did not open.");
+  await h.controller.layout(h.window, first.browserId, {
+    x: 0, y: 0, width: 100, height: 80, sequence: 1, overlayEpoch: 0,
+  });
+  const firstHost = h.hosts[0]!;
+  assert.equal(firstHost.visible, true);
+
+  // Force the second openOwned to fail after hiding the first tab.
+  const originalOpen = h.controller.open.bind(h.controller);
+  let failNext = true;
+  h.controller.open = async (...args) => {
+    if (failNext) {
+      failNext = false;
+      return { kind: "unavailable", reason: "initialization-failed" };
+    }
+    return originalOpen(...args);
+  };
+  await assert.rejects(
+    h.controller.openAdditionalOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    }),
+    /unavailable/,
+  );
+  // Host spy must remain hidden until a fresh layout arrives.
+  assert.equal(firstHost.visible, false);
+  const afterFailState = await h.controller.stateV3(h.window, first.browserId);
+  assert.equal(afterFailState.visible, false);
+
+  // Fresh valid layout restores visibility and manual input, then explicit takeover from app -> manual enables input.
+  await h.controller.layout(h.window, first.browserId, {
+    x: 0, y: 0, width: 100, height: 80, sequence: 2, overlayEpoch: 0,
+  });
+  assert.equal(firstHost.visible, true);
+  assert.equal(firstHost.state().manualInputEnabled, true);
+
+  await h.controller.returnControlForAgent(h.window, first.browserId, 2_000);
+  assert.equal(firstHost.state().manualInputEnabled, false);
+  const appState = await h.controller.stateV3(h.window, first.browserId);
+  assert.equal(appState.controlState, "app");
+  assert.equal(appState.manualInputEnabled, false);
+
+  await h.controller.takeOver(h.window, first.browserId, appState.controlEpoch);
+  assert.equal(firstHost.state().manualInputEnabled, true);
+  assert.equal(firstHost.visible, true);
+  const manualState = await h.controller.stateV3(h.window, first.browserId);
+  assert.equal(manualState.controlState, "manual");
+  assert.equal(manualState.manualInputEnabled, true);
+  assert.equal(manualState.visible, true);
+  await h.controller.focus(h.window, first.browserId);
+});
+
+test("deferred failed third-tab open does not clobber a tab selected while pending", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const tab1 = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (tab1.kind !== "ready") throw new Error("Tab 1 did not open.");
+  const tab2 = await h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  if (tab2.kind !== "ready") throw new Error("Tab 2 did not open.");
+  await h.controller.layout(h.window, tab2.browserId, {
+    x: 0, y: 0, width: 100, height: 80, sequence: 1, overlayEpoch: 0,
+  });
+  // Switch back to tab1 so tab1 is `active` when tab3 open starts.
+  await h.controller.switchOwnedTab(h.window, tab1.browserId);
+  await h.controller.layout(h.window, tab1.browserId, {
+    x: 0, y: 0, width: 100, height: 80, sequence: 2, overlayEpoch: 0,
+  });
+
+  // Branch 1: result.kind !== "ready" after tab2 is selected mid-flight.
+  const originalOpen = h.controller.open.bind(h.controller);
+  let resolveDeferred!: (value: Awaited<ReturnType<typeof originalOpen>>) => void;
+  h.controller.open = () => new Promise((resolve) => { resolveDeferred = resolve; });
+  const pendingThird = h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  await h.controller.switchOwnedTab(h.window, tab2.browserId);
+  assert.equal(h.hosts[1]?.visible, true);
+  resolveDeferred({ kind: "unavailable", reason: "initialization-failed" });
+  await assert.rejects(pendingThird, /unavailable/);
+  assert.equal((h.controller.activeState(h.window) as { browserId: string } | null)?.browserId, tab2.browserId);
+  assert.equal(h.hosts[1]?.visible, true);
+  assert.equal(h.hosts[0]?.visible, false);
+
+  // Branch 2: post-open owner/binding check throws in catch after tab2 is selected mid-flight.
+  await h.controller.switchOwnedTab(h.window, tab1.browserId);
+  h.controller.open = originalOpen;
+  const origAssert = (h.controller as unknown as {
+    assertProjectBindingCurrent: (s: unknown) => Promise<void>;
+  }).assertProjectBindingCurrent.bind(h.controller);
+  let failAssertForThird = false;
+  (h.controller as unknown as {
+    assertProjectBindingCurrent: (s: { browserId: string }) => Promise<void>;
+  }).assertProjectBindingCurrent = async (s) => {
+    if (failAssertForThird && s.browserId !== tab1.browserId && s.browserId !== tab2.browserId) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    return origAssert(s);
+  };
+  let releaseSwitch!: () => void;
+  const switchGate = new Promise<void>((resolve) => { releaseSwitch = resolve; });
+  const origOpen = h.controller.open.bind(h.controller);
+  h.controller.open = async (...args) => {
+    const res = await origOpen(...args);
+    failAssertForThird = true;
+    await h.controller.switchOwnedTab(h.window, tab2.browserId);
+    releaseSwitch();
+    return res;
+  };
+  const thirdCatch = h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  await switchGate;
+  await assert.rejects(thirdCatch, /owner changed/);
+  assert.equal((h.controller.activeState(h.window) as { browserId: string } | null)?.browserId, tab2.browserId);
+  assert.equal(h.hosts[1]?.visible, true);
+  assert.equal(h.hosts[0]?.visible, false);
+});
+

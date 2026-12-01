@@ -4,7 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { chromium } from "playwright-core";
+import { build } from "esbuild";
 import { resetReviewState } from "../src/shared/drafts.js";
+import { comparePackVersionPrecedence } from "../src/shared/pack-validation.js";
+import { showHomeOnboarding } from "../src/renderer/conversation-model.js";
 import { validateReviewedPlan } from "../src/shared/validation.js";
 
 type Listener = (event: Record<string, unknown>) => void;
@@ -22,6 +26,12 @@ class FixtureElement {
   selectionStart: number | null = null;
   selectionEnd: number | null = null;
   title = "";
+  readonly style = {
+    values: new Map<string, string>(),
+    setProperty: (name: string, value: string) => {
+      this.style.values.set(name, value);
+    }
+  };
   private text = "";
   private elementId = "";
 
@@ -214,8 +224,28 @@ class FixtureDocument {
 }
 
 type TestApi = {
+  renderContent(): void;
   renderSidebar(): void;
+  toggleSidebar(): void;
+  refreshRecentProjects(): Promise<{ entries: Array<{ name: string; projectFilePath: string }> }>;
+  stableSidebarProjectOrder(
+    previous: Array<{ name: string; projectFilePath: string }>,
+    next: Array<{ name: string; projectFilePath: string }>,
+  ): Array<{ name: string; projectFilePath: string }>;
+  sidebarPackRows(): Array<{
+    key: string;
+    packId: string | null;
+    name: string;
+    drafts: Array<Record<string, any>>;
+    accepted: Array<Record<string, any>>;
+  }>;
+  refreshPackWorkspaceInventory(): Promise<void>;
+  refreshLibraryConversationItems(): Promise<void>;
+  renderSidebarPreservingFocus(): void;
+  openSidebarPackChat(row: Record<string, any>): Promise<void>;
+  startNewPackFromSidebar(): Promise<void>;
   renderProject(): void;
+  renderParentChatTaskList(): FixtureElement | null;
   renderCue(edition: Record<string, any>, cue: Record<string, any>, index: number): FixtureElement;
   renderAction(edition: Record<string, any>, cue: Record<string, any>, action: Record<string, any>, index: number): FixtureElement;
   insertCueAt(edition: Record<string, any>, index: number): void;
@@ -341,6 +371,26 @@ function createHarness(): {
     defaultEditionId: edition.id
   };
   const sidebar = new FixtureElement("nav", document);
+  const workspace = new FixtureElement("div", document, "workspace");
+  const workspaceBody = new FixtureElement("div", document, "workspace-body");
+  const canvasHost = new FixtureElement("section", document);
+  const chatPanel = new FixtureElement("aside", document);
+  const projectsSplitter = new FixtureElement("div", document);
+  const chatSplitter = new FixtureElement("div", document);
+  const elements = [
+    ["projects-splitter", projectsSplitter],
+    ["canvas-host", canvasHost],
+    ["chat-panel", chatPanel],
+    ["chat-splitter", chatSplitter],
+  ] as const;
+  for (const [id, element] of elements) element.id = id;
+  for (const id of [
+    "toggle-sidebar", "maximize-canvas", "maximize-chat", "show-canvas", "show-chat",
+    "collapse-canvas", "collapse-chat", "canvas-rail", "chat-rail"
+  ]) {
+    const element = new FixtureElement("button", document);
+    element.id = id;
+  }
   const selected: unknown[][] = [];
   const navigationCalls = { home: 0, packs: 0, overview: 0 };
   const draftRequests: string[] = [];
@@ -350,28 +400,97 @@ function createHarness(): {
   let queuedEdits = 0;
   let renderCount = 0;
   const context: Record<string, any> = {
+    HTMLElement: FixtureElement,
+    HTMLButtonElement: FixtureElement,
     document,
     sidebar,
+    workspace,
+    workspaceBody,
+    canvasHost,
+    chatPanel,
+    projectsSplitter,
+    chatSplitter,
     content: new FixtureElement("main", document),
     projectLabel: new FixtureElement("span", document),
     project,
     view: { kind: "edition", id: edition.id },
     homeSelected: false,
+    welcomeSetupOpen: false,
     packScreen: false,
     packChatWorkspaceSnapshot: null,
     packIntakeState: null,
+    disposePackCreator: null,
+    packBusy: false,
+    packLibraryChatLoadGeneration: 0,
+    chatMessageInput: new FixtureElement("textarea", document),
+    requestAnimationFrame: (callback: () => void) => callback(),
+    runPackOperation: async (action: () => Promise<boolean | void>) =>
+      await action() !== false,
+    leavePackForListAction: async () => true,
+    openPackWorkspaceAction: async () => { context.packScreen = true; },
+    updatePackWorkspace: async (snapshot: unknown) => {
+      context.packChatWorkspaceSnapshot = snapshot;
+    },
+    updateIconPackChat: async (snapshot: unknown) => {
+      context.packChatWorkspaceSnapshot = snapshot;
+    },
     libraryConversationItems: [],
     libraryConversationLoading: false,
     libraryConversationError: "",
+    libraryIconItems: [],
+    libraryIconLoading: false,
+    libraryIconError: "",
+    libraryAcceptedItems: [],
+    libraryAcceptedLoading: false,
+    libraryAcceptedError: "",
+    packSidebarNavigationErrors: new Map<string, string>(),
+    libraryConversationGeneration: 0,
+    packWorkspaceInventoryGeneration: 0,
+    packIconInventoryGeneration: 0,
+    acceptedPackInventoryGeneration: 0,
+    rendererErrorText: (error: unknown) =>
+      error instanceof Error ? error.message : String(error),
     conversationRecords: [],
     conversationRecordsLoading: false,
     conversationRecordsError: "",
+    conversationRecordErrors: [],
+    showHomeOnboarding,
+    orderConversationInbox: (items: Array<Record<string, any>>) => [...items].sort(
+      (left, right) => Number(right.status === "needs-you") - Number(left.status === "needs-you"),
+    ),
+    renderConversationErrors() {},
+    parentConversationTasks: (
+      records: Array<Record<string, any>>,
+      parentChatId: string,
+      inspect: (record: Record<string, any>) => void,
+    ) => records
+      .filter((record) =>
+        record.kind === "agent-task" && record.parentChatId === parentChatId)
+      .map((record) => ({ ...record, action: () => inspect(record) })),
     selectedProjectConversation: null,
     selectProjectParentConversation() {},
     selectProjectConversation() {},
     projectConversationRecords: () => [],
     conversationStatusLabel: (status: string) =>
-      status === "running" ? "Running" : status === "needs-you" ? "Needs you" : "Idle",
+      status === "running" ? "Running"
+        : status === "needs-you" ? "Needs you"
+          : status === "completed" ? "Completed"
+            : status === "interrupted" ? "Interrupted" : "Idle",
+    conversationTaskStatusLabel: (record: { taskState?: string; status: string }) =>
+      record.taskState === "completed" ? "Completed"
+        : record.taskState === "interrupted" || record.taskState === "cancelled"
+          ? "Interrupted"
+          : record.taskState === "running" ? "Running"
+            : record.taskState === "failed" ? "Failed"
+              : record.taskState === "idle" ? "Idle"
+            : record.taskState === undefined && record.status === "running" ? "Running"
+              : record.status === "completed" ? "Completed"
+                : record.status === "interrupted" ? "Interrupted" : "Needs you",
+    conversationTaskStatusClass: (record: { taskState?: string; status: string }) =>
+      record.taskState === "completed" ? "completed"
+        : record.taskState === "interrupted" || record.taskState === "cancelled"
+          ? "interrupted"
+          : record.taskState === "running" ? "running" : record.status,
     recentProjects: [],
     recentProjectsLoading: false,
     recentProjectsError: null,
@@ -385,6 +504,16 @@ function createHarness(): {
     actionKinds: ["click", "type", "select", "scroll", "altTab", "zoom", "hover", "hold"],
     projectConflict: false,
     structuredClone,
+    comparePackVersionPrecedence,
+    navigator: { platform: "Win32" },
+    window: {
+      matchMedia: () => ({ matches: false }),
+      innerWidth: 1000,
+      innerHeight: 800,
+      demoCreator: {
+        getRecentProjects: async () => ({ entries: [], error: null }),
+      },
+    },
     saving: false,
     autosaveQueued: 0,
     projectTransitioning: false,
@@ -406,7 +535,7 @@ function createHarness(): {
     openPackWorkspace() { navigationCalls.packs += 1; },
     openProjectOverview() { navigationCalls.overview += 1; },
     selectHomeDestination() { navigationCalls.home += 1; },
-    isHomeDestination() { return !context.project || context.homeSelected; },
+    isHomeDestination: (): boolean => !context.project || context.homeSelected,
     addEdition() {},
     openSettings() {},
     openCanvas: (...args: unknown[]) => canvasOpens.push(args),
@@ -414,6 +543,10 @@ function createHarness(): {
     descriptionDraftDisabledReason: () => "",
     requestDraft: (editionId: string) => draftRequests.push(editionId),
     run: (action: () => void) => action(),
+    boundedSize: (value: number, min: number, max: number) =>
+      Math.round(Math.max(min, Math.min(max, value))),
+    resizeChatComposer() {},
+    layoutM1dReferenceBrowser: async () => {},
     setPanelCollapsed() {},
     removeRecentProject() {},
     explainTreeLabel() {},
@@ -424,6 +557,15 @@ function createHarness(): {
       new FixtureElement("span", document, className),
     fluentTextElement: (tag: string, label: string, className = "") =>
       new FixtureElement(tag, document, className, label),
+    fluentDocumentMenu: (label: string, actions: Array<{ label: string; iconName?: string; onClick(): void }>) => {
+      const host = new FixtureElement("div", document, "fluent-react-root sidebar-document-menu");
+      const trigger = new FixtureElement("button", document, "document-menu-trigger", "");
+      trigger.setAttribute("aria-label", label);
+      trigger.addEventListener("click", () => actions[0]?.onClick());
+      host.append(trigger);
+      return host;
+    },
+    bindFluentDocumentMenu() {},
     textElement: (tag: string, label: string, className = "") =>
       new FixtureElement(tag, document, className, label),
     button: (label: string, action: () => void, options: Record<string, any> = {}) => {
@@ -478,6 +620,12 @@ function createHarness(): {
     },
     openLibraryChat() { navigationCalls.packs += 1; },
     openLibraryConversation() {},
+    recentProjectTreeRow(entry: { name: string; projectFilePath: string }) {
+      const row = new FixtureElement("div", document, "recent-project-tree");
+      row.dataset.projectPath = entry.projectFilePath;
+      row.textContent = entry.name;
+      return row;
+    },
     resetReviewState,
     queueProjectEdit() { queuedEdits += 1; },
     updateHeader() {},
@@ -494,10 +642,24 @@ function createHarness(): {
     setNotice(text: string, error = false) { notices.push({ text, error }); },
     setChatStateMessage() {},
     newId: () => "action-added",
-    mustGet() { throw new Error("Unexpected mustGet call."); }
+    mustGet: (selector: string) => {
+      if (selector.startsWith("#")) {
+        const element = document.getElementById(selector.slice(1));
+        if (element) return element;
+      }
+      throw new Error(`Unexpected mustGet call: ${selector}`);
+    }
   };
   const names = new Set([
-    "renderSidebar", "renderProject", "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
+    "renderContent", "renderSidebar", "renderProject", "renderParentChatTaskList",
+    "toggleSidebar", "setPanelCollapsed", "syncPanelLayout", "restorePanelLayout",
+    "updateSplitterValue", "boundedSize",
+    "sidebarPackRows", "activeSidebarPackKey", "openSidebarPack",
+    "openSidebarPackChat", "startNewPackFromSidebar",
+    "refreshLibraryConversationItems", "refreshPackWorkspaceInventory", "refreshPackIconInventory",
+    "refreshAcceptedPackInventory", "renderSidebarPreservingFocus",
+    "stableSidebarProjectOrder", "projectPathIdentity", "refreshRecentProjects",
+    "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
     "bindProjectTreeKeyboard", "focusParentTreeControl",
     "renderCue", "renderAction", "renderCueInsertMenu", "actionInsertion", "moveCue",
     "moveCueToIndex", "insertCueAt", "insertActionAt", "beginActionEdit",
@@ -512,7 +674,10 @@ function createHarness(): {
     return statement.declarationList.declarations.some(declaration =>
       ts.isIdentifier(declaration.name) && [
           "actionDragDataType", "activeActionDrag", "cueDragDataType", "activeCueDrag",
-          "collapsedCueIds", "actionFormDraft"
+              "collapsedCueIds", "actionFormDraft", "projectsPanelCollapsed",
+              "canvasPanelCollapsed", "chatPanelCollapsed", "projectsPanelWidth",
+              "projectsPanelHeight", "chatPanelWidth", "chatPanelHeight",
+              "maximizedPanel", "panelLayoutBeforeMaximize", "panelFocus"
       ].includes(declaration.name.text)
     );
   });
@@ -595,6 +760,131 @@ test.before(async () => {
   );
 });
 
+test("first-run Home exposes real Pack and Project actions", () => {
+  const harness = createHarness();
+  const context = harness.context;
+  const calls = { createPack: 0, createProject: 0, openPacks: 0, openProject: 0 };
+  context.project = null;
+  context.homeSelected = true;
+  context.startNewPackFromSidebar = () => { calls.createPack += 1; };
+  context.openNewProject = () => { calls.createProject += 1; };
+  context.openPackWorkspace = () => { calls.openPacks += 1; };
+  context.openProject = () => { calls.openProject += 1; };
+
+  harness.api.renderContent();
+
+  const host = context.content as FixtureElement;
+  assert.ok(host.querySelector(".home-onboarding"));
+  const buttons = host.querySelectorAll("button");
+  assert.deepEqual(buttons.map((button) => button.textContent), [
+    "Create Pack",
+    "Open Packs",
+    "Create Project",
+    "Open project",
+  ]);
+  for (const button of buttons) button.click();
+  assert.deepEqual(calls, {
+    createPack: 1,
+    createProject: 1,
+    openPacks: 1,
+    openProject: 1,
+  });
+});
+
+test("Home with saved work keeps the populated inbox and removes onboarding", () => {
+  const harness = createHarness();
+  const context = harness.context;
+  context.project = null;
+  context.homeSelected = true;
+  context.recentProjects = [{ name: "Saved demo", projectFilePath: "C:\\demo\\demo.yaml" }];
+  context.conversationRecords = [
+    { id: "running", status: "running", ownerLabel: "Pack agent", label: "Building Pack" },
+    { id: "needs-you", status: "needs-you", ownerLabel: "Project A", label: "Review changes" },
+  ];
+
+  harness.api.renderContent();
+
+  const host = context.content as FixtureElement;
+  assert.equal(host.querySelector(".home-onboarding"), null);
+  assert.deepEqual(host.querySelectorAll("h2").map((heading) => heading.textContent), [
+    "Needs you",
+    "Running",
+  ]);
+  assert.ok(host.querySelector(".home-inbox-list"));
+  assert.deepEqual(
+    host.querySelectorAll("button").map((button) => button.textContent).slice(0, 3),
+    ["New project", "Open project", "Open Packs"],
+  );
+});
+
+test("Home does not treat loading or failed inventories as first run", () => {
+  const states = [
+    { conversationRecordsLoading: true },
+    { libraryConversationLoading: true },
+    { recentProjectsError: "Recent projects failed." },
+    { libraryAcceptedError: "Accepted Packs failed." },
+  ];
+  for (const state of states) {
+    const harness = createHarness();
+    const context = harness.context;
+    context.project = null;
+    context.homeSelected = true;
+    Object.assign(context, state);
+
+    harness.api.renderContent();
+
+    const host = context.content as FixtureElement;
+    assert.equal(host.querySelector(".home-onboarding"), null);
+    assert.deepEqual(host.querySelectorAll("h2").map((heading) => heading.textContent), [
+      "Needs you",
+      "Running",
+    ]);
+  }
+});
+
+test("global sidebar toggle collapses and expands navigation while preserving section state", () => {
+  const harness = createHarness();
+  harness.api.renderSidebar();
+
+  const projectsToggle = harness.document.getElementById("toggle-projects-section");
+  const packsToggle = harness.document.getElementById("toggle-packs-section");
+  const projectList = findInTree(harness.sidebar, node =>
+    node.classList.contains("sidebar-project-list"));
+  const packList = findInTree(harness.sidebar, node =>
+    node.classList.contains("sidebar-pack-list"));
+  assert.ok(projectsToggle && packsToggle && projectList && packList);
+
+  projectsToggle.click();
+  packsToggle.click();
+  assert.equal(projectList.hidden, true);
+  assert.equal(packList.hidden, true);
+
+  const toggle = harness.document.getElementById("toggle-sidebar");
+  assert.ok(toggle);
+  toggle.addEventListener("click", () => harness.api.toggleSidebar());
+  toggle.click();
+
+  assert.equal(harness.sidebar.hidden, true);
+  assert.equal(harness.context.projectsSplitter.hidden, true);
+  assert.equal(harness.context.workspace.classList.contains("projects-collapsed"), true);
+  assert.equal(toggle.getAttribute("aria-label"), "Expand sidebar");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(toggle.getAttribute("aria-controls"), "sidebar");
+  assert.equal(projectList.hidden, true);
+  assert.equal(packList.hidden, true);
+
+  toggle.click();
+
+  assert.equal(harness.sidebar.hidden, false);
+  assert.equal(harness.context.projectsSplitter.hidden, false);
+  assert.equal(harness.context.workspace.classList.contains("projects-collapsed"), false);
+  assert.equal(toggle.getAttribute("aria-label"), "Collapse sidebar");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(toggle.getAttribute("aria-controls"), "sidebar");
+  assert.equal(projectList.hidden, true);
+  assert.equal(packList.hidden, true);
+});
+
 test("sidebar renders readable project hierarchy and keeps collapse controls in their regions", () => {
   const harness = createHarness();
   harness.project.editions[0]!.name = "Default";
@@ -602,7 +892,8 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   const header = harness.document.getElementById("toggle-projects-section")?.parentElement;
   assert.ok(header);
   assert.ok(header?.classList.contains("sidebar-header"));
-  assert.equal(findInTree(header, node => node.id === "collapse-projects")?.id, "collapse-projects");
+  assert.equal(findInTree(header, node => node.id === "collapse-projects"), undefined);
+  assert.ok(harness.document.getElementById("toggle-sidebar"));
   assert.equal(harness.document.getElementById("settings-button")?.parentElement?.className, "sidebar-footer");
   assert.equal(harness.sidebar.children.at(-1)?.className, "sidebar-footer");
 
@@ -610,14 +901,19 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   const projectTitle = harness.document.getElementById("nav-project-overview");
   const referenceRow = findInTree(harness.sidebar, node => node.classList.contains("project-reference-group"));
   const referenceList = findInTree(harness.sidebar, node => node.classList.contains("project-reference-list"));
+  const references = findInTree(harness.sidebar, node => node.classList.contains("project-references"));
+  const projectChat = findInTree(harness.sidebar, node => node.classList.contains("project-chat"));
   const editions = findInTree(harness.sidebar, node => node.classList.contains("project-editions"));
   const editionList = findInTree(harness.sidebar, node => node.classList.contains("project-edition-list"));
   const clipboard = referenceList && findInTree(referenceList, node => node.classList.contains("nav-item"));
-  assert.ok(tree && projectTitle && referenceRow && referenceList && clipboard && editions && editionList);
+  assert.ok(tree && projectTitle && referenceRow && referenceList && references &&
+    projectChat && clipboard && editions && editionList);
   assert.equal(tree.parentElement, harness.document.getElementById("project-nav-group"));
   assert.equal(projectTitle.parentElement?.className, "project-nav-heading");
-  assert.equal(referenceRow.parentElement, tree);
-  assert.equal(referenceList.parentElement, tree);
+  assert.equal(projectChat.parentElement, tree);
+  assert.equal(references.parentElement, tree);
+  assert.equal(referenceRow.parentElement, references);
+  assert.equal(referenceList.parentElement, references);
   assert.equal(clipboard.parentElement, referenceList);
   assert.equal(editions.parentElement, tree);
   assert.equal(editionList.parentElement, editions);
@@ -631,6 +927,13 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   const projectsToggle = harness.document.getElementById("toggle-projects-section");
   projectsToggle?.click();
   assert.equal(findInTree(harness.sidebar, node => node.classList.contains("sidebar-project-list"))?.hidden, true);
+  const packsToggle = harness.document.getElementById("toggle-packs-section");
+  packsToggle?.click();
+  assert.equal(findInTree(harness.sidebar, node => node.classList.contains("sidebar-pack-list"))?.hidden, true);
+  assert.equal(findInTree(harness.sidebar, node => node.classList.contains("sidebar-project-list"))?.hidden, true);
+  projectsToggle?.click();
+  assert.equal(findInTree(harness.sidebar, node => node.classList.contains("sidebar-project-list"))?.hidden, false);
+  assert.equal(findInTree(harness.sidebar, node => node.classList.contains("sidebar-pack-list"))?.hidden, true);
   const projectToggle = harness.document.getElementById("toggle-project-tree");
   projectToggle?.click();
   assert.equal(tree.hidden, true);
@@ -640,12 +943,360 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   assert.match(styles, /\.sidebar-header\s*\{[^}]*display:\s*flex/s);
   assert.match(styles, /\.project-tree-children\s*\{[^}]*border-left/s);
   assert.match(styles, /\.project-reference-list\s*\{[^}]*margin-left/s);
-  assert.match(styles, /\.project-edition-list\s*\{[^}]*margin-left/s);
+  assert.match(styles, /\.project-edition-list\s*\{[^}]*margin-left:\s*var\(--size160\)/s);
+  assert.match(styles, /\.sidebar \.pack-nav-heading\s*\{[^}]*column-gap:\s*var\(--size80\)/s);
+  assert.match(styles, /\.sidebar \.pack-nav-heading \.project-nav-title-button\.fui-Button\s*\{[^}]*grid-template-columns:\s*var\(--size160\)\s+minmax\(0,\s*1fr\)[^}]*column-gap:\s*var\(--size80\)/s);
+  assert.doesNotMatch(styles, /\.project-nav-heading:has\(\.project-nav-title-button\.active\)\s*\{[^}]*box-shadow:\s*inset 3px/s);
+  assert.doesNotMatch(styles, /\.project-nav-title-button\.fui-Button\.active\s*\{[^}]*box-shadow:\s*inset 3px/s);
+  assert.match(rendererSource!, /fluentIconContainerElement\("chat", "nav-icon"\)/);
   assert.match(styles, /\.workspace\.projects-collapsed/);
-  assert.match(rendererSource!, /id="show-projects"[^>]*aria-label="Show Projects panel"/);
+  assert.match(rendererSource!, /id="toggle-sidebar"[^>]*aria-label="Collapse sidebar"/);
+  assert.match(rendererSource!, /aria-controls="sidebar"[^>]*aria-expanded="true"/);
+  assert.doesNotMatch(rendererSource!, /Collapse Projects panel|collapse-projects/);
 });
 
-test("Home and Library stay at the app level while Projects is collapsed", () => {
+test("Project sidebar geometry aligns direct children and indents grandchildren", async () => {
+  const styles = cssSource!;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 420, height: 420 } });
+    const bundle = await build({
+      stdin: {
+        contents: `
+          import { fluentButton, fluentIconContainerElement, fluentTextElement } from "./src/renderer/fluent.ts";
+          function appendButton(id, className, icon, label) {
+            const button = fluentButton([
+              fluentIconContainerElement(icon, "nav-icon"),
+              fluentTextElement("span", label, "nav-label"),
+            ], { className, appearance: "transparent" });
+            button.id = id;
+            return button;
+          }
+          const tree = document.querySelector("#project-children");
+          tree.querySelector("#chat").append(appendButton("chat-button", "nav-item fui-Button", "chat", "Chat"));
+          tree.querySelector("#references").append(appendButton("reference-button", "nav-item fui-Button", "link", "References"));
+          const editionsButton = fluentButton(
+            fluentTextElement("span", "Editions", "nav-label"),
+            {
+              className: "sidebar-section-toggle project-editions-heading nav-item fui-Button",
+              appearance: "transparent",
+            },
+            "chevron-down",
+          );
+          editionsButton.id = "editions-button";
+          tree.querySelector("#editions").append(editionsButton);
+          tree.querySelector("#reference").append(appendButton("reference-item-button", "nav-item fui-Button", "link", "Reference 1"));
+          tree.querySelector("#edition").append(appendButton("edition-item-button", "nav-item fui-Button", "edit", "Edition 1"));
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+
+    await page.setContent(`<!doctype html><style>${styles}
+      body { margin: 0; font: 14px/20px "Segoe UI", sans-serif; }
+      .sidebar { width: 260px; display: block; }
+      .fluent-react-root, .fui-FluentProvider { min-width: 0; }
+      button { font: inherit; }
+    </style><aside class="sidebar">
+      <div id="project-children" class="project-tree-children">
+        <div class="project-chat">
+          <div id="chat"></div>
+          <div class="conversation-children"><button class="conversation-child">Task</button></div>
+        </div>
+        <div class="project-references">
+          <div class="project-nav-row project-reference-group">
+            <div id="references"></div>
+          </div>
+          <div class="project-reference-list"><div id="reference"></div></div>
+        </div>
+        <div class="project-editions">
+          <div class="project-nav-row">
+            <div id="editions"></div>
+          </div>
+          <div class="project-edition-list"><div id="edition"></div></div>
+        </div>
+      </div>
+    </aside>`);
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    await page.waitForFunction(() =>
+      document.querySelectorAll(".fui-Button .nav-label").length === 5);
+    const geometry = await page.evaluate(() => {
+      const labelLeft = (id: string) =>
+        document.getElementById(id)!.querySelector<HTMLElement>(".nav-label")!
+          .getBoundingClientRect().left;
+      return {
+        direct: [labelLeft("chat"), labelLeft("references"), labelLeft("editions")],
+        references: labelLeft("reference"),
+        edition: labelLeft("edition"),
+      };
+    });
+    assert.ok(Math.max(...geometry.direct) - Math.min(...geometry.direct) <= 1,
+      JSON.stringify(geometry));
+    assert.ok(geometry.references > geometry.direct[0]!);
+    assert.ok(geometry.edition > geometry.direct[0]!);
+    assert.ok(Math.abs(geometry.references - geometry.edition) <= 1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Pack sidebar row separates disclosure, folder icon, and long name", async () => {
+  const styles = cssSource!;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 420, height: 240 } });
+    const bundle = await build({
+      stdin: {
+        contents: `
+          import { fluentButton, fluentIconContainerElement, fluentTextElement } from "./src/renderer/fluent.ts";
+          const disclosure = fluentButton([], {
+            className: "button icon-button sidebar-action-button project-tree-toggle",
+            ariaLabel: "Expand or collapse Pack",
+            appearance: "transparent",
+          }, "chevron-down");
+          disclosure.id = "pack-disclosure";
+          document.querySelector("#pack-heading")!.append(disclosure);
+          const open = fluentButton([
+            fluentIconContainerElement("folder", "nav-icon"),
+            fluentTextElement("span", "Fluent UI System Icons with an intentionally long name", "project-nav-title"),
+          ], { className: "project-nav-title-button fui-Button", appearance: "transparent" });
+          open.id = "pack-open";
+          document.querySelector("#pack-heading")!.append(open);
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+
+    await page.setContent(`<!doctype html><style>${styles}
+      body { margin: 0; font: 14px/20px "Segoe UI", sans-serif; }
+      .sidebar { width: 260px; display: block; }
+      .fluent-react-root, .fui-FluentProvider { min-width: 0; }
+      button { font: inherit; }
+    </style><aside class="sidebar">
+      <div class="sidebar-pack-list">
+        <div class="nav-group sidebar-pack-row">
+          <div id="pack-heading" class="project-nav-heading pack-nav-heading"></div>
+        </div>
+      </div>
+    </aside>`);
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    await page.waitForFunction(() =>
+      document.querySelectorAll("#pack-heading > .fluent-react-root").length === 2);
+
+    const geometry = await page.evaluate(() => {
+      const wrappers = Array.from(document.querySelectorAll<HTMLElement>("#pack-heading > .fluent-react-root"));
+      const disclosureWrapper = wrappers[0]!;
+      const disclosure = disclosureWrapper.querySelector<HTMLElement>(".fui-Button")!;
+      const disclosureProvider = disclosureWrapper.querySelector<HTMLElement>(".fui-FluentProvider")!;
+      const disclosureChevron = disclosure.querySelector<HTMLElement>("svg")!;
+      const disclosureRect = disclosure.getBoundingClientRect();
+      const disclosureChevronRect = disclosureChevron.getBoundingClientRect();
+      const openWrapper = wrappers[1]!;
+      const open = openWrapper.querySelector<HTMLElement>(".fui-Button")!;
+      const openProvider = openWrapper.querySelector<HTMLElement>(".fui-FluentProvider")!;
+      const icon = open.querySelector<HTMLElement>(".nav-icon")!.getBoundingClientRect();
+      const label = open.querySelector<HTMLElement>(".project-nav-title")!;
+      const labelRect = label.getBoundingClientRect();
+      return {
+        disclosureProviderPresent: Boolean(disclosureProvider),
+        openProviderPresent: Boolean(openProvider),
+        disclosureRight: disclosureRect.right,
+        disclosureChevronLeft: disclosureChevronRect.left,
+        disclosureChevronRight: disclosureChevronRect.right,
+        iconLeft: icon.left,
+        iconRight: icon.right,
+        labelLeft: labelRect.left,
+        labelWidth: labelRect.width,
+        labelClientWidth: label.clientWidth,
+        labelScrollWidth: label.scrollWidth,
+        labelTextOverflow: getComputedStyle(label).textOverflow,
+      };
+    });
+
+    assert.equal(geometry.disclosureProviderPresent, true);
+    assert.equal(geometry.openProviderPresent, true);
+    assert.ok(geometry.disclosureChevronRight > geometry.disclosureChevronLeft, JSON.stringify(geometry));
+    assert.ok(geometry.iconLeft - geometry.disclosureRight >= 7, JSON.stringify(geometry));
+    assert.ok(geometry.labelLeft - geometry.iconRight >= 7, JSON.stringify(geometry));
+    assert.ok(geometry.labelWidth > 0, JSON.stringify(geometry));
+    assert.equal(geometry.labelTextOverflow, "ellipsis");
+    assert.ok(geometry.labelScrollWidth > geometry.labelClientWidth, JSON.stringify(geometry));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Project row actions use a real Fluent floating menu and restore focus", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 520, height: 360 } });
+    const bundle = await build({
+      stdin: {
+        contents: `
+          import { fluentDocumentMenu, bindFluentDocumentMenu } from "./src/renderer/fluent.ts";
+          const row = document.querySelector("#row");
+          const menu = fluentDocumentMenu("Actions for Project", [{
+            label: "Remove from list",
+            iconName: "delete",
+            onClick: () => { window.removals += 1; },
+          }]);
+          menu.classList.add("project-row-menu");
+          row.append(menu);
+          bindFluentDocumentMenu(row, menu);
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    await page.setContent(`<!doctype html><style>${cssSource}
+      body { margin: 0; }
+      #row { position: relative; width: 260px; height: 36px; }
+      #outside { position: absolute; left: 400px; top: 200px; }
+    </style><div id="row"><button id="title">Project title</button></div><button id="outside">Outside</button>`);
+    await page.evaluate(() => { (window as any).removals = 0; });
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    const trigger = page.locator("#row .document-menu-trigger");
+
+    await trigger.click();
+    await page.getByRole("menuitem", { name: "Remove from list" }).waitFor();
+    assert.equal(await page.getByRole("menuitem").count(), 1);
+    await page.keyboard.press("Escape");
+    await page.getByRole("menuitem").waitFor({ state: "detached" });
+    assert.equal(await trigger.evaluate((element) => document.activeElement === element), true);
+
+    await page.locator("#row").dispatchEvent("contextmenu");
+    await page.getByRole("menuitem").waitFor();
+    await page.locator("#outside").click();
+    await page.getByRole("menuitem").waitFor({ state: "detached" });
+    await page.waitForFunction(() =>
+      document.activeElement === document.querySelector("#row .document-menu-trigger"));
+    assert.equal(await trigger.evaluate((element) => document.activeElement === element), true);
+
+    const title = page.locator("#title");
+    await title.focus();
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menuitem").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menuitem").waitFor({ state: "detached" });
+    await page.waitForFunction(() =>
+      document.activeElement === document.querySelector("#title"));
+    assert.equal(await title.evaluate((element) => document.activeElement === element), true);
+
+    await trigger.click();
+    await page.getByRole("menuitem").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("menuitem").waitFor({ state: "detached" });
+    await page.waitForFunction(() =>
+      document.activeElement === document.querySelector("#row .document-menu-trigger"));
+    assert.equal(await trigger.evaluate((element) => document.activeElement === element), true);
+
+    await title.focus();
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menuitem").waitFor();
+    await page.getByRole("menuitem").click();
+    assert.equal(await page.evaluate(() => (window as any).removals), 1);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Project list order stays stable when a selected project moves to the recent-project front", () => {
+  const harness = createHarness();
+  const previous = [
+    { name: "Alpha", projectFilePath: "C:\\Projects\\alpha.dcproj" },
+    { name: "Beta", projectFilePath: "C:\\Projects\\beta.dcproj" },
+    { name: "Gamma", projectFilePath: "C:\\Projects\\gamma.dcproj" },
+  ];
+  const reordered = [
+    previous[1]!,
+    previous[0]!,
+    previous[2]!,
+  ];
+
+  const ordered = harness.api.stableSidebarProjectOrder(previous, reordered);
+  assert.deepEqual(Array.from(ordered, (entry) => entry.name), ["Alpha", "Beta", "Gamma"]);
+  assert.deepEqual(
+    Array.from(
+      harness.api.stableSidebarProjectOrder(ordered, reordered),
+      (entry) => entry.name,
+    ),
+    ["Alpha", "Beta", "Gamma"],
+  );
+});
+
+test("Project render keeps DOM order through backend MRU refresh and tree expansion", async () => {
+  const harness = createHarness();
+  const alpha = { name: "Alpha", projectFilePath: "C:\\Projects\\alpha.dcproj" };
+  const beta = { name: "Beta", projectFilePath: "C:\\Projects\\beta.dcproj" };
+  const gamma = { name: "Gamma", projectFilePath: "C:\\Projects\\gamma.dcproj" };
+  harness.context.recentProjects = [alpha, beta, gamma];
+  harness.context.activeProjectFilePath = alpha.projectFilePath;
+  harness.context.project.name = "Alpha";
+  harness.context.isActiveProjectPath = (filePath: string) =>
+    filePath.toLowerCase() === alpha.projectFilePath.toLowerCase();
+  const backendResults = [
+    [beta, alpha, gamma],
+    [beta, alpha, gamma, { name: "Delta", projectFilePath: "C:\\Projects\\delta.dcproj" }],
+    [gamma, beta],
+  ];
+  (harness.context.window as { demoCreator: { getRecentProjects: () => Promise<unknown> } })
+    .demoCreator.getRecentProjects = async () => ({
+      entries: structuredClone(backendResults.shift() ?? []),
+      error: null,
+    });
+  const projectOrder = () => findInTree(
+    harness.sidebar,
+    (node) => node.classList.contains("sidebar-project-list"),
+  )!.children
+    .filter((node) => node.classList.contains("recent-project-tree") ||
+      node.classList.contains("nav-group") && node.id === "project-nav-group")
+    .map((node) => node.dataset.projectPath ?? "");
+
+  harness.api.renderSidebar();
+  assert.deepEqual(Array.from(projectOrder()), [
+    alpha.projectFilePath, beta.projectFilePath, gamma.projectFilePath,
+  ]);
+  const toggle = harness.document.getElementById("toggle-project-tree");
+  toggle?.click();
+  toggle?.click();
+  await harness.api.refreshRecentProjects();
+  assert.deepEqual(Array.from(projectOrder()), [
+    alpha.projectFilePath, beta.projectFilePath, gamma.projectFilePath,
+  ]);
+  await harness.api.refreshRecentProjects();
+  assert.deepEqual(Array.from(projectOrder()), [
+    "C:\\Projects\\delta.dcproj",
+    alpha.projectFilePath,
+    beta.projectFilePath,
+    gamma.projectFilePath,
+  ]);
+  await harness.api.refreshRecentProjects();
+  assert.deepEqual(Array.from(projectOrder()), [
+    alpha.projectFilePath, beta.projectFilePath, gamma.projectFilePath,
+  ]);
+});
+
+test("Home and Packs stay at the app level while Projects is collapsed", () => {
   const harness = createHarness();
   harness.context.homeSelected = true;
   harness.api.renderSidebar();
@@ -655,32 +1306,270 @@ test("Home and Library stay at the app level while Projects is collapsed", () =>
     node => node.classList.contains("sidebar-global-navigation")
   );
   const home = appNavigation?.children[0];
-  const library = appNavigation?.children[1];
+  const library = harness.document.getElementById("toggle-packs-section");
   assert.ok(appNavigation && home && library);
   assert.equal(appNavigation.getAttribute("role"), "group");
   assert.equal(home.getAttribute("aria-label"), "Home");
   assert.equal(home.getAttribute("aria-current"), "page");
-  assert.equal(library.getAttribute("aria-label"), "Library");
-  assert.equal(library.getAttribute("aria-current"), null);
+  assert.equal(library.getAttribute("aria-label"), "Packs");
+  assert.equal(library.getAttribute("aria-expanded"), "true");
 
   home.click();
   library.click();
   assert.equal(harness.navigationCalls.home, 1);
-  assert.equal(harness.navigationCalls.packs, 1);
+  assert.equal(harness.navigationCalls.packs, 0);
 
   harness.document.getElementById("toggle-projects-section")?.click();
   assert.equal(findInTree(harness.sidebar, node =>
     node.classList.contains("sidebar-project-list"))?.hidden, true);
   assert.equal(home.parentElement, appNavigation);
-  assert.equal(library.parentElement, appNavigation);
+  assert.equal(library.getAttribute("aria-label"), "Packs");
 
   harness.context.packScreen = true;
   harness.api.renderSidebar();
   const selectedLibrary = findInTree(
     harness.sidebar,
-    node => node.getAttribute("aria-label") === "Library"
+    node => node.getAttribute("aria-label") === "Packs"
   );
-  assert.equal(selectedLibrary?.getAttribute("aria-current"), "page");
+  assert.equal(selectedLibrary?.id, "toggle-packs-section");
+});
+
+test("Pack inventory groups by pack identity and retains chatless and accepted-only Packs", () => {
+  const harness = createHarness();
+  harness.context.libraryConversationItems = [
+    {
+      kind: "draft",
+      workspaceId: "workspace-components",
+      revision: 1,
+      name: "Same name",
+      packId: "pack-components",
+      brief: {},
+      candidate: null,
+    },
+    {
+      kind: "draft",
+      workspaceId: "workspace-components-2",
+      revision: 2,
+      name: "Same name",
+      packId: "pack-components",
+      brief: {},
+      candidate: null,
+    },
+    {
+      kind: "intake",
+      workspaceId: "setup-icons",
+      intakeId: "setup-icons",
+      revision: 1,
+      intakeKind: "icons",
+      name: "Icons setup",
+    },
+  ];
+  harness.context.libraryIconItems = [{
+    workspaceId: "workspace-icons",
+    name: "Icons",
+    revision: 1,
+    packId: "pack-icons",
+    candidateName: null,
+    status: "draft",
+  }];
+  harness.context.libraryAcceptedItems = [
+    { packId: "pack-components", version: "1.0.0-beta", contentHash: "hash-one" },
+    { packId: "pack-components", version: "2.0.0", contentHash: "hash-two" },
+    { packId: "pack-components", version: "1.0.0", contentHash: "hash-final" },
+    { packId: "pack-other", version: "1.0.0", contentHash: "hash-three", name: "Same name" },
+  ];
+
+  const rows = harness.api.sidebarPackRows();
+  assert.equal(rows.length, 4);
+  assert.equal(rows.find((row) => row.packId === "pack-components")?.drafts.length, 2);
+  assert.deepEqual(
+    Array.from(rows.find((row) => row.packId === "pack-components")?.accepted.map((record) => record.version) ?? []),
+    ["2.0.0", "1.0.0", "1.0.0-beta"],
+  );
+  assert.equal(rows.find((row) => row.packId === "pack-icons")?.drafts.length, 1);
+  assert.equal(rows.find((row) => row.key === "workspace:setup-icons")?.drafts[0]?.kind, "setup");
+  assert.equal(rows.find((row) => row.packId === "pack-other")?.drafts.length, 0);
+  assert.equal(rows.filter((row) => row.name === "Same name").length, 2);
+});
+
+test("Pack inventory failures keep healthy rows and retry only the failed source", async () => {
+  const harness = createHarness();
+  harness.context.libraryAcceptedItems = [{
+    packId: "accepted",
+    version: "1.0.0",
+    contentHash: "hash",
+    name: "Accepted",
+  }];
+  const calls = { workspaces: 0, icons: 0, accepted: 0 };
+  harness.context.window.demoCreator.listPackWorkspaces = async () => {
+    calls.workspaces += 1;
+    throw new Error("draft failure");
+  };
+  harness.context.window.demoCreator.listPackIconCollectionDrafts = async () => {
+    calls.icons += 1;
+    return [];
+  };
+  harness.context.window.demoCreator.listAcceptedPacks = async () => {
+    calls.accepted += 1;
+    return [];
+  };
+  harness.api.renderSidebar();
+  await harness.api.refreshPackWorkspaceInventory();
+  assert.equal(harness.context.libraryConversationError, "draft failure");
+  assert.equal(harness.api.sidebarPackRows()[0]?.packId, "accepted");
+  assert.equal(calls.workspaces, 1);
+  assert.equal(calls.icons, 0);
+  assert.equal(calls.accepted, 0);
+});
+
+test("the newest Pack inventory request wins after older responses finish", async () => {
+  const harness = createHarness();
+  const resolvers: Array<(items: Array<Record<string, any>>) => void> = [];
+  harness.context.window.demoCreator.listPackWorkspaces = async () =>
+    new Promise<Array<Record<string, any>>>((resolve) => resolvers.push(resolve));
+
+  const older = harness.api.refreshPackWorkspaceInventory();
+  const newer = harness.api.refreshPackWorkspaceInventory();
+  resolvers[1]!([{
+    kind: "draft", workspaceId: "new", revision: 2, name: "New",
+    packId: "pack-new", brief: {}, candidate: null,
+  }]);
+  await newer;
+  resolvers[0]!([{
+    kind: "draft", workspaceId: "old", revision: 1, name: "Old",
+    packId: "pack-old", brief: {}, candidate: null,
+  }]);
+  await older;
+
+  assert.deepEqual(
+    Array.from(harness.context.libraryConversationItems, (item: { name: string }) => item.name),
+    ["New"],
+  );
+});
+
+test("full inventory refresh preserves focus by stable sidebar identity", async () => {
+  const harness = createHarness();
+  harness.context.libraryConversationItems = [{
+    kind: "draft", workspaceId: "first", revision: 1, name: "Same",
+    packId: "pack-first", brief: {}, candidate: null,
+  }, {
+    kind: "draft", workspaceId: "second", revision: 1, name: "Same",
+    packId: "pack-second", brief: {}, candidate: null,
+  }];
+  harness.context.window.demoCreator.listPackWorkspaces = async () =>
+    structuredClone(harness.context.libraryConversationItems);
+  harness.context.window.demoCreator.listPackIconCollectionDrafts = async () => [];
+  harness.context.window.demoCreator.listAcceptedPacks = async () => [];
+  harness.api.renderSidebar();
+  const second = findInTree(harness.sidebar, (node) =>
+    node.getAttribute("data-sidebar-focus-key") === "pack:pack-second:open");
+  assert.ok(second);
+  second.focus();
+
+  await harness.api.refreshLibraryConversationItems();
+  const focused = harness.document.activeElement;
+  assert.equal(focused?.getAttribute("data-sidebar-focus-key"), "pack:pack-second:open");
+});
+
+test("Pack Chat focus waits for successful guarded navigation", async () => {
+  const harness = createHarness();
+  const row = {
+    key: "pack:target",
+    packId: "target",
+    name: "Target",
+    drafts: [{ kind: "component", item: {
+      kind: "draft", workspaceId: "workspace-target", name: "Target",
+    } }],
+    accepted: [],
+  };
+  harness.context.packScreen = true;
+  harness.context.packChatWorkspaceSnapshot = { workspaceId: "workspace-current" };
+  harness.context.leavePackForListAction = async () => false;
+  await harness.api.openSidebarPackChat(row);
+  assert.notEqual(harness.document.activeElement, harness.context.chatMessageInput);
+
+  harness.context.leavePackForListAction = async () => true;
+  harness.context.window.demoCreator.loadPackWorkspace = async () => null;
+  await harness.api.openSidebarPackChat(row);
+  assert.notEqual(harness.document.activeElement, harness.context.chatMessageInput);
+});
+
+test("New Pack leaves accepted details before opening intake", async () => {
+  const harness = createHarness();
+  const calls: string[] = [];
+  harness.context.packScreen = true;
+  harness.context.disposePackCreator = {
+    activeAcceptedPack: () => ({ packId: "accepted" }),
+    startNew: async () => { calls.push("start"); return true; },
+  };
+  harness.context.leavePackForListAction = async () => {
+    calls.push("leave");
+    return true;
+  };
+  await harness.api.startNewPackFromSidebar();
+  assert.deepEqual(Array.from(calls), ["leave", "start"]);
+});
+
+test("Project task rows show real status chips under the owning project chat", () => {
+  const harness = createHarness();
+  harness.context.conversationRecords = [{
+    id: "task-1",
+    kind: "agent-task",
+    ownerType: "project",
+    ownerId: "project-main",
+    ownerLabel: "Main project",
+    parentChatId: "project:project-main:chat",
+    sessionId: "11111111-1111-4111-8111-111111111111",
+    agentTaskId: "task-1",
+    recipientId: "project:project-main:chat",
+    status: "running",
+    label: "Write script",
+    updatedAt: "2026-11-30T00:00:00.000Z",
+  }];
+  harness.context.projectConversationRecords = () => harness.context.conversationRecords;
+  harness.api.renderSidebar();
+
+  const task = findInTree(harness.sidebar, node =>
+    node.classList.contains("conversation-child") &&
+    node.getAttribute("aria-label") === "Open Write script, Running"
+  );
+  const status = task?.querySelector(".conversation-status");
+  assert.ok(task && status);
+  assert.equal(status.textContent, "Running");
+  assert.equal(status.classList.contains("status-running"), true);
+});
+
+test("Project parent chat renders real task links and opens inspection", () => {
+  const harness = createHarness();
+  const task = {
+    id: "task-1",
+    kind: "agent-task",
+    ownerType: "project",
+    ownerId: "project-main",
+    ownerLabel: "Main project",
+    parentChatId: "project:project-main:chat",
+    sessionId: "11111111-1111-4111-8111-111111111111",
+    agentTaskId: "task-1",
+    recipientId: "project:project-main:chat",
+    status: "completed",
+    taskState: "completed",
+    label: "Write script",
+    updatedAt: "2026-11-30T00:00:00.000Z",
+  };
+  const opened: string[] = [];
+  harness.context.chatState = { parentChatId: task.parentChatId };
+  harness.context.conversationRecords = [task, { ...task, id: "task-2", parentChatId: "other-chat" }];
+  harness.context.selectProjectConversation = (record: { id: string }) => {
+    opened.push(record.id);
+  };
+  const list = harness.api.renderParentChatTaskList();
+  const link = list?.querySelector(".parent-chat-task-link");
+
+  assert.ok(list && link);
+  assert.equal(list.getAttribute("aria-label"), "Tasks in this chat");
+  assert.match(link.getAttribute("aria-label") ?? "", /Write script, Completed/);
+  link.click();
+  assert.deepEqual(opened, ["task-1"]);
 });
 
 test("project overview and project disclosure have separate actions and tree keyboard behavior", () => {
@@ -721,6 +1610,7 @@ test("project overview and project disclosure have separate actions and tree key
 test("the project overview has one primary first-story action and keeps manual writing secondary", () => {
   const harness = createHarness();
   harness.project.references = [];
+  harness.edition.story.cues = [];
   harness.api.renderProject();
 
   const buttons = harness.context.content.querySelectorAll("button") as FixtureElement[];
@@ -746,6 +1636,27 @@ test("the project overview has one primary first-story action and keeps manual w
   assert.equal(harness.referenceFocusCount, 1);
   assert.equal(findInTree(harness.context.content, node =>
     node.classList.contains("story-prompt-examples")), undefined);
+});
+
+test("a populated project overview renders real cues and opens the selected cue in the edition editor", () => {
+  const harness = createHarness();
+  harness.api.renderProject();
+
+  const rows = harness.context.content.querySelectorAll(
+    ".project-storyboard-row"
+  ) as FixtureElement[];
+  const storyboard = harness.context.content.querySelector(".project-storyboard");
+  const details = harness.context.content.querySelector(".project-details");
+  assert.ok(storyboard && details);
+  assert.equal(rows.length, harness.edition.story.cues.length);
+  assert.match(rows[0]!.textContent, /01.*The opening narration\./);
+  assert.match(rows[1]!.textContent, /02.*The next narration\./);
+  assert.match(storyboard.textContent, new RegExp(`${harness.edition.story.cues.length} cues`));
+  assert.doesNotMatch(storyboard.textContent, /Updated|Done|fake/);
+  assert.equal(details.querySelector("#project-name")?.textContent, "");
+
+  rows[1]!.click();
+  assert.deepEqual(harness.selected, [[harness.edition.id, "cue-second"]]);
 });
 
 test("cue and action controls are compact, accessible, and respect boundaries", () => {
@@ -1380,6 +2291,9 @@ test("long, short, and empty action fields stay authored and wrap at narrow widt
   assert.match(styles, /\.action-drop-after/);
   assert.match(styles, /@media \(hover: none\)[\s\S]*?\.edition-document \.action-row-control\.fui-Button/);
   assert.doesNotMatch(styles, /\.cue-card:hover[^}]*\.action-row-control/);
-  assert.match(styles, /@container edition \(inline-size < 700px\)[\s\S]*?\.action-fields\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(styles, /@container edition \(inline-size < 540px\)[\s\S]*?\.action-fields\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(styles, /\.edition-document input\.edition-title-input\s*\{[^}]*font-size:\s*28px/s);
+  assert.match(styles, /\.edition-document \.cue-narration-field textarea\s*\{[^}]*font-size:\s*14px/s);
+  assert.match(styles, /\.edition-document \.action-form-controls\s*\{[^}]*flex-wrap:\s*nowrap/s);
   assert.doesNotMatch(styles, /content:\s*"—"/);
 });

@@ -6,6 +6,7 @@ import type { DesktopApi } from "../src/shared/ipc.js";
 import { copilotRequestFailedMessage, copilotRequestFormatMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../src/shared/chat-stream.js";
 import { resourcePreviewChannels } from "../src/shared/reference-preview.js";
+import { projectIpcChannels } from "../src/shared/project-ipc.js";
 
 test("real preload maps Copilot IPC errors and forwards the description-only draft contract", async () => {
   const source = buildSync({
@@ -73,6 +74,17 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   assert.deepEqual(calls.pop(), [resourcePreviewChannels.annotationsStage, "reference", "version", "source", []]);
   await api.reviewImageAnnotations("reference", "version", "revision", "rendered");
   assert.deepEqual(calls.pop(), [resourcePreviewChannels.annotationsReview, "reference", "version", "revision", "rendered"]);
+  const dependency = {
+    packId: "accepted-icons",
+    version: "1.2.3",
+    contentHash: "a".repeat(64)
+  };
+  await api.m2ProjectPacks.inspect("project-version");
+  assert.deepEqual(calls.pop(), [projectIpcChannels.projectPackInspect, "project-version"]);
+  await api.m2ProjectPacks.add("project-version", dependency);
+  assert.deepEqual(calls.pop(), [projectIpcChannels.projectPackAdd, "project-version", dependency]);
+  await api.m2ProjectPacks.remove("project-version", dependency);
+  assert.deepEqual(calls.pop(), [projectIpcChannels.projectPackRemove, "project-version", dependency]);
   await api.enrichResources("batch", "gpt-6.1-sol", "a".repeat(64), true);
   assert.deepEqual(calls.pop(), ["resource:enrich", "batch", "gpt-6.1-sol", "a".repeat(64), true]);
   const operations = [

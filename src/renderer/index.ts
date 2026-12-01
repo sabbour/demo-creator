@@ -3,11 +3,17 @@ import { restoreChatModelSelection } from "./chat-model-selection.js";
 import {
   conversationDeliveryError,
   conversationStatusLabel,
+  conversationTaskStatusClass,
+  conversationTaskStatusLabel,
   orderConversationInbox,
+  parentConversationTasks,
   selectedConversationRecipient,
+  showHomeOnboarding,
   type ConversationInboxItem,
 } from "./conversation-model.js";
 import type {
+  ConversationListError,
+  ConversationListResult,
   ConversationRecord,
   ConversationTranscript,
 } from "../shared/conversation.js";
@@ -23,7 +29,11 @@ import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
 import { navigationNotice } from "./reference-browser-navigation.js";
 import { normalizeBrowserAddress } from "./browser-address.js";
 import { rendererErrorText } from "./renderer-error-text.js";
-import { BrowserCanvas, browserAgentActionStatus } from "./browser-canvas.js";
+import {
+  BrowserCanvas,
+  browserAgentActionStatus,
+  browserDriverStatusText,
+} from "./browser-canvas.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { permissionsSettings } from "./permissions-settings.js";
@@ -85,7 +95,12 @@ import type {
   PackChatPackReferenceV1,
   ResolvePackChoiceResultV1,
 } from "../shared/pack-chat.js";
-import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
+import type {
+  PackIconCollectionDraftListItemV2,
+  PackIconCollectionWorkspaceSnapshotV2,
+} from "../shared/pack-icon-collection.js";
+import type { PackLibraryRecordV1 } from "../shared/packs.js";
+import { comparePackVersionPrecedence } from "../shared/pack-validation.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
 import type {
@@ -132,6 +147,7 @@ import {
   fluentPackChatToolStatus,
   fluentDialogFromElement,
   fluentDocumentMenu,
+  bindFluentDocumentMenu,
   updateFluentDocumentMenu,
   fluentChatError,
   fluentField,
@@ -196,6 +212,7 @@ import {
   type DemoProject,
   type DemoReference,
   type Edition,
+  type ProjectPackDependency,
   type PlannedAction,
   type Story
 } from "../shared/model.js";
@@ -205,6 +222,7 @@ import type {
   PrepareProjectDeleteResult,
   ProjectMigrationResult,
   PrepareProjectMigrationResult,
+  ProjectPackDependencyInspection,
   ProjectSettingsState
 } from "../shared/project-ipc.js";
 import { validateReviewedPlan } from "../shared/validation.js";
@@ -250,9 +268,12 @@ function renderChatRecipient(): void {
   const isPackChild = Boolean(packChatWorkspaceSnapshot || packIntakeState);
   const recipientLabel = packScreen
     ? isPackChild
-      ? packChatWorkspaceSnapshot?.brief.product.name ??
-        packIntakeState?.scope.productName.trim() ?? "Pack"
-      : "Library chat"
+      ? (() => {
+          const name = packChatWorkspaceSnapshot?.brief.product.name?.trim() ||
+            packIntakeState?.scope.productName.trim();
+          return name ? `${name} Pack chat` : "Pack chat";
+        })()
+      : "Packs chat"
     : isHomeDestination() ? "Setup chat"
       : `${project?.name || "Project"} chat`;
   recipient.replaceChildren();
@@ -319,8 +340,12 @@ root.innerHTML = `
     <header class="app-topbar" aria-label="Demo Creator window">
       <div class="titlebar-drag-region topbar-brand">
         <a class="brand" href="#" aria-label="Demo Creator home">
+          <svg class="brand-mark" aria-hidden="true" viewBox="0 0 18 18">
+            <path d="M3 2.25 15.75 9 3 15.75Z"/>
+          </svg>
           <span>Demo Creator</span>
         </a>
+        <button id="toggle-sidebar" class="button icon-button sidebar-toggle-button" type="button" aria-label="Collapse sidebar" title="Collapse sidebar" aria-controls="sidebar" aria-expanded="true"></button>
       </div>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button id="window-minimize" class="window-control" type="button" aria-label="Minimize window" title="Minimize">
@@ -336,9 +361,6 @@ root.innerHTML = `
     </header>
     <div id="workspace" class="workspace">
       <nav id="sidebar" class="sidebar" aria-label="Main navigation"></nav>
-      <div id="projects-rail" class="panel-rail projects-rail" aria-label="Projects panel" hidden>
-        <button id="show-projects" class="button icon-button panel-toggle-button" type="button" aria-label="Show Projects panel" title="Show Projects panel" aria-controls="sidebar" aria-expanded="false"></button>
-      </div>
       <div
         id="projects-splitter"
         class="panel-splitter panel-splitter-projects projects-splitter"
@@ -360,9 +382,7 @@ root.innerHTML = `
             <span id="notice" class="notice" role="status" aria-live="polite"></span>
           </div>
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
-            <button id="new-pack-button" class="button button-quiet" type="button">New Pack</button>
             <button id="open-project-button" class="button" type="button" aria-label="Open project" title="Open project">Open</button>
-            <button id="open-browser-button" class="button icon-button" type="button" aria-label="Open browser" title="Open browser" aria-controls="browser-host" aria-pressed="false"></button>
             <button id="reload-project-button" class="button button-quiet icon-button hidden" type="button" aria-label="Reload project" title="Reload project">Reload</button>
             <span id="project-history-menu"></span>
           </div>
@@ -373,7 +393,7 @@ root.innerHTML = `
             <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Workspace tabs"></div>
             <div class="canvas-work-area">
               <header id="canvas-header" class="canvas-header">
-                <h2 id="canvas-title">Project details</h2>
+                <h2 id="canvas-title">Project canvas</h2>
                 <div class="canvas-header-actions">
                   <button id="collapse-canvas" class="text-button icon-button panel-collapse-button panel-toggle-button" type="button" aria-label="Collapse canvas panel" title="Collapse canvas panel" aria-controls="canvas-host" aria-expanded="true"></button>
                   <button id="maximize-canvas" class="button icon-button" type="button" aria-label="Maximize canvas panel" title="Maximize canvas panel" aria-controls="canvas-host" aria-pressed="false"></button>
@@ -396,7 +416,7 @@ root.innerHTML = `
             aria-orientation="vertical"
             aria-valuemin="280"
             aria-valuemax="480"
-            aria-valuenow="400"
+            aria-valuenow="480"
           ></div>
           <aside id="chat-panel" class="chat-panel" aria-label="Chat">
             <header class="chat-header">
@@ -784,18 +804,109 @@ async function selectHomeDestination(): Promise<void> {
   await retryWelcomeChatLoad();
 }
 
-async function refreshConversationRecords(): Promise<void> {
-  if (conversationRecordsLoading) return;
+async function refreshConversationRecords(
+  request?: Parameters<typeof window.demoCreator.listConversationRecords>[0],
+): Promise<void> {
+  if (conversationRecordsLoading) {
+    conversationRecordsRefreshQueued = true;
+    return;
+  }
+  const activeElement = document.activeElement instanceof HTMLElement
+    ? document.activeElement
+    : null;
+  const activeId = activeElement?.id ?? "";
+  const activeAriaLabel = activeElement?.getAttribute("aria-label") ?? "";
   conversationRecordsLoading = true;
-  conversationRecordsError = "";
   try {
-    conversationRecords = await window.demoCreator.listConversationRecords();
+    const result: ConversationListResult = await window.demoCreator
+      .listConversationRecords(request);
+    if (request?.ownerType === "project") {
+      conversationRecords = [
+        ...conversationRecords.filter((record) =>
+          record.ownerType !== "project" ||
+          record.projectFilePath !== request.projectFilePath),
+        ...result.records,
+      ];
+      conversationRecordErrors = [
+        ...conversationRecordErrors.filter((error) =>
+          error.ownerType !== "project" ||
+          error.projectFilePath !== request.projectFilePath),
+        ...result.errors,
+      ];
+    } else if (request?.ownerType === "library") {
+      conversationRecords = [
+        ...conversationRecords.filter((record) =>
+          record.ownerType !== "library" && record.ownerType !== "pack"),
+        ...result.records,
+      ];
+      conversationRecordErrors = [
+        ...conversationRecordErrors.filter((error) => error.ownerType !== "library"),
+        ...result.errors,
+      ];
+    } else {
+      conversationRecords = result.records;
+      conversationRecordErrors = result.errors;
+    }
   } catch (error) {
-    conversationRecordsError = rendererErrorText(error, "Work could not be loaded.");
+    conversationRecordErrors = [{
+      ownerType: request?.ownerType ?? "recent",
+      ownerId: null,
+      ownerLabel: request?.ownerType === "project" ? request.ownerLabel : "Recent work",
+      projectFilePath: request?.ownerType === "project" ? request.projectFilePath : null,
+      message: safeConversationError(error),
+      retry: request ?? { ownerType: "recent" },
+    }];
   } finally {
     conversationRecordsLoading = false;
+    conversationRecordsError = conversationRecordErrors.map((error) =>
+      `${error.ownerLabel}: ${safeConversationError(error.message)}`).join(" ");
+    if (selectedProjectConversation) {
+      selectedProjectConversation = conversationRecords.find((record) =>
+        record.id === selectedProjectConversation?.id) ?? selectedProjectConversation;
+    }
     if (isHomeDestination() && !welcomeSetupOpen) renderContent();
-    else renderSidebar();
+    else {
+      renderSidebarPreservingFocus();
+      if (!packScreen) renderChatPanel();
+    }
+    if (activeElement && !activeElement.isConnected) {
+      const replacement = activeId
+        ? document.getElementById(activeId)
+        : activeAriaLabel
+          ? document.querySelector<HTMLElement>(`[aria-label="${CSS.escape(activeAriaLabel)}"]`)
+          : null;
+      if (replacement) replacement.focus({ preventScroll: true });
+    }
+    if (conversationRecordsRefreshQueued) {
+      conversationRecordsRefreshQueued = false;
+      void refreshConversationRecords();
+    }
+  }
+}
+
+function safeConversationError(error: unknown): string {
+  const text = rendererErrorText(error, "Work could not be loaded.")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length > 240 ? `${text.slice(0, 237)}…` : text;
+}
+
+function renderConversationErrors(
+  host: HTMLElement,
+  errors: readonly ConversationListError[],
+): void {
+  for (const error of errors) {
+    const row = document.createElement("div");
+    row.className = "conversation-load-error";
+    row.setAttribute("role", "alert");
+    row.append(
+      textElement("p", `${error.ownerLabel}: ${safeConversationError(error.message)}`),
+      button("Retry", () => { void refreshConversationRecords(error.retry); }, {
+        className: "button button-quiet",
+        ariaLabel: `Retry loading ${error.ownerLabel}`,
+      }),
+    );
+    host.append(row);
   }
 }
 
@@ -941,22 +1052,162 @@ async function selectProjectDestination(): Promise<void> {
 async function refreshLibraryConversationItems(): Promise<void> {
   const generation = ++libraryConversationGeneration;
   libraryConversationLoading = true;
+  libraryIconLoading = true;
+  libraryAcceptedLoading = true;
   libraryConversationError = "";
+  libraryIconError = "";
+  libraryAcceptedError = "";
+  renderSidebarPreservingFocus();
+  const pending = [
+    refreshPackWorkspaceInventory(),
+    refreshPackIconInventory(),
+    refreshAcceptedPackInventory(),
+  ];
+  await Promise.allSettled(pending);
+  if (generation === libraryConversationGeneration) {
+    renderSidebarPreservingFocus();
+    if (isHomeDestination()) renderContent();
+  }
+}
+
+function renderSidebarPreservingFocus(): void {
+  const active = sidebar.contains(document.activeElement)
+    ? document.activeElement as HTMLElement | null
+    : null;
+  const id = active?.id;
+  const focusKey = active?.getAttribute("data-sidebar-focus-key");
   renderSidebar();
+  if (!id && !focusKey) return;
+  const replacement = Array.from(sidebar.querySelectorAll<HTMLElement>("button")).find((button) =>
+    id ? button.id === id : button.getAttribute("data-sidebar-focus-key") === focusKey);
+  replacement?.focus();
+}
+
+async function refreshPackWorkspaceInventory(): Promise<void> {
+  const generation = ++packWorkspaceInventoryGeneration;
   try {
     const items = await window.demoCreator.listPackWorkspaces();
-    if (generation !== libraryConversationGeneration) return;
+    if (generation !== packWorkspaceInventoryGeneration) return;
     libraryConversationItems = items;
+    libraryConversationError = "";
   } catch (error) {
-    if (generation === libraryConversationGeneration) {
-      libraryConversationError = rendererErrorText(error, "Library chats could not be loaded.");
+    if (generation === packWorkspaceInventoryGeneration) {
+      libraryConversationError = rendererErrorText(error, "Saved Pack drafts could not be loaded.");
     }
   } finally {
-    if (generation === libraryConversationGeneration) {
+    if (generation === packWorkspaceInventoryGeneration) {
       libraryConversationLoading = false;
-      renderSidebar();
+      renderSidebarPreservingFocus();
     }
   }
+}
+
+async function refreshPackIconInventory(): Promise<void> {
+  const generation = ++packIconInventoryGeneration;
+  try {
+    const items = await window.demoCreator.listPackIconCollectionDrafts();
+    if (generation !== packIconInventoryGeneration) return;
+    libraryIconItems = items;
+    libraryIconError = "";
+  } catch (error) {
+    if (generation === packIconInventoryGeneration) {
+      libraryIconError = rendererErrorText(error, "Saved icon Pack drafts could not be loaded.");
+    }
+  } finally {
+    if (generation === packIconInventoryGeneration) {
+      libraryIconLoading = false;
+      renderSidebarPreservingFocus();
+    }
+  }
+}
+
+async function refreshAcceptedPackInventory(): Promise<void> {
+  const generation = ++acceptedPackInventoryGeneration;
+  try {
+    const items = await window.demoCreator.listAcceptedPacks();
+    if (generation !== acceptedPackInventoryGeneration) return;
+    libraryAcceptedItems = items;
+    libraryAcceptedError = "";
+  } catch (error) {
+    if (generation === acceptedPackInventoryGeneration) {
+      libraryAcceptedError = rendererErrorText(error, "Accepted Packs could not be loaded.");
+    }
+  } finally {
+    if (generation === acceptedPackInventoryGeneration) {
+      libraryAcceptedLoading = false;
+      renderSidebarPreservingFocus();
+    }
+  }
+}
+
+type SidebarPackDraft =
+  | { kind: "component"; item: Extract<PackWorkspaceListItemV1, { kind: "draft" | "invalid" }> }
+  | { kind: "icon"; item: PackIconCollectionDraftListItemV2 }
+  | { kind: "setup"; item: Extract<PackWorkspaceListItemV1, { kind: "intake" }> };
+
+type SidebarPackRow = {
+  key: string;
+  packId: string | null;
+  name: string;
+  drafts: SidebarPackDraft[];
+  accepted: typeof libraryAcceptedItems;
+};
+
+function sidebarPackRows(): SidebarPackRow[] {
+  const rows: SidebarPackRow[] = [];
+  const rowsByPackId = new Map<string, SidebarPackRow>();
+  const drafts: SidebarPackDraft[] = [
+    ...libraryConversationItems.map((item): SidebarPackDraft => item.kind === "intake"
+      ? { kind: "setup", item }
+      : { kind: "component", item }),
+    ...libraryIconItems.map((item): SidebarPackDraft => ({ kind: "icon", item })),
+  ];
+  for (const draft of drafts) {
+    const packId = "packId" in draft.item ? draft.item.packId ?? null : null;
+    const workspaceId = draft.item.workspaceId;
+    const name = draft.kind === "component"
+      ? draft.item.kind === "draft"
+        ? draft.item.candidate?.name ?? draft.item.name
+        : draft.item.name || "Unreadable Pack"
+      : draft.kind === "icon"
+        ? draft.item.candidateName ?? draft.item.name
+        : draft.item.name;
+    const existing = packId ? rowsByPackId.get(packId) : undefined;
+    if (existing) {
+      existing.drafts.push(draft);
+      continue;
+    }
+    const row: SidebarPackRow = {
+      key: packId ? `pack:${packId}` : `workspace:${workspaceId}`,
+      packId,
+      name: name || "Pack",
+      drafts: [draft],
+      accepted: [],
+    };
+    rows.push(row);
+    if (packId) rowsByPackId.set(packId, row);
+  }
+  for (const record of libraryAcceptedItems) {
+    const existing = rowsByPackId.get(record.packId);
+    if (existing) {
+      existing.accepted.push(record);
+      continue;
+    }
+    const row: SidebarPackRow = {
+      key: `pack:${record.packId}`,
+      packId: record.packId,
+      name: record.name || `Pack version ${record.version}`,
+      drafts: [],
+      accepted: [record],
+    };
+    rows.push(row);
+    rowsByPackId.set(record.packId, row);
+  }
+  for (const row of rows) {
+    row.accepted.sort((left, right) =>
+      comparePackVersionPrecedence(right.version, left.version));
+  }
+  return rows;
 }
 
 async function openLibraryChat(): Promise<void> {
@@ -969,24 +1220,127 @@ async function openLibraryChat(): Promise<void> {
 
 async function openLibraryConversation(item: PackWorkspaceListItemV1): Promise<void> {
   if (item.kind === "invalid") return;
-  await openPackWorkspace();
-  if (!packScreen) return;
-  try {
-    if (item.kind === "intake") {
-      packIntakeState = await window.demoCreator.openPackIntake(item.intakeId);
-      packChatWorkspaceSnapshot = null;
-      disposePackCreator?.openIntake();
-    } else {
-      const snapshot = await window.demoCreator.loadPackWorkspace(item.workspaceId);
-      if (!snapshot) throw new Error("The Pack session could not be loaded.");
-      await updatePackWorkspace(snapshot);
-      disposePackCreator?.openWorkspace(snapshot);
+  if (
+    packScreen && (
+      (item.kind === "intake" && packIntakeState?.intakeId === item.intakeId) ||
+      (item.kind === "draft" && packChatWorkspaceSnapshot?.workspaceId === item.workspaceId)
+    )
+  ) return;
+  await runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
     }
-    render();
-  } catch (error) {
-    packChatNotice = rendererErrorText(error, "The Pack session could not be opened.");
-    renderChatPanel();
+    packLibraryChatLoadGeneration += 1;
+    if (!await leavePackForListAction()) return false;
+    try {
+      if (item.kind === "intake") {
+        packIntakeState = await window.demoCreator.openPackIntake(item.intakeId);
+        packChatWorkspaceSnapshot = null;
+        disposePackCreator?.openIntake();
+      } else {
+        const snapshot = await window.demoCreator.loadPackWorkspace(item.workspaceId);
+        if (!snapshot) throw new Error("The Pack session could not be loaded.");
+        await updatePackWorkspace(snapshot);
+        disposePackCreator?.openWorkspace(snapshot);
+      }
+      render();
+    } catch (error) {
+      packChatNotice = rendererErrorText(error, "The Pack session could not be opened.");
+      renderChatPanel();
+      return false;
+    }
+  });
+}
+
+async function openSidebarPack(row: SidebarPackRow, preserveActive = true): Promise<boolean> {
+  if (preserveActive && row.key === activeSidebarPackKey()) return true;
+  packLibraryChatLoadGeneration += 1;
+  return runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
+    }
+    if (!await leavePackForListAction()) return false;
+    try {
+      const firstDraft = row.drafts[0];
+      if (firstDraft?.kind === "setup") {
+        packIntakeState = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
+        packChatWorkspaceSnapshot = null;
+        disposePackCreator?.openIntake();
+      } else if (firstDraft?.kind === "component") {
+        if (firstDraft.item.kind !== "draft") throw new Error("This Pack draft is unreadable.");
+        const snapshot = await window.demoCreator.loadPackWorkspace(firstDraft.item.workspaceId);
+        if (!snapshot) throw new Error("The Pack draft could not be loaded.");
+        await updatePackWorkspace(snapshot);
+        disposePackCreator?.openWorkspace(snapshot);
+      } else if (firstDraft?.kind === "icon" && firstDraft.item.status === "draft") {
+        const snapshot = await window.demoCreator.loadPackIconCollection(firstDraft.item.workspaceId);
+        if (!snapshot) throw new Error("The icon Pack draft could not be loaded.");
+        await updateIconPackChat(snapshot);
+        disposePackCreator?.openWorkspace(snapshot);
+      } else if (firstDraft) {
+        throw new Error("This Pack draft is unreadable.");
+      } else {
+        const accepted = row.accepted[0];
+        if (!accepted || !await disposePackCreator?.openAccepted(accepted)) {
+          throw new Error("The accepted Pack could not be opened.");
+        }
+      }
+      packSidebarNavigationErrors.delete(row.key);
+      render();
+      return true;
+    } catch (error) {
+      const message = rendererErrorText(error, "The Pack could not be opened.");
+      packSidebarNavigationErrors.set(row.key, message);
+      renderSidebar();
+      return false;
+    }
+  });
+}
+
+async function openSidebarPackChat(row: SidebarPackRow): Promise<void> {
+  const draft = row.drafts.find((item) =>
+    item.kind === "component" && item.item.kind === "draft" ||
+    item.kind === "icon" && item.item.status === "draft");
+  if (!draft) return;
+  const activeWorkspaceId = packChatWorkspaceSnapshot?.workspaceId;
+  if (activeSidebarPackKey() === row.key && activeWorkspaceId) {
+    chatMessageInput.focus();
+    return;
   }
+  const opened = await openSidebarPack(row, false);
+  if (opened) requestAnimationFrame(() => chatMessageInput.focus());
+}
+
+function activeSidebarPackKey(): string | null {
+  const activeAccepted = disposePackCreator?.activeAcceptedPack();
+  if (activeAccepted) return `pack:${activeAccepted.packId}`;
+  const snapshot = packChatWorkspaceSnapshot;
+  if (snapshot) {
+    const packId = "kind" in snapshot
+      ? snapshot.candidate?.output.identity.packId
+      : snapshot.candidate?.output.identity.packId;
+    return packId ? `pack:${packId}` : `workspace:${snapshot.workspaceId}`;
+  }
+  const intakeId = packIntakeState?.intakeId;
+  if (!intakeId) return null;
+  const row = sidebarPackRows().find((item) =>
+    item.drafts.some((draft) =>
+      draft.kind === "setup" && draft.item.intakeId === intakeId));
+  return row?.key ?? `workspace:${intakeId}`;
+}
+
+async function startNewPackFromSidebar(): Promise<void> {
+  await runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
+    }
+    packLibraryChatLoadGeneration += 1;
+    if (!await leavePackForListAction()) return false;
+    return disposePackCreator?.startNew("components") ?? false;
+  });
 }
 
 async function openProjectOverview(): Promise<void> {
@@ -1348,9 +1702,25 @@ let libraryConversationItems: PackWorkspaceListItemV1[] = [];
 let libraryConversationLoading = false;
 let libraryConversationError = "";
 let libraryConversationGeneration = 0;
+let packWorkspaceInventoryGeneration = 0;
+let packIconInventoryGeneration = 0;
+let acceptedPackInventoryGeneration = 0;
+let libraryIconItems: PackIconCollectionDraftListItemV2[] = [];
+let libraryIconLoading = false;
+let libraryIconError = "";
+let libraryAcceptedItems: Array<PackLibraryRecordV1 & {
+  usedByProjectCount?: number;
+  name?: string;
+  kind?: "components" | "icons";
+}> = [];
+let libraryAcceptedLoading = false;
+let libraryAcceptedError = "";
+const packSidebarNavigationErrors = new Map<string, string>();
 let conversationRecords: ConversationRecord[] = [];
 let conversationRecordsLoading = false;
 let conversationRecordsError = "";
+let conversationRecordErrors: ConversationListError[] = [];
+let conversationRecordsRefreshQueued = false;
 let selectedProjectConversation: ConversationRecord | null = null;
 let selectedProjectTranscript: ConversationTranscript | null = null;
 let selectedProjectTranscriptError = "";
@@ -1399,6 +1769,7 @@ let packReturnComposer: {
 } | null = null;
 let packIntakeStartPromise: Promise<PackIntakeStateV1> | null = null;
 let packLibraryChatState: PackLibraryChatStateV1 | null = null;
+let packLibraryChatLoadGeneration = 0;
 let packLibraryChatReview: PackLibraryChatReviewV1 | null = null;
 let packLibraryChatRequestActive = false;
 let packLibraryChatRequestId: string | null = null;
@@ -2160,6 +2531,13 @@ let resourcePolicyPath = "";
 let resourcePolicyError = "";
 let resourceNotice = "";
 let resourceIntakeDraft = "";
+let projectPackInspections: ProjectPackDependencyInspection[] = [];
+let projectPackChoices: Awaited<ReturnType<typeof window.demoCreator.listAcceptedPacks>> = [];
+let projectPackLoading = false;
+let projectPackBusy = false;
+let projectPackError = "";
+let projectPackGeneration = 0;
+let projectPackLoadedVersion = "";
 let resourceFocusGeneration = 0;
 document.addEventListener("focusin", () => { resourceFocusGeneration++; });
 let imageMarkupOpen = false;
@@ -2315,7 +2693,7 @@ let panelLayoutBeforeMaximize: { projects: boolean; canvas: boolean; chat: boole
 const panelFocus = new Map<string, HTMLElement>();
 let projectsPanelWidth = 260;
 let projectsPanelHeight = 112;
-let chatPanelWidth = 400;
+let chatPanelWidth = 480;
 let chatPanelHeight = 320;
 let recentProjects: RecentProject[] = [];
 let recentProjectsLoading = true;
@@ -2453,7 +2831,6 @@ function upgradeStaticControls(container: HTMLElement): void {
   const iconById: Record<string, FluentIconName> = {
     "new-project-button": "add",
     "open-project-button": "folder",
-    "open-browser-button": "globe",
     "reload-project-button": "sync",
     "window-minimize": "subtract",
     "window-maximize": "maximize",
@@ -2473,11 +2850,10 @@ function upgradeStaticControls(container: HTMLElement): void {
     "settings-local-voice-install-folder": "folder",
     "settings-local-voice-install-cancel": "dismiss",
     "chat-send": "send",
-    "collapse-projects": "panel-left-contract",
+    "toggle-sidebar": "panel-left",
     "collapse-canvas": "panel-left-contract",
     "close-canvas": "dismiss",
     "collapse-chat": "panel-right-contract",
-    "show-projects": "panel-left-expand",
     "show-canvas": "panel-left-expand",
     "show-chat": "panel-right-expand",
     "maximize-canvas": "panel-maximize",
@@ -2788,9 +3164,8 @@ function updateHeader(): void {
     updateFluentButton(newProjectButton, { disabled: workspaceBusy });
   }
   updateFluentButton(mustGet<HTMLButtonElement>("#open-project-button"), { disabled: workspaceBusy });
-  const newPackButton = mustGet<HTMLButtonElement>("#new-pack-button");
-  newPackButton.hidden = packScreen;
-  updateFluentButton(newPackButton, { disabled: workspaceBusy || packBusy });
+  const sidebarNewPack = sidebar.querySelector<HTMLButtonElement>("#new-pack-sidebar-button");
+  if (sidebarNewPack) updateFluentButton(sidebarNewPack, { disabled: workspaceBusy || packBusy });
   updateFluentButton(reloadButton, { disabled: workspaceBusy });
   updateFluentButton(checkCopilotButton, { disabled: checkingCopilot });
   for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("button.description-draft-action"))) {
@@ -2805,7 +3180,7 @@ function updateHeader(): void {
 
 function isWorkspaceBusy(): boolean {
   return saving || generating || chatBusy || welcomeRequestActive || welcomeStopping ||
-    resourceBusy || projectTransitioning || imageMarkupOpen;
+    resourceBusy || projectPackBusy || projectTransitioning || imageMarkupOpen;
 }
 
 function lockWorkspace(): void {
@@ -3213,6 +3588,13 @@ function applySnapshot(
     welcomeChatLoading = false;
     welcomeChatLoadError = "";
     projectChatDraft = "";
+    projectPackInspections = [];
+    projectPackChoices = [];
+    projectPackError = "";
+    projectPackLoadedVersion = "";
+    projectPackLoading = false;
+    projectPackBusy = false;
+    projectPackGeneration += 1;
   }
   if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
@@ -3405,6 +3787,9 @@ function boundedSize(value: number, min: number, max: number): number {
 }
 
 function syncPanelLayout(): void {
+  const isInbox = workspaceBody.classList.contains("home-inbox");
+  const canvasCollapsed = canvasPanelCollapsed && !isInbox;
+  const chatCollapsed = chatPanelCollapsed && !isInbox;
   const narrow = window.matchMedia("(max-width: 720px)").matches;
   const projectsMax = narrow ? 180 : 320;
   const chatMax = narrow
@@ -3419,18 +3804,15 @@ function syncPanelLayout(): void {
   workspace.style.setProperty("--projects-height", `${Math.min(projectsPanelHeight, projectsMax)}px`);
   workspaceBody.style.setProperty("--chat-width", `${Math.min(chatPanelWidth, chatMax)}px`);
   workspaceBody.style.setProperty("--chat-height", `${Math.min(chatPanelHeight, chatMax)}px`);
-  const openBrowserButton = mustGet<HTMLButtonElement>("#open-browser-button");
-  openBrowserButton.setAttribute("aria-pressed", String(m1dBrowserTabActive));
   workspace.classList.toggle("projects-collapsed", projectsPanelCollapsed);
-  workspaceBody.classList.toggle("canvas-collapsed", canvasPanelCollapsed);
-  workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed);
+  workspaceBody.classList.toggle("canvas-collapsed", canvasCollapsed);
+  workspaceBody.classList.toggle("chat-collapsed", chatCollapsed);
 
   sidebar.hidden = projectsPanelCollapsed;
   projectsSplitter.hidden = projectsPanelCollapsed;
-  canvasHost.hidden = canvasPanelCollapsed;
-  chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed;
-  chatPanel.hidden = chatPanelCollapsed;
-  mustGet<HTMLElement>("#projects-rail").hidden = !projectsPanelCollapsed;
+  canvasHost.hidden = canvasCollapsed;
+  chatSplitter.hidden = isInbox || canvasCollapsed || chatCollapsed;
+  chatPanel.hidden = isInbox || chatCollapsed;
   mustGet<HTMLElement>("#canvas-rail").hidden = !canvasPanelCollapsed;
   mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed;
   for (const panel of ["canvas", "chat"] as const) {
@@ -3456,15 +3838,21 @@ function syncPanelLayout(): void {
   projectsSplitter.setAttribute("aria-orientation", narrow ? "horizontal" : "vertical");
   chatSplitter.setAttribute("aria-orientation", narrow ? "horizontal" : "vertical");
 
-  mustGet<HTMLButtonElement>("#show-projects").hidden = !projectsPanelCollapsed;
+  const sidebarToggle = mustGet<HTMLButtonElement>("#toggle-sidebar");
+  const sidebarLabel = projectsPanelCollapsed ? "Expand sidebar" : "Collapse sidebar";
+  updateFluentButton(sidebarToggle, {
+    ariaLabel: sidebarLabel,
+    tooltip: sidebarLabel,
+    icon: "panel-left"
+  });
+  sidebarToggle.setAttribute("aria-expanded", String(!projectsPanelCollapsed));
+  sidebarToggle.setAttribute("aria-controls", "sidebar");
   mustGet<HTMLButtonElement>("#show-canvas").hidden = !canvasPanelCollapsed;
   mustGet<HTMLButtonElement>("#show-chat").hidden = !chatPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-canvas").hidden = canvasPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-chat").hidden = chatPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-canvas").setAttribute("aria-expanded", String(!canvasPanelCollapsed));
   mustGet<HTMLButtonElement>("#collapse-chat").setAttribute("aria-expanded", String(!chatPanelCollapsed));
-  sidebar.querySelector<HTMLButtonElement>("#collapse-projects")
-    ?.setAttribute("aria-expanded", String(!projectsPanelCollapsed));
   resizeChatComposer();
   void layoutM1dReferenceBrowser();
 }
@@ -3497,7 +3885,7 @@ function setPanelCollapsed(panel: "projects" | "canvas" | "chat", collapsed: boo
   }
   syncPanelLayout();
   const focusId = panel === "projects"
-    ? collapsed ? "show-projects" : "collapse-projects"
+    ? "toggle-sidebar"
     : panel === "canvas"
       ? collapsed ? "show-canvas" : "collapse-canvas"
       : collapsed ? "show-chat" : "collapse-chat";
@@ -3507,6 +3895,10 @@ function setPanelCollapsed(panel: "projects" | "canvas" | "chat", collapsed: boo
   } else {
     document.getElementById(focusId)?.focus();
   }
+}
+
+function toggleSidebar(): void {
+  setPanelCollapsed("projects", !projectsPanelCollapsed);
 }
 
 function restorePanelLayout(): void {
@@ -3636,6 +4028,12 @@ function configurePanelSplitter(splitter: HTMLElement, panel: "projects" | "chat
     config.set(boundedSize(next, config.min, config.max));
     syncPanelLayout();
   });
+}
+
+function isM1dBrowserVisible(): boolean {
+  const browserOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
+  const homeView = isHomeDestination() && !packScreen;
+  return browserOpen && !homeView && !canvasPanelCollapsed && m1dBrowserTabActive;
 }
 
 function renderCanvasHost(): void {
@@ -3770,7 +4168,7 @@ function renderCanvasHost(): void {
   browserHost.setAttribute("role", "tabpanel");
   browserHost.setAttribute("aria-labelledby", "canvas-tab-browser");
   const homeView = isHomeDestination() && !packScreen;
-  const browserVisible = !homeView && browserOpen && m1dBrowserTabActive;
+  const browserVisible = isM1dBrowserVisible();
   canvasTabs.hidden = !packScreen && (homeView || (!showEditionTabs && !browserOpen));
   canvasTabs.classList.toggle("has-browser-tab", browserOpen);
   canvasWorkArea.hidden = browserVisible;
@@ -3839,10 +4237,15 @@ function renderWorkspaceBreadcrumb(): void {
     const currentTitle = savedTitle ??
       (packIntakeState ? packIntakeState.scope.productName.trim() || "New Pack" : "");
     if (!currentTitle) {
-      renderBreadcrumb(breadcrumb, [{ label: "Library" }]);
+      renderBreadcrumb(breadcrumb, [{ label: "Packs" }]);
       return;
     }
-    const parts: WorkspaceBreadcrumbPart[] = [{ label: "Library", destination: leavePackForList }];
+    const parts: WorkspaceBreadcrumbPart[] = [
+      {
+        label: "Packs",
+        destination: async () => { await leavePackForList(); },
+      },
+    ];
     if (packComponentName) {
       parts.push(
         { label: currentTitle, destination: () => disposePackCreator?.openOverview() },
@@ -3882,21 +4285,24 @@ function renderWorkspaceBreadcrumb(): void {
   }
 }
 
-async function leavePackForList(): Promise<void> {
+async function leavePackForListAction(): Promise<boolean> {
   const trigger = document.activeElement as HTMLElement | null;
-  await runPackOperation(async () => {
-    const left = disposePackCreator?.openList
-      ? await disposePackCreator.openList()
-      : await closePackWorkspace();
-    if (!left) {
-      requestAnimationFrame(() => trigger?.focus());
-    } else {
-      packView = "editor";
-      packComponentName = null;
-      render();
-      requestAnimationFrame(() => packCreatorHost?.querySelector<HTMLElement>("h1")?.focus());
-    }
-  });
+  const left = disposePackCreator?.openList
+    ? await disposePackCreator.openList()
+    : await closePackWorkspace();
+  if (!left) {
+    requestAnimationFrame(() => trigger?.focus());
+    return false;
+  }
+  packView = "editor";
+  packComponentName = null;
+  render();
+  requestAnimationFrame(() => packCreatorHost?.querySelector<HTMLElement>("h1")?.focus());
+  return true;
+}
+
+async function leavePackForList(): Promise<boolean> {
+  return runPackOperation(leavePackForListAction);
 }
 
 function setPackWorkspaceNotice(content: HTMLElement | null): void {
@@ -3994,7 +4400,7 @@ function handleEditionCanvasTabKeydown(event: KeyboardEvent): void {
 
 function canvasLabel(canvas: CanvasContext): string {
   if (canvas.type === "project") {
-    return "Project details";
+    return "Project canvas";
   }
   if (canvas.type === "references") {
     return "References";
@@ -4107,8 +4513,7 @@ function renderSharedBrowserPane(): void {
   const selection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
     ? [active.selectionStart, active.selectionEnd] as const
     : null;
-  const homeView = isHomeDestination() && !packScreen;
-  const browserVisible = isOpen && !homeView && m1dBrowserTabActive;
+  const browserVisible = isM1dBrowserVisible();
   browserHost.hidden = !browserVisible;
   if (!isOpen) {
     browserHost.replaceChildren();
@@ -4134,9 +4539,6 @@ async function openSharedBrowser(): Promise<void> {
   if (packScreen && !packChatWorkspaceSnapshot && !packIntakeState) {
     if (!packLibraryChatState) packLibraryChatState = await window.demoCreator.getPackLibraryChat();
   }
-  m1dBrowserPaneOpen = true;
-  m1dBrowserTabActive = true;
-  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
   if (m1dBrowserOperationPending || m1dBrowserOpening || m1dDialogs.busy) {
     m1dBrowserNotice = "Wait for the current browser operation to finish.";
     render();
@@ -4147,11 +4549,17 @@ async function openSharedBrowser(): Promise<void> {
     render();
     return;
   }
+  const hadPaneOpen = m1dBrowserPaneOpen;
+  const hadTabActive = m1dBrowserTabActive;
+  m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
+  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
 
   m1dBrowserOperationPending = true;
   m1dBrowserNotice = "Opening the app browser…";
   let finishOpening!: () => void;
-  m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
+  const openingPromise = new Promise<void>((resolve) => { finishOpening = resolve; });
+  m1dBrowserOpening = openingPromise;
   render();
   const projectPath = activeProjectFilePath;
   const projectId = project?.id;
@@ -4159,6 +4567,7 @@ async function openSharedBrowser(): Promise<void> {
   const previousBrowserId = m1dReferenceBrowserState?.browserId;
   let expectedOwnerGeneration: number;
   let openedBrowserId: string | null = null;
+  let succeeded = false;
   const retireOpening = async (browserId: string): Promise<void> => {
     try {
       m1dBrowserCleanup.complete(browserId, await window.demoCreator.referenceBrowser.close(browserId));
@@ -4275,7 +4684,9 @@ async function openSharedBrowser(): Promise<void> {
               packChatWorkspaceSnapshot.workspaceId === livePackOwner.workspaceId)))
       : project?.id === projectId && activeProjectFilePath === projectPath &&
         version === projectVersion && current.ownerGeneration === expectedOwnerGeneration;
-    if (!ownerStillMatches || current.kind !== "ready") {
+    const noNewerOwnerState = !m1dReferenceBrowserState ||
+      m1dReferenceBrowserState.ownerGeneration <= expectedOwnerGeneration;
+    if (!ownerStillMatches || !noNewerOwnerState || current.kind !== "ready") {
       await retireOpening(opened.browserId);
       m1dBrowserNotice = "The browser owner changed while it was opening.";
       return;
@@ -4284,6 +4695,7 @@ async function openSharedBrowser(): Promise<void> {
       packOwner = livePackOwner;
     }
     m1dReferenceBrowserState = current;
+    succeeded = true;
     if (previousBrowserId !== current.browserId) {
       m1dReferenceId = null;
       m1dAddressValue = current.address ?? "";
@@ -4296,20 +4708,26 @@ async function openSharedBrowser(): Promise<void> {
     render();
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
   } catch (error) {
-    if (openedBrowserId && openedBrowserId !== previousBrowserId) {
+    if (openedBrowserId && openedBrowserId !== previousBrowserId &&
+        openedBrowserId !== m1dReferenceBrowserState?.browserId) {
       await retireOpening(openedBrowserId);
     }
     m1dBrowserNotice = rendererErrorText(error);
   } finally {
+    if (!succeeded && m1dBrowserOpening === openingPromise &&
+        m1dReferenceBrowserState?.browserId === previousBrowserId) {
+      m1dBrowserPaneOpen = hadPaneOpen;
+      m1dBrowserTabActive = hadTabActive;
+    }
     m1dBrowserOperationPending = false;
     finishOpening();
-    m1dBrowserOpening = null;
+    if (m1dBrowserOpening === openingPromise) m1dBrowserOpening = null;
     updateM1dCleanupButton();
     render();
-    if (m1dBrowserPaneOpen) {
+    if (m1dBrowserPaneOpen && m1dBrowserTabActive) {
       document.getElementById("m1d-reference-browser-address")?.focus();
-      requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
     }
+    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
   }
 }
 
@@ -4816,11 +5234,26 @@ function chatAgentLabel(
 function renderChatPanel(): void {
   const isInbox = isHomeDestination() && !welcomeSetupOpen && !packScreen;
   const isWelcome = isHomeDestination() && welcomeSetupOpen && !packScreen;
-  const isPackChat = packScreen;
+  const isAcceptedPackView = Boolean(packScreen && disposePackCreator?.activeAcceptedPack());
+  const isPackChat = packScreen && !isAcceptedPackView;
+  chatPanel.hidden = isAcceptedPackView;
+  chatPanel.inert = isAcceptedPackView;
+  workspaceBody.classList.toggle("pack-accepted-detail", isAcceptedPackView);
   chatPanel.classList.toggle("chat-panel-inbox", isInbox);
   workspaceBody.classList.toggle("home-inbox", isInbox);
   renderChatRecipient();
-  if (isInbox) return;
+  if (isInbox || isAcceptedPackView) return;
+  mustGet<HTMLElement>(".chat-header h2").textContent = isWelcome
+    ? "Welcome chat"
+    : isPackChat
+      ? (() => {
+          const name = packChatWorkspaceSnapshot?.brief.product.name?.trim() ||
+            packIntakeState?.scope.productName.trim();
+          return name ? `${name} Pack chat` : "Packs chat";
+        })()
+      : selectedProjectConversation?.kind === "agent-task"
+        ? selectedProjectConversation.label
+        : `${project?.name || "Project"} chat`;
   updateM1dReferenceBrowserPanel();
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
     Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)));
@@ -8451,6 +8884,8 @@ function renderChatHistory(): void {
     displayedProjectSessionId() && message.sessionId === displayedProjectSessionId()
   ) ?? [];
   const nodes: HTMLElement[] = [];
+  const parentTaskList = renderParentChatTaskList();
+  if (parentTaskList) nodes.push(parentTaskList);
   if (!entries.length && !chatStream?.text && !chatBusy && !generating) {
     const selection = getChatSelection();
     const target = selection.editionIds.length === 1
@@ -8482,6 +8917,24 @@ function renderChatHistory(): void {
       chatHistory.append(error);
       return;
     }
+    const task = selectedProjectConversation;
+    if (task) {
+      const header = document.createElement("header");
+      header.className = "project-task-inspection-header";
+      const heading = textElement("h3", task.label);
+      const status = textElement("span", conversationTaskStatusLabel(task),
+        `conversation-status status-${conversationTaskStatusClass(task)}`);
+      const ownership = textElement(
+        "p",
+        `Task started by ${task.ownerLabel} chat.`,
+        "project-task-inspection-owner",
+      );
+      const title = document.createElement("div");
+      title.className = "project-task-inspection-title";
+      title.append(heading, status);
+      header.append(title, ownership);
+      chatHistory.append(header);
+    }
     const messages = selectedProjectTranscript?.messages ?? [];
     if (!messages.length) {
       chatHistory.append(emptyState(
@@ -8494,11 +8947,20 @@ function renderChatHistory(): void {
     for (const message of messages) {
       const article = document.createElement("article");
       article.className = `chat-message chat-message-${message.role}`;
+      article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Task message");
+      article.title = formatChatTime(message.createdAt);
+      const meta = document.createElement("header");
+      meta.className = "chat-message-meta";
+      meta.append(
+        fluentIcon(message.role === "user" ? "edit" : "sparkle", "chat-message-avatar"),
+        textElement("strong", message.role === "user" ? "You" : "Demo agent", "chat-message-author"),
+        textElement("time", formatChatTime(message.createdAt), "chat-message-time"),
+      );
       const body = document.createElement("div");
       body.className = "chat-message-body";
       body.append(renderChatMarkdown(message.text, (url) =>
         run(() => window.demoCreator.openExternalLink(url))));
-      article.append(body);
+      article.append(meta, body);
       chatHistory.append(article);
     }
     chatHistory.scrollTop = previousScrollTop || chatHistory.scrollHeight;
@@ -8564,6 +9026,37 @@ function renderChatHistory(): void {
   restoreActivityFocus(activityFocus);
 }
 
+function renderParentChatTaskList(): HTMLElement | null {
+  if (!chatState?.parentChatId) return null;
+  const tasks = parentConversationTasks(
+    conversationRecords.filter((record) =>
+      record.ownerType === "project" && record.ownerId === project?.id),
+    chatState.parentChatId,
+    (record) => { void selectProjectConversation(record); },
+  );
+  if (!tasks.length) return null;
+  const list = document.createElement("section");
+  list.className = "parent-chat-task-list";
+  list.setAttribute("aria-label", "Tasks in this chat");
+  list.append(textElement("h3", "Tasks in this chat"));
+  const rows = document.createElement("div");
+  rows.className = "parent-chat-task-rows";
+  for (const task of tasks) {
+    const row = button(task.label, task.action, {
+      className: "button button-quiet parent-chat-task-link",
+      ariaLabel: `Open task ${task.label}, ${conversationTaskStatusLabel(task)}`,
+    });
+    row.append(textElement(
+      "span",
+      conversationTaskStatusLabel(task),
+      `conversation-status status-${conversationTaskStatusClass(task)}`,
+    ));
+    rows.append(row);
+  }
+  list.append(rows);
+  return list;
+}
+
 function renderChatHistoryEntry(
   entry: ChatHistoryEntry,
   item: HTMLElement,
@@ -8572,6 +9065,17 @@ function renderChatHistoryEntry(
   item.className = `chat-message chat-message-${entry.role}`;
   item.setAttribute("aria-label", entry.role === "user" ? "Your message" : "Assistant message");
   item.title = formatChatTime(entry.createdAt);
+  const meta = document.createElement("header");
+  meta.className = "chat-message-meta";
+  meta.append(
+    fluentIcon(entry.role === "user" ? "edit" : "sparkle", "chat-message-avatar"),
+    textElement(
+      "strong",
+      entry.role === "user" ? "You" : project?.name || "Demo agent",
+      "chat-message-author",
+    ),
+    textElement("time", formatChatTime(entry.createdAt), "chat-message-time"),
+  );
   const body = document.createElement("div");
   body.className = "chat-message-body";
   const disclosure = "\n\nSent: project description only";
@@ -8701,7 +9205,7 @@ function renderChatHistoryEntry(
         "historical-card-note"
     ));
   }
-  item.replaceChildren(body);
+  item.replaceChildren(meta, body);
 }
 
 function updateChatProposalAfterSend(
@@ -10787,8 +11291,7 @@ async function loadChatState(freshProject = false): Promise<string> {
   chatBatchAppliedChange = null;
   chatRequestDetails = null;
   chatBatchRequestDetails = null;
-  chatMetadataRestoreFailure = restored.status === "failed" ||
-    (restored.status === "missing" && !freshProject);
+  chatMetadataRestoreFailure = restored.status === "failed";
   metadataNeedsRetry = restored.needsRetry || chatMetadataRestoreFailure;
   chatSelectedEditionId = restored.state.selectedEditionId ?? project.editions[0]?.id ?? "";
   chatSessionScopeOverride = null;
@@ -13406,6 +13909,7 @@ function recentProjectTreeRow(entry: RecentProject): HTMLElement {
     }
   }, { className: "nav-item", ariaLabel: `Open ${entry.name} chat and Canvas` });
   open.setAttribute("aria-description", entry.projectFilePath);
+  open.setAttribute("data-sidebar-focus-key", `project:${entry.projectFilePath}:open`);
   updateFluentButton(open, { children: [
     fluentIconContainerElement("chevron-right", "nav-icon"),
     fluentIconContainerElement("folder", "nav-icon"),
@@ -13415,25 +13919,15 @@ function recentProjectTreeRow(entry: RecentProject): HTMLElement {
   open.addEventListener("keydown", event => {
     if (event.key === "ArrowRight") { event.preventDefault(); open.click(); }
   });
-  const menu = document.createElement("div");
-  menu.className = "project-row-menu";
-  menu.setAttribute("role", "menu");
-  menu.hidden = true;
-  const remove = button("Remove from list", () => removeRecentProject(entry.projectFilePath));
-  remove.setAttribute("role", "menuitem");
-  menu.append(remove);
-  const showMenu = (): void => { menu.hidden = !menu.hidden; if (!menu.hidden) remove.focus(); };
-  const more = button("", showMenu, { className: "button icon-button sidebar-action-button", iconName: "more", ariaLabel: `Actions for ${entry.name}` });
-  row.addEventListener("contextmenu", event => { event.preventDefault(); menu.hidden = false; remove.focus(); });
-  row.addEventListener("keydown", event => {
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-      event.preventDefault(); menu.hidden = false; remove.focus();
-    }
-    if (event.key === "Escape") { menu.hidden = true; open.focus(); }
-  });
-  menu.addEventListener("focusout", event => { if (!group.contains(event.relatedTarget as Node | null)) menu.hidden = true; });
-  row.append(open, more);
-  group.append(row, menu);
+  const menu = fluentDocumentMenu(`Actions for ${entry.name}`, [{
+    label: "Remove from list",
+    iconName: "delete",
+    onClick: () => removeRecentProject(entry.projectFilePath),
+  }]);
+  menu.classList.add("project-row-menu");
+  bindFluentDocumentMenu(row, menu);
+  row.append(open, menu);
+  group.append(row);
   if (unavailableProjects.has(projectPathIdentity(entry.projectFilePath))) {
     const unavailable = document.createElement("div");
     unavailable.className = "project-unavailable";
@@ -13442,6 +13936,22 @@ function recentProjectTreeRow(entry: RecentProject): HTMLElement {
     group.append(unavailable);
   }
   return group;
+}
+
+function stableSidebarProjectOrder(
+  previous: RecentProject[],
+  next: RecentProject[],
+): RecentProject[] {
+  if (!previous.length) return structuredClone(next);
+  const incoming = new Map(next.map((entry) => [projectPathIdentity(entry.projectFilePath), entry]));
+  const ordered = previous.flatMap((entry) => {
+    const match = incoming.get(projectPathIdentity(entry.projectFilePath));
+    if (!match) return [];
+    incoming.delete(projectPathIdentity(entry.projectFilePath));
+    return [match];
+  });
+  const added = next.filter((entry) => incoming.has(projectPathIdentity(entry.projectFilePath)));
+  return [...added, ...ordered];
 }
 
 function renderSidebar(): void {
@@ -13455,48 +13965,123 @@ function renderSidebar(): void {
     ariaLabel: "Home"
   });
   updateFluentButton(home, { children: [
-    fluentIconContainerElement("document", "nav-icon"),
+    fluentIconContainerElement("home", "nav-icon"),
     fluentTextElement("span", "Home", "nav-label")
   ] });
   if (isHomeDestination() && !packScreen) home.setAttribute("aria-current", "page");
-  const library = button("Library", () => { void openLibraryChat(); }, {
-    className: `nav-item${packScreen ? " active" : ""}`,
-    ariaLabel: "Library"
+  appNavigation.append(home);
+  const packsHeading = document.createElement("div");
+  packsHeading.className = "sidebar-header sidebar-section-header";
+  const packsActions = document.createElement("div");
+  packsActions.className = "sidebar-header-actions";
+  const addPack = button("", startNewPackFromSidebar, {
+    className: "button icon-button sidebar-action-button",
+    ariaLabel: "New Pack",
+    iconName: "add",
+    appearance: "transparent",
+    disabled: packBusy || isWorkspaceBusy(),
   });
-  updateFluentButton(library, { children: [
-    fluentIconContainerElement("restore", "nav-icon"),
-    fluentTextElement("span", "Library chat", "nav-label")
-  ] });
-  if (packScreen && !packChatWorkspaceSnapshot && !packIntakeState) {
-    library.setAttribute("aria-current", "page");
-  }
-  appNavigation.append(home, library);
-  const libraryChildren = document.createElement("div");
-  libraryChildren.className = "conversation-children";
-  libraryChildren.setAttribute("role", "group");
-  libraryChildren.setAttribute("aria-label", "Library child sessions");
-  for (const item of libraryConversationItems.filter((entry) => entry.kind !== "invalid")) {
-    const child = button(item.name || "Pack", () => { void openLibraryConversation(item); }, {
-      className: `nav-item conversation-child${
-        packScreen && (
-          ("workspaceId" in item && packChatWorkspaceSnapshot?.workspaceId === item.workspaceId) ||
-          ("intakeId" in item && packIntakeState?.intakeId === item.intakeId)
-        ) ? " active" : ""
-      }`,
-      ariaLabel: `Open ${item.name || "Pack"} chat`,
+  addPack.id = "new-pack-sidebar-button";
+  packsActions.append(addPack);
+  const packsList = document.createElement("div");
+  packsList.className = "sidebar-pack-list";
+  packsList.setAttribute("role", "group");
+  packsList.setAttribute("aria-label", "Packs");
+  const packsToggle = button("Packs", () => {}, {
+    className: "sidebar-section-toggle",
+    ariaLabel: "Packs",
+    appearance: "transparent",
+  });
+  packsToggle.id = "toggle-packs-section";
+  bindTreeGroup(packsToggle, packsList, "packs");
+  packsHeading.append(packsToggle, packsActions);
+  const packRows = sidebarPackRows();
+  for (const row of packRows) {
+    const group = document.createElement("div");
+    group.className = "nav-group sidebar-pack-row";
+    const rowControl = document.createElement("div");
+    rowControl.className = "project-nav-heading pack-nav-heading";
+    const children = document.createElement("div");
+    children.className = "pack-tree-children";
+    children.setAttribute("role", "group");
+    children.setAttribute("aria-label", `${row.name} items`);
+    const disclosure = button("", () => {}, {
+      className: "button icon-button sidebar-action-button project-tree-toggle",
+      ariaLabel: `Expand or collapse ${row.name}`,
+      iconName: "chevron-down",
+      appearance: "transparent",
     });
-    updateFluentButton(child, { children: [
-      fluentIconContainerElement("document", "nav-icon"),
-      fluentTextElement("span", item.name || "Pack", "nav-label"),
+    bindTreeGroup(disclosure, children, row.key);
+    const open = button(row.name, () => { void openSidebarPack(row); }, {
+      className: `project-nav-title-button${activeSidebarPackKey() === row.key ? " active" : ""}`,
+      ariaLabel: `Open ${row.name}`,
+    });
+    open.setAttribute("data-sidebar-focus-key", `${row.key}:open`);
+    disclosure.setAttribute("data-sidebar-focus-key", `${row.key}:disclosure`);
+    updateFluentButton(open, { children: [
+      fluentIconContainerElement("folder", "nav-icon"),
+      fluentTextElement("span", row.name, "project-nav-title"),
     ] });
-    libraryChildren.append(child);
+    if (activeSidebarPackKey() === row.key) open.setAttribute("aria-current", "page");
+    rowControl.append(disclosure, open);
+    const chatDraft = row.drafts.some((draft) =>
+      draft.kind === "component" && draft.item.kind === "draft" ||
+      draft.kind === "icon" && draft.item.status === "draft");
+    const chat = button("Chat", () => { void openSidebarPackChat(row); }, {
+      className: "nav-item conversation-child",
+      ariaLabel: `Open ${row.name} Chat`,
+      disabled: !chatDraft,
+    });
+    chat.setAttribute("data-sidebar-focus-key", `${row.key}:chat`);
+    updateFluentButton(chat, { children: [
+      fluentIconContainerElement("chat", "nav-icon"),
+      fluentTextElement("span", chatDraft ? "Chat" : "Chat unavailable", "nav-label"),
+    ] });
+    children.append(chat);
+    const navigationError = packSidebarNavigationErrors.get(row.key);
+    if (navigationError) {
+      const error = document.createElement("div");
+      error.className = "sidebar-inventory-error";
+      error.append(textElement("p", navigationError, "sidebar-empty"), button("Retry", () => {
+        void openSidebarPack(row);
+      }));
+      children.append(error);
+    }
+    group.append(rowControl, children);
+    packsList.append(group);
   }
-  if (libraryConversationError) {
-    libraryChildren.append(textElement("p", libraryConversationError, "sidebar-empty"));
-  } else if (libraryConversationLoading && libraryConversationItems.length === 0) {
-    libraryChildren.append(textElement("p", "Loading Library chats…", "sidebar-empty"));
+  const appendPackError = (message: string, retry: () => void): void => {
+    const error = document.createElement("div");
+    error.className = "sidebar-inventory-error";
+    error.append(textElement("p", message, "sidebar-empty"), button("Retry", retry));
+    packsList.append(error);
+  };
+  if (libraryConversationError) appendPackError(libraryConversationError, () => {
+    libraryConversationLoading = true;
+    libraryConversationError = "";
+    renderSidebar();
+    void refreshPackWorkspaceInventory();
+  });
+  if (libraryIconError) appendPackError(libraryIconError, () => {
+    libraryIconLoading = true;
+    libraryIconError = "";
+    renderSidebar();
+    void refreshPackIconInventory();
+  });
+  if (libraryAcceptedError) appendPackError(libraryAcceptedError, () => {
+    libraryAcceptedLoading = true;
+    libraryAcceptedError = "";
+    renderSidebar();
+    void refreshAcceptedPackInventory();
+  });
+  if ((libraryConversationLoading || libraryIconLoading || libraryAcceptedLoading) && packRows.length === 0) {
+    packsList.append(textElement("p", "Loading Packs…", "sidebar-empty"));
+  } else if (!packRows.length && !libraryConversationLoading && !libraryIconLoading &&
+      !libraryAcceptedLoading && !libraryConversationError && !libraryIconError &&
+      !libraryAcceptedError) {
+    packsList.append(textElement("p", "No Packs yet.", "sidebar-empty"));
   }
-  appNavigation.append(libraryChildren);
+  sidebar.append(appNavigation, packsHeading, packsList);
 
   const heading = document.createElement("div");
   heading.className = "sidebar-header";
@@ -13509,14 +14094,7 @@ function renderSidebar(): void {
     appearance: "transparent"
   });
   addProject.id = "new-project-button";
-  const collapseProjects = button("", () => setPanelCollapsed("projects", true), {
-    className: "button icon-button sidebar-action-button panel-collapse-button",
-    ariaLabel: "Collapse Projects panel",
-    iconName: "panel-left-contract",
-    appearance: "transparent"
-  });
-  collapseProjects.id = "collapse-projects";
-  headingActions.append(addProject, collapseProjects);
+  headingActions.append(addProject);
   const projectList = document.createElement("div");
   projectList.className = "sidebar-project-list";
   projectList.setAttribute("role", "group");
@@ -13527,7 +14105,6 @@ function renderSidebar(): void {
   sectionToggle.id = "toggle-projects-section";
   bindTreeGroup(sectionToggle, projectList, "projects");
   heading.append(sectionToggle, headingActions);
-  sidebar.append(appNavigation);
   sidebar.append(heading);
   sidebar.append(projectList);
   const entries = recentProjects.filter(entry => !isActiveProjectPath(entry.projectFilePath));
@@ -13542,7 +14119,7 @@ function renderSidebar(): void {
   const currentProject = project;
 
   const navIconNames = {
-    project: "document",
+    project: "chat",
     references: "link",
     browser: "globe",
     edition: "edit"
@@ -13608,11 +14185,13 @@ function renderSidebar(): void {
   projectToggle.id = "toggle-project-tree";
   bindTreeGroup(projectToggle, projectChildren, `${currentProject.id}:project`);
   const projectTitleActive = !homeSelected && !packScreen && view.kind === "project";
+  const projectOwnsWorkspace = !homeSelected && !packScreen;
   const projectTitle = button(projectName, openProjectOverview, {
-    className: `project-nav-title-button${projectTitleActive ? " active" : ""}`,
+    className: `project-nav-title-button${projectOwnsWorkspace ? " active" : ""}`,
     ariaLabel: `Open ${projectName} overview`
   });
   projectTitle.id = "nav-project-overview";
+  projectTitle.setAttribute("data-sidebar-focus-key", `project:${activeProjectFilePath ?? currentProject.id}:open`);
   updateFluentButton(projectTitle, {
     children: [fluentTextElement("span", projectName, "project-nav-title")]
   });
@@ -13644,7 +14223,10 @@ function renderSidebar(): void {
   const projectChatRow = navButton(`${projectName} chat`, { kind: "project" }, "project");
   projectChatRow.id = "nav-project-chat";
   projectChatRow.addEventListener("click", () => { void selectProjectParentConversation(); });
-  projectChildren.append(projectChatRow);
+  const projectChat = document.createElement("div");
+  projectChat.className = "project-chat";
+  projectChat.append(projectChatRow);
+  projectChildren.append(projectChat);
   const taskList = document.createElement("div");
   taskList.className = "conversation-children project-task-list";
   taskList.setAttribute("role", "group");
@@ -13655,21 +14237,33 @@ function renderSidebar(): void {
       className: `nav-item conversation-child${
         selectedProjectConversation?.id === task.id ? " active" : ""
       }`,
-      ariaLabel: `Open ${task.label}, ${conversationStatusLabel(task.status)}`,
+      ariaLabel: `Open ${task.label}, ${conversationTaskStatusLabel(task)}`,
     });
     updateFluentButton(row, { children: [
-      fluentIconContainerElement("document", "nav-icon"),
+      fluentIconContainerElement("chat", "nav-icon"),
       fluentTextElement("span", task.label, "nav-label"),
-      fluentTextElement("span", conversationStatusLabel(task.status), "conversation-status"),
+      fluentTextElement(
+        "span",
+        conversationTaskStatusLabel(task),
+        `conversation-status status-${conversationTaskStatusClass(task)}`,
+      ),
     ] });
     taskList.append(row);
   }
-  if (conversationRecordsError) {
-    taskList.append(textElement("p", conversationRecordsError, "sidebar-empty"));
+  const projectErrors = conversationRecordErrors.filter((error) =>
+    error.ownerType === "project" &&
+    error.projectFilePath === activeProjectFilePath);
+  if (projectErrors.length) {
+    const errors = document.createElement("div");
+    errors.className = "sidebar-conversation-errors";
+    renderConversationErrors(errors, projectErrors);
+    taskList.append(errors);
   } else if (conversationRecordsLoading && records.length === 0) {
     taskList.append(textElement("p", "Loading Project tasks…", "sidebar-empty"));
   }
-  projectChildren.append(taskList);
+  projectChat.append(taskList);
+  const references = document.createElement("div");
+  references.className = "project-references";
   const referenceRow = document.createElement("div");
   referenceRow.className = "project-nav-row project-reference-group";
   const referenceList = document.createElement("div");
@@ -13682,7 +14276,7 @@ function renderSidebar(): void {
   const referenceNav = navButton("References", { kind: "references" }, "references");
   explainTreeLabel(referenceNav, "References", "Files and links that give Copilot context. Your originals stay unchanged.");
   referenceRow.append(referenceNav, referenceToggle, addReference);
-  projectChildren.append(referenceRow);
+  references.append(referenceRow);
   for (const reference of currentProject.references) {
     const item = button(reference.title || reference.uri, () => {
       openCanvas("references");
@@ -13691,7 +14285,8 @@ function renderSidebar(): void {
       fluentTextElement("span", reference.title || reference.uri, "nav-label")] });
     referenceList.append(item);
   }
-  projectChildren.append(referenceList);
+  references.append(referenceList);
+  projectChildren.append(references);
 
   const editions = document.createElement("div");
   editions.className = "project-editions";
@@ -13701,8 +14296,13 @@ function renderSidebar(): void {
   editionList.setAttribute("aria-label", "Project editions");
   const editionRow = document.createElement("div");
   editionRow.className = "project-nav-row";
-  const editionToggle = button("Editions", () => {}, {
-    className: "sidebar-section-toggle project-editions-heading", ariaLabel: "Editions", appearance: "transparent"
+  const editionToggle = button("", () => {}, {
+    className: "sidebar-section-toggle project-editions-heading nav-item",
+    ariaLabel: "Editions",
+    appearance: "transparent",
+  });
+  updateFluentButton(editionToggle, {
+    children: [fluentTextElement("span", "Editions", "nav-label")],
   });
   editionToggle.id = "toggle-editions-tree";
   bindTreeGroup(editionToggle, editionList, `${currentProject.id}:editions`);
@@ -13725,20 +14325,14 @@ function renderSidebar(): void {
   bindProjectTreeKeyboard(primary);
   if (activeProjectFilePath && recentProjects.some(entry => isActiveProjectPath(entry.projectFilePath))) {
     const activePath = activeProjectFilePath;
-    const menu = document.createElement("div");
-    menu.className = "project-row-menu";
-    menu.hidden = true;
-    menu.setAttribute("role", "menu");
-    const remove = button("Remove from list", () => removeRecentProject(activePath));
-    menu.append(remove);
-    const show = (): void => { menu.hidden = false; remove.focus(); };
-    projectHeading.addEventListener("contextmenu", event => { event.preventDefault(); show(); });
-    projectHeading.addEventListener("keydown", event => {
-      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); show(); }
-      if (event.key === "Escape") { menu.hidden = true; projectToggle.focus(); }
-    });
-    menu.addEventListener("focusout", () => { menu.hidden = true; });
-    primary.append(menu);
+    const menu = fluentDocumentMenu(`Actions for ${projectName}`, [{
+      label: "Remove from list",
+      iconName: "delete",
+      onClick: () => removeRecentProject(activePath),
+    }]);
+    menu.classList.add("project-row-menu");
+    projectHeading.append(menu);
+    bindFluentDocumentMenu(projectHeading, menu);
   }
   const activeIndex = recentProjects.findIndex(entry => isActiveProjectPath(entry.projectFilePath));
   projectList.insertBefore(primary, activeIndex < 0 ? projectList.firstChild : projectList.children[activeIndex] ?? null);
@@ -13795,6 +14389,11 @@ async function addPackToDemo(
 
 async function openPackWorkspace(): Promise<void> {
   if (isWorkspaceBusy() || packScreen || packBusy) return;
+  await openPackWorkspaceAction();
+}
+
+async function openPackWorkspaceAction(): Promise<void> {
+  if (isWorkspaceBusy() || packScreen) return;
   if (!(await flushBeforeProjectSwitch())) return;
   await m1dBrowserOpening;
   if (m1dReferenceBrowserState) {
@@ -13814,26 +14413,38 @@ async function openPackWorkspace(): Promise<void> {
   packChatReview = null;
   packChatNotice = "";
   packScreen = true;
+  const libraryChatGeneration = ++packLibraryChatLoadGeneration;
+  chatMessageInput.value = packLandingChatDraft;
+  composerValueBeforeInput = packLandingChatDraft;
   void window.demoCreator.getPackLibraryChat().then((state) => {
+    if (
+      libraryChatGeneration !== packLibraryChatLoadGeneration ||
+      !packScreen || packChatWorkspaceSnapshot || packIntakeState ||
+      disposePackCreator?.activeAcceptedPack()
+    ) return;
     packLibraryChatState = state;
-    chatMessageInput.value = state.draft || chatMessageInput.value;
+    chatMessageInput.value = state.draft;
     composerValueBeforeInput = chatMessageInput.value;
     renderChatPanel();
   }).catch((error: unknown) => {
+    if (libraryChatGeneration !== packLibraryChatLoadGeneration || !packScreen ||
+        packChatWorkspaceSnapshot || packIntakeState ||
+        disposePackCreator?.activeAcceptedPack()) return;
     packChatNotice = rendererErrorText(error, "Pack library Chat could not load.");
     renderChatPanel();
   });
   render();
 }
 
-async function runPackOperation(action: () => Promise<void>): Promise<void> {
-  if (packBusy) return;
+async function runPackOperation(action: () => Promise<boolean | void>): Promise<boolean> {
+  if (packBusy) return false;
   packBusy = true;
   packNotice = "";
   render();
+  let succeeded = false;
   const operation = (async () => {
     try {
-      await action();
+      succeeded = await action() !== false;
     } catch (error) {
       packNotice = rendererErrorText(error, "The Pack workspace could not complete the action.");
       disposePackCreator?.showNotice(packNotice, true);
@@ -13846,9 +14457,11 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
   try { await operation; } finally {
     if (packOperation === operation) packOperation = null;
   }
+  return succeeded;
 }
 
 async function closePackWorkspace(appExit = false): Promise<boolean> {
+  packLibraryChatLoadGeneration += 1;
   let browserCloseHandled = false;
   if (packIntakeStartPromise) {
     await packIntakeStartPromise.catch(() => undefined);
@@ -14081,6 +14694,27 @@ async function openPackReference(referenceId: string): Promise<void> {
     finishOpening();
     m1dBrowserOpening = null;
     updateM1dCleanupButton();
+  }
+}
+
+async function openPackCreatorReference(referenceId: string): Promise<void> {
+  const hadPaneOpen = m1dBrowserPaneOpen;
+  const hadTabActive = m1dBrowserTabActive;
+  const existingBrowserId = m1dReferenceBrowserState?.browserId;
+  try {
+    await openPackReference(referenceId);
+  } catch (error) {
+    // Keep the Pack editor in view so its error notice is visible, unless a browser now exists or the user moved on.
+    if (m1dBrowserPaneOpen && m1dBrowserTabActive && !m1dBrowserOpening &&
+        m1dReferenceBrowserState?.browserId === existingBrowserId) {
+      m1dBrowserPaneOpen = hadPaneOpen;
+      m1dBrowserTabActive = hadTabActive;
+    }
+    packNotice = rendererErrorText(error, "The Pack source site could not open.");
+    disposePackCreator?.showNotice(packNotice, true);
+    throw error;
+  } finally {
+    render();
   }
 }
 
@@ -14419,8 +15053,9 @@ function renderPackReferencePanel(page: HTMLElement): void {
       const row = document.createElement("div");
       row.className = "reference-row";
       row.append(textElement("span", item.url), textElement("span", "Added"),
-        button("Open in browser", () =>
-          runPackOperation(() => openPackReference(item.referenceId)), { disabled: packBusy || !packOwner }));
+        button("Open in browser", () => {
+          void runPackOperation(async () => { await openPackReference(item.referenceId); });
+        }, { disabled: packBusy || !packOwner }));
       references.append(row);
     }
     page.append(references);
@@ -14445,6 +15080,18 @@ function renderContent(): void {
         onPackChatStateChange: (state) => {
           replacePackChatState(state);
           renderChatPanel();
+        },
+        onPackDestinationOpening: () => {
+          packLibraryChatLoadGeneration += 1;
+        },
+        onAcceptedPackChange: () => {
+          renderSidebarPreservingFocus();
+          renderChatPanel();
+        },
+        onPackLibraryChange: (source) => {
+          if (source === "component" || source === "all") void refreshPackWorkspaceInventory();
+          if (source === "icons" || source === "all") void refreshPackIconInventory();
+          if (source === "accepted" || source === "all") void refreshAcceptedPackInventory();
         },
         onOpenPackReferences: () => {
           openPackReferences();
@@ -14592,9 +15239,7 @@ function renderContent(): void {
           url: item.url,
         })),
         getPackBrowserId: () => m1dReferenceBrowserState?.browserId ?? null,
-        openReference: async (referenceId) => {
-          await openPackReference(referenceId);
-        },
+        openReference: openPackCreatorReference,
         addPackToDemo
       });
     }
@@ -14655,18 +15300,56 @@ function renderContent(): void {
       ...record,
       action: () => { void openConversationRecord(record); },
     }));
-    if (conversationRecordsError) {
-      page.append(textElement("p", conversationRecordsError, "notice-error"));
-    }
     const orderedItems = orderConversationInbox(items);
+    const firstRun = showHomeOnboarding(
+      conversationRecords.length,
+      Math.max(recentProjects.length, project ? 1 : 0),
+      sidebarPackRows().length,
+      conversationRecordsLoading ||
+        conversationRecordErrors.length > 0 ||
+        recentProjectsLoading ||
+        Boolean(recentProjectsError) ||
+        libraryConversationLoading ||
+        Boolean(libraryConversationError) ||
+        libraryIconLoading ||
+        Boolean(libraryIconError) ||
+        libraryAcceptedLoading ||
+        Boolean(libraryAcceptedError),
+    );
+    if (!firstRun) {
+      const actions = document.createElement("div");
+      actions.className = "home-inbox-actions";
+      actions.append(
+        button("New project", openNewProject, { className: "button button-primary" }),
+        button("Open project", openProject, { className: "button button-quiet" }),
+        button("Open Packs", openPackWorkspace, { className: "button button-quiet" }),
+      );
+      page.append(actions);
+    }
+    if (conversationRecordErrors.length) {
+      const errors = document.createElement("div");
+      errors.className = "home-inbox-errors";
+      renderConversationErrors(errors, conversationRecordErrors);
+      page.append(errors);
+    }
+    if (firstRun) page.append(homeOnboarding());
     for (const sectionName of ["Needs you", "Running"] as const) {
       const section = document.createElement("section");
       section.className = "home-inbox-section";
       section.append(textElement("h2", sectionName));
       const status = sectionName === "Needs you" ? "needs-you" : "running";
       const rows = orderedItems.filter((item) => item.status === status);
+      if (firstRun && !rows.length) continue;
       if (!rows.length) {
-        section.append(textElement("p", sectionName === "Needs you" ? "Nothing needs your decision." : "No work is running.", "page-description"));
+        const unresolvedOwners = conversationRecordErrors.some((error) =>
+          error.ownerType === "recent" || error.ownerType === "project" || error.ownerType === "library");
+        section.append(textElement(
+          "p",
+          unresolvedOwners
+            ? "This list is incomplete until the load errors above are resolved."
+            : sectionName === "Needs you" ? "Nothing needs your decision." : "No work is running.",
+          "page-description",
+        ));
       } else {
         const list = document.createElement("div");
         list.className = "home-inbox-list";
@@ -14675,26 +15358,137 @@ function renderContent(): void {
             className: "home-inbox-row",
             ariaLabel: `${item.ownerLabel}: ${item.label}`,
           });
-          row.append(
-            textElement("strong", item.ownerLabel),
-            textElement("span", item.label),
-            fluentIcon("chevron-right", "home-inbox-row-icon"),
-          );
+          updateFluentButton(row, { children: [
+            fluentTextElement("strong", item.ownerLabel, "home-inbox-row-owner"),
+            fluentTextElement("span", item.label, "home-inbox-row-label"),
+            fluentIconContainerElement("chevron-right", "home-inbox-row-icon"),
+          ] });
           list.append(row);
         }
         section.append(list);
       }
       page.append(section);
     }
-    const actions = document.createElement("div");
-    actions.className = "home-inbox-actions";
-    actions.append(
-      button("New project", openNewProject, { className: "button button-primary" }),
-      button("Open project", openProject, { className: "button button-quiet" }),
-      button("Open Library", openPackWorkspace, { className: "button button-quiet" }),
-    );
-    page.append(actions);
     host.append(page);
+  }
+
+  function homeOnboarding(): HTMLElement {
+    const section = document.createElement("section");
+    section.className = "home-onboarding";
+    section.setAttribute("aria-labelledby", "home-onboarding-title");
+
+    const visual = document.createElement("div");
+    visual.className = "home-onboarding-visual";
+    visual.setAttribute("aria-hidden", "true");
+    const preview = document.createElement("div");
+    preview.className = "home-demo-preview";
+    const previewBar = document.createElement("div");
+    previewBar.className = "home-demo-preview-bar";
+    previewBar.append(
+      document.createElement("span"),
+      document.createElement("span"),
+      document.createElement("span"),
+    );
+    const pipeline = document.createElement("div");
+    pipeline.className = "home-demo-pipeline";
+    pipeline.append(
+      homePreviewStep("folder", "Pack", "Reusable visuals", "pack"),
+      fluentIcon("arrow-right", "home-demo-pipeline-arrow"),
+      homePreviewStep("document", "Project", "Story and actions", "project"),
+      fluentIcon("arrow-right", "home-demo-pipeline-arrow"),
+      homePreviewStep("share-screen", "Demo", "A plan to present", "demo"),
+    );
+    preview.append(previewBar, pipeline);
+    visual.append(preview);
+
+    const content = document.createElement("div");
+    content.className = "home-onboarding-content";
+    const intro = document.createElement("div");
+    intro.className = "home-onboarding-intro";
+    const heading = textElement("h2", "Start with the part you need");
+    heading.id = "home-onboarding-title";
+    intro.append(
+      heading,
+      textElement(
+        "p",
+        "Use Packs for reusable product visuals. Use Projects to organize one demo's narration, references, and actions.",
+      ),
+    );
+    content.append(intro);
+
+    const paths = document.createElement("div");
+    paths.className = "home-start-paths";
+    paths.append(
+      homeStartPath(
+        "folder",
+        "Create a Pack",
+        "Collect the components or icons you want to reuse across demos.",
+        "Create Pack",
+        startNewPackFromSidebar,
+        "Open Packs",
+        openPackWorkspace,
+      ),
+      homeStartPath(
+        "document",
+        "Create a Project",
+        "Give one demo its own story, references, editions, and planned actions.",
+        "Create Project",
+        openNewProject,
+        "Open project",
+        openProject,
+        true,
+      ),
+    );
+    content.append(paths);
+    section.append(visual, content);
+    return section;
+  }
+
+  function homePreviewStep(
+    iconName: FluentIconName,
+    title: string,
+    description: string,
+    className: string,
+  ): HTMLElement {
+    const step = document.createElement("div");
+    step.className = `home-demo-step home-demo-step-${className}`;
+    step.append(
+      fluentIcon(iconName, "home-demo-step-icon"),
+      textElement("strong", title),
+      textElement("span", description),
+    );
+    return step;
+  }
+
+  function homeStartPath(
+    iconName: FluentIconName,
+    title: string,
+    description: string,
+    createLabel: string,
+    createAction: () => void | Promise<void>,
+    openLabel: string,
+    openAction: () => void | Promise<void>,
+    primary = false,
+  ): HTMLElement {
+    const path = document.createElement("div");
+    path.className = "home-start-path";
+    const copy = document.createElement("div");
+    copy.className = "home-start-path-copy";
+    copy.append(textElement("h3", title), textElement("p", description));
+    const actions = document.createElement("div");
+    actions.className = "home-start-path-actions";
+    actions.append(
+      button(createLabel, createAction, {
+        className: primary ? "button button-primary" : "button button-quiet",
+        appearance: primary ? "primary" : "secondary",
+      }),
+      button(openLabel, openAction, {
+        className: "button home-start-path-open",
+        appearance: "subtle",
+      }),
+    );
+    path.append(fluentIcon(iconName, "home-start-path-icon"), copy, actions);
+    return path;
   }
 
   async function openConversationRecord(record: ConversationRecord): Promise<void> {
@@ -14703,17 +15497,29 @@ function renderContent(): void {
       return;
     }
     if (record.ownerType === "pack") {
-      await openPackWorkspace();
-      if (!packScreen || !record.canvas.packWorkspaceId) return;
-      if (packChatWorkspaceSnapshot?.workspaceId &&
-          packChatWorkspaceSnapshot.workspaceId !== record.canvas.packWorkspaceId) {
-        await leavePackForList();
-      }
-      const snapshot = await window.demoCreator.loadPackWorkspace(record.canvas.packWorkspaceId);
-      if (!snapshot) throw new Error("The Pack session is no longer available.");
-      await updatePackWorkspace(snapshot);
-      disposePackCreator?.openWorkspace(snapshot);
-      render();
+      if (packBusy || !record.canvas.packWorkspaceId) return;
+      if (
+        packScreen &&
+        packChatWorkspaceSnapshot?.workspaceId === record.canvas.packWorkspaceId
+      ) return;
+      await runPackOperation(async () => {
+        if (!packScreen) {
+          await openPackWorkspaceAction();
+          if (!packScreen) return false;
+        }
+        if (
+          packIntakeState ||
+          (packChatWorkspaceSnapshot?.workspaceId &&
+            packChatWorkspaceSnapshot.workspaceId !== record.canvas.packWorkspaceId)
+        ) {
+          if (!await leavePackForListAction()) return false;
+        }
+        const snapshot = await window.demoCreator.loadPackWorkspace(record.canvas.packWorkspaceId!);
+        if (!snapshot) throw new Error("The Pack session is no longer available.");
+        await updatePackWorkspace(snapshot);
+        disposePackCreator?.openWorkspace(snapshot);
+        render();
+      });
       return;
     }
     if (!record.projectFilePath) return;
@@ -14742,13 +15548,27 @@ function renderProject(): void {
     return;
   }
   const page = document.createElement("div");
-  page.className = "page";
+  page.className = "page project-overview";
+  const edition = project.editions.find((item) => item.id === project?.defaultEditionId) ?? project.editions[0];
+  const cues = edition?.story.cues ?? [];
   const heading = document.createElement("div");
   heading.className = "page-heading";
-  heading.append(
-    textElement("h1", "Project details"),
-    textElement("p", "Set the project context and keep its reference library in one place.", "page-description")
-  );
+  const title = document.createElement("div");
+  title.className = "project-overview-title";
+  const projectTitle = textElement("h1", project.name || "Untitled project");
+  projectTitle.id = "project-overview-title";
+  title.append(projectTitle);
+  if (cues.length > 0 && edition) {
+    const badge = textElement(
+      "span",
+      reviewSavePendingEditionId === edition.id
+        ? "Saving review…"
+        : edition.reviewState === "reviewed" ? "Reviewed" : "Draft",
+      `state-badge ${reviewSavePendingEditionId === edition.id ? "saving" : edition.reviewState}`
+    );
+    title.append(badge);
+  }
+  heading.append(title);
   const fields = document.createElement("div");
   fields.className = "form-stack";
   const name = inputField(project.name, (value) => {
@@ -14756,6 +15576,8 @@ function renderProject(): void {
       project.name = value;
       changed();
       projectLabel.textContent = value || "Untitled project";
+      const currentTitle = document.getElementById("project-overview-title");
+      if (currentTitle) currentTitle.textContent = value || "Untitled project";
     }
   });
   name.id = "project-name";
@@ -14774,7 +15596,6 @@ function renderProject(): void {
   ));
   const summary = document.createElement("div");
   summary.className = "summary-strip";
-  const edition = project.editions.find((item) => item.id === project?.defaultEditionId) ?? project.editions[0];
   if (edition) summary.append(button(`Editions · ${project.editions.length}`, () => openCanvas("edition", edition.id),
     { className: "text-button" }));
   const next = makeSection("Start your story", "References are optional.");
@@ -14811,7 +15632,48 @@ function renderProject(): void {
     next.append(actions);
   }
   next.append(references);
-  page.append(heading, fields, summary, next);
+  page.append(heading);
+  if (edition && cues.length > 0) {
+    const storyboard = makeSection("Storyboard",
+      `${edition.name || "Untitled edition"} · ${cues.length} ${cues.length === 1 ? "cue" : "cues"}`);
+    storyboard.classList.add("project-storyboard");
+    storyboard.setAttribute("aria-label", `${edition.name || "Untitled edition"} storyboard`);
+    const list = document.createElement("ol");
+    list.className = "project-storyboard-list";
+    cues.forEach((cue, index) => {
+      const item = document.createElement("li");
+      item.className = "project-storyboard-item";
+      const cueButton = button("", () => selectCanvasItem(edition.id, cue.id), {
+        className: "project-storyboard-row",
+        ariaLabel: `Open cue ${index + 1} in ${edition.name || "the edition"}`
+      });
+      updateFluentButton(cueButton, { children: [
+        fluentTextElement("span", String(index + 1).padStart(2, "0"),
+          "project-storyboard-number"),
+        fluentTextElement("span", cue.narration.trim() || `Cue ${index + 1}`,
+          "project-storyboard-narration"),
+        fluentIconContainerElement("chevron-right", "project-storyboard-arrow")
+      ] });
+      cueButton.setAttribute("data-cue-id", cue.id);
+      item.append(cueButton);
+      list.append(item);
+    });
+    storyboard.append(list);
+    page.append(storyboard);
+    const details = document.createElement("details");
+    details.className = "project-details";
+    const detailsSummary = document.createElement("summary");
+    detailsSummary.textContent = "Project details";
+    details.append(detailsSummary, fields, summary, next);
+    page.append(details);
+  } else {
+    heading.append(textElement(
+      "p",
+      "Set the project context and keep its reference library in one place.",
+      "page-description"
+    ));
+    page.append(fields, summary, next);
+  }
   content.append(page);
 }
 
@@ -14959,11 +15821,13 @@ function renderReferences(): void {
     status.textContent = resourceNotice;
   }
   page.append(status);
+  page.append(renderProjectPackReferences());
   if (resourceEnriching) page.append(button("Cancel enrichment", () => window.demoCreator.cancelResourceEnrichment()));
   else if (resourceBatch?.references.length) {
     controls.append(button(resourceEnrichmentFailed ? "Retry reference details" : "Generate reference details",
       () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
   }
+
   if (resourceDetails) {
     const details = document.createElement("details");
     details.append(textElement("summary", "Resource request details"));
@@ -14994,17 +15858,206 @@ function renderReferences(): void {
   content.append(page);
 }
 
+
+async function refreshProjectPackReferences(): Promise<void> {
+  if (!project) return;
+  const generation = ++projectPackGeneration;
+  const projectId = project.id;
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  projectPackLoading = true;
+  projectPackError = "";
+  if (view.kind === "references") render();
+  const [inspections, choices] = await Promise.allSettled([
+    window.demoCreator.m2ProjectPacks.inspect(expectedVersion),
+    window.demoCreator.listAcceptedPacks(),
+  ]);
+  if (generation !== projectPackGeneration || !project ||
+      project.id !== projectId || activeProjectFilePath !== projectPath ||
+      version !== expectedVersion) {
+    if (generation === projectPackGeneration) {
+      projectPackLoading = false;
+      projectPackLoadedVersion = "";
+      if (view.kind === "references") render();
+    }
+    return;
+  }
+  if (inspections.status === "fulfilled") {
+    projectPackInspections = inspections.value;
+  } else {
+    projectPackError = rendererErrorText(inspections.reason, "Pack references could not be loaded.");
+  }
+  if (choices.status === "fulfilled") {
+    projectPackChoices = choices.value;
+  } else {
+    projectPackError ||= rendererErrorText(choices.reason, "Accepted Packs could not be loaded.");
+  }
+  projectPackLoading = false;
+  projectPackLoadedVersion = expectedVersion;
+  if (view.kind === "references") render();
+}
+
+function projectPackStatusLabel(
+  inspection: ProjectPackDependencyInspection,
+): string {
+  if (inspection.status === "available") return "Available";
+  if (inspection.status === "missing") return "Missing";
+  if (inspection.status === "hash-mismatch") return "Hash mismatch";
+  return "Invalid";
+}
+
+async function mutateProjectPack(
+  action: "add" | "remove",
+  dependency: ProjectPackDependency,
+): Promise<void> {
+  if (!project || projectPackBusy || isWorkspaceBusy()) return;
+  const projectId = project.id;
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  const generation = projectPackGeneration;
+  projectPackBusy = true;
+  projectPackError = "";
+  render();
+  try {
+    const result = await window.demoCreator.m2ProjectPacks[action](expectedVersion, dependency);
+    if (generation !== projectPackGeneration || !project ||
+        project.id !== projectId || activeProjectFilePath !== projectPath ||
+        version !== expectedVersion) return;
+    applySnapshot(result.snapshot);
+    await refreshProjectPackReferences();
+    setNotice(result.warnings.join(" ") ||
+      (action === "add" ? "Pack linked to Project References." : "Pack link removed."),
+      result.warnings.length > 0);
+  } catch (error) {
+    if (generation !== projectPackGeneration || !project ||
+        project.id !== projectId || activeProjectFilePath !== projectPath ||
+        version !== expectedVersion) return;
+    projectPackError = rendererErrorText(error, "The Pack link could not be changed.");
+    setNotice(projectPackError, true);
+  } finally {
+    if (project?.id === projectId && activeProjectFilePath === projectPath) {
+      projectPackBusy = false;
+      render();
+    }
+  }
+}
+
+function renderProjectPackReferences(): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "project-pack-references";
+  if (!project || !window.demoCreator.m2ProjectPacks) return section;
+  section.append(textElement("h2", "Packs"),
+    textElement("p", "Link an exact accepted Pack version to this Project. Pack contents are not added to Chat.", "section-description"));
+  if (!projectPackLoading && !projectPackError &&
+      projectPackLoadedVersion !== version) {
+    void refreshProjectPackReferences();
+  }
+  if (projectPackError) {
+    const error = fluentResourceError(projectPackError);
+    error.setAttribute("role", "alert");
+    section.append(error, button("Retry", () => { void refreshProjectPackReferences(); }, {
+      disabled: projectPackLoading || projectPackBusy,
+    }));
+  }
+  if (projectPackLoading && !projectPackInspections.length) {
+    const loading = textElement("p", "Loading Pack links…", "sidebar-empty");
+    loading.setAttribute("role", "status");
+    section.append(loading);
+  }
+  const linked = new Set(projectPackInspections.map((item) =>
+    `${item.dependency.packId}@${item.dependency.version}:${item.dependency.contentHash}`));
+  for (const inspection of projectPackInspections) {
+    const row = document.createElement("div");
+    row.className = "reference-row project-pack-reference-row";
+    row.dataset.packStatus = inspection.status;
+    const copy = document.createElement("div");
+    copy.append(
+      textElement("strong", inspection.name ?? `Pack ${inspection.dependency.packId}`),
+      textElement("span", `${inspection.kind === "icons" ? "Icon Pack" : inspection.kind === "components" ? "Component Pack" : "Pack"} · Version ${inspection.dependency.version} · ${projectPackStatusLabel(inspection)}`, "reference-description"),
+    );
+    if (inspection.reason) copy.append(textElement("p", inspection.reason, "pack-notice-warning"));
+    const actions = document.createElement("div");
+    actions.className = "section-actions";
+    if (inspection.status === "available") {
+      actions.append(button("Open", () => {
+        void openProjectPackReference(inspection.dependency);
+      }, { disabled: projectPackBusy || isWorkspaceBusy() }));
+    }
+    actions.append(button("Remove", () => {
+      void mutateProjectPack("remove", inspection.dependency);
+    }, { disabled: projectPackBusy || isWorkspaceBusy() }));
+    row.append(copy, actions);
+    section.append(row);
+  }
+  const choices = projectPackChoices.filter((record) => !linked.has(
+    `${record.packId}@${record.version}:${record.contentHash}`));
+  if (choices.length) {
+    let selected = choices[0] ? `${choices[0].packId}@${choices[0].version}:${choices[0].contentHash}` : "";
+    const picker = selectField(
+      choices.map((record) => ({
+        value: `${record.packId}@${record.version}:${record.contentHash}`,
+        label: `${record.name ?? record.packId} · ${record.kind === "icons" ? "Icon Pack" : "Component Pack"} · ${record.version}`,
+      })),
+      selected,
+      (value) => { selected = value; },
+    );
+    const add = button("Link Pack", () => {
+      const record = choices.find((item) =>
+        `${item.packId}@${item.version}:${item.contentHash}` === selected);
+      if (!record) return;
+      void mutateProjectPack("add", {
+        packId: record.packId,
+        version: record.version,
+        contentHash: record.contentHash,
+      });
+    }, {
+      appearance: "primary",
+      disabled: projectPackBusy || projectPackLoading || isWorkspaceBusy(),
+    });
+    section.append(labelFor("Accepted Pack", picker), add);
+  } else if (!projectPackLoading && !projectPackError) {
+    section.append(textElement("p", "No unlinked accepted Packs are available.", "sidebar-empty"));
+  }
+  return section;
+}
+
+async function openProjectPackReference(dependency: ProjectPackDependency): Promise<void> {
+  const record = projectPackChoices.find((item) =>
+    item.packId === dependency.packId &&
+    item.version === dependency.version &&
+    item.contentHash === dependency.contentHash);
+  if (!record) {
+    projectPackError = "The exact Pack version is unavailable. Restore that version in Library.";
+    setNotice(projectPackError, true);
+    render();
+    return;
+  }
+  await runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
+    }
+    if (!await leavePackForListAction()) return false;
+    if (!disposePackCreator || !await disposePackCreator.openAccepted(record)) return false;
+    render();
+    return true;
+  });
+}
+
 async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   if (m1dBrowserOperationPending || m1dDialogs.busy) {
     resourceNotice = "Wait for the current browser operation to finish.";
     render();
     return;
   }
+  const hadPaneOpen = m1dBrowserPaneOpen;
+  const hadTabActive = m1dBrowserTabActive;
   m1dBrowserOperationPending = true;
   m1dBrowserPaneOpen = true;
   m1dBrowserTabActive = true;
   let finishOpening!: () => void;
-  m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
+  const openingPromise = new Promise<void>((resolve) => { finishOpening = resolve; });
+  m1dBrowserOpening = openingPromise;
   m1dBrowserNotice = "Opening the app browser…";
   render();
   const projectPath = activeProjectFilePath;
@@ -15014,6 +16067,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     project?.id === projectId && activeProjectFilePath === projectPath && version === projectVersion;
   const existingBrowserId = m1dReferenceBrowserState?.browserId;
   let openingBrowserId: string | null = null;
+  let succeeded = false;
   const retireOpening = async (browserId: string): Promise<void> => {
     try {
       m1dBrowserCleanup.complete(browserId, await window.demoCreator.referenceBrowser.close(browserId));
@@ -15049,8 +16103,12 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     openingBrowserId = owned.browserId;
     m1dBrowserCleanup.remember(owned.browserId);
     updateM1dCleanupButton();
-    if (!isProjectCurrent()) {
-      await retireOpening(owned.browserId);
+    if (!isProjectCurrent() ||
+        (m1dReferenceBrowserState &&
+          m1dReferenceBrowserState.ownerGeneration > owner.ownerGeneration)) {
+      if (owned.browserId !== existingBrowserId) {
+        await retireOpening(owned.browserId);
+      }
       return;
     }
     m1dReferenceBrowserState = owned;
@@ -15064,7 +16122,8 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       m1dBrowserCleanup.remember(state.browserId);
       updateM1dCleanupButton();
       if (!isProjectCurrent()) {
-        if (m1dReferenceBrowserState?.browserId === openingBrowserId) {
+        if (m1dReferenceBrowserState?.browserId === openingBrowserId &&
+            openingBrowserId !== existingBrowserId) {
           m1dReferenceBrowserState = null;
         }
         return;
@@ -15078,8 +16137,12 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       return;
     }
     updateM1dCleanupButton();
-    if (!isProjectCurrent()) {
-      await retireOpening(state.browserId);
+    if (!isProjectCurrent() ||
+        (m1dReferenceBrowserState &&
+          m1dReferenceBrowserState.ownerGeneration > owner.ownerGeneration)) {
+      if (state.browserId !== existingBrowserId) {
+        await retireOpening(state.browserId);
+      }
       return;
     }
     m1dReferenceBrowserState = state;
@@ -15087,11 +16150,14 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     if (!isProjectCurrent() || m1dReferenceBrowserState?.kind !== "ready" ||
         m1dReferenceBrowserState.browserId !== state.browserId ||
         current.kind !== "ready" || current.ownerGeneration !== owner.ownerGeneration) {
-      if (m1dReferenceBrowserState?.browserId === state.browserId) {
+      if (m1dReferenceBrowserState?.browserId === state.browserId &&
+          state.browserId !== existingBrowserId) {
         m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
-      await retireOpening(state.browserId);
+      if (state.browserId !== existingBrowserId || !isProjectCurrent()) {
+        await retireOpening(state.browserId);
+      }
       return;
     }
     if (current.navigationGeneration >= m1dReferenceBrowserState.navigationGeneration &&
@@ -15099,6 +16165,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       m1dReferenceBrowserState = current;
     }
     m1dBrowserCleanup.activate(state.browserId);
+    succeeded = true;
     updateM1dCleanupButton();
     m1dReferenceId = referenceId;
     m1dAddressValue = m1dReferenceBrowserState.address ?? "";
@@ -15107,10 +16174,12 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     render();
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
   } catch (error) {
-    if (openingBrowserId && openingBrowserId !== existingBrowserId) await retireOpening(openingBrowserId);
-    if (openingBrowserId && m1dReferenceBrowserState?.browserId === openingBrowserId) {
-      m1dReferenceBrowserState = null;
-      clearM1dPageData();
+    if (openingBrowserId && openingBrowserId !== existingBrowserId) {
+      if (m1dReferenceBrowserState?.browserId === openingBrowserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+      }
+      await retireOpening(openingBrowserId);
     }
     if (isProjectCurrent()) {
       m1dBrowserNotice = rendererErrorText(error);
@@ -15118,12 +16187,18 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       if (m1dBrowserPaneOpen || view.kind === "references") render();
     }
   } finally {
+    if (!succeeded && m1dBrowserOpening === openingPromise &&
+        m1dReferenceBrowserState?.browserId === existingBrowserId) {
+      m1dBrowserPaneOpen = hadPaneOpen;
+      m1dBrowserTabActive = hadTabActive;
+    }
     m1dBrowserOperationPending = false;
     finishOpening();
-    m1dBrowserOpening = null;
+    if (m1dBrowserOpening === openingPromise) m1dBrowserOpening = null;
     updateM1dCleanupButton();
     if (packScreen) updateM1dReferenceBrowserPanel();
     else if (m1dBrowserPaneOpen || view.kind === "references") render();
+    else if (!succeeded) render();
   }
 }
 
@@ -15294,6 +16369,27 @@ async function stopSharingBrowserAgent(browserId: string): Promise<void> {
     m1dBrowserAgentState = await window.demoCreator.browserAgent.share(browserId, false);
     m1dBrowserNotice = "The agent stopped. You can control the browser.";
   });
+  await focusM1dBrowserAfterTakeover(browserId);
+}
+
+async function focusM1dBrowserAfterTakeover(browserId: string): Promise<void> {
+  const current = m1dReferenceBrowserState;
+  const canFocusNative = current?.kind === "ready" && current.browserId === browserId &&
+    current.active && current.visible && !current.overlayHidden &&
+    current.controlState === "manual" && current.manualInputEnabled !== false;
+  if (canFocusNative && typeof window.demoCreator?.referenceBrowser?.focus === "function") {
+    try {
+      await window.demoCreator.referenceBrowser.focus(browserId);
+      return;
+    } catch {
+      // Fall back to keeping keyboard focus inside the browser panel.
+    }
+  }
+  if (typeof document !== "undefined" &&
+      (!document.activeElement || document.activeElement === document.body)) {
+    (document.getElementById("m1d-reference-browser-address") ??
+      document.getElementById("m1d-browser-more"))?.focus();
+  }
 }
 
 function createM1dPageSnapshotPanel(): HTMLElement {
@@ -15504,11 +16600,11 @@ function updateM1dReferenceBrowserPanel(): void {
     const action = statusBarDriving && m1dBrowserAgentState.action
       ? browserAgentActionStatus(m1dBrowserAgentState.action.label).label
       : "";
-    statusLabel.textContent = statusBarDriving
-      ? action
-        ? `Agent is ${action.charAt(0).toLowerCase()}${action.slice(1)}`
-        : "Agent is using this tab"
-      : "You are browsing";
+    statusLabel.textContent = browserDriverStatusText(
+      state ?? null,
+      statusBarDriving,
+      action,
+    );
   }
   const takeover = statusBar?.querySelector<HTMLElement>("#m1d-browser-takeover");
   if (takeover) takeover.hidden = !statusBarDriving;
@@ -15570,21 +16666,23 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
     if (frame) frame.hidden = true;
     return;
   }
-  const viewportRect = viewport && viewport.getClientRects().length
+  const canShowBrowser = !browserHost.hidden && isM1dBrowserVisible();
+  const viewportRect = canShowBrowser && viewport && viewport.getClientRects().length
     ? viewport.getBoundingClientRect()
     : null;
-  const paneActive = typeof m1dBrowserTabActive === "undefined" || m1dBrowserTabActive;
-  let bounds = viewportRect && viewportRect.width > 0 && viewportRect.height > 0
-    ? {
-        x: viewportRect.x,
-        y: viewportRect.y,
-        width: viewportRect.width,
-        height: viewportRect.height,
-      }
-    : paneActive && m1dBrowserViewportBounds
-      ? m1dBrowserViewportBounds
-      : { x: 0, y: 0, width: 0, height: 0 };
-  if (viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
+  let bounds = !canShowBrowser
+    ? { x: 0, y: 0, width: 0, height: 0 }
+    : viewportRect && viewportRect.width > 0 && viewportRect.height > 0
+      ? {
+          x: viewportRect.x,
+          y: viewportRect.y,
+          width: viewportRect.width,
+          height: viewportRect.height,
+        }
+      : m1dBrowserViewportBounds
+        ? m1dBrowserViewportBounds
+        : { x: 0, y: 0, width: 0, height: 0 };
+  if (canShowBrowser && viewportRect && viewportRect.width > 0 && viewportRect.height > 0) {
     m1dBrowserViewportBounds = { ...bounds };
   }
   // The agent state omits the preset while no browser is open, and a reopened browser can
@@ -15653,6 +16751,7 @@ async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void
 }
 
 async function handoffM1dBrowser(takeOver: boolean): Promise<void> {
+  const browserId = m1dReferenceBrowserState?.browserId;
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
     if (!state || state.kind !== "ready") throw new Error("The browser is not available.");
@@ -15666,6 +16765,12 @@ async function handoffM1dBrowser(takeOver: boolean): Promise<void> {
     }
     render();
   });
+  if (takeOver && browserId) {
+    await focusM1dBrowserAfterTakeover(browserId);
+  } else if (typeof document !== "undefined" &&
+      (!document.activeElement || document.activeElement === document.body)) {
+    document.getElementById("m1d-browser-more")?.focus();
+  }
 }
 
 async function navigateM1dReferenceBrowser(value: string): Promise<void> {
@@ -18669,7 +19774,7 @@ async function withProjectTransition(action: () => Promise<void>): Promise<void>
 async function refreshRecentProjects(): Promise<RecentProjectsResult> {
   try {
     const result = await window.demoCreator.getRecentProjects();
-    recentProjects = result.entries;
+    recentProjects = stableSidebarProjectOrder(recentProjects, result.entries);
     recentProjectsError = result.error;
     recentProjectsLoading = false;
   } catch {
@@ -18689,7 +19794,7 @@ async function removeRecentProject(projectFilePath: string): Promise<void> {
     return;
   }
   const result = await window.demoCreator.removeRecentProject(projectFilePath);
-  recentProjects = result.entries;
+  recentProjects = stableSidebarProjectOrder(recentProjects, result.entries);
   recentProjectsError = result.error;
   recentProjectsLoading = false;
   if (settingsProjectFilePath &&
@@ -18946,13 +20051,9 @@ root.addEventListener("click", (event) => {
 });
 
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
-mustGet<HTMLButtonElement>("#open-browser-button").addEventListener("click", () => {
-  void openSharedBrowser();
-});
 mustGet<HTMLButtonElement>("#browser-safety-close").addEventListener("click", () => {
   browserSafetyDialog.close();
 });
-mustGet<HTMLButtonElement>("#new-pack-button").addEventListener("click", () => run(openPackWorkspace));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
 mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
 checkCopilotButton.addEventListener("click", () => run(retryCopilotCheck));
@@ -19638,8 +20739,8 @@ mustGet<HTMLButtonElement>("#maximize-canvas").addEventListener("click", () =>
   togglePanelMaximized("canvas"));
 mustGet<HTMLButtonElement>("#maximize-chat").addEventListener("click", () =>
   togglePanelMaximized("chat"));
-mustGet<HTMLButtonElement>("#show-projects").addEventListener("click", () =>
-  setPanelCollapsed("projects", false));
+mustGet<HTMLButtonElement>("#toggle-sidebar").addEventListener("click", () =>
+  toggleSidebar());
 mustGet<HTMLButtonElement>("#show-canvas").addEventListener("click", () =>
   setPanelCollapsed("canvas", false));
 mustGet<HTMLButtonElement>("#show-chat").addEventListener("click", () =>
@@ -19653,6 +20754,9 @@ window.demoCreator.onProjectAutosaveState(receiveAutosaveState);
 window.demoCreator.onSdkCanvasNavigation(receiveSdkCanvasNavigation);
 window.demoCreator.onSdkCanvasStatus(receiveSdkCanvasStatus);
 window.demoCreator.onSdkSessionEvent(receiveSdkSessionEvent);
+window.demoCreator.onConversationRecordsChanged(() => {
+  void refreshConversationRecords();
+});
 window.demoCreator.onWelcomeChatRequestStarted(receiveWelcomeChatRequestStarted);
 
 function receiveWelcomeChatRequestStarted(request: WelcomeChatRequestStarted): void {

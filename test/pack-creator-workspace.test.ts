@@ -28,7 +28,7 @@ import {
 } from "../src/shared/pack-chat-activity.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../src/shared/chat-stream.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
-import { packVersionFieldError } from "../src/shared/packs.js";
+import { packVersionFieldError, type PackLibraryRecordV1 } from "../src/shared/packs.js";
 import { packDependencySearchRequestSchemaV1 } from "../src/shared/pack-dependency.js";
 import type { PackIntakeResponseV1, PackIntakeStateV1 } from "../src/shared/pack-intake.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
@@ -78,9 +78,19 @@ function createHarness(
   packApproval?: Partial<Pick<
     PackCreatorWorkspaceOptions,
     "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
-    "builder" | "applyCaptureProfile" |
+    "builder" | "applyCaptureProfile" | "promotePackScope" |
     "withComponentState" | "observeComponentOpenState" | "captureElementBox"
   >>,
+  acceptedLibrary?: {
+    records: PackLibraryRecordV1[];
+    metadata: Array<{
+      packId: string;
+      version: string;
+      name: string;
+      kind: "components" | "icons";
+      acceptedAt: string;
+    }>;
+  },
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -148,6 +158,7 @@ function createHarness(
           owner: choice.owner,
         };
       }
+
       intakes.set(state.intakeId, structuredClone(state));
       return structuredClone(state);
     },
@@ -159,6 +170,7 @@ function createHarness(
     loadWorkspace,
     saveDraft: async () => {},
     saveBrief: async () => {},
+    delete: async () => false,
     listWorkspaces: async () => [],
     saveReference: async (workspaceId: string, referenceId: string, address: string) => {
       references.set(`${workspaceId}:${referenceId}`, address);
@@ -206,8 +218,8 @@ function createHarness(
     ...(getIconCollections ? { getIconCollections } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
     library: {
-      listRecords: async () => [],
-      listMetadata: async () => [],
+      listRecords: async () => acceptedLibrary?.records ?? [],
+      listMetadata: async () => acceptedLibrary?.metadata ?? [],
       listPackDependents: async () => [],
       loadIconCollection: async (packId: string, version: string) => {
         await dependencyLoadGates.get(`${packId}@${version}`);
@@ -297,6 +309,58 @@ function pendingChoiceOwner(
     owner: choice.owner,
   };
 }
+
+test("accepted Pack listing adds trusted manifest metadata without loading a package", async () => {
+  const record: PackLibraryRecordV1 = {
+    schemaVersion: 1,
+    status: "accepted",
+    packId: "metadata-pack",
+    version: "1.2.0",
+    contentHash: "a".repeat(64),
+    packageLocator: "pack-metadata",
+    acceptance: {
+      actor: "local-author",
+      authorId: "metadata-test",
+      acceptedAt: "2026-11-30T23:00:00.000Z",
+      contentHash: "a".repeat(64),
+    },
+    inspectedValidationHashes: [{ validationId: "manifest", sha256: "b".repeat(64) }],
+  };
+  const harness = createHarness(
+    async () => null,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      records: [record],
+      metadata: [{
+        packId: record.packId,
+        version: record.version,
+        name: "Metadata Pack",
+        kind: "icons",
+        acceptedAt: record.acceptance.acceptedAt,
+      }],
+    },
+  );
+
+  const listed = await harness.service.listAcceptedPacks();
+  assert.deepEqual(listed, [{
+    ...record,
+    name: "Metadata Pack",
+    kind: "icons",
+    usedByProjectCount: 0,
+  }]);
+});
 
 test("workspace routes candidate validation to the main service", async () => {
   const harness = createHarness(async () => null);
@@ -7586,20 +7650,38 @@ async function inventoryDownloadHarness(
     inventoryForKey: (scopeKey: string | undefined) => boolean;
     setupAgent: (harness: ReturnType<typeof createHarness>) => Promise<unknown>;
     packStage?: (harness: ReturnType<typeof createHarness>) => Promise<unknown>;
+    acquireError?: string;
+    cleanupDeleteError?: string;
+    cleanupCloseError?: string;
+    cleanupScope?: {
+      started: ReturnType<typeof deferred<void>>;
+      release: ReturnType<typeof deferred<void>>;
+    };
   },
 ) {
   const directory = await makeTestDirectory();
   const store = new PackIconCollectionStore(directory.path);
+  if (options.cleanupDeleteError) {
+    store.delete = async () => {
+      throw new Error(options.cleanupDeleteError);
+    };
+  }
   const library = new PackLibraryStore(directory.path);
   const inventory = {
     pageUrl: "https://icons.example.test/gallery",
     inventoryHash: "b".repeat(64),
     totalCount: 1,
+    observedCount: 7,
     uniqueContentCount: 1,
     expectedTotal: 1,
     countGap: 0,
     partial: false,
     unresolvedTargets: [],
+    findings: [{
+      severity: "info" as const,
+      code: "duplicate-explains-count-gap" as const,
+      message: "Six duplicate SVG files explain the observed source count.",
+    }],
     discoveredAt: "2026-11-26T10:00:00.000Z",
   };
   let harness!: ReturnType<typeof createHarness>;
@@ -7607,7 +7689,9 @@ async function inventoryDownloadHarness(
     store,
     library,
     chooseSourceFiles: async () => [],
-    acquireBrowserInventory: async () => [{
+    acquireBrowserInventory: async () => {
+      if (options.acquireError) throw new Error(options.acquireError);
+      return [{
       stableId: "icon-one",
       name: "Icon One",
       selector: "svg",
@@ -7616,10 +7700,16 @@ async function inventoryDownloadHarness(
       mime: "image/svg+xml",
       bytes: new TextEncoder().encode(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\"/></svg>"),
-    }],
+      }];
+    },
     decodeImage: () => ({ width: 32, height: 32 }),
     onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
   });
+  if (options.cleanupCloseError) {
+    iconService.close = async () => {
+      throw new Error(options.cleanupCloseError);
+    };
+  }
   const packStageCalls: unknown[] = [];
   harness = createHarness(
     async () => null,
@@ -7638,7 +7728,16 @@ async function inventoryDownloadHarness(
     undefined,
     async (_window, _hash, scopeKey) => options.inventoryForKey(scopeKey) ? structuredClone(inventory) : null,
     undefined,
-    { isOriginApprovedForPack: () => true, ensureOriginApprovedForPack: async () => {} },
+    {
+      isOriginApprovedForPack: () => true,
+      ensureOriginApprovedForPack: async () => {},
+      promotePackScope: async (_window, fromScopeKey, _toScopeKey) => {
+        if (fromScopeKey.startsWith("pack:") && options.cleanupScope) {
+          options.cleanupScope.started.resolve();
+          await options.cleanupScope.release.promise;
+        }
+      },
+    },
   );
   t.after(async () => {
     harness.destroy();
@@ -7696,11 +7795,189 @@ test("a setup turn that already discovered an inventory keeps running after set-
       return { message: "Downloading every gallery icon.", scope: { ...inventoryScope, surfaces: null }, a2uiMessages: [] };
     },
   });
-  await send;
+
+  const intake = await send;
   assert.equal(scopeResult?.status, "applied");
   assert.equal(scopeResult?.next, undefined, "set-scope must not end a setup turn that has an inventory");
   assert.equal(packStageCalls.length, 0);
-  assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+  const built = iconService.currentSnapshot(harness.window);
+  assert.ok(built, JSON.stringify({
+    intake: intake.messages.map(({ status, text }) => ({ status, text })),
+    chat: [...harness.chatStates.values()].map((state) =>
+      state.messages.map(({ status, text }) => ({ status, text }))),
+  }));
+  assert.equal(built.assets.length, 1);
+  assert.equal(built?.creationTask?.status, "paused");
+  assert.equal(built?.discoveredInventory?.totalCount, 1);
+  assert.equal("observedCount" in (built?.discoveredInventory ?? {}), false);
+  assert.equal("findings" in (built?.discoveredInventory ?? {}), false);
+  const persisted = await iconService["options"].store.load(built.workspaceId);
+  assert.equal(persisted?.snapshot.discoveredInventory?.totalCount, 1);
+  assert.equal("observedCount" in (persisted?.snapshot.discoveredInventory ?? {}), false);
+  assert.equal("findings" in (persisted?.snapshot.discoveredInventory ?? {}), false);
+});
+
+test("a failed queued intake download restores intake Chat and removes its incomplete workspace", async (t) => {
+  const { harness, iconService, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return {
+        message: "Downloading the gallery icons.",
+        scope: { ...inventoryScope, surfaces: null },
+        a2uiMessages: [],
+      };
+    },
+  });
+  const intake = await send;
+  assert.equal(intake.kind, "icons");
+  assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
+  assert.equal(
+    iconService.currentSnapshot(harness.window),
+    null,
+    harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text,
+  );
+  assert.match(
+    harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
+    /The icon source failed/u,
+  );
+  assert.doesNotMatch(
+    harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
+    /Cleanup also failed/u,
+  );
+  assert.equal((await iconService.list()).length, 0);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-intake");
+  assert.ok(harness.activityEvents.some((event) =>
+    event.requestId === intake.messages.at(-1)?.requestId && event.type === "error"));
+});
+
+test("a failed queued intake reports cleanup failure and keeps its recoverable workspace", async (t) => {
+  const { harness, iconService, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    cleanupDeleteError: "The icon workspace store is locked.",
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return {
+        message: "Downloading the gallery icons.",
+        scope: { ...inventoryScope, surfaces: null },
+        a2uiMessages: [],
+      };
+    },
+  });
+  const intake = await send;
+  const current = harness.service.currentPackIntake(harness.window);
+  assert.equal(current?.intakeId, intake.intakeId);
+  assert.match(current?.messages.at(-1)?.text ?? "", /The icon source failed/u);
+  assert.match(current?.messages.at(-1)?.text ?? "", /workspace store is locked/u);
+  assert.equal(iconService.currentSnapshot(harness.window), null);
+  assert.equal((await iconService.list()).length, 1);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-intake");
+});
+
+test("a failed icon close keeps the saved incomplete workspace", async (t) => {
+  const { harness, iconService, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    cleanupCloseError: "The icon workspace close failed.",
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return {
+        message: "Downloading the gallery icons.",
+        scope: { ...inventoryScope, surfaces: null },
+        a2uiMessages: [],
+      };
+    },
+  });
+  const intake = await send;
+  assert.match(
+    harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
+    /icon workspace close failed/u,
+  );
+  assert.equal((await iconService.list()).length, 1);
+  assert.ok(iconService.currentSnapshot(harness.window));
+  assert.equal((await iconService.list()).length, 1);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
+  assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
+});
+
+test("a failed component close occurs before deletion", async () => {
+  const stored = new Map<string, PackStoredWorkspaceV1>();
+  const harness = createHarness(
+    async (workspaceId) => stored.get(workspaceId) ?? null,
+    true,
+  );
+  const intake = harness.service.startPackIntake(harness.window, "intake-component-cleanup");
+  const sourceOwner = harness.browserOwners.getBrowserBinding(harness.window)!;
+  if (sourceOwner.kind !== "pack-intake") throw new Error("Expected intake owner.");
+  const snapshot = harness.service.create(harness.window, makeBrief());
+  stored.set(snapshot.workspaceId, {
+    snapshot,
+    draftPackage: null,
+    evidence: [],
+  });
+  let deleted = false;
+  harness.store.delete = async () => {
+    deleted = true;
+    return true;
+  };
+  harness.service.close = () => false;
+  const failures = await harness.service["rollbackCreatedIntakeWorkspace"](
+    harness.window,
+    intake,
+    sourceOwner,
+    "components",
+    snapshot.workspaceId,
+  );
+
+  assert.equal(deleted, false);
+  assert.match(failures.map((item) => item.message).join(" "), /could not be closed/u);
+  assert.equal(stored.get(snapshot.workspaceId)?.snapshot.workspaceId, snapshot.workspaceId);
+  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, snapshot.workspaceId);
+  harness.destroy();
+});
+
+test("a newer Pack owner survives a queued intake cleanup in flight", async (t) => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const { harness, iconService, send } = await inventoryDownloadHarness(t, {
+    inventoryForKey: () => true,
+    acquireError: "The icon source failed.",
+    cleanupScope: { started, release },
+    setupAgent: async (h) => {
+      await setScope(h);
+      await downloadIcons(h, "b".repeat(64));
+      return {
+        message: "Downloading the gallery icons.",
+        scope: { ...inventoryScope, surfaces: null },
+        a2uiMessages: [],
+      };
+    },
+  });
+  const original = iconService.currentSnapshot(harness.window);
+  assert.equal(original, null);
+  await started.promise;
+  const newer = harness.browserOwners.bind(
+    harness.window,
+    "workspace-newer-owner",
+    0,
+    realpathSync("."),
+  );
+  release.resolve();
+  const intake = await send;
+
+  assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intake.intakeId);
+  assert.equal(harness.browserOwners.getBinding(harness.window), newer);
+  assert.ok(iconService.currentSnapshot(harness.window));
+  assert.equal((await iconService.list()).length, 1);
+  assert.match(
+    harness.service.currentPackIntake(harness.window)?.messages.at(-1)?.text ?? "",
+    /owner changed during scope restoration/u,
+  );
 });
 
 test("pack_download_icons in the Pack stage after a scope handoff downloads instead of queueing", async (t) => {

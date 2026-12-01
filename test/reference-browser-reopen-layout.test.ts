@@ -13,9 +13,11 @@ import {
 test("the page box keeps the 20 px gutter on reopen, after load, and on resize", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const isVisible = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "isM1dBrowserVisible");
   const layout = file.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "layoutM1dReferenceBrowser");
-  assert.ok(layout);
+  assert.ok(isVisible && layout);
   let pane = { x: 266, y: 183.33334350585938, width: 608, height: 616.6666870117188 };
   const frame = { hidden: true, style: {} as Record<string, string> };
   const viewport = {
@@ -34,7 +36,12 @@ test("the page box keeps the 20 px gutter on reopen, after load, and on resize",
     } as { kind: string; browserId?: string; address?: string; overlayEpoch?: number },
     m1dBrowserAgentState: {} as { viewport?: { label: string; width: number; height: number } },
     m1dLayoutSequence: 0,
+    m1dBrowserPaneOpen: true,
     m1dBrowserTabActive: true,
+    packScreen: false,
+    canvasPanelCollapsed: false,
+    isHomeDestination: () => false,
+    browserHost: { hidden: false },
     m1dBrowserViewportBounds: null,
     browserViewportPresets,
     fitBrowserViewport,
@@ -48,7 +55,7 @@ test("the page box keeps the 20 px gutter on reopen, after load, and on resize",
       } },
     },
   };
-  const code = ts.transpileModule(layout.getText(), {
+  const code = ts.transpileModule(`${isVisible.getText()}\n${layout.getText()}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
   const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;

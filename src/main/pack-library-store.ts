@@ -8,6 +8,7 @@ import {
   packLibraryRecordSchemaV1,
   type PackLibraryRecordV1,
   type PackManifestV1,
+  packDependencyPinSchemaV1,
   type PackDependencyPinV1,
   type PackBundledDependencyIconV1,
   type PackManifest,
@@ -34,6 +35,7 @@ import type { PackIconCollectionDraftPackageV2 } from "../shared/pack-icon-colle
 import type { PackDraftPackageV1 } from "./pack-store.js";
 import { transformSafeSvgIds } from "./safe-media.js";
 import { packDependencyConsumerManifestSchemaV2, type PackDependencyConsumerManifestV2 } from "../shared/pack-dependency.js";
+import type { ProjectPackDependencyInspection } from "../shared/project-ipc.js";
 
 export interface PackLibraryFileSystem {
   mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>;
@@ -474,6 +476,107 @@ export class PackLibraryStore {
     const validated = validatePackLibraryRecord(record, inspected, this.sha256);
     await this.verifyComponentPackDependencies(inspected.manifest, stored.files);
     return { ...stored, record: validated };
+  }
+
+  async inspectProjectDependency(
+    dependencyValue: unknown,
+  ): Promise<ProjectPackDependencyInspection> {
+    const dependency = packDependencyPinSchemaV1.parse(dependencyValue);
+    const key = packageKey(dependency.packId, dependency.version, this.sha256);
+    const recordBytes = await this.readRegularFile(path.join(this.recordRoot, `${key}.json`));
+    if (!recordBytes) {
+      return {
+        dependency,
+        status: "missing",
+        name: null,
+        kind: null,
+        reason: `Pack "${dependency.packId}" version "${dependency.version}" is not in the accepted library.`,
+      };
+    }
+    let record: PackLibraryRecordV1;
+    try {
+      record = packLibraryRecordSchemaV1.parse(JSON.parse(recordBytes.toString("utf8")));
+      if (record.packId !== dependency.packId || record.version !== dependency.version ||
+          record.packageLocator !== `pack-${key.slice(0, 48)}`) {
+        throw new Error("The accepted Pack identity changed.");
+      }
+    } catch (error) {
+      return {
+        dependency,
+        status: "invalid",
+        name: null,
+        kind: null,
+        reason: error instanceof Error ? error.message : "The accepted Pack record is invalid.",
+      };
+    }
+    if (record.contentHash !== dependency.contentHash) {
+      return {
+        dependency,
+        status: "hash-mismatch",
+        name: null,
+        kind: null,
+        reason: `Pack "${dependency.packId}" version "${dependency.version}" no longer matches the linked content hash.`,
+      };
+    }
+    try {
+      const manifest = await this.readLibraryManifest(record);
+      if (manifest.identity.packId !== record.packId ||
+          manifest.identity.version !== record.version) {
+        throw new Error("The accepted Pack manifest identity changed.");
+      }
+      const stored = manifest.schemaVersion === 2
+        ? await this.loadIconCollection(dependency.packId, dependency.version)
+        : await this.load(dependency.packId, dependency.version);
+      if (!stored) throw new Error("The accepted Pack package is missing.");
+      if (stored.record.contentHash !== dependency.contentHash) {
+        return {
+          dependency,
+          status: "hash-mismatch",
+          name: null,
+          kind: null,
+          reason: `Pack "${dependency.packId}" version "${dependency.version}" no longer matches the linked content hash.`,
+        };
+      }
+      return {
+        dependency,
+        status: "available",
+        name: manifest.identity.name,
+        kind: manifest.schemaVersion === 2 ? "icons" : "components",
+        reason: null,
+      };
+    } catch (error) {
+      const missing = typeof error === "object" && error !== null &&
+        "code" in error && error.code === "ENOENT";
+      const message = error instanceof Error ? error.message : "The accepted Pack package is invalid.";
+      return {
+        dependency,
+        status: missing || /manifest is missing|package is missing/iu.test(message) ? "missing" : "invalid",
+        name: null,
+        kind: null,
+        reason: message,
+      };
+    }
+  }
+
+  async withVerifiedProjectDependency<T>(
+    dependencyValue: unknown,
+    action: (inspection: ProjectPackDependencyInspection) => Promise<T>,
+  ): Promise<T> {
+    const dependency = packDependencyPinSchemaV1.parse(dependencyValue);
+    const lockKey = `pack:${dependency.packId}`;
+    if (this.writing.has(lockKey)) {
+      throw new Error("Another accepted Pack operation is in progress for this Pack.");
+    }
+    this.writing.add(lockKey);
+    try {
+      const inspection = await this.inspectProjectDependency(dependency);
+      if (inspection.status !== "available") {
+        throw new Error(inspection.reason ?? "That exact Pack version is unavailable.");
+      }
+      return await action(inspection);
+    } finally {
+      this.writing.delete(lockKey);
+    }
   }
 
   private async verifyComponentPackDependencies(

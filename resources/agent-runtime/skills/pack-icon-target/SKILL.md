@@ -17,6 +17,12 @@ Verify every discovery or inspection result before you download or build:
 - Compare the count against what the page shows (such as a stated total or category counts) and what the author requested.
 - If the result looks wrong or tiny compared with the source, do not build a Pack from it. Explain the mismatch and take the next step (narrow `containerSelector`, switch to a download link, or report the blocker).
 
+## Choose icon variants
+
+For the same scalable SVG design offered at several sizes, choose one size that best fits the author's request and the source. Do not set a global SVG size.
+
+Compare designs, styles, and shapes before treating files as duplicates. Keep distinct filled, regular, outline, and other visual styles as separate variants. Keep different shapes as separate variants even when their names or folders are similar. Treat size-only differences as the same scalable SVG design.
+
 ## SVG icon sites
 
 Recognize an SVG site from a grid of repeated graphics or candidates with `kind: "svg"`. Discovery supports visible inline `<svg>` and `<img>` elements, including `<img src="*.svg">` and inline SVG `<use>` references. It does not collect CSS backgrounds or a bare sprite `<use>` outside an SVG. Raster `<img>` sources are supported.
@@ -34,7 +40,7 @@ Use the host's source evidence and unique Pack names. Report duplicates, categor
 Reason from what the listing shows. Do not assume a site layout.
 
 1. Read the listing with `browser_snapshot`. Find the container that holds the file and folder links, and the folders that hold the icons the author asked for. Open a folder with `browser_navigate` when you need to see what it holds.
-2. Look for variants: the same file names in parallel folders, or the same icon as several file types. Choose one variant. Prefer SVG over raster files. Prefer the form without added text or decoration unless the author asked for another. Tell the author in chat which variant you chose and why; if a folder offers only one variant, say so in chat.
+2. Look for variants: the same file names in parallel folders, or the same icon in several sizes or file types. Apply "Choose icon variants" before selecting files. Prefer SVG over raster files. Prefer the form without added text or decoration unless the author asked for another. Tell the author in chat which variants you chose and why; if a folder offers only one variant, say so in chat.
 3. Call `browser_discover_icon_inventory` once from the top folder of the requested scope with `source: "linkedFiles"`, `containerSelector`, `followFolders: true`, `fileTypes` in preference order, and `preferVariants` with the variant folder names in preference order. Use `exclude` for folders or files that are out of scope; the host does not open them.
 4. Read `linkedFiles` in the result. If `repeatedNames.count` is above zero, the listing still has the same icon in several folders. Run discovery once more with `preferVariants` or `exclude`. Check `foldersVisited` and `filesKept` against what the listing shows.
 5. The host names icons from file names and categories from folder names. It leaves variant folder names out of categories. Do not rename icons yourself.
@@ -46,7 +52,7 @@ A host counts only when the approved page itself loaded the file. A file that a 
 
 ## Download-based sources
 
-If a source offers the requested icons as a download, get the file through the approved source, inspect what it contains, and choose one variant per icon. Tell the author what you chose and why; if a folder offers only one variant, say so in chat. Use the author's scope and the listed files to make that choice.
+If a source offers the requested icons as a download, get the file through the approved source, inspect what it contains, and choose one size per scalable SVG design while preserving distinct designs, styles, and shapes. Tell the author what you chose and why; if a folder offers only one variant, say so in chat. Use the author's scope and the listed files to make that choice.
 
 Pack setup does not have the download-file tools. In Pack setup, fill the scope with Canvas tools. When `set-scope` saves a complete icon scope before any icon inventory discovery, the host ends setup and continues in the icon workspace. Do not call `pack_download_icons` and do not inspect the page again. In the icon workspace:
 

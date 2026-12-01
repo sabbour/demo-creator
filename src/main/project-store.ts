@@ -14,7 +14,15 @@ import {
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import type { DemoProject, DemoReference, ReferenceKind } from "../shared/model.js";
-import { extension, isProjectReferencePath, parseProjectYaml, referenceSchema, stringifyProjectYaml, validateProject } from "../shared/validation.js";
+import {
+  extension,
+  isProjectReferencePath,
+  parseProjectYaml,
+  projectPackDependencySchema,
+  referenceSchema,
+  stringifyProjectYaml,
+  validateProject
+} from "../shared/validation.js";
 import { assertMediaFile, readMedia } from "./safe-media.js";
 import { assertProjectReferenceFile, projectReferenceFiles, type ProjectReferenceFile } from "./project-reference-files.js";
 import type { LayoutMigrationPlan, LayoutMigrationResult } from "../shared/project-ipc.js";
@@ -45,7 +53,8 @@ interface OpenProjectState {
 }
 
 export type ProjectStoreChange =
-  | { kind: "opened" | "saved"; context: OpenProjectContext }
+  | { kind: "opened"; context: OpenProjectContext }
+  | { kind: "saved"; context: OpenProjectContext; packDependenciesChanged?: true }
   | { kind: "closed" };
 
 export class ExternalProjectEditError extends Error {
@@ -77,6 +86,9 @@ export class ProjectStore {
 
   async create(directory: string, value: unknown, layoutVersion: 1 | 2 = 1): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
     let project = validateProject(value);
+    if (project.schemaVersion === 3) {
+      throw new Error("Create a Project without Pack links, then add an exact accepted Pack version through the Project Pack API.");
+    }
     if (project.editions.length === 0 && project.defaultEditionId === undefined) {
       const editionId = randomUUID();
       project = validateProject({
@@ -177,6 +189,55 @@ export class ProjectStore {
       const result = await this.saveUnlocked(value, expectedVersion);
       this.publishChange("saved");
       return result;
+    });
+  }
+
+  async addPackDependency(
+    value: unknown,
+    expectedVersion: string
+  ): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
+    const dependency = projectPackDependencySchema.parse(value);
+    return this.serializeSave(async () => {
+      const current = this.requireCurrent();
+      if (expectedVersion !== current.snapshot.version) throw new ExternalProjectEditError();
+      const project = structuredClone(current.snapshot.project);
+      if ((project.packDependencies ?? []).some((item) => item.packId === dependency.packId)) {
+        throw new Error(`Project Pack "${dependency.packId}" is already linked. Remove it before adding another version.`);
+      }
+      const next: DemoProject = {
+        ...project,
+        schemaVersion: 3,
+        packDependencies: [...(project.packDependencies ?? []), dependency]
+      };
+      const saved = await this.saveUnlocked(next, expectedVersion, true);
+      this.publishChange("saved", true);
+      return { snapshot: structuredClone(current.snapshot), warnings: saved.warnings };
+    });
+  }
+
+  async removePackDependency(
+    value: unknown,
+    expectedVersion: string
+  ): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
+    const dependency = projectPackDependencySchema.parse(value);
+    return this.serializeSave(async () => {
+      const current = this.requireCurrent();
+      if (expectedVersion !== current.snapshot.version) throw new ExternalProjectEditError();
+      const project = structuredClone(current.snapshot.project);
+      const remaining = (project.packDependencies ?? []).filter((item) =>
+        item.packId !== dependency.packId ||
+        item.version !== dependency.version ||
+        item.contentHash !== dependency.contentHash);
+      if (remaining.length === (project.packDependencies?.length ?? 0)) {
+        throw new Error("That exact Project Pack link no longer exists. Reload the Project.");
+      }
+      const { schemaVersion: _schemaVersion, packDependencies: _packDependencies, ...base } = project;
+      const next: DemoProject = remaining.length
+        ? { ...base, schemaVersion: 3, packDependencies: remaining }
+        : { ...base, schemaVersion: 1 };
+      const saved = await this.saveUnlocked(next, expectedVersion, true);
+      this.publishChange("saved", true);
+      return { snapshot: structuredClone(current.snapshot), warnings: saved.warnings };
     });
   }
 
@@ -390,12 +451,21 @@ export class ProjectStore {
     });
   }
 
-  private async saveUnlocked(value: unknown, expectedVersion: string): Promise<SaveResult> {
+  private async saveUnlocked(
+    value: unknown,
+    expectedVersion: string,
+    allowPackDependencyChange = false
+  ): Promise<SaveResult> {
     const current = this.requireCurrent();
     if (expectedVersion !== current.snapshot.version) {
       throw new ExternalProjectEditError();
     }
     const project = validateProject(value);
+    if (!allowPackDependencyChange &&
+        JSON.stringify(project.packDependencies ?? []) !==
+          JSON.stringify(current.snapshot.project.packDependencies ?? [])) {
+      throw new Error("Use the Project Pack action to add or remove a Pack link.");
+    }
     await validateProjectFiles(project, current.directory);
     return withProjectDiskLock(current.directory, async () => {
       await recoverProjectTransaction(current.directory, () => validateLayoutFiles(current.directory), this.renameFile);
@@ -450,12 +520,23 @@ export class ProjectStore {
     return result;
   }
 
-  private publishChange(kind: "opened" | "saved" | "closed"): void {
+  private publishChange(
+    kind: "opened" | "saved" | "closed",
+    packDependenciesChanged = false
+  ): void {
     if (kind !== "saved") this.stagedReferenceFiles.clear();
     for (const listener of this.changeListeners) {
       // Observers cannot turn a verified disk commit into a reported failure.
       try {
-        listener(kind === "closed" ? { kind } : { kind, context: this.getOpenProjectContext() });
+        listener(kind === "closed"
+          ? { kind }
+          : kind === "saved"
+            ? {
+                kind,
+                context: this.getOpenProjectContext(),
+                ...(packDependenciesChanged ? { packDependenciesChanged: true as const } : {})
+              }
+            : { kind, context: this.getOpenProjectContext() });
       } catch { /* observer only */ }
     }
   }

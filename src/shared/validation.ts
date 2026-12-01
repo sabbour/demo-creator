@@ -3,6 +3,7 @@ import { z } from "zod";
 import { actionKinds, type DemoProject, type Edition, type Story } from "./model.js";
 import { a2uiChatMessagesSchema } from "./a2ui.js";
 import { imageAnnotationBindingSchema, referenceLinkMetadataSchema } from "./reference-preview.js";
+import { packDependencyPinSchemaV1 } from "./packs.js";
 
 const nonBlankString = z.string().min(1).refine((value) => value.trim().length > 0);
 const idSchema = nonBlankString;
@@ -140,7 +141,7 @@ export const editionSchema = z.object({
   description: z.string().optional()
 }).strict();
 
-const projectSchema = z.object({
+const projectBaseSchema = z.object({
   schemaVersion: z.literal(1),
   id: idSchema,
   name: nonBlankString,
@@ -149,6 +150,14 @@ const projectSchema = z.object({
   editions: z.array(editionSchema),
   defaultEditionId: idSchema.optional()
 }).strict();
+export const projectPackDependencySchema = packDependencyPinSchemaV1;
+const projectSchema = z.discriminatedUnion("schemaVersion", [
+  projectBaseSchema,
+  projectBaseSchema.extend({
+    schemaVersion: z.literal(3),
+    packDependencies: z.array(projectPackDependencySchema).min(1)
+  }).strict()
+]);
 
 const allowedYamlTags = new Set([
   "tag:yaml.org,2002:map",
@@ -213,6 +222,12 @@ export function validateProject(value: unknown): DemoProject {
   }
 
   const project = parsed.data;
+  if ("packDependencies" in project) {
+    const packIds = new Set<string>();
+    for (const dependency of project.packDependencies) {
+      addUniqueId(packIds, dependency.packId, `packDependencies.${dependency.packId}`);
+    }
+  }
   const referenceIds = new Set<string>();
   for (const reference of project.references) {
     addUniqueId(referenceIds, reference.id, `references.${reference.id}`);

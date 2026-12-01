@@ -463,6 +463,7 @@ export class PackStore {
           revision: snapshot.revision,
           name: snapshot.brief.product.name,
           brief: snapshot.brief,
+          packId: candidate?.output.identity.packId ?? null,
           candidate: candidate ? {
             candidateId: candidate.candidateId,
             revision: candidate.revision,

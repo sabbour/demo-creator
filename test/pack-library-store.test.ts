@@ -578,6 +578,99 @@ test("resolves exact icon dependency pins and bundles the full inventory", async
   (library as unknown as { load: typeof library.load }).load = originalComponentLoader;
 });
 
+test("Project Pack inspection loads and verifies the exact accepted icon version", async (t) => {
+  const root = path.join(process.cwd(), `.project-pack-inspect-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const iconManifest = createPackIconCollectionManifestV2("project-icons", "1.0.0");
+  const iconPackage = {
+    manifest: iconManifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(iconManifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence"))
+      }
+    ]
+  };
+  const contentHash = (await import("../src/shared/pack-validation.js"))
+    .computePackContentHashV2IconCollection(
+      new TextEncoder().encode(iconPackage.manifestYaml),
+      iconManifest.files,
+      sha256
+    );
+  const record = await library.acceptIconCollection(
+    iconPackage,
+    contentHash,
+    "local-author",
+    "2026-12-01T00:00:00.000Z"
+  );
+  assert.deepEqual(await library.inspectProjectDependency({
+    packId: record.packId,
+    version: record.version,
+    contentHash: record.contentHash
+  }), {
+    dependency: {
+      packId: record.packId,
+      version: record.version,
+      contentHash: record.contentHash
+    },
+    status: "available",
+    name: iconManifest.identity.name,
+    kind: "icons",
+    reason: null
+  });
+  assert.equal((await library.inspectProjectDependency({
+    packId: record.packId,
+    version: record.version,
+    contentHash: "f".repeat(64)
+  })).status, "hash-mismatch");
+  assert.equal((await library.inspectProjectDependency({
+    packId: record.packId,
+    version: "9.0.0",
+    contentHash: record.contentHash
+  })).status, "missing");
+
+  const packageDirectory = path.join(
+    root,
+    "pack-library",
+    "packages",
+    sha256(new TextEncoder().encode(JSON.stringify([record.packId, record.version])))
+  );
+  await fs.writeFile(path.join(packageDirectory, "manifest.yaml"), "schemaVersion: 99\n");
+  const invalid = await library.inspectProjectDependency({
+    packId: record.packId,
+    version: record.version,
+    contentHash: record.contentHash
+  });
+  assert.equal(invalid.status, "invalid");
+  assert.match(invalid.reason ?? "", /Unsupported Pack format version/u);
+});
+
+test("Project Pack inspection verifies the accepted Component Pack path", async (t) => {
+  const root = path.join(process.cwd(), `.project-component-inspect-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { executableDraft } = await makeExecutableFixture();
+  const library = new PackLibraryStore(root);
+  const record = await library.accept(
+    executableDraft,
+    packageHash(executableDraft),
+    "local-author",
+    "2026-12-01T00:00:00.000Z"
+  );
+  const inspected = await library.inspectProjectDependency({
+    packId: record.packId,
+    version: record.version,
+    contentHash: record.contentHash
+  });
+  assert.equal(inspected.status, "available");
+  assert.equal(inspected.kind, "components");
+  assert.equal(inspected.name, executableDraft.manifest.identity.name);
+});
+
 test("saves incomplete fidelity results without installing them", async (t) => {
   const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
   const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);

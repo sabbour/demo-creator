@@ -16,9 +16,9 @@ import {
   validateConversationRecord,
   type ConversationRecord,
   type ConversationRoute,
-  type ConversationRouteRequest,
+  type ProjectConversationRouteRequest,
   type ConversationTranscript,
-  type ConversationTranscriptRequest,
+  type ProjectConversationTranscriptRequest,
 } from "../shared/conversation.js";
 
 export interface ChatMetadataLoad {
@@ -574,7 +574,7 @@ export class ChatMetadataStore {
 
   async transcript(
     context: OpenProjectContext,
-    request: ConversationTranscriptRequest,
+    request: ProjectConversationTranscriptRequest,
   ): Promise<ConversationTranscript> {
     this.assertConversationOwner(context, request);
     if (request.expectedProjectVersion !== context.version) {
@@ -590,7 +590,7 @@ export class ChatMetadataStore {
 
   async setConversationRoute(
     context: OpenProjectContext,
-    request: ConversationRouteRequest,
+    request: ProjectConversationRouteRequest,
   ): Promise<ConversationRoute> {
     this.assertConversationOwner(context, request);
     if (request.expectedProjectVersion !== context.version) {
@@ -704,7 +704,7 @@ export class ChatMetadataStore {
 
   private assertConversationOwner(
     context: OpenProjectContext,
-    request: Pick<ConversationTranscriptRequest, "owner">,
+    request: Pick<ProjectConversationTranscriptRequest, "owner">,
   ): void {
     if (request.owner.ownerType !== "project" ||
         request.owner.ownerId !== context.project.id ||
@@ -782,16 +782,20 @@ export function projectConversationRecords(
         sessionId: session.id,
         agentTaskId: session.agentTaskId,
         agentRevision: session.agentRevision,
+        taskState: session.agentStatus,
         recipientId: state.recipientId === session.id ? session.id : state.parentChatId,
-        status: session.agentStatus === "running"
-          ? "running"
-          : session.agentStatus === "idle" || session.agentStatus === "failed" ||
-            session.agentStatus === "interrupted"
-            ? "needs-you"
-            : taskPending ? "running" : taskNeedsYou ? "needs-you" : "idle",
-        label: `${session.label ?? (
+        status: session.agentStatus === "completed"
+          ? "completed"
+          : session.agentStatus === "interrupted" || session.agentStatus === "cancelled"
+            ? "interrupted"
+            : session.agentStatus === "running"
+              ? "running"
+              : session.agentStatus === "idle" || session.agentStatus === "failed"
+                ? "needs-you"
+                : taskPending ? "running" : taskNeedsYou ? "needs-you" : "idle",
+        label: session.label ?? (
           taskNeedsYou ? "Task needs attention" : taskPending ? "Task is running" : "Project task"
-        )}${session.agentStatus === "interrupted" ? " - Interrupted" : ""}`,
+        ),
         updatedAt: session.updatedAt ??
           (taskPending ?? taskNeedsYou ?? taskMessages.at(-1))?.createdAt ?? updatedAt,
         projectFilePath: context.filePath,

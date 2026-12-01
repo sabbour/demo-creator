@@ -352,6 +352,7 @@ export class PackIconCollectionStore {
           workspaceId: snapshot.workspaceId,
           name: snapshot.brief.product.name,
           revision: snapshot.revision,
+          packId: snapshot.candidate?.output.identity.packId ?? null,
           candidateName: snapshot.candidate?.output.identity.name ?? null,
           status: "draft",
         });
@@ -360,6 +361,7 @@ export class PackIconCollectionStore {
           workspaceId: entry.name,
           name: "Unreadable icon Pack",
           revision: 0,
+          packId: null,
           candidateName: null,
           status: "invalid",
           diagnostic: (error instanceof Error ? error.message : "The icon Pack is invalid.").slice(0, 4096),

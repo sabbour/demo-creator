@@ -56,6 +56,10 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
   context.rendererErrorText ??= rendererErrorText;
   context.isHomeDestination ??= () => !context.project || context.homeSelected === true;
+  context.displayedProjectSessionId ??= () => context.currentChatSessionId ?? "";
+  context.getActiveChatStream ??= () => context.chatStream ?? null;
+  context.renderParentChatTaskList ??= () => null;
+  context.fluentIcon ??= () => rendererMockNode("icon");
   context.actionFormDraft ??= null;
   context.reviewSavePendingEditionId ??= null;
   context.editionReviewExpanded ??= new Set();
@@ -1339,6 +1343,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   loadFunction(source, "renderChatHistoryEntry", context);
   loadFunction(source, "bindChatStreamNode", context);
   loadFunction(source, "attachCompletedChatActivity", context);
+  Object.assign(context, { selectedProjectConversation: null });
   const render = loadFunction(source, "renderChatHistory", context);
 
   render();
@@ -1545,6 +1550,7 @@ test("CHAT-61 discarded proposal controls cannot apply or discard a later propos
     version: "version-1", activeProjectFilePath: "project.yaml",
     projectConflict: false, chatBusy: false, isDirty: () => false, isWorkspaceBusy: () => false,
     formatChatTime: () => "", renderChatMarkdown: () => node("markdown"),
+    fluentIcon: () => node("icon"),
     textElement: (_tag: string, text: string) => Object.assign(node("text"), { text }),
     button: (text: string, action: () => void, options?: { disabled?: boolean }) => {
       const control = Object.assign(node("button"), { text, action, disabled: options?.disabled ?? false });
@@ -1570,7 +1576,8 @@ test("CHAT-61 discarded proposal controls cannot apply or discard a later propos
     action: () => { operations.push(activateA2UI(surface, "openCurrentEditor") as Promise<void>); }
   });
   renderEntry(entry, article, a);
-  const originalBody = article.children[0];
+  const originalBody = article.children.find((child) => child.className === "chat-message-body");
+  assert.ok(originalBody);
   const applyA = buttons.find((control) => control.text === "Apply changes")!;
   const discardA = buttons.find((control) => control.text === "Discard proposal")!;
   const a2uiA = article.querySelectorAll().at(-1)!;
@@ -1578,7 +1585,7 @@ test("CHAT-61 discarded proposal controls cannot apply or discard a later propos
   discardA.action?.();
   await Promise.all(operations.splice(0));
   assert.equal(entry.outcome, "discarded");
-  assert.equal(article.children[0], originalBody);
+  assert.equal(article.children.find((child) => child.className === "chat-message-body"), originalBody);
   assert.equal(applyA.focused, true);
   assert.equal(applyA.disabled, true);
   assert.equal(discardA.disabled, true);
@@ -1673,6 +1680,7 @@ test("CHAT-59 description drafts use the target session and render the current p
     } }
   };
   loadFunction(source, "renderChatHistoryEntry", context);
+  Object.assign(context, { selectedProjectConversation: null });
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   context.renderChatHistory = renderHistory;
   loadFunction(source, "appendChatMessage", context);
@@ -1797,6 +1805,7 @@ test("a saved project version refreshes single proposal controls and batch propo
     window: { demoCreator: { openExternalLink: () => {} } }
   };
   loadFunction(source, "renderChatHistoryEntry", context);
+  Object.assign(context, { selectedProjectConversation: null });
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   renderHistory();
   assert.equal(buttons.some((item) => item.text === "Refresh comparison"), false);
@@ -2104,6 +2113,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   loadFunction(source, "closeCanvasInstance", context);
   loadFunction(source, "closeActiveCanvas", context);
   loadFunction(source, "renderChatHistoryEntry", context);
+  Object.assign(context, { selectedProjectConversation: null });
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   const renderDiffEntry = loadFunction(source, "renderDiffEntry", context);
   renderHistory();
@@ -3030,6 +3040,90 @@ test("workspace route labels the agent without adding a picker", async () => {
   assert.equal(source.includes('id="chat-agent-label"'), true);
   assert.equal(source.includes('id="chat-agent-label" class="chat-agent-label" aria-label='), false);
   assert.equal(source.includes("<select id=\"chat-agent"), false);
+});
+
+test("late Packs parent chat loads cannot overwrite a different destination", async () => {
+  const source = await readSource("index.ts");
+  let resolve!: (state: { draft: string }) => void;
+  const response = new Promise<{ draft: string }>((done) => { resolve = done; });
+  const chatMessageInput = {
+    value: "Project draft",
+    selectionStart: 13,
+    selectionEnd: 13,
+  };
+  const context: TestContext = {
+    isWorkspaceBusy: () => false,
+    packScreen: false,
+    packBusy: false,
+    flushBeforeProjectSwitch: async () => true,
+    m1dBrowserOpening: null,
+    m1dReferenceBrowserState: null,
+    canvasPanelCollapsed: false,
+    chatMessageInput,
+    chatMentions: [],
+    structuredClone,
+    packChatWorkspaceSnapshot: null,
+    packChatState: null,
+    packChatReview: null,
+    packChatNotice: "",
+    packIntakeState: null,
+    packLibraryChatState: null,
+    packLibraryChatLoadGeneration: 0,
+    packLandingChatDraft: "Packs draft",
+    composerValueBeforeInput: "Project draft",
+    disposePackCreator: null,
+    render() {},
+    renderChatPanel() { throw new Error("late render"); },
+    window: {
+      demoCreator: {
+        getPackLibraryChat: async () => response,
+      },
+    },
+  };
+  const open = loadFunction(source, "openPackWorkspaceAction", context);
+  await open();
+  assert.equal(chatMessageInput.value, "Packs draft");
+  context.packChatWorkspaceSnapshot = { workspaceId: "other-pack" };
+  chatMessageInput.value = "Other Pack draft";
+  resolve({ draft: "Late parent draft" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(chatMessageInput.value, "Other Pack draft");
+  assert.equal(context.packLibraryChatState, null);
+});
+
+test("chat heading identifies Welcome, Packs, named Pack chats, projects, and tasks", async () => {
+  const source = await readSource("index.ts");
+  assert.match(findFunction(source, "renderChatRecipient").getText(), /Packs chat/u);
+  assert.match(findFunction(source, "renderChatRecipient").getText(), /Pack chat/u);
+  const stopped = new Error("Heading rendered");
+  const cases = [
+    { homeSelected: true, welcomeSetupOpen: true, expected: "Welcome chat" },
+    { packScreen: true, expected: "Packs chat" },
+    { packScreen: true, packIntakeState: { scope: { productName: "   " } }, expected: "Packs chat" },
+    { packScreen: true, packIntakeState: { scope: { productName: "  Azure  " } }, expected: "Azure Pack chat" },
+    { packScreen: true, packChatWorkspaceSnapshot: { brief: { product: { name: "Azure" } } }, expected: "Azure Pack chat" },
+    { packScreen: true, packChatWorkspaceSnapshot: { brief: { product: { name: "" } } }, expected: "Packs chat" },
+    { expected: "Launch chat" },
+    { selectedProjectConversation: { kind: "agent-task", label: "Draft story" }, expected: "Draft story" },
+  ];
+  for (const { expected, ...state } of cases) {
+    const heading = { textContent: "" };
+    const context: TestContext = {
+      project: { name: "Launch" }, homeSelected: false, welcomeSetupOpen: false, packScreen: false,
+      selectedProjectConversation: null, packChatWorkspaceSnapshot: null, packIntakeState: null,
+      disposePackCreator: null,
+      chatPanel: { hidden: false, inert: false, classList: { toggle() {} } },
+      workspaceBody: { classList: { toggle() {} } },
+      renderChatRecipient() {},
+      mustGet: () => heading,
+      updateM1dReferenceBrowserPanel() { throw stopped; },
+      ...state,
+    };
+    const renderPanel = loadFunction(source, "renderChatPanel", context);
+    assert.throws(() => renderPanel(), (error) => error === stopped);
+    assert.equal(heading.textContent, expected);
+  }
 });
 
 test("completed Demo project activity stays attached to its own reply across a second turn and rerender", async () => {

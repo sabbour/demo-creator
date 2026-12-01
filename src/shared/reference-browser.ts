@@ -243,6 +243,7 @@ export interface ReferenceBrowserStateV3 {
   pageMode: ReferenceBrowserPageModeV3;
   active: boolean;
   visible: boolean;
+  manualInputEnabled?: boolean;
   supplyState: "unreviewed" | "reviewing" | "reviewed" | "submitting" | "sent" | "cancelled" | "stale" | "failed";
   maySend: boolean;
   controlState: ReferenceBrowserControlStateV3;

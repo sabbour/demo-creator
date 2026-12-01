@@ -14,8 +14,7 @@ const entrySchema = z.object({
   oldHash: hashSchema.nullable(),
   newHash: hashSchema.nullable()
 }).strict().refine((entry) => entry.oldHash !== null || entry.newHash !== null);
-const journalSchema = z.object({
-  schemaVersion: z.literal(1),
+const journalFields = {
   transactionId: z.string().uuid(),
   projectId: z.string().min(1),
   oldManifestHash: hashSchema.nullable(),
@@ -23,7 +22,11 @@ const journalSchema = z.object({
   entries: z.array(entrySchema).min(1),
   createdDirectories: z.array(z.string().refine((value) => value === "editions" ||
     (/^editions\/[^/]+$/.test(value) && folderIdSchema.safeParse(value.split("/")[1]).success)))
-}).strict();
+};
+const journalSchema = z.discriminatedUnion("schemaVersion", [
+  z.object({ schemaVersion: z.literal(1), ...journalFields }).strict(),
+  z.object({ schemaVersion: z.literal(2), ...journalFields }).strict()
+]);
 type Journal = z.infer<typeof journalSchema>;
 type Entry = Journal["entries"][number];
 const reservedName = ".demo-creator";
@@ -74,7 +77,10 @@ export async function stageProjectTransaction(
   newFiles: Map<string, Buffer>,
   writeStagedFile: typeof writeSynced = writeSynced
 ): Promise<string> {
-  decodeProjectFiles(newFiles);
+  const nextProject = decodeProjectFiles(newFiles);
+  const previousProject = oldFiles.size > 0 ? decodeProjectFiles(oldFiles) : null;
+  const requiresLinkJournal = nextProject.project.schemaVersion === 3 ||
+    previousProject?.project.schemaVersion === 3;
   const parent = path.join(directory, reservedName);
   await ensureDirectory(parent);
   const staging = path.join(parent, transactionName);
@@ -85,7 +91,7 @@ export async function stageProjectTransaction(
       newHash: newFiles.has(relativePath) ? bytesHash(newFiles.get(relativePath)!) : null
     }));
   const journal = journalSchema.parse({
-    schemaVersion: 1,
+    schemaVersion: requiresLinkJournal ? 2 : 1,
     transactionId: randomUUID(),
     projectId,
     oldManifestHash: oldFiles.has("demo.yaml") ? bytesHash(oldFiles.get("demo.yaml")!) : null,
@@ -230,8 +236,14 @@ async function verifyStagedFiles(staging: string, journal: Journal, published = 
   }
   const next = decodeProjectFiles(newFiles);
   if (next.project.id !== journal.projectId) throw new Error("Recovery blocked: staged project ID mismatch.");
-  if (oldFiles.size > 0 && decodeProjectFiles(oldFiles).project.id !== journal.projectId) {
+  const previous = oldFiles.size > 0 ? decodeProjectFiles(oldFiles) : null;
+  if (previous && previous.project.id !== journal.projectId) {
     throw new Error("Recovery blocked: backup project ID mismatch.");
+  }
+  const expectedJournalVersion = next.project.schemaVersion === 3 ||
+    previous?.project.schemaVersion === 3 ? 2 : 1;
+  if (journal.schemaVersion !== expectedJournalVersion) {
+    throw new Error("Recovery blocked: the transaction journal version is incompatible with the project.");
   }
 }
 

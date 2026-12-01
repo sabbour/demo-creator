@@ -7,6 +7,7 @@ import {
   DismissRegular,
   WarningRegular,
   QuestionRegular,
+  ShieldRegular,
 } from "@fluentui/react-icons";
 import {
   summarizePackChatActivity,
@@ -129,7 +130,12 @@ export function PackChatActivity({ state }: { state: PackChatActivityState }): R
                       { className: "pack-chat-activity-tool-heading" },
                       h("span", { className: "pack-chat-activity-tool-label" }, tool.label),
                       tool.executionContext === "sandbox"
-                        ? h("span", { className: "pack-chat-activity-tool-context" }, "Sandbox")
+                        ? h(
+                            "span",
+                            { className: "pack-chat-activity-tool-context" },
+                            h(ShieldRegular, { className: "pack-chat-activity-sandbox-icon", "aria-hidden": true }),
+                            "Sandbox",
+                          )
                         : null,
                     ),
                     tool.status === "unknown"

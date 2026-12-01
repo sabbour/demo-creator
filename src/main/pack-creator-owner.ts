@@ -129,6 +129,24 @@ export class PackCreatorBrowserOwnerRegistry {
     });
   }
 
+  restoreIntake(
+    window: ReferenceBrowserWindow,
+    source: PackIntakeBrowserOwnerBinding,
+    revision: number,
+  ): PackIntakeBrowserOwnerBinding {
+    this.assertIdentity(window, source.intakeId, revision, "intake");
+    if (this.getBrowserBinding(window)) throw new Error("The Pack workspace owner changed.");
+    return this.publishBinding(window, {
+      kind: "pack-intake",
+      intakeId: source.intakeId,
+      packScopeKey: `intake:${source.intakeId}`,
+      revision,
+    }, {
+      ownerRequestId: source.ownerRequestId,
+      ownerGeneration: source.ownerGeneration,
+    });
+  }
+
   bindLibrary(window: ReferenceBrowserWindow): PackLibraryBrowserOwnerBinding {
     const previous = this.owners.get(window);
     if (previous?.kind === "pack-library") return previous;

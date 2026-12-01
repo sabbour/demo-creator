@@ -13,6 +13,18 @@ export function orderConversationInbox(
   });
 }
 
+export function showHomeOnboarding(
+  conversationCount: number,
+  recentProjectCount: number,
+  packCount: number,
+  inventoriesUnavailable = false,
+): boolean {
+  return !inventoriesUnavailable &&
+    conversationCount === 0 &&
+    recentProjectCount === 0 &&
+    packCount === 0;
+}
+
 export function selectedConversationRecipient(
   record: ConversationRecord,
   replyToTask: boolean,
@@ -23,12 +35,54 @@ export function selectedConversationRecipient(
   return record.parentChatId;
 }
 
+export function parentConversationTasks(
+  records: readonly ConversationRecord[],
+  parentChatId: string,
+  inspect: (record: ConversationRecord) => void,
+): ConversationInboxItem[] {
+  return records
+    .filter((record) =>
+      record.kind === "agent-task" && record.parentChatId === parentChatId)
+    .map((record) => ({
+      ...record,
+      action: () => inspect(record),
+    }));
+}
+
 export function conversationStatusLabel(status: ConversationRecord["status"]): string {
   return status === "needs-you"
     ? "Needs you"
     : status === "running"
       ? "Running"
-      : "Idle";
+      : status === "completed"
+        ? "Completed"
+        : status === "interrupted"
+          ? "Interrupted"
+          : "Idle";
+}
+
+export function conversationTaskStatusLabel(record: ConversationRecord): string {
+  switch (record.taskState) {
+    case "running": return "Running";
+    case "completed": return "Completed";
+    case "interrupted":
+    case "cancelled": return "Interrupted";
+    case "failed": return "Failed";
+    case "idle": return "Idle";
+    default:
+      return conversationStatusLabel(record.status);
+  }
+}
+
+export function conversationTaskStatusClass(record: ConversationRecord): string {
+  if (record.taskState === "completed") return "completed";
+  if (record.taskState === "interrupted" || record.taskState === "cancelled") {
+    return "interrupted";
+  }
+  if (record.taskState === "running") return "running";
+  if (record.taskState === "failed") return "failed";
+  if (record.taskState === "idle") return "idle";
+  return record.status;
 }
 
 export function conversationDeliveryError(delivery?: {

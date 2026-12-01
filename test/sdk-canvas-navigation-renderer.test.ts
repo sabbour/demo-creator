@@ -279,7 +279,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
 
   context.packScreen = true;
   render();
-  assert.equal(nodeText(canvasBreadcrumb), "Library");
+  assert.equal(nodeText(canvasBreadcrumb), "Packs");
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
@@ -302,7 +302,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     brief: { product: { name: "Azure Portal" } },
   };
   render();
-  assert.equal(nodeText(canvasBreadcrumb), "Library›Azure Portal");
+  assert.equal(nodeText(canvasBreadcrumb), "Packs›Azure Portal");
   assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Editor");
   context.packChatWorkspaceSnapshot = null;
   context.packIntakeState = { intakeId: "intake-1", kind: "component", scope: { productName: "New Pack" } };
@@ -329,7 +329,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     openOverview: () => { openedOverview++; },
   };
   render();
-  assert.equal(nodeText(canvasBreadcrumb), "Library›Azure Portal›Button");
+  assert.equal(nodeText(canvasBreadcrumb), "Packs›Azure Portal›Button");
   assert.equal(nodeText(findTab(canvasTabs, "canvas-tab-pack-editor")!), "Editor");
   const packLink = canvasBreadcrumb.children[0]?.children[2]?.children[0];
   assert.equal(packLink?.className, "workspace-breadcrumb-link");

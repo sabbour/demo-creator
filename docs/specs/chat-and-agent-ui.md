@@ -4,6 +4,10 @@
 See [Conversation ownership and Canvas routing](#conversation-ownership-and-canvas-routing--accepted).
 Acceptance checks are Planned.
 
+**Status of the Home quick-start amendment:** Proposed.
+See [Home quick-start examples](#home-quick-start-examples--proposed).
+Acceptance checks are Planned.
+
 **Status of CHAT-69 through CHAT-73:** Accepted for the author's product-wide
 interaction direction: no static workflow forms, A2UI-driven Chat, two-way
 Canvas binding, agent awareness of Canvas edits before its next action,
@@ -68,7 +72,7 @@ and reject a missing form for a creation request. Acceptance criteria are
 Planned.
 
 **Status of CHAT-64 through CHAT-68:** Accepted on 2026-11-12. The conversation
-ownership amendment updates Home, Welcome, and Library navigation in
+ownership amendment updates Home, Welcome, and Packs navigation in
 CHAT-64 and CHAT-65. The edition tree, first-story workflow, and fresh-project
 chat restoration keep their approved behavior. Acceptance is Planned.
 The CHAT-44 request diagnostics setting remains Proposed.
@@ -155,7 +159,7 @@ Goals:
    Chat controls. Account quota stays distinct from request tokens, session
    AI credits, and context occupancy.
 
-Home helps authors find work that needs them across Projects and Library.
+Home helps authors find work that needs them across Projects and Packs.
 Chat shows who receives each message and which Canvas the request affects.
 After project creation, one primary action leads to the first Story. A new
 project's empty chat history is a normal starting state.
@@ -321,16 +325,21 @@ mechanisms are recorded separately in
 ### Conversation ownership and Canvas routing — Accepted
 
 This amendment defines chat ownership and navigation. It takes precedence
-over older placements that put Welcome Chat on Home, Packs at the root of
-the sidebar, or Resource authoring under a Project. Edition and Story
+over older placements that put Welcome Chat on Home or Resource authoring
+under a Project. CHAT-65 defines the sidebar structure. Edition and Story
 selections set the scope of work within the same Project parent chat.
 
 - **Home inbox.** Show **Needs you** first, then **Running**, across all
-  Project parent chats and the Library parent chat, including their child
+  Project parent chats and the Packs parent chat, including their child
   sessions. Each row shows the work and its owner. Activating a row opens
   the chat that owns the item, including the relevant child session when
   it owns the work. Home has no conversation or composer of its own.
-  **New project** opens Welcome setup, separate from the inbox.
+  **New project** opens Welcome setup, separate from the inbox. On first
+  run, replace the blank inbox with a visual Pack-to-Project-to-Demo path.
+  Give each path plain copy and direct **Create Pack**, **Create Project**,
+  and open-existing actions. Show this onboarding only when Home has no
+  conversations, recent Projects, or saved Packs. Keep the actual inbox and
+  its existing actions for users with work.
 - **Projects.** Each Project has exactly one parent chat. Show its child
   agent sessions under that Project in the sidebar. Show the Project chat
   beside the Project Canvas. Chat can request an edit, and the Canvas
@@ -342,13 +351,20 @@ selections set the scope of work within the same Project parent chat.
   recipient to that child without sending a message. **Back to Project
   chat** restores the parent conversation and recipient. Opening a
   different task for inspection uses the Project parent recipient again.
-- **Library.** One Library parent chat owns Packs and Resources. Show
-  Library chat beside the Library Canvas. Each Pack has one child session
-  under Library; opening a Pack shows its chat and its Pack Canvas
-  together, with the composer addressed to that Pack. Show the results of
-  Pack chat edits on its Canvas. A request from a Project links to the
-  Library-owned Pack session rather than creating a Project child. See
+- **Packs.** One Packs parent chat owns Packs and Resources. Show this
+  chat beside the Packs list Canvas, separate from the sidebar section
+  header. A Pack workspace shows its own chat and Pack Canvas together,
+  with the composer addressed to that workspace. Show the results of Pack
+  chat edits on its Canvas. A request from a Project links to the
+  Packs-owned Pack session rather than creating a Project child. See
   [Pack ownership and Project dependencies](./product-packs.md#pack-ownership-and-project-dependencies--accepted).
+
+**Project Pack references — Accepted.** In Project References, let the
+author select a whole Pack and an exact accepted version. Show the Pack
+name and version. Open that version in the existing accepted Pack detail
+view, with a way back to Project References. Follow
+[PIPE-RESOURCE-M2-1](./demo-authoring-pipeline.md#project-pack-references--accepted)
+for storage and compatibility. Pack Resources stay owned by the Pack.
 
 Keep the selected conversation, selected Canvas, and composer recipient
 distinct. A navigation or recipient change is not a Send or an approval.
@@ -389,6 +405,95 @@ chat and child tasks after they close the Project or the app. See
   session after the user confirms and the folder moves to the Recycle Bin.
   If session deletion fails, the session files stay and the app shows a
   warning.
+
+### Home quick-start examples — Proposed
+
+Give authors an editable starting prompt when they know what they want to
+create but do not know what to ask. Offer quick-start examples in both
+first-run and returning Home. Keep the existing onboarding, inbox groups,
+and actions. Home still has no conversation or composer of its own.
+
+- **Generate examples.** When Home opens and Copilot is ready, use the
+  existing model connection and generation infrastructure to request
+  examples for icon Packs, resource Packs, and Projects. Send generic
+  instructions for those categories, not the author's drafts, files, or
+  chat history. Treat the response as plain prompt text with a category;
+  Home decides the chat destination. The request generates text only; it
+  has no authoring tools, does not start a chat turn, and does not block
+  the inbox or its actions.
+- **Guide the model.** Ask for short, varied prompts with a concrete goal
+  and realistic details. For Projects, ask for believable demo data and a
+  polished, consistent visual style. Use these examples to guide the model,
+  not as a fixed list to show on Home:
+  - **Icon Pack:** Build a Pack from Fluent UI System Icons on
+    `iconcloud.design` with Regular and Filled styles.
+  - **Website Pack:** Build a Component Pack from Azure portal navigation,
+    tables, status cards, and dialogs.
+  - **Project:** Show a developer deploying a web app, checking its health,
+    and responding to an alert. Use realistic request counts and error rates,
+    with consistent typography, spacing, and status colors.
+- **Preview examples.** In a separate preview, type an example, hold the
+  full text, erase it, and repeat with the next example. Provide **Pause**
+  (or **Resume** when paused) and **Next example** controls. When keyboard
+  focus or the pointer enters the preview, show the full current example
+  and hold it steady. Manual advance shows the full next example. With
+  reduced motion enabled, skip typing, erasing, and automatic rotation.
+  Keep **Next example** available. Make the controls keyboard
+  operable with visible focus. Expose the full example and category to
+  screen readers, not the changing characters. Announce a new example
+  when the author requests it, not on each automatic rotation.
+- **Fill the draft.** Selecting an example opens the matching setup chat:
+  Icon Pack Chat for icons, the existing Component Pack creation chat for
+  resource Packs for websites and web apps, or Welcome Chat for a new
+  Project. Use the existing navigation and setup guards. After the
+  destination is ready, fill its empty draft with the full prompt and
+  focus the composer. If the destination already has draft content,
+  leave that draft intact and tell the author why the example was not
+  inserted. Check again before insertion if the destination loads
+  asynchronously. The preview never writes to a draft. The author edits
+  the inserted text or selects **Send** to start a turn.
+- **Recover or leave.** Show a readable loading status. If generation
+  fails or does not yield usable examples for all three categories, show
+  **Retry**. If Copilot is not connected, point to the existing connection
+  controls. Keep the regular Home actions available in both cases. End
+  pending example generation and stop the preview when leaving Home.
+  Drop late results from requests that are no longer current.
+
+### Conversation visibility and safe Pack switching — Proposed
+
+These repairs keep the [accepted ownership and routing rules](#conversation-ownership-and-canvas-routing--accepted)
+and use the existing Home inbox, sidebar, and transcripts.
+
+- **CHAT-88 — Keep available conversations visible.** Load each Project and
+  Packs independently. If one owner fails to load, keep the others visible.
+  Show which owner failed and offer **Retry** for that owner. Show an empty
+  state only after a successful load with no rows.
+- **CHAT-89 — Refresh the sidebar when tasks change.** Refresh when the
+  runtime reports task creation or a task status change. Keep keyboard focus,
+  the selected conversation and Canvas, and the composer recipient in place.
+  Show **Completed** and **Interrupted** as task states, separate from the
+  **Needs you** and **Running** inbox groups. Keep CHAT-85's resume rules.
+- **CHAT-90 — Link messages, tasks, and results.** Show a named task link on
+  a Project parent message when a saved association identifies that task.
+  Open the task for inspection using the accepted Canvas and recipient rules.
+  Show a named result link in task Chat when a saved target identifies the
+  result and the app can open it. Omit links with missing or invalid targets.
+  When no message-to-task association is saved, show a compact **Tasks in
+  this chat** list from the real parent Chat/task relationship. Each row names
+  and opens an actual task for inspection. Do not imply that a specific message
+  started it.
+  Do not infer associations or add steps that the task did not report.
+- **CHAT-91 — Finish closing before opening another Pack item.** Selecting
+  the active item does nothing. Process rapid switches one at a time. When
+  leaving an open Pack workspace, follow the
+  [Pack exit rules](./product-packs.md#pack-40--find-drafts-and-leave-without-losing-work)
+  and wait for a successful close before opening the next item. If the
+  author cancels or the exit fails, keep the current workspace and selection.
+  Drop pending switches from that exit.
+  Keep the load guard that rejects a new Pack while another workspace is open.
+  If the close succeeds but opening the destination fails, keep the Packs
+  list available, show the error, and let the author retry. Do not select
+  the failed destination or show the previous Pack's chat as its chat.
 
 ### Shared Chat and workspace agents — Proposed
 
@@ -568,10 +673,10 @@ extends the shared workspace agent contract to Resource creation.
 [PIPE-RESOURCE-16 through PIPE-RESOURCE-20](./demo-authoring-pipeline.md#resource-authoring-in-chat--proposed)
 define the inputs, evidence, build, and save rules.
 
-- **CHAT-78 — Start creation in Resource Chat.** From Library's
+- **CHAT-78 — Start creation in Resource Chat.** From Packs'
   **Add Resource** action, focus the shared composer and show the Resource
   Canvas. Show **Resource agent** as the non-interactive agent label. Keep
-  Resource drafts and requests under Library, separate from Project and
+  Resource drafts and requests under Packs, separate from Project and
   Pack Chat. Move Browse, copied files and images, and file and URL drops
   to the composer as inspectable, removable chips. Preserve transfer
   precedence and keep pasted prose editable. A pasted URL in the message
@@ -668,7 +773,7 @@ define the inputs, evidence, build, and save rules.
   with the selected answer and the still-permitted inputs disclosed in the
   originating turn. Newly staged or changed evidence needs a fresh Send.
   **Add to Resources**, **Show preview**, and **Review evidence** execute
-  locally in Main or Canvas without a model turn. Library acceptance
+  locally in Main or Canvas without a model turn. Pack acceptance
   follows PIPE-RESOURCE-18.
 
   Main binds each card to the owner, originating request, stored operation,
@@ -1536,20 +1641,57 @@ remain Planned.
   **Return to project**, which opens that project's overview and Chat.
   Keep raw internal context errors out of the conversation.
 
-- **CHAT-65 — Separate Home and project navigation:** Keep **Home** visible
-  outside the project tree, including while a project is open or the tree is
-  collapsed. Keep **Library** outside the Projects tree. Activating Library
-  opens its parent chat and Canvas; activating a Pack child opens its Pack
-  chat and Canvas. Activating a project label opens its parent chat and
-  Project Canvas.
-  A separate disclosure arrow expands or collapses the project branch
-  without navigating. Show the selected destination visibly and expose it
-  to screen readers. Give Home, Library, the project label, and disclosure
-  distinct accessible names, focus targets, and actions. Support keyboard
-  activation of each destination and the project overview, plus standard tree
-  arrow-key expansion, collapse, and movement. Expose selected and
-  expanded/collapsed state and visible keyboard focus.
-  Navigation retains CHAT-64's local work and context boundaries.
+- **CHAT-65 — Show Packs and Projects as peer sidebar sections:** Keep
+  **Home** outside both sections and give it a home icon. Use matching
+  typography, spacing, disclosure, and **+** placement on both headers.
+  Use the same row format for Pack and Project rows. Each header
+  disclosure toggles its own section without navigation. The separate
+  **+** buttons open the existing **New Pack** and **New project** flows
+  without toggling either section. Both actions keep the existing save
+  and close guards.
+
+  List saved Pack drafts, saved Pack setups, and accepted Packs, including
+  Packs with no chat history. Use the saved Pack identity to match drafts
+  with accepted versions. Use the saved workspace or setup identity before
+  a Pack identity exists. Keep all drafts and exact accepted versions
+  reachable through the existing Packs list. **Open Packs** on Home and
+  the Packs breadcrumb link still open that list.
+
+  Selecting the row for the open Pack leaves its current destination
+  unchanged. Do not close or reload it. For an open accepted version,
+  preserve its exact version and content hash even if the Pack has a
+  newer version or a saved draft. When entering a different Pack
+  destination, open its first saved draft in Packs list order. If it has
+  no draft, open its newest accepted version. A saved setup row opens
+  that setup.
+
+  Use a separate row disclosure to show **Chat** underneath. Selecting
+  **Chat** opens the Pack's saved workspace and focuses its conversation,
+  including an empty transcript for a draft with no messages. Focus the
+  open workspace's chat without closing or reloading it. Show **Chat**
+  as unavailable for an accepted-only Pack. Accepted details open in a
+  view-only destination with no chat transcript, composer, or recipient.
+  Keep the Packs parent chat on the Packs list. Keep Project rows in
+  their existing order, with **Chat**, **References**, and **Editions**
+  under their Project.
+
+  Give destinations, disclosures, and add buttons separate accessible
+  names, actions, and focus targets. Show visible focus and selection.
+  Expose selection and expansion to screen readers. Support keyboard
+  activation and tree arrow-key movement. Keep CHAT-64's local work
+  boundaries and CHAT-91's Pack switching rules. If a Pack inventory
+  source fails, keep the last rows from that source and the rows from
+  other sources. Show **Retry** for the failed source. Show an empty
+  state after all sources load successfully with no Packs.
+
+  Open Project actions in a compact floating menu anchored to the row.
+  Use a rounded surface, a shadow, and an icon beside **Remove from list**.
+  Show hover and keyboard focus on the menu item. Keep the existing action:
+  it removes the recent-list entry, not the Project files. Opening the menu
+  leaves the row size, active Project, and expansion state unchanged. Open
+  it from the ellipsis, the row's context click, or the keyboard. Dismiss
+  it with Escape or a click outside. Restore focus to the control that
+  opened the menu when the author dismisses it without choosing an action.
 
 - **CHAT-66 — Show edition hierarchy:** Visually indent **Default** beneath
   **Editions**, using the same child alignment as other editions. Preserve
@@ -4470,22 +4612,48 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Home shows work across Projects and Library. | Create items that need author action and running items in two Projects and a Pack. Open Home and verify both groups, in that order, with no Home composer. Open each row and verify the owning chat and item. | Planned |
-| The sidebar shows one parent chat per Project and one for Library. | Open two Projects with several editions and tasks, then switch editions and reopen each Project. Verify one parent chat per Project and each task under its own Project. Open two Packs, switch versions, and verify one child session per Pack under Library. Open a Resource from Library and verify it stays there when switching Projects. | Planned |
+| Home shows work across Projects and Packs. | Create items that need author action and running items in two Projects and a Pack. Open Home and verify both groups, in that order, with no Home composer. Open each row and verify the owning chat and item. | Planned |
+| First-run Home explains how to start. | Open Home with no conversations, recent Projects, or saved Packs. Verify the Pack, Project, and Demo path is visible, **Create Pack** and **Create Project** open their real setup flows, and the open-existing actions remain available. Then add saved work and verify the actual inbox replaces the onboarding. Use Tab, Enter, and a narrow window. | Planned |
+| Conversations stay with their owners. | Open two Projects with several editions and tasks. Switch editions and reopen each Project. Verify one parent chat per Project and each task under its own Project. Use the Packs list and Home inbox to open work owned by the Packs parent. Open a Resource from the Packs list and verify it keeps its owner when switching Projects. | Planned |
 | Project chat and task inspection share the same Canvas. | Request a narration edit from Project chat and accept it through the applicable review flow. Verify the narration in the Project Canvas. Open the task and verify that the transcript changes but the selected Canvas and its selection remain. Send from inspection and check the parent receives the message. Select **Reply to task**, verify the recipient changes before Send, then verify the child receives the message. Open another task and verify the parent is the default recipient again. | Planned |
-| Library and Pack chat show their own shared Canvas state. | Open Library and check that its chat and Canvas appear together. Open a Pack, request an edit, and verify the result in that Pack's Canvas under the existing review rules. Edit its Canvas during a running request. Verify the edit survives, affected work pauses, no request starts until explicit Send, and that Send uses the current permitted state. Verify Project chat and Canvas remain unchanged. | Planned |
+| Packs and Pack chat show their own shared Canvas state. | Open the Packs list and check that its chat and Canvas appear together. Open a Pack, request an edit, and verify the result in that Pack's Canvas under the existing review rules. Edit its Canvas during a running request. Verify the edit survives, affected work pauses, no request starts until explicit Send, and that Send uses the current permitted state. Verify Project chat and Canvas remain unchanged. | Planned |
 | A Project resumes its own session with the full configuration (CHAT-83/84). | Create a Project, send a turn, open a Canvas, and start a child task. Restart the app and reopen the Project. Verify the history, open Canvas, and child task. Inspect the resume call with a fake SDK and verify the same tools, hooks, permission handler, Canvases, skills, sandbox, and managed settings as create. Bind a foreign or unknown session ID to the Project and verify that Main rejects it with no resume call. | Planned |
 | Resume shows interrupted work and runs nothing again (CHAT-85). | Restart the app during a tool call and a pending permission prompt. Reopen the Project. Verify each shows as interrupted, no tool or approval runs, and the next user Send continues. | Planned |
 | Resume keeps child task status from the runtime or the last known status (CHAT-85). | Start one running child task and one completed child task. Restart the app. Case 1: `tasks.list` returns both tasks. Verify each shows the status that the runtime reports. Case 2: `tasks.list` returns neither task. Verify the running task shows **Interrupted** and the completed task shows **Completed**. In both cases, verify each task keeps its transcript. | Planned |
 | A failed resume keeps the binding until the user chooses (CHAT-86). | Make resume fail with a missing session and a sandbox policy conflict. Verify the error, **Retry**, and **Start new session**, and that the binding is unchanged. Select **Start new session** and verify a new bound session. | Planned |
 | Close and archive keep sessions; delete removes them (CHAT-87). | Close and archive a Project and verify the session remains and resumes. Delete a Project, cancel, and verify no deletion. Confirm and verify the SDK session is deleted. | Planned |
 
+### Home quick-start examples — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Home shows model-generated examples without sending author content. | Supply a known model response and open first-run and returning Home. Check all three categories, the generic request payload, and the unchanged onboarding or inbox actions. Observe the type, hold, erase, and next sequence without changes to any draft or transcript. | Planned |
+| Each example fills the right draft and waits for Send. | Activate each category with an empty destination draft. Check the matching setup chat, focused composer, and editable full prompt. Check that no message is sent. Repeat with a nonempty draft, a draft edited while setup loads, and navigation blocked by an existing guard. Verify no draft is overwritten or seeded in the wrong chat. | Planned |
+| Examples work by keyboard and without motion. | Use Tab and Enter or Space to pause, advance, and select. Verify focus stays visible, the choice stays stable on focus and hover, and a screen reader reads the full prompt and category without announcing animation steps. Enable reduced motion and check that the full text stays in place until manual advance. | Planned |
+| Loading, failure, and cancellation leave Home usable. | Delay the model response, then try a disconnected model, a failed request, and an incomplete response. Check the status, existing Home actions, and the connection or Retry path. Leave Home during a request, return, and deliver the old response after the new one. Check that the old result cannot restart the preview or alter either view or a draft. | Planned |
+
+### Conversation visibility and Pack switching regressions — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| One owner's list failure does not hide other owners (CHAT-88). | Make one recent Project unavailable. Verify that other Projects and Packs still appear, and the unavailable Project shows an error with **Retry**, not an empty state. Restore that Project and retry. Expect a reload for that Project alone and its rows to return. Repeat with a Packs failure and verify that the Project rows stay visible. | Planned |
+| Task changes update the sidebar without moving focus (CHAT-89). | Keep focus in the composer while the runtime creates and completes a task. Verify that its row appears and then shows **Completed**, not **Idle**. Resume an interrupted task as in CHAT-85 and verify its **Interrupted** label. Verify accurate labels regardless of inbox group. Check that the app keeps focus, the selected conversation and Canvas, and the recipient in place. | Planned |
+| Named links open saved tasks and results (CHAT-90). | Reopen a Project with a saved task association and result target. Verify that the parent message names and opens the task without changing the Canvas or the parent recipient, and that task Chat names and opens the actual result. Remove each saved association or target in turn and verify that its link is absent. Verify that unrelated messages show no task link and the transcript shows only reported steps. | Planned |
+| Pack switching waits for a successful close (CHAT-91). | Reselect the active Pack and verify that no close or load starts. Delay closing the first Pack and select two other Packs quickly. Verify that transitions do not overlap and that each new Pack loads only after the open workspace has closed. Repeat with **Stay** and with a failed save or cleanup. Verify that the original Pack stays selected and no queued destination opens. Verify that a direct load while a Pack workspace is open still fails. | Planned |
+
 ### Accepted Home and first-story fixes — all checks Planned
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Welcome resolves setup context before becoming actionable (CHAT-64). | Open **New project** at startup and with a project loaded. Hold and fail setup context resolution. Check disabled Send and setup actions, readable status, Retry, and Return to project when a project is loaded. On recovery, Send and inspect the exact CHAT-55 input for isolation from the loaded project. Navigate during preparation and verify late results cannot dispatch, create, or retarget work. | Planned |
-| Home and project navigation stay distinct and preserve local work (CHAT-64/65). | With Project chat history, an unsent draft, and editor state, open Home and return through the Project label. Verify the Project stays loaded and its chat, draft, and editor state are preserved. Use pointer, Tab/Enter/Space, and tree arrow keys to verify Home and Library stay outside the collapsed Projects tree. Verify the Library, Project, and disclosure controls have distinct accessible names, visible focus, and announced selection or expansion. | Planned |
+| Home stays separate and preserves local work (CHAT-64/65). | With Project chat history, an unsent draft, and editor state, open Home and return through the Project label. Verify the Project stays loaded and its chat, draft, and editor state are preserved. Collapse both sections and verify Home remains visible with a home icon. | Planned |
+| Packs and Projects use matching controls and rows (CHAT-65). | Compare header typography, spacing, disclosure, **+** placement, and item row alignment. Use a pointer, Tab, Enter, Space, and tree arrow keys to expand and collapse each section and item independently. Verify focus, accessible names, and announced selection and expansion. Verify collapse does not navigate or start creation, and each **+** starts its own setup flow without toggling a section. Verify Project order and its Chat, References, and Editions hierarchy stay unchanged. | Planned |
+| Pack rows come from saved Packs, including chatless Packs (CHAT-65). | Start with saved component and icon drafts with no messages, a saved setup, and an accepted-only Pack with two versions. Include two drafts linked to the same Pack and two Packs with the same name but different IDs. Verify linked records share a Pack identity and names do not merge unrelated Packs. Verify the first linked draft opens from the sidebar, then open the other draft from the Packs list and verify the sidebar keeps it active. Open each Pack and its nested **Chat** where it has a workspace. Verify the matching Canvas, transcript, and recipient, including an empty transcript. Select **Chat** for the open Pack and verify focus moves without a reload. Verify the accepted-only Pack opens its newest version, its older version remains reachable in the Packs list, and its chat entry is unavailable. Refresh after saving, accepting, or deleting a fixture Pack. Verify its row updates and keeps any unaffected selection and focus in place. | Planned |
+| Reselecting a Pack preserves the exact accepted version (CHAT-65/91). | Give a Pack two accepted versions with different content hashes and a saved draft. Open the older version from the Packs list. Select the same Pack's sidebar row and verify the displayed version and hash stay unchanged with no close or reload. Select a different Pack, then return through the first Pack's sidebar row. Verify the saved draft opens. | Planned |
+| Accepted Pack details are view-only (CHAT-65). | Give the Packs parent chat a transcript and an unsent draft. Open an accepted-only Pack from the sidebar and verify its details appear without a chat transcript, composer, or recipient. Return through the Packs breadcrumb and verify the parent transcript, composer draft, and recipient return. From the Packs list, open an exact accepted version for a Pack with a saved draft. Verify that accepted details use the same view-only route. | Planned |
+| Project References opens a whole Pack (PIPE-RESOURCE-M2-1). | Select an accepted version from Project References while a newer version and draft exist. Check the row shows the selected Pack name and version without an item picker. Open it and verify the exact accepted details appear without a composer. Return to Project References and verify the same Project and link remain selected. | Planned |
+| Pack sidebar navigation recovers without losing work (CHAT-65/91). | Fail one inventory source and verify the other rows remain visible, with **Retry** for the failed source. Restore the source and retry. Open a Pack with unsaved edits and select another Pack, its **Chat**, **New Pack**, or **New project**. Choose **Stay** or fail save or cleanup. Verify the original Canvas, chat, draft, and selection remain, with no later navigation. After a successful close, fail the destination load. Verify the Packs list and retry remain available and no wrong chat or selection appears. Retry and verify the correct destination opens. | Planned |
+| Project actions float above the sidebar (CHAT-65). | Open the menu on an active Project and a recent Project. Use the ellipsis, a context click, and Shift+F10. Verify the menu is anchored to its row, **Remove from list** is the sole action, the item has an icon and visible hover and focus states, and no row moves, expands, or switches Project. Dismiss with Escape and an outside click; verify focus returns. Use a test fixture to verify the action removes the intended entry, not its Project files. | Planned |
 | Breadcrumbs show the current workspace and use its navigation guards. | Open each screen in the breadcrumb table. Verify the trail, exact link targets, current marker, and non-interactive groups. Switch tabs, select an editor item, and open Browser; verify the trail still names the workspace. Try an ancestor link with unsaved edits. Verify Stay restores link focus and preserves work; verify successful navigation focuses the destination heading. Test narrow widths and 200% zoom with long names by keyboard and screen reader. | Planned |
 | Default looks and behaves like an Editions child (CHAT-66). | Inspect the expanded tree in light/dark/forced-colors modes and at 200% zoom. Compare Default with sibling-edition indentation. Assert the Editions parent, semantic tree levels, selection, screen-reader output, and keyboard traversal remain correct. | Planned |
 | The post-create overview offers one clear first-story action (CHAT-67). | Create a project without References. Assert one primary Draft your first story action, secondary manual creation, optional References, and examples in Chat. Activate the primary action with a fake SDK; assert the existing description-only request, one visible request, exact disclosure, and unchanged review/Apply guards. Inspect overview and empty Chat at supported widths and 200% zoom for duplicate guidance and excess blank space. With diagnostics off and on, inspect data-sharing details by keyboard and screen reader; assert visible scope, correct included content, and preserved context removal and model controls. | Planned |
@@ -4751,7 +4919,7 @@ remains Planned.
 
 **Home and first-story fixes — Accepted.** Deliver CHAT-64 through CHAT-68
 through the existing navigation, Welcome/project Chat, Pack workspace,
-creation, and metadata paths. Show Packs under Library, preserve the loaded
+creation, and metadata paths. Show saved Packs in the Packs section, preserve the loaded
 Project, and keep Project chat separate from the Home inbox. These fixes
 retain the project schema and existing privacy and approval boundaries. Their
 acceptance remains Planned. The independent CHAT-44 request diagnostics
@@ -4878,12 +5046,6 @@ show no inactive replacement now.
 **Welcome setup binding — implementation owner:** Choose the typed
 main/preload representation of the CHAT-64 setup context and epoch.
 Keep that context separate from the loaded Project and its chat.
-
-**Existing Project references — open:** Library owns Resource authoring.
-The approved chat model does not choose how existing `DemoProject.references`
-records would become reusable Library Resources. Keep existing Project
-reference records unchanged. Decide how Projects will link to Library
-Resources before changing saved reference data.
 
 The one-step send, editor-local diff, Fluent UI 2, three-panel workspace,
 edition review consolidation, dynamic two-way session canvases, and bundled-skill and

@@ -10,6 +10,7 @@
   display: flex;
   min-height: 0;
   flex: 1;
+  padding: 0;
 }
 
 .workspace.pack-creator-open #canvas-host[hidden] {
@@ -25,6 +26,8 @@
   min-height: 0;
   flex: 1;
   overflow: auto;
+  container-name: pack-creator-canvas;
+  container-type: inline-size;
 }
 
 .workspace-breadcrumb {
@@ -143,7 +146,11 @@
 .pack-creator-header {
   align-items: flex-start;
   flex-wrap: wrap;
-  margin-bottom: var(--size240);
+  margin-bottom: var(--size160);
+}
+
+.pack-creator:has(> .component-pack-editor-host) > .pack-creator-header {
+  margin-bottom: var(--size120);
 }
 
 .pack-creator-header > div:first-child {
@@ -168,9 +175,13 @@
 
 .pack-workspace-toolbar {
   flex-wrap: wrap;
-  margin-bottom: var(--size160);
+  margin-bottom: var(--size120);
   padding-bottom: var(--size120);
   border-bottom: 1px solid var(--colorNeutralStroke2);
+}
+
+.component-pack-editor-host + * {
+  min-width: 0;
 }
 
 .pack-workspace-columns {

@@ -82,7 +82,7 @@ import {
   type ToolCallDiagnostic
 } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
-import type { AgentTaskSession } from "./agent-tasks.js";
+import type { AgentTaskEventNotification, AgentTaskSession } from "./agent-tasks.js";
 import { responseGrammarBudget, strictResponseSchema } from "./strict-response-schema.js";
 import {
   SdkCanvasAdapter,
@@ -454,8 +454,9 @@ export class CopilotService {
     requestId: string | undefined;
     reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
   };
+  private readonly packTaskSessions = new Map<string, AgentTaskSession>();
   private readonly agentTaskEventListeners = new Set<
-    (event: { projectId: string; parentSessionId: string; event: SessionEvent }) => void
+    (event: AgentTaskEventNotification) => void
   >();
   private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
   private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
@@ -1953,6 +1954,7 @@ export class CopilotService {
     onActivity?: (update: PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
     activityRequestId?: string,
+    packId?: string,
   ): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review a Pack Chat message before sending.");
@@ -1979,7 +1981,10 @@ export class CopilotService {
       "pack-components-chat",
       undefined,
       false,
-      activityRequestId
+      activityRequestId,
+      undefined,
+      false,
+      packId,
     );
   }
 
@@ -1990,6 +1995,7 @@ export class CopilotService {
     context?: string,
     onActivity?: (update: PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    packId?: string,
   ): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review a Pack Chat message before sending.");
@@ -2013,7 +2019,13 @@ export class CopilotService {
       undefined,
       true,
       onActivity,
-      "pack-intake"
+      "pack-intake",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      false,
+      packId,
     );
   }
 
@@ -2050,6 +2062,7 @@ export class CopilotService {
     onActivity?: (update: PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
     activityRequestId?: string,
+    packId?: string,
   ): Promise<unknown> {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review an icon Pack Chat message before sending.");
@@ -2075,7 +2088,10 @@ export class CopilotService {
       "pack-icons-chat",
       undefined,
       false,
-      activityRequestId
+      activityRequestId,
+      undefined,
+      false,
+      packId,
     );
   }
 
@@ -2092,6 +2108,10 @@ export class CopilotService {
     const owner = this.canvasOwner;
     if (!owner || owner.projectId !== projectId) return undefined;
     return owner.session?.agentTaskSession;
+  }
+
+  packAgentTaskSession(packId: string): AgentTaskSession | undefined {
+    return this.packTaskSessions.get(packId);
   }
 
   async resumeProjectSession(context: OpenProjectContext, isCurrent: () => boolean): Promise<void> {
@@ -2153,7 +2173,7 @@ export class CopilotService {
   }
 
   onAgentTaskEvent(
-    listener: (event: { projectId: string; parentSessionId: string; event: SessionEvent }) => void,
+    listener: (event: AgentTaskEventNotification) => void,
   ): () => void {
     this.agentTaskEventListeners.add(listener);
     return () => this.agentTaskEventListeners.delete(listener);
@@ -2220,6 +2240,7 @@ export class CopilotService {
     activityRequestId?: string,
     projectId?: string,
     resumeOnly: false | { streaming: boolean } = false,
+    packId?: string,
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -2433,18 +2454,32 @@ export class CopilotService {
         };
         this.activePackToolContext = requestPackToolContext;
       }
-      const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime || projectId)
+      const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime || projectId || packId)
         ? (event) => {
             canvasRegistration?.onEvent(event);
             const parentSessionId = session?.agentTaskSession?.sessionId;
             const eventProjectId = canvasOwnerContext?.projectId ?? projectId;
-            if (event.agentId && eventProjectId && parentSessionId) {
-              for (const listener of this.agentTaskEventListeners) {
-                listener({
-                  projectId: eventProjectId,
-                  parentSessionId,
-                  event,
-                });
+            if (event.agentId && parentSessionId) {
+              if (eventProjectId) {
+                for (const listener of this.agentTaskEventListeners) {
+                  listener({
+                    ownerType: "project",
+                    ownerId: eventProjectId,
+                    projectId: eventProjectId,
+                    parentSessionId,
+                    event,
+                  });
+                }
+              } else if (packId) {
+                for (const listener of this.agentTaskEventListeners) {
+                  listener({
+                    ownerType: "pack",
+                    ownerId: packId,
+                    packId,
+                    parentSessionId,
+                    event,
+                  });
+                }
               }
             }
             if (!agentRuntime || event.agentId) return;
@@ -2534,6 +2569,9 @@ export class CopilotService {
       }
       if (persistentBinding && this.canvasOwner?.sessionRoot === sessionRoot) {
         this.canvasOwner.session = session;
+      }
+      if (packId && !projectId && session.agentTaskSession) {
+        this.packTaskSessions.set(packId, session.agentTaskSession);
       }
       if (persistentBinding && !persistentBinding.created) {
         await this.projectSessionPersistence!.created(projectId!, persistentBinding.id);
@@ -2674,6 +2712,10 @@ export class CopilotService {
       try { unsubscribeToolCalls?.(); } catch (error) { cleanupErrors.push(error); }
       if (this.activeSession === session) {
         this.activeSession = undefined;
+      }
+      if (packId && session?.agentTaskSession &&
+          this.packTaskSessions.get(packId) === session.agentTaskSession) {
+        this.packTaskSessions.delete(packId);
       }
       this.retireQuotaOwner(session);
       if (!retainedCanvasOwner && this.canvasOwner?.sessionRoot === sessionRoot) {

@@ -2,9 +2,16 @@ import type { SessionEvent } from "@github/copilot-sdk";
 import type { ChatMetadataStore } from "./chat-metadata-store.js";
 import type { OpenProjectContext } from "./project-store.js";
 import type {
+  PackTaskMetadataStore,
+  PackTaskOwnerContext,
+} from "./pack-task-store.js";
+import type {
+  ConversationRecord,
   ConversationRoute,
   ConversationTranscript,
-  ConversationTranscriptRequest,
+  PackConversationRouteRequest,
+  PackConversationTranscriptRequest,
+  ProjectConversationTranscriptRequest,
 } from "../shared/conversation.js";
 import type { ChatHistoryEntry } from "../shared/chat.js";
 
@@ -38,19 +45,35 @@ export interface AgentTaskSession {
   getEvents(): Promise<SessionEvent[]>;
 }
 
+export interface AgentTaskEventNotification {
+  ownerType?: "project" | "pack";
+  ownerId?: string;
+  projectId?: string;
+  packId?: string;
+  parentSessionId: string;
+  event: SessionEvent;
+}
+
 export interface AgentTaskSessionProvider {
   projectAgentTaskSession(projectId: string): AgentTaskSession | undefined;
+  packAgentTaskSession?(packId: string): AgentTaskSession | undefined;
   onAgentTaskEvent(
-    listener: (event: { projectId: string; parentSessionId: string; event: SessionEvent }) => void,
+    listener: (event: AgentTaskEventNotification) => void,
   ): () => void;
 }
 
 export class AgentTasksAdapter {
   private readonly events = new Map<string, SessionEvent[]>();
+  private readonly refreshes = new Map<string, {
+    promise: Promise<void>;
+    rerun: boolean;
+    run: () => Promise<void>;
+  }>();
 
   constructor(
     private readonly provider: AgentTaskSessionProvider,
     private readonly metadata: ChatMetadataStore,
+    private readonly packMetadata?: PackTaskMetadataStore,
   ) {}
 
   async refresh(context: OpenProjectContext): Promise<void> {
@@ -67,10 +90,43 @@ export class AgentTasksAdapter {
     await this.recordEvents(context, session.sessionId, await session.getEvents());
   }
 
+  refreshAfterEvent(context: OpenProjectContext, event: SessionEvent): Promise<void> {
+    if (!shouldRefreshAgentTasks(event)) return Promise.resolve();
+    return this.coalesceRefresh(`project:${context.project.id}`, () => this.refresh(context));
+  }
+
+  async refreshPack(owner: PackTaskOwnerContext): Promise<void> {
+    if (!this.packMetadata) return;
+    const session = this.provider.packAgentTaskSession?.(owner.packId);
+    if (!session) return;
+    const listed = await session.rpc.tasks.list();
+    const tasks = listed.tasks.filter((task): task is TaskAgentInfo => task.type === "agent");
+    await this.packMetadata.syncPackAgentTasks(owner, session.sessionId, await Promise.all(
+      tasks.map(async (task) => {
+        const progress = await session.rpc.tasks.getProgress({ id: task.id });
+        return { task, progress };
+      }),
+    ));
+    await this.recordPackEvents(owner, session.sessionId, await session.getEvents());
+  }
+
+  refreshPackAfterEvent(owner: PackTaskOwnerContext, event: SessionEvent): Promise<void> {
+    if (!shouldRefreshAgentTasks(event)) return Promise.resolve();
+    return this.coalesceRefresh(`pack:${owner.packId}`, () => this.refreshPack(owner));
+  }
+
+  async listPackConversations(owner: PackTaskOwnerContext): Promise<ConversationRecord[]> {
+    if (!this.packMetadata) return [];
+    return this.packMetadata.listPackConversations(owner);
+  }
+
   async transcript(
     context: OpenProjectContext,
-    request: ConversationTranscriptRequest,
+    request: ProjectConversationTranscriptRequest,
   ): Promise<ConversationTranscript | null> {
+    if (request.owner.ownerType !== "project" || request.owner.ownerId !== context.project.id) {
+      throw new Error("The conversation owner does not match the open Project.");
+    }
     const binding = await this.metadata.agentTaskBinding(context, request.conversationId);
     if (!binding) return null;
     const session = this.provider.projectAgentTaskSession(context.project.id);
@@ -88,18 +144,73 @@ export class AgentTasksAdapter {
     return this.metadata.transcript(context, request);
   }
 
+  async packTranscript(
+    owner: PackTaskOwnerContext,
+    request: PackConversationTranscriptRequest,
+  ): Promise<ConversationTranscript | null> {
+    if (request.owner.ownerType !== "pack" || request.owner.ownerId !== owner.packId) {
+      throw new Error("The conversation owner does not match the resolved Pack.");
+    }
+    if (!this.packMetadata) return null;
+    const binding = await this.packMetadata.packAgentTaskBinding(owner, request.conversationId);
+    if (!binding) return null;
+    const session = this.provider.packAgentTaskSession?.(owner.packId);
+    if (!session || session.sessionId !== binding.parentSessionId) {
+      return this.packMetadata.packTranscript(owner, request);
+    }
+    const events = await session.getEvents();
+    const key = this.eventKey(binding.parentSessionId, binding.agentTaskId);
+    const combined = [...new Map([
+      ...(this.events.get(key) ?? []),
+      ...events.filter((event) => event.agentId === binding.agentTaskId),
+    ].map((event) => [event.id, event])).values()];
+    this.events.set(key, combined);
+    await this.recordPackEvents(owner, binding.parentSessionId, combined);
+    return this.packMetadata.packTranscript(owner, request);
+  }
+
+  async setPackConversationRoute(
+    owner: PackTaskOwnerContext,
+    request: PackConversationRouteRequest,
+  ): Promise<ConversationRoute> {
+    if (!this.packMetadata) {
+      throw new Error("Pack task metadata storage is unavailable.");
+    }
+    return this.packMetadata.setPackConversationRoute(owner, request);
+  }
+
   async send(
     context: OpenProjectContext,
     route: ConversationRoute,
     message: string,
   ): Promise<{ sent: boolean; error?: string }> {
+    if (route.ownerType && (route.ownerType !== "project" || (route.ownerId && route.ownerId !== context.project.id))) {
+      throw new Error("The conversation route does not belong to the open Project.");
+    }
     const binding = await this.metadata.agentTaskBinding(context, route.conversationId);
     if (!binding) return { sent: false, error: "The selected conversation is not an agent task." };
     const session = this.requireSession(context, binding.parentSessionId);
     return session.rpc.tasks.sendMessage({ id: binding.agentTaskId, message });
   }
 
-  observe(event: { projectId: string; parentSessionId: string; event: SessionEvent }): void {
+  async sendPack(
+    owner: PackTaskOwnerContext,
+    route: ConversationRoute,
+    message: string,
+  ): Promise<{ sent: boolean; error?: string }> {
+    if (route.ownerType !== "pack" || route.ownerId !== owner.packId) {
+      throw new Error("The conversation route does not belong to the resolved Pack.");
+    }
+    if (!this.packMetadata) {
+      return { sent: false, error: "Pack task metadata storage is unavailable." };
+    }
+    const binding = await this.packMetadata.packAgentTaskBinding(owner, route.conversationId);
+    if (!binding) return { sent: false, error: "The selected conversation is not an agent task." };
+    const session = this.requirePackSession(owner, binding.parentSessionId);
+    return session.rpc.tasks.sendMessage({ id: binding.agentTaskId, message });
+  }
+
+  observe(event: AgentTaskEventNotification): void {
     const agentId = event.event.agentId;
     if (!agentId) return;
     const key = this.eventKey(event.parentSessionId, agentId);
@@ -110,10 +221,44 @@ export class AgentTasksAdapter {
     this.events.set(key, next);
   }
 
+  private coalesceRefresh(key: string, run: () => Promise<void>): Promise<void> {
+    const existing = this.refreshes.get(key);
+    if (existing) {
+      existing.rerun = true;
+      existing.run = run;
+      return existing.promise;
+    }
+    const pending = {
+      promise: Promise.resolve(),
+      rerun: false,
+      run,
+    };
+    pending.promise = (async () => {
+      try {
+        do {
+          pending.rerun = false;
+          await pending.run();
+        } while (pending.rerun);
+      } finally {
+        this.refreshes.delete(key);
+      }
+    })();
+    this.refreshes.set(key, pending);
+    return pending.promise;
+  }
+
   private requireSession(context: OpenProjectContext, parentSessionId: string): AgentTaskSession {
     const session = this.provider.projectAgentTaskSession(context.project.id);
     if (!session || session.sessionId !== parentSessionId) {
       throw new Error("The Project parent agent session is no longer active.");
+    }
+    return session;
+  }
+
+  private requirePackSession(owner: PackTaskOwnerContext, parentSessionId: string): AgentTaskSession {
+    const session = this.provider.packAgentTaskSession?.(owner.packId);
+    if (!session || session.sessionId !== parentSessionId) {
+      throw new Error("The Pack parent agent session is no longer active.");
     }
     return session;
   }
@@ -126,6 +271,17 @@ export class AgentTasksAdapter {
       return event.agentId && message ? [{ agentTaskId: event.agentId, message }] : [];
     });
     await this.metadata.recordAgentTaskMessages(context, parentSessionId, messages);
+  }
+
+  private async recordPackEvents(
+    owner: PackTaskOwnerContext, parentSessionId: string, events: SessionEvent[],
+  ): Promise<void> {
+    if (!this.packMetadata) return;
+    const messages = events.flatMap((event) => {
+      const message = this.message(event);
+      return event.agentId && message ? [{ agentTaskId: event.agentId, message }] : [];
+    });
+    await this.packMetadata.recordPackAgentTaskMessages(owner, parentSessionId, messages);
   }
 
   private message(event: SessionEvent): ChatHistoryEntry | undefined {
@@ -145,4 +301,15 @@ export class AgentTasksAdapter {
   private eventKey(parentSessionId: string, agentId: string): string {
     return `${parentSessionId}:${agentId}`;
   }
+}
+
+export function shouldRefreshAgentTasks(event: Pick<SessionEvent, "type">): boolean {
+  return ![
+    "assistant.intent",
+    "assistant.message_delta",
+    "assistant.reasoning",
+    "assistant.reasoning_delta",
+    "skill.invoked",
+    "tool.execution_progress",
+  ].includes(event.type);
 }

@@ -9,7 +9,8 @@ import { stringify as stringifyYaml } from "yaml";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const smokeRunId = `${process.pid}-${Date.now()}`;
 const themeOnly = process.argv.includes("--theme-only");
-const c2VisualOnly = process.argv.includes("--c2-visual-only");
+const projectStoryboardOnly = process.argv.includes("--project-storyboard-only");
+const c2VisualOnly = process.argv.includes("--c2-visual-only") || projectStoryboardOnly;
 const c4LifecycleOnly = process.argv.includes("--c4-lifecycle-only");
 const autosaveOnly = process.argv.includes("--autosave-only");
 const packagedArgumentIndex = process.argv.indexOf("--packaged");
@@ -40,6 +41,14 @@ const recentMissingPath = path.join(workspace, "missing-project", "demo.yaml");
 const recentListPath = path.join(userDataDirectory, "recent-projects.json");
 const mediaPath = path.join(workspace, "source.png");
 const externalSvgPath = path.join(workspace, "external.svg");
+const homeEditions = themeOnly ? [{
+  schemaVersion: 1,
+  id: "review-edition",
+  name: "Default",
+  referenceIds: [],
+  reviewState: "draft",
+  story: { cues: [{ id: "review-cue", narration: "Review this step.", actions: [] }] }
+}] : [];
 
 let workspaceExists = false;
 try {
@@ -100,7 +109,7 @@ await writeFile(
     name: "Recent A",
     description: "Recent-project smoke fixture A.",
     references: [],
-    editions: []
+    editions: homeEditions
   })
 );
 await writeFile(
@@ -111,7 +120,7 @@ await writeFile(
     name: "Recent B",
     description: "Recent-project smoke fixture B.",
     references: [],
-    editions: []
+    editions: homeEditions
   })
 );
 for (const [projectFilePath, projectId] of [
@@ -127,12 +136,24 @@ for (const [projectFilePath, projectId] of [
     .update(projectId)
     .digest("hex");
   const instanceId = `${projectId}-canvas`;
+  const sessionId = "11111111-1111-4111-8111-111111111111";
   await writeFile(path.join(userDataDirectory, "m1b-chat", `${key}.json`), `${JSON.stringify({
     schemaVersion: 2,
     projectId,
-    projectVersion: "0".repeat(64),
-    messages: [],
-    sessions: [],
+    projectVersion: themeOnly
+      ? createHash("sha256").update(await readFile(projectFilePath)).digest("hex")
+      : "0".repeat(64),
+    messages: themeOnly ? [{
+      id: `${projectId}-review`,
+      role: "assistant",
+      text: "Review this change.",
+      createdAt: "2026-11-30T00:00:00.000Z",
+      outcome: "candidate",
+      sessionId,
+      targetEditionIds: ["review-edition"],
+      deliveryOutcome: "sent"
+    }] : [],
+    sessions: themeOnly ? [{ id: sessionId, editionIds: ["review-edition"], archived: false }] : [],
     canvases: [{ instanceId, type: "project", projectId }],
     activeCanvasInstanceId: instanceId,
     selectedEditionId: null
@@ -147,7 +168,7 @@ await writeFile(recentListPath, `${JSON.stringify({
     { name: "Unavailable project", projectFilePath: recentMissingPath },
     { name: "Recent A", projectFilePath: recentProjectAPath },
     { name: "Recent B", projectFilePath: recentProjectBPath }
-  ]
+  ].filter((entry) => !themeOnly || entry.projectFilePath !== recentMissingPath)
 }, null, 2)}\n`);
 if (c2VisualOnly) {
   await writeFile(
@@ -169,7 +190,12 @@ if (c2VisualOnly) {
             {
               id: "c2-visual-cue",
               narration: "Introduce the demo with a clear first step.",
-              actions: []
+              actions: projectStoryboardOnly ? [{
+                id: "c2-visual-action",
+                kind: "click",
+                summary: "Open the project workspace.",
+                target: "Project navigation"
+              }] : []
             },
             {
               id: "c2-visual-cue-remove",
@@ -221,6 +247,8 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_EXTERNAL_SVG_PATH: externalSvgPath,
   DEMO_CREATOR_SMOKE_USER_DATA: userDataDirectory,
   DEMO_CREATOR_SMOKE_C2_VISUAL_ONLY: c2VisualOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_PROJECT_STORYBOARD_ONLY: projectStoryboardOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_HOME_INBOX: themeOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,

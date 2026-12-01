@@ -315,11 +315,7 @@ export function appendBrowserCanvasControls(
     : null;
   const activity = props.dependencies.textElement(
     "span",
-    agentDriving
-      ? action
-        ? `Agent is ${action.label.charAt(0).toLowerCase()}${action.label.slice(1)}`
-        : "Agent is using this tab"
-      : "You are browsing",
+    browserDriverStatusText(state, agentDriving, action?.label ?? null),
     "reference-browser-driver-label reference-browser-driver-label-full",
   );
   activity.setAttribute("aria-live", "polite");
@@ -353,6 +349,44 @@ export function appendBrowserCanvasControls(
   statusBar.append(divider);
   statusBar.append(createViewportMenu(props));
   panel.append(statusBar);
+}
+
+export function browserUserHasControl(
+  state: ReferenceBrowserStateV3 | null,
+  agentDriving: boolean,
+): boolean {
+  return !agentDriving &&
+    state?.kind === "ready" &&
+    state.active === true &&
+    state.visible &&
+    !state.overlayHidden &&
+    state.controlState === "manual" &&
+    state.manualInputEnabled === true;
+}
+
+export function browserDriverStatusText(
+  state: ReferenceBrowserStateV3 | null,
+  agentDriving: boolean,
+  actionLabel?: string | null,
+): string {
+  if (agentDriving) {
+    return actionLabel
+      ? `Agent is ${actionLabel.charAt(0).toLowerCase()}${actionLabel.slice(1)}`
+      : "Agent is using this tab";
+  }
+  if (browserUserHasControl(state, false)) return "You are browsing";
+  if (state?.controlState === "taking-over") return "Taking control…";
+  if (state?.controlState === "returning") return "Returning control…";
+  if (state?.controlState === "app") return "App controls this tab";
+  if (state?.kind === "ready" &&
+      (!state.visible || state.overlayHidden || state.active !== true)) {
+    return "Browser view is hidden";
+  }
+  if (state?.kind === "ready" && state.controlState === "manual" &&
+      state.manualInputEnabled !== true) {
+    return "Browser input is disabled";
+  }
+  return "Browser is stopped";
 }
 
 export function browserAgentIsDriving(props: Pick<

@@ -113,7 +113,8 @@ import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
 import { readProjectLayout } from "./project-layout.js";
 import { registerConversationIpc, sameProjectPath } from "./conversation-ipc.js";
-import { AgentTasksAdapter } from "./agent-tasks.js";
+import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
+import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
 import { chatStreamChannel } from "../shared/chat-stream.js";
@@ -510,15 +511,32 @@ copilot.setProjectSessionPersistence({
     await chatMetadata.updateCopilotSessionCanvases(context, sessionId, openCanvases, bindings);
   },
 });
-const agentTasks = new AgentTasksAdapter(copilot, chatMetadata);
+const packTaskMetadata = new PackTaskMetadataStore(app.getPath("userData"));
+const agentTasks = new AgentTasksAdapter(copilot, chatMetadata, packTaskMetadata);
 copilot.onAgentTaskEvent((event) => {
   agentTasks.observe(event);
-  if ((event.event.type === "user.message" || event.event.type === "assistant.message") &&
-      projectStore.hasOpenProject()) {
+  if (!shouldRefreshAgentTasks(event.event)) return;
+  if (event.ownerType === "pack" && event.packId) {
+    void packWorkspaces.resolvePackTaskOwner(event.packId)
+      .then((packOwner) => agentTasks.refreshPackAfterEvent(packOwner, event.event))
+      .catch((error: unknown) => console.error("Pack agent task history could not be saved:", error))
+      .finally(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send("conversation:records-changed");
+        }
+      });
+    return;
+  }
+  if (projectStore.hasOpenProject()) {
     const context = projectStore.getOpenProjectContext();
     if (context.project.id === event.projectId) {
-      void agentTasks.refresh(context).catch((error: unknown) =>
-        console.error("Agent task history could not be saved:", error));
+      void agentTasks.refreshAfterEvent(context, event.event)
+        .catch((error: unknown) => console.error("Agent task history could not be saved:", error))
+        .finally(() => {
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send("conversation:records-changed");
+          }
+        });
     }
   }
 });
@@ -844,8 +862,12 @@ packWorkspaces = new PackCreatorWorkspaceService({
   countPackProjectUses: (packId) => {
     if (!projectStore.hasOpenProject()) return 0;
     const project = projectStore.getSavedProject();
-    return project.editions.some((edition) =>
-      edition.story.cues.some((cue) => cue.componentRef?.packId === packId)) ? 1 : 0;
+    const linked = project.packDependencies?.some(
+      (dependency) => dependency.packId === packId
+    ) === true;
+    const usedByCue = project.editions.some((edition) =>
+      edition.story.cues.some((cue) => cue.componentRef?.packId === packId));
+    return linked || usedByCue ? 1 : 0;
   },
   ensureOriginApprovedForPack: async (window, targetUrl, packScopeKey) => {
     const control = getBrowserAgentControl(window as BrowserWindow) as ReturnType<typeof getBrowserAgentControl> & {
@@ -1993,6 +2015,8 @@ const projectLifecycleIpcOptions: ProjectLifecycleIpcOptions = {
   flushPendingProject: () => autosave.flush(),
   openProjectFile,
   isProjectBusy: projectOperationBusy,
+  packLibrary,
+  onProjectPackDependenciesChanged: () => chat.invalidateForProjectWrite(),
   clearProjectTransient: () => {
     chat.clearTransient();
     resources.clear();
@@ -2092,6 +2116,9 @@ registerConversationIpc({
   agentTasks,
   listPackConversations: (window) =>
     packWorkspaces.listConversations(window as ReferenceBrowserWindow),
+  listPackTaskConversations: async () =>
+    packTaskMetadata.listAllPackConversations(await packWorkspaces.listPackTaskOwners()),
+  resolvePack: (packId) => packWorkspaces.resolvePackTaskOwner(packId),
 });
 
 ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {

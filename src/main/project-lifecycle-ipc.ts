@@ -3,8 +3,11 @@ import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, MessageBoxOptions } fr
 import type { OpenProjectResponse, ProjectSnapshot } from "../shared/ipc.js";
 import {
   projectIpcChannels,
+  type ProjectPackDependencyInspection,
   type ProjectMigrationResult
 } from "../shared/project-ipc.js";
+import { projectPackDependencySchema, validateProject } from "../shared/validation.js";
+import type { PackLibraryStore } from "./pack-library-store.js";
 import type { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import type { ProjectSettingsStore } from "./project-settings-store.js";
 import type { ProjectStore } from "./project-store.js";
@@ -31,6 +34,11 @@ export interface ProjectLifecycleIpcOptions {
   isProjectBusy: () => boolean;
   clearProjectTransient: () => void;
   flushPendingProject?: () => Promise<unknown>;
+  packLibrary?: Pick<
+    PackLibraryStore,
+    "inspectProjectDependency" | "withVerifiedProjectDependency"
+  >;
+  onProjectPackDependenciesChanged?: () => void;
 }
 
 export interface ProjectCreationAttempt {
@@ -52,6 +60,10 @@ export async function createProjectWithLifecycle(
 } | null> {
   const window = options.requireTrustedWindow(event);
   assertProjectIdle(options, "Wait for the current operation to finish.");
+  const requestedProject = validateProject(value);
+  if (requestedProject.schemaVersion === 3) {
+    throw new Error("Create the Project first, then link an accepted Pack through the Project Pack action.");
+  }
   if (attempt && !attempt.isCurrent()) {
     throw new Error("The Welcome project request is no longer current.");
   }
@@ -73,7 +85,7 @@ export async function createProjectWithLifecycle(
       if (attempt && !attempt.isCurrent()) {
         throw new Error("The Welcome project request is no longer current.");
       }
-      return options.lifecycle.createDedicated(parentDirectory, value, attempt ? {
+      return options.lifecycle.createDedicated(parentDirectory, requestedProject, attempt ? {
         creationId: attempt.creationId,
         ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {}),
         ...(attempt.onTargetChosen ? { onTargetChosen: attempt.onTargetChosen } : {})
@@ -115,6 +127,56 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
 
   options.ipcMain.handle(projectIpcChannels.projectCreate, (event, value: unknown) =>
     createProjectWithLifecycle(options, event, value));
+
+  options.ipcMain.handle(projectIpcChannels.projectPackInspect, async (event, value: unknown) => {
+    options.requireTrustedWindow(event);
+    const expectedVersion = requiredString(value, "Project version");
+    if (!options.packLibrary) throw new Error("The accepted Pack library is unavailable.");
+    const initial = options.projectStore.getOpenProjectContext();
+    await options.projectStore.assertCurrentVersion(expectedVersion);
+    const inspections = await Promise.all((initial.project.packDependencies ?? [])
+      .map((dependency) => options.packLibrary!.inspectProjectDependency(dependency)));
+    await options.projectStore.assertCurrentVersion(expectedVersion);
+    if (options.projectStore.getOpenProjectContext().filePath !== initial.filePath) {
+      throw new Error("The open Project changed. Reload it and inspect the Pack links again.");
+    }
+    return inspections satisfies ProjectPackDependencyInspection[];
+  });
+
+  options.ipcMain.handle(projectIpcChannels.projectPackAdd, async (event, expected: unknown, value: unknown) => {
+    options.requireTrustedWindow(event);
+    assertProjectIdle(options, "Wait for the current operation to finish before linking a Pack.");
+    if (!options.packLibrary) throw new Error("The accepted Pack library is unavailable.");
+    await options.flushPendingProject?.();
+    const expectedVersion = requiredString(expected, "Project version");
+    await options.projectStore.assertCurrentVersion(expectedVersion);
+    const dependency = projectPackDependencySchema.parse(value);
+    const result = await options.packLibrary.withVerifiedProjectDependency(
+      dependency,
+      async () => {
+        await options.projectStore.assertCurrentVersion(expectedVersion);
+        return options.projectStore.addPackDependency(dependency, expectedVersion);
+      }
+    );
+    try {
+      options.onProjectPackDependenciesChanged?.();
+    } catch { /* The Project commit remains successful. */ }
+    return result;
+  });
+
+  options.ipcMain.handle(projectIpcChannels.projectPackRemove, async (event, expected: unknown, value: unknown) => {
+    options.requireTrustedWindow(event);
+    assertProjectIdle(options, "Wait for the current operation to finish before unlinking a Pack.");
+    await options.flushPendingProject?.();
+    const expectedVersion = requiredString(expected, "Project version");
+    await options.projectStore.assertCurrentVersion(expectedVersion);
+    const dependency = projectPackDependencySchema.parse(value);
+    const result = await options.projectStore.removePackDependency(dependency, expectedVersion);
+    try {
+      options.onProjectPackDependenciesChanged?.();
+    } catch { /* The Project commit remains successful. */ }
+    return result;
+  });
 
   options.ipcMain.handle(projectIpcChannels.projectSettingsLoad, async (event, value: unknown) => {
     options.requireTrustedWindow(event);

@@ -1363,21 +1363,35 @@ per call, stage selected inputs, write into worker scratch space, validate
 bounded outputs before adoption, and stop the process tree on cancellation.
 Reject execution when MXC is unavailable.
 
-**Future M2 integration:**
+###### Project Pack references — Accepted
 
-- **PIPE-RESOURCE-M2-1 — Reference packs:** Once M2 implements the accepted
-  Product Pack library and approved Pack format, Resources must let the
-  author add an accepted Pack version to the project as a reference. This
-  follows checkpoint 4 in the [M2 roadmap](./milestone-roadmap.md#m2--capture-packs-and-preview)
-  and the [Product Packs specification](./product-packs.md). Here a reference
-  pack is that existing versioned Product Pack concept, not a new package
-  type or a ZIP of arbitrary resources. Keep Pack-owned references separate
-  from project references, preserve exact version/compatibility rules, and
-  use the future approved Demo/Pack link contract. Do not invent a
-  `Reference.kind: pack` schema now. M1/M1b must not show a fake enabled
-  Add pack control or add speculative Pack storage, playback, capture,
-  or publishing. Adding a Pack will not authorize sending its contents to
-  Copilot; the same explicit selection and disclosed-content rules apply.
+- **PIPE-RESOURCE-M2-1 — Link a whole Pack.** In M2, an author can add
+  an accepted version of a whole Pack from Project References. This
+  applies to component Packs, icon Packs, and other supported Pack kinds.
+  Store a Project Pack dependency with the Pack ID, exact version, and
+  package content hash. Show the dependency in Project References.
+  Follow [PACK-30](./product-packs.md#pack-ownership-and-project-dependencies--accepted)
+  for Pack validation and use. The link leaves the Pack and its Resources
+  in the Pack library. It contains no component or icon ID and does not
+  create a cue mapping, asset selection, or edition reference ID.
+  Adding a link does not send Pack contents to Copilot. Keep the existing
+  selection and Send disclosure rules.
+- **Preserve existing Project references.** Store Pack dependencies
+  separately from `DemoProject.references`. Do not add a `Reference.kind`,
+  rewrite a saved URL or file reference, or change its ID or edition links.
+  A Project without Pack dependencies opens with no Pack links and needs
+  no migration. Removing a Pack link removes the Project dependency,
+  not the Pack or existing cue or icon bindings. Keep the action out of
+  M1/M1b. This follows checkpoint 4 in the
+  [M2 roadmap](./milestone-roadmap.md#m2--capture-packs-and-preview).
+- **Reject unsupported Pack links.** App versions without Pack link
+  support refuse to open or save a Project with links and leave its
+  files unchanged. Opening reports an unsupported format. If the older
+  app already had the Project open when a newer app added a link, saving
+  fails with an unsupported-format or changed-Project error. Reopen in
+  an app that supports Pack links. The
+  [accepted Project Pack link storage design](../architecture/decisions/0009-m1-project-file-layout.md#project-pack-link-storage--accepted)
+  defines the manifest and recovery formats.
 
 #### Project navigation and settings extension (Proposed)
 
@@ -3137,7 +3151,9 @@ M1/M1b closeout.
 | Version-1 nested-YAML projects remain compatible; storage migration is explicit (`PIPE-PROJECT-UI-5`). | Open, edit, save, and reopen version-1 projects with zero, one, and multiple editions without conversion. Separately test explicit version-1-to-version-2 migration: cancellation, source change, staged failure, interruption before/after manifest commit, recovery, and older-app open. Compare original bytes and media; assert no silent conversion or loss. | Partial; legacy saves remain unchanged. Migration Cancel preserves exact source bytes. Confirm preserves stories and saved OFF policy and adds `defaultEditionId` only when missing. No data migration occurs on open or save. Broader older-app and source-change cases remain unverified. |
 | Delete affects only a dedicated app-owned project folder (`PIPE-PROJECT-DELETE-1`–`3`). | Create a fresh project under a selected parent and verify the app creates a unique child folder and durable ownership record. With fake trash and filesystem-identity adapters, test exact confirmation, Cancel, missing or mismatched registry/marker tokens, path/identity swap, unknown folder entries, protected roots, junctions/symlinks, dirty/busy/runtime guards, unavailable trash, partial moves, and catalog failure. Verify a shared/legacy folder cannot be deleted until an explicit copy migration validates source and destination; cancellation/failure leaves source bytes unchanged and does not register ownership. Assert no permanent fallback, late mutation, or replay. A separately isolated Windows Recycle Bin check remains required. | Planned |
 | The version 2 folder layout commits and recovers as one project (`PIPE-PROJECT-UI-5`). | Validate manifest and edition schema versions, exact ordered ID/file agreement, added/removed editions, unknown fields, and source-version conflicts. Inject interruption after journal publication, each edition replacement, manifest replacement, and cleanup. Restart: old manifest hash must roll back; new manifest hash must roll forward; any other hash must preserve files and block writes. After interruptions on both rollback and roll-forward paths, externally change an affected `edition.yaml` to a third hash; assert recovery detects it before any mutation, preserves every live file and all staged backups, and blocks writes. Also test an unexpected staging or affected live path. Verify byte-for-byte version-1 compatibility, explicit migration cancellation/source-change/failure, successful full validation before switch, and rejection by an older reader without rewrite. | Verified for C6's automated scope: physical-layout tests passed 26/26, including manifest-last staging, journal recovery, third-hash refusal, unchanged source bytes, and retry after staging and pre-manifest ENOSPC failures. Final package and native-shell checks remain tracked in the [roadmap](./milestone-roadmap.md#m1m1b-completion-plan). |
-| M2 reference packs are reserved for the real Pack capability (`PIPE-RESOURCE-M2-1`). | In M1/M1b, verify no fake enabled control or Pack schema/scaffolding. At M2, test adding an accepted pinned Pack through the approved Demo/Pack contract without moving Pack references or auto-sending its contents. | Planned |
+| Whole-Pack links preserve existing Project records (`PIPE-RESOURCE-M2-1`). | Open a Project from before Pack links. Verify no links and no rewrite. Add an accepted Pack version, save, reopen, and remove the link. Verify the dependency stores its ID, version, and hash. Compare existing reference records, files, edition links, cue and icon bindings, and Pack Resources before and after. Verify linking sends no Pack content. Verify M1/M1b has no enabled Pack-link action. | Planned |
+| Pack links keep the existing file layout (`PIPE-RESOURCE-M2-1`). | In a supporting app, add the first link and remove the last link for both layouts. Verify linked manifests use version `3` with a nonempty `packDependencies` list, and unlinking restores the original manifest version. Verify edition files retain their version and records. Reject a version `3` manifest with an empty list, invalid Pack identity, or mixed layout fields without rewriting it. | Planned |
+| Older app versions refuse linked Projects without changing files (`PIPE-RESOURCE-M2-1`). | Add a link to a single-file Project and a split-layout Project. In app versions that predate links, try to open each Project and save a snapshot opened before the link was added. Verify open and save fail, the app does not load the linked Project, and Project files and reference bytes remain identical. For the split layout, interrupt a link-related save before and after the manifest replacement. Verify the older recovery path refuses the journal before installing or deleting files and preserves the journal and backups. Reopen in a supporting version. Verify recovery restores the exact pre-save or committed state. | Planned |
 
 The following criteria remain planned for later milestones:
 
@@ -3224,8 +3240,9 @@ button. The related edition Changes-tab removal preserves review functions
 in the editor under amended CHAT-48/49.
 
 The Resources/project additions remain Proposed except for the bounded C4 and
-D6 scopes. The PIPE-RESOURCE-12 video architecture is also accepted, as
-recorded in [ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md).
+D6 scopes and PIPE-RESOURCE-M2-1. The PIPE-RESOURCE-12 video architecture is
+also accepted, as recorded in
+[ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md).
 The author choices recorded for this proposal are URL references without
 downloads, no manual link type, paste/drop/files, editable LLM titles and
 descriptions, automatic enrichment **ON by default** with a per-project OFF

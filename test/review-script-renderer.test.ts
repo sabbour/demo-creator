@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { chromium } from "playwright-core";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -334,6 +335,55 @@ test("the copy button exists only in the active editor heading", async () => {
   assert.doesNotMatch(changes, /copy-review-button|Copy for review/);
 
   const css = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
-  assert.match(css, /\.edition-heading-actions\s*\{[^}]*flex-wrap:\s*wrap/s);
+  assert.match(css, /\.edition-heading-actions\s*\{[^}]*flex-wrap:\s*nowrap/s);
   assert.match(css, /@container edition \(inline-size < 460px\)[\s\S]*?\.edition-heading-actions/);
+});
+
+test("edition heading keeps the title readable and actions on one row at normal width", async () => {
+  const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 300 } });
+    await page.setContent(`<!doctype html><style>${styles}
+      body { margin: 0; font: 14px/20px "Segoe UI", sans-serif; }
+      .edition-document { width: 640px; padding: 24px; box-sizing: border-box; }
+      input, button { box-sizing: border-box; font: inherit; min-height: 32px; }
+    </style>
+      <div class="edition-document" style="container-name: edition; container-type: inline-size">
+        <div class="page-heading edition-heading">
+          <div><input class="edition-title-input" value="Default edition with a full title"></div>
+          <div class="edition-heading-actions">
+            <span class="edition-story-count">3 cues · 4 actions</span>
+            <button class="button button-primary">Mark reviewed</button>
+            <button class="button button-quiet">Copy for review</button>
+            <span class="state-badge draft">Draft</span>
+            <button class="document-menu-trigger">...</button>
+          </div>
+        </div>
+      </div>`);
+    const geometry = await page.evaluate(() => {
+      const heading = document.querySelector<HTMLElement>(".edition-heading")!;
+      const title = heading.querySelector<HTMLInputElement>(".edition-title-input")!;
+      const actions = heading.querySelector<HTMLElement>(".edition-heading-actions")!;
+      const titleRect = title.getBoundingClientRect();
+      const actionRects = Array.from(actions.children).map((child) =>
+        (child as HTMLElement).getBoundingClientRect());
+      return {
+        titleWidth: titleRect.width,
+        titleOverflows: title.scrollWidth > title.clientWidth,
+        actionsSameRow: actionRects.every((rect) =>
+          Math.abs((rect.top + rect.height / 2) -
+            (actionRects[0]!.top + actionRects[0]!.height / 2)) < 4),
+        actionsBelowTitle: actions.getBoundingClientRect().top >= titleRect.bottom,
+        headingOverflow: heading.scrollWidth > heading.clientWidth,
+      };
+    });
+    assert.ok(geometry.titleWidth >= 200);
+    assert.equal(geometry.titleOverflows, false);
+    assert.equal(geometry.actionsSameRow, true, JSON.stringify(geometry));
+    assert.equal(geometry.actionsBelowTitle, true, JSON.stringify(geometry));
+    assert.equal(geometry.headingOverflow, false);
+  } finally {
+    await browser.close();
+  }
 });

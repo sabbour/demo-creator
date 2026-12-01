@@ -1661,8 +1661,9 @@ test("chat metadata validates Project parent ownership and persists recipient ro
         const restoredTask = (await restarted.listConversations(context)).find(
           (record) => record.agentTaskId === "runtime-agent-task",
         )!;
-        assert.equal(restoredTask.status, "needs-you");
-        assert.match(restoredTask.label, /Interrupted$/);
+        assert.equal(restoredTask.status, "interrupted");
+        assert.equal(restoredTask.taskState, "interrupted");
+        assert.equal(restoredTask.label, "Inspect the Project");
         assert.equal((await restarted.load(context)).state.sessions[0]?.agentStatus, "interrupted");
         const transcript = await restarted.transcript(context, {
           owner: { ownerType: "project", ownerId: context.project.id, projectFilePath: context.filePath },

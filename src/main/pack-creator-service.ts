@@ -111,6 +111,7 @@ export interface PackCreatorModel {
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
     activityRequestId?: string,
+    packId?: string,
   ): Promise<unknown>;
   generateIconPackChatResponse?(
     prompt: string,
@@ -120,6 +121,7 @@ export interface PackCreatorModel {
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
     activityRequestId?: string,
+    packId?: string,
   ): Promise<unknown>;
   generatePackIntakeResponse?(
     prompt: string,
@@ -128,6 +130,7 @@ export interface PackCreatorModel {
     context?: string,
     onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     onMessageDelta?: (delta: string) => void,
+    packId?: string,
   ): Promise<unknown>;
   generatePackLibraryChatResponse?(
     prompt: string,

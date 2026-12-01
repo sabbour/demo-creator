@@ -15,6 +15,7 @@ import {
   packIconPreviewHandleReadSchemaV2,
   packIconPreviewHandleSchemaV2,
   packIconPreviewRequestSchemaV2,
+  normalizePackIconDiscoveredInventoryV2,
   type PackIconCollectionDraftPackageV2,
   type PackIconCollectionWorkspaceSnapshotV2,
   type PackIconPreviewHandleV2,
@@ -537,7 +538,7 @@ export class PackIconCollectionWorkspaceService {
     if (inventory && !workspace.snapshot.discoveredInventory) {
       workspace.snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
         ...workspace.snapshot,
-        discoveredInventory: inventory,
+        discoveredInventory: normalizePackIconDiscoveredInventoryV2(inventory),
       });
       await this.options.store.save(workspace);
     }
@@ -554,6 +555,23 @@ export class PackIconCollectionWorkspaceService {
     const open = this.byId.get(workspaceId);
     if (open) await this.close(open.window);
     return this.options.store.delete(workspaceId);
+  }
+
+  async rollbackCreated(
+    window: ReferenceBrowserWindow,
+    workspaceIdValue: unknown,
+    ownerIsCurrent: () => boolean,
+  ): Promise<void> {
+    const workspaceId = packIdSchema.parse(workspaceIdValue);
+    const open = this.open.get(window);
+    if (!open || open.snapshot.workspaceId !== workspaceId || !ownerIsCurrent()) {
+      throw new Error("The Pack workspace owner changed during cleanup.");
+    }
+    const closed = await this.close(window, workspaceBinding(open.snapshot));
+    if (!closed) throw new Error("The incomplete icon Pack workspace could not be closed.");
+    if (!ownerIsCurrent()) throw new Error("The Pack workspace owner changed during close.");
+    const deleted = await this.options.store.delete(workspaceId);
+    if (!deleted) throw new Error("The incomplete icon Pack workspace could not be removed.");
   }
 
   currentSnapshot(window: ReferenceBrowserWindow): PackIconCollectionWorkspaceSnapshotV2 | null {
@@ -670,7 +688,7 @@ export class PackIconCollectionWorkspaceService {
     const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       revision: workspace.snapshot.revision + 1,
-      discoveredInventory: structuredClone(summary),
+      discoveredInventory: normalizePackIconDiscoveredInventoryV2(summary),
     });
     await this.saveAndPublish(window, { ...workspace, snapshot: next });
     return next;
@@ -687,6 +705,10 @@ export class PackIconCollectionWorkspaceService {
     if (task) {
       task.controller.abort();
       await task.completion;
+    }
+    if (this.open.get(window) !== workspace ||
+        this.byId.get(workspace.snapshot.workspaceId)?.workspace !== workspace) {
+      return false;
     }
     this.invalidatePreviewHandles(window);
     this.open.delete(window);
@@ -811,17 +833,10 @@ export class PackIconCollectionWorkspaceService {
     const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       revision: workspace.snapshot.revision + 1,
-      discoveredInventory: {
-        pageUrl: inventory.pageUrl,
-        inventoryHash: inventory.inventoryHash,
-        totalCount: inventory.totalCount,
-        uniqueContentCount: inventory.uniqueContentCount,
-        expectedTotal: inventory.expectedTotal,
-        countGap: inventory.countGap,
-        partial: inventory.partial,
-        unresolvedTargets: inventory.unresolvedTargets,
+      discoveredInventory: normalizePackIconDiscoveredInventoryV2({
+        ...inventory,
         discoveredAt: new Date().toISOString(),
-      },
+      }),
     });
     await this.saveAndPublish(window, { ...workspace, snapshot: next });
     return inventory;

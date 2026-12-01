@@ -28,17 +28,47 @@ function record(sessionId: string | null, agentTaskId: string | null): Conversat
   };
 }
 
-function harness(listError?: Error) {
+function harness(options: {
+  failedProjectPaths?: Set<string>;
+  packError?: Error;
+  recentError?: string | null;
+} = {}) {
   const handlers = new Map<string, Handler>();
   const resolved: Array<[string, boolean]> = [];
   const calls: string[] = [];
   const taskDeliveries: string[] = [];
   const parent = record(null, null);
   const task = record("11111111-1111-4111-8111-111111111111", "agent-task-a");
+  const parentB: ConversationRecord = {
+    ...record(null, null),
+    id: "project:project-b:chat",
+    ownerId: "project-b",
+    ownerLabel: "Project B",
+    parentChatId: "project:project-b:chat",
+    recipientId: "project:project-b:chat",
+    projectFilePath: "C:\\projects\\b\\demo.yaml",
+  };
+  const pack: ConversationRecord = {
+    id: "pack:pack-a",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-a",
+    ownerLabel: "Pack A",
+    parentChatId: "library:chat",
+    sessionId: "22222222-2222-4222-8222-222222222222",
+    agentTaskId: "pack-task-a",
+    recipientId: "library:chat",
+    status: "running",
+    label: "Build Pack A",
+    updatedAt: "2026-11-30T00:00:00.000Z",
+    canvas: { type: "pack", instanceId: "pack-a", packWorkspaceId: "pack-a" },
+  };
   const metadata = {
-    listConversations: async () => {
-      if (listError) throw listError;
-      return [parent, task];
+    listConversations: async (context: { filePath: string }) => {
+      if (options.failedProjectPaths?.has(context.filePath)) {
+        throw new Error("metadata file is invalid");
+      }
+      return context.filePath === parentB.projectFilePath ? [parentB] : [parent, task];
     },
     transcript: async (_context: unknown, request: { conversationId: string }) => {
       calls.push(`transcript:${request.conversationId}`);
@@ -55,19 +85,28 @@ function harness(listError?: Error) {
     } as Pick<IpcMain, "handle">,
     requireTrustedWindow: () => ({}) as never,
     listRecentProjects: async () => ({
-      entries: [{ name: "Project A", projectFilePath: parent.projectFilePath! }],
-      error: null,
+      entries: [
+        { name: "Project A", projectFilePath: parent.projectFilePath! },
+        { name: "Project B", projectFilePath: parentB.projectFilePath! },
+      ],
+      error: options.recentError ?? null,
     }),
     resolveProject: async (owner, openForRoute) => {
       resolved.push([owner.projectFilePath, openForRoute]);
       return {
         filePath: owner.projectFilePath,
-        project: { id: "project-a", editions: [] },
+        project: {
+          id: owner.projectFilePath === parentB.projectFilePath ? "project-b" : "project-a",
+          editions: [],
+        },
         version: "a".repeat(64),
       } as never;
     },
     metadata: metadata as never,
-    listPackConversations: async () => [],
+    listPackConversations: async () => {
+      if (options.packError) throw options.packError;
+      return [pack];
+    },
     agentTasks: {
       refresh: async () => {},
       transcript: async () => null,
@@ -77,7 +116,7 @@ function harness(listError?: Error) {
       },
     } as never,
   });
-  return { handlers, resolved, calls, taskDeliveries, parent, task };
+  return { handlers, resolved, calls, taskDeliveries, parent, task, parentB, pack };
 }
 
 test("conversation IPC registers and resolves parent and task transcript requests", async () => {
@@ -131,10 +170,75 @@ test("conversation route opens the requested recent Project before applying the 
   assert.deepEqual(taskDeliveries, [`${task.sessionId}:Continue the task`]);
 });
 
-test("conversation list reports the named Project read failure", async () => {
-  const { handlers } = harness(new Error("metadata file is invalid"));
-  await assert.rejects(
-    async () => handlers.get("conversation:list")!({} as IpcMainInvokeEvent),
-    /Project "Project A" conversations could not be loaded: metadata file is invalid/,
-  );
+test("conversation list preserves healthy owners and returns a scoped Project retry", async () => {
+  const { handlers, parent, parentB, pack } = harness({
+    failedProjectPaths: new Set(["C:\\projects\\a\\demo.yaml"]),
+  });
+  const result = await handlers.get("conversation:list")!({} as IpcMainInvokeEvent) as {
+    records: ConversationRecord[];
+    errors: Array<{ ownerLabel: string; retry: unknown; message: string }>;
+  };
+
+  assert.deepEqual(result.records.map((record) => record.id).sort(), [
+    pack.id,
+    parentB.id,
+  ].sort());
+  assert.equal(result.errors.length, 1);
+  assert.equal(result.errors[0]?.ownerLabel, "Project A");
+  assert.match(result.errors[0]!.message, /metadata file is invalid/);
+  assert.deepEqual(result.errors[0]?.retry, {
+    ownerType: "project",
+    ownerLabel: "Project A",
+    projectFilePath: parent.projectFilePath,
+  });
+
+  test("conversation Project Retry reloads only its failed owner", async () => {
+    const failedProjectPaths = new Set(["C:\\projects\\a\\demo.yaml"]);
+    const { handlers: initialHandlers, parent } = harness({
+      failedProjectPaths,
+    });
+    const initial = await initialHandlers.get("conversation:list")!({} as IpcMainInvokeEvent) as {
+      errors: Array<{ retry: unknown }>;
+    };
+    const retry = initial.errors[0]!.retry;
+    const retryResult = await initialHandlers.get("conversation:list")!(
+      {} as IpcMainInvokeEvent,
+      retry,
+    ) as { records: ConversationRecord[]; errors: unknown[] };
+    assert.deepEqual(retryResult.records, []);
+    assert.equal(retryResult.errors.length, 1);
+
+    failedProjectPaths.clear();
+    const recoveredResult = await initialHandlers.get("conversation:list")!(
+      {} as IpcMainInvokeEvent,
+      retry,
+    ) as { records: ConversationRecord[]; errors: unknown[] };
+    assert.deepEqual(recoveredResult.records.map((record) => record.id).sort(), [
+      parent.id,
+      "11111111-1111-4111-8111-111111111111",
+    ].sort());
+    assert.deepEqual(recoveredResult.errors, []);
+  });
+});
+
+test("conversation list returns healthy Projects when Library loading fails", async () => {
+  const { handlers, parent, task, parentB } = harness({
+    packError: new Error("Library index unavailable"),
+  });
+  const result = await handlers.get("conversation:list")!({} as IpcMainInvokeEvent) as {
+    records: ConversationRecord[];
+    errors: Array<{ ownerType: string; retry: unknown }>;
+  };
+
+  assert.deepEqual(result.records.map((record) => record.id).sort(), [
+    parent.id,
+    task.id,
+    parentB.id,
+  ].sort());
+  assert.equal(result.errors.length, 1);
+  assert.deepEqual(result.errors[0], {
+    ...result.errors[0],
+    ownerType: "library",
+    retry: { ownerType: "library" },
+  });
 });

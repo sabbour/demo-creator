@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionEvent } from "@github/copilot-sdk";
-import { AgentTasksAdapter, type AgentTaskSession } from "../src/main/agent-tasks.js";
+import {
+  AgentTasksAdapter,
+  shouldRefreshAgentTasks,
+  type AgentTaskSession,
+} from "../src/main/agent-tasks.js";
 
 const parentSessionId = "parent-session";
 const agentTaskId = "child-agent";
@@ -162,4 +166,43 @@ test("agent task refresh syncs only tasks reported by the runtime", async () => 
   };
   await new AgentTasksAdapter(provider(session), taskMetadata as never).refresh(context());
   assert.equal(synced.length, 1);
+});
+
+test("agent task event refresh filters deltas and coalesces overlapping meaningful events", async () => {
+  assert.equal(shouldRefreshAgentTasks({ type: "assistant.message_delta" } as never), false);
+  assert.equal(shouldRefreshAgentTasks({ type: "assistant.reasoning_delta" } as never), false);
+  assert.equal(shouldRefreshAgentTasks({ type: "tool.execution_progress" } as never), false);
+  assert.equal(shouldRefreshAgentTasks({ type: "assistant.message" } as never), true);
+
+  let listCalls = 0;
+  let releaseFirst!: () => void;
+  const firstList = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const session: AgentTaskSession = {
+    sessionId: parentSessionId,
+    rpc: {
+      tasks: {
+        list: async () => {
+          listCalls += 1;
+          if (listCalls === 1) await firstList;
+          return { tasks: [] };
+        },
+        getProgress: async () => ({}),
+        sendMessage: async () => ({ sent: true }),
+      },
+    },
+    getEvents: async () => [],
+  };
+  const adapter = new AgentTasksAdapter(provider(session), {
+    syncAgentTasks: async () => {},
+    recordAgentTaskMessages: async () => {},
+  } as never);
+
+  const first = adapter.refreshAfterEvent(context(), { type: "assistant.message" } as never);
+  const second = adapter.refreshAfterEvent(context(), { type: "session.idle" } as never);
+  assert.equal(listCalls, 1);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.equal(listCalls, 2);
+  await adapter.refreshAfterEvent(context(), { type: "assistant.message_delta" } as never);
+  assert.equal(listCalls, 2);
 });

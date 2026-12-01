@@ -103,6 +103,15 @@ Pack Canvas follow the
   ready version. **Use** selects that version for the Project under the
   existing PACK-30 pin checks. The Project stores a dependency, and the
   Pack stays in Library.
+- **Link a whole Pack from Project References.** Save the Pack ID, exact
+  accepted version, and package content hash as a Project dependency.
+  Apply the same rule to every supported Pack kind. Open the linked
+  version by its saved identity and verify its hash. If it is missing or
+  the hash differs, keep the link and show which version is unavailable.
+  Let the author restore the exact version or explicitly change the link.
+  Never substitute a newer version. See
+  [Project Pack references](./demo-authoring-pipeline.md#project-pack-references--accepted)
+  for the Project data and compatibility rules.
 - **Request a missing Pack.** Project chat offers **Build** when the
   required Pack or version is missing. A build request goes through
   Library's existing setup, permission, and approval rules. Show the
@@ -1123,9 +1132,10 @@ tool-level consent. Apply the separate runtime validation gate.
 - **PACK-30 — Use in a demo:** The author selects an accepted Pack version,
   maps cues to compatible components, and supplies required edition fixture
   values. Resolve exact IDs, version, content hash, and runtime compatibility
-  before compiling. A Pack added as a project resource remains a Pack
-  dependency, not a new `Reference.kind` or copied project reference. Its
-  content enters a model request only through explicit selection and the
+  before compiling. A whole-Pack link in Project References stores the
+  dependency without creating a cue or icon binding, a new `Reference.kind`,
+  or a copy of a Pack Resource. Pack content enters a model request through
+  explicit selection and the
   disclosed reference-send policy.
   The proposed direct icon reuse in PACK-43 selects assets without a
   component mapping. It preserves the component path above.
@@ -2591,6 +2601,7 @@ late result after Stop, owner replacement, or window close.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Projects use exact Library versions. | In a Project chat, use an existing Pack version. Save a newer ready version in Library and verify the pin and resolved content stay unchanged. Update the pin deliberately and verify **Used by** shows the new version. Delete the Project and verify the Pack and both saved versions remain in Library. | Planned |
+| Project References opens the exact accepted Pack version. | Link a component Pack and an icon Pack with identical display names and multiple versions. Reopen each link and verify the selected Pack ID, version, and hash. Try a draft, a missing version, and a hash mismatch. Verify none opens or replaces a saved link. Restore the exact version and verify the original link works. | Planned |
 | A missing dependency waits on Library work. | Request a missing Pack from a Project. Verify the build appears as a Pack child under Library, not under the Project, and the Project chat links to it. Check the Pack Canvas shows the Project and pending version. Fail the build and make a different version ready; verify dependent work remains blocked. Make the required version ready under the existing acceptance rules and verify it satisfies the dependency. | Planned |
 
 | Criterion | How to verify | State or evidence |

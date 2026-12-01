@@ -1286,11 +1286,7 @@ export class ReferenceBrowserController {
     }
 
     if (result.kind !== "ready") {
-      if (allowAdditional && active && this.sessions.has(active.browserId)) {
-        this.windows.set(window.id, active.browserId);
-        active.host?.setVisible(true);
-        this.emitState(active);
-      }
+      this.restorePreviousOwnedTabOnFailure(window, allowAdditional, active, pending.session?.browserId);
       if (result.cleanupBrowserId) {
         return { kind: "cleanup-pending", browserId: result.cleanupBrowserId };
       }
@@ -1304,16 +1300,32 @@ export class ReferenceBrowserController {
       return this.toStateV3(session);
     } catch (error) {
       const closed = await this.closeSession(session, "context-changed");
-      if (allowAdditional && active && this.sessions.has(active.browserId)) {
-        this.windows.set(window.id, active.browserId);
-        active.host?.setVisible(true);
-        this.emitState(active);
-      }
+      this.restorePreviousOwnedTabOnFailure(window, allowAdditional, active, session.browserId);
       if (closed.kind === "cleanup-pending") {
         return { kind: "cleanup-pending", browserId: session.browserId };
       }
       throw error;
     }
+  }
+
+  private restorePreviousOwnedTabOnFailure(
+    window: ReferenceBrowserWindow,
+    allowAdditional: boolean,
+    active: BrowserSessionRecord | undefined,
+    attemptBrowserId: string | undefined,
+  ): void {
+    if (!allowAdditional || !active || !this.sessions.has(active.browserId) || !this.isCurrent(active)) {
+      return;
+    }
+    const currentWindowBrowserId = this.windows.get(window.id);
+    if (currentWindowBrowserId && currentWindowBrowserId !== active.browserId &&
+        currentWindowBrowserId !== attemptBrowserId) {
+      return;
+    }
+    this.windows.set(window.id, active.browserId);
+    active.visible = false;
+    active.host?.setVisible(false);
+    this.emitState(active);
   }
 
   async openAdditionalOwned(
@@ -3733,6 +3745,7 @@ export class ReferenceBrowserController {
       pageMode: reference?.pageMode ?? "unreferenced",
       active: !session.closed && this.windows.get(session.window.id) === session.browserId,
       visible: session.closed ? false : session.visible,
+      manualInputEnabled: Boolean(!session.closed && nativeState?.manualInputEnabled),
       supplyState: session.closed ? "cancelled" : "unreviewed",
       maySend: false,
       controlState,

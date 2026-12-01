@@ -218,7 +218,8 @@ export class ProjectAutosave {
       return;
     }
     const context = change.context;
-    if (change.kind === "opened" || context.filePath !== this.filePath) {
+    if (change.kind === "opened" || context.filePath !== this.filePath ||
+        (change.kind === "saved" && change.packDependenciesChanged)) {
       this.reset(context);
       return;
     }

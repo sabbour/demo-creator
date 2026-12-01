@@ -240,6 +240,35 @@ hierarchy and cross-edition chat can use the accepted single-file store first;
 neither authorizes a multi-file migration. The separate D2 rules determine
 whether a project folder is app-owned and safe to recycle.
 
+## Project Pack link storage — Accepted
+
+The [accepted Project Pack link behavior](../../specs/demo-authoring-pipeline.md#project-pack-references--accepted)
+requires older apps to refuse linked Projects without changing their files.
+Store the links in `demo.yaml`, where the Project already saves and validates
+its own data. A separate file could be missed by an older app and would add
+another save boundary. An extra field under version `1` or `2` would rely on
+an unknown-field error instead of the existing unsupported-version check.
+
+Use manifest `schemaVersion: 3` when a Project has Pack links. Add a required,
+nonempty `packDependencies` list. Each entry contains `packId`, `version`,
+and `contentHash` using the accepted Pack identity and hash formats. Validate
+the whole manifest. Version `3` retains the Project's existing layout: use
+the strict version `1` shape for nested `editions`, or the strict version `2`
+shape for `editionIds` and a manifest `revision`. Keep edition file versions,
+reference records, and media paths unchanged. Do not mix the two shapes.
+Projects without links keep their current format. Adding the first link
+changes the manifest format on save; removing the last link restores the
+same layout's version `1` or `2` on save.
+
+Use the existing project lock, expected-version checks, and save boundary
+for each layout. For split-layout saves that read or write a version `3`
+manifest, use journal `schemaVersion: 2` with the same entries and recovery
+rules. Older recovery code rejects that journal before it installs or
+removes any files. Keep staged files and backups for an app that supports
+the journal. Normal saves that neither read nor write version `3` keep the
+existing journal format. An unsupported manifest or stale snapshot must
+block the save before any Project data changes.
+
 ## Consequences
 
 - M1 can load, validate, save, copy, and back up a project without a service.

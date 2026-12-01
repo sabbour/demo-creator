@@ -3762,7 +3762,77 @@ export async function runElectronThemeSmoke(window: BrowserWindow): Promise<void
     return;
   }
   await waitFor(window, 'document.querySelector("#chat-panel")', "the chat panel");
+  if (process.env.DEMO_CREATOR_SMOKE_HOME_INBOX === "true") {
+    await verifyHomeInbox(window);
+  }
   await verifyThemeCycle(window);
+}
+
+async function verifyHomeInbox(window: BrowserWindow): Promise<void> {
+  const row = (owner: string): string =>
+    `button.home-inbox-row[aria-label="${owner}: Review the proposed story change"]`;
+  await waitFor(window, 'document.querySelectorAll(".home-inbox-row").length === 2', "Home work rows");
+  for (const width of [1280, 640]) {
+    window.setContentSize(width, 900);
+    await delay(100);
+    const layout = await evaluate<{
+      rows: string[];
+      height: number;
+      canvasHeight: number;
+      chatVisible: boolean;
+      buttons: Array<{ owner: string; label: string; icon: boolean; width: number; listWidth: number; display: string; border: string }>;
+    }>(window, `
+      const body = document.querySelector(".workspace-body");
+      return {
+        rows: getComputedStyle(body).gridTemplateRows.split(" "),
+        height: body.getBoundingClientRect().height,
+        canvasHeight: document.querySelector("#canvas-host").getBoundingClientRect().height,
+        chatVisible: document.querySelector("#chat-panel").getBoundingClientRect().height > 0,
+        buttons: [...document.querySelectorAll("button.home-inbox-row")].map(button => ({
+          owner: button.querySelector(".home-inbox-row-owner")?.textContent,
+          label: button.querySelector(".home-inbox-row-label")?.textContent,
+          icon: Boolean(button.querySelector(".home-inbox-row-icon svg")),
+          width: button.getBoundingClientRect().width,
+          listWidth: button.closest(".home-inbox-list").clientWidth,
+          display: getComputedStyle(button).display,
+          border: getComputedStyle(button).borderBottomWidth
+        }))
+      };
+    `);
+    assert.equal(layout.rows.length, 1, `Home must use one grid row at ${width}px.`);
+    assert.ok(Math.abs(layout.canvasHeight - layout.height) < 2, "Home must fill the workspace.");
+    assert.equal(layout.chatVisible, false);
+    assert.deepEqual(layout.buttons.map(button => button.owner).sort(), ["Recent A", "Recent B"]);
+    assert.ok(layout.buttons.every(button =>
+      button.label === "Review the proposed story change" && button.icon &&
+      button.display === "grid" && Math.abs(button.width - button.listWidth) < 2),
+    "Each Home row must contain its text and icon in a full-width button.");
+    assert.ok(parseFloat(layout.buttons[0]!.border) > 0, "Work rows must have a separator.");
+    assert.equal(parseFloat(layout.buttons[1]!.border), 0, "The last work row must not have a separator.");
+    await captureSmokeScreenshot(window, `home-inbox-${width}.png`);
+  }
+  window.focus();
+  window.webContents.focus();
+  await waitForNative(() => window.isFocused(), "focused window for Home keyboard navigation");
+  await delay(50);
+  assert.equal(await evaluate(window, `
+    const button = document.querySelector(${JSON.stringify(row("Recent B"))});
+    button.focus();
+    return document.activeElement === button && !button.disabled;
+  `), true, "Home work rows must accept keyboard focus.");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "SPACE" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "SPACE" });
+  await waitFor(window, 'document.querySelector("#project-name")?.value === "Recent B"', "Recent B from the keyboard");
+  await clickSelector(window, "#collapse-canvas");
+  await clickSelector(window, 'button[aria-label="Home"]');
+  await waitFor(window, 'document.querySelector(".workspace-body.home-inbox") && !document.querySelector("#canvas-host").hidden',
+    "Home with a collapsed project Canvas");
+  await clickSelectorByPointer(window, `${row("Recent A")} .home-inbox-row-label`);
+  await waitFor(window, 'document.querySelector("#project-name")?.value === "Recent A"', "Recent A from Home");
+  await clickSelector(window, 'button[aria-label="Home"]');
+  await waitFor(window, 'document.querySelector(".home-inbox-page")', "Home after project navigation");
+  window.setContentSize(1280, 900);
+  console.log("[electron-smoke] Home layout and work-row checks passed");
 }
 
 export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<void> {
@@ -3858,6 +3928,150 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     'document.querySelector("#chat-context-summary .chat-context-edition-chip .chat-context-chip-label")?.textContent === "Launch edition with a long name that fades"',
     "the loaded edition context"
   );
+  await clickSelector(window, "#nav-project-overview");
+  await waitFor(window, `
+    document.querySelector(".project-storyboard-list")?.querySelectorAll(".project-storyboard-row").length === 3
+  `, "the populated Project storyboard");
+  for (const width of [1280, 640]) {
+    window.setContentSize(width, 900);
+    await delay(100);
+    const rows = await evaluate<Array<{ display: string; width: number; listWidth: number; border: string }>>(window, `
+      return [...document.querySelectorAll(".project-storyboard-row")].map(row => ({
+        display: getComputedStyle(row).display,
+        width: row.getBoundingClientRect().width,
+        listWidth: row.closest(".project-storyboard-list").clientWidth,
+        border: getComputedStyle(row).borderTopWidth
+      }));
+    `);
+    assert.ok(rows.every(row => row.display === "grid" && parseFloat(row.border) > 0 &&
+      Math.abs(row.width - row.listWidth) < 2), `Storyboard rows must fill the list at ${width}px.`);
+    await captureSmokeScreenshot(window, `c2-project-storyboard-${width}.png`);
+  }
+  window.setContentSize(1280, 900);
+  await clickSelectorByPointer(window, '.project-storyboard-row[data-cue-id="c2-visual-cue-remove"] .project-storyboard-narration');
+  await waitFor(window, `
+    document.querySelector('.cue-card-selected[data-cue-id="c2-visual-cue-remove"]')
+  `, "the storyboard cue in the Edition editor");
+  window.setContentSize(1280, 900);
+  await delay(100);
+  await evaluate(window, `
+    const title = document.querySelector(".edition-document input.edition-title-input");
+    const narration = document.querySelector('.cue-card-selected[data-cue-id="c2-visual-cue-remove"] textarea');
+    title.focus();
+    title.scrollIntoView({ block: "center" });
+    narration.focus();
+    narration.scrollIntoView({ block: "center" });
+    return true;
+  `);
+  const readLayout = await evaluate<{
+    titleSize: string;
+    narrationSize: string;
+    clientWidth: number;
+    scrollWidth: number;
+    headingWrap: string;
+    overflow: Array<{ className: string; clientWidth: number; scrollWidth: number; right: number }>;
+  }>(window, `
+    const documentNode = document.querySelector(".edition-document");
+    const narration = document.querySelector('.cue-card-selected[data-cue-id="c2-visual-cue-remove"] textarea');
+    return {
+      titleSize: getComputedStyle(document.querySelector("input.edition-title-input")).fontSize,
+      narrationSize: getComputedStyle(narration).fontSize,
+      clientWidth: documentNode.clientWidth,
+      scrollWidth: documentNode.scrollWidth,
+      headingWrap: getComputedStyle(document.querySelector(".cue-card-selected .cue-heading")).flexWrap,
+      overflow: [...documentNode.querySelectorAll("*")]
+        .filter(element => element.scrollWidth > element.clientWidth + 1)
+        .slice(0, 12)
+        .map(element => ({
+          className: typeof element.className === "string" ? element.className : "",
+          clientWidth: element.clientWidth,
+          scrollWidth: element.scrollWidth,
+          right: element.getBoundingClientRect().right
+        }))
+    };
+  `);
+  assert.equal(readLayout.titleSize, "28px", "Edition titles must use the agreed 28px scale.");
+  assert.equal(readLayout.narrationSize, "14px", "Narration must use the agreed 14px body scale.");
+  assert.equal(readLayout.headingWrap, "nowrap", "Cue heading and count must stay on one row.");
+  assert.ok(readLayout.scrollWidth <= readLayout.clientWidth + 1,
+    `Edition content must not overflow horizontally at 1280px: ${JSON.stringify(readLayout)}`);
+  await captureSmokeScreenshot(window, "c2-edition-editor-read-1280.png");
+  await clickSelectorByPointer(window, "#nav-edition-c2-visual-edition");
+  await waitFor(
+    window,
+    'document.querySelector("#edit-action-c2-visual-action")',
+    "the edition action row"
+  );
+  await clickSelectorByPointer(window, "#edit-action-c2-visual-action");
+  await waitFor(window, 'document.querySelector(".edition-document .action-fields")', "the edition action editor");
+  const actionLayouts: Array<{
+    windowWidth: number;
+    clientWidth: number;
+    contentWidth: number;
+    scrollWidth: number;
+    fieldsWidth: number;
+    columnCount: number;
+    controlsWidth: number;
+    controlTopDelta: number;
+    focusedVisible: boolean;
+  }> = [];
+  for (const width of [1280, 640]) {
+    window.setContentSize(width, 900);
+    await delay(100);
+    await evaluate(window, `
+      const fields = document.querySelector(".edition-document .action-fields");
+      fields.scrollIntoView({ block: "center" });
+      fields.querySelector("textarea, [role=combobox]")?.focus();
+      return true;
+    `);
+    const layout = await evaluate<{
+      clientWidth: number;
+      contentWidth: number;
+      scrollWidth: number;
+      fieldsWidth: number;
+      columnCount: number;
+      controlsWidth: number;
+      controlTopDelta: number;
+      focusedVisible: boolean;
+    }>(window, `
+      const container = document.querySelector(".edition-document");
+      const fields = container.querySelector(".action-fields");
+      const controls = container.querySelector(".action-form-controls");
+      const buttons = [...controls.querySelectorAll("button")];
+      const style = getComputedStyle(container);
+      const focusedRect = document.activeElement.getBoundingClientRect();
+      return {
+        clientWidth: container.clientWidth,
+        contentWidth: container.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+        scrollWidth: container.scrollWidth,
+        fieldsWidth: fields.clientWidth,
+        columnCount: getComputedStyle(fields).gridTemplateColumns.split(" ").length,
+        controlsWidth: controls.getBoundingClientRect().width,
+        controlTopDelta: Math.abs(buttons[0].getBoundingClientRect().top - buttons[1].getBoundingClientRect().top),
+        focusedVisible: focusedRect.top >= 0 && focusedRect.bottom <= innerHeight
+      };
+    `);
+    assert.ok(layout.contentWidth >= 540
+      ? layout.columnCount === 3
+      : layout.columnCount === 1,
+    `Action fields must follow the 540px content-box breakpoint: ${JSON.stringify(layout)}`);
+    assert.ok(layout.controlsWidth <= layout.fieldsWidth + 1,
+      `Action controls must fit the editor width at ${width}px: ${JSON.stringify(layout)}`);
+    assert.ok(layout.controlTopDelta <= 1,
+      `Save and Cancel must share a row at ${width}px: ${JSON.stringify(layout)}`);
+    assert.ok(layout.scrollWidth <= layout.clientWidth + 1,
+      `Edition content must not overflow horizontally at ${width}px: ${JSON.stringify(layout)}`);
+    assert.equal(layout.focusedVisible, true,
+      `The focused action field must be visible before capture at ${width}px.`);
+    actionLayouts.push({ windowWidth: width, ...layout });
+    await captureSmokeScreenshot(window, `c2-edition-editor-actions-${width}.png`);
+  }
+  console.log(`[electron-smoke] Edition action widths: ${JSON.stringify(actionLayouts)}`);
+  window.setContentSize(1280, 900);
+  if (process.env.DEMO_CREATOR_SMOKE_PROJECT_STORYBOARD_ONLY === "true") {
+    console.log("[electron-smoke] Project storyboard layout and cue navigation passed");
+    return;
+  }
   await clickSelector(window, "#nav-edition-c2-visual-edition");
   await waitFor(
     window,

@@ -3,6 +3,7 @@ Use Canvas tools for supported brief, source, and selection details. Keep acquis
 For collection intent, version, reference URLs, or source label, propose one complete `update-brief` change with the current values and the supported edit.
 Use the author's version or a clear source version. Without either, use Pack version `1.0.0` and do not call it a source release.
 Follow `pack-icon-target`. Discover each category scope once and keep original SVG markup or files.
+For the same scalable SVG design offered at several sizes, choose the one size that best fits the author's request and the source. Do not set a global SVG size. Preserve distinct designs, styles, and shapes.
 Use the observed identities and unique Pack names. Report count gaps and duplicate content.
 Use Pack workspace tools with relative Pack paths and write generated output under `out/`.
 Long-running scripts in `pack_workspace_run` write progress as newline-delimited JSON `{"completed":N,"total":M}` (`1 <= N <= M <= 10000`, increasing `N`, constant `M`) to file descriptor `Number(process.env.PACK_TASK_PROGRESS_FD)`.

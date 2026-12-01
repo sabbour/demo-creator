@@ -9,6 +9,12 @@
   color: var(--colorNeutralForeground1);
 }
 
+.component-pack-editor-host {
+  min-width: 0;
+  container-name: component-pack-canvas;
+  container-type: inline-size;
+}
+
 .component-pack-layout {
   display: grid;
   grid-template-columns: 184px minmax(0, 1fr);
@@ -190,7 +196,7 @@
 
 .component-pack-page {
   min-width: 0;
-  padding: var(--size200) var(--size240);
+  padding: var(--size200) 0;
 }
 
 .component-pack-page h2,
@@ -327,7 +333,7 @@
 
 .component-pack-queue-row {
   display: grid;
-  grid-template-columns: 128px minmax(0, 1fr) 126px;
+  grid-template-columns: max-content minmax(160px, 1fr) max-content;
   min-height: 42px;
   align-items: center;
   gap: var(--size100);
@@ -339,11 +345,38 @@
   border-top: 0;
 }
 
-.component-pack-queue-row > div {
+.component-pack-queue-row-no-badge {
+  grid-template-columns: minmax(160px, 1fr) max-content;
+}
+
+.component-pack-queue-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.component-pack-queue-copy {
   display: flex;
   min-width: 0;
-  flex-wrap: wrap;
-  gap: var(--size40) var(--size80);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--size20);
+  overflow-wrap: anywhere;
+}
+
+.component-pack-queue-action,
+.component-pack-queue-actions {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.component-pack-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--size80);
+}
+
+.component-pack-agent-capture-row {
+  grid-template-columns: max-content minmax(160px, 1fr) minmax(72px, auto) max-content;
 }
 
 .component-pack-thumbnails {
@@ -714,7 +747,7 @@
   padding: var(--size40) var(--size80);
 }
 
-@media (max-width: 1040px) {
+@container component-pack-canvas (max-width: 720px) {
   .component-pack-coverage-group-heading {
     align-items: flex-start;
     flex-direction: column;
@@ -751,7 +784,7 @@
   }
 }
 
-@media (max-width: 850px) {
+@container component-pack-canvas (max-width: 560px) {
   .component-pack-preview-switch {
     display: flex;
   }
@@ -773,9 +806,9 @@
   }
 }
 
-@media (max-width: 570px) {
+@container component-pack-canvas (max-width: 520px) {
   .component-pack-page {
-    padding: var(--size120);
+    padding-block: var(--size120);
   }
 
   .component-pack-badge.danger,
@@ -806,7 +839,22 @@
   }
 
   .component-pack-queue-row {
-    grid-template-columns: 1fr;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .component-pack-queue-copy {
+    flex: 1 0 100%;
+    min-width: 160px;
+  }
+
+  .component-pack-queue-row > .component-pack-thumbnail {
+    flex: 0 1 120px;
+  }
+
+  .component-pack-queue-actions {
+    margin-left: auto;
   }
 }
 

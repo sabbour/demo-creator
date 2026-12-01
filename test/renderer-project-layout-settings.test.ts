@@ -109,6 +109,14 @@ function makeRendererContext(): RendererContext {
     lastQueuedFingerprint: "",
     projectAutosaveState: { status: "saved", pending: false, error: null, version: "" },
     projectConflict: false,
+    projectPackInspections: [],
+    projectPackChoices: [],
+    projectPackLoading: false,
+    projectPackBusy: false,
+    projectPackError: "",
+    projectPackLoadedVersion: "version-1",
+    projectPackGeneration: 0,
+    renderProjectPackReferences: () => new ResourceTestNode("section"),
     welcomeChatLoadGeneration: 0,
     resourceBatch: null,
     resourceDetails: null,
@@ -534,7 +542,7 @@ function makeResourceRendererContext(
   acquireResources: (...args: unknown[]) => Promise<unknown>
 ): Record<string, unknown> & {
   content: ResourceTestNode;
-  window: { demoCreator: Record<string, (...args: unknown[]) => unknown> };
+  window: { demoCreator: Record<string, unknown> };
   resourceBusy: boolean;
   resourceEnriching: boolean;
   resourcePolicy: unknown;
@@ -543,13 +551,13 @@ function makeResourceRendererContext(
   const content = new ResourceTestNode("section");
   const context: Record<string, unknown> & {
     content: ResourceTestNode;
-    window: { demoCreator: Record<string, (...args: unknown[]) => unknown> };
+    window: { demoCreator: Record<string, unknown> };
     resourceBusy: boolean;
     resourceEnriching: boolean;
     resourcePolicy: unknown;
     resourcePolicyError: string;
   } = {
-    project: { id: "project-1", name: "Test", references: [], editions: [] },
+    project: { id: "project-1", name: "Test", references: [], editions: [], schemaVersion: 1 },
     savedProject: null,
     view: { kind: "references" },
     activeProjectFilePath: "C:\\projects\\test\\demo.yaml",
@@ -570,8 +578,16 @@ function makeResourceRendererContext(
     resourceRefreshingMetadata: false,
     resourceEnrichmentFailed: false,
     projectConflict: false,
+    projectPackInspections: [],
+    projectPackChoices: [],
+    projectPackLoading: false,
+    projectPackBusy: false,
+    projectPackError: "",
+    projectPackLoadedVersion: "version-1",
+    projectPackGeneration: 0,
+    renderProjectPackReferences: () => new ResourceTestNode("section"),
     content,
-    isWorkspaceBusy: () => context.resourceBusy,
+    isWorkspaceBusy: () => context.resourceBusy || context.projectPackBusy,
     openSettings() {},
     inputField: () => new ResourceTestNode("textarea"),
     button: (label: string, action: () => unknown, options: { disabled?: boolean } = {}) => {
@@ -599,6 +615,16 @@ function makeResourceRendererContext(
       node.textContent = label;
       return node;
     },
+    fluentResourceError: (message: string) => {
+      const node = new ResourceTestNode("div");
+      node.textContent = message;
+      return node;
+    },
+    selectField: (choices: Array<{ value: string; label: string }>) => {
+      const node = new ResourceTestNode("select");
+      node.value = choices[0]?.value ?? "";
+      return node;
+    },
     emptyState: (_icon: string, title: string, description: string) => {
       const node = new ResourceTestNode("section");
       node.textContent = `${title} ${description}`;
@@ -614,7 +640,12 @@ function makeResourceRendererContext(
     window: { demoCreator: {
       getProjectSettings: (filePath: unknown) => getProjectSettings(String(filePath)),
       acquireResources,
-      cancelResourceEnrichment: () => {}
+      cancelResourceEnrichment: () => {},
+      m2ProjectPacks: {
+        inspect: async () => [],
+        add: async () => { throw new Error("Pack add is not configured."); },
+        remove: async () => { throw new Error("Pack remove is not configured."); },
+      },
     } },
     render() {},
     lockWorkspace() {},
@@ -626,6 +657,181 @@ function makeResourceRendererContext(
   };
   return context;
 }
+
+test("Project References shows exact Pack pins and status states", async () => {
+  const source = await readRendererSource();
+  const context = makeResourceRendererContext(async () => ({}), async () => ({}));
+  context.projectPackInspections = [
+    {
+      dependency: { packId: "available", version: "1.0.0", contentHash: "a".repeat(64) },
+      status: "available", name: "Available Pack", kind: "components", reason: null,
+    },
+    {
+      dependency: { packId: "missing", version: "1.0.0", contentHash: "b".repeat(64) },
+      status: "missing", name: "Missing Pack", kind: "icons", reason: "Restore this exact version.",
+    },
+    {
+      dependency: { packId: "mismatch", version: "2.0.0", contentHash: "c".repeat(64) },
+      status: "hash-mismatch", name: "Changed Pack", kind: "components", reason: "The saved hash differs.",
+    },
+    {
+      dependency: { packId: "invalid", version: "3.0.0", contentHash: "d".repeat(64) },
+      status: "invalid", name: null, kind: null, reason: "The Pack metadata is invalid.",
+    },
+  ];
+  context.projectPackChoices = [];
+  context.projectPackStatusLabel = loadFunction(source, "projectPackStatusLabel", context as unknown as RendererContext);
+  const render = loadFunction(source, "renderProjectPackReferences", context as unknown as RendererContext);
+  const section = render() as ResourceTestNode;
+  const rows = resourceTestNodes(section).filter((node) =>
+    node.className.includes("project-pack-reference-row"));
+  assert.equal(rows.length, 4);
+  assert.match(section.textContent || resourceTestNodes(section).map((node) => node.textContent).join(" "),
+    /Pack contents are not added to Chat/u);
+  assert.deepEqual(rows.map((row) => row.dataset.packStatus),
+    ["available", "missing", "hash-mismatch", "invalid"]);
+  assert.match(resourceTestNodes(section).map((node) => node.textContent).join(" "),
+    /Available.*Missing.*Hash mismatch.*Invalid/s);
+});
+
+test("Project References adds and removes only the exact accepted Pack pin", async () => {
+  const source = await readRendererSource();
+  const context = makeResourceRendererContext(async () => ({}), async () => ({}));
+  const dependency = {
+    packId: "pack-one", version: "1.2.3", contentHash: "e".repeat(64),
+  };
+  const mutations: Array<[string, string, unknown]> = [];
+  let schema: 1 | 3 = 1;
+  context.projectPackInspections = [];
+  context.projectPackChoices = [{
+    ...dependency, status: "accepted", schemaVersion: 1, name: "Pack one", kind: "components",
+  }];
+  context.projectPackLoadedVersion = "version-1";
+  context.applySnapshot = () => {};
+  context.refreshProjectPackReferences = async () => {};
+  context.setNotice = () => {};
+  (context.window.demoCreator as Record<string, unknown>).m2ProjectPacks = {
+    add: async (expectedVersion: string, value: unknown) => {
+      mutations.push(["add", expectedVersion, value]);
+      schema = 3;
+      context.project = { ...context.project as Record<string, unknown>,
+        schemaVersion: 3, packDependencies: [dependency] } as never;
+      return { snapshot: { project: context.project, version: "version-2" }, warnings: [] };
+    },
+    remove: async (expectedVersion: string, value: unknown) => {
+      mutations.push(["remove", expectedVersion, value]);
+      schema = 1;
+      const { packDependencies: _packDependencies, ...base } =
+        context.project as Record<string, unknown>;
+      context.project = { ...base, schemaVersion: 1 } as never;
+      return { snapshot: { project: context.project, version: "version-3" }, warnings: [] };
+    },
+    inspect: async () => [],
+  };
+  context.mutateProjectPack = loadFunction(source, "mutateProjectPack", context as unknown as RendererContext);
+  context.refreshProjectPackReferences = async () => {};
+  const render = loadFunction(source, "renderProjectPackReferences", context as unknown as RendererContext);
+  const section = render() as ResourceTestNode;
+  findResourceTestNode(section, (node) =>
+    node.tagName === "button" && node.textContent === "Link Pack")?.click();
+  await waitForResourceTest(() => mutations.length === 1, "The Pack add did not run.");
+  assert.deepEqual(JSON.parse(JSON.stringify(mutations[0])), ["add", "version-1", dependency]);
+  await waitForResourceTest(() => context.projectPackBusy === false, "The Pack add did not finish.");
+  assert.equal((context.window.demoCreator as Record<string, unknown>).sendPackChat, undefined);
+
+  await (context.mutateProjectPack as (...args: unknown[]) => Promise<void>)("remove", dependency);
+  assert.deepEqual(JSON.parse(JSON.stringify(mutations[1])), ["remove", "version-1", dependency]);
+  assert.equal(schema, 1);
+  context.version = "version-3";
+  context.projectPackInspections = [];
+  context.projectPackLoadedVersion = "version-3";
+  const relink = render() as ResourceTestNode;
+  assert.ok(findResourceTestNode(relink, (node) =>
+    node.tagName === "button" && node.textContent === "Link Pack"));
+});
+
+test("obsolete Project Pack mutation cannot replace a different Project", async () => {
+  const source = await readRendererSource();
+  const context = makeResourceRendererContext(async () => ({}), async () => ({}));
+  let resolveMutation!: (value: unknown) => void;
+  let applied = 0;
+  let notices = 0;
+  const pending = new Promise((resolve) => { resolveMutation = resolve; });
+  (context.window.demoCreator as Record<string, unknown>).m2ProjectPacks = {
+    add: async () => pending,
+    remove: async () => pending,
+    inspect: async () => [],
+  };
+  context.applySnapshot = () => { applied += 1; };
+  context.setNotice = () => { notices += 1; };
+  context.refreshProjectPackReferences = async () => {};
+  const mutate = loadFunction(source, "mutateProjectPack", context as unknown as RendererContext);
+  const operation = mutate("add", {
+    packId: "pack-one", version: "1.0.0", contentHash: "f".repeat(64),
+  }) as Promise<void>;
+  await Promise.resolve();
+  assert.equal((context.isWorkspaceBusy as () => boolean)(), true);
+  context.project = { id: "project-2", name: "Other", references: [], editions: [] };
+  context.projectPackGeneration = Number(context.projectPackGeneration) + 1;
+  resolveMutation({
+    snapshot: { project: { id: "project-1", name: "Old", references: [], editions: [] }, version: "version-2" },
+    warnings: [],
+  });
+  await operation;
+  assert.equal(applied, 0);
+  assert.equal(notices, 0);
+  assert.equal((context.project as Record<string, unknown>).id, "project-2");
+});
+
+test("obsolete Project Pack inspection retires and the new owner reloads", async () => {
+  const source = await readRendererSource();
+  const context = makeResourceRendererContext(async () => ({}), async () => ({}));
+  const resolvers: Array<(items: unknown[]) => void> = [];
+  (context.window.demoCreator as Record<string, unknown>).m2ProjectPacks = {
+    inspect: async () => new Promise((resolve) => resolvers.push(resolve)),
+    add: async () => { throw new Error("unused"); },
+    remove: async () => { throw new Error("unused"); },
+  };
+  (context.window.demoCreator as Record<string, unknown>).listAcceptedPacks = async () => [];
+  const refresh = loadFunction(source, "refreshProjectPackReferences", context as unknown as RendererContext);
+  context.projectPackStatusLabel = loadFunction(
+    source, "projectPackStatusLabel", context as unknown as RendererContext);
+  const renderPacks = loadFunction(
+    source, "renderProjectPackReferences", context as unknown as RendererContext);
+  context.render = () => { renderPacks(); };
+  const oldRefresh = refresh() as Promise<void>;
+  context.project = { id: "project-2", name: "Other", references: [], editions: [] };
+  context.version = "other-v1";
+  context.projectPackGeneration = Number(context.projectPackGeneration) + 1;
+  context.projectPackLoading = false;
+  context.projectPackLoadedVersion = "";
+  resolvers[0]!([]);
+  await oldRefresh;
+  assert.equal(context.projectPackLoading, false);
+  assert.equal(context.projectPackLoadedVersion, "");
+
+  const newRefresh = refresh() as Promise<void>;
+  resolvers[1]!([]);
+  await newRefresh;
+  assert.equal(context.projectPackLoadedVersion, "other-v1");
+  assert.equal(context.projectPackLoading, false);
+
+  const versionedRefresh = refresh() as Promise<void>;
+  context.version = "other-v2";
+  resolvers[2]!([]);
+  await versionedRefresh;
+  assert.equal(resolvers.length, 4, "A stale response starts exactly one replacement request.");
+  await waitForResourceTest(
+    () => resolvers.length === 4,
+    "The newer Project version did not start a Pack inspection.",
+  );
+  resolvers[3]!([]);
+  await waitForResourceTest(
+    () => context.projectPackLoadedVersion === "other-v2",
+    "The newer Project version did not finish its Pack inspection.",
+  );
+  assert.equal(context.projectPackLoading, false);
+});
 
 test("storage migration setting needs a known legacy layout and the active project", async () => {
   const source = await readRendererSource();

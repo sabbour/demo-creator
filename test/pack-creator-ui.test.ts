@@ -560,6 +560,7 @@ function createMounted(options: {
   getPackReferences?: PackCreatorOptions["getPackReferences"];
   addPackReference?: PackCreatorOptions["api"]["packWorkspace"]["addReference"];
   getPackBrowserId?: PackCreatorOptions["getPackBrowserId"];
+  openReference?: PackCreatorOptions["openReference"];
   addPackToDemo?: PackCreatorOptions["addPackToDemo"];
   onWorkspaceChange?: PackCreatorOptions["onWorkspaceChange"];
   beforeCloseWorkspace?: PackCreatorOptions["beforeCloseWorkspace"];
@@ -575,6 +576,8 @@ function createMounted(options: {
   startPackIconCreationTask?: PackCreatorOptions["api"]["startPackIconCreationTask"];
   getPackChatState?: PackCreatorOptions["getPackChatState"];
   onPackChatStateChange?: PackCreatorOptions["onPackChatStateChange"];
+  onPackLibraryChange?: PackCreatorOptions["onPackLibraryChange"];
+  onAcceptedPackChange?: PackCreatorOptions["onAcceptedPackChange"];
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
   onBeforeCanvasEdit?: PackCreatorOptions["onBeforeCanvasEdit"];
@@ -756,6 +759,8 @@ function createMounted(options: {
     ...(options.getPackIntakeState ? { getPackIntakeState: options.getPackIntakeState } : {}),
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
     ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
+    ...(options.onPackLibraryChange ? { onPackLibraryChange: options.onPackLibraryChange } : {}),
+    ...(options.onAcceptedPackChange ? { onAcceptedPackChange: options.onAcceptedPackChange } : {}),
     ...(options.onFocusPackChat ? { onFocusPackChat: options.onFocusPackChat } : {}),
     ...(options.onBeforeCanvasEdit ? { onBeforeCanvasEdit: options.onBeforeCanvasEdit } : {}),
     ...(options.onStartPackIntake ? { onStartPackIntake: options.onStartPackIntake } : {}),
@@ -774,6 +779,7 @@ function createMounted(options: {
     getDemoTarget: options.getDemoTarget ?? (() => null),
     ...(options.getPackReferences ? { getPackReferences: options.getPackReferences } : {}),
     ...(options.getPackBrowserId ? { getPackBrowserId: options.getPackBrowserId } : {}),
+    ...(options.openReference ? { openReference: options.openReference } : {}),
     addPackToDemo: options.addPackToDemo ?? (async () => {}),
     ...(options.onWorkspaceChange ? { onWorkspaceChange: options.onWorkspaceChange } : {}),
     ...(options.beforeCloseWorkspace ? { beforeCloseWorkspace: options.beforeCloseWorkspace } : {}),
@@ -1172,7 +1178,10 @@ function makeAcceptancePreview(
   };
 }
 
-function makeAcceptedPackRecord(): PackLibraryRecordV1 {
+function makeAcceptedPackRecord(): PackLibraryRecordV1 & {
+  name: string;
+  kind: "components" | "icons";
+} {
   const contentHash = "b".repeat(64);
   return {
     schemaVersion: 1,
@@ -1188,6 +1197,8 @@ function makeAcceptedPackRecord(): PackLibraryRecordV1 {
       contentHash,
     },
     inspectedValidationHashes: [{ validationId: "validation-ui", sha256: "d".repeat(64) }],
+    name: "Reusable components",
+    kind: "components",
   };
 }
 
@@ -1637,6 +1648,33 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
   assert.match(mounted.root.textContent, /Removed \(1\)/u);
   assert.ok(mounted.root.descendants().some((element) =>
     element.className === "pack-removed-heading"));
+});
+
+test("Open source site opens the icon Pack reference and shows a failure notice", async (t) => {
+  const snapshot = makeIconSnapshot("icon-source-site");
+  snapshot.references = [{ referenceId: "fluent-source", url: "https://example.test/icons" }];
+  const opened: string[] = [];
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    openReference: async (referenceId) => {
+      opened.push(referenceId);
+      throw new Error("The Browser could not open this site.");
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const sourceLink = findByFocus(mounted.root, "open-pack-source");
+  assert.ok(sourceLink);
+  assert.equal(sourceLink.textContent, "Open source site");
+  sourceLink.click();
+  await flushPromises();
+
+  assert.deepEqual(opened, ["fluent-source"]);
+  const alert = mounted.root.descendants().find((element) =>
+    element.getAttribute("role") === "alert" &&
+    element.textContent === "The Browser could not open this site.");
+  assert.ok(alert, "Expected the source-site failure notice.");
 });
 
 test("validated icon candidate can be accepted from the contact sheet", async (t) => {
@@ -2502,6 +2540,218 @@ test("the library combines draft kinds and accepted Packs without showing intern
   mounted.dispose();
 });
 
+test("accepted component and icon rows route clicks from trusted metadata", async () => {
+  const componentRecord = makeAcceptedPackRecord();
+  const iconRecord = {
+    ...makeAcceptedPackRecord(),
+    packId: "fixture-icons",
+    name: "Fixture icons",
+    kind: "icons" as const,
+  };
+  const dependencies = deferred<Awaited<ReturnType<PackCreatorOptions["api"]["listPackDependencies"]>>>();
+  let componentLoads = 0;
+  let iconLoads = 0;
+  const acceptedChanges: Array<string | null> = [];
+  const mounted = createMounted({
+    onAcceptedPackChange: (record) => acceptedChanges.push(record?.packId ?? null),
+    listAcceptedPacks: async () => [componentRecord, iconRecord],
+    listPackDependencies: async () => dependencies.promise,
+    loadAcceptedPack: async (packId, version) => {
+      componentLoads++;
+      return {
+        ...makeAcceptedPackDetails(),
+        record: { ...componentRecord, packId, version },
+      };
+    },
+    loadAcceptedPackIconCollection: async (packId, version) => {
+      iconLoads++;
+      return {
+        record: { ...iconRecord, packId, version },
+        manifest: createPackIconCollectionManifestV2(packId, version),
+        manifestYaml: "",
+        files: [],
+      } as Awaited<ReturnType<PackCreatorOptions["api"]["loadAcceptedPackIconCollection"]>>;
+    },
+  });
+  await flushPromises();
+
+  const componentOpen = findByFocus(
+    mounted.root,
+    `open-library-pack-${componentRecord.packId}-${componentRecord.version}`,
+  );
+  const iconOpen = findByFocus(
+    mounted.root,
+    `open-library-pack-${iconRecord.packId}-${iconRecord.version}`,
+  );
+  assert.ok(componentOpen);
+  assert.ok(iconOpen);
+  assert.equal(componentOpen.disabled, false);
+  assert.equal(iconOpen.disabled, false);
+  componentOpen.click();
+  await flushPromises();
+  assert.equal(componentLoads, 1);
+  assert.equal(iconLoads, 0);
+  assert.deepEqual(acceptedChanges, [componentRecord.packId]);
+  const currentIconOpen = findByFocus(
+    mounted.root,
+    `open-library-pack-${iconRecord.packId}-${iconRecord.version}`,
+  );
+  assert.ok(currentIconOpen);
+  currentIconOpen.click();
+  await flushPromises();
+  assert.equal(componentLoads, 1);
+  assert.equal(iconLoads, 1);
+  assert.deepEqual(acceptedChanges, [componentRecord.packId, iconRecord.packId]);
+  assert.equal(await mounted.dispose.openList(), true);
+  assert.deepEqual(acceptedChanges, [componentRecord.packId, iconRecord.packId, null]);
+  mounted.dispose();
+  dependencies.resolve([]);
+});
+
+test("accepted Pack open surfaces the selected loader error", async () => {
+  const record = makeAcceptedPackRecord();
+  let iconLoads = 0;
+  const mounted = createMounted({
+    listAcceptedPacks: async () => [record],
+    loadAcceptedPack: async () => { throw new Error("The component Pack failed to load."); },
+    loadAcceptedPackIconCollection: async () => {
+      iconLoads++;
+      return null;
+    },
+  });
+  await flushPromises();
+
+  findButton(mounted.root, "Open").click();
+  await flushPromises();
+  assert.equal(iconLoads, 0);
+  assert.match(mounted.root.textContent, /The component Pack failed to load/u);
+  mounted.dispose();
+
+  const iconRecord = { ...record, kind: "icons" as const, name: "Broken icons" };
+  let componentLoads = 0;
+  const iconMounted = createMounted({
+    listAcceptedPacks: async () => [iconRecord],
+    loadAcceptedPack: async () => {
+      componentLoads++;
+      return null;
+    },
+    loadAcceptedPackIconCollection: async () => {
+      throw new Error("The icon collection failed to load.");
+    },
+  });
+  await flushPromises();
+  findButton(iconMounted.root, "Open").click();
+  await flushPromises();
+  assert.equal(componentLoads, 0);
+  assert.match(iconMounted.root.textContent, /The icon collection failed to load/u);
+  iconMounted.dispose();
+});
+
+test("accepted versions group under their exact Pack draft and preserve orphan versions", async () => {
+  const first = makeAcceptedPackRecord();
+  const matching = {
+    ...first,
+    packId: "sample-pack",
+    version: "0.2.0",
+  };
+  const orphan = {
+    ...first,
+    packId: "orphan-pack",
+    version: "1.0.0",
+    name: "Orphaned Pack",
+  };
+  const mounted = createMounted({
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: "component-workspace",
+      revision: 1,
+      name: "Reusable components",
+      brief: makeSnapshot().brief,
+      packId: "sample-pack",
+      candidate: {
+        candidateId: "candidate-sample",
+        revision: 1,
+        contentHash: "c".repeat(64),
+        name: "Reusable components",
+        version: "0.2.0",
+      },
+    }],
+    listAcceptedPacks: async () => [first, matching, orphan],
+    loadAcceptedPack: async (packId, version) => ({
+      ...makeAcceptedPackDetails(),
+      name: packId === "orphan-pack" ? "Orphaned Pack" : "Reusable components",
+      record: { ...first, packId, version },
+    }),
+  });
+  await flushPromises();
+
+  const rows = mounted.root.descendants().filter((element) =>
+    element.className === "pack-library-item");
+  assert.equal(rows.length, 2);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.className === "pack-library-version").length, 2);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.className === "pack-library-delete")
+    .filter((element) => element.getAttribute("aria-label") === "Delete Reusable components").length, 1);
+  assert.equal(mounted.root.descendants()
+    .filter((element) => element.className === "pack-library-delete")
+    .filter((element) => element.getAttribute("aria-label") ===
+      "Delete saved versions of Reusable components").length, 1);
+  assert.match(mounted.root.textContent, /Orphaned Pack/u);
+  mounted.dispose();
+});
+
+test("grouped Pack deletion keeps the draft and labels saved-version scope", async () => {
+  const record = makeAcceptedPackRecord();
+  const deleted: string[] = [];
+  const mounted = createMounted({
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: "component-workspace",
+      revision: 1,
+      name: "Reusable components",
+      brief: makeSnapshot().brief,
+      packId: record.packId,
+      candidate: {
+        candidateId: "candidate-component",
+        revision: 1,
+        contentHash: "c".repeat(64),
+        name: "Reusable components",
+        version: record.version,
+      },
+    }],
+    listAcceptedPacks: async () => [record],
+    deletePack: async (id) => { deleted.push(id); return true; },
+  });
+  await flushPromises();
+
+  const draftDelete = mounted.root.descendants().find((element) =>
+    element.getAttribute("aria-label") === "Delete Reusable components");
+  const versionsDelete = mounted.root.descendants().find((element) =>
+    element.getAttribute("aria-label") === "Delete saved versions of Reusable components");
+  assert.ok(draftDelete);
+  assert.ok(versionsDelete);
+
+  versionsDelete.click();
+  assert.match(mounted.root.textContent,
+    /Delete all saved versions of Reusable components\? The draft is kept\./u);
+  findByFocus(mounted.root, `confirm-delete-pack-${record.packId}`)?.click();
+  await flushPromises();
+  assert.deepEqual(deleted, [record.packId]);
+
+  const currentDraftDelete = mounted.root.descendants().find((element) =>
+    element.getAttribute("aria-label") === "Delete Reusable components");
+  assert.ok(currentDraftDelete);
+  currentDraftDelete.click();
+  await flushPromises();
+  assert.match(mounted.root.textContent,
+    /Delete Reusable components\? This removes its downloaded files\./u);
+  findByFocus(mounted.root, "confirm-delete-pack-component-workspace")?.click();
+  await flushPromises();
+  assert.deepEqual(deleted, [record.packId, "component-workspace"]);
+  mounted.dispose();
+});
+
 test("Pack rows delete through an inline confirmation", async (t) => {
   let drafts = [{
     kind: "draft" as const,
@@ -2892,6 +3142,19 @@ test("a failed Pack Chat build no longer leaves the icon header in Building stat
   assert.match(mounted.root.textContent, /Failed/u);
   assert.doesNotMatch(mounted.root.textContent, /Building/u);
   assert.doesNotMatch(mounted.root.textContent, /The icon download failed\./u);
+  assert.equal(mounted.root.querySelector(".pack-sheet-overflow"), null);
+});
+
+test("an empty icon workspace with no creation task is Not started", async (t) => {
+  const mounted = createMounted({
+    getPackIconCollection: async () => makeIconSnapshot("icon-workspace-not-started"),
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Not started/u);
+  assert.doesNotMatch(mounted.root.textContent, /Building/u);
+  assert.equal(mounted.root.querySelector(".pack-sheet-overflow"), null);
 });
 
 test("closing an icon Pack draft does not show a closed-draft banner", async () => {
@@ -3624,7 +3887,9 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
     componentRef: { packId: string; packVersion: string; componentId: string };
     projectVersion: string;
   }> = [];
+  const libraryChanges: string[] = [];
   const mounted = createMounted({
+    onPackLibraryChange: (source) => libraryChanges.push(source),
     getPackWorkspace: async () => initial,
     getPackLibraryAcceptanceData: async (binding) => makeAcceptancePreview(initial, binding),
     acceptPackLibrary: async (_binding, contentHash) => {
@@ -3679,6 +3944,7 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
   await flushPromises();
   findButton(mounted.root, "Accept this exact Pack version").click();
   await flushPromises();
+  assert.deepEqual(libraryChanges, ["accepted"]);
   findButton(mounted.root, "Save Pack reference to cue").click();
   await flushPromises();
 
@@ -3761,6 +4027,8 @@ test("accepted icon collections use the icon loader for library summaries", asyn
   const record = {
     ...makeAcceptedPackRecord(),
     packId: "fixture-icons-primary",
+    kind: "icons" as const,
+    name: "Fixture Icons Primary",
   };
   let componentLoads = 0;
   let iconLoads = 0;

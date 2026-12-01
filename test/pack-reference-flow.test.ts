@@ -10,10 +10,12 @@ import {
   finalizePackChatActivity,
 } from "../src/shared/pack-chat-activity.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
+import { browserDriverStatusText } from "../src/renderer/browser-canvas.js";
+import { parsePackSlashCommand } from "../src/renderer/pack-browser-access.js";
 
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
+const names = ["updatePackWorkspace", "openPackReference", "openPackCreatorReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
@@ -428,6 +430,7 @@ function harness() {
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packIntakeRequestActive: false,
     packLibraryChatState: null as unknown,
+    packLibraryChatLoadGeneration: 0,
     rendererErrorText,
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
@@ -480,6 +483,7 @@ function harness() {
     m1dAddressValue: "",
     updateM1dCleanupButton: () => {}, clearM1dPageData: () => {}, navigationNotice: () => null,
     render: () => {}, closeM1dReferenceBrowser: async () => {},
+    setPackWorkspaceNotice: () => {},
     disposePackCreator: null, packCreatorHost: null, packEditorPanel: null,
     packReferencePanel: null, packTabs: [],
     packAddress: "https://example.test/", packBusy: false, packOperation: null,
@@ -502,9 +506,10 @@ function harness() {
     chatRequestStatus: { textContent: "" },
     clearPackChatActivityState: () => {},
   };
-  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatChangeSet, renderPackChatA2UISurface, handleWindowCloseRequest})`, context) as {
+  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, openPackCreatorReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatChangeSet, renderPackChatA2UISurface, handleWindowCloseRequest})`, context) as {
     updatePackWorkspace(value: typeof snapshot | null): Promise<void>;
     openPackReference(referenceId: string): Promise<void>;
+    openPackCreatorReference(referenceId: string): Promise<void>;
     closePackWorkspace(appExit?: boolean): Promise<boolean>;
     handleWindowCloseRequest(): Promise<void>;
     renderPackReferencePanel(page: FakeElement): void;
@@ -541,7 +546,8 @@ test("saved Pack references open in the shared browser without leaving the edito
   assert.match(h.context.packChatNotice, /Paste the reference URL in Pack Chat/u);
   assert.equal(h.context.packReferences.length, 1);
   h.actions.renderPackReferencePanel(panel);
-  await panel.find("Open in browser")?.action?.();
+  panel.find("Open in browser")?.action?.();
+  await h.context.packOperation;
   assert.equal(observedOwner, h.owner);
   assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
     kind: "pack",
@@ -888,6 +894,9 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     packIntakeState: null as { intakeId: string; revision: number; draft: string } | null,
     packChatWorkspaceSnapshot: null as { workspaceId: string; revision: number } | null,
     packChatState: null as { workspaceId: string; draft: string } | null,
+    packLibraryChatState: null,
+    packLibraryChatRequestActive: false,
+    packBrowserAllSitesEnabled: false,
     packLandingChatDraft: input.value,
     packIntakeRequestActive: false,
     packChatRequestActive: false,
@@ -921,6 +930,7 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     mustGet: (selector: string) => element(selector.slice(1)),
     chatBusy: false,
     packChoiceResolutionInFlight: false,
+    parsePackSlashCommand,
   };
   const render = runInNewContext(`${code}; renderPackChatControls`, context) as () => void;
 
@@ -1063,6 +1073,7 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
     emptyState: () => new Element(),
   };
   const context = {
+    browserDriverStatusText,
     document: {
       createElement: () => new Element(),
       querySelector: () => null,
@@ -1977,6 +1988,8 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     getPackBrowserMentionError: () => null,
     getPackBrowserMessageError: () => null,
     getPackReferenceMessageError: () => null,
+    packMentionChoicesLoaded: false,
+    packMentionChoices: [],
     currentPackReferences: () => [{
       packId: "icons", version: "1.0.0", contentHash: "a".repeat(64),
       name: "Icons", label: "Icons @ 1.0.0", start: 4, end: 18,
@@ -2636,6 +2649,60 @@ test("Pack Chat clears the admitted message without waiting for the response or 
   }
 });
 
+test("Pack editor Open source site renders the opened browser and shows open failures", async () => {
+  const h = harness();
+  let renders = 0;
+  const notices: Array<[string, boolean]> = [];
+  Object.assign(h.context, {
+    render: () => { renders += 1; },
+    disposePackCreator: { showNotice: (text: string, isError: boolean) => { notices.push([text, isError]); } },
+  });
+  await h.actions.updatePackWorkspace(h.snapshot);
+  renders = 0;
+  await h.actions.openPackCreatorReference("ref");
+  assert.equal(h.context.m1dBrowserTabActive, true);
+  assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
+  assert.ok(renders > 0);
+
+  renders = 0;
+  notices.length = 0;
+  h.context.packOwner = null;
+  await assert.rejects(h.actions.openPackCreatorReference("ref"));
+  assert.ok(renders > 0);
+  assert.equal(notices.length, 1);
+  assert.deepEqual(notices[0], [h.context.packNotice, true]);
+});
+
+test("Pack editor Open source site keeps the editor selected when the browser fails to open", async () => {
+  const h = harness();
+  const notices: Array<[string, boolean]> = [];
+  Object.assign(h.context, {
+    render: () => {},
+    disposePackCreator: { showNotice: (text: string, isError: boolean) => { notices.push([text, isError]); } },
+  });
+  await h.actions.updatePackWorkspace(h.snapshot);
+  h.context.m1dBrowserPaneOpen = false;
+  h.context.m1dBrowserTabActive = false;
+  h.context.m1dReferenceBrowserState = null;
+  notices.length = 0;
+  let tabWhileOpening: unknown;
+  h.api.referenceBrowser.openOwned = async () => {
+    tabWhileOpening = h.context.m1dBrowserTabActive;
+    throw new Error("Browser start failed.");
+  };
+  await assert.rejects(h.actions.openPackCreatorReference("ref"), /Browser start failed/);
+  assert.equal(tabWhileOpening, true);
+  const browserOpen = h.context.m1dBrowserPaneOpen || h.context.m1dReferenceBrowserState !== null;
+  // renderCanvasHost selects the Pack editor when !(browserOpen && m1dBrowserTabActive).
+  assert.equal(browserOpen && h.context.m1dBrowserTabActive, false);
+  assert.equal(h.context.m1dBrowserPaneOpen, false);
+  assert.equal(h.context.m1dBrowserTabActive, false);
+  assert.equal(notices.length, 1);
+  const [noticeText, noticeIsError] = notices[0]!;
+  assert.match(noticeText, /Browser start failed/);
+  assert.equal(noticeIsError, true);
+});
+
 test("a stale owner during opening closes the browser rather than showing it", async () => {
   const h = harness();
   let release!: (value: typeof h.state) => void;
@@ -3082,6 +3149,7 @@ test("failed Pack Chat message shows warning and retries its saved text", () => 
     preparePackChatMessage: (...args: unknown[]) => { retried.push(args); },
     preparePackIntakeMessage: (...args: unknown[]) => { retried.push(args); },
     rendererErrorText,
+    currentPackOriginApprovalScope: () => `pack:${snapshot.workspaceId}`,
     window: { demoCreator: { openExternalLink: async () => {} } },
   };
   const render = runInNewContext(`${code}; renderPackChatHistory`, context) as

@@ -1,4 +1,4 @@
-import type { DemoProject } from "./model.js";
+import type { DemoProject, ProjectPackDependency } from "./model.js";
 
 export const projectIpcChannels = {
   projectCreate: "project:create",
@@ -11,7 +11,10 @@ export const projectIpcChannels = {
   projectMigrationConfirm: "project:migration-confirm",
   projectMigrationSwitch: "project:migration-switch",
   layoutMigrationPrepare: "project:layout-migration-prepare",
-  layoutMigrationConfirm: "project:layout-migration-confirm"
+  layoutMigrationConfirm: "project:layout-migration-confirm",
+  projectPackInspect: "project:pack:inspect",
+  projectPackAdd: "project:pack:add",
+  projectPackRemove: "project:pack:remove"
 } as const;
 
 export interface ProjectSettingsState {
@@ -109,3 +112,28 @@ export type LayoutMigrationResult =
       snapshot: { project: DemoProject; version: string; layoutVersion?: 1 | 2 };
       warnings: string[];
     };
+
+export interface ProjectPackDependencyInspection {
+  dependency: ProjectPackDependency;
+  status: "available" | "missing" | "hash-mismatch" | "invalid";
+  name: string | null;
+  kind: "components" | "icons" | null;
+  reason: string | null;
+}
+
+export interface ProjectPackMutationResult {
+  snapshot: { project: DemoProject; version: string; layoutVersion?: 1 | 2 };
+  warnings: string[];
+}
+
+export interface ProjectPackApi {
+  inspect(expectedVersion: string): Promise<ProjectPackDependencyInspection[]>;
+  add(
+    expectedVersion: string,
+    dependency: ProjectPackDependency
+  ): Promise<ProjectPackMutationResult>;
+  remove(
+    expectedVersion: string,
+    dependency: ProjectPackDependency
+  ): Promise<ProjectPackMutationResult>;
+}

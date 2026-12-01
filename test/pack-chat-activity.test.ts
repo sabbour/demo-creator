@@ -581,6 +581,14 @@ test("sandbox executionContext enriches a running tool row without duplicating o
   const runningMarkup = renderToStaticMarkup(React.createElement(PackChatActivity, { state }));
   assert.match(runningMarkup, /data-tool-call-id="call-1"[^>]*>.*Building Pack.*Sandbox/u);
   assert.doesNotMatch(runningMarkup, /data-tool-call-id="call-host"[^>]*>.*Sandbox/u);
+  assert.doesNotMatch(
+    runningMarkup,
+    /data-tool-call-id="call-host"[^>]*>.*pack-chat-activity-sandbox-icon/u,
+  );
+  assert.match(
+    runningMarkup,
+    /class="pack-chat-activity-tool-context"[^>]*>.*pack-chat-activity-sandbox-icon.*aria-hidden="true".*Sandbox/u,
+  );
 
   // Retained across complete, failed, and stopped.
   const completedState = applyPackChatActivityEvent(state, makeEvent(5, {

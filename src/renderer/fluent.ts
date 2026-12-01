@@ -46,11 +46,13 @@ import {
   ChevronDownRegular,
   ChevronRightRegular,
   ChevronUpRegular,
+  ChatRegular,
   DeleteRegular,
   DismissRegular,
   DocumentRegular,
   EditRegular,
   FolderOpenRegular,
+  HomeRegular,
   ImageOffRegular,
   ImageRegular,
   InfoRegular,
@@ -59,6 +61,7 @@ import {
   GlobeRegular,
   MicRegular,
   MoreHorizontalRegular,
+  PanelLeft20Regular,
   PanelLeftContractRegular,
   PanelLeftExpandRegular,
   PanelRightContractRegular,
@@ -97,6 +100,7 @@ export const fluentIcons = {
   "panel-restore": ArrowMinimizeRegular,
   restore: SquareMultipleRegular,
   check: CheckmarkRegular,
+  chat: ChatRegular,
   "chevron-down": ChevronDownRegular,
   "chevron-right": ChevronRightRegular,
   "chevron-up": ChevronUpRegular,
@@ -105,6 +109,7 @@ export const fluentIcons = {
   document: DocumentRegular,
   edit: EditRegular,
   folder: FolderOpenRegular,
+  home: HomeRegular,
   globe: GlobeRegular,
   image: ImageRegular,
   "image-off": ImageOffRegular,
@@ -112,6 +117,7 @@ export const fluentIcons = {
   link: LinkRegular,
   microphone: MicRegular,
   more: MoreHorizontalRegular,
+  "panel-left": PanelLeft20Regular,
   "panel-left-contract": PanelLeftContractRegular,
   "panel-left-expand": PanelLeftExpandRegular,
   "panel-right-contract": PanelRightContractRegular,
@@ -140,7 +146,13 @@ let activeTheme = colorScheme?.matches
   : webLightTheme;
 const mountedRoots = new Set<MountedRoot>();
 const themeProviders = new Set<HTMLElement>();
-type DocumentMenuAction = { label: string; ariaLabel?: string; disabled?: boolean; onClick(): void };
+type DocumentMenuAction = {
+  label: string;
+  ariaLabel?: string;
+  disabled?: boolean;
+  iconName?: FluentIconName;
+  onClick(): void;
+};
 const documentMenuUpdates = new WeakMap<HTMLElement, (actions: DocumentMenuAction[]) => void>();
 const buttonUpdates = new WeakMap<HTMLButtonElement, {
   setTooltip(value: string): void;
@@ -452,24 +464,65 @@ export function fluentDocumentMenu(
   actions: DocumentMenuAction[]
 ): HTMLElement {
   let currentActions = actions;
-  const { host, mounted } = createFluentNode(() => React.createElement(FluentOverlayMenu, { children: [
+  let trigger: HTMLButtonElement | null = null;
+  let opener: HTMLElement | null = null;
+  const { host, mounted } = createFluentNode(() => React.createElement(FluentOverlayMenu, {
+    onOpenChange: (event, data) => {
+      if (data.open) return;
+      requestAnimationFrame(() => opener?.focus());
+    },
+    children: [
     React.createElement(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
       React.createElement(Button, {
         appearance: "transparent", size: "small", className: "document-menu-trigger",
-        "aria-label": label, icon: React.createElement(MoreHorizontalRegular)
+        "aria-label": label, icon: React.createElement(MoreHorizontalRegular),
+        ref: (element: HTMLButtonElement | null) => { trigger = element; },
       })),
     React.createElement(MenuPopover, { key: "menu" },
       React.createElement(MenuList, { "aria-label": label },
         ...currentActions.map(action => React.createElement(MenuItem, {
           key: action.label, disabled: action.disabled ?? false, onClick: action.onClick,
-          "aria-label": action.ariaLabel
+          ...(action.ariaLabel ? { "aria-label": action.ariaLabel } : {}),
+          ...(action.iconName ? { icon: React.createElement(fluentIcons[action.iconName]) } : {})
         }, action.label))))
   ] }));
+  (host as unknown as { setMenuOpener(element: HTMLElement): void }).setMenuOpener = (element): void => {
+    opener = element;
+  };
+  (host as unknown as { restoreMenuOpener(): void }).restoreMenuOpener = (): void => {
+    requestAnimationFrame(() => opener?.focus());
+  };
+  host.classList.add("sidebar-document-menu");
   documentMenuUpdates.set(host, (nextActions) => {
     currentActions = nextActions;
     mounted.render();
   });
   return host;
+}
+
+export function bindFluentDocumentMenu(host: HTMLElement, menu: HTMLElement): void {
+  const trigger = menu.querySelector<HTMLButtonElement>(".document-menu-trigger");
+  const open = (event: Event): void => {
+    event.preventDefault();
+    if (!trigger) return;
+    const invoking = host.ownerDocument.activeElement;
+    (menu as HTMLElement & { setMenuOpener?(element: HTMLElement): void })
+      .setMenuOpener?.(
+        invoking instanceof HTMLElement && host.contains(invoking)
+          ? invoking
+          : event.target instanceof HTMLElement ? event.target : trigger,
+      );
+    trigger.click();
+  };
+  trigger?.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
+    (menu as HTMLElement & { setMenuOpener?(element: HTMLElement): void })
+      .setMenuOpener?.(event.currentTarget as HTMLElement);
+  });
+  host.addEventListener("contextmenu", open);
+  host.addEventListener("keydown", (event) => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) open(event);
+  });
 }
 
 export function updateFluentDocumentMenu(host: HTMLElement, actions: DocumentMenuAction[]): void {

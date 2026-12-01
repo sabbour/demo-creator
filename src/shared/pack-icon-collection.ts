@@ -95,6 +95,47 @@ export const packIconWorkspaceFindingSchemaV2 = z.strictObject({
 });
 export type PackIconWorkspaceFindingV2 = z.infer<typeof packIconWorkspaceFindingSchemaV2>;
 
+export const packIconDiscoveredInventorySchemaV2 = z.strictObject({
+  pageUrl: z.string().url(),
+  inventoryHash: packHashSchema,
+  totalCount: z.number().int().nonnegative(),
+  uniqueContentCount: z.number().int().nonnegative(),
+  expectedTotal: z.number().int().nonnegative().nullable(),
+  countGap: z.number().int().nonnegative().nullable(),
+  partial: z.boolean(),
+  unresolvedTargets: z.array(z.unknown()).max(4096),
+  discoveredAt: z.iso.datetime({ offset: true }),
+});
+export type PackIconDiscoveredInventoryV2 = z.infer<
+  typeof packIconDiscoveredInventorySchemaV2
+>;
+
+export function normalizePackIconDiscoveredInventoryV2(
+  summary: {
+    pageUrl: string;
+    inventoryHash: string;
+    totalCount: number;
+    uniqueContentCount: number;
+    expectedTotal: number | null;
+    countGap: number | null;
+    partial: boolean;
+    unresolvedTargets: unknown[];
+    discoveredAt: string;
+  },
+): PackIconDiscoveredInventoryV2 {
+  return packIconDiscoveredInventorySchemaV2.parse({
+    pageUrl: summary.pageUrl,
+    inventoryHash: summary.inventoryHash,
+    totalCount: summary.totalCount,
+    uniqueContentCount: summary.uniqueContentCount,
+    expectedTotal: summary.expectedTotal,
+    countGap: summary.countGap,
+    partial: summary.partial,
+    unresolvedTargets: summary.unresolvedTargets,
+    discoveredAt: summary.discoveredAt,
+  });
+}
+
 export const packIconCollectionWorkspaceSnapshotSchemaV2 = z.strictObject({
   schemaVersion: z.literal(2),
   kind: z.literal("icon-collection"),
@@ -114,17 +155,7 @@ export const packIconCollectionWorkspaceSnapshotSchemaV2 = z.strictObject({
     total: z.number().int().positive(),
     sourceLabel: packTextSchema,
   }).nullable().optional(),
-  discoveredInventory: z.strictObject({
-    pageUrl: z.string().url(),
-    inventoryHash: packHashSchema,
-    totalCount: z.number().int().nonnegative(),
-    uniqueContentCount: z.number().int().nonnegative(),
-    expectedTotal: z.number().int().nonnegative().nullable(),
-    countGap: z.number().int().nonnegative().nullable(),
-    partial: z.boolean(),
-    unresolvedTargets: z.array(z.unknown()).max(4096),
-    discoveredAt: z.iso.datetime({ offset: true }),
-  }).nullable().optional(),
+  discoveredInventory: packIconDiscoveredInventorySchemaV2.nullable().optional(),
   findings: z.array(packIconWorkspaceFindingSchemaV2).max(packLimitsIconCollectionV2.diagnostics),
 });
 export type PackIconCollectionWorkspaceSnapshotV2 = z.infer<typeof packIconCollectionWorkspaceSnapshotSchemaV2>;
@@ -233,6 +264,7 @@ export interface PackIconCollectionDraftListItemV2 {
   workspaceId: string;
   name: string;
   revision: number;
+  packId?: string | null;
   candidateName: string | null;
   status: "draft" | "invalid";
   diagnostic?: string;

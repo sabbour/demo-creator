@@ -77,6 +77,7 @@ export const packWorkspaceListItemSchemaV1 = z.strictObject({
   revision: z.number().int().nonnegative(),
   name: packTextSchema,
   brief: packBriefSchemaV1,
+  packId: packIdSchema.nullable().optional(),
   candidate: z.strictObject({
     candidateId: packIdSchema,
     revision: z.number().int().nonnegative(),

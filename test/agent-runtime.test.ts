@@ -373,6 +373,23 @@ test("Pack target tasks disclose opening tools without an existing browser", () 
   ]);
 });
 
+test("Pack icon prompt chooses one scalable SVG size without dropping distinct variants", () => {
+  const runtime = assembleAgentTaskRuntime("pack-icons-chat", {
+    agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+  });
+  const prompt = formatAgentTaskSendPrompt(
+    runtime.taskInstructions,
+    JSON.stringify({ message: "Build the icon Pack." }),
+  );
+
+  assert.match(
+    prompt,
+    /For the same scalable SVG design offered at several sizes, choose the one size that best fits the author's request and the source\./u,
+  );
+  assert.match(prompt, /Do not set a global SVG size\./u);
+  assert.match(prompt, /Preserve distinct designs, styles, and shapes\./u);
+});
+
 test("agent tasks receive only the browser tools allowed for their owner and task", () => {
   const names = [
     "browser_open_tab",

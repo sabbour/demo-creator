@@ -51,6 +51,14 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  m2ProjectPacks: {
+    inspect: (expectedVersion) =>
+      ipcRenderer.invoke(projectIpcChannels.projectPackInspect, expectedVersion),
+    add: (expectedVersion, dependency) =>
+      ipcRenderer.invoke(projectIpcChannels.projectPackAdd, expectedVersion, dependency),
+    remove: (expectedVersion, dependency) =>
+      ipcRenderer.invoke(projectIpcChannels.projectPackRemove, expectedVersion, dependency)
+  },
   getRequestDiagnostics: async () => requestDiagnosticsSettingSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getRequestDiagnostics)),
   setRequestDiagnostics: (enabled) => ipcRenderer.invoke(
@@ -370,7 +378,12 @@ const api: DesktopApi = {
   openRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("project:open-recent", projectFilePath),
   getRecentProjects: () => ipcRenderer.invoke("recent:list"),
-  listConversationRecords: () => ipcRenderer.invoke("conversation:list"),
+  listConversationRecords: (request) => ipcRenderer.invoke("conversation:list", request),
+  onConversationRecordsChanged: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("conversation:records-changed", handler);
+    return () => ipcRenderer.removeListener("conversation:records-changed", handler);
+  },
   loadConversationTranscript: (request) =>
     ipcRenderer.invoke("conversation:transcript", request),
   setConversationRoute: (request) =>
