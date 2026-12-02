@@ -128,6 +128,38 @@ Pack Canvas follow the
   updates them. Deleting a Project removes it from **Used by** and keeps
   the Pack and its saved versions in Library.
 
+### Chief Director Pack routing and files (Proposed)
+
+**Open** an existing draft or the exact installed accepted version. **New**
+uses the Library intake flow. **Import** uses a ZIP picker and the accepted
+[PACKFMT-9 intake and install contract](./product-pack-format.md#pack-exchange-accepted)
+in [ADR 0033](../architecture/decisions/0033-exchange-immutable-pack-versions.md).
+Pack import treats source as data, checks exact dependencies and records the
+verified version before opening it. Import grants no approval or permission.
+
+For [Director Send](./chat-and-agent-ui.md#director-timeline-and-scoped-send),
+Main binds the distinct Pack ID and exact draft or accepted version to the
+Pack workspace revision. Verify the existing Pack agent's operation,
+declaration, and current readiness. Prepare and disclose input through the
+Pack owner. From an accepted-version view, a change request requires the
+author to select or create a writable draft, review fresh disclosure, and
+Send again against that draft. Keep the accepted version and Project pins
+unchanged. Preview, tool approval, candidate review and version acceptance
+retain their own controls.
+
+Separate Packs run independently when their resources permit. Keep each
+Pack's requests, builds, status, decisions and cancellation bound to its own
+ID and revision. If a runtime or shared resource is occupied, report **Busy**
+for the requested operation. Do not dispatch elsewhere, take over another
+Pack's operation, or stop it. A Project board action does not interrupt Pack work.
+See [ADR 0036](../architecture/decisions/0036-chief-director-owner-routing.md).
+
+For **Files** edits, Main writes supported text through the Pack workspace
+service and its change-review boundary. A save changes the working draft and
+invalidates affected build evidence. Accepted versions and saved Project pins
+remain unchanged. Follow the [shared file contract](./chat-and-agent-ui.md#open-import-and-workspace-files)
+and [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.md).
+
 ### Remove
 
 | Current label or state | Code area | Prototype change |

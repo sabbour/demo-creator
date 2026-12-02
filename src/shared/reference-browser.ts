@@ -23,6 +23,7 @@ export const referenceBrowserChannels = {
   giveControlBack: "reference-browser:give-control-back",
   hideForOverlay: "reference-browser:hide-for-overlay",
   releaseOverlay: "reference-browser:release-overlay",
+  captureOverlaySnapshot: "reference-browser:capture-overlay-snapshot",
   stateChanged: "reference-browser:state-changed",
   stateChangedV3: "reference-browser:state-changed-v3",
   openOwned: "reference-browser:open-owned",
@@ -63,6 +64,23 @@ export interface ReferenceBrowserLayout {
   zoom?: number;
   sequence: number;
   overlayEpoch: number;
+}
+
+export interface ReferenceBrowserOverlaySnapshotRequest {
+  browserId: string;
+  expectedOwnerGeneration: number;
+  expectedOverlayEpoch: number;
+}
+
+export interface ReferenceBrowserOverlaySnapshot {
+  kind: "overlay-snapshot";
+  browserId: string;
+  ownerGeneration: number;
+  navigationGeneration: number;
+  overlayEpoch: number;
+  png: Uint8Array;
+  pixelWidth: number;
+  pixelHeight: number;
 }
 
 export interface ReferenceBrowserCapture {
@@ -477,6 +495,9 @@ export interface ReferenceBrowserApi {
   giveControlBack(browserId: string, expectedControlEpoch: number): Promise<ReferenceBrowserApiState>;
   hideForOverlay(browserId: string, expectedOverlayEpoch: number): Promise<ReferenceBrowserApiState>;
   releaseOverlay(browserId: string, expectedOverlayEpoch: number): Promise<ReferenceBrowserApiState>;
+  captureOverlaySnapshot(
+    input: ReferenceBrowserOverlaySnapshotRequest
+  ): Promise<ReferenceBrowserOverlaySnapshot>;
   onTabOut(listener: (event: ReferenceBrowserTabOut) => void): () => void;
   onStateChanged(listener: (state: ReferenceBrowserState) => void): () => void;
   onStateChangedV3(listener: (state: ReferenceBrowserStateV3) => void): () => void;

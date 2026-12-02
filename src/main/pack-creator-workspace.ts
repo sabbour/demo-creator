@@ -202,6 +202,7 @@ import type {
   PackWorkspaceOperationV1,
 } from "./pack-build-worker.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
+import type { DirectorPackInventory } from "./director-ipc.js";
 import type { PackDraftPackageV1, PackStore } from "./pack-store.js";
 import type { ReferenceBrowserWindow } from "./reference-browser.js";
 import type { PackPreviewHost } from "./pack-preview-host.js";
@@ -5764,6 +5765,120 @@ export class PackCreatorWorkspaceService {
       }
     }
     return [...byId.values()];
+  }
+
+  async listDirectorInventory(): Promise<DirectorPackInventory[]> {
+    const [workspacesResult, iconsResult, acceptedResult] = await Promise.allSettled([
+      this.listWorkspaces(),
+      this.options.getIconCollections?.()?.list() ?? Promise.resolve([]),
+      this.listAcceptedPacks(),
+    ]);
+    const workspaces = workspacesResult.status === "fulfilled" ? workspacesResult.value : [];
+    const icons = iconsResult.status === "fulfilled" ? iconsResult.value : [];
+    const accepted = acceptedResult.status === "fulfilled" ? acceptedResult.value : [];
+    const result = new Map<string, DirectorPackInventory>();
+    const unavailable = [workspacesResult, iconsResult, acceptedResult]
+      .filter((item): item is PromiseRejectedResult => item.status === "rejected")
+      .map((item) => item.reason instanceof Error ? item.reason.message : String(item.reason));
+    for (const item of workspaces) {
+      if (item.kind === "invalid") {
+        result.set(item.workspaceId, {
+          ownerId: item.workspaceId,
+          label: item.name ?? item.workspaceId,
+          lifecycle: "draft",
+          revision: 0,
+          state: "unknown",
+          updatedAt: new Date(0).toISOString(),
+          diagnostic: item.diagnostic,
+        });
+        continue;
+      }
+      if (item.kind === "intake") {
+        result.set(item.workspaceId, {
+          ownerId: item.workspaceId,
+          label: item.name,
+          lifecycle: "intake",
+          revision: item.revision,
+          state: "idle",
+          updatedAt: new Date(0).toISOString(),
+        });
+        continue;
+      }
+      const stored = await this.options.store.loadWorkspace(item.workspaceId).catch(() => null);
+      const snapshot = stored?.snapshot;
+      result.set(item.workspaceId, {
+        ownerId: item.workspaceId,
+        label: item.name,
+        lifecycle: "draft",
+        revision: item.revision,
+        state: snapshot?.request?.status === "generating" ||
+          snapshot?.request?.status === "planning" ||
+          snapshot?.creationTask?.status === "running"
+          ? "running"
+          : snapshot?.creationTask?.pauseReason
+            ? "needs-you"
+            : snapshot?.build?.status === "succeeded" ||
+                snapshot?.request?.status === "completed"
+              ? "completed"
+              : snapshot?.request?.status === "blocked" ||
+                  snapshot?.build?.status === "failed"
+                ? "needs-you"
+                : "idle",
+        updatedAt: snapshot?.creationTask?.updatedAt ?? new Date(0).toISOString(),
+        ...(item.candidate ? {
+          candidateId: item.candidate.candidateId,
+          candidateRevision: item.candidate.revision,
+          version: item.candidate.version,
+        } : {}),
+      });
+    }
+    for (const item of icons) {
+      if (item.status === "invalid") {
+        if (!result.has(item.workspaceId)) result.set(item.workspaceId, {
+          ownerId: item.workspaceId,
+          label: item.name,
+          lifecycle: "draft",
+          revision: 0,
+          state: "unknown",
+          updatedAt: new Date(0).toISOString(),
+          ...(item.diagnostic ? { diagnostic: item.diagnostic } : {}),
+        });
+        continue;
+      }
+      if (result.has(item.workspaceId)) continue;
+      result.set(item.workspaceId, {
+        ownerId: item.workspaceId,
+        label: item.name,
+        lifecycle: "draft",
+        revision: item.revision,
+        state: "idle",
+        updatedAt: new Date(0).toISOString(),
+      });
+    }
+    for (const item of accepted) {
+      if (result.has(item.packId)) continue;
+      result.set(item.packId, {
+        ownerId: item.packId,
+        label: item.name ?? item.packId,
+        lifecycle: "accepted",
+        revision: 0,
+        state: "completed",
+        updatedAt: item.acceptance.acceptedAt,
+        version: item.version,
+      });
+    }
+    if (unavailable.length) {
+      result.set("pack-source:incomplete", {
+        ownerId: "pack-source:incomplete",
+        label: "Pack inventory",
+        lifecycle: "draft",
+        revision: 0,
+        state: "unknown",
+        updatedAt: new Date(0).toISOString(),
+        diagnostic: unavailable.join(" "),
+      });
+    }
+    return [...result.values()];
   }
 
   async resolvePackTaskOwner(packId: string): Promise<{

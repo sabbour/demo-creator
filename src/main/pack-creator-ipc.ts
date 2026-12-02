@@ -27,6 +27,7 @@ export interface PackCreatorIpcOptions {
   workspaces: PackCreatorWorkspaceService;
   iconCollections?: PackIconCollectionWorkspaceService;
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
+  onChanged?(): void;
 }
 
 export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => void {
@@ -39,7 +40,9 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       const window = options.requireTrustedWindow(event);
       if (args.length !== count) throw new Error("The Pack workspace operation has invalid arguments.");
       try {
-        return await operation(window as ReferenceBrowserWindow, args);
+        const result = await operation(window as ReferenceBrowserWindow, args);
+        if (!isPackRead(channel)) options.onChanged?.();
+        return result;
       } catch (error) {
         throw plainPackFieldError(error);
       }
@@ -193,6 +196,12 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       options.iconCollections!.acceptLibrary(window, args[0]));
     handle(iconChannels.loadAccepted, 2, (_window, args) =>
       options.iconCollections!.loadAcceptedPack(args[0], args[1]));
+  }
+
+  function isPackRead(channel: string): boolean {
+    return /:(?:current|list|load|owner|references|evidence|read|status|disclosure|acceptance|dependencies|dependents)$/.test(
+      channel,
+    );
   }
 
   return () => {

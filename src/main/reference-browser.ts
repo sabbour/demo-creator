@@ -33,6 +33,8 @@ import type {
   ReferenceBrowserApiState,
   ReferenceBrowserCapture,
   ReferenceBrowserCloseResult,
+  ReferenceBrowserOverlaySnapshot,
+  ReferenceBrowserOverlaySnapshotRequest,
   ReferenceBrowserSourceId,
   ReferenceBrowserLayout,
   ReferenceBrowserOpenResult,
@@ -2696,6 +2698,80 @@ export class ReferenceBrowserController {
     browserId: string
   ): Promise<ReferenceBrowserCapture> {
     return this.captureSession(window, browserId, false);
+  }
+
+  /**
+   * Captures a temporary in-memory PNG of the active embedded browser before
+   * an overlay menu hides the native WebView2 child.
+   */
+  async captureOverlaySnapshot(
+    window: ReferenceBrowserWindow,
+    input: ReferenceBrowserOverlaySnapshotRequest
+  ): Promise<ReferenceBrowserOverlaySnapshot> {
+    const session = this.requireSession(window, input.browserId);
+    this.assertCurrent(session);
+    if (this.windows.get(window.id) !== session.browserId) {
+      throw new Error("Only the active browser can be captured.");
+    }
+    if (session.sourceKind !== "project" && session.sourceKind !== "pack") {
+      throw new Error("Overlay snapshots are only available for the embedded workspace browser.");
+    }
+    if (!Number.isSafeInteger(input.expectedOwnerGeneration) ||
+        !Number.isSafeInteger(input.expectedOverlayEpoch) ||
+        session.ownerGeneration !== input.expectedOwnerGeneration ||
+        session.overlayEpoch !== input.expectedOverlayEpoch) {
+      throw new Error("The browser overlay capture request is stale.");
+    }
+    if (session.overlayLatchHeld || session.overlayHidden || session.overlayTransition ||
+        !session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
+        session.captureBounds.width < 1 || session.captureBounds.height < 1) {
+      throw new Error("Show the browser before capturing it.");
+    }
+    if (session.controlState !== "agent" && session.controlState !== "manual") {
+      throw new Error("The browser capture is not available during handoff.");
+    }
+    const generation = session.generation;
+    const controlEpoch = session.controlEpoch;
+    const overlayEpoch = session.overlayEpoch;
+    const host = requireHost(session);
+    let pending: Promise<Uint8Array>;
+    try {
+      pending = host.captureLocal();
+    } catch (error) {
+      void this.closeSession(session, "operation-failed");
+      throw error;
+    }
+    const operation = this.captureToResult(
+      session,
+      pending,
+      generation,
+      controlEpoch,
+      overlayEpoch,
+      false,
+      true
+    );
+    session.pendingCaptures.add(operation);
+    try {
+      const capture = await operation;
+      if (this.windows.get(window.id) !== session.browserId ||
+          session.ownerGeneration !== input.expectedOwnerGeneration ||
+          session.overlayEpoch !== input.expectedOverlayEpoch) {
+        capture.png.fill(0);
+        throw new Error("The browser overlay capture request is stale.");
+      }
+      return {
+        kind: "overlay-snapshot",
+        browserId: session.browserId,
+        ownerGeneration: session.ownerGeneration,
+        navigationGeneration: session.navigationGeneration,
+        overlayEpoch: session.overlayEpoch,
+        png: capture.png,
+        pixelWidth: capture.pixelWidth,
+        pixelHeight: capture.pixelHeight
+      };
+    } finally {
+      session.pendingCaptures.delete(operation);
+    }
   }
 
   /**

@@ -74,7 +74,9 @@ function makeWindow(id: number) {
     mainFrame: frame,
     getURL: () => frame.url,
     isDestroyed: () => false,
-    send: (...args: unknown[]) => sent.push(args)
+    send: (...args: unknown[]) => sent.push(args),
+    on: () => undefined,
+    removeListener: () => undefined
   };
   const window = Object.assign(emitter, {
     id,
@@ -318,7 +320,8 @@ test("preload exposes only typed operations through its factory", async () => {
   const api = createReferenceBrowserApi(ipcRenderer);
 
   assert.deepEqual(Object.keys(api).sort(), [
-    "activeState", "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
+    "activeState", "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal",
+    "captureOverlaySnapshot", "close", "closePopup",
     "completeSiteConnect", "connectSite", "disconnectSite",
     "focus", "giveControlBack", "goBack", "goForward", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
@@ -366,4 +369,388 @@ test("IPC cleanup removes every handler but leaves no generic browser dispatch",
   assert.ok(Object.values(referenceBrowserChannels).includes(
     referenceBrowserChannels.navigateReference
   ));
+});
+
+test("overlay snapshot IPC captures active owned browser and rejects stale or invalid requests", async () => {
+  const { createHash } = await import("node:crypto");
+  const { crc32 } = await import("node:zlib");
+  const { writeFile, mkdir } = await import("node:fs/promises");
+  const { makeTestDirectory } = await import("./helpers.js");
+  const { ProjectReferenceOwnerResolverV3 } = await import("../src/main/project-reference-owner.js");
+  function makePng(width: number, height: number): Uint8Array {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const chunk = (type: string, data: Buffer) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length, 0);
+      const kind = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([kind, data])) >>> 0, 0);
+      return Buffer.concat([length, kind, data, crc]);
+    };
+    return new Uint8Array(Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", Buffer.from([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01])),
+      chunk("IEND", Buffer.alloc(0))
+    ]));
+  }
+
+  // Fixture browser is rejected for overlay snapshots.
+  const fixtureHarness = makeHarness();
+  const fixtureOpened = await invoke(
+    fixtureHarness.handlers,
+    referenceBrowserChannels.open,
+    fixtureHarness.first.event,
+    "synthetic-reference"
+  ) as { browserId: string; state: { ownerGeneration: number; overlayEpoch: number } };
+  await assert.rejects(
+    invoke(fixtureHarness.handlers, referenceBrowserChannels.captureOverlaySnapshot, fixtureHarness.first.event, {
+      browserId: fixtureOpened.browserId,
+      expectedOwnerGeneration: fixtureOpened.state.ownerGeneration,
+      expectedOverlayEpoch: fixtureOpened.state.overlayEpoch
+    }),
+    /embedded workspace browser/
+  );
+  await fixtureHarness.controller.close(fixtureHarness.first.window, fixtureOpened.browserId);
+
+  const fixtureDir = await makeTestDirectory();
+  try {
+    const handlers = new Map<string, Handler>();
+    const ipcMain = {
+      handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
+      removeHandler: () => undefined
+    };
+    const host = new FakeHost() as FakeHost & {
+      loadReferenceBlank?: () => Promise<void>;
+      onNavigationCompleted?: () => void;
+    };
+    host.loadReferenceBlank = async () => {};
+    host.onNavigationCompleted = () => {};
+    const validPng = makePng(10, 10);
+    host.captureLocal = async () => new Uint8Array(validPng);
+    const ownerVersion = createHash("sha256").update("v1").digest("hex");
+    let currentProjectVersion = ownerVersion;
+    const projectDir = path.join(fixtureDir.path, "project");
+    const tempDir = path.join(fixtureDir.path, "temp");
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(tempDir, { recursive: true });
+    const projectFilePath = path.join(projectDir, "demo.yaml");
+    await writeFile(projectFilePath, "name: test\n", "utf8");
+    const projectOwnerResolver = new ProjectReferenceOwnerResolverV3({
+      getOpenProjectContext: () => ({
+        filePath: projectFilePath,
+        project: { id: "project-1" } as never,
+        version: currentProjectVersion
+      }),
+      assertCurrentVersion: async (version) => {
+        if (version !== currentProjectVersion) throw new Error("The project version changed.");
+      }
+    });
+    const controller = new ReferenceBrowserController({
+      tempDirectory: tempDir,
+      fixtures: new Map([["synthetic-reference", "<!doctype html>"]]),
+      projectOwnerResolver,
+      getContext: () => ({
+        projectFilePath,
+        projectVersion: currentProjectVersion,
+        requestId: "test-request"
+      }),
+      getScaleFactor: () => 1,
+      loadNativeAddon: () => ({
+        runtimeVersion: () => "fixture-runtime",
+        WebView2Host: class {
+          constructor() { return host; }
+        } as unknown as new (handle: Buffer, profile: string) => FakeHost
+      })
+    });
+    const first = makeWindow(1);
+    const second = makeWindow(2);
+    projectOwnerResolver.associate(first.window, {
+      filePath: projectFilePath,
+      project: { id: "project-1" } as never,
+      version: currentProjectVersion
+    });
+    registerReferenceBrowserIpc({
+      ipcMain,
+      controller,
+      requireTrustedWindow: (event) => {
+        for (const candidate of [first, second]) {
+          if (isTrustedAppWindow(event, candidate.window)) return candidate.window;
+        }
+        throw new Error("This operation is only available to the Demo Creator window.");
+      }
+    });
+
+    // Project-owned browser opens and captures cleanly.
+    const owner = await invoke(handlers, referenceBrowserChannels.projectOwner, first.event) as {
+      projectVersion: string;
+      ownerGeneration: number;
+    };
+    const opened = await invoke(handlers, referenceBrowserChannels.openOwned, first.event, {
+      kind: "project",
+      expectedOwnerVersion: owner.projectVersion,
+      expectedOwnerGeneration: owner.ownerGeneration
+    }) as { kind: string; browserId: string; ownerGeneration: number; overlayEpoch: number };
+    assert.equal(opened.kind, "ready");
+    await invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
+      x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: opened.overlayEpoch
+    });
+
+    // Malformed requests fail validation at the IPC boundary.
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, null),
+      /overlay capture request is invalid/
+    );
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch,
+        extra: true
+      }),
+      /overlay capture request is invalid/
+    );
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: "not-a-uuid",
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }),
+      /browser ID is invalid/
+    );
+
+    // Unrelated window is rejected.
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, second.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }),
+      /not available to this window/
+    );
+
+    // Stale ownerGeneration and stale overlayEpoch are rejected.
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration + 1,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }),
+      /stale/
+    );
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch + 1
+      }),
+      /stale/
+    );
+
+    // Valid request returns the narrow snapshot payload.
+    const snapshot = await invoke(
+      handlers,
+      referenceBrowserChannels.captureOverlaySnapshot,
+      first.event,
+      {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }
+    ) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(snapshot).sort(), [
+      "browserId",
+      "kind",
+      "navigationGeneration",
+      "overlayEpoch",
+      "ownerGeneration",
+      "pixelHeight",
+      "pixelWidth",
+      "png"
+    ]);
+    assert.equal(snapshot.kind, "overlay-snapshot");
+    assert.equal(snapshot.browserId, opened.browserId);
+    assert.equal(snapshot.ownerGeneration, opened.ownerGeneration);
+    assert.equal(snapshot.overlayEpoch, opened.overlayEpoch);
+    assert.equal(snapshot.pixelWidth, 10);
+    assert.equal(snapshot.pixelHeight, 10);
+    assert.ok(snapshot.png instanceof Uint8Array && snapshot.png.byteLength > 0);
+
+    // Hidden for overlay rejects capture.
+    await invoke(
+      handlers,
+      referenceBrowserChannels.hideForOverlay,
+      first.event,
+      opened.browserId,
+      opened.overlayEpoch
+    );
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch + 1
+      }),
+      /Show the browser before capturing/
+    );
+    await invoke(
+      handlers,
+      referenceBrowserChannels.releaseOverlay,
+      first.event,
+      opened.browserId,
+      opened.overlayEpoch + 1
+    );
+    await invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
+      x: 0, y: 0, width: 10, height: 10, sequence: 2, overlayEpoch: opened.overlayEpoch + 2
+    });
+
+    // Owner replacement invalidates capture.
+    currentProjectVersion = createHash("sha256").update("v2").digest("hex");
+    projectOwnerResolver.associate(first.window, {
+      filePath: projectFilePath,
+      project: { id: "project-2" } as never,
+      version: currentProjectVersion
+    });
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch + 2
+      }),
+      /owner changed|not available/
+    );
+    await controller.close(first.window, opened.browserId);
+  } finally {
+    await fixtureDir.cleanup();
+  }
+});
+
+test("overlay snapshot IPC captures Pack-owned browser without enabling captureLocal", async () => {
+  const { crc32 } = await import("node:zlib");
+  const { mkdir } = await import("node:fs/promises");
+  const { makeTestDirectory } = await import("./helpers.js");
+  const { PackCreatorBrowserOwnerRegistry } = await import("../src/main/pack-creator-owner.js");
+  function makePng(width: number, height: number): Uint8Array {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const chunk = (type: string, data: Buffer) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length, 0);
+      const kind = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([kind, data])) >>> 0, 0);
+      return Buffer.concat([length, kind, data, crc]);
+    };
+    return new Uint8Array(Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", Buffer.from([0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01])),
+      chunk("IEND", Buffer.alloc(0))
+    ]));
+  }
+
+  const fixtureDir = await makeTestDirectory();
+  try {
+    const tempDir = path.join(fixtureDir.path, "temp");
+    await mkdir(tempDir, { recursive: true });
+    const handlers = new Map<string, Handler>();
+    const ipcMain = {
+      handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
+      removeHandler: () => undefined
+    };
+    const host = new FakeHost() as FakeHost & {
+      loadReferenceBlank?: () => Promise<void>;
+      onNavigationCompleted?: () => void;
+    };
+    host.loadReferenceBlank = async () => {};
+    host.onNavigationCompleted = () => {};
+    const validPng = makePng(10, 10);
+    host.captureLocal = async () => new Uint8Array(validPng);
+    const packOwners = new PackCreatorBrowserOwnerRegistry();
+    const first = makeWindow(1);
+    const binding = packOwners.bindLibrary(first.window);
+    const controller = new ReferenceBrowserController({
+      tempDirectory: tempDir,
+      fixtures: new Map([["synthetic-reference", "<!doctype html>"]]),
+      packOwners,
+      getScaleFactor: () => 1,
+      loadNativeAddon: () => ({
+        runtimeVersion: () => "fixture-runtime",
+        WebView2Host: class {
+          constructor() { return host; }
+        } as unknown as new (handle: Buffer, profile: string) => FakeHost
+      })
+    });
+    registerReferenceBrowserIpc({
+      ipcMain,
+      controller,
+      requireTrustedWindow: (event) => {
+        if (isTrustedAppWindow(event, first.window)) return first.window;
+        throw new Error("This operation is only available to the Demo Creator window.");
+      }
+    });
+
+    const opened = await invoke(handlers, referenceBrowserChannels.openOwned, first.event, {
+      kind: "pack-library",
+      expectedRevision: 0,
+      expectedOwnerGeneration: binding.ownerGeneration
+    }) as { kind: string; browserId: string; ownerGeneration: number; overlayEpoch: number };
+    assert.equal(opened.kind, "ready");
+    await invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
+      x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: opened.overlayEpoch
+    });
+
+    // Existing captureLocal policy still rejects Pack screenshots.
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureLocal, first.event, opened.browserId),
+      /Pack browser screenshots are not available/
+    );
+
+    // Dedicated overlay snapshot path succeeds for the active Pack-owned browser.
+    const snapshot = await invoke(
+      handlers,
+      referenceBrowserChannels.captureOverlaySnapshot,
+      first.event,
+      {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }
+    ) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(snapshot).sort(), [
+      "browserId",
+      "kind",
+      "navigationGeneration",
+      "overlayEpoch",
+      "ownerGeneration",
+      "pixelHeight",
+      "pixelWidth",
+      "png"
+    ]);
+    assert.equal(snapshot.kind, "overlay-snapshot");
+    assert.equal(snapshot.browserId, opened.browserId);
+    assert.equal(snapshot.ownerGeneration, opened.ownerGeneration);
+    assert.equal(snapshot.pixelWidth, 10);
+    assert.equal(snapshot.pixelHeight, 10);
+
+    // Clearing Pack ownership invalidates overlay capture.
+    packOwners.clear(first.window);
+    await assert.rejects(
+      invoke(handlers, referenceBrowserChannels.captureOverlaySnapshot, first.event, {
+        browserId: opened.browserId,
+        expectedOwnerGeneration: opened.ownerGeneration,
+        expectedOverlayEpoch: opened.overlayEpoch
+      }),
+      /owner changed|not available/
+    );
+    await controller.close(first.window, opened.browserId);
+  } finally {
+    await fixtureDir.cleanup();
+  }
 });

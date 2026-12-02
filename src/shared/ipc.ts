@@ -402,6 +402,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     request?: import("./conversation.js").ConversationListRequest,
   ): Promise<import("./conversation.js").ConversationListResult>;
   onConversationRecordsChanged(listener: () => void): () => void;
+  loadDirectorProjection(): Promise<import("./director.js").DirectorProjection>;
+  onDirectorInvalidated(
+    listener: (event: import("./director.js").DirectorInvalidation) => void,
+  ): () => void;
   loadConversationTranscript(
     request: import("./conversation.js").ConversationTranscriptRequest,
   ): Promise<import("./conversation.js").ConversationTranscript>;

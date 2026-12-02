@@ -113,6 +113,8 @@ import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
 import { readProjectLayout } from "./project-layout.js";
 import { registerConversationIpc, sameProjectPath } from "./conversation-ipc.js";
+import { registerDirectorIpc } from "./director-ipc.js";
+import { directorIpcChannels } from "../shared/director.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
@@ -513,6 +515,7 @@ copilot.setProjectSessionPersistence({
 });
 const packTaskMetadata = new PackTaskMetadataStore(app.getPath("userData"));
 const agentTasks = new AgentTasksAdapter(copilot, chatMetadata, packTaskMetadata);
+let invalidateDirector = () => {};
 copilot.onAgentTaskEvent((event) => {
   agentTasks.observe(event);
   if (!shouldRefreshAgentTasks(event.event)) return;
@@ -521,6 +524,7 @@ copilot.onAgentTaskEvent((event) => {
       .then((packOwner) => agentTasks.refreshPackAfterEvent(packOwner, event.event))
       .catch((error: unknown) => console.error("Pack agent task history could not be saved:", error))
       .finally(() => {
+        invalidateDirector();
         if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
           mainWindow.webContents.send("conversation:records-changed");
         }
@@ -533,6 +537,7 @@ copilot.onAgentTaskEvent((event) => {
       void agentTasks.refreshAfterEvent(context, event.event)
         .catch((error: unknown) => console.error("Agent task history could not be saved:", error))
         .finally(() => {
+          invalidateDirector();
           if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
             mainWindow.webContents.send("conversation:records-changed");
           }
@@ -1093,6 +1098,7 @@ registerPackCreatorIpc({
   requireTrustedWindow: requireTrustedAppWindow,
   workspaces: packWorkspaces,
   iconCollections: packIconCollections,
+  onChanged: () => invalidateDirector(),
 });
 registerPackPreviewSettingsIpc(ipcMain, requireTrustedAppWindow, packPreviewSettings);
 packPreviewSettings.setOnChange(() => packPreviewHost.close("stale"));
@@ -1212,6 +1218,7 @@ copilot.setSdkCanvasListeners({
 });
 
 projectStore.onDidChange((change) => {
+  invalidateDirector();
   permissionGeneration += 1;
   if (mainWindow && !mainWindow.isDestroyed()) {
     const window = mainWindow as ReferenceBrowserWindow;
@@ -2120,6 +2127,33 @@ registerConversationIpc({
     agentTasks.listAllPackConversations(await packWorkspaces.listPackTaskOwners()),
   resolvePack: (packId) => packWorkspaces.resolvePackTaskOwner(packId),
 });
+
+const directorIpc = registerDirectorIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  listRecentProjects: () => recentProjects.list(),
+  getOpenProject: () => projectStore.hasOpenProject()
+    ? projectStore.getOpenProjectContext()
+    : null,
+  resolveProject: async (entry) => {
+    if (projectStore.hasOpenProject() &&
+        sameProjectPath(projectStore.getOpenProjectContext().filePath, entry.projectFilePath)) {
+      return projectStore.getOpenProjectContext();
+    }
+    return readProjectContext(entry.projectFilePath);
+  },
+  metadata: chatMetadata,
+  agentTasks,
+  listPackInventory: () => packWorkspaces.listDirectorInventory(),
+  listPackOwners: () => packWorkspaces.listPackTaskOwners(),
+  copilotStatus: () => copilot.status(),
+  onInvalidate: (revision) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(directorIpcChannels.invalidated, revision);
+    }
+  },
+});
+invalidateDirector = directorIpc.invalidate;
 
 ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {
   requireTrustedAppWindow(event);

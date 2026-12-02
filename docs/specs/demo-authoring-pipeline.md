@@ -1593,6 +1593,52 @@ through `9` remain Proposed.
   nothing. Reject a saved dangling/default ID as invalid without rewriting
   the source. Never reset a default merely because names or order change.
 
+#### Project Open, Import, and files (Proposed)
+
+**Open** uses the recent catalog or the native Project file chooser. It opens
+the selected Project in place after the existing validation and save-before-switch
+checks. **New** uses the existing creation flow. **Import** installs a managed
+copy of an existing Project and is separate from Git clone or layout migration.
+
+1. The author selects a supported Demo Creator `demo.yaml`. Main reads the
+   Project through the existing format validator. For schema version 1, use
+   the nested edition records. For version 2, include the edition files
+   declared by the manifest. Copy those documents and local assets declared
+   in the validated Project or its editions, including managed reference
+   files and declared sidecars. Do not copy the whole source directory,
+   Git metadata, unlisted files, caches, browser data, or undeclared outputs.
+   Keep URL references as data; do not fetch them or copy external originals.
+2. Resolve declared local assets within the selected Project root. Reject
+   unsafe paths, link or reparse-point escapes, missing required files, or
+   invalid contents. Stage the copy in the app-managed Projects area and
+   validate the staged destination before installation. Preserve the format,
+   Project and edition IDs, references and exact Pack pins.
+3. Before commit, compare the ID and validated file inventory with known
+   Project identities. Reject the same ID with different content. Do not
+   overwrite a Project or assign a new ID. If an identical managed copy
+   already exists, offer to open it without creating a duplicate.
+4. Check exact Pack pins against the local Library. If a Project can open
+   safely without a dependency, keep that reference unresolved and the
+   affected preview unavailable. Identify the missing exact version; never
+   fetch or substitute another version. Reject the import when the Project
+   cannot open safely.
+5. Commit through the Project transaction into a dedicated app-owned
+   destination. The source remains unchanged. Update ownership and recents
+   for the committed copy and open by its returned identity. If Open fails
+   after commit, offer retry against the installed identity. Cancellation
+   or a failed import leaves the active Project, edits, and recent list intact.
+   Import does not initialize Git; the author can explicitly
+   [enable version history](./project-version-history-and-github-publishing.md#project-repository-lifecycle).
+
+For **Files** edits, Main writes the Project's app-owned working snapshot,
+not an immutable base or a Git worktree. Parse and validate a Project
+document before saving through ProjectStore. Write supported declared text
+companions through the Project transaction. Preserve the normal Save,
+Undo, and approval boundaries. The [shared file contract](./chat-and-agent-ui.md#open-import-and-workspace-files)
+defines revision checks and conflict recovery. See
+[ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.md)
+and [ADR 0039](../architecture/decisions/0039-managed-project-import.md).
+
 #### Proposed physical project and edition layout
 
 - **PIPE-PROJECT-UI-5 — Physical project and edition folders:** The requested

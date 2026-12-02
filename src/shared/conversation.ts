@@ -52,6 +52,7 @@ export interface ConversationRecord {
   projectFilePath?: string;
   projectVersion?: string;
   conversationRevision?: number;
+  editionIds?: string[];
   canvas: ConversationCanvasBinding;
 }
 
@@ -209,6 +210,7 @@ export const conversationRecordSchema = z.object({
   projectFilePath: nonBlank.optional(),
   projectVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   conversationRevision: z.number().int().nonnegative().optional(),
+  editionIds: z.array(nonBlank).max(128).optional(),
   canvas: z.object({
     type: z.enum(["project", "references", "edition", "pack"]),
     instanceId: nonBlank.nullable(),

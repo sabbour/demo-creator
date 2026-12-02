@@ -1910,6 +1910,49 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
   }
 });
 const m1dViewportMenuOverlayTokens = new Set<object>();
+let m1dViewportMenuOpenAttempt = 0;
+let m1dViewportMenuSnapshot: {
+  token: object;
+  attempt: number;
+  browserId: string;
+  ownerGeneration: number;
+  navigationGeneration: number;
+  url: string;
+} | null = null;
+function syncM1dViewportMenuSnapshot(): void {
+  const state = m1dReferenceBrowserState;
+  if (m1dViewportMenuSnapshot && (
+    !state ||
+    state.kind !== "ready" ||
+    !m1dViewportMenuOverlayTokens.has(m1dViewportMenuSnapshot.token) ||
+    state.browserId !== m1dViewportMenuSnapshot.browserId ||
+    state.ownerGeneration !== m1dViewportMenuSnapshot.ownerGeneration ||
+    state.navigationGeneration !== m1dViewportMenuSnapshot.navigationGeneration ||
+    state.navigationStatus === "loading"
+  )) {
+    URL.revokeObjectURL(m1dViewportMenuSnapshot.url);
+    m1dViewportMenuSnapshot = null;
+  }
+  const img = document.querySelector<HTMLImageElement>(
+    "#m1d-reference-browser-viewport .reference-browser-overlay-snapshot"
+  );
+  if (!img) return;
+  if (m1dViewportMenuSnapshot && state?.kind === "ready" && state.overlayHidden) {
+    if (img.src !== m1dViewportMenuSnapshot.url) {
+      img.src = m1dViewportMenuSnapshot.url;
+    }
+    img.hidden = false;
+  } else {
+    img.hidden = true;
+    if (img.hasAttribute("src")) img.removeAttribute("src");
+  }
+}
+function clearM1dViewportMenuSnapshot(token?: object): void {
+  if (!m1dViewportMenuSnapshot || (token && m1dViewportMenuSnapshot.token !== token)) return;
+  URL.revokeObjectURL(m1dViewportMenuSnapshot.url);
+  m1dViewportMenuSnapshot = null;
+  syncM1dViewportMenuSnapshot();
+}
 function setRendererOverlayOpen(token: object, open: boolean): Promise<void> | void {
   if (open) return m1dDialogs.openOverlay(token);
   m1dDialogs.closeOverlay(token);
@@ -2380,6 +2423,7 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     (!previous || state.browserId !== previous.browserId);
   if (switchedActiveBrowser &&
       (!previous || state.ownerGeneration >= previous.ownerGeneration)) {
+    if (typeof clearM1dViewportMenuSnapshot === "function") clearM1dViewportMenuSnapshot();
     if (previous) {
       clearM1dPageData();
     }
@@ -2427,9 +2471,15 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     state.popupGeneration !== previous.popupGeneration;
   const visibilityChanged = state.kind === "ready" && previous.kind === "ready" &&
     (state.visible !== previous.visible || state.overlayHidden !== previous.overlayHidden);
+  const startedLoading = state.kind === "ready" &&
+    state.navigationStatus === "loading" &&
+    (previous.kind !== "ready" || previous.navigationStatus !== "loading");
   m1dReferenceBrowserState = state;
   if (state.kind === "ready" && state.navigationStatus === "loaded" && state.address) {
     m1dAddressValue = state.address;
+  }
+  if (state.kind === "stopped" || pageChanged || startedLoading) {
+    if (typeof clearM1dViewportMenuSnapshot === "function") clearM1dViewportMenuSnapshot();
   }
   if (state.kind === "stopped" || authorityChanged) {
     clearM1dPageData();
@@ -2448,6 +2498,8 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     m1dBrowserNotice = "The sign-in window could not open or load. Try again.";
   }
   if (state.kind === "stopped" || pageChanged || authorityChanged || popupChanged ||
+      (startedLoading && typeof m1dViewportMenuOverlayTokens !== "undefined" &&
+        m1dViewportMenuOverlayTokens.size > 0) ||
       (visibilityChanged && (typeof m1dViewportMenuOverlayTokens === "undefined" ||
         m1dViewportMenuOverlayTokens.size === 0)) ||
       switchedActiveBrowser) render();
@@ -4524,10 +4576,13 @@ function renderSharedBrowserPane(): void {
   browserHost.hidden = !browserVisible;
   const viewportMenu = browserHost.querySelector?.<HTMLDetailsElement>("#m1d-browser-viewport");
   if (viewportMenu?.open) viewportMenu.open = false;
+  if (typeof m1dViewportMenuOpenAttempt === "number") m1dViewportMenuOpenAttempt++;
   for (const token of m1dViewportMenuOverlayTokens) {
+    if (typeof clearM1dViewportMenuSnapshot === "function") clearM1dViewportMenuSnapshot(token);
     setRendererOverlayOpen(token, false);
   }
   m1dViewportMenuOverlayTokens.clear();
+  if (typeof clearM1dViewportMenuSnapshot === "function") clearM1dViewportMenuSnapshot();
   if (!isOpen) {
     browserHost.replaceChildren();
     return;
@@ -16284,14 +16339,103 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     onCloseBrowser: closeM1dReferenceBrowser,
     onShowAccessInformation: () => browserSafetyDialog.showModal(),
     onViewportMenuOpenChange: async (token, open) => {
-      if (open) m1dViewportMenuOverlayTokens.add(token);
-      else m1dViewportMenuOverlayTokens.delete(token);
-      try {
-        await setRendererOverlayOpen(token, open);
-        return true;
-      } catch {
+      if (!open) {
+        m1dViewportMenuOpenAttempt++;
         m1dViewportMenuOverlayTokens.delete(token);
+        clearM1dViewportMenuSnapshot(token);
+        try {
+          await setRendererOverlayOpen(token, false);
+        } catch {
+          // Overlay release errors are surfaced by m1dDialogs.onError.
+        }
+        return true;
+      }
+      const attempt = ++m1dViewportMenuOpenAttempt;
+      m1dViewportMenuOverlayTokens.add(token);
+      let snapshotBytes: Uint8Array | null = null;
+      try {
+        if (m1dBrowserOpening) {
+          await m1dBrowserOpening;
+        }
+        if (attempt !== m1dViewportMenuOpenAttempt || !m1dViewportMenuOverlayTokens.has(token)) {
+          return false;
+        }
+        const current = m1dReferenceBrowserState;
+        if (!current || current.kind !== "ready" || !current.visible || current.overlayHidden) {
+          throw new Error("Show the browser before opening the viewport menu.");
+        }
+        const snapshot = await window.demoCreator.referenceBrowser.captureOverlaySnapshot({
+          browserId: current.browserId,
+          expectedOwnerGeneration: current.ownerGeneration,
+          expectedOverlayEpoch: current.overlayEpoch,
+        });
+        snapshotBytes = snapshot.png;
+        const latestBeforeHide = m1dReferenceBrowserState;
+        if (attempt !== m1dViewportMenuOpenAttempt ||
+            !m1dViewportMenuOverlayTokens.has(token) ||
+            !latestBeforeHide ||
+            latestBeforeHide.kind !== "ready" ||
+            latestBeforeHide.browserId !== snapshot.browserId ||
+            latestBeforeHide.ownerGeneration !== snapshot.ownerGeneration ||
+            latestBeforeHide.navigationGeneration !== snapshot.navigationGeneration ||
+            latestBeforeHide.navigationStatus === "loading") {
+          return false;
+        }
+        clearM1dViewportMenuSnapshot();
+        const snapshotCopy = new Uint8Array(snapshot.png);
+        let snapshotUrl: string;
+        try {
+          snapshotUrl = URL.createObjectURL(
+            new Blob([snapshotCopy], { type: "image/png" }),
+          );
+        } finally {
+          snapshotCopy.fill(0);
+          snapshotBytes.fill(0);
+          snapshotBytes = null;
+        }
+        m1dViewportMenuSnapshot = {
+          token,
+          attempt,
+          browserId: snapshot.browserId,
+          ownerGeneration: snapshot.ownerGeneration,
+          navigationGeneration: snapshot.navigationGeneration,
+          url: snapshotUrl,
+        };
+        await setRendererOverlayOpen(token, true);
+        const latestAfterHide = m1dReferenceBrowserState;
+        if (attempt !== m1dViewportMenuOpenAttempt ||
+            !m1dViewportMenuOverlayTokens.has(token) ||
+            m1dViewportMenuSnapshot?.token !== token ||
+            m1dViewportMenuSnapshot?.attempt !== attempt ||
+            !latestAfterHide ||
+            latestAfterHide.kind !== "ready" ||
+            latestAfterHide.browserId !== snapshot.browserId ||
+            latestAfterHide.ownerGeneration !== snapshot.ownerGeneration ||
+            latestAfterHide.navigationGeneration !== snapshot.navigationGeneration) {
+          if (m1dViewportMenuSnapshot?.attempt === attempt) {
+            clearM1dViewportMenuSnapshot(token);
+          }
+          if (attempt === m1dViewportMenuOpenAttempt) {
+            await setRendererOverlayOpen(token, false);
+          }
+          return false;
+        }
+        syncM1dViewportMenuSnapshot();
+        return true;
+      } catch (error) {
+        if (m1dViewportMenuSnapshot?.attempt === attempt) {
+          clearM1dViewportMenuSnapshot(token);
+        }
+        if (attempt === m1dViewportMenuOpenAttempt) {
+          m1dViewportMenuOverlayTokens.delete(token);
+          const message = rendererErrorText(error, "Could not capture the browser preview.");
+          m1dBrowserNotice = message;
+          setNotice(message, true);
+          updateM1dReferenceBrowserPanel();
+        }
         return false;
+      } finally {
+        snapshotBytes?.fill(0);
       }
     },
     onSelectViewport: (presetId) => runM1dBrowserOperation(async () => {
@@ -16604,6 +16748,7 @@ function updateM1dReferenceBrowserPanel(): void {
     cancelSnapshot?.remove();
   }
   const state = m1dReferenceBrowserState;
+  if (typeof syncM1dViewportMenuSnapshot === "function") syncM1dViewportMenuSnapshot();
   if (statusBar) statusBar.hidden = state?.kind !== "ready";
   const packShareEligible = !packScreen || Boolean(packOwner) || Boolean(packIntakeState);
   const agentControlsBrowser = state?.kind === "ready" && state.active &&

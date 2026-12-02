@@ -252,6 +252,22 @@ user action, not a grant or a technical fact that permission approval can supply
 Under the accepted PERM-9 amendment, policy allow also does not replace the
 normal-mode per-change acceptance; the table remains the current baseline.
 
+### Chief Director decision access (Proposed)
+
+The [decision inbox](./chat-and-agent-ui.md#shared-decision-inbox) shows
+the originating decision. It supplies no permission and cannot resolve a
+generic allow action. For a browser request, Main checks the exact owner,
+live request, window binding, origin, and revision. The source exposes and
+applies its own actions, including any existing once or Pack-scoped choice.
+A deny affects the originating request. An allow applies to the disclosed
+scope and does not authorize another Pack, origin, or file edit.
+
+An answered item is display history, not a grant. Do not restore or replay
+live browser prompts or approved actions on restart. A separate Send still
+requires exact-content consent. See [ADR 0036](../architecture/decisions/0036-chief-director-owner-routing.md)
+and [ADR 0034](../architecture/decisions/0034-persistent-all-sites-pack-browser-access.md)
+for the separate proposed unified Tool permissions policy.
+
 ### Probe rules
 
 The MXC runner uses named, source-backed rules to classify warnings by the

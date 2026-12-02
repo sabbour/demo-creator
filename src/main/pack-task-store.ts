@@ -98,7 +98,7 @@ export function packConversationStatus(agentStatus: ConversationTaskState): Conv
   if (agentStatus === "completed") return "completed";
   if (agentStatus === "interrupted" || agentStatus === "cancelled") return "interrupted";
   if (agentStatus === "running") return "running";
-  return "needs-you";
+  return agentStatus === "failed" ? "needs-you" : "idle";
 }
 
 export class PackTaskMetadataStore {

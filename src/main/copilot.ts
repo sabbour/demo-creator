@@ -924,6 +924,10 @@ export class CopilotService {
     return this.startReadinessCheck(false);
   }
 
+  status(): CopilotStatus {
+    return copyCopilotStatus(this.readinessSnapshot);
+  }
+
   retryCheck(): Promise<CopilotStatus> {
     if (this.readinessPromise) return this.readinessPromise;
     if (this.readinessSnapshot.ready) return Promise.resolve(copyCopilotStatus(this.readinessSnapshot));

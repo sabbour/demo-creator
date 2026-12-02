@@ -8,7 +8,8 @@ import {
   type PageReadRequestV3,
   type BeginPageReviewV3,
   type UpdatePageReviewV3,
-  type ReferenceBrowserOwnerOpenRequestV3
+  type ReferenceBrowserOwnerOpenRequestV3,
+  type ReferenceBrowserOverlaySnapshotRequest
 } from "../shared/reference-browser.js";
 import {
   ReferenceBrowserController,
@@ -159,6 +160,11 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
       window,
       requireBrowserId(args[0]),
       requireEpoch(args[1], "overlay")
+    ));
+  handle(referenceBrowserChannels.captureOverlaySnapshot, 1, (window, args) =>
+    options.controller.captureOverlaySnapshot(
+      window,
+      requireOverlaySnapshotRequest(args[0])
     ));
 
   const removeTabOutListener = options.controller.onTabOut((window, event) => {
@@ -483,7 +489,25 @@ function requireLayout(value: unknown): ReferenceBrowserLayout {
   };
 }
 
-function requireEpoch(value: unknown, kind: "control" | "overlay"): number {
+function requireOverlaySnapshotRequest(
+  value: unknown
+): ReferenceBrowserOverlaySnapshotRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The browser overlay capture request is invalid.");
+  }
+  const request = value as Record<string, unknown>;
+  if (Object.keys(request).sort().join(",") !==
+      "browserId,expectedOverlayEpoch,expectedOwnerGeneration") {
+    throw new Error("The browser overlay capture request is invalid.");
+  }
+  return {
+    browserId: requireBrowserId(request.browserId),
+    expectedOwnerGeneration: requireEpoch(request.expectedOwnerGeneration, "owner"),
+    expectedOverlayEpoch: requireEpoch(request.expectedOverlayEpoch, "overlay")
+  };
+}
+
+function requireEpoch(value: unknown, kind: "control" | "overlay" | "owner"): number {
   if (typeof value !== "number" ||
       !Number.isSafeInteger(value) ||
       value < 0) {

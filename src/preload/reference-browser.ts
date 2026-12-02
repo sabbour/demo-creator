@@ -8,6 +8,8 @@ import {
   type ReferenceBrowserSourceId,
   type ReferenceBrowserLayout,
   type ReferenceBrowserOpenResult,
+  type ReferenceBrowserOverlaySnapshot,
+  type ReferenceBrowserOverlaySnapshotRequest,
   type ProjectReferenceOpenResultV3,
   type ReferenceBrowserState,
   type ReferenceBrowserTabOut,
@@ -132,6 +134,11 @@ export function createReferenceBrowserApi(
         browserId,
         expectedOverlayEpoch
       ) as Promise<ReferenceBrowserState>,
+    captureOverlaySnapshot: (input: ReferenceBrowserOverlaySnapshotRequest) =>
+      ipcRenderer.invoke(
+        referenceBrowserChannels.captureOverlaySnapshot,
+        input
+      ) as Promise<ReferenceBrowserOverlaySnapshot>,
     onTabOut: (listener: (event: ReferenceBrowserTabOut) => void) => {
       const handler = (_event: IpcRendererEvent, value: ReferenceBrowserTabOut) => listener(value);
       ipcRenderer.on(referenceBrowserChannels.tabOut, handler);

@@ -1019,6 +1019,15 @@ Do not expose the port number or a raw CDP connection action in the toolbar.
    when available. Put the viewport menu beside the control action; show the
    preset name, dimensions, and fit percentage. Keep the pending and error
    states distinct from a granted share or restored manual control.
+   When the user opens the viewport menu, the app captures a temporary still
+   image of the active Project or Pack Browser through the dedicated
+   `captureOverlaySnapshot` IPC (inter-process communication) call. The image
+   has an 8 MiB limit. The app does not write the image to disk or save it as
+   evidence. The app hides the native WebView2 child window and shows the
+   still image under the menu, so the page does not cover the menu. When the
+   menu closes, the page navigates, or the Browser owner changes, the app
+   revokes the image URL and zeroes the image bytes. The app discards results
+   from an older menu-open attempt.
 5. **Keep task and site authority separate.** Bind the common tool set to
    the active Browser session. Register the intersection of the owner's
    tools and the task's tools. Main checks the live binding, share, request,

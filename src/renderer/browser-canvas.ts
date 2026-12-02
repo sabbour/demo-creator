@@ -137,6 +137,11 @@ export function BrowserCanvas(props: BrowserCanvasProps): HTMLElement {
   pageFrame.className = "reference-browser-page-frame";
   pageFrame.setAttribute("aria-hidden", "true");
   pageFrame.hidden = true;
+  const overlaySnapshot = document.createElement("img");
+  overlaySnapshot.className = "reference-browser-overlay-snapshot";
+  overlaySnapshot.alt = "";
+  overlaySnapshot.hidden = true;
+  pageFrame.append(overlaySnapshot);
   viewport.append(pageFrame);
   if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
     viewport.append(createBrowserEmptyState(props));
@@ -509,6 +514,7 @@ function createViewportMenu(props: BrowserCanvasProps): HTMLDetailsElement {
     opening = Promise.resolve(changeOverlay(true)).then((accepted) => {
       if (generation !== menuGeneration || !desiredOpen) return;
       if (!accepted || !viewportMenu.isConnected) {
+        desiredOpen = false;
         viewportMenu.open = false;
         void changeOverlay(false);
         return;

@@ -6,6 +6,7 @@ import {
   type WindowState
 } from "../shared/ipc.js";
 import { projectIpcChannels } from "../shared/project-ipc.js";
+import { directorIpcChannels } from "../shared/director.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
@@ -383,6 +384,12 @@ const api: DesktopApi = {
     const handler = () => listener();
     ipcRenderer.on("conversation:records-changed", handler);
     return () => ipcRenderer.removeListener("conversation:records-changed", handler);
+  },
+  loadDirectorProjection: () => ipcRenderer.invoke(directorIpcChannels.load),
+  onDirectorInvalidated: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, revision: number) => listener({ revision });
+    ipcRenderer.on(directorIpcChannels.invalidated, handler);
+    return () => ipcRenderer.removeListener(directorIpcChannels.invalidated, handler);
   },
   loadConversationTranscript: (request) =>
     ipcRenderer.invoke("conversation:transcript", request),

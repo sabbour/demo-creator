@@ -2819,129 +2819,203 @@ implementation checks remain Planned.
   remains Planned. These shapes are approved contracts, not existing
   callable APIs.
 
-#### Chief Director across active projects (Proposed; next authoring milestone)
+#### Chief Director across Projects and Packs (Proposed)
 
-The author requests a separate app-level Chief Director experience that
-follows up on unfinished work, shows work across active Demo Creator projects,
-and routes requests to the right agent. This is a next-authoring-milestone
-proposal, not M1/M1b closeout work. It does not expand CHAT-54: edition chat
-remains bound to one open project, and its mentions cannot select another
-project.
+Chief Director gives the author one place to follow Project and Library Pack
+work, answer decisions, and open the exact workspace or task that owns the
+work. This is a [follow-on milestone](./milestone-roadmap.md#explicit-follow-on-boundary),
+separate from M1/M1b closeout. Project and Pack agents keep ownership of their
+work and permissions.
 
-**Current baseline and technical gate.** The current app has one open-project
-context with a canonical local path, project/edition IDs, and saved version
-(`src/main/project-store.ts:33–56, 310–336`). Recent-project entries contain
-only name and path (`src/shared/ipc.ts:41–48`). Chat metadata and streams are
-app facts, not a verified work/agent inventory (`src/shared/chat.ts:23–64`;
-`src/shared/chat-stream.ts:3–24`). The isolated adapter exposes generation,
-limited message deltas, abort, and disconnect; it registers no custom agents
-or canvases (`src/main/copilot.ts:99–115, 193–242, 264–277`).
+##### Workspace navigation and coverage
 
-Installed SDK 1.0.28 declares session `agent.list`, server `agents.discover`,
-and session `tasks.list`. `AgentInfo.id` is a stable selection identifier;
-event `agentId` identifies a subagent invocation, not that declaration.
-These declarations do not establish Demo Creator ownership, capability,
-readiness, or complete active-project coverage. Session agent listing does
-not check transient invocation requirements such as model availability.
-Source evidence is in `node_modules\@github\copilot-sdk\dist\generated`:
-`rpc.d.ts:7640–7722, 33518–33529, 34889–34908, 35895–35916, 35944–35950`
-and `session-events.d.ts:6153–6178`.
+- Land on **Chief Director** at startup. Show quick starts, suggestions,
+  recent sessions, pending decisions, and links to work. Put **Workspace**
+  at the top of the sidebar, followed by **Chief Director**, **Decision
+  inbox**, **Task board**, **Active work**, and **Hierarchy**, in that order.
+  There is no separate Home destination. Launch existing onboarding and
+  creation from Chief Director without mixing their data with Director requests.
+- Under the **Packs** heading, list Pack rows directly. A row opens that Pack's
+  **Editor/Browser** Canvas and **Chat** panel. Retain the Library intake flow
+  for Pack creation, not an intermediate Packs chat destination. Keep Project,
+  edition, References, and child routes. Pack versions, build status, and
+  **Used by** use the [Pack ownership contract](./product-packs.md#pack-ownership-and-project-dependencies--accepted);
+  label **Used by** coverage and derive Project entries from known exact pins.
+- Use the same destinations in the expanded sidebar and compact rail. Open
+  flyouts on hover or focus; support click, Enter, and arrow keys. Keep the
+  flyout open while focus or pointer is inside it. Escape returns focus to
+  the trigger; selection closes the flyout. Label breadcrumbs, support Back,
+  expose current and expanded states, and announce asynchronous changes.
+  Keep menus above the native browser viewport. At default zoom use 14 px
+  text and 1.5 line height for message bodies and composers in Director,
+  Project, Pack, and child chats. Preserve smaller metadata, intentional
+  Markdown styles, wrapping, zoom, focus visibility, and contrast.
+- Main serves a bounded read view to the trusted app window. Include source
+  coverage, observation time, expiry and revision; stable owner, task and
+  parent conversation IDs; applicable edition IDs or Pack draft/version;
+  state, last update and route. Main binds each Project ID to its canonical
+  local identity and each Pack ID to its Library workspace. Keep canonical
+  roots, prompts, transcripts, reference and file contents, browser evidence,
+  and grants out of this view.
+  Load a transcript through its existing guarded owner route.
+- An active Project has a verified open context or a verified unfinished
+  item. Recent entries are shortcuts, not active evidence. Use the Library's
+  Pack inventory and verified draft and build state for Pack rows. Report
+  incomplete coverage and its reason when a source fails or lacks authority;
+  keep healthy rows. Missing or expired evidence is **Unknown**. Explicit
+  disconnection is **Offline**. Combine refreshes and discard duplicate,
+  out-of-order and retired-owner events.
+- Group **Active work** by owner with **Needs you**, **Running**, **Done
+  recently**, and **Interrupted**. Put idle work in **Needs you** when a
+  decision is pending. A finished task does not complete its Project. **Hierarchy** derives
+  relationships from owner and task bindings, not chronological SDK event
+  `parentId`. Director is a navigation group, not the parent of sessions it
+  did not create. Opening a task inspects it; an explicit reply action changes
+  the recipient.
 
-**Proposed metadata projection.** Main produces a bounded metadata projection
-for the Chief Director view and dispatch preflight. The fields below are
-proposed app-owned bindings, not existing SDK APIs. Keep canonical paths in
-main and exclude prompts, files, references, story content, and transcripts
-from the projection. A displayed label is not identity or authority.
+##### Shared decision inbox
 
-| Producer → consumer | Required metadata and boundary |
-| --- | --- |
-| Project context and verified work source → active-project view | Project ID bound to canonical local identity; explicit active-context evidence or a verified nonterminal work item. The active set is their union. Report complete coverage only when both inventories are authoritative; otherwise report incomplete with the missing-source reason. A recent entry alone is never active. |
-| Project-owned work source → work status and follow-up | Stable project-scoped work-item ID, applicable edition IDs, verified logical owner's selection ID and declaration identity, work-item revision, and lifecycle evidence. Keep app request ID, SDK session ID, and invocation `agentId` separate. An invocation alone does not identify an eligible logical owner. |
-| Existing-agent declaration and delivered adapter → dispatch eligibility | Stable selection ID bound to its source and declaration version or digest, declared supported operation and project/edition scope, and separately verified current readiness for a fresh single-turn request. Catalog presence, display name, model choice, tool list, and skill list alone prove neither capability nor readiness. |
-| Verified source observations → freshness and status | Source identity, source epoch/revision, app observation time, explicit freshness policy/expiry, and available last-update information. These are app bindings, not invented SDK fields. Missing policy or expired evidence means Unknown; Offline requires explicit connection evidence, not silence. |
-| Trusted author Send → request preflight | Explicit new-request or follow-up intent; selected project/editions; work-item and logical-owner binding for follow-up; immutable disclosed input and fresh request ID; source, work-item, declaration, saved-source and local-draft revisions, and current owner epoch. |
+The inbox and the original chat show the same decision. The originating
+Project question, Pack choice, or browser approval owns the source record
+and action. A Project question needs a structured question producer, not an
+Apply proposal. Show source and decision IDs, owner/task link, question,
+reason, available actions, status, revision, timestamps, and a redacted
+outcome. Use text and icons as well as color to distinguish allow and deny.
+Show pending and answered items separately.
 
-Main must verify the producer's identity, scope, revisions, and freshness
-before exposing a current status or dispatching a request. Use only safe
-runtime facts and separately labelled app facts under
-[CHAT-24–26](#agent-and-session-visibility). SDK event `parentId` is
-chronological, not an agent relationship. An idle task is not proof of blocked
-work, and a terminal task is not proof that the project is complete.
+Main checks the exact source, owner, request lifetime and choice revision.
+The source settles the decision once, even if both views act together.
+Both views update from the source result, not from a local assumption.
+Canceling confirmation makes no decision. Distinguish stale, timed out,
+cancelled and failed from answered. Retain bounded, redacted answered history
+where the source does not already retain it. A failed history write does not
+repeat the action; refresh the source before retry. Navigation keeps a live
+request active when its source allows; otherwise show the cancellation.
+Restart never restores a live browser prompt or replays its action.
+Follow [scoped permissions](./scoped-permissions.md#chief-director-decision-access-proposed)
+and keep Apply and other approvals on their existing paths.
 
-**Dispatch and recovery.**
+##### Board-managed Project queue
 
-- Offer a follow-up only for a verified blocked or unfinished item bound to
-  its project and logical owning agent. The author chooses whether to send
-  it. A follow-up is a new disclosed request, not another turn on the old
-  session or a use of `tasks.sendMessage` to bypass the no-history boundary.
-- Route only when the declared operation, project/edition scope, and verified
-  readiness match. Unknown ownership, unavailable or stale sources,
-  unsupported operations, and ambiguous targets block dispatch. Ask the
-  author to resolve ambiguity; never silently choose another agent or project.
-  With no verified eligible agent, show Unknown or no eligible agent known,
-  not a claim that no agents exist.
-- Bind the prepared request to the projection and disclosure revisions.
-  Recheck identity, ownership, scope, freshness, saved source, local drafts,
-  declaration, content, and epoch before dispatch and after asynchronous
-  preparation. A changed binding invalidates preparation and requires
-  refreshed disclosure and another explicit Send; do not silently retarget.
-- Each valid Send creates a fresh single-turn owner with no history.
-  Preserve the canonical retirement, epoch invalidation, eligible-panel
-  rebinding, and canvas-only recovery rules in
-  [CHAT-50](#canvas-and-owning-session-integration-proposed). Local canvas
-  actions are not a second model turn. Rebinding transfers no request,
-  action, candidate, approval, or transcript.
-- Deduplicate events by bound session/event ID. Reject retired epochs and
-  conflicting or out-of-order source revisions before updating current
-  status. A late event cannot become activity for a replacement owner.
-  Preserve historical facts without treating them as current.
-- Preserve local panels and unsaved buffers when a source or recovery fails.
-  Interrupted or uncertain requests require a new explicit Send. Recovery
-  cannot replay a request, action, mutation, approval, or model turn.
-- Keep other projects' prompts, files, references, editions, and session
-  history, and overview metadata out of a routed request. The overview grants
-  no access to another project's content. Keep CHAT-54's single-project
-  edition-chat scope and exact disclosed input, plus existing Apply, capture,
-  publish, and other approval boundaries. Routing grants no permissions.
+- Use one lane per Project for board-managed work. Pack work stays
+  independent. Create or enqueue a ticket explicitly from work the Project
+  runtime supports the board starting and stopping. Do not promote SDK
+  children or user questions into tickets. Use child task metadata for
+  progress and links, not queue ownership.
+- Show **In progress**, **Queue**, and **Done**, and keep **Interrupted**
+  distinct from Done, cancellation, and failure. Save stable ticket and
+  Project IDs, Bug/Request kind, creation order, priority, state, revision,
+  and correlated runtime request ID in a separate local board store.
+  Start with an empty board on upgrade. Preserve the last committed state
+  on failure and offer scoped retry; never replace unreadable data with empty.
+- Choose the oldest eligible ticket by default and use a stable tie break.
+  **Move next** prioritizes the selected queued ticket without stopping the
+  active run. Editing the ticket kind does not reorder it.
+- **Start now** shows the queued ticket and the current run it will interrupt.
+  On confirmation, recheck both IDs and the queue revision. If they changed,
+  require fresh confirmation. Main serializes the action for that Project:
+  stop the current run, wait for the outcome, then start the replacement.
+  If stop fails, leave the current run and queued ticket in place. If stop
+  succeeds, park the old ticket as **Interrupted** until an explicit restart.
+  If start fails, leave the old ticket parked and offer retry for the new
+  ticket. After a crash or uncertain dispatch, reconcile runtime IDs before
+  offering retry; a saved **Starting** row never launches work on its own.
+  See [ADR 0037](../architecture/decisions/0037-project-board-queues.md).
 
-**Acceptance (Planned; next authoring milestone):**
+##### Director timeline and scoped Send
 
-- With two active projects, duplicate display names, and distinct eligible
-  agents, route a new request and a follow-up correctly. Verify project,
-  edition, work-item, logical selection, declaration, request, and session
-  identities at dispatch. Assert that no other project's prompt, reference,
-  file, edition, session history, or overview metadata enters either request.
-- Include recent-only entries, closed contexts with nonterminal work, and
-  terminal work. Remove or expire a feed, omit freshness policy, supply
-  explicit offline evidence, and make either inventory incomplete. Verify
-  active membership, Unknown/Offline/incomplete states, and available
-  last-update information without fabricated coverage, progress, or failure.
-  Verify that silence alone is not Offline and idle alone is not blocked.
-- Omit or mismatch ownership, capability/provenance, declaration revision,
-  adapter readiness, or project/edition scope. Use an invocation-only owner
-  and ambiguous names. Assert zero dispatch and no inferred eligibility from
-  catalog entries, display names, models, tools, or skills.
-- Change project identity/version, local drafts, targets, work-item ownership
-  or revision, declaration, disclosed content, freshness, or epoch during
-  asynchronous preparation. Require refreshed disclosure and Send, with no
-  silent retargeting. Deliver duplicate, late, and reordered events; assert
-  no status resurrection, replacement-owner attribution, or agent graph
-  inferred from chronological `parentId`.
-- Verify explicit author action for each new request and follow-up, no
-  automatic follow-up, and unchanged Send, Apply, capture, and publish
-  boundaries. Complete two deliberate Sends under CHAT-50 with distinct
-  single-turn owners and no history; local canvas actions make no second
-  turn. Verify retire/rebind isolation and failed recovery without replay or
-  loss of local work. Cold resume still requires CHAT-50's native fixture.
+Chief Director keeps an app-owned timeline for display. Each Send creates a
+fresh single-turn request owner and routes to an existing eligible Project
+or Pack agent. The next model turn receives no prior transcript. A
+follow-up identifies a verified blocked or unfinished item and its logical
+agent, then discloses the exact target and input as a new request. Director
+does not continue the old session through `tasks.sendMessage`. Ordinary
+owner chat and explicit child replies retain their existing semantics.
 
-The remaining F4 technical gate is a delivered, verified project-owned
-inventory and dispatch producer for this projection. The current app has no
-such producer; runtime dispatch remains blocked. No new product choice is
-needed for this bounded design. F1's native filtering and cold-resume checks
-remain separate technical prerequisites under CHAT-50. F4 remains Proposed
-and all acceptance checks remain Planned; this contract does not approve
-implementation, M1/M1b closeout, or M2. It adds no agent registry framework,
-autonomous scheduler, delivery dates, permissions, or new agent type.
+- Use a typed Project ID plus edition selection, or a distinct Pack ID plus
+  its exact draft or accepted version. Use the owning workspace's preparation
+  and disclosure. Apply [Pack routing rules](./product-packs.md#chief-director-pack-routing-and-files-proposed)
+  for a Pack. CHAT-54 still binds edition chat to one open Project; text such
+  as `@name` does not select another workspace.
+- Before enabling Send, verify the logical agent's selection ID,
+  declaration identity and revision, supported operation and scope, and
+  current runtime readiness. Treat names, catalog entries, SDK invocations,
+  models, tools and skills as metadata, not proof of eligibility. Keep request,
+  SDK session and invocation IDs distinct. Explain ambiguous, stale,
+  unsupported, unavailable or busy targets without choosing a fallback.
+- Bind the disclosure and immutable input to the selected owner, target,
+  agent, source and work revision, saved content and draft revision, owner
+  epoch, and a fresh request ID. Recheck after asynchronous preparation and
+  at Send. A change requires fresh disclosure and explicit Send. Keep other
+  owners' content and read-view metadata out of the request. Routing grants
+  no permission for edits, Apply, capture or publish.
+- Keep Director, Project, Project child, Pack and Pack child composer drafts
+  separate by recipient and owner. Preserve text on error and clear the
+  submitted revision when the owner accepts the request. Navigation does
+  not send. Enter sends valid text; Ctrl+Enter or Shift+Enter inserts a line
+  break. Input-method composition and repeated Enter do not send.
+- Follow [CHAT-50](#canvas-and-owning-session-integration-proposed) for
+  retirement, epoch invalidation, panel rebinding, and canvas-only recovery.
+  Drop late streams from a retired or replaced binding. Preserve panels and
+  unsaved work on failure. Local canvas actions do not send another model
+  turn. Interrupted or uncertain requests require a new Send; recovery never
+  replays a request, action, mutation, approval, or turn.
+
+See [ADR 0036](../architecture/decisions/0036-chief-director-owner-routing.md),
+[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md)
+for chat and canvases, [ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md)
+for Pack authoring, and [ADR 0035](../architecture/decisions/0035-native-sdk-child-agent-tasks.md)
+for native child tasks. Enable Director Send after verified work and routing
+producers exist. F1 native filtering and cold resume remain separate
+CHAT-50 checks.
+
+##### Open, Import, and workspace files
+
+Expose **Open**, **Import**, and **New** as separate actions in the workspace
+picker and the Project and Library flyouts. Open an existing owner; Import
+validates and installs a managed copy before offering to open it. Follow the
+[Project lifecycle contract](./demo-authoring-pipeline.md#project-open-import-and-files-proposed)
+and [Pack Exchange](./product-pack-format.md#pack-exchange-accepted).
+On cancellation or import failure, leave the active owner and buffers intact.
+After a committed import whose Open fails, show **Imported** and offer Open
+again without installing again.
+
+The workspace **Files** and **Changes** views read actual owner-bound
+snapshots. Show added, modified, and deleted files, a diff against the selected
+base, numbered source for supported text, and inert previews for supported
+media. Use bounded reads and drop stale results when the owner, snapshot or
+file changes. Show binary, oversized, missing and unavailable states in place.
+A ref selector reads a snapshot without checking out a branch. Registered
+Git-backed roots can supply read-only Git views. Pull request status is
+read-only and is **Unavailable** without a configured provider.
+
+Main resolves opaque file IDs against canonical ownership. It rejects
+cross-owner roots, path traversal, and symlink or reparse-point escapes.
+Save sends the owner, working snapshot, file ID, expected file and workspace
+revisions, and bounded text. Main rechecks those bindings and the allowed
+text type under the write lock. Save atomically replaces authorized working
+content. Immutable Project bases and accepted Pack versions are read-only.
+On conflict or I/O failure, retain the edit. On conflict, show the disk
+version and offer reload or deliberate reconciliation, not silent overwrite.
+After Save, reload the saved revision and compare it with the same base.
+See [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.md).
+
+##### Chief Director acceptance
+
+| Work package | Check | Status |
+| --- | --- | --- |
+| 1 — Work read view | Use two same-name Projects, a recent-only Project, a closed Project with verified unfinished work, and two Packs. Open the correct owner and child without fetching unrelated messages. Fail one source, expire another, disconnect a third, and deliver duplicate and late events. Healthy rows remain; expired evidence is Unknown, explicit disconnection is Offline, and coverage shows the missing source. Idle without a decision stays out of Needs you. | Planned |
+| 2 — Shell and navigation | Start on Chief Director with the agreed sidebar order and no Home. Open each Pack directly to its Canvas and Chat and preserve Project routes. With the compact rail, reach every main view and a task by keyboard; check Escape, Back, narrow layouts, focus and high contrast. Verify exact owner and recipient after each route change. A failed save during a switch retains the old owner, edits and focus with retry. Opening a pinned Pack while a newer build runs keeps the exact pin. Check 14 px and 1.5 line height in all chat contexts; zoom and verify wrapping and access to Send. | Planned |
+| 2a — Open and Import | Open a Project, Pack draft and exact accepted Pack version. Import a real Project and PACKFMT-9 ZIP; restart and reopen both. Check unchanged source and pins. Cancel or reject malformed, escaping, or conflicting input, tampered Pack bytes, and missing exact Pack dependencies without partial installation or route change. A safely openable Project with a missing Pack keeps its unresolved pin and affected preview unavailable. Reimport an identical Pack ZIP and get one record. Simulate commit failure and Open failure after commit; the first leaves no usable partial owner, and the second opens the installed owner on retry. | Planned |
+| 3 — Decisions | Answer from inbox and origin at the same time: one source action, same outcome. Cancel confirmation, answer with a stale revision or wrong Pack, and try a closed or expired request; none takes effect. Deny a browser request and observe no authorized operation. Allow one Pack origin and verify another Pack and origin remain outside the grant. After restart, answered history is readable and no expired action or grant replays. | Planned |
+| 4 — Board | Queue equal-time tickets with one ineligible ticket. Check deterministic order, durable Move next without a runtime change, and kind edits without reordering. Cancel Start now without stopping; change the run before confirming and require new confirmation. Confirm twice and observe one stop and one start. Test stop failure, start failure, and restart between actions. Verify the parked ticket needs an explicit restart and concurrent Pack work continues. | Planned |
+| 5 — Director Send | Switch and restore drafts across Director, Project, Project child, Pack and Pack child. Check exact recipient, composition, Enter behavior and no implicit send. Race scope, declaration, draft or connection changes against Send; no stale request is sent. With two Projects and two Packs, each request contains its disclosed input alone. Follow up with the exact owning agent; reject stale and unsupported targets. Request a change from an accepted Pack and require a writable draft and fresh disclosure. Run two Packs concurrently; report Busy for a contended operation without dispatch. Stop one Pack and verify the other Pack's run, status, decision, transcript and draft, and the Project pin, stay isolated. Send twice: both exchanges appear in the timeline, with distinct request owners and no prior transcript in the second payload. | Planned |
+| 6 — Workspace files | Switch owners and refs during a slow read; no stale file or diff appears. Check added, modified, deleted and empty changes, text, media and unsupported states. Reject a foreign ID, root escape and immutable edit. Cancel without a write. Save one authorized edit per workspace type and reopen to verify persisted text and diff with unchanged bases, accepted bytes and pins. Simulate a concurrent write, disk failure and owner switch during Save; keep drafts and external or committed bytes as applicable, and never write to the newly selected owner. | Planned |
+
+Deliver the read view, navigation and exact links before new write actions.
+Keep existing onboarding, owner routes, capture, approvals and saves available.
+Keep board and Director history data separate from owner stores so removing
+the new entry point does not require rewriting Project or Pack data.
 
 #### Canvas and owning-session integration (Proposed)
 

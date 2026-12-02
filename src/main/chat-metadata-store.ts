@@ -764,6 +764,7 @@ export function projectConversationRecords(
       projectFilePath: context.filePath,
       projectVersion: context.version,
       conversationRevision: state.conversationRevision ?? 0,
+      ...(activeCanvas?.editionId ? { editionIds: [activeCanvas.editionId] } : {}),
       canvas,
     }),
     ...state.sessions.filter((session) => session.agentTaskId && !session.archived).map((session) => {
@@ -801,6 +802,7 @@ export function projectConversationRecords(
         projectFilePath: context.filePath,
         projectVersion: context.version,
         conversationRevision: state.conversationRevision ?? 0,
+        editionIds: [...session.editionIds],
         canvas,
       });
     }),
