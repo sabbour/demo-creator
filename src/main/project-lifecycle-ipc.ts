@@ -31,6 +31,7 @@ export interface ProjectLifecycleIpcOptions {
   pickProjectParent: (window: BrowserWindow) => Promise<string | null>;
   withCurrentProjectSettingsLock: <T>(action: () => Promise<T>) => Promise<T>;
   openProjectFile: (filePath: string) => Promise<OpenProjectResponse>;
+  pickProjectImport?: (window: BrowserWindow) => Promise<string | null>;
   isProjectBusy: () => boolean;
   clearProjectTransient: () => void;
   flushPendingProject?: () => Promise<unknown>;
@@ -127,6 +128,65 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
 
   options.ipcMain.handle(projectIpcChannels.projectCreate, (event, value: unknown) =>
     createProjectWithLifecycle(options, event, value));
+
+  options.ipcMain.handle(projectIpcChannels.projectImport, async (event) => {
+    const window = options.requireTrustedWindow(event);
+    if (!options.pickProjectImport) throw new Error("Project import is unavailable.");
+    assertProjectIdle(options, "Wait for the current operation to finish.");
+    const selected = await options.pickProjectImport(window);
+    if (!selected) return { kind: "cancelled" } as const;
+    try {
+      await options.flushPendingProject?.();
+      const imported = await options.projectStore.withProjectWriteLock(
+        () => options.withCurrentProjectSettingsLock(() =>
+          options.lifecycle.importManaged(selected)));
+      const unresolvedPacks = options.packLibrary
+        ? await Promise.all((imported.project.packDependencies ?? [])
+            .map((dependency) => options.packLibrary!.inspectProjectDependency(dependency)))
+            .then((items) => items.filter((item) => item.status !== "available"))
+        : [];
+      const catalog = await options.recentProjects.remember(imported.project.name, imported.projectFilePath);
+      const warnings = [
+        ...imported.warnings,
+        ...(catalog.error ? ["The Project was imported, but the recent Projects list was not saved."] : []),
+        ...unresolvedPacks.map((item) =>
+          `Pack "${item.dependency.packId}" version "${item.dependency.version}" is unresolved. ${
+            item.reason ?? "The affected preview is unavailable."
+          }`),
+      ];
+      const binding = {
+        ownerId: imported.project.id,
+        projectFilePath: imported.projectFilePath,
+        name: imported.project.name,
+      };
+      try {
+        const opened = await options.openProjectFile(imported.projectFilePath);
+        return {
+          kind: "opened" as const,
+          snapshot: opened.snapshot,
+          binding,
+          warnings: [...warnings, ...opened.warnings],
+          unresolvedPacks,
+        };
+      } catch {
+        return {
+          kind: "imported" as const,
+          binding,
+          warnings: [...warnings, "Imported. Open the Project again to continue."],
+          unresolvedPacks,
+        };
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "The Project could not be imported.";
+      if (/different Project with this ID|already imported/i.test(reason)) {
+        return { kind: "conflict" as const, reason };
+      }
+      if (/changed|missing|unsafe|outside|link|invalid|schema|edition/i.test(reason)) {
+        return { kind: "invalid" as const, reason };
+      }
+      return { kind: "retryable" as const, reason };
+    }
+  });
 
   options.ipcMain.handle(projectIpcChannels.projectPackInspect, async (event, value: unknown) => {
     options.requireTrustedWindow(event);

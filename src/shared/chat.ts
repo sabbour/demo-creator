@@ -57,6 +57,7 @@ export interface ChatSession {
   agentRevision?: number | undefined;
   updatedAt?: string | undefined;
   label?: string | undefined;
+  description?: string | undefined;
 }
 
 export interface ProjectCopilotSessionBinding {
@@ -593,6 +594,7 @@ const chatSessionSchema = z.object({
   agentRevision: z.number().int().nonnegative().optional(),
   updatedAt: z.string().datetime().optional(),
   label: nonBlank.optional(),
+  description: nonBlank.optional(),
 }).strict().superRefine((session, context) => {
   if ((!session.agentTaskId && session.editionIds.length === 0) ||
       (session.agentTaskId && (!session.parentSessionId || !session.agentStatus || session.agentRevision === undefined))) {

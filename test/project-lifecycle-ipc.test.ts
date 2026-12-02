@@ -35,6 +35,8 @@ async function createHarness(
     failTrash?: boolean; failSettingsWrite?: boolean; flushPendingProject?: () => Promise<void>;
     onDeleted?: (projectId: string, projectFilePath: string) => Promise<void>;
     inspectProjectDependency?: (dependency: unknown) => Promise<ProjectPackDependencyInspection>;
+    pickProjectImport?: () => Promise<string | null>;
+    failOpenImported?: boolean;
   } = {}
 ) {
   const userDataDirectory = path.join(root, "user-data");
@@ -62,6 +64,7 @@ async function createHarness(
       if (options.failTrash) {
         throw new Error("Fake Recycle Bin failure.");
       }
+
       await rename(directoryPath, path.join(recycleDirectory, randomUUID()));
     }
   });
@@ -119,6 +122,9 @@ async function createHarness(
         if (busy) {
           throw new Error("Wait for the current operation to finish.");
         }
+        if (options.failOpenImported && filePath.includes("imported-projects")) {
+          throw new Error("Injected imported Project open failure.");
+        }
         return projectStore.open(filePath);
       })
     );
@@ -159,6 +165,9 @@ async function createHarness(
       }
       return projectsDirectory;
     },
+    ...(options.pickProjectImport ? {
+      pickProjectImport: async () => options.pickProjectImport!(),
+    } : {}),
     withCurrentProjectSettingsLock,
     ...(options.flushPendingProject ? { flushPendingProject: options.flushPendingProject } : {}),
     openProjectFile,
@@ -230,6 +239,42 @@ async function createHarness(
     }
   };
 }
+
+test("Project import cancellation adds nothing and open failure is retryable after commit", async () => {
+  const directory = await makeTestDirectory();
+  const secondDirectory = await makeTestDirectory();
+  try {
+    const sourceDirectory = path.join(directory.path, "source-project");
+    await mkdir(sourceDirectory);
+    await new ProjectStore().create(sourceDirectory, sampleProject());
+    const sourcePath = path.join(sourceDirectory, "demo.yaml");
+    let selected: string | null = null;
+    const cancelled = await createHarness(directory.path, {
+      pickProjectImport: async () => selected,
+    });
+    const cancelResult = await cancelled.invoke(projectIpcChannels.projectImport);
+    assert.deepEqual(cancelResult, { kind: "cancelled" });
+    assert.deepEqual((await cancelled.recentProjects.list()).entries, []);
+
+    selected = sourcePath;
+    const imported = await createHarness(secondDirectory.path, {
+      pickProjectImport: async () => selected,
+      failOpenImported: true,
+    });
+    const result = await imported.invoke(projectIpcChannels.projectImport) as {
+      kind: string;
+      binding?: { projectFilePath: string; name: string };
+    };
+    assert.equal(result.kind, "imported");
+    if (result.kind === "imported") {
+      assert.equal((await imported.recentProjects.find(result.binding!.projectFilePath))?.name, result.binding!.name);
+      assert.equal(await lstat(result.binding!.projectFilePath).then((info) => info.isFile()), true);
+    }
+  } finally {
+    await directory.cleanup();
+    await secondDirectory.cleanup();
+  }
+});
 
 test("Project Pack IPC validates trusted exact library identity and preserves the Project on mismatch", async () => {
   const directory = await makeTestDirectory();

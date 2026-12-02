@@ -79,6 +79,15 @@ import {
   VideoRegular,
   WarningRegular
 } from "@fluentui/react-icons";
+import {
+  Organization24Regular,
+  MailInbox24Regular,
+  Board24Regular,
+  Pulse24Regular,
+  Flowchart24Regular,
+  Cube24Regular,
+  Desktop24Regular,
+} from "@fluentui/react-icons";
 import { copilotIconPaths } from "./icons.js";
 import { ComposerSettings, type ComposerSettingsState } from "./composer-settings.js";
 import { PackChatActivity } from "./pack-chat-activity.js";
@@ -87,6 +96,13 @@ import { PackChatToolStatusIndicator } from "./pack-chat-tool-status.js";
 import type { PackChatToolStatusV1 } from "../shared/pack-chat-tool-status.js";
 
 export const fluentIcons = {
+  director: Organization24Regular,
+  inbox: MailInbox24Regular,
+  board: Board24Regular,
+  activity: Pulse24Regular,
+  tree: Flowchart24Regular,
+  pack: Cube24Regular,
+  monitor: Desktop24Regular,
   add: AddRegular,
   download: ArrowDownloadRegular,
   "arrow-left": ArrowLeftRegular,
@@ -450,7 +466,8 @@ function installOverflowTooltips(owner: Document): void {
   }, true);
   owner.defaultView?.addEventListener("resize", hide);
   new MutationObserver(refresh).observe(owner.body, {
-    childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden", "dir"]
+    childList: true, characterData: true, subtree: true, attributes: true,
+    attributeFilter: ["hidden", "dir", "style"]
   });
   refresh();
 }

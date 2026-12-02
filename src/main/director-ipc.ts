@@ -50,6 +50,7 @@ export interface DirectorIpcOptions {
 
 export interface RegisteredDirectorIpc {
   invalidate(): void;
+  load(): Promise<DirectorProjection>;
 }
 
 export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDirectorIpc {
@@ -65,8 +66,7 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
     }, 25);
   };
 
-  options.ipcMain.handle(directorIpcChannels.load, async (event) => {
-    options.requireTrustedWindow(event);
+  const load = async (): Promise<DirectorProjection> => {
     const resultRevision = ++revision;
     const [projects, packs] = await Promise.all([
       loadProjects(options),
@@ -81,9 +81,13 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
       owners: [...projects.owners, ...packs.owners],
       work: [...projects.work, ...packs.work],
     } satisfies DirectorProjection;
+  };
+  options.ipcMain.handle(directorIpcChannels.load, async (event) => {
+    options.requireTrustedWindow(event);
+    return load();
   });
 
-  return { invalidate };
+  return { invalidate, load };
 }
 
 async function loadProjects(options: DirectorIpcOptions): Promise<{
@@ -168,7 +172,7 @@ async function loadPacks(options: DirectorIpcOptions): Promise<{
   try {
     for (const item of await options.listPackInventory()) {
       inventory.set(item.ownerId, item);
-      if (item.diagnostic) reasons.push(item.diagnostic);
+      if (item.diagnostic) reasons.push("Pack workspace inventory is incomplete.");
     }
   } catch (error) {
     reasons.push(safeReason(error));
@@ -260,6 +264,8 @@ function projectWorkRow(projectId: string, record: ConversationRecord): Director
     state: directorRecordState(record),
     lastUpdatedAt: record.updatedAt,
     routeKey: `project:${projectId}:conversation:${record.id}`,
+    label: record.label,
+    ...(record.description ? { description: record.description } : {}),
   };
 }
 
@@ -275,6 +281,8 @@ function packWorkRow(item: DirectorPackInventory, record: ConversationRecord): D
     state: directorRecordState(record),
     lastUpdatedAt: record.updatedAt,
     routeKey: `pack:${item.ownerId}:conversation:${record.id}`,
+    label: record.label,
+    ...(record.description ? { description: record.description } : {}),
   };
 }
 
@@ -360,13 +368,8 @@ function copilotAvailability(
   return explicitOffline(status) ? "offline" : state === "offline" ? "offline" : "current";
 }
 
-function safeReason(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error);
-  return text
-    .replace(/\b[A-Za-z]:\\[^\r\n]+/gu, "[local path]")
-    .replace(/\s+/gu, " ")
-    .trim()
-    .slice(0, 240);
+function safeReason(_error: unknown): string {
+  return "Source evidence could not be loaded.";
 }
 
 function sameIdentity(left: string, right: string): boolean {

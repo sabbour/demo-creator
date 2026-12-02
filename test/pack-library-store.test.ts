@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { deflateRawSync } from "node:zlib";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -10,11 +11,13 @@ import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackLibraryStore, type PackLibraryFileSystem } from "../src/main/pack-library-store.js";
+import { inspectPackImportZip } from "../src/main/pack-import.js";
 import { PackStore, type PackDraftPackageV1 } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import { packRuntimeProfileV1 } from "../src/shared/packs.js";
 import {
   computePackContentHash,
+  computePackContentHashV2IconCollection,
   stringifyPackManifestYaml,
   stringifyPackManifestYamlForFormat,
   validatePackPackageBytes,
@@ -423,6 +426,163 @@ function withPackVersion(draft: PackDraftPackageV1, version: string): PackDraftP
 function packageHash(draft: PackDraftPackageV1): string {
   return computePackContentHash(new TextEncoder().encode(draft.manifestYaml), draft.manifest.files, sha256);
 }
+
+function portableRecord(draft: PackDraftPackageV1) {
+  const contentHash = packageHash(draft);
+  return {
+    schemaVersion: 1,
+    packId: draft.manifest.identity.packId,
+    version: draft.manifest.identity.version,
+    contentHash,
+    inspectedValidationHashes: draft.manifest.validation.map((validation) => ({
+      validationId: validation.validationId,
+      sha256: sha256(new TextEncoder().encode(JSON.stringify(validation))),
+    })),
+  };
+}
+
+function makeZip(entries: Array<{ name: string; data: Buffer }>): Buffer {
+  const localRecords: Buffer[] = [];
+  const centralRecords: Buffer[] = [];
+  let localOffset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name);
+    const compressed = entry.data.length ? deflateRawSync(entry.data) : Buffer.alloc(0);
+    const crc = crc32(entry.data);
+    const local = Buffer.alloc(30 + name.length + compressed.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    name.copy(local, 30);
+    compressed.copy(local, 30 + name.length);
+    localRecords.push(local);
+    const central = Buffer.alloc(46 + name.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(localOffset, 42);
+    name.copy(central, 46);
+    centralRecords.push(central);
+    localOffset += local.length;
+  }
+  const directory = Buffer.concat(centralRecords);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...localRecords, directory, end]);
+}
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function exchangeZip(draft: PackDraftPackageV1, extras: Array<{ name: string; data: Buffer }> = []): Buffer {
+  return makeZip([
+    { name: "library-record.json", data: Buffer.from(JSON.stringify(portableRecord(draft))) },
+    { name: "package/manifest.yaml", data: Buffer.from(draft.manifestYaml) },
+    ...draft.files.map((file) => ({ name: `package/${file.path}`, data: Buffer.from(file.bytes) })),
+    ...extras,
+  ]);
+}
+
+test("Pack import rejects unsafe ZIP paths, tampered bytes, and missing exact dependencies", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-import-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const unsafe = path.join(root, "unsafe.zip");
+  await fs.writeFile(unsafe, exchangeZip(executableDraft, [
+    { name: "../outside.txt", data: Buffer.from("unsafe") },
+  ]));
+  await assert.rejects(inspectPackImportZip(unsafe), /unsafe|traversal/i);
+
+  const tamperedDraft = structuredClone(executableDraft);
+  tamperedDraft.files[0]!.bytes = new Uint8Array([...tamperedDraft.files[0]!.bytes, 1]);
+  const tampered = path.join(root, "tampered.zip");
+  await fs.writeFile(tampered, exchangeZip(executableDraft).subarray());
+  const tamperedInspection = await inspectPackImportZip(tampered);
+  tamperedInspection.draft.files[0]!.bytes = tamperedDraft.files[0]!.bytes;
+  await assert.rejects(new PackLibraryStore(root).importPortable(
+    tamperedInspection.portableRecord,
+    tamperedInspection.draft,
+  ), /changed|inventory|mismatch/i);
+
+  const iconManifest = createPackIconCollectionManifestV2("missing-icons", "1.0.0");
+  const iconPackage = {
+    manifest: iconManifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(iconManifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      { path: "validation/icons.txt", bytes: new Uint8Array(Buffer.from("offline icon validation evidence")) },
+    ],
+  };
+  const dependencyLibrary = new PackLibraryStore(path.join(root, "dependencies"));
+  const dependencyHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(iconPackage.manifestYaml), iconManifest.files, sha256);
+  const dependencyRecord = await dependencyLibrary.acceptIconCollection(
+    iconPackage, dependencyHash, "local-author", "2026-01-01T00:00:00.000Z");
+  const dependencyDraft = {
+    ...structuredClone(executableDraft),
+    manifest: {
+      ...structuredClone(executableDraft.manifest),
+      status: "draft" as const,
+      blockedReasons: ["Resolve dependencies."],
+      dependencies: [{
+        packId: dependencyRecord.packId,
+        version: dependencyRecord.version,
+        contentHash: dependencyRecord.contentHash,
+      }],
+    },
+  };
+  dependencyDraft.manifestYaml = stringifyPackManifestYaml(dependencyDraft.manifest, sha256);
+  const bundled = await dependencyLibrary.materializeComponentPackDependencies(dependencyDraft);
+  await assert.rejects(new PackLibraryStore(root).importPortable(
+    portableRecord(bundled),
+    bundled,
+  ), /Pack|dependenc/i);
+});
+
+test("Pack import is idempotent, rejects conflicts, and removes a failed commit", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-import-atomic-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const record = portableRecord(executableDraft);
+  assert.equal((await library.importPortable(record, executableDraft)).kind, "imported");
+  assert.equal((await library.importPortable(record, executableDraft)).kind, "already-installed");
+  assert.equal((await library.listRecords()).length, 1);
+
+  const changed = structuredClone(executableDraft);
+  changed.manifest.identity.name = "Different display name";
+  changed.manifestYaml = stringifyPackManifestYamlForFormat(changed.manifest, sha256);
+  await assert.rejects(library.importPortable(portableRecord(changed), changed), /different Pack version/i);
+
+  const cleanFs = new MemoryFileSystem();
+  cleanFs.failNextRecordRename = true;
+  const failedLibrary = new PackLibraryStore(path.join(root, "failed"), cleanFs);
+  await assert.rejects(failedLibrary.importPortable(record, executableDraft), /record replacement failure/i);
+  assert.deepEqual(await failedLibrary.listRecords(), []);
+});
 
 test("deletes an accepted Pack package and record and rejects paths outside storage", async (t) => {
   const { executableDraft } = await makeExecutableFixture();

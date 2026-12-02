@@ -56,6 +56,62 @@ async function createOwnedProject(
   return { ...context, created };
 }
 
+test("Project import stages an exact managed copy and leaves the source unchanged", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const sourceDirectory = path.join(directory.path, "source");
+    await mkdir(sourceDirectory);
+    const sourceStore = new ProjectStore();
+    await sourceStore.create(sourceDirectory, sampleProject());
+    const sourcePath = path.join(sourceDirectory, "demo.yaml");
+    const sourceBytes = await readFile(sourcePath);
+    const context = await setup(directory.path);
+    const imported = await context.lifecycle.importManaged(sourcePath);
+    assert.notEqual(path.dirname(imported.projectFilePath), sourceDirectory);
+    assert.deepEqual(await readFile(sourcePath), sourceBytes);
+    assert.deepEqual(imported.project, sampleProject());
+    assert.equal((await context.lifecycle.importManaged(sourcePath)).projectFilePath, imported.projectFilePath);
+
+    const changed = structuredClone(sampleProject());
+    changed.description = "Conflicting Project";
+    await writeFile(path.join(sourceDirectory, "conflict.yaml"), "not selected");
+    const conflictingDirectory = path.join(directory.path, "conflicting");
+    await mkdir(conflictingDirectory);
+    await new ProjectStore().create(conflictingDirectory, changed);
+    await assert.rejects(
+      context.lifecycle.importManaged(path.join(conflictingDirectory, "demo.yaml")),
+      /different Project with this ID/i,
+    );
+  } finally {
+    await directory.cleanup();
+  }
+});
+
+test("Project import commit failure leaves no partial owner", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const sourceDirectory = path.join(directory.path, "source");
+    await mkdir(sourceDirectory);
+    await new ProjectStore().create(sourceDirectory, sampleProject());
+    const userData = path.join(directory.path, "user-data-failure");
+    await mkdir(userData);
+    const lifecycle = new ProjectLifecycleStore({
+      userDataDirectory: userData,
+      projectStore: new ProjectStore(),
+      recentProjects: new RecentProjectsStore(userData),
+      settingsStore: new ProjectSettingsStore(userData),
+      renameProjectImport: async () => { throw Object.assign(new Error("Disk failure"), { code: "EIO" }); },
+    });
+    await assert.rejects(
+      lifecycle.importManaged(path.join(sourceDirectory, "demo.yaml")),
+      /Disk failure/i,
+    );
+    assert.equal((await readdir(path.join(userData, "imported-projects"))).length, 0);
+  } finally {
+    await directory.cleanup();
+  }
+});
+
 test("Delete requires configured Recycle Bin support and registered ownership", async () => {
   const testDirectory = await makeTestDirectory();
   try {

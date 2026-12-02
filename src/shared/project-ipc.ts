@@ -2,6 +2,7 @@ import type { DemoProject, ProjectPackDependency } from "./model.js";
 
 export const projectIpcChannels = {
   projectCreate: "project:create",
+  projectImport: "project:import",
   projectSettingsLoad: "project-settings:load",
   projectSettingsSet: "project-settings:set-auto-enrichment",
   projectSettingsRetry: "project-settings:retry",
@@ -16,6 +17,29 @@ export const projectIpcChannels = {
   projectPackAdd: "project:pack:add",
   projectPackRemove: "project:pack:remove"
 } as const;
+
+export interface ProjectImportBinding {
+  ownerId: string;
+  projectFilePath: string;
+  name: string;
+}
+
+export type ProjectImportResult =
+  | { kind: "cancelled" }
+  | {
+      kind: "opened";
+      snapshot: { project: DemoProject; version: string; layoutVersion?: 1 | 2 };
+      binding: ProjectImportBinding;
+      warnings: string[];
+      unresolvedPacks: ProjectPackDependencyInspection[];
+    }
+  | {
+      kind: "imported";
+      binding: ProjectImportBinding;
+      warnings: string[];
+      unresolvedPacks: ProjectPackDependencyInspection[];
+    }
+  | { kind: "invalid" | "conflict" | "retryable"; reason: string };
 
 export interface ProjectSettingsState {
   autoEnrichResources: boolean;
@@ -82,6 +106,7 @@ export type ProjectMigrationResult =
     };
 
 export interface ProjectLifecycleApi {
+  importProject(): Promise<ProjectImportResult>;
   prepareLayoutMigration(expectedVersion: string): Promise<LayoutMigrationPlan>;
   confirmLayoutMigration(confirmationId: string, confirmed: boolean): Promise<LayoutMigrationResult>;
   getProjectSettings(projectFilePath: string): Promise<ProjectSettingsState>;

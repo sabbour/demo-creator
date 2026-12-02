@@ -45,6 +45,8 @@ export interface DirectorWorkRow {
   state: DirectorWorkState;
   lastUpdatedAt: string;
   routeKey: string;
+  label?: string;
+  description?: string;
 }
 
 export interface DirectorSourceCoverage {

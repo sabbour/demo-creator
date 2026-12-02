@@ -115,6 +115,7 @@ export interface ProjectLifecycleOptions {
   protectedRoots?: string[];
   protectedSubtrees?: string[];
   renameOwnershipFile?: typeof rename;
+  renameProjectImport?: typeof rename;
   onDeleted?: (projectId: string, projectFilePath: string) => Promise<void>;
 }
 
@@ -146,6 +147,7 @@ export class ProjectLifecycleStore {
   private readonly protectedSubtrees: string[];
   private readonly protectedPathsConfigured: boolean;
   private readonly renameOwnershipFile: typeof rename;
+  private readonly renameProjectImport: typeof rename;
   private readonly projectStore: ProjectStore;
   private readonly recentProjects: Pick<RecentProjectsStorePort, "find" | "remove">;
   private readonly settingsStore: ProjectSettingsStore;
@@ -174,6 +176,7 @@ export class ProjectLifecycleStore {
       ...(options.protectedSubtrees ?? [])
     ].map(normalizePath);
     this.renameOwnershipFile = options.renameOwnershipFile ?? rename;
+    this.renameProjectImport = options.renameProjectImport ?? rename;
   }
 
   async createDedicated(
@@ -192,6 +195,7 @@ export class ProjectLifecycleStore {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(creationId)) {
       throw new Error("The project creation attempt is invalid.");
     }
+
     const directoryPath = path.join(parent.path, `${folderName(project.name)}-${creationId}`);
     if (attempt?.recoveryDirectory &&
         !samePath(path.resolve(attempt.recoveryDirectory), path.resolve(directoryPath))) {
@@ -253,6 +257,82 @@ export class ProjectLifecycleStore {
       warnings.push(`The project was created, but ownership could not be recorded: ${errorMessage(error)} Delete is disabled for this folder.`);
     }
     return { ...created, projectFilePath: finalProjectFilePath, warnings, ownershipRegistered };
+  }
+
+  async importManaged(projectFilePath: string): Promise<{
+    projectFilePath: string;
+    destinationDirectory: string;
+    project: DemoProject;
+    version: string;
+    warnings: string[];
+  }> {
+    const source = await captureSource(projectFilePath);
+    const managedRoot = path.join(path.dirname(this.registryPath), "imported-projects");
+    await mkdir(managedRoot, { recursive: true, mode: 0o700 });
+    await ensureRegularDirectory(managedRoot);
+    const existing = (await this.readOwnershipRegistry())
+      .find((entry) => entry.projectId === source.project.id);
+    if (existing) {
+      const installed = await captureSource(path.join(existing.canonicalPath, "demo.yaml")).catch(() => null);
+      if (!installed || installed.projectSha256 !== source.projectSha256 ||
+          JSON.stringify(installed.project) !== JSON.stringify(source.project)) {
+        throw new Error("A different Project with this ID is already imported.");
+      }
+      return {
+        projectFilePath: path.join(existing.canonicalPath, "demo.yaml"),
+        destinationDirectory: existing.canonicalPath,
+        project: installed.project,
+        version: installed.projectSha256,
+        warnings: ["The exact Project is already imported."],
+      };
+    }
+
+    const destinationPath = path.join(managedRoot, `${folderName(source.project.name)}-${randomUUID()}`);
+    const stagingPath = path.join(managedRoot, `.${path.basename(destinationPath)}.staging`);
+    await mkdir(stagingPath, { recursive: false, mode: 0o700 });
+    let promoted = false;
+    try {
+      for (const [relativePath, bytes] of source.layout.files) {
+        const target = path.join(stagingPath, ...relativePath.split("/"));
+        await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await writeExclusive(target, bytes);
+      }
+      for (const asset of source.assets) {
+        const sourcePath = path.join(source.directoryPath, ...asset.uri.split("/"));
+        const identity = await inspectPathComponents(sourcePath, "file");
+        if (identity.final.device !== asset.device || identity.final.inode !== asset.inode) {
+          throw new Error(`The source reference "${asset.uri}" identity changed before copying.`);
+        }
+        const target = path.join(stagingPath, ...asset.uri.split("/"));
+        await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await copyFile(identity.path, target, fsConstants.COPYFILE_EXCL);
+        const copied = await hashFile(target);
+        if (copied.sha256 !== asset.sha256 || copied.sizeBytes !== asset.sizeBytes) {
+          throw new Error(`The copied reference "${asset.uri}" did not match the source.`);
+        }
+      }
+      const staged = await readProject(path.join(stagingPath, "demo.yaml"));
+      if (staged.projectSha256 !== source.projectSha256 ||
+          JSON.stringify(staged.project) !== JSON.stringify(source.project)) {
+        throw new Error("The staged Project did not match the selected source.");
+      }
+      await verifySourceSnapshot(source);
+      await this.renameProjectImport(stagingPath, destinationPath);
+      promoted = true;
+      const imported = await readProject(path.join(destinationPath, "demo.yaml"));
+      await this.registerOwnership(destinationPath, imported.project.id, true);
+      return {
+        projectFilePath: path.join(destinationPath, "demo.yaml"),
+        destinationDirectory: destinationPath,
+        project: imported.project,
+        version: imported.projectSha256,
+        warnings: [],
+      };
+    } catch (error) {
+      await rm(promoted ? destinationPath : stagingPath, { recursive: true, force: true })
+        .catch(() => undefined);
+      throw error;
+    }
   }
 
   async prepareDelete(projectFilePath: string): Promise<PrepareProjectDeleteResult> {
@@ -582,12 +662,19 @@ export class ProjectLifecycleStore {
     return entries.find((entry) => samePath(entry.canonicalPath, directoryPath)) ?? null;
   }
 
-  private async registerOwnership(directoryPath: string, projectId: string): Promise<void> {
+  private async registerOwnership(
+    directoryPath: string,
+    projectId: string,
+    managed = false,
+  ): Promise<void> {
     await this.serializeOwnership(async () => {
       await ensureRegularDirectory(path.dirname(this.registryPath));
       const folder = await inspectPathComponents(directoryPath, "directory");
       assertStrongIdentity(folder.final);
-      this.assertSafeTarget(folder.path);
+      if (!managed) this.assertSafeTarget(folder.path);
+      else if (!isWithin(path.dirname(this.registryPath), folder.path)) {
+        throw new Error("The managed Project is outside the app data folder.");
+      }
       const source = await readProject(path.join(folder.path, "demo.yaml"));
       if (source.project.id !== projectId) {
         throw new Error("The project ID changed before ownership was recorded.");

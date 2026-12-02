@@ -23,10 +23,10 @@ Project must not interrupt another owner.
 
 Main owns one durable board lane per Project. The lane accepts explicit
 tickets for work that the owner runtime can start and stop. **Move next**
-changes priority without stopping the current run. **Start now** requires
-confirmation for the exact current run and replacement. It starts the
-replacement after the current run stops. Park the old ticket as
-**Interrupted** until an explicit restart. Pack work stays independent.
+changes priority without stopping the current run. The author uses a
+separate **Stop** action in the owning workspace to stop the active run.
+Wait for cleanup before starting conflicting work. Park the old ticket
+as **Interrupted** until an explicit restart. Pack work stays independent.
 See the [queue and recovery contract](../../specs/chat-and-agent-ui.md#board-managed-project-queue).
 
 ## Consequences
@@ -38,3 +38,4 @@ runtime IDs after an uncertain stop or start before offering retry.
 ## Related decisions
 
 - [ADR 0035: Native child task ownership](./0035-native-sdk-child-agent-tasks.md)
+- [ADR 0040: Chief Director coordination](./0040-chief-director-admission.md)

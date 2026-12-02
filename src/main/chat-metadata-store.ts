@@ -500,6 +500,7 @@ export class ChatMetadataStore {
           agentRevision: (existing?.agentRevision ?? 0) + 1,
           updatedAt: task.completedAt ?? task.startedAt,
           label: task.displayName ?? task.description,
+          description: task.description,
         };
         if (existingIndex >= 0) sessions.splice(existingIndex, 1, next);
         else sessions.push(next);
@@ -797,6 +798,7 @@ export function projectConversationRecords(
         label: session.label ?? (
           taskNeedsYou ? "Task needs attention" : taskPending ? "Task is running" : "Project task"
         ),
+        ...(session.description ? { description: session.description } : {}),
         updatedAt: session.updatedAt ??
           (taskPending ?? taskNeedsYou ?? taskMessages.at(-1))?.createdAt ?? updatedAt,
         projectFilePath: context.filePath,

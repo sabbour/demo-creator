@@ -115,6 +115,13 @@ import { readProjectLayout } from "./project-layout.js";
 import { registerConversationIpc, sameProjectPath } from "./conversation-ipc.js";
 import { registerDirectorIpc } from "./director-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
+import { DirectorBoardStore } from "./director-board-store.js";
+import { DirectorBoardQueue } from "./director-board.js";
+import { registerDirectorBoardIpc } from "./director-board-ipc.js";
+import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
+import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./director-decisions.js";
+import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
+import { ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
@@ -1091,7 +1098,17 @@ registerPackWorkspaceIpc({
   ipcMain,
   requireTrustedWindow: requireTrustedAppWindow,
   workspaces: packWorkspaces,
-  browser: referenceBrowser
+  browser: referenceBrowser,
+  library: packLibrary,
+  pickPackImport: async (window) => {
+    const result = await dialog.showOpenDialog(window, {
+      title: "Import accepted Pack ZIP",
+      properties: ["openFile"],
+      filters: [{ name: "Pack ZIP", extensions: ["zip"] }],
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  },
+  onImported: () => invalidateDirector(),
 });
 registerPackCreatorIpc({
   ipcMain,
@@ -2019,6 +2036,14 @@ const projectLifecycleIpcOptions: ProjectLifecycleIpcOptions = {
     return result.canceled ? null : result.filePaths[0] ?? null;
   },
   withCurrentProjectSettingsLock,
+  pickProjectImport: async (window) => {
+    const result = await dialog.showOpenDialog(window, {
+      title: "Import Demo Creator Project",
+      properties: ["openFile"],
+      filters: [{ name: "Demo Creator Project", extensions: ["yaml"] }],
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  },
   flushPendingProject: () => autosave.flush(),
   openProjectFile,
   isProjectBusy: projectOperationBusy,
@@ -2154,6 +2179,50 @@ const directorIpc = registerDirectorIpc({
   },
 });
 invalidateDirector = directorIpc.invalidate;
+const directorBoard = new DirectorBoardQueue({
+  store: new DirectorBoardStore(app.getPath("userData")),
+  runtimeControl: (ownerId, ticketId) => agentTasks.runtimeControl(ownerId, ticketId),
+});
+registerDirectorBoardIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  board: directorBoard,
+  loadProjection: () => directorIpc.load(),
+  onChanged: () => invalidateDirector(),
+});
+const notifyDirectorDecisionsChanged = () => {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(directorDecisionIpcChannels.changed);
+  }
+  invalidateDirector();
+};
+const projectQuestions = new ProjectQuestionProducer({
+  onChanged: () => notifyDirectorDecisionsChanged(),
+});
+const directorDecisionHistory = new DirectorDecisionHistoryStore(app.getPath("userData"));
+const directorDecisions = new DirectorDecisionService({
+  packChoices: {
+    list: (window) => packWorkspaces.listDirectorDecisions(window as ReferenceBrowserWindow),
+    resolve: (window, request) =>
+      packWorkspaces.resolveDirectorDecision(window as ReferenceBrowserWindow, request),
+  },
+  browserApprovals: browserOriginApprovals,
+  projectQuestions,
+  historyStore: directorDecisionHistory,
+  onChanged: () => notifyDirectorDecisionsChanged(),
+});
+browserOriginApprovals.setOnChanged((record) => {
+  if (record && record.state !== "pending") {
+    void directorDecisions.recordSettled(record);
+    return;
+  }
+  notifyDirectorDecisionsChanged();
+});
+registerDirectorDecisionsIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  service: directorDecisions,
+});
 
 ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {
   requireTrustedAppWindow(event);

@@ -435,6 +435,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0037](./decisions/0037-project-board-queues.md) | Schedule explicit board tickets in one lane per Project. Keep Pack work independent. | Proposed; acceptance Planned |
 | [ADR 0038](./decisions/0038-app-owned-working-file-snapshots.md) | Edit app-owned Project and Pack working snapshots, not immutable bases or Git worktrees. | Proposed; acceptance Planned |
 | [ADR 0039](./decisions/0039-managed-project-import.md) | Import supported Projects and declared local assets into a managed destination without changing identity. | Proposed; acceptance Planned |
+| [ADR 0040](./decisions/0040-chief-director-admission.md) | Let the Chief Director coordinate requests and report owner progress. Main enforces start, queue, and permission rules. | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

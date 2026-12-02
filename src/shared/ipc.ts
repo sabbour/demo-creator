@@ -170,6 +170,7 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  importPack(): Promise<import("./pack-workspace-ipc.js").PackImportResult>;
   m2ProjectPacks: ProjectPackApi;
   getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
   setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
@@ -403,6 +404,20 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   ): Promise<import("./conversation.js").ConversationListResult>;
   onConversationRecordsChanged(listener: () => void): () => void;
   loadDirectorProjection(): Promise<import("./director.js").DirectorProjection>;
+  listDirectorBoard(retry?: boolean): Promise<import("./director-board.js").DirectorBoardSnapshot>;
+  updateDirectorTicketKind(
+    request: import("./director-board.js").DirectorBoardTicketMutation & {
+      kind: import("./director-board.js").DirectorBoardTicketKind;
+    },
+  ): Promise<import("./director-board.js").DirectorBoardSnapshot>;
+  moveDirectorTicketNext(
+    request: import("./director-board.js").DirectorBoardMoveNextRequest,
+  ): Promise<import("./director-board.js").DirectorBoardSnapshot>;
+  listDirectorDecisions(): Promise<import("./director-decisions.js").DirectorDecisionListResult>;
+  resolveDirectorDecision(
+    request: import("./director-decisions.js").DirectorDecisionResolveRequest,
+  ): Promise<import("./director-decisions.js").DirectorDecisionResolveResult>;
+  onDirectorDecisionsChanged(listener: () => void): () => void;
   onDirectorInvalidated(
     listener: (event: import("./director.js").DirectorInvalidation) => void,
   ): () => void;

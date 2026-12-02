@@ -36,6 +36,7 @@ import type { PackDraftPackageV1 } from "./pack-store.js";
 import { transformSafeSvgIds } from "./safe-media.js";
 import { packDependencyConsumerManifestSchemaV2, type PackDependencyConsumerManifestV2 } from "../shared/pack-dependency.js";
 import type { ProjectPackDependencyInspection } from "../shared/project-ipc.js";
+import { z } from "zod";
 
 export interface PackLibraryFileSystem {
   mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>;
@@ -84,6 +85,23 @@ export interface PackDependencyUseV1 {
   packId: string;
   version: string;
 }
+
+export const portablePackLibraryRecordSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  packId: z.string(),
+  version: z.string(),
+  contentHash: z.string(),
+  inspectedValidationHashes: z.array(z.strictObject({
+    validationId: z.string(),
+    sha256: z.string(),
+  })).min(1).max(128),
+});
+
+export type PortablePackLibraryRecordV1 = z.infer<typeof portablePackLibraryRecordSchemaV1>;
+
+export type PackImportOutcome =
+  | { kind: "imported"; record: PackLibraryRecordV1 }
+  | { kind: "already-installed"; record: PackLibraryRecordV1 };
 
 export interface PackResolvedDependencyIconV1 {
   packId: string;
@@ -271,6 +289,7 @@ export class PackLibraryStore {
     if (inspected.contentHash !== expectedContentHash) {
       throw new Error("The Pack changed before library acceptance.");
     }
+
     const key = packageKey(inspected.manifest.identity.packId, inspected.manifest.identity.version, this.sha256);
     const lockKey = `pack:${inspected.manifest.identity.packId}`;
     if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
@@ -346,6 +365,131 @@ export class PackLibraryStore {
       this.writing.delete(lockKey);
     }
   }
+
+  async importPortable(
+    portableValue: unknown,
+    draft: PackDraftPackageV1 | PackIconCollectionDraftPackageV2,
+    signal?: AbortSignal,
+  ): Promise<PackImportOutcome> {
+      const portable = portablePackLibraryRecordSchemaV1.parse(portableValue);
+      const manifestYaml = draft.manifestYaml;
+      const parsedManifest = parsePackManifestYamlForFormat(manifestYaml, this.sha256);
+      let contentHash: string;
+      let inspectedValidationHashes: PackLibraryRecordV1["inspectedValidationHashes"];
+      if (parsedManifest.schemaVersion === 1) {
+        const inspected = validatePackPackageBytes(
+          new TextEncoder().encode(manifestYaml),
+          (draft as PackDraftPackageV1).files.map((file) => ({ ...file, kind: "file" as const })),
+          this.sha256,
+        );
+        contentHash = inspected.contentHash;
+        inspectedValidationHashes = validationHashes(inspected.manifest, this.sha256);
+        await this.verifyComponentPackDependencies(
+          inspected.manifest,
+          (draft as PackDraftPackageV1).files,
+        );
+      } else {
+        const inspected = inspectIconDraft(draft as PackIconCollectionDraftPackageV2, this.sha256);
+        contentHash = inspected.contentHash;
+        inspectedValidationHashes = inspected.manifest.validation.map((validation) => ({
+          validationId: validation.validationId,
+          sha256: this.sha256(new TextEncoder().encode(JSON.stringify(validation))),
+        }));
+  }
+      const manifestIdentity = parsedManifest.identity;
+      if (portable.packId !== manifestIdentity.packId ||
+          portable.version !== manifestIdentity.version ||
+          portable.contentHash !== contentHash ||
+          JSON.stringify(portable.inspectedValidationHashes) !== JSON.stringify(inspectedValidationHashes)) {
+        throw new Error("The portable Pack record does not match the package bytes.");
+      }
+      const key = packageKey(manifestIdentity.packId, manifestIdentity.version, this.sha256);
+      const lockKey = `pack:${manifestIdentity.packId}`;
+      if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
+      this.writing.add(lockKey);
+      let packagePromoted = false;
+      try {
+        const recordPath = path.join(this.recordRoot, `${key}.json`);
+        const packageDirectory = path.join(this.packageRoot, key);
+        const existingRecordBytes = await this.readRegularFile(recordPath);
+        if (existingRecordBytes) {
+          const existing = packLibraryRecordSchemaV1.parse(JSON.parse(existingRecordBytes.toString("utf8")));
+          const stored = parsedManifest.schemaVersion === 1
+            ? await this.load(existing.packId, existing.version)
+            : await this.loadIconCollection(existing.packId, existing.version);
+          if (!stored) throw new Error("The installed Pack package is missing.");
+          if (existing.contentHash === contentHash && stored.record.contentHash === contentHash) {
+            return { kind: "already-installed", record: existing };
+          }
+          throw new Error("A different Pack version is already installed.");
+        }
+
+        await this.ensureDirectory(this.packageRoot);
+        await this.ensureDirectory(this.recordRoot);
+        await this.ensureDirectory(this.stagingRoot);
+        const existingPackage = parsedManifest.schemaVersion === 1
+          ? await this.readPackageIfPresent(packageDirectory)
+          : await this.readIconPackageIfPresent(packageDirectory);
+        if (existingPackage) {
+          throw new Error("An incomplete Pack package already uses this library version.");
+        }
+        const stage = path.join(this.stagingRoot, `${key}-${randomUUID()}`);
+        await this.ensureDirectory(stage);
+        try {
+          if (parsedManifest.schemaVersion === 1) {
+            await this.writePackage(stage, draft as PackDraftPackageV1, signal);
+          } else {
+            await this.writeIconPackage(stage, draft as PackIconCollectionDraftPackageV2, signal);
+          }
+          if (signal?.aborted) throw new Error("Pack import was cancelled.");
+          await renameWithWindowsRetry(this.fileSystem, stage, packageDirectory);
+          packagePromoted = true;
+        } catch (error) {
+          await this.fileSystem.rm(stage, { recursive: true, force: true }).catch(() => undefined);
+          throw error;
+        }
+
+        const acceptedAt = new Date().toISOString();
+        const record = packLibraryRecordSchemaV1.parse({
+          schemaVersion: 1,
+          status: "accepted",
+          packId: manifestIdentity.packId,
+          version: manifestIdentity.version,
+          contentHash,
+          packageLocator: `pack-${key.slice(0, 48)}`,
+          acceptance: {
+            actor: "local-author",
+            authorId: "pack-import",
+            acceptedAt,
+            contentHash,
+          },
+          inspectedValidationHashes,
+        });
+        if (parsedManifest.schemaVersion === 1) {
+          const installed = await this.readPackage(packageDirectory, record);
+          const inspected = validatePackPackageBytes(
+            new TextEncoder().encode(installed.manifestYaml),
+            installed.files.map((file) => ({ ...file, kind: "file" as const })),
+            this.sha256,
+          );
+          validatePackLibraryRecord(record, inspected, this.sha256);
+        } else {
+          const installed = await this.readIconPackage(packageDirectory);
+          const inspected = inspectIconDraft(installed, this.sha256);
+          validateIconLibraryRecord(record, inspected.manifest, inspected.contentHash, this.sha256);
+        }
+        await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(record), "utf8"), signal);
+        return { kind: "imported", record };
+      } catch (error) {
+        if (packagePromoted) {
+          await this.fileSystem.rm(path.join(this.packageRoot, key), { recursive: true, force: true })
+            .catch(() => undefined);
+        }
+        throw error;
+      } finally {
+        this.writing.delete(lockKey);
+      }
+    }
 
   async acceptIconCollection(
     draft: PackIconCollectionDraftPackageV2,

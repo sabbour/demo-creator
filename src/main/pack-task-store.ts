@@ -30,6 +30,7 @@ const packTaskEntrySchema = z.object({
   agentStatus: z.enum(conversationTaskStates),
   agentRevision: z.number().int().nonnegative(),
   label: nonBlank,
+  description: nonBlank.optional(),
   updatedAt: z.string().datetime(),
   archived: z.boolean().optional(),
 }).strict();
@@ -191,6 +192,7 @@ export class PackTaskMetadataStore {
           agentStatus: task.status,
           agentRevision: (existing?.agentRevision ?? 0) + 1,
           label,
+          description: task.description.trim() || label,
           updatedAt: task.completedAt ?? task.startedAt,
           ...(existing?.archived ? { archived: true } : {}),
         };
@@ -457,6 +459,7 @@ export function packConversationRecords(
       recipientId: state.recipientId === task.id ? task.id : parentChatId,
       status: packConversationStatus(task.agentStatus),
       label: task.label,
+      ...(task.description ? { description: task.description } : {}),
       updatedAt: task.updatedAt,
       conversationRevision: state.conversationRevision,
       canvas: {

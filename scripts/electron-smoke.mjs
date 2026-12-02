@@ -248,7 +248,7 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_USER_DATA: userDataDirectory,
   DEMO_CREATOR_SMOKE_C2_VISUAL_ONLY: c2VisualOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_PROJECT_STORYBOARD_ONLY: projectStoryboardOnly ? "true" : "false",
-  DEMO_CREATOR_SMOKE_HOME_INBOX: themeOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_DIRECTOR_SHELL: themeOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,

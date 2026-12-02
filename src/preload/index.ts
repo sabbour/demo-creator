@@ -6,7 +6,10 @@ import {
   type WindowState
 } from "../shared/ipc.js";
 import { projectIpcChannels } from "../shared/project-ipc.js";
+import { packWorkspaceImportChannel } from "../shared/pack-workspace-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
+import { directorBoardIpcChannels } from "../shared/director-board.js";
+import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
@@ -86,6 +89,7 @@ const api: DesktopApi = {
     await ipcRenderer.invoke(packPreviewLayoutChannel, packPreviewLayoutSchemaV1.parse(layout));
   },
   createPackWorkspace: (brief) => ipcRenderer.invoke(packChannels.create, brief),
+  importPack: () => ipcRenderer.invoke(packWorkspaceImportChannel),
   createPackIconCollection: (intake) => ipcRenderer.invoke(iconPackChannels.create, intake),
   loadPackIconCollection: (id) => ipcRenderer.invoke(iconPackChannels.load, id),
   getPackIconCollection: () => ipcRenderer.invoke(iconPackChannels.current),
@@ -202,6 +206,7 @@ const api: DesktopApi = {
   ),
   openMicrophonePreferences: () => ipcRenderer.invoke(voiceIpcChannels.openMicrophonePreferences),
   packWorkspace: {
+    importZip: () => ipcRenderer.invoke(packWorkspaceImportChannel),
     create: (brief) => ipcRenderer.invoke("pack-workspace:create", brief),
     list: () => ipcRenderer.invoke("pack-workspace:list"),
     load: (workspaceId) => ipcRenderer.invoke("pack-workspace:load", workspaceId),
@@ -376,6 +381,7 @@ const api: DesktopApi = {
   retryWelcomeProjectCreation: (contextId, creationId) =>
     ipcRenderer.invoke(welcomeChatChannels.retryCreation, contextId, creationId),
   openProject: () => ipcRenderer.invoke("project:open"),
+  importProject: () => ipcRenderer.invoke(projectIpcChannels.projectImport),
   openRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("project:open-recent", projectFilePath),
   getRecentProjects: () => ipcRenderer.invoke("recent:list"),
@@ -386,6 +392,20 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener("conversation:records-changed", handler);
   },
   loadDirectorProjection: () => ipcRenderer.invoke(directorIpcChannels.load),
+  listDirectorBoard: (retry?: boolean) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.list, retry),
+  updateDirectorTicketKind: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.updateTicketKind, request),
+  moveDirectorTicketNext: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.moveNext, request),
+  listDirectorDecisions: () => ipcRenderer.invoke(directorDecisionIpcChannels.list),
+  resolveDirectorDecision: (request) =>
+    ipcRenderer.invoke(directorDecisionIpcChannels.resolve, request),
+  onDirectorDecisionsChanged: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on(directorDecisionIpcChannels.changed, handler);
+    return () => ipcRenderer.removeListener(directorDecisionIpcChannels.changed, handler);
+  },
   onDirectorInvalidated: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, revision: number) => listener({ revision });
     ipcRenderer.on(directorIpcChannels.invalidated, handler);

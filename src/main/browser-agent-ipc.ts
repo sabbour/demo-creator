@@ -8,6 +8,11 @@ import {
   type BrowserOriginApprovalResolution,
   type BrowserOriginApprovalResult,
 } from "../shared/browser-agent.js";
+import type {
+  DirectorDecisionAction,
+  DirectorDecisionRecord,
+  DirectorDecisionState,
+} from "../shared/director-decisions.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
 import { normalizePackScopeKey } from "./browser-owner-adapters.js";
 
@@ -41,6 +46,97 @@ function normalizeResolution(
     : { approved: false, reason: resolution.reason };
 }
 
+interface TrackedBrowserApproval {
+  requestId: string;
+  window: BrowserWindow;
+  kind: "origin" | "component-action";
+  origin: string;
+  ownerId: string;
+  ownerKind: "project" | "pack";
+  ownerLabel: string;
+  routeKey: string;
+  isPackScoped: boolean;
+  componentAction?: BrowserComponentActionApprovalPayload;
+  state: DirectorDecisionState;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  redactedOutcome?: string;
+  selectedActionId?: string;
+}
+
+function sanitizeBrowserOrigin(origin: string): string {
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return origin.split(/[?#]/u)[0] || origin;
+  }
+}
+
+function browserApprovalActions(tracked: TrackedBrowserApproval): DirectorDecisionAction[] {
+  if (tracked.state !== "pending") return [];
+  if (tracked.kind === "component-action") {
+    return [
+      { id: "approve-once", label: "Approve once", tone: "positive", requiresConfirmation: true },
+      { id: "open-myself", label: "Open it myself", tone: "neutral" },
+      { id: "skip", label: "Skip", tone: "negative" },
+    ];
+  }
+  return [
+    {
+      id: tracked.isPackScoped ? "allow-pack" : "allow-once",
+      label: tracked.isPackScoped ? "Allow for this Pack" : "Allow once for this session",
+      tone: "positive",
+      requiresConfirmation: true,
+    },
+    {
+      id: "deny",
+      label: tracked.isPackScoped ? "Do not allow" : "Deny",
+      tone: "negative",
+    },
+  ];
+}
+
+function toBrowserDecisionRecord(tracked: TrackedBrowserApproval): DirectorDecisionRecord {
+  const originHost = (() => {
+    try {
+      return new URL(tracked.origin).host;
+    } catch {
+      return tracked.origin;
+    }
+  })();
+  const question = tracked.kind === "component-action" && tracked.componentAction
+    ? `Allow ${tracked.componentAction.inputKind} on ${tracked.componentAction.controlLabel}?`
+    : `Allow access to ${originHost}?`;
+  const reason = tracked.kind === "component-action" && tracked.componentAction
+    ? `Site: ${tracked.componentAction.site} · Control: ${tracked.componentAction.controlLabel} · Action: ${tracked.componentAction.inputKind} (${tracked.componentAction.action}). ${tracked.componentAction.reason}`
+    : tracked.isPackScoped
+      ? `Allow Demo Creator to open ${tracked.origin}, load its assets, and download files for this Pack.`
+      : `The agent wants to open ${tracked.origin} in the browser for this session.`;
+  return {
+    id: `browser-approval:${tracked.requestId}`,
+    sourceKind: "browser-approval",
+    sourceId: tracked.requestId,
+    owner: {
+      id: tracked.ownerId,
+      kind: tracked.ownerKind,
+      label: tracked.ownerLabel,
+      routeKey: tracked.routeKey,
+    },
+    question,
+    reason,
+    actions: browserApprovalActions(tracked),
+    state: tracked.state,
+    revision: tracked.revision,
+    createdAt: tracked.createdAt,
+    updatedAt: tracked.updatedAt,
+    actionable: tracked.state === "pending",
+    originScopeKey: tracked.origin,
+    ...(tracked.redactedOutcome ? { redactedOutcome: tracked.redactedOutcome } : {}),
+    ...(tracked.selectedActionId ? { selectedActionId: tracked.selectedActionId } : {}),
+  };
+}
+
 export class BrowserOriginApprovalManager {
   private readonly pending = new Map<string, {
     window: BrowserWindow;
@@ -48,6 +144,132 @@ export class BrowserOriginApprovalManager {
     resolveRaw: (resolution: BrowserOriginApprovalResolution) => void;
     cancel: (reason: "ui-unavailable" | "request-ended" | "timeout") => void;
   }>();
+  private readonly records = new Map<string, TrackedBrowserApproval>();
+  private onChangedListener: ((record?: DirectorDecisionRecord) => void) | undefined;
+
+  setOnChanged(listener: (record?: DirectorDecisionRecord) => void): void {
+    this.onChangedListener = listener;
+  }
+
+  private trackRequest(
+    requestId: string,
+    window: BrowserWindow,
+    kind: "origin" | "component-action",
+    origin: string,
+    ownerKind?: "pack" | "resource" | "reference",
+    packScopeKey?: string,
+    componentAction?: BrowserComponentActionApprovalPayload,
+  ): TrackedBrowserApproval {
+    const isPackScoped = ownerKind === "pack" && Boolean(packScopeKey);
+    const normalizedPackOwner = packScopeKey
+      ? packScopeKey.replace(/^(pack|intake):/u, "")
+      : "";
+    const timestamp = new Date().toISOString();
+    const tracked: TrackedBrowserApproval = {
+      requestId,
+      window,
+      kind,
+      origin: sanitizeBrowserOrigin(origin),
+      ownerId: isPackScoped && packScopeKey ? packScopeKey : "browser:session",
+      ownerKind: isPackScoped ? "pack" : "project",
+      ownerLabel: isPackScoped && normalizedPackOwner
+        ? `Pack ${normalizedPackOwner}`
+        : "Browser session",
+      routeKey: isPackScoped && normalizedPackOwner
+        ? `pack:${normalizedPackOwner}`
+        : "project:current",
+      isPackScoped,
+      ...(componentAction ? { componentAction } : {}),
+      state: "pending",
+      revision: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    this.records.set(requestId, tracked);
+    if (this.records.size > 100) {
+      for (const [key, item] of this.records) {
+        if (item.state !== "pending") {
+          this.records.delete(key);
+          if (this.records.size <= 100) break;
+        }
+      }
+    }
+    this.onChangedListener?.(toBrowserDecisionRecord(tracked));
+    return tracked;
+  }
+
+  private settleTracked(
+    requestId: string,
+    state: DirectorDecisionState,
+    redactedOutcome: string,
+    selectedActionId?: string,
+  ): DirectorDecisionRecord | null {
+    const tracked = this.records.get(requestId);
+    if (!tracked || tracked.state !== "pending") return null;
+    tracked.state = state;
+    tracked.revision += 1;
+    tracked.updatedAt = new Date().toISOString();
+    tracked.redactedOutcome = redactedOutcome;
+    if (selectedActionId) tracked.selectedActionId = selectedActionId;
+    const record = toBrowserDecisionRecord(tracked);
+    this.onChangedListener?.(record);
+    return record;
+  }
+
+  listDecisions(window?: BrowserWindow): DirectorDecisionRecord[] {
+    const out: DirectorDecisionRecord[] = [];
+    for (const tracked of this.records.values()) {
+      if (window && tracked.window !== window) continue;
+      out.push(toBrowserDecisionRecord(tracked));
+    }
+    return out;
+  }
+
+  resolveFromDecision(
+    window: BrowserWindow,
+    requestId: string,
+    expectedOwnerId: string,
+    expectedRevision: number,
+    actionId: string,
+  ): DirectorDecisionRecord {
+    const tracked = this.records.get(requestId);
+    if (!tracked) {
+      throw new Error("The browser approval request was not found.");
+    }
+    if (tracked.ownerId !== expectedOwnerId) {
+      throw new Error("The browser approval belongs to another workspace.");
+    }
+    if (tracked.revision !== expectedRevision) {
+      throw new Error("The browser approval changed. Refresh and try again.");
+    }
+    const entry = this.pending.get(requestId);
+    if (!entry || tracked.state !== "pending") {
+      throw new Error(`The browser approval is already ${tracked.state}.`);
+    }
+    if (entry.window !== window || window.isDestroyed() || window.webContents.isDestroyed()) {
+      throw new Error("The browser approval window is no longer available.");
+    }
+
+    let resolution: BrowserOriginApprovalResolution;
+    if (tracked.kind === "component-action") {
+      if (actionId !== "approve-once" && actionId !== "open-myself" && actionId !== "skip") {
+        throw new Error("The selected action is not valid for this browser approval.");
+      }
+      resolution = { choice: actionId };
+    } else {
+      const allowId = tracked.isPackScoped ? "allow-pack" : "allow-once";
+      if (actionId === allowId) {
+        resolution = true;
+      } else if (actionId === "deny") {
+        resolution = { approved: false, reason: "denied" };
+      } else {
+        throw new Error("The selected action is not valid for this browser approval.");
+      }
+    }
+
+    this.resolve(window, requestId, resolution);
+    return toBrowserDecisionRecord(tracked);
+  }
 
   requestApproval(
     window: BrowserWindow,
@@ -63,6 +285,7 @@ export class BrowserOriginApprovalManager {
       return Promise.resolve({ approved: false, reason: "ui-unavailable" });
     }
     const requestId = randomUUID();
+    this.trackRequest(requestId, window, "origin", origin, ownerKind, packScopeKey);
     return new Promise<BrowserOriginApprovalResult>((resolve) => {
       let settled = false;
       const finish = (result: BrowserOriginApprovalResult, notifyRenderer = true) => {
@@ -71,6 +294,13 @@ export class BrowserOriginApprovalManager {
         signal?.removeEventListener("abort", onAbort);
         window.removeListener("closed", onClosed);
         this.pending.delete(requestId);
+        if (!result.approved) {
+          if (result.reason === "request-ended" || result.reason === "ui-unavailable") {
+            this.settleTracked(requestId, "cancelled", "Cancelled");
+          } else {
+            this.settleTracked(requestId, "answered", "Denied", "deny");
+          }
+        }
         if (notifyRenderer && !result.approved && !window.isDestroyed() &&
             !window.webContents.isDestroyed()) {
           window.webContents.send(browserAgentChannels.originApprovalCancelled, requestId);
@@ -122,6 +352,15 @@ export class BrowserOriginApprovalManager {
       return Promise.resolve({ decision: "cancelled", reason: "ui-unavailable" });
     }
     const requestId = randomUUID();
+    this.trackRequest(
+      requestId,
+      window,
+      "component-action",
+      origin,
+      ownerKind,
+      packScopeKey,
+      componentAction,
+    );
     return new Promise<BrowserComponentActionApprovalResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -132,6 +371,13 @@ export class BrowserOriginApprovalManager {
         signal?.removeEventListener("abort", onAbort);
         window.removeListener("closed", onClosed);
         this.pending.delete(requestId);
+        if (result.decision === "cancelled") {
+          this.settleTracked(
+            requestId,
+            result.reason === "timeout" ? "timed-out" : "cancelled",
+            result.reason === "timeout" ? "Timed out" : "Cancelled",
+          );
+        }
         if (notifyRenderer && result.decision === "cancelled" && !window.isDestroyed() &&
             !window.webContents.isDestroyed()) {
           window.webContents.send(browserAgentChannels.originApprovalCancelled, requestId);
@@ -189,6 +435,31 @@ export class BrowserOriginApprovalManager {
   ): void {
     const entry = this.pending.get(requestId);
     if (!entry || entry.window !== window) return;
+    const tracked = this.records.get(requestId);
+    if (tracked && tracked.state === "pending") {
+      if (typeof resolution === "object" && resolution !== null && "choice" in resolution) {
+        const outcome = resolution.choice === "approve-once"
+          ? "Approved once"
+          : resolution.choice === "open-myself"
+            ? "Opening manually"
+            : "Skipped";
+        this.settleTracked(requestId, "answered", outcome, resolution.choice);
+      } else {
+        const normalized = normalizeResolution(resolution);
+        if (normalized.approved) {
+          this.settleTracked(
+            requestId,
+            "answered",
+            tracked.isPackScoped ? "Approved for this Pack" : "Approved for this session",
+            tracked.isPackScoped ? "allow-pack" : "allow-once",
+          );
+        } else if (normalized.reason === "ui-unavailable") {
+          this.settleTracked(requestId, "cancelled", "Cancelled");
+        } else {
+          this.settleTracked(requestId, "answered", "Denied", "deny");
+        }
+      }
+    }
     entry.resolveRaw(resolution);
   }
 }

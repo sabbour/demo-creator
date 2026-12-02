@@ -2,6 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
 import { parse as parsePublicSuffix } from "tldts";
+import type {
+  DirectorDecisionRecord,
+  DirectorDecisionState,
+} from "../shared/director-decisions.js";
 import {
   packDependencySearchRequestSchemaV1,
 } from "../shared/pack-dependency.js";
@@ -5879,6 +5883,190 @@ export class PackCreatorWorkspaceService {
       });
     }
     return [...result.values()];
+  }
+
+  async listDirectorDecisions(window: ReferenceBrowserWindow): Promise<DirectorDecisionRecord[]> {
+    const records: DirectorDecisionRecord[] = [];
+    const seen = new Set<string>();
+    const toState = (status: PackChoiceCardV1["status"]): DirectorDecisionState => {
+      switch (status) {
+        case "pending":
+          return "pending";
+        case "resolving":
+          return "resolving";
+        case "resolved":
+          return "answered";
+        case "stale":
+          return "stale";
+        case "superseded":
+          return "cancelled";
+      }
+    };
+    const toRecord = (
+      card: PackChoiceCardV1,
+      ownerId: string,
+      ownerLabel: string,
+      revision: number,
+      timestamp: string,
+    ): DirectorDecisionRecord => {
+      const state = toState(card.status);
+      const selected = card.selectedOptionId
+        ? card.options.find((opt) => opt.optionId === card.selectedOptionId)
+        : undefined;
+      return {
+        id: `pack-choice:${card.choiceId}`,
+        sourceKind: "pack-choice",
+        sourceId: card.choiceId,
+        owner: {
+          id: ownerId,
+          kind: "pack",
+          label: ownerLabel,
+          routeKey: `pack:${ownerId}`,
+        },
+        question: card.question,
+        reason: card.details.join(" "),
+        actions: card.status === "pending"
+          ? card.options.map((opt) => ({
+              id: opt.optionId,
+              label: opt.label,
+              tone: opt.effect === "approve-change"
+                ? "positive"
+                : opt.effect === "skip"
+                  ? "negative"
+                  : "neutral",
+            }))
+          : [],
+        state,
+        revision,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        actionable: card.status === "pending",
+        ...(card.status === "resolved"
+          ? { redactedOutcome: selected ? `Answered: ${selected.label}` : "Answered" }
+          : card.status === "stale"
+            ? { redactedOutcome: card.staleReason ?? "Stale" }
+            : card.status === "superseded"
+              ? { redactedOutcome: "Cancelled" }
+              : {}),
+        ...(card.selectedOptionId ? { selectedActionId: card.selectedOptionId } : {}),
+      };
+    };
+
+    const intake = this.packIntakes.get(window);
+    if (intake) {
+      const ownerLabel = intake.scope.productName.trim() || "New Pack";
+      for (const message of intake.messages) {
+        if (!message.choice || seen.has(message.choice.choiceId)) continue;
+        seen.add(message.choice.choiceId);
+        records.push(toRecord(
+          message.choice,
+          intake.intakeId,
+          ownerLabel,
+          intake.revision,
+          message.createdAt,
+        ));
+      }
+    }
+
+    const openWorkspace = this.openWorkspaces.get(window);
+    const workspaceList = await this.listWorkspaces().catch(() => []);
+    const iconList = await (this.options.getIconCollections?.()?.list() ?? Promise.resolve([])).catch(() => []);
+    for (const item of workspaceList) {
+      if (item.kind !== "draft") continue;
+      const chatKind = iconList.some((icon) => icon.workspaceId === item.workspaceId)
+        ? "icons"
+        : "components";
+      const chat = await this.options.store.loadChat(item.workspaceId, chatKind).catch(() => null);
+      if (!chat) continue;
+      for (const message of chat.messages) {
+        if (!message.choice || seen.has(message.choice.choiceId)) continue;
+        seen.add(message.choice.choiceId);
+        const revision = message.choice.owner.kind === "pack-workspace"
+          ? message.choice.owner.binding.expectedWorkspaceRevision
+          : openWorkspace?.service.currentSnapshot().workspaceId === item.workspaceId
+            ? openWorkspace.service.currentSnapshot().revision
+            : item.revision;
+        records.push(toRecord(
+          message.choice,
+          item.workspaceId,
+          item.name,
+          revision,
+          message.createdAt,
+        ));
+      }
+    }
+
+    return records;
+  }
+
+  async resolveDirectorDecision(
+    window: ReferenceBrowserWindow,
+    request: {
+      choiceId: string;
+      ownerId: string;
+      expectedRevision: number;
+      actionId: string;
+    },
+  ): Promise<DirectorDecisionRecord> {
+    const current = await this.listDirectorDecisions(window);
+    const existing = current.find((item) => item.sourceId === request.choiceId);
+    if (!existing) {
+      throw new Error("The Pack choice was not found.");
+    }
+    if (existing.owner.id !== request.ownerId) {
+      throw new Error("The Pack choice belongs to another Pack.");
+    }
+    if (existing.revision !== request.expectedRevision) {
+      throw new Error("The Pack choice changed. Refresh and try again.");
+    }
+    if (!existing.actionable || existing.state !== "pending") {
+      throw new Error(`The Pack choice is already ${existing.state}.`);
+    }
+    if (!existing.actions.some((action) => action.id === request.actionId)) {
+      throw new Error("The selected action is not valid for this Pack choice.");
+    }
+
+    let card: PackChoiceCardV1 | undefined;
+    const intake = this.packIntakes.get(window);
+    if (intake?.intakeId === request.ownerId) {
+      card = intake.messages.find((msg) => msg.choice?.choiceId === request.choiceId)?.choice;
+    }
+    if (!card) {
+      const chat = await this.options.store.loadChat(request.ownerId, "components").catch(() => null)
+        ?? await this.options.store.loadChat(request.ownerId, "icons").catch(() => null);
+      card = chat?.messages.find((msg) => msg.choice?.choiceId === request.choiceId)?.choice;
+    }
+    if (!card) {
+      throw new Error("The Pack choice is no longer available.");
+    }
+
+    const result = await this.resolvePackChoice(window, {
+      choiceId: request.choiceId,
+      optionId: request.actionId,
+      contentHash: card.contentHash,
+      owner: card.owner,
+    });
+    const updatedList = await this.listDirectorDecisions(window);
+    const updated = updatedList.find((item) => item.sourceId === request.choiceId);
+    if (updated) return updated;
+
+    const fallbackMessages = result.kind === "pack-intake"
+      ? result.state.messages
+      : result.chat.messages;
+    const updatedCard = fallbackMessages.find((msg) => msg.choice?.choiceId === request.choiceId)?.choice;
+    const selectedLabel = updatedCard?.options.find((opt) => opt.optionId === request.actionId)?.label;
+    return {
+      ...existing,
+      state: updatedCard?.status === "stale" ? "stale" : "answered",
+      revision: existing.revision + 1,
+      updatedAt: new Date().toISOString(),
+      actions: [],
+      actionable: false,
+      selectedActionId: request.actionId,
+      redactedOutcome: updatedCard?.status === "stale"
+        ? (updatedCard.staleReason ?? "Stale")
+        : (selectedLabel ? `Answered: ${selectedLabel}` : "Answered"),
+    };
   }
 
   async resolvePackTaskOwner(packId: string): Promise<{

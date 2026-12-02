@@ -48,6 +48,7 @@ export interface ConversationRecord {
   recipientId: string;
   status: ConversationStatus;
   label: string;
+  description?: string;
   updatedAt: string;
   projectFilePath?: string;
   projectVersion?: string;
@@ -206,6 +207,7 @@ export const conversationRecordSchema = z.object({
   recipientId: nonBlank,
   status: z.enum(conversationStatuses),
   label: nonBlank,
+  description: nonBlank.optional(),
   updatedAt: z.string().datetime(),
   projectFilePath: nonBlank.optional(),
   projectVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),

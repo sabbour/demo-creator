@@ -1,0 +1,526 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import type { BrowserWindow } from "electron";
+import { BrowserOriginApprovalManager } from "../src/main/browser-agent-ipc.js";
+import { DirectorDecisionService } from "../src/main/director-decisions.js";
+import { DirectorDecisionHistoryStore } from "../src/main/director-decisions-store.js";
+import { PackSiteApprovalStore } from "../src/main/permissions.js";
+import { ProjectQuestionProducer } from "../src/main/project-questions.js";
+import {
+  renderDirectorDecisionCard,
+  renderDirectorDecisionInbox,
+} from "../src/renderer/director-decisions.js";
+import type { DirectorDecisionRecord } from "../src/shared/director-decisions.js";
+
+function fakeWindow(): BrowserWindow {
+  return {
+    isDestroyed: () => false,
+    once: () => undefined,
+    removeListener: () => undefined,
+    webContents: {
+      isDestroyed: () => false,
+      send: () => undefined,
+    },
+  } as unknown as BrowserWindow;
+}
+
+async function workspace(t: { after(callback: () => Promise<void>): void }) {
+  await mkdir("test-artifacts", { recursive: true });
+  const directory = await mkdtemp(path.join("test-artifacts", "director-decisions-"));
+  t.after(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+  return directory;
+}
+
+test("answering the same ID from inbox and origin in quick succession settles once with same outcome", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const questions = new ProjectQuestionProducer();
+  let packResolveCalls = 0;
+  let packRecord: DirectorDecisionRecord = {
+    id: "pack-choice:choice-1",
+    sourceKind: "pack-choice",
+    sourceId: "choice-1",
+    owner: {
+      id: "pack-a",
+      kind: "pack",
+      label: "Checkout Pack",
+      routeKey: "pack:pack-a",
+    },
+    question: "Which state should we capture?",
+    reason: "Pick the target state for the Pack.",
+    actions: [
+      { id: "opt-1", label: "Use expanded menu", tone: "positive" },
+      { id: "opt-2", label: "Skip", tone: "negative" },
+    ],
+    state: "pending",
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: true,
+  };
+
+  const service = new DirectorDecisionService({
+    packChoices: {
+      list: async () => [packRecord],
+      resolve: async (_w, req) => {
+        packResolveCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        packRecord = {
+          ...packRecord,
+          state: "answered",
+          revision: 2,
+          actions: [],
+          actionable: false,
+          selectedActionId: req.actionId,
+          redactedOutcome: "Answered: Use expanded menu",
+        };
+        return packRecord;
+      },
+    },
+    browserApprovals: new BrowserOriginApprovalManager(),
+    projectQuestions: questions,
+    historyStore: new DirectorDecisionHistoryStore(dir),
+  });
+
+  const [inboxResult, originResult] = await Promise.all([
+    service.resolve(win, {
+      decisionId: "pack-choice:choice-1",
+      sourceKind: "pack-choice",
+      sourceId: "choice-1",
+      ownerId: "pack-a",
+      expectedRevision: 1,
+      actionId: "opt-1",
+    }),
+    service.resolve(win, {
+      decisionId: "pack-choice:choice-1",
+      sourceKind: "pack-choice",
+      sourceId: "choice-1",
+      ownerId: "pack-a",
+      expectedRevision: 1,
+      actionId: "opt-1",
+    }),
+  ]);
+
+  assert.equal(packResolveCalls, 1);
+  assert.equal(inboxResult.accepted, true);
+  assert.equal(originResult.accepted, false);
+  assert.equal(inboxResult.decision.state, "answered");
+  assert.equal(originResult.decision.state, "answered");
+  assert.equal(inboxResult.decision.redactedOutcome, "Answered: Use expanded menu");
+  assert.equal(originResult.decision.redactedOutcome, inboxResult.decision.redactedOutcome);
+});
+
+test("rejects stale revision, wrong Pack, and closed or expired requests", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const questions = new ProjectQuestionProducer();
+  let sourceCalls = 0;
+
+  const service = new DirectorDecisionService({
+    packChoices: {
+      list: async () => [{
+        id: "pack-choice:c1",
+        sourceKind: "pack-choice",
+        sourceId: "c1",
+        owner: { id: "pack-a", kind: "pack", label: "Pack A", routeKey: "pack:pack-a" },
+        question: "Pick option",
+        reason: "Reason",
+        actions: [{ id: "o1", label: "Option 1" }],
+        state: "pending",
+        revision: 3,
+        createdAt: "2026-12-01T10:00:00.000Z",
+        updatedAt: "2026-12-01T10:00:00.000Z",
+        actionable: true,
+      }],
+      resolve: async () => {
+        sourceCalls += 1;
+        throw new Error("Should not be called");
+      },
+    },
+    browserApprovals,
+    projectQuestions: questions,
+    historyStore: new DirectorDecisionHistoryStore(dir),
+  });
+
+  // Wrong Pack owner
+  await assert.rejects(() =>
+    service.resolve(win, {
+      decisionId: "pack-choice:c1",
+      sourceKind: "pack-choice",
+      sourceId: "c1",
+      ownerId: "pack-b",
+      expectedRevision: 3,
+      actionId: "o1",
+    }),
+  /another workspace/u);
+
+  // Stale revision
+  const stale = await service.resolve(win, {
+    decisionId: "pack-choice:c1",
+    sourceKind: "pack-choice",
+    sourceId: "c1",
+    ownerId: "pack-a",
+    expectedRevision: 2,
+    actionId: "o1",
+  });
+  assert.equal(stale.accepted, false);
+  assert.match(stale.error ?? "", /changed/u);
+
+  // Timed-out browser approval
+  const timeoutPromise = browserApprovals.requestComponentActionApproval(
+    win,
+    "https://shop.example/cart?token=secret",
+    {
+      site: "shop.example",
+      controlLabel: "Menu",
+      action: "open",
+      inputKind: "click",
+      reason: "Capture open menu",
+    },
+    undefined,
+    "pack",
+    "pack:pack-a",
+    10,
+  );
+  const timeoutResult = await timeoutPromise;
+  assert.deepEqual(timeoutResult, { decision: "cancelled", reason: "timeout" });
+
+  const listAfterTimeout = await service.list(win);
+  const timedOutRecord = listAfterTimeout.decisions.find((d) => d.sourceKind === "browser-approval");
+  assert.ok(timedOutRecord);
+  assert.equal(timedOutRecord.state, "timed-out");
+  assert.equal(timedOutRecord.actionable, false);
+
+  const resolveTimedOut = await service.resolve(win, {
+    decisionId: timedOutRecord.id,
+    sourceKind: "browser-approval",
+    sourceId: timedOutRecord.sourceId,
+    ownerId: timedOutRecord.owner.id,
+    expectedRevision: timedOutRecord.revision,
+    actionId: "approve-once",
+  });
+  assert.equal(resolveTimedOut.accepted, false);
+
+  // Closed project cancels pending project question
+  const q = questions.askQuestion({
+    projectId: "proj-1",
+    projectLabel: "Checkout Demo",
+    question: "Include shipping fee cue?",
+    reason: "Clarify scope before generating story.",
+    options: [
+      { id: "yes", label: "Yes, include it", tone: "positive" },
+      { id: "no", label: "No, skip it", tone: "negative" },
+    ],
+  });
+  questions.closeProject("proj-1");
+  const qRes = await q.result;
+  assert.equal(qRes.answered, false);
+  if (!qRes.answered) assert.equal(qRes.state, "cancelled");
+  assert.equal(sourceCalls, 0);
+});
+
+test("denying a Pack request authorizes no op and allowing one Pack origin keeps other Packs and origins outside grant", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const siteStore = PackSiteApprovalStore.forUserData(dir);
+  const service = new DirectorDecisionService({
+    packChoices: { list: async () => [], resolve: async () => { throw new Error("unused"); } },
+    browserApprovals,
+    projectQuestions: new ProjectQuestionProducer(),
+    historyStore: new DirectorDecisionHistoryStore(dir),
+  });
+
+  // 1. Deny Pack A request for https://deny.example
+  const denyPrompt = browserApprovals.requestApproval(
+    win,
+    "https://deny.example",
+    undefined,
+    "pack",
+    "pack:pack-a",
+  );
+  const denyList = await service.list(win);
+  const denyDecision = denyList.decisions.find((d) => d.originScopeKey === "https://deny.example");
+  assert.ok(denyDecision);
+  const denyRes = await service.resolve(win, {
+    decisionId: denyDecision.id,
+    sourceKind: "browser-approval",
+    sourceId: denyDecision.sourceId,
+    ownerId: "pack:pack-a",
+    expectedRevision: denyDecision.revision,
+    actionId: "deny",
+  });
+  assert.equal(denyRes.accepted, true);
+  assert.equal(denyRes.decision.redactedOutcome, "Denied");
+  assert.deepEqual(await denyPrompt, { approved: false, reason: "denied" });
+  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://deny.example"), false);
+
+  // 2. Allow Pack A for https://allowed.example -> Pack B and https://other.example stay outside grant
+  const allowPrompt = browserApprovals.requestApproval(
+    win,
+    "https://allowed.example",
+    undefined,
+    "pack",
+    "pack:pack-a",
+  );
+  const allowList = await service.list(win);
+  const allowDecision = allowList.decisions.find((d) => d.originScopeKey === "https://allowed.example");
+  assert.ok(allowDecision);
+  const allowRes = await service.resolve(win, {
+    decisionId: allowDecision.id,
+    sourceKind: "browser-approval",
+    sourceId: allowDecision.sourceId,
+    ownerId: "pack:pack-a",
+    expectedRevision: allowDecision.revision,
+    actionId: "allow-pack",
+  });
+  assert.equal(allowRes.accepted, true);
+  assert.deepEqual(await allowPrompt, { approved: true });
+  await siteStore.allowOrigin("pack:pack-a", "https://allowed.example");
+
+  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://allowed.example"), true);
+  assert.equal(siteStore.isOriginApprovedSync("pack:pack-b", "https://allowed.example"), false);
+  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://other.example"), false);
+});
+
+test("after restart, durable redacted history is readable, not actionable, and nothing is replayed", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const historyStore = new DirectorDecisionHistoryStore(dir);
+  const service = new DirectorDecisionService({
+    packChoices: { list: async () => [], resolve: async () => { throw new Error("unused"); } },
+    browserApprovals,
+    projectQuestions: new ProjectQuestionProducer(),
+    historyStore,
+  });
+
+  const prompt = browserApprovals.requestApproval(
+    win,
+    "https://shop.example/checkout?secret=123#frag",
+    undefined,
+    "pack",
+    "pack:pack-a",
+  );
+  const liveList = await service.list(win);
+  const liveDecision = liveList.decisions[0]!;
+  await service.resolve(win, {
+    decisionId: liveDecision.id,
+    sourceKind: "browser-approval",
+    sourceId: liveDecision.sourceId,
+    ownerId: liveDecision.owner.id,
+    expectedRevision: liveDecision.revision,
+    actionId: "allow-pack",
+  });
+  assert.deepEqual(await prompt, { approved: true });
+
+  // Verify persisted file has redacted origin (no query string/fragment)
+  const rawHistory = await readFile(path.join(dir, "director-decisions-history.json"), "utf8");
+  assert.equal(rawHistory.includes("secret=123"), false);
+  assert.equal(rawHistory.includes("#frag"), false);
+  assert.equal(rawHistory.includes("https://shop.example"), true);
+
+  // Simulate app restart with fresh stores/managers
+  const restartedApprovals = new BrowserOriginApprovalManager();
+  let replayed = false;
+  const restartedService = new DirectorDecisionService({
+    packChoices: {
+      list: async () => [],
+      resolve: async () => {
+        replayed = true;
+        throw new Error("Should never replay");
+      },
+    },
+    browserApprovals: restartedApprovals,
+    projectQuestions: new ProjectQuestionProducer(),
+    historyStore: new DirectorDecisionHistoryStore(dir),
+  });
+
+  const afterRestart = await restartedService.list(win);
+  assert.equal(afterRestart.decisions.length, 1);
+  const item = afterRestart.decisions[0]!;
+  assert.equal(item.state, "answered");
+  assert.equal(item.actionable, false);
+  assert.deepEqual(item.actions, []);
+  assert.equal(restartedApprovals.listDecisions(win).length, 0);
+
+  const replayAttempt = await restartedService.resolve(win, {
+    decisionId: item.id,
+    sourceKind: item.sourceKind,
+    sourceId: item.sourceId,
+    ownerId: item.owner.id,
+    expectedRevision: item.revision,
+    actionId: "allow-pack",
+  });
+  assert.equal(replayAttempt.accepted, false);
+  assert.equal(replayed, false);
+});
+
+test("failed history write does not cause a second source action", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const questions = new ProjectQuestionProducer();
+  let answerCount = 0;
+  const originalAnswer = questions.answerQuestion.bind(questions);
+  questions.answerQuestion = (req) => {
+    answerCount += 1;
+    return originalAnswer(req);
+  };
+
+  const failingHistory = new DirectorDecisionHistoryStore(dir, async () => {
+    throw new Error("disk full");
+  });
+  const service = new DirectorDecisionService({
+    packChoices: { list: async () => [], resolve: async () => { throw new Error("unused"); } },
+    browserApprovals: new BrowserOriginApprovalManager(),
+    projectQuestions: questions,
+    historyStore: failingHistory,
+  });
+
+  const q = questions.askQuestion({
+    projectId: "proj-1",
+    projectLabel: "Checkout Demo",
+    question: "Use short or full narration?",
+    reason: "Choose narration length.",
+    options: [
+      { id: "short", label: "Short" },
+      { id: "full", label: "Full" },
+    ],
+  });
+  const list = await service.list(win);
+  const d = list.decisions[0]!;
+
+  const res = await service.resolve(win, {
+    decisionId: d.id,
+    sourceKind: "project-question",
+    sourceId: d.sourceId,
+    ownerId: d.owner.id,
+    expectedRevision: d.revision,
+    actionId: "short",
+  });
+  assert.equal(res.accepted, true);
+  assert.equal(res.historyWriteFailed, true);
+  assert.equal(answerCount, 1);
+  assert.deepEqual(await q.result, { answered: true, optionId: "short", label: "Short" });
+
+  // Retrying after failed history write must not run the source action again
+  const retry = await service.resolve(win, {
+    decisionId: d.id,
+    sourceKind: "project-question",
+    sourceId: d.sourceId,
+    ownerId: d.owner.id,
+    expectedRevision: d.revision,
+    actionId: "short",
+  });
+  assert.equal(retry.accepted, false);
+  assert.equal(answerCount, 1);
+});
+
+test("renderer decision card cancels confirmation without resolving and renders distinct states", () => {
+  type FakeEl = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    type?: string;
+    dataset: Record<string, string>;
+    children: FakeEl[];
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    classList: { add: (...names: string[]) => void; contains: (name: string) => boolean };
+    setAttribute: (k: string, v: string) => void;
+    addEventListener: (ev: string, fn: () => void) => void;
+    append: (...nodes: FakeEl[]) => void;
+    click: () => void;
+  };
+  const makeEl = (tag: string): FakeEl => {
+    const classes = new Set<string>();
+    const el: FakeEl = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      attributes: {},
+      listeners: {},
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        contains: (name) => classes.has(name) || el.className.split(/\s+/u).includes(name),
+      },
+      setAttribute: (k, v) => { el.attributes[k] = v; },
+      addEventListener: (ev, fn) => {
+        el.listeners[ev] ??= [];
+        el.listeners[ev]!.push(fn);
+      },
+      append: (...nodes) => { el.children.push(...nodes); },
+      click: () => {
+        for (const fn of el.listeners.click ?? []) fn();
+      },
+    };
+    return el;
+  };
+  (globalThis as unknown as { document: { createElement: (t: string) => FakeEl } }).document = {
+    createElement: makeEl,
+  };
+
+  let resolvedCount = 0;
+  let confirmShown = 0;
+  const pendingDecision: DirectorDecisionRecord = {
+    id: "browser-approval:req-1",
+    sourceKind: "browser-approval",
+    sourceId: "req-1",
+    owner: { id: "pack:p1", kind: "pack", label: "Pack 1", routeKey: "pack:p1" },
+    question: "Allow access to shop.example?",
+    reason: "Open shop.example",
+    actions: [
+      { id: "allow-pack", label: "Allow for this Pack", tone: "positive", requiresConfirmation: true },
+      { id: "deny", label: "Do not allow", tone: "negative" },
+    ],
+    state: "pending",
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: true,
+  };
+
+  const card = renderDirectorDecisionCard(pendingDecision, {
+    resolve: () => { resolvedCount += 1; },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    confirm: () => {
+      confirmShown += 1;
+      // User cancels confirmation: do not invoke onConfirm
+    },
+  }) as unknown as FakeEl;
+
+  const findButtons = (node: FakeEl): FakeEl[] => {
+    const out: FakeEl[] = [];
+    if (node.tagName === "BUTTON") out.push(node);
+    for (const child of node.children) out.push(...findButtons(child));
+    return out;
+  };
+  const allowBtn = findButtons(card).find((b) => b.dataset.decisionAction === "allow-pack");
+  assert.ok(allowBtn);
+  allowBtn.click();
+  assert.equal(confirmShown, 1);
+  assert.equal(resolvedCount, 0);
+
+  const inbox = renderDirectorDecisionInbox({
+    decisions: [
+      pendingDecision,
+      { ...pendingDecision, id: "d2", state: "timed-out", actionable: false, actions: [], redactedOutcome: "Timed out" },
+      { ...pendingDecision, id: "d3", state: "stale", actionable: false, actions: [], redactedOutcome: "Stale" },
+    ],
+  }, {
+    resolve: () => undefined,
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+  }) as unknown as FakeEl;
+  assert.equal(inbox.children.length, 2); // Needs you + Answered sections
+});

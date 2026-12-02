@@ -30,7 +30,7 @@ Pack starts with an author-selected or newly created writable draft and
 fresh disclosure. Show decisions in both their origin and the inbox.
 The origin alone resolves its decision and owns any permission effect.
 
-See the [Chief Director contract](../../specs/chat-and-agent-ui.md#chief-director-across-projects-and-packs-proposed)
+See the [Chief Director contract](../../specs/chat-and-agent-ui.md#chief-director-across-projects-and-packs-accepted)
 and [scoped permissions](../../specs/scoped-permissions.md#chief-director-decision-access-proposed).
 
 ## Consequences
@@ -47,3 +47,4 @@ cancellation state.
 - [ADR 0018: Pack authoring](./0018-pack-authoring-in-shared-workspace.md)
 - [ADR 0034: Proposed unified Tool permissions](./0034-persistent-all-sites-pack-browser-access.md)
 - [ADR 0035: Native child tasks](./0035-native-sdk-child-agent-tasks.md)
+- [ADR 0040: Chief Director coordination](./0040-chief-director-admission.md) adds scoped coordination and monitor turns while keeping execution with the owner.

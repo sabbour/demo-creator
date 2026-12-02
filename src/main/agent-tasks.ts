@@ -36,6 +36,13 @@ export interface AgentTaskSession {
     tasks: {
       list(): Promise<{ tasks: TaskInfo[] }>;
       getProgress(params: { id: string }): Promise<unknown>;
+      cancel?(params: { id: string }): Promise<{ cancelled: boolean }>;
+      startAgent?(params: {
+        agentType: string;
+        prompt: string;
+        name: string;
+        description?: string;
+      }): Promise<{ agentId: string }>;
       sendMessage(params: { id: string; message: string }): Promise<{
         sent: boolean;
         error?: string;
@@ -232,6 +239,32 @@ export class AgentTasksAdapter {
     }
     const session = this.requirePackSession(owner, binding.parentSessionId);
     return session.rpc.tasks.sendMessage({ id: binding.agentTaskId, message });
+  }
+
+  runtimeControl(
+    ownerId: string,
+    ticketId: string,
+  ): {
+    ownerId: string;
+    ticketId: string;
+    stopRuntime(runtimeRequestId: string): Promise<"stopped" | "failed" | "not-found">;
+  } | null {
+    const project = this.provider.projectAgentTaskSession(ownerId);
+    const pack = this.provider.packAgentTaskSession?.(ownerId);
+    const session = project ?? pack;
+    if (!session || typeof session.rpc.tasks.cancel !== "function") return null;
+    return {
+      ownerId,
+      ticketId,
+      stopRuntime: async (runtimeRequestId) => {
+        const tasks = await session.rpc.tasks.list();
+        if (!tasks.tasks.some((task) => task.type === "agent" && task.id === runtimeRequestId)) {
+          return "not-found";
+        }
+        const result = await session.rpc.tasks.cancel!({ id: runtimeRequestId });
+        return result.cancelled ? "stopped" : "failed";
+      },
+    };
   }
 
   observe(event: AgentTaskEventNotification): void {

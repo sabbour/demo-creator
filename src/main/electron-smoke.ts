@@ -3762,16 +3762,24 @@ export async function runElectronThemeSmoke(window: BrowserWindow): Promise<void
     return;
   }
   await waitFor(window, 'document.querySelector("#chat-panel")', "the chat panel");
-  if (process.env.DEMO_CREATOR_SMOKE_HOME_INBOX === "true") {
-    await verifyHomeInbox(window);
+  if (process.env.DEMO_CREATOR_SMOKE_DIRECTOR_SHELL === "true") {
+    await verifyDirectorShell(window);
   }
   await verifyThemeCycle(window);
 }
 
-async function verifyHomeInbox(window: BrowserWindow): Promise<void> {
-  const row = (owner: string): string =>
-    `button.home-inbox-row[aria-label="${owner}: Review the proposed story change"]`;
-  await waitFor(window, 'document.querySelectorAll(".home-inbox-row").length === 2', "Home work rows");
+async function verifyDirectorShell(window: BrowserWindow): Promise<void> {
+  const ownerRow = (owner: string): string =>
+    `button.director-session-row[aria-label="Open ${owner}"]`;
+  await waitFor(window, 'document.querySelector(".director-page h1")?.textContent === "Chief Director"',
+    "Chief Director landing page");
+  assert.deepEqual(await evaluate<string[]>(window, `
+    return [...document.querySelectorAll(".sidebar-director-link .nav-label")].map(item => item.textContent);
+  `), ["Chief Director", "Decision inbox", "Task board", "Active work", "Hierarchy"]);
+  assert.equal(await evaluate(window, 'return document.querySelector(\'button[aria-label="Home"]\')'), null);
+  await waitFor(window, 'document.querySelector("#toggle-packs-section")', "Packs section");
+  await waitFor(window, 'document.querySelectorAll(".director-session-row[aria-label^=\'Open Recent\']").length === 2',
+    "Director workspaces");
   for (const width of [1280, 640]) {
     window.setContentSize(width, 900);
     await delay(100);
@@ -3780,7 +3788,7 @@ async function verifyHomeInbox(window: BrowserWindow): Promise<void> {
       height: number;
       canvasHeight: number;
       chatVisible: boolean;
-      buttons: Array<{ owner: string; label: string; icon: boolean; width: number; listWidth: number; display: string; border: string }>;
+      buttons: Array<{ owner: string; state: string; icon: boolean; width: number; listWidth: number }>;
     }>(window, `
       const body = document.querySelector(".workspace-body");
       return {
@@ -3788,51 +3796,48 @@ async function verifyHomeInbox(window: BrowserWindow): Promise<void> {
         height: body.getBoundingClientRect().height,
         canvasHeight: document.querySelector("#canvas-host").getBoundingClientRect().height,
         chatVisible: document.querySelector("#chat-panel").getBoundingClientRect().height > 0,
-        buttons: [...document.querySelectorAll("button.home-inbox-row")].map(button => ({
-          owner: button.querySelector(".home-inbox-row-owner")?.textContent,
-          label: button.querySelector(".home-inbox-row-label")?.textContent,
-          icon: Boolean(button.querySelector(".home-inbox-row-icon svg")),
+        buttons: [...document.querySelectorAll("button.director-session-row[aria-label^='Open Recent']")].map(button => ({
+          owner: button.querySelector(".director-session-name")?.textContent,
+          state: button.querySelector(".director-session-state")?.textContent,
+          icon: Boolean(button.querySelector(".nav-icon svg")),
           width: button.getBoundingClientRect().width,
-          listWidth: button.closest(".home-inbox-list").clientWidth,
-          display: getComputedStyle(button).display,
-          border: getComputedStyle(button).borderBottomWidth
+          listWidth: button.closest(".director-session-list").clientWidth
         }))
       };
     `);
-    assert.equal(layout.rows.length, 1, `Home must use one grid row at ${width}px.`);
-    assert.ok(Math.abs(layout.canvasHeight - layout.height) < 2, "Home must fill the workspace.");
+    assert.equal(layout.rows.length, 1, `Chief Director must use one grid row at ${width}px.`);
+    assert.ok(Math.abs(layout.canvasHeight - layout.height) < 2, "Chief Director must fill the workspace.");
     assert.equal(layout.chatVisible, false);
     assert.deepEqual(layout.buttons.map(button => button.owner).sort(), ["Recent A", "Recent B"]);
     assert.ok(layout.buttons.every(button =>
-      button.label === "Review the proposed story change" && button.icon &&
-      button.display === "grid" && Math.abs(button.width - button.listWidth) < 2),
-    "Each Home row must contain its text and icon in a full-width button.");
-    assert.ok(parseFloat(layout.buttons[0]!.border) > 0, "Work rows must have a separator.");
-    assert.equal(parseFloat(layout.buttons[1]!.border), 0, "The last work row must not have a separator.");
-    await captureSmokeScreenshot(window, `home-inbox-${width}.png`);
+      button.state && button.icon && Math.abs(button.width - button.listWidth) < 2),
+    "Each Chief Director workspace row must contain its text and icon in a full-width button.");
+    await captureSmokeScreenshot(window, `chief-director-${width}.png`);
   }
   window.focus();
   window.webContents.focus();
-  await waitForNative(() => window.isFocused(), "focused window for Home keyboard navigation");
+  await waitForNative(() => window.isFocused(), "focused window for Chief Director keyboard navigation");
   await delay(50);
   assert.equal(await evaluate(window, `
-    const button = document.querySelector(${JSON.stringify(row("Recent B"))});
+    const button = document.querySelector(${JSON.stringify(ownerRow("Recent B"))});
     button.focus();
     return document.activeElement === button && !button.disabled;
-  `), true, "Home work rows must accept keyboard focus.");
+  `), true, "Chief Director workspace rows must accept keyboard focus.");
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "SPACE" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "SPACE" });
   await waitFor(window, 'document.querySelector("#project-name")?.value === "Recent B"', "Recent B from the keyboard");
   await clickSelector(window, "#collapse-canvas");
-  await clickSelector(window, 'button[aria-label="Home"]');
-  await waitFor(window, 'document.querySelector(".workspace-body.home-inbox") && !document.querySelector("#canvas-host").hidden',
-    "Home with a collapsed project Canvas");
-  await clickSelectorByPointer(window, `${row("Recent A")} .home-inbox-row-label`);
-  await waitFor(window, 'document.querySelector("#project-name")?.value === "Recent A"', "Recent A from Home");
-  await clickSelector(window, 'button[aria-label="Home"]');
-  await waitFor(window, 'document.querySelector(".home-inbox-page")', "Home after project navigation");
+  await clickSelector(window, 'button[aria-label="Chief Director"]');
+  await waitFor(window, 'document.querySelector(".director-page") && !document.querySelector("#canvas-host").hidden',
+    "Chief Director with a collapsed project Canvas");
+  await clickSelectorByPointer(window, `${ownerRow("Recent A")} .director-session-name`);
+  await waitFor(window, 'document.querySelector("#project-name")?.value === "Recent A"',
+    "Recent A from Chief Director");
+  await clickSelector(window, 'button[aria-label="Chief Director"]');
+  await waitFor(window, 'document.querySelector(".director-page h1")?.textContent === "Chief Director"',
+    "Chief Director after project navigation");
   window.setContentSize(1280, 900);
-  console.log("[electron-smoke] Home layout and work-row checks passed");
+  console.log("[electron-smoke] Chief Director layout and workspace-row checks passed");
 }
 
 export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<void> {

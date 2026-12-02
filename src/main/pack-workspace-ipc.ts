@@ -3,6 +3,12 @@ import { packIdSchema } from "../shared/packs.js";
 import type { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "./reference-browser.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
+import {
+  packWorkspaceImportChannel,
+  type PackImportResult,
+} from "../shared/pack-workspace-ipc.js";
+import type { PackLibraryStore } from "./pack-library-store.js";
+import { inspectPackImportZip } from "./pack-import.js";
 
 export function parsePackWorkspaceOwner(value: unknown): PackWorkspaceOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -27,6 +33,9 @@ export function registerPackWorkspaceIpc(options: {
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
   workspaces: PackCreatorWorkspaceService;
   browser: ReferenceBrowserController;
+  library?: PackLibraryStore;
+  pickPackImport?: (window: BrowserWindow) => Promise<string | null>;
+  onImported?(): void;
 }): () => void {
   const requireOwner = async (window: ReferenceBrowserWindow, value: unknown) => {
     const owner = parsePackWorkspaceOwner(value);
@@ -64,7 +73,42 @@ export function registerPackWorkspaceIpc(options: {
     options.ipcMain.handle(channel, (event, ...args) =>
       handler(options.requireTrustedWindow(event) as ReferenceBrowserWindow, ...args));
   }
+  options.ipcMain.handle(packWorkspaceImportChannel, async (event): Promise<PackImportResult> => {
+    const window = options.requireTrustedWindow(event);
+    if (!options.library || !options.pickPackImport) throw new Error("Pack import is unavailable.");
+    const selected = await options.pickPackImport(window);
+    if (!selected) return { kind: "cancelled" };
+    try {
+      const inspected = await inspectPackImportZip(selected);
+      const result = await options.library.importPortable(inspected.portableRecord, inspected.draft);
+      options.onImported?.();
+      return {
+        kind: result.kind,
+        record: result.record,
+        binding: {
+          ownerId: result.record.packId,
+          packId: result.record.packId,
+          version: result.record.version,
+          contentHash: result.record.contentHash,
+        },
+        warnings: [],
+      };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "The Pack could not be imported.";
+      if (/different Pack version/i.test(reason)) {
+        return { kind: "conflict", reason };
+      }
+      if (/dependency|icon Pack.*missing|not.*installed|exact/i.test(reason)) {
+        return { kind: "dependency", reason };
+      }
+      if (/zip|archive|path|file|record|manifest|hash|changed|validation|inventory|schema|unsupported/i.test(reason)) {
+        return { kind: "invalid", reason };
+      }
+      return { kind: "retryable", reason };
+    }
+  });
   return () => {
+    options.ipcMain.removeHandler(packWorkspaceImportChannel);
     for (const channel of Object.keys(handlers)) options.ipcMain.removeHandler(channel);
   };
 }
