@@ -4127,7 +4127,8 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
   font-size: var(--fontSizeCaption);
   line-height: var(--lineHeightCaption);
-  overflow: hidden;
+  overflow: visible;
+  overflow-x: clip;
 }
 
 .reference-browser-status-bar.is-agent-driving {

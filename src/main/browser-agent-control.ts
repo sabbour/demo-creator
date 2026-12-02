@@ -377,6 +377,10 @@ function serializableIconDiscoveryOptions(
 }
 
 const actionTimeoutMs = 10_000;
+// A click or a redirect that loads a new document during a page read destroys the
+// read's execution context. Icon acquisition then opens the category again, at most
+// this many times for each target.
+const iconTargetNavigationRestartLimit = 2;
 // A hidden WebView2 stops painting, so a capture never completes. A 30-second capture
 // wait ended a live Pack run; a short limit returns a tool error the agent can recover from.
 const viewportCaptureTimeoutMs = 8_000;
@@ -2943,574 +2947,590 @@ export class BrowserAgentControl {
       const target = stored.targets[targetIndex];
       const [categoryItem] = pageItems;
       if (!target) throw new Error("The icon discovery path is no longer available.");
-      if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
-      if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-      this.assertCurrentShare(activeGeneration, activeBrowserId);
-      let current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-      if (!isAllowedInventoryPage(current.address)) {
-        throw new Error("The shared page left the permitted origin.");
-      }
-      const atStartAddress = current.address === stored.startAddress || (() => {
-        try {
-          const currentParsed = new URL(current.address);
-          const startParsed = new URL(stored.startAddress);
-          return currentParsed.pathname === startParsed.pathname &&
-            currentParsed.search === startParsed.search &&
-            isSameApprovedSite(stored.startAddress, current.address);
-        } catch {
-          return false;
-        }
-      })();
-      if (!atStartAddress &&
-          (!categoryItem?.categorySelector || target.pageNumber > 1)) {
-        await navigateReplayPage(stored.startAddress);
-        current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-      }
-
-      if (categoryItem?.categorySelector) {
-        let category = current.page.locator(categoryItem.categorySelector)
-          .nth(categoryItem.categoryIndex);
-        if (await category.count() !== 1) {
-          await navigateReplayPage(target.internalPageAddress);
-          current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-          category = current.page.locator(categoryItem.categorySelector).nth(categoryItem.categoryIndex);
-          if (await category.count() !== 1 && current.address !== stored.startAddress) {
-            await navigateReplayPage(stored.startAddress);
-            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-            category = current.page.locator(categoryItem.categorySelector)
-              .nth(categoryItem.categoryIndex);
-          }
-        }
-        if (await category.count() !== 1) {
-          throw new Error("The icon category is no longer available.");
-        }
-        const active = await category.evaluate((element) =>
-          element.getAttribute("aria-selected") === "true" ||
-          element.getAttribute("aria-current") === "true" ||
-          element.getAttribute("aria-current") === "page" ||
-          element.getAttribute("aria-pressed") === "true" ||
-          (element instanceof HTMLAnchorElement &&
-            Boolean(element.getAttribute("href")) &&
-            element.getAttribute("href") !== "#" &&
-            element.href === location.href) ||
-          (element instanceof HTMLOptionElement && element.selected) ||
-          (element instanceof HTMLInputElement &&
-            ["checkbox", "radio"].includes(element.type) && element.checked));
-        const observed = await this.iconGridSnapshot(
-          current.page, iconSelector, categoryItem.categorySelector,
-        );
-        const identityMatches = Boolean(observed.controlIdentity &&
-          (observed.controlIdentity === target.pageControlIdentity ||
-            observed.controlIdentity === target.categoryIdentity));
-        if (!active && !identityMatches) {
-          await this.waitForSettledIconGrid({
-            ...settleInput,
-            page: current.page,
-            iconSelector,
-            controlSelector: categoryItem.categorySelector,
-            previousFingerprint: observed.fingerprint,
-            click: () => this.clickWithCursor(category, actionTimeoutMs),
-          });
-        }
-      }
-
-      for (let pageNumber = 2; pageNumber <= target.pageNumber; pageNumber++) {
-        const stepTarget = stored.targets.find((candidate) =>
-          candidate.categoryIndex === target.categoryIndex &&
-          candidate.pageNumber === pageNumber);
-        if (!stepTarget) throw new Error("The icon page path is no longer available.");
-        let next = current.page.locator(stored.nextPageSelector).first();
-        if (await next.count() !== 1) {
-          await navigateReplayPage(stepTarget.internalPageAddress);
-          current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-          continue;
-        }
-        const beforeNext = await this.iconGridSnapshot(
-          current.page, iconSelector, stored.nextPageSelector,
-        );
-        await this.waitForSettledIconGrid({
-          ...settleInput,
-          page: current.page,
-          iconSelector,
-          controlSelector: stored.nextPageSelector,
-          previousFingerprint: beforeNext.fingerprint,
-          click: () => this.clickWithCursor(next, actionTimeoutMs),
-        });
-        current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
-      }
-
-      const extractionPage = this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page;
-      await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
-        const targets = new Set<Element>();
-        const roots = [
-          gridSelector ? document.querySelector(gridSelector) : null,
-          document.querySelector('#main, main, [role="main"]'),
-          iconSelector ? document.querySelector(iconSelector) : null,
-        ];
-        for (const root of roots) {
-          let current = root;
-          while (current && current !== document.documentElement) {
-            if (current.scrollHeight > current.clientHeight) targets.add(current);
-            current = current.parentElement;
-          }
-        }
-        for (const target of targets) target.scrollTop = 0;
-        window.scrollTo(0, 0);
-      }, { gridSelector: stored.gridSelector, iconSelector });
-      await this.waitForSettledIconGrid({
-        ...settleInput,
-        page: extractionPage,
-        iconSelector,
-        controlSelector: categoryItem?.categorySelector ?? stored.categorySelector,
-      });
-
       const unresolved = new Map(pageItems.map((item) => [item.stableId, item]));
       const targetResults = new Map<string, PackBrowserIconInventoryAssetV2>();
-      const failures = new Map<string, string>();
-      const maxScrollSteps = Math.max(
-        (target.postScrollFingerprints?.length ?? 0) * 8 + 40,
-        40,
-      );
-      for (let pass = 0; pass <= maxScrollSteps && unresolved.size; pass++) {
-        if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
-        if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-        this.assertCurrentShare(activeGeneration, activeBrowserId);
-        const batch = [...unresolved.values()];
-        const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
-          type Inspected = {
-            element: Element;
-            kind: "image" | "svg" | null;
-            name: string;
-            sourceId: string;
-            image: HTMLImageElement | null;
-          };
-          const directMatchesByEntry = entries.map((entry) =>
-            document.querySelectorAll(entry.selector));
-          const elementsToInspect = new Set<Element>();
-          for (const matches of directMatchesByEntry) {
-            if (matches.length === 1) elementsToInspect.add(matches[0]!);
+      for (let navigationRestarts = 0; ; navigationRestarts++) {
+        try {
+          if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+          if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
+          this.assertCurrentShare(activeGeneration, activeBrowserId);
+          let current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+          if (!isAllowedInventoryPage(current.address)) {
+            throw new Error("The shared page left the permitted origin.");
           }
-          const inspected = new Map<Element, Inspected>();
-          const fallbackKeys = new Set<string>();
-          const directMatchElements = new Set<Element>();
-          for (let pass = 0; pass < 2; pass++) {
-            if (pass === 1 && fallbackKeys.size === 0) break;
-            const passElements = pass === 0
-              ? elementsToInspect
-              : Array.from(document.querySelectorAll(iconSelector));
-            for (const element of passElements) {
-              if (inspected.has(element)) continue;
-              const candidateTile = element.closest(
-                'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
-              );
-              const tile = candidateTile &&
-                candidateTile.querySelectorAll("img, svg").length === 1
-                ? candidateTile
-                : null;
-              const tileText = tile
-                ? (tile.querySelector("figcaption")?.textContent ?? tile.textContent ?? "")
-                  .replace(/\s+/gu, " ")
-                  .trim()
-                : "";
-              const image = element instanceof HTMLImageElement ? element : null;
-              inspected.set(element, {
-                element,
-                kind: element.namespaceURI === "http://www.w3.org/2000/svg" &&
-                  element.tagName.toLowerCase() === "svg"
-                  ? "svg"
-                  : image
-                    ? "image"
-                    : null,
-                name: (
-                  element.getAttribute("data-icon-name")?.trim() ||
-                  image?.alt?.trim() ||
-                  element.getAttribute("aria-label")?.trim() ||
-                  element.getAttribute("title")?.trim() ||
-                  tile?.getAttribute("data-icon-name")?.trim() ||
-                  tile?.getAttribute("aria-label")?.trim() ||
-                  tile?.getAttribute("title")?.trim() ||
-                  tileText
-                ).slice(0, 120),
-                sourceId: (
-                  element.getAttribute("data-icon-id")?.trim() ||
-                  element.getAttribute("data-id")?.trim() ||
-                  element.id?.trim() ||
-                  tile?.getAttribute("data-icon-id")?.trim() ||
-                  tile?.getAttribute("data-id")?.trim() ||
-                  Array.from(tile?.attributes ?? []).find((attribute) =>
-                    attribute.name.startsWith("data-") && attribute.name.endsWith("id")
-                  )?.value?.trim() ||
-                  tile?.getAttribute("href")?.trim() ||
-                  tile?.id?.trim() ||
-                  (image ? (image.currentSrc || image.src) : "")
-                ).slice(0, 256),
-                image,
+          const atStartAddress = current.address === stored.startAddress || (() => {
+            try {
+              const currentParsed = new URL(current.address);
+              const startParsed = new URL(stored.startAddress);
+              return currentParsed.pathname === startParsed.pathname &&
+                currentParsed.search === startParsed.search &&
+                isSameApprovedSite(stored.startAddress, current.address);
+            } catch {
+              return false;
+            }
+          })();
+          if (!atStartAddress &&
+              (!categoryItem?.categorySelector || target.pageNumber > 1)) {
+            await navigateReplayPage(stored.startAddress);
+            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+          }
+
+          if (categoryItem?.categorySelector) {
+            let category = current.page.locator(categoryItem.categorySelector)
+              .nth(categoryItem.categoryIndex);
+            if (await category.count() !== 1) {
+              await navigateReplayPage(target.internalPageAddress);
+              current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+              category = current.page.locator(categoryItem.categorySelector).nth(categoryItem.categoryIndex);
+              if (await category.count() !== 1 && current.address !== stored.startAddress) {
+                await navigateReplayPage(stored.startAddress);
+                current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+                category = current.page.locator(categoryItem.categorySelector)
+                  .nth(categoryItem.categoryIndex);
+              }
+            }
+            if (await category.count() !== 1) {
+              throw new Error("The icon category is no longer available.");
+            }
+            const active = await category.evaluate((element) =>
+              element.getAttribute("aria-selected") === "true" ||
+              element.getAttribute("aria-current") === "true" ||
+              element.getAttribute("aria-current") === "page" ||
+              element.getAttribute("aria-pressed") === "true" ||
+              (element instanceof HTMLAnchorElement &&
+                Boolean(element.getAttribute("href")) &&
+                element.getAttribute("href") !== "#" &&
+                element.href === location.href) ||
+              (element instanceof HTMLOptionElement && element.selected) ||
+              (element instanceof HTMLInputElement &&
+                ["checkbox", "radio"].includes(element.type) && element.checked));
+            const observed = await this.iconGridSnapshot(
+              current.page, iconSelector, categoryItem.categorySelector,
+            );
+            const identityMatches = Boolean(observed.controlIdentity &&
+              (observed.controlIdentity === target.pageControlIdentity ||
+                observed.controlIdentity === target.categoryIdentity));
+            if (!active && !identityMatches) {
+              await this.waitForSettledIconGrid({
+                ...settleInput,
+                page: current.page,
+                iconSelector,
+                controlSelector: categoryItem.categorySelector,
+                previousFingerprint: observed.fingerprint,
+                click: () => this.clickWithCursor(category, actionTimeoutMs),
               });
             }
-            if (pass === 0) {
+          }
+
+          for (let pageNumber = 2; pageNumber <= target.pageNumber; pageNumber++) {
+            const stepTarget = stored.targets.find((candidate) =>
+              candidate.categoryIndex === target.categoryIndex &&
+              candidate.pageNumber === pageNumber);
+            if (!stepTarget) throw new Error("The icon page path is no longer available.");
+            let next = current.page.locator(stored.nextPageSelector).first();
+            if (await next.count() !== 1) {
+              await navigateReplayPage(stepTarget.internalPageAddress);
+              current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+              continue;
+            }
+            const beforeNext = await this.iconGridSnapshot(
+              current.page, iconSelector, stored.nextPageSelector,
+            );
+            await this.waitForSettledIconGrid({
+              ...settleInput,
+              page: current.page,
+              iconSelector,
+              controlSelector: stored.nextPageSelector,
+              previousFingerprint: beforeNext.fingerprint,
+              click: () => this.clickWithCursor(next, actionTimeoutMs),
+            });
+            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+          }
+
+          const extractionPage = this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page;
+          await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
+            const targets = new Set<Element>();
+            const roots = [
+              gridSelector ? document.querySelector(gridSelector) : null,
+              document.querySelector('#main, main, [role="main"]'),
+              iconSelector ? document.querySelector(iconSelector) : null,
+            ];
+            for (const root of roots) {
+              let current = root;
+              while (current && current !== document.documentElement) {
+                if (current.scrollHeight > current.clientHeight) targets.add(current);
+                current = current.parentElement;
+              }
+            }
+            for (const target of targets) target.scrollTop = 0;
+            window.scrollTo(0, 0);
+          }, { gridSelector: stored.gridSelector, iconSelector });
+          await this.waitForSettledIconGrid({
+            ...settleInput,
+            page: extractionPage,
+            iconSelector,
+            controlSelector: categoryItem?.categorySelector ?? stored.categorySelector,
+          });
+
+          const failures = new Map<string, string>();
+          const maxScrollSteps = Math.max(
+            (target.postScrollFingerprints?.length ?? 0) * 8 + 40,
+            40,
+          );
+          for (let pass = 0; pass <= maxScrollSteps && unresolved.size; pass++) {
+            if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+            if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
+            this.assertCurrentShare(activeGeneration, activeBrowserId);
+            const batch = [...unresolved.values()];
+            const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
+              type Inspected = {
+                element: Element;
+                kind: "image" | "svg" | null;
+                name: string;
+                sourceId: string;
+                image: HTMLImageElement | null;
+              };
+              const directMatchesByEntry = entries.map((entry) =>
+                document.querySelectorAll(entry.selector));
+              const elementsToInspect = new Set<Element>();
+              for (const matches of directMatchesByEntry) {
+                if (matches.length === 1) elementsToInspect.add(matches[0]!);
+              }
+              const inspected = new Map<Element, Inspected>();
+              const fallbackKeys = new Set<string>();
+              const directMatchElements = new Set<Element>();
+              for (let pass = 0; pass < 2; pass++) {
+                if (pass === 1 && fallbackKeys.size === 0) break;
+                const passElements = pass === 0
+                  ? elementsToInspect
+                  : Array.from(document.querySelectorAll(iconSelector));
+                for (const element of passElements) {
+                  if (inspected.has(element)) continue;
+                  const candidateTile = element.closest(
+                    'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
+                  );
+                  const tile = candidateTile &&
+                    candidateTile.querySelectorAll("img, svg").length === 1
+                    ? candidateTile
+                    : null;
+                  const tileText = tile
+                    ? (tile.querySelector("figcaption")?.textContent ?? tile.textContent ?? "")
+                      .replace(/\s+/gu, " ")
+                      .trim()
+                    : "";
+                  const image = element instanceof HTMLImageElement ? element : null;
+                  inspected.set(element, {
+                    element,
+                    kind: element.namespaceURI === "http://www.w3.org/2000/svg" &&
+                      element.tagName.toLowerCase() === "svg"
+                      ? "svg"
+                      : image
+                        ? "image"
+                        : null,
+                    name: (
+                      element.getAttribute("data-icon-name")?.trim() ||
+                      image?.alt?.trim() ||
+                      element.getAttribute("aria-label")?.trim() ||
+                      element.getAttribute("title")?.trim() ||
+                      tile?.getAttribute("data-icon-name")?.trim() ||
+                      tile?.getAttribute("aria-label")?.trim() ||
+                      tile?.getAttribute("title")?.trim() ||
+                      tileText
+                    ).slice(0, 120),
+                    sourceId: (
+                      element.getAttribute("data-icon-id")?.trim() ||
+                      element.getAttribute("data-id")?.trim() ||
+                      element.id?.trim() ||
+                      tile?.getAttribute("data-icon-id")?.trim() ||
+                      tile?.getAttribute("data-id")?.trim() ||
+                      Array.from(tile?.attributes ?? []).find((attribute) =>
+                        attribute.name.startsWith("data-") && attribute.name.endsWith("id")
+                      )?.value?.trim() ||
+                      tile?.getAttribute("href")?.trim() ||
+                      tile?.id?.trim() ||
+                      (image ? (image.currentSrc || image.src) : "")
+                    ).slice(0, 256),
+                    image,
+                  });
+                }
+                if (pass === 0) {
+                  for (let index = 0; index < entries.length; index++) {
+                    const entry = entries[index]!;
+                    const matches = directMatchesByEntry[index]!;
+                    const direct = matches.length === 1
+                      ? inspected.get(matches[0]!)!
+                      : null;
+                    if ((!direct || direct.kind !== entry.kind ||
+                        direct.sourceId !== entry.sourceId ||
+                        direct.name !== entry.sourceName) &&
+                        (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
+                      fallbackKeys.add(`${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`);
+                    } else if (direct) {
+                      directMatchElements.add(direct.element);
+                    }
+                  }
+                }
+              }
+              const candidatesByKey = new Map<string, Inspected[]>();
+              if (fallbackKeys.size) {
+                for (const element of Array.from(document.querySelectorAll(iconSelector))) {
+                  const candidate = inspected.get(element);
+                  if (!candidate) continue;
+                  const key = `${candidate.kind}\0${candidate.sourceId}\0${candidate.name}`;
+                  if (!fallbackKeys.has(key)) continue;
+                  const candidates = candidatesByKey.get(key) ?? [];
+                  candidates.push(candidate);
+                  candidatesByKey.set(key, candidates);
+                }
+              }
+              const payloadsByElement = new Map<Element, {
+                kind: "svg";
+                content: string;
+                identityContent: string;
+                sourceUrl: null;
+              } | {
+                kind: "image";
+                content: null;
+                sourceUrl: string;
+              }>();
+              const hashFallbacks = new Set(entries.flatMap((entry, index) =>
+                directMatchesByEntry[index]!.length !== 1 && entry.kind === "svg" && entry.contentHash
+                  ? [entry.contentHash]
+                  : []));
+              for (const candidate of inspected.values()) {
+                const key = `${candidate.kind}\0${candidate.sourceId}\0${candidate.name}`;
+                if (!fallbackKeys.has(key) &&
+                    !directMatchElements.has(candidate.element) &&
+                    !(hashFallbacks.size && candidate.kind === "svg")) continue;
+                if (candidate.kind === "svg") {
+                  const clone = candidate.element.cloneNode(true) as SVGElement;
+                  for (const attribute of Array.from(clone.attributes)) {
+                    if (attribute.name === "class" || attribute.name === "style" ||
+                        attribute.name === "focusable" || attribute.name.startsWith("aria-") ||
+                        attribute.name.startsWith("data-focus")) {
+                      clone.removeAttribute(attribute.name);
+                    }
+                  }
+                  const identityContent = clone.outerHTML;
+                  const digest = hashFallbacks.size && !fallbackKeys.has(key) &&
+                    !directMatchElements.has(candidate.element)
+                    ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identityContent))
+                    : null;
+                  const hash = digest
+                    ? Array.from(new Uint8Array(digest), (byte) =>
+                      byte.toString(16).padStart(2, "0")).join("")
+                    : null;
+                  if (!digest || hashFallbacks.has(hash!)) {
+                    payloadsByElement.set(candidate.element, {
+                      kind: "svg",
+                      content: candidate.element.outerHTML,
+                      identityContent,
+                      sourceUrl: null,
+                    });
+                  }
+                } else if (candidate.kind === "image") {
+                  payloadsByElement.set(candidate.element, {
+                    kind: "image",
+                    content: null,
+                    sourceUrl: candidate.image!.currentSrc || candidate.image!.src,
+                  });
+                }
+              }
+              const results = [];
               for (let index = 0; index < entries.length; index++) {
                 const entry = entries[index]!;
-                const matches = directMatchesByEntry[index]!;
-                const direct = matches.length === 1
-                  ? inspected.get(matches[0]!)!
+                const directMatches = directMatchesByEntry[index]!;
+                const direct = directMatches.length === 1
+                  ? inspected.get(directMatches[0]!)
                   : null;
-                if ((!direct || direct.kind !== entry.kind ||
-                    direct.sourceId !== entry.sourceId ||
-                    direct.name !== entry.sourceName) &&
-                    (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
-                  fallbackKeys.add(`${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`);
-                } else if (direct) {
-                  directMatchElements.add(direct.element);
-                }
-              }
-            }
-          }
-          const candidatesByKey = new Map<string, Inspected[]>();
-          if (fallbackKeys.size) {
-            for (const element of Array.from(document.querySelectorAll(iconSelector))) {
-              const candidate = inspected.get(element);
-              if (!candidate) continue;
-              const key = `${candidate.kind}\0${candidate.sourceId}\0${candidate.name}`;
-              if (!fallbackKeys.has(key)) continue;
-              const candidates = candidatesByKey.get(key) ?? [];
-              candidates.push(candidate);
-              candidatesByKey.set(key, candidates);
-            }
-          }
-          const payloadsByElement = new Map<Element, {
-            kind: "svg";
-            content: string;
-            identityContent: string;
-            sourceUrl: null;
-          } | {
-            kind: "image";
-            content: null;
-            sourceUrl: string;
-          }>();
-          const hashFallbacks = new Set(entries.flatMap((entry, index) =>
-            directMatchesByEntry[index]!.length !== 1 && entry.kind === "svg" && entry.contentHash
-              ? [entry.contentHash]
-              : []));
-          for (const candidate of inspected.values()) {
-            const key = `${candidate.kind}\0${candidate.sourceId}\0${candidate.name}`;
-            if (!fallbackKeys.has(key) &&
-                !directMatchElements.has(candidate.element) &&
-                !(hashFallbacks.size && candidate.kind === "svg")) continue;
-            if (candidate.kind === "svg") {
-              const clone = candidate.element.cloneNode(true) as SVGElement;
-              for (const attribute of Array.from(clone.attributes)) {
-                if (attribute.name === "class" || attribute.name === "style" ||
-                    attribute.name === "focusable" || attribute.name.startsWith("aria-") ||
-                    attribute.name.startsWith("data-focus")) {
-                  clone.removeAttribute(attribute.name);
-                }
-              }
-              const identityContent = clone.outerHTML;
-              const digest = hashFallbacks.size && !fallbackKeys.has(key) &&
-                !directMatchElements.has(candidate.element)
-                ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identityContent))
-                : null;
-              const hash = digest
-                ? Array.from(new Uint8Array(digest), (byte) =>
-                  byte.toString(16).padStart(2, "0")).join("")
-                : null;
-              if (!digest || hashFallbacks.has(hash!)) {
-                payloadsByElement.set(candidate.element, {
-                  kind: "svg",
-                  content: candidate.element.outerHTML,
-                  identityContent,
-                  sourceUrl: null,
-                });
-              }
-            } else if (candidate.kind === "image") {
-              payloadsByElement.set(candidate.element, {
-                kind: "image",
-                content: null,
-                sourceUrl: candidate.image!.currentSrc || candidate.image!.src,
-              });
-            }
-          }
-          const results = [];
-          for (let index = 0; index < entries.length; index++) {
-            const entry = entries[index]!;
-            const directMatches = directMatchesByEntry[index]!;
-            const direct = directMatches.length === 1
-              ? inspected.get(directMatches[0]!)
-              : null;
-            let candidate = direct && direct.kind === entry.kind &&
-              direct.sourceId === entry.sourceId && direct.name === entry.sourceName
-              ? direct
-              : null;
-            if (!candidate && (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
-              const candidates = candidatesByKey.get(
-                `${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`,
-              ) ?? [];
-              if (candidates.length === 1) {
-                candidate = candidates[0]!;
-              } else if (candidates.length > 1) {
-                const expected = payloadsByElement.get(candidates[0]!.element);
-                const expectedPayload = expected?.kind === "svg"
-                  ? expected.identityContent
-                  : expected?.sourceUrl;
-                let identical = expectedPayload !== undefined;
-                for (const possible of candidates) {
-                  const payload = payloadsByElement.get(possible.element);
-                  const value = payload?.kind === "svg"
-                    ? payload.identityContent
-                    : payload?.sourceUrl;
-                  if (value !== expectedPayload) identical = false;
-                }
-                if (!identical) {
-                  if (entry.kind === "svg") {
-                    results.push({
-                      stableId: entry.stableId,
-                      svgCandidates: candidates.flatMap((possible) => {
-                        const payload = payloadsByElement.get(possible.element);
-                        return payload?.kind === "svg"
-                          ? [{ content: payload.content, identityContent: payload.identityContent }]
-                          : [];
-                      }),
-                    } as const);
-                    continue;
+                let candidate = direct && direct.kind === entry.kind &&
+                  direct.sourceId === entry.sourceId && direct.name === entry.sourceName
+                  ? direct
+                  : null;
+                if (!candidate && (Boolean(entry.sourceId) || Boolean(entry.sourceName))) {
+                  const candidates = candidatesByKey.get(
+                    `${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`,
+                  ) ?? [];
+                  if (candidates.length === 1) {
+                    candidate = candidates[0]!;
+                  } else if (candidates.length > 1) {
+                    const expected = payloadsByElement.get(candidates[0]!.element);
+                    const expectedPayload = expected?.kind === "svg"
+                      ? expected.identityContent
+                      : expected?.sourceUrl;
+                    let identical = expectedPayload !== undefined;
+                    for (const possible of candidates) {
+                      const payload = payloadsByElement.get(possible.element);
+                      const value = payload?.kind === "svg"
+                        ? payload.identityContent
+                        : payload?.sourceUrl;
+                      if (value !== expectedPayload) identical = false;
+                    }
+                    if (!identical) {
+                      if (entry.kind === "svg") {
+                        results.push({
+                          stableId: entry.stableId,
+                          svgCandidates: candidates.flatMap((possible) => {
+                            const payload = payloadsByElement.get(possible.element);
+                            return payload?.kind === "svg"
+                              ? [{ content: payload.content, identityContent: payload.identityContent }]
+                              : [];
+                          }),
+                        } as const);
+                        continue;
+                      }
+                      results.push({
+                        stableId: entry.stableId,
+                        error: "selector did not resolve uniquely",
+                      } as const);
+                      continue;
+                    }
+                    candidate = candidates[0]!;
                   }
+                }
+                if (!candidate && directMatches.length !== 1 &&
+                    entry.kind === "svg" && entry.contentHash) {
                   results.push({
                     stableId: entry.stableId,
-                    error: "selector did not resolve uniquely",
+                    svgCandidates: Array.from(payloadsByElement.values()).flatMap((payload) =>
+                      payload.kind === "svg"
+                        ? [{ content: payload.content, identityContent: payload.identityContent }]
+                        : []),
                   } as const);
                   continue;
                 }
-                candidate = candidates[0]!;
+                if (!candidate) {
+                  results.push(directMatches.length !== 1 ? {
+                    stableId: entry.stableId,
+                    error: "selector did not resolve uniquely",
+                  } as const : {
+                    stableId: entry.stableId,
+                    error: direct!.kind !== entry.kind
+                      ? "element type changed"
+                      : "source identity changed",
+                  } as const);
+                  continue;
+                }
+                const payload = payloadsByElement.get(candidate.element)!;
+                results.push(payload.kind === "svg" ? {
+                  stableId: entry.stableId,
+                  kind: "svg" as const,
+                  content: payload.content,
+                  identityContent: payload.identityContent,
+                  sourceUrl: null,
+                } as const : {
+                  stableId: entry.stableId,
+                  kind: "image" as const,
+                  content: null,
+                  sourceUrl: payload.sourceUrl,
+                } as const);
+              }
+              return results;        }, {
+              entries: batch.map((item) => ({
+                stableId: item.stableId,
+                selector: item.selector,
+                contentHash: item.contentHash ?? null,
+                sourceId: item.sourceId,
+                sourceName: item.sourceIdentityName !== undefined
+                  ? item.sourceIdentityName
+                  : item.displayName,
+                kind: item.kind,
+              })),
+              iconSelector,
+            });
+            const byId = new Map(batch.map((item) => [item.stableId, item]));
+            const imageTasks: Array<{
+              item: StoredDiscoveredIcon;
+              sourceUrl: string;
+            }> = [];
+            for (const extractedEntry of extracted) {
+              const item = byId.get(extractedEntry.stableId)!;
+              const entry = "svgCandidates" in extractedEntry
+                ? (() => {
+                    const matches = item.contentHash
+                      ? extractedEntry.svgCandidates.filter((candidate) =>
+                        createHash("sha256").update(candidate.identityContent).digest("hex") ===
+                        item.contentHash)
+                      : [];
+                    const match = matches[0];
+                    if (!match) return null;
+                    return {
+                      stableId: extractedEntry.stableId,
+                      kind: "svg" as const,
+                      content: match.content,
+                      identityContent: match.identityContent,
+                      sourceUrl: null,
+                    };
+                  })()
+                : extractedEntry;
+              if ("error" in extractedEntry) {
+                failures.set(item.stableId, extractedEntry.error);
+                continue;
+              }
+              if (!entry) {
+                failures.set(item.stableId, item.contentHash
+                  ? "SVG content changed"
+                  : "selector did not resolve uniquely");
+                continue;
+              }
+              if (entry.kind !== item.kind) {
+                failures.set(item.stableId, "element type changed");
+                continue;
+              }
+              if (entry.kind === "svg") {
+                if (item.contentHash &&
+                    createHash("sha256").update(entry.identityContent).digest("hex") !== item.contentHash) {
+                  failures.set(item.stableId, "SVG content changed");
+                  continue;
+                }
+                const bytes = new TextEncoder().encode(entry.content);
+                if (!bytes.byteLength || bytes.byteLength > packLimitsIconCollectionV2.fileBytes) {
+                  throw new Error(`The approved icon "${item.name}" exceeds the file byte limit.`);
+                }
+                totalBytes += bytes.byteLength;
+                if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
+                  throw new Error("The acquired icons exceed the collection byte limit.");
+                }
+                targetResults.set(item.stableId, {
+                  stableId: item.stableId,
+                  name: item.name,
+                  selector: item.selector,
+                  pageUrl: item.pageUrl,
+                  categoryPath: item.categoryPath,
+                  ...(item.keywords ? { keywords: item.keywords } : {}),
+                  sourceName: item.sourceName || item.displayName,
+                  sourceUrl: null,
+                  mime: "image/svg+xml",
+                  bytes,
+                });
+                unresolved.delete(item.stableId);
+              } else {
+                const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
+                if (!isAllowedPublicReferenceUrl(sourceUrl) ||
+                    (!(owner?.kind === "pack" && this.isPackAllSitesActive()) &&
+                      !permittedAssetOrigins.has(new URL(sourceUrl).origin))) {
+                  throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
+                }
+                imageTasks.push({ item, sourceUrl });
               }
             }
-            if (!candidate && directMatches.length !== 1 &&
-                entry.kind === "svg" && entry.contentHash) {
-              results.push({
-                stableId: entry.stableId,
-                svgCandidates: Array.from(payloadsByElement.values()).flatMap((payload) =>
-                  payload.kind === "svg"
-                    ? [{ content: payload.content, identityContent: payload.identityContent }]
-                    : []),
-              } as const);
-              continue;
-            }
-            if (!candidate) {
-              results.push(directMatches.length !== 1 ? {
-                stableId: entry.stableId,
-                error: "selector did not resolve uniquely",
-              } as const : {
-                stableId: entry.stableId,
-                error: direct!.kind !== entry.kind
-                  ? "element type changed"
-                  : "source identity changed",
-              } as const);
-              continue;
-            }
-            const payload = payloadsByElement.get(candidate.element)!;
-            results.push(payload.kind === "svg" ? {
-              stableId: entry.stableId,
-              kind: "svg" as const,
-              content: payload.content,
-              identityContent: payload.identityContent,
-              sourceUrl: null,
-            } as const : {
-              stableId: entry.stableId,
-              kind: "image" as const,
-              content: null,
-              sourceUrl: payload.sourceUrl,
-            } as const);
-          }
-          return results;        }, {
-          entries: batch.map((item) => ({
-            stableId: item.stableId,
-            selector: item.selector,
-            contentHash: item.contentHash ?? null,
-            sourceId: item.sourceId,
-            sourceName: item.sourceIdentityName !== undefined
-              ? item.sourceIdentityName
-              : item.displayName,
-            kind: item.kind,
-          })),
-          iconSelector,
-        });
-        const byId = new Map(batch.map((item) => [item.stableId, item]));
-        const imageTasks: Array<{
-          item: StoredDiscoveredIcon;
-          sourceUrl: string;
-        }> = [];
-        for (const extractedEntry of extracted) {
-          const item = byId.get(extractedEntry.stableId)!;
-          const entry = "svgCandidates" in extractedEntry
-            ? (() => {
-                const matches = item.contentHash
-                  ? extractedEntry.svgCandidates.filter((candidate) =>
-                    createHash("sha256").update(candidate.identityContent).digest("hex") ===
-                    item.contentHash)
-                  : [];
-                const match = matches[0];
-                if (!match) return null;
-                return {
-                  stableId: extractedEntry.stableId,
-                  kind: "svg" as const,
-                  content: match.content,
-                  identityContent: match.identityContent,
-                  sourceUrl: null,
-                };
-              })()
-            : extractedEntry;
-          if ("error" in extractedEntry) {
-            failures.set(item.stableId, extractedEntry.error);
-            continue;
-          }
-          if (!entry) {
-            failures.set(item.stableId, item.contentHash
-              ? "SVG content changed"
-              : "selector did not resolve uniquely");
-            continue;
-          }
-          if (entry.kind !== item.kind) {
-            failures.set(item.stableId, "element type changed");
-            continue;
-          }
-          if (entry.kind === "svg") {
-            if (item.contentHash &&
-                createHash("sha256").update(entry.identityContent).digest("hex") !== item.contentHash) {
-              failures.set(item.stableId, "SVG content changed");
-              continue;
-            }
-            const bytes = new TextEncoder().encode(entry.content);
-            if (!bytes.byteLength || bytes.byteLength > packLimitsIconCollectionV2.fileBytes) {
-              throw new Error(`The approved icon "${item.name}" exceeds the file byte limit.`);
-            }
-            totalBytes += bytes.byteLength;
-            if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
-              throw new Error("The acquired icons exceed the collection byte limit.");
-            }
-            targetResults.set(item.stableId, {
-              stableId: item.stableId,
-              name: item.name,
-              selector: item.selector,
-              pageUrl: item.pageUrl,
-              categoryPath: item.categoryPath,
-              ...(item.keywords ? { keywords: item.keywords } : {}),
-              sourceName: item.sourceName || item.displayName,
-              sourceUrl: null,
-              mime: "image/svg+xml",
-              bytes,
-            });
-            unresolved.delete(item.stableId);
-          } else {
-            const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
-            if (!isAllowedPublicReferenceUrl(sourceUrl) ||
-                (!(owner?.kind === "pack" && this.isPackAllSitesActive()) &&
-                  !permittedAssetOrigins.has(new URL(sourceUrl).origin))) {
-              throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
-            }
-            imageTasks.push({ item, sourceUrl });
-          }
-        }
-        const extractionAllowHttp = new URL(extractionPage.url()).protocol === "http:" &&
-          new URL(stored.rootOrigin).protocol === "http:";
-        for (let offset = 0;
-          offset < imageTasks.length;
-          offset += packLimitsIconCollectionV2.acquisitionConcurrency) {
-          const chunk = imageTasks.slice(
-            offset,
-            offset + packLimitsIconCollectionV2.acquisitionConcurrency,
-          );
-          const fetched = await Promise.all(chunk.map(async ({ item, sourceUrl }) => {
-            const { mime, bytes, finalUrl } = await abortable(
-              this.fetchPermittedIconBytes(
-                sourceUrl,
-                permittedAssetOrigins,
-                packLimitsIconCollectionV2.fileBytes,
-                item.name,
-                options?.signal,
-                { allowHttpInitial: extractionAllowHttp, owner, scopeKey },
-              ),
-              options?.signal,
-              "Icon acquisition was cancelled.",
-            );
-            return { item, mime, bytes, finalUrl };
-          }));
-          if (owner?.kind === "pack") {
-            const neededOrigin = this.unapprovedOriginFor(extractionPage.url(), owner);
-            if (neededOrigin) {
-              throw originApprovalError(
-                neededOrigin,
-                scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+            const extractionAllowHttp = new URL(extractionPage.url()).protocol === "http:" &&
+              new URL(stored.rootOrigin).protocol === "http:";
+            for (let offset = 0;
+              offset < imageTasks.length;
+              offset += packLimitsIconCollectionV2.acquisitionConcurrency) {
+              const chunk = imageTasks.slice(
+                offset,
+                offset + packLimitsIconCollectionV2.acquisitionConcurrency,
               );
+              const fetched = await Promise.all(chunk.map(async ({ item, sourceUrl }) => {
+                const { mime, bytes, finalUrl } = await abortable(
+                  this.fetchPermittedIconBytes(
+                    sourceUrl,
+                    permittedAssetOrigins,
+                    packLimitsIconCollectionV2.fileBytes,
+                    item.name,
+                    options?.signal,
+                    { allowHttpInitial: extractionAllowHttp, owner, scopeKey },
+                  ),
+                  options?.signal,
+                  "Icon acquisition was cancelled.",
+                );
+                return { item, mime, bytes, finalUrl };
+              }));
+              if (owner?.kind === "pack") {
+                const neededOrigin = this.unapprovedOriginFor(extractionPage.url(), owner);
+                if (neededOrigin) {
+                  throw originApprovalError(
+                    neededOrigin,
+                    scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+                  );
+                }
+              }
+              for (const { item, mime, bytes, finalUrl } of fetched) {
+                totalBytes += bytes.byteLength;
+                if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
+                  throw new Error("The acquired icons exceed the collection byte limit.");
+                }
+                const finalParsed = new URL(finalUrl);
+                const safeSource = new URL(finalParsed.origin);
+                safeSource.pathname = finalParsed.pathname;
+                targetResults.set(item.stableId, {
+                  stableId: item.stableId,
+                  name: item.name,
+                  selector: item.selector,
+                  pageUrl: item.pageUrl,
+                  categoryPath: item.categoryPath,
+                  ...(item.keywords ? { keywords: item.keywords } : {}),
+                  sourceName: item.sourceName || item.displayName,
+                  sourceUrl: safeSource.href,
+                  mime,
+                  bytes,
+                });
+                unresolved.delete(item.stableId);
+              }
             }
-          }
-          for (const { item, mime, bytes, finalUrl } of fetched) {
-            totalBytes += bytes.byteLength;
-            if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
-              throw new Error("The acquired icons exceed the collection byte limit.");
-            }
-            const finalParsed = new URL(finalUrl);
-            const safeSource = new URL(finalParsed.origin);
-            safeSource.pathname = finalParsed.pathname;
-            targetResults.set(item.stableId, {
-              stableId: item.stableId,
-              name: item.name,
-              selector: item.selector,
-              pageUrl: item.pageUrl,
-              categoryPath: item.categoryPath,
-              ...(item.keywords ? { keywords: item.keywords } : {}),
-              sourceName: item.sourceName || item.displayName,
-              sourceUrl: safeSource.href,
-              mime,
-              bytes,
+            options?.onProgress?.(results.length + targetResults.size, request.expectedCount);
+            if (!unresolved.size || pass === maxScrollSteps) break;
+            const advanced = await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
+              let changed = false;
+              const targets = new Set<Element>();
+              const roots = [
+                gridSelector ? document.querySelector(gridSelector) : null,
+                document.querySelector('#main, main, [role="main"]'),
+                iconSelector ? document.querySelector(iconSelector) : null,
+              ];
+              for (const root of roots) {
+                let current = root;
+                while (current && current !== document.documentElement) {
+                  if (current.scrollHeight > current.clientHeight) targets.add(current);
+                  current = current.parentElement;
+                }
+              }
+              for (const target of targets) {
+                const before = target.scrollTop;
+                target.scrollTop = Math.min(
+                  target.scrollHeight - target.clientHeight,
+                  target.scrollTop + Math.max(Math.floor(target.clientHeight * 0.85), 1),
+                );
+                changed ||= target.scrollTop !== before;
+              }
+              const windowBefore = window.scrollY;
+              window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.85), 1));
+              changed ||= window.scrollY !== windowBefore;
+              return changed;
+            }, { gridSelector: stored.gridSelector, iconSelector });
+            if (!advanced) break;
+            await this.waitForSettledIconGrid({
+              ...settleInput,
+              page: extractionPage,
+              iconSelector,
+              controlSelector: stored.categorySelector,
             });
-            unresolved.delete(item.stableId);
           }
-        }
-        options?.onProgress?.(results.length + targetResults.size, request.expectedCount);
-        if (!unresolved.size || pass === maxScrollSteps) break;
-        const advanced = await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
-          let changed = false;
-          const targets = new Set<Element>();
-          const roots = [
-            gridSelector ? document.querySelector(gridSelector) : null,
-            document.querySelector('#main, main, [role="main"]'),
-            iconSelector ? document.querySelector(iconSelector) : null,
-          ];
-          for (const root of roots) {
-            let current = root;
-            while (current && current !== document.documentElement) {
-              if (current.scrollHeight > current.clientHeight) targets.add(current);
-              current = current.parentElement;
-            }
-          }
-          for (const target of targets) {
-            const before = target.scrollTop;
-            target.scrollTop = Math.min(
-              target.scrollHeight - target.clientHeight,
-              target.scrollTop + Math.max(Math.floor(target.clientHeight * 0.85), 1),
+          if (unresolved.size) {
+            const missing = unresolved.values().next().value!;
+            const detail = failures.get(missing.stableId) ?? "approved icon was not visible";
+            throw new Error(
+              `The approved icon "${missing.name}" failed extraction: Icon identity changed (${detail}). ` +
+              "The page changed after discovery. Discover the icon inventory again, then download it with the new inventory hash.",
             );
-            changed ||= target.scrollTop !== before;
           }
-          const windowBefore = window.scrollY;
-          window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.85), 1));
-          changed ||= window.scrollY !== windowBefore;
-          return changed;
-        }, { gridSelector: stored.gridSelector, iconSelector });
-        if (!advanced) break;
-        await this.waitForSettledIconGrid({
-          ...settleInput,
-          page: extractionPage,
-          iconSelector,
-          controlSelector: stored.categorySelector,
-        });
+          results.push(...pageItems.map((item) => targetResults.get(item.stableId)!));
+          break;
+        } catch (error) {
+          if (!isNavigationContextError(error) || navigationRestarts >= iconTargetNavigationRestartLimit) {
+            throw error;
+          }
+          await abortable(
+            this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page
+              .waitForLoadState("load", { timeout: Math.max(1, Math.min(actionTimeoutMs, deadline - Date.now())) })
+              .catch(() => undefined),
+            options?.signal,
+            "Icon acquisition was cancelled.",
+          );
+        }
       }
-      if (unresolved.size) {
-        const missing = unresolved.values().next().value!;
-        const detail = failures.get(missing.stableId) ?? "approved icon was not visible";
-        throw new Error(
-          `The approved icon "${missing.name}" failed extraction: Icon identity changed (${detail}). ` +
-          "The page changed after discovery. Discover the icon inventory again, then download it with the new inventory hash.",
-        );
-      }
-      results.push(...pageItems.map((item) => targetResults.get(item.stableId)!));
     }
 
     this.assertCurrentShare(activeGeneration, activeBrowserId);
@@ -7518,6 +7538,10 @@ async function atomicWriteValidatedFile(
 
 function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
   if (signal?.aborted) throw new Error(message);
+}
+
+function isNavigationContextError(error: unknown): boolean {
+  return error instanceof Error && /Execution context was destroyed/u.test(error.message);
 }
 
 function settledTargetKey(

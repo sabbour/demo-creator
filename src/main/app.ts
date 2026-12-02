@@ -2117,7 +2117,7 @@ registerConversationIpc({
   listPackConversations: (window) =>
     packWorkspaces.listConversations(window as ReferenceBrowserWindow),
   listPackTaskConversations: async () =>
-    packTaskMetadata.listAllPackConversations(await packWorkspaces.listPackTaskOwners()),
+    agentTasks.listAllPackConversations(await packWorkspaces.listPackTaskOwners()),
   resolvePack: (packId) => packWorkspaces.resolvePackTaskOwner(packId),
 });
 

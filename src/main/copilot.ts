@@ -454,7 +454,11 @@ export class CopilotService {
     requestId: string | undefined;
     reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
   };
-  private readonly packTaskSessions = new Map<string, AgentTaskSession>();
+  private readonly packTaskSessions = new Map<string, {
+    session: DraftSession;
+    agentTaskSession: AgentTaskSession;
+    sessionRoot: string;
+  }>();
   private readonly agentTaskEventListeners = new Set<
     (event: AgentTaskEventNotification) => void
   >();
@@ -2111,7 +2115,38 @@ export class CopilotService {
   }
 
   packAgentTaskSession(packId: string): AgentTaskSession | undefined {
-    return this.packTaskSessions.get(packId);
+    return this.packTaskSessions.get(packId)?.agentTaskSession;
+  }
+
+  async retirePackTaskSession(packId: string): Promise<void> {
+    const existing = this.packTaskSessions.get(packId);
+    if (!existing) return;
+    this.packTaskSessions.delete(packId);
+    let disconnectError: unknown;
+    try {
+      await existing.session.disconnect();
+    } catch (error) {
+      disconnectError = error;
+    }
+    try {
+      await rm(existing.sessionRoot, { recursive: true, force: true });
+    } catch (error) {
+      if (!disconnectError) disconnectError = error;
+    }
+    if (disconnectError) throw disconnectError;
+  }
+
+  private async retireAllPackTaskSessions(): Promise<void> {
+    const errors: unknown[] = [];
+    for (const packId of [...this.packTaskSessions.keys()]) {
+      try {
+        await this.retirePackTaskSession(packId);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "Pack task session cleanup failed.");
   }
 
   async resumeProjectSession(context: OpenProjectContext, isCurrent: () => boolean): Promise<void> {
@@ -2303,6 +2338,7 @@ export class CopilotService {
     const logging = { pending: false };
     let canvasRegistration: EditionCanvasRegistration | undefined;
     let retainedCanvasOwner = false;
+    let retainedPackSession = false;
     let persistentBinding: ProjectCopilotSessionBinding | undefined;
     const abort = () => {
       requestController.abort();
@@ -2353,6 +2389,9 @@ export class CopilotService {
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
       await Promise.race([this.retireCanvasOwner(), interrupted]);
+      if (packId && !projectId) {
+        await Promise.race([this.retirePackTaskSession(packId), interrupted]);
+      }
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
       if (projectId) {
         if (!this.projectSessionPersistence) {
@@ -2571,7 +2610,11 @@ export class CopilotService {
         this.canvasOwner.session = session;
       }
       if (packId && !projectId && session.agentTaskSession) {
-        this.packTaskSessions.set(packId, session.agentTaskSession);
+        this.packTaskSessions.set(packId, {
+          session,
+          agentTaskSession: session.agentTaskSession,
+          sessionRoot,
+        });
       }
       if (persistentBinding && !persistentBinding.created) {
         await this.projectSessionPersistence!.created(projectId!, persistentBinding.id);
@@ -2695,6 +2738,10 @@ export class CopilotService {
         }
         retainedCanvasOwner = true;
       }
+      if (packId && !projectId && session.agentTaskSession &&
+          this.packTaskSessions.get(packId)?.session === session) {
+        retainedPackSession = true;
+      }
       return normalized;
     } catch (error) {
       generationFailed = true;
@@ -2713,8 +2760,8 @@ export class CopilotService {
       if (this.activeSession === session) {
         this.activeSession = undefined;
       }
-      if (packId && session?.agentTaskSession &&
-          this.packTaskSessions.get(packId) === session.agentTaskSession) {
+      if (!retainedPackSession && packId &&
+          this.packTaskSessions.get(packId)?.session === session) {
         this.packTaskSessions.delete(packId);
       }
       this.retireQuotaOwner(session);
@@ -2724,7 +2771,7 @@ export class CopilotService {
         } catch (error) {
           cleanupErrors.push(error);
         }
-      } else if (!retainedCanvasOwner) {
+      } else if (!retainedCanvasOwner && !retainedPackSession) {
         try {
           await session?.disconnect();
         } catch (error) {
@@ -2915,6 +2962,11 @@ export class CopilotService {
     const cleanupErrors: unknown[] = [];
     try {
       await this.retireCanvasOwner();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    try {
+      await this.retireAllPackTaskSessions();
     } catch (error) {
       cleanupErrors.push(error);
     }

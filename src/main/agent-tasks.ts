@@ -98,7 +98,10 @@ export class AgentTasksAdapter {
   async refreshPack(owner: PackTaskOwnerContext): Promise<void> {
     if (!this.packMetadata) return;
     const session = this.provider.packAgentTaskSession?.(owner.packId);
-    if (!session) return;
+    if (!session) {
+      await this.packMetadata.reconcileAbsentPackSession(owner);
+      return;
+    }
     const listed = await session.rpc.tasks.list();
     const tasks = listed.tasks.filter((task): task is TaskAgentInfo => task.type === "agent");
     await this.packMetadata.syncPackAgentTasks(owner, session.sessionId, await Promise.all(
@@ -118,6 +121,15 @@ export class AgentTasksAdapter {
   async listPackConversations(owner: PackTaskOwnerContext): Promise<ConversationRecord[]> {
     if (!this.packMetadata) return [];
     return this.packMetadata.listPackConversations(owner);
+  }
+
+  async listAllPackConversations(owners: readonly PackTaskOwnerContext[]): Promise<ConversationRecord[]> {
+    if (!this.packMetadata) return [];
+    const groups = await Promise.all(owners.map(async (owner) => {
+      await this.refreshPack(owner);
+      return this.packMetadata!.listPackConversations(owner);
+    }));
+    return groups.flat();
   }
 
   async transcript(
@@ -201,11 +213,23 @@ export class AgentTasksAdapter {
     if (route.ownerType !== "pack" || route.ownerId !== owner.packId) {
       throw new Error("The conversation route does not belong to the resolved Pack.");
     }
+    if (route.canvasInstanceId !== owner.packId) {
+      throw new Error("The selected Canvas does not belong to this Pack conversation.");
+    }
     if (!this.packMetadata) {
       return { sent: false, error: "Pack task metadata storage is unavailable." };
     }
     const binding = await this.packMetadata.packAgentTaskBinding(owner, route.conversationId);
     if (!binding) return { sent: false, error: "The selected conversation is not an agent task." };
+    if (binding.conversationRevision !== route.conversationRevision) {
+      throw new Error("The conversation route is out of date. Reload the conversation before sending.");
+    }
+    if (binding.selectedConversationId !== route.conversationId) {
+      throw new Error("The selected conversation changed. Review the conversation before sending.");
+    }
+    if (route.recipientId !== binding.sessionId || binding.recipientId !== binding.sessionId) {
+      throw new Error("The selected recipient is not this child task. Choose Reply to task before sending.");
+    }
     const session = this.requirePackSession(owner, binding.parentSessionId);
     return session.rpc.tasks.sendMessage({ id: binding.agentTaskId, message });
   }

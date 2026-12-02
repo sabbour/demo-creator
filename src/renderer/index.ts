@@ -1682,6 +1682,7 @@ let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
 let m1dBrowserPaneOpen = false;
 let m1dBrowserTabActive = false;
+let canvasTabSelectionSequence = 0;
 let m1dPageAcquisitionPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
@@ -1908,6 +1909,7 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
     setNotice(rendererErrorText(error, "The browser dialog is unavailable."), true);
   }
 });
+const m1dViewportMenuOverlayTokens = new Set<object>();
 function setRendererOverlayOpen(token: object, open: boolean): Promise<void> | void {
   if (open) return m1dDialogs.openOverlay(token);
   m1dDialogs.closeOverlay(token);
@@ -2446,7 +2448,9 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     m1dBrowserNotice = "The sign-in window could not open or load. Try again.";
   }
   if (state.kind === "stopped" || pageChanged || authorityChanged || popupChanged ||
-      visibilityChanged || switchedActiveBrowser) render();
+      (visibilityChanged && (typeof m1dViewportMenuOverlayTokens === "undefined" ||
+        m1dViewportMenuOverlayTokens.size === 0)) ||
+      switchedActiveBrowser) render();
   else updateM1dReferenceBrowserPanel();
 }
 window.demoCreator.referenceBrowser.onPageEvidenceStateChanged((event) => {
@@ -4314,6 +4318,7 @@ function setPackWorkspaceNotice(content: HTMLElement | null): void {
 
 function selectBrowserCanvasTab(): void {
   suppressCanvasAutoFollow();
+  canvasTabSelectionSequence += 1;
   if (packScreen && !m1dBrowserPaneOpen && m1dReferenceBrowserState === null) {
     void openSharedBrowser()
       .then(() => document.getElementById("canvas-tab-browser")?.focus());
@@ -4327,6 +4332,7 @@ function selectBrowserCanvasTab(): void {
 function selectWorkspaceCanvasTab(): void {
   suppressCanvasAutoFollow();
   leaveBrowserBeforeCanvasChange(() => {
+    canvasTabSelectionSequence += 1;
     m1dBrowserTabActive = false;
     render();
     document.getElementById("canvas-tab-workspace")?.focus();
@@ -4336,6 +4342,7 @@ function selectWorkspaceCanvasTab(): void {
 function selectPackViewTab(target: "editor"): void {
   suppressCanvasAutoFollow();
   leaveBrowserBeforeCanvasChange(() => {
+    canvasTabSelectionSequence += 1;
     m1dBrowserTabActive = false;
     packView = target;
     render();
@@ -4515,6 +4522,12 @@ function renderSharedBrowserPane(): void {
     : null;
   const browserVisible = isM1dBrowserVisible();
   browserHost.hidden = !browserVisible;
+  const viewportMenu = browserHost.querySelector?.<HTMLDetailsElement>("#m1d-browser-viewport");
+  if (viewportMenu?.open) viewportMenu.open = false;
+  for (const token of m1dViewportMenuOverlayTokens) {
+    setRendererOverlayOpen(token, false);
+  }
+  m1dViewportMenuOverlayTokens.clear();
   if (!isOpen) {
     browserHost.replaceChildren();
     return;
@@ -14701,11 +14714,13 @@ async function openPackCreatorReference(referenceId: string): Promise<void> {
   const hadPaneOpen = m1dBrowserPaneOpen;
   const hadTabActive = m1dBrowserTabActive;
   const existingBrowserId = m1dReferenceBrowserState?.browserId;
+  const selectionSequence = canvasTabSelectionSequence;
   try {
     await openPackReference(referenceId);
   } catch (error) {
-    // Keep the Pack editor in view so its error notice is visible, unless a browser now exists or the user moved on.
+    // Keep the Pack editor in view so its error notice is visible, unless a browser now exists or the user chose a tab.
     if (m1dBrowserPaneOpen && m1dBrowserTabActive && !m1dBrowserOpening &&
+        canvasTabSelectionSequence === selectionSequence &&
         m1dReferenceBrowserState?.browserId === existingBrowserId) {
       m1dBrowserPaneOpen = hadPaneOpen;
       m1dBrowserTabActive = hadTabActive;
@@ -16268,6 +16283,17 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     onClosePopup: closeM1dPopup,
     onCloseBrowser: closeM1dReferenceBrowser,
     onShowAccessInformation: () => browserSafetyDialog.showModal(),
+    onViewportMenuOpenChange: async (token, open) => {
+      if (open) m1dViewportMenuOverlayTokens.add(token);
+      else m1dViewportMenuOverlayTokens.delete(token);
+      try {
+        await setRendererOverlayOpen(token, open);
+        return true;
+      } catch {
+        m1dViewportMenuOverlayTokens.delete(token);
+        return false;
+      }
+    },
     onSelectViewport: (presetId) => runM1dBrowserOperation(async () => {
       m1dBrowserAgentState = await window.demoCreator.browserAgent.selectViewport(presetId);
       await layoutM1dReferenceBrowser();

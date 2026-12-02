@@ -4517,3 +4517,69 @@ test("Pack intake enables compaction inside the session folder and logs one line
     await directory.cleanup();
   }
 });
+
+test("Pack parent turn retains its live agentTaskSession after completion until retired", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  let disconnects = 0;
+  let sendCalls = 0;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const inner = await createSession(config);
+    const innerDisconnect = inner.disconnect.bind(inner);
+    return Object.assign(inner, {
+      agentTaskSession: {
+        sessionId: "pack-live-session-1",
+        rpc: {
+          tasks: {
+            list: async () => ({ tasks: [] }),
+            getProgress: async () => ({}),
+            sendMessage: async () => {
+              sendCalls += 1;
+              return { sent: true };
+            },
+          },
+        },
+        getEvents: async () => [],
+      },
+      disconnect: async () => {
+        disconnects += 1;
+        await innerDisconnect();
+      },
+    });
+  };
+  fake.chatResponse = {
+    message: "Pack ready.",
+    a2uiMessages: [],
+    changeSet: null,
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    await copilot.generatePackChatResponse(
+      "Build Pack",
+      "model-live",
+      [],
+      new AbortController().signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "pack-live-1",
+    );
+    const liveTaskSession = copilot.packAgentTaskSession("pack-live-1");
+    assert.ok(liveTaskSession, "Pack parent task session should stay live after the turn finishes.");
+    assert.equal(disconnects, 0);
+    assert.deepEqual(await liveTaskSession!.rpc.tasks.sendMessage({ id: "child-1", message: "Continue" }), {
+      sent: true,
+    });
+    assert.equal(sendCalls, 1);
+
+    await copilot.retirePackTaskSession("pack-live-1");
+    assert.equal(disconnects, 1);
+    assert.equal(copilot.packAgentTaskSession("pack-live-1"), undefined);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});

@@ -5975,6 +5975,133 @@ test("a failed category discovery returns the shared page to its start, and a co
   await control.stop();
 });
 
+type PageEvaluate = (...args: unknown[]) => Promise<unknown>;
+
+// Discovers Compute and Storage from the Storage page, so acquisition must click Compute first.
+async function discoveredCategoryInventory(t: import("node:test").TestContext) {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const iconsByCategory: Record<string, string[]> = {
+    compute: ["Virtual Machines", "Batch"],
+    storage: ["Blob Storage"],
+  };
+  await page.route("https://example.test/**", (route) => {
+    const category = new URL(route.request().url()).pathname.split("/").at(-1)!;
+    const tiles = (iconsByCategory[category] ?? []).map((name, index) =>
+      `<li><button data-icon-id="${category}-${index}" aria-label="${name}">` +
+      `<svg width="24" height="24"><rect width="${10 + index}" height="${category.length}"/></svg></button></li>`).join("");
+    return route.fulfill({
+      contentType: "text/html",
+      body: `
+        <nav>
+          <a href="/browse/azure-icons/compute">Compute</a>
+          <a href="/browse/azure-icons/storage">Storage</a>
+        </nav>
+        <main id="main"><h1>${category}</h1><ul>${tiles}</ul></main>
+      `,
+    });
+  });
+  await page.route("https://elsewhere.test/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<main>Elsewhere</main>" }));
+  await page.goto("https://example.test/browse/azure-icons/storage");
+  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  await control.share(browserId, true);
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#main",
+    categorySelector: 'nav a[href="/browse/azure-icons/compute"], nav a[href="/browse/azure-icons/storage"]',
+    expectedTotal: 3,
+  });
+  const evaluate = page.evaluate.bind(page) as unknown as PageEvaluate;
+  return {
+    page,
+    control,
+    acquire: () => control.acquireIconInventory(browserId, {
+      pageUrl: inventory.pageUrl,
+      inventoryHash: inventory.inventoryHash,
+      expectedCount: inventory.totalCount,
+    }),
+    interceptEvaluate(handler: (args: unknown[], evaluate: PageEvaluate) => Promise<unknown>) {
+      page.evaluate = ((...args: unknown[]) => handler(args, evaluate)) as unknown as Page["evaluate"];
+    },
+    // Navigates while a page.evaluate call runs, then throws the error that call returns.
+    async navigateDuringEvaluate(address?: string): Promise<never> {
+      const stalled = evaluate(() => {
+        (globalThis as Record<string, unknown>).__testEvaluateStalled = true;
+        return new Promise<never>(() => undefined);
+      }).then(() => new Error("The stalled evaluate resolved."), (error: unknown) => error);
+      await page.waitForFunction(() => (globalThis as Record<string, unknown>).__testEvaluateStalled === true);
+      await (address ? page.goto(address) : page.reload());
+      throw await stalled;
+    },
+  };
+}
+
+test("icon acquisition opens the category again when a navigation interrupts a page read", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let interruptions = 0;
+  shared.interceptEvaluate((args, evaluate) => {
+    const settleRead = typeof args[1] === "string" && args[1].startsWith("__dcGridObserver");
+    if (interruptions === 0 && settleRead && shared.page.url().endsWith("/compute")) {
+      interruptions += 1;
+      return shared.navigateDuringEvaluate();
+    }
+    return evaluate(...args);
+  });
+  const assets = await shared.acquire();
+  assert.equal(interruptions, 1);
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
+  await shared.control.stop();
+});
+
+// Identifies a page read by a property name in its argument object.
+const readsArgument = (args: unknown[], name: string) =>
+  typeof args[1] === "object" && args[1] !== null && name in args[1];
+
+test("icon acquisition fails without a restart when a page read fails for another reason", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let extractionReads = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (!readsArgument(args, "entries")) return evaluate(...args);
+    extractionReads += 1;
+    throw new Error("Synthetic page failure");
+  });
+  await assert.rejects(shared.acquire(), { message: "Synthetic page failure" });
+  assert.equal(extractionReads, 1);
+  await shared.control.stop();
+});
+
+test("icon acquisition checks the page origin again before it opens the category again", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let interruptions = 0;
+  shared.interceptEvaluate((args, evaluate) => {
+    if (interruptions === 0 && readsArgument(args, "gridSelector")) {
+      interruptions += 1;
+      return shared.navigateDuringEvaluate("https://elsewhere.test/away");
+    }
+    return evaluate(...args);
+  });
+  await assert.rejects(shared.acquire(), { message: "The shared page left the permitted origin." });
+  assert.equal(interruptions, 1);
+  await shared.control.stop();
+});
+
+test("icon acquisition stops after two restarts for one category, and a later retry downloads every icon", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let interruptions = 0;
+  shared.interceptEvaluate((args, evaluate) => {
+    if (!readsArgument(args, "gridSelector")) return evaluate(...args);
+    interruptions += 1;
+    return shared.navigateDuringEvaluate();
+  });
+  await assert.rejects(shared.acquire(), /Execution context was destroyed/u);
+  assert.equal(interruptions, 3, "the first attempt and two restarts");
+  shared.interceptEvaluate((args, evaluate) => evaluate(...args));
+  const assets = await shared.acquire();
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
+  await shared.control.stop();
+});
+
 test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1440x900", async (t) => {
   const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1440,900"] });
   t.after(() => realBrowser.close());

@@ -19,6 +19,8 @@ import {
 } from "../src/main/agent-runtime.js";
 import { ChatService } from "../src/main/chat-service.js";
 import { ProjectStore } from "../src/main/project-store.js";
+import type { IndexedArchiveEntry } from "../src/main/archive-reader.js";
+import { PackDownloadSourceService } from "../src/main/pack-download-sources.js";
 import {
   CopilotService,
   type DraftClient,
@@ -373,7 +375,7 @@ test("Pack target tasks disclose opening tools without an existing browser", () 
   ]);
 });
 
-test("Pack icon prompt chooses one scalable SVG size without dropping distinct variants", () => {
+test("Pack icon prompt chooses one scalable SVG size without dropping distinct variants", async () => {
   const runtime = assembleAgentTaskRuntime("pack-icons-chat", {
     agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
   });
@@ -388,6 +390,109 @@ test("Pack icon prompt chooses one scalable SVG size without dropping distinct v
   );
   assert.match(prompt, /Do not set a global SVG size\./u);
   assert.match(prompt, /Preserve distinct designs, styles, and shapes\./u);
+  assert.match(prompt, /Put only interchangeable size folder names in `preferVariantFolders`/u);
+
+  const skillDirectory = runtime.skillDirectories.find((directory) =>
+    directory.endsWith(path.join("pack-icon-target")));
+  assert.ok(skillDirectory);
+  const iconSkill = await readFile(path.join(skillDirectory, "SKILL.md"), "utf8");
+  assert.match(iconSkill, /Do not put filled, regular, outline, or other visual-style or shape folders/u);
+  assert.match(iconSkill, /Put only interchangeable size folder names in `preferVariants`/u);
+  assert.match(iconSkill, /Put only interchangeable size folder names in `preferVariantFolders`/u);
+});
+
+test("Pack icon archive selection preserves styles while choosing one size", () => {
+  const entry = (entryId: number, archivePath: string): IndexedArchiveEntry => {
+    const segments = archivePath.split("/");
+    const fileName = segments.at(-1)!;
+    return {
+      entryId: `entry-${entryId}`,
+      path: archivePath,
+      normalizedKey: archivePath.normalize("NFKC").toLowerCase(),
+      normalizedSegments: segments.map((segment) => segment.normalize("NFKC").toLowerCase()),
+      folderSegments: segments.slice(0, -1),
+      fileName,
+      stem: fileName.replace(/\.svg$/u, ""),
+      sizeBytes: 100,
+      compressedSizeBytes: 80,
+      crc32: entryId,
+      type: "svg",
+      isDirectory: false,
+    };
+  };
+  const service = Object.create(PackDownloadSourceService.prototype) as PackDownloadSourceService;
+  const importTool = service.toolsForWindow({} as never)
+    .find((tool) => tool.name === "pack_import_source_icons");
+  assert.ok(importTool);
+  const importParameters = importTool.parameters as {
+    properties: {
+      selection: {
+        properties: Record<string, unknown>;
+      };
+    };
+  };
+  assert.ok(importParameters.properties.selection.properties.preferVariantFolders);
+  const select = (service as unknown as {
+    selectArchiveEntries(
+      archive: unknown,
+      selection: {
+        preferFormats: ["svg"];
+        preferVariantFolders: string[];
+      },
+      context: {
+        existingAssetCount: number;
+        existingAssetBytes: number;
+        existingAssetNames: ReadonlySet<string>;
+      },
+    ): {
+      chosen: Array<{ archivePath: string | null; category?: string }>;
+      omittedVariants: number;
+    };
+  }).selectArchiveEntries.bind(service);
+  const context = {
+    existingAssetCount: 0,
+    existingAssetBytes: 0,
+    existingAssetNames: new Set<string>(),
+  };
+
+  const stylePreference = select({
+    index: {
+      entries: [
+        entry(1, "SVG/Filled/activity.svg"),
+        entry(2, "SVG/Regular/activity.svg"),
+      ],
+    },
+  }, {
+    preferFormats: ["svg"],
+    preferVariantFolders: ["filled", "regular"],
+  }, context);
+  assert.deepEqual(stylePreference.chosen.map((item) => item.archivePath), [
+    "SVG/Filled/activity.svg",
+  ]);
+  assert.equal(stylePreference.omittedVariants, 1);
+
+  const sizePreference = select({
+    index: {
+      entries: [
+        entry(3, "SVG/Filled/16/activity.svg"),
+        entry(4, "SVG/Filled/24/activity.svg"),
+        entry(5, "SVG/Regular/16/activity.svg"),
+        entry(6, "SVG/Regular/24/activity.svg"),
+      ],
+    },
+  }, {
+    preferFormats: ["svg"],
+    preferVariantFolders: ["16", "24"],
+  }, context);
+  assert.deepEqual(sizePreference.chosen.map((item) => item.archivePath), [
+    "SVG/Filled/16/activity.svg",
+    "SVG/Regular/16/activity.svg",
+  ]);
+  assert.deepEqual(sizePreference.chosen.map((item) => item.category).sort(), [
+    "Filled",
+    "Regular",
+  ]);
+  assert.equal(sizePreference.omittedVariants, 2);
 });
 
 test("agent tasks receive only the browser tools allowed for their owner and task", () => {

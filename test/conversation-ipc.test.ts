@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdir, rm } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import { AgentTasksAdapter } from "../src/main/agent-tasks.js";
 import { registerConversationIpc } from "../src/main/conversation-ipc.js";
+import { PackTaskMetadataStore } from "../src/main/pack-task-store.js";
 import type { ConversationRecord } from "../src/shared/conversation.js";
 
 type Handler = (event: IpcMainInvokeEvent, value?: unknown) => unknown;
@@ -241,4 +245,245 @@ test("conversation list returns healthy Projects when Library loading fails", as
     ownerType: "library",
     retry: { ownerType: "library" },
   });
+});
+
+test("conversation IPC routes Pack child-task list, transcript, route, and rejects cross-owner access", async () => {
+  const handlers = new Map<string, Handler>();
+  const packRecord: ConversationRecord = {
+    id: "33333333-3333-4333-8333-333333333333",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-a",
+    ownerLabel: "Pack A",
+    parentChatId: "pack:pack-a",
+    sessionId: "33333333-3333-4333-8333-333333333333",
+    agentTaskId: "pack-child-1",
+    recipientId: "pack:pack-a",
+    status: "running",
+    label: "Build Pack A",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    conversationRevision: 0,
+    canvas: { type: "pack", instanceId: "pack-a", packWorkspaceId: "pack-a" },
+  };
+  const projectRecord = record("11111111-1111-4111-8111-111111111111", "agent-task-a");
+  let projectTranscriptCalled = false;
+  let packSentMessage = "";
+
+  registerConversationIpc({
+    ipcMain: {
+      handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
+    } as Pick<IpcMain, "handle">,
+    requireTrustedWindow: () => ({}) as never,
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    resolveProject: async () => ({
+      filePath: projectRecord.projectFilePath!,
+      project: { id: "project-a", editions: [] },
+      version: "a".repeat(64),
+    } as never),
+    metadata: {
+      listConversations: async () => [projectRecord],
+      transcript: async (_context: unknown, req: { conversationId: string }) => {
+        projectTranscriptCalled = true;
+        if (req.conversationId !== projectRecord.id) {
+          throw new Error("The conversation is no longer available.");
+        }
+        return { conversationId: req.conversationId, messages: [] };
+      },
+      setConversationRoute: async () => ({ recipientId: projectRecord.parentChatId }),
+    } as never,
+    listPackConversations: async () => [],
+    listPackTaskConversations: async () => [packRecord],
+    resolvePack: async (packId: string) => {
+      if (packId !== "pack-a") throw new Error("This Pack is not available.");
+      return { packId: "pack-a", packLabel: "Pack A", packKind: "components" };
+    },
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => {},
+      listPackConversations: async () => [packRecord],
+      transcript: async () => null,
+      packTranscript: async (owner: { packId: string }, req: { conversationId: string }) => {
+        if (owner.packId !== "pack-a" || req.conversationId !== packRecord.id) return null;
+        return {
+          conversationId: packRecord.id,
+          ownerType: "pack",
+          ownerId: "pack-a",
+          parentChatId: "pack:pack-a",
+          sessionId: packRecord.sessionId,
+          agentTaskId: packRecord.agentTaskId,
+          projectVersion: "",
+          conversationRevision: 0,
+          messages: [{
+            id: "m1",
+            role: "assistant",
+            text: "Pack child output",
+            createdAt: "2026-12-01T00:00:00.000Z",
+            outcome: "historical",
+          }],
+          canvas: packRecord.canvas,
+        };
+      },
+      setPackConversationRoute: async (_owner: unknown, req: { conversationId: string; recipientId: string; canvasInstanceId: string }) => ({
+        conversationId: req.conversationId,
+        recipientId: req.recipientId,
+        parentChatId: "pack:pack-a",
+        canvasInstanceId: req.canvasInstanceId,
+        ownerType: "pack",
+        ownerId: "pack-a",
+        projectId: "",
+        projectVersion: "",
+        conversationRevision: 1,
+      }),
+      send: async () => ({ sent: true }),
+      sendPack: async (_owner: unknown, _route: unknown, message: string) => {
+        packSentMessage = message;
+        return { sent: true };
+      },
+    } as never,
+  });
+
+  const listResult = await handlers.get("conversation:list")!(
+    {} as IpcMainInvokeEvent,
+    { ownerType: "pack", ownerId: "pack-a" },
+  ) as { records: ConversationRecord[]; errors: unknown[] };
+  assert.deepEqual(listResult.records.map((item) => item.id), [packRecord.id]);
+  assert.deepEqual(listResult.errors, []);
+
+  const transcript = await handlers.get("conversation:transcript")!(
+    {} as IpcMainInvokeEvent,
+    { owner: { ownerType: "pack", ownerId: "pack-a" }, conversationId: packRecord.id },
+  ) as { conversationId: string; ownerType: string };
+  assert.equal(transcript.conversationId, packRecord.id);
+  assert.equal(transcript.ownerType, "pack");
+  assert.equal(projectTranscriptCalled, false);
+
+  const routed = await handlers.get("conversation:route")!(
+    {} as IpcMainInvokeEvent,
+    {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: packRecord.id,
+      recipientId: packRecord.sessionId,
+      canvasInstanceId: "pack-a",
+      expectedConversationRevision: 0,
+      message: "Continue Pack child",
+    },
+  ) as { recipientId: string; delivery?: { sent: boolean } };
+  assert.equal(routed.recipientId, packRecord.sessionId);
+  assert.deepEqual(routed.delivery, { sent: true });
+  assert.equal(packSentMessage, "Continue Pack child");
+
+  // Cross-owner isolation: Project cannot read a Pack task transcript, and Pack cannot read a Project task transcript.
+  await assert.rejects(
+    () => handlers.get("conversation:transcript")!({} as IpcMainInvokeEvent, {
+      owner: {
+        ownerType: "project",
+        ownerId: "project-a",
+        projectFilePath: projectRecord.projectFilePath,
+      },
+      conversationId: packRecord.id,
+      expectedProjectVersion: "a".repeat(64),
+    }) as Promise<unknown>,
+    /no longer available/,
+  );
+  await assert.rejects(
+    () => handlers.get("conversation:transcript")!({} as IpcMainInvokeEvent, {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: projectRecord.id,
+    }) as Promise<unknown>,
+    /no longer available/,
+  );
+
+  // Unknown Pack returns a scoped error on list.
+  const unknownPackList = await handlers.get("conversation:list")!(
+    {} as IpcMainInvokeEvent,
+    { ownerType: "pack", ownerId: "pack-missing" },
+  ) as { records: unknown[]; errors: Array<{ ownerType: string; ownerId: string }> };
+  assert.deepEqual(unknownPackList.records, []);
+  assert.equal(unknownPackList.errors[0]?.ownerType, "pack");
+  assert.equal(unknownPackList.errors[0]?.ownerId, "pack-missing");
+});
+
+test("conversation Library and recent lists reconcile persisted running and idle Pack tasks when parent session is absent", async () => {
+  const scratchRoot = path.join(process.cwd(), `.test-conv-ipc-${Date.now()}`);
+  await mkdir(scratchRoot, { recursive: true });
+  try {
+    const packOwner = { packId: "pack-restart", packLabel: "Pack Restart", packKind: "components" as const };
+    const packStore = new PackTaskMetadataStore(scratchRoot);
+    await packStore.syncPackAgentTasks(packOwner, "old-parent-session", [
+      {
+        task: {
+          id: "child-running",
+          displayName: "Running child",
+          description: "Running child",
+          status: "running",
+          startedAt: "2026-12-01T00:00:00.000Z",
+        },
+        progress: {},
+      },
+      {
+        task: {
+          id: "child-idle",
+          displayName: "Idle child",
+          description: "Idle child",
+          status: "idle",
+          startedAt: "2026-12-01T00:01:00.000Z",
+        },
+        progress: {},
+      },
+    ]);
+
+    const adapter = new AgentTasksAdapter(
+      {
+        projectAgentTaskSession: () => undefined,
+        packAgentTaskSession: () => undefined,
+        onAgentTaskEvent: () => () => {},
+      },
+      {} as never,
+      packStore,
+    );
+    const handlers = new Map<string, Handler>();
+    registerConversationIpc({
+      ipcMain: {
+        handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
+      } as Pick<IpcMain, "handle">,
+      requireTrustedWindow: () => ({}) as never,
+      listRecentProjects: async () => ({ entries: [], error: null }),
+      resolveProject: async () => {
+        throw new Error("No Project expected");
+      },
+      metadata: {} as never,
+      listPackConversations: async () => [],
+      listPackTaskConversations: () => adapter.listAllPackConversations([packOwner]),
+      resolvePack: async () => packOwner,
+      agentTasks: adapter,
+    });
+
+    const libraryResult = await handlers.get("conversation:list")!(
+      {} as IpcMainInvokeEvent,
+      { ownerType: "library" },
+    ) as { records: ConversationRecord[]; errors: unknown[] };
+    assert.deepEqual(libraryResult.errors, []);
+    assert.deepEqual(
+      libraryResult.records.map((r) => [r.agentTaskId, r.taskState, r.status]).sort(),
+      [
+        ["child-idle", "interrupted", "interrupted"],
+        ["child-running", "interrupted", "interrupted"],
+      ],
+    );
+
+    const recentResult = await handlers.get("conversation:list")!(
+      {} as IpcMainInvokeEvent,
+      { ownerType: "recent" },
+    ) as { records: ConversationRecord[]; errors: unknown[] };
+    assert.deepEqual(recentResult.errors, []);
+    assert.deepEqual(
+      recentResult.records.map((r) => [r.agentTaskId, r.taskState, r.status]).sort(),
+      [
+        ["child-idle", "interrupted", "interrupted"],
+        ["child-running", "interrupted", "interrupted"],
+      ],
+    );
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
 });

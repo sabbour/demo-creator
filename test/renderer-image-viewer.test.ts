@@ -337,6 +337,8 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
       "createBrowserAddressBar",
       "createBrowserTabs",
       "createViewportMenu",
+      "browserDriverStatusText",
+      "browserUserHasControl",
       "browserAgentActionStatus",
       "browserAgentIsDriving",
       "createBrowserEmptyState",
@@ -1167,6 +1169,279 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   control("More browser actions").click();
   control("Close browser").click();
   assert.equal(closes, 1);
+});
+
+test("the browser viewport menu closes, selects, and restores the native browser", async () => {
+  const [canvasSource, cssSource] = await Promise.all([
+    readFile(path.join(process.cwd(), "src", "renderer", "browser-canvas.ts"), "utf8"),
+    readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8"),
+  ]);
+  const file = ts.createSourceFile("browser-canvas.ts", canvasSource, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "createViewportMenu"
+  );
+  assert.ok(declaration);
+  assert.match(cssSource,
+    /\.reference-browser-status-bar\s*\{[^}]*overflow:\s*visible;[^}]*overflow-x:\s*clip;/su);
+
+  class Element {
+    children: Element[] = [];
+    className = "";
+    id = "";
+    private openValue = false;
+    isConnected = true;
+    focused = false;
+    disabled = false;
+    textContent = "";
+    action?: () => void;
+    attributes = new Map<string, string>();
+    listeners = new Map<string, Array<(event: {
+      key?: string;
+      target?: Element;
+      preventDefault(): void;
+    }) => void>>();
+    get open() { return this.openValue; }
+    set open(value: boolean) {
+      if (this.openValue === value) return;
+      this.openValue = value;
+      this.dispatch("toggle");
+    }
+    append(...children: Element[]) { this.children.push(...children); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    addEventListener(name: string, listener: (event: {
+      key?: string;
+      target?: Element;
+      preventDefault(): void;
+    }) => void) {
+      const listeners = this.listeners.get(name) ?? [];
+      listeners.push(listener);
+      this.listeners.set(name, listeners);
+    }
+    dispatch(name: string, key?: string): void {
+      for (const listener of this.listeners.get(name) ?? []) {
+        listener(key === undefined
+          ? { target: this, preventDefault() {} }
+          : { key, target: this, preventDefault() {} });
+      }
+    }
+    focus() { this.focused = true; }
+    contains(node: Element) { return node === this || this.children.includes(node); }
+  }
+  const selected: string[] = [];
+  const overlays: boolean[] = [];
+  const documentListeners = new Map<string, Set<(event: {
+    target: Element;
+    preventDefault(): void;
+  }) => void>>();
+  const context = {
+    Node: Element,
+    document: {
+      createElement: () => new Element(),
+      addEventListener: (name: string, listener: (event: {
+        target: Element;
+        preventDefault(): void;
+      }) => void) => {
+        const listeners = documentListeners.get(name) ?? new Set();
+        listeners.add(listener);
+        documentListeners.set(name, listeners);
+      },
+      removeEventListener: (name: string, listener: (event: {
+        target: Element;
+        preventDefault(): void;
+      }) => void) => {
+        documentListeners.get(name)?.delete(listener);
+      },
+    },
+    exports: {},
+  };
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const create = runInNewContext(`${code}; createViewportMenu`, context) as
+    (props: Record<string, unknown>) => Element;
+  const menu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: { id: "desktop-1440" } },
+    viewportPresets: [
+      { id: "desktop-1440", label: "Desktop 1440 × 900" },
+      { id: "desktop-1280", label: "Desktop 1280 × 800" },
+    ],
+    dependencies: {
+      textElement: (_tag: string, text: string, className: string) =>
+        Object.assign(new Element(), { textContent: text, className }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void, options: { disabled?: boolean }) =>
+        Object.assign(new Element(), { textContent: label, action, disabled: options.disabled }),
+    },
+    onSelectViewport: async (id: string) => { selected.push(id); },
+    onViewportMenuOpenChange: async (_token: object, open: boolean) => {
+      overlays.push(open);
+      return true;
+    },
+  });
+  const trigger = menu.children[0]!;
+  trigger.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(menu.open, true);
+  assert.deepEqual(overlays, [true]);
+
+  menu.dispatch("keydown", "Escape");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(menu.open, false);
+  assert.equal(trigger.focused, true);
+  assert.deepEqual(overlays, [true, false]);
+
+  trigger.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(menu.open, true);
+  menu.children[1]!.children[1]!.action!();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(menu.open, false);
+  assert.deepEqual(selected, ["desktop-1280"]);
+  assert.deepEqual(overlays, [true, false, true, false]);
+
+  trigger.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  for (const listener of documentListeners.get("click") ?? []) {
+    listener({ target: new Element(), preventDefault() {} });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(menu.open, false, "An outside click must close and release the menu.");
+  assert.deepEqual(overlays, [true, false, true, false, true, false]);
+
+  const pendingHide = deferred<void>();
+  const cancelMenu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: null },
+    viewportPresets: [{ id: "desktop", label: "Desktop" }],
+    dependencies: {
+      textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void) =>
+        Object.assign(new Element(), { textContent: label, action }),
+    },
+    onSelectViewport: async () => {},
+    onViewportMenuOpenChange: async (_token: object, open: boolean) => {
+      if (open) await pendingHide.promise;
+      return true;
+    },
+  });
+  cancelMenu.children[0]!.dispatch("click");
+  assert.equal(cancelMenu.open, false, "The menu must wait for native hide acknowledgment.");
+  cancelMenu.children[0]!.dispatch("click");
+  assert.equal(cancelMenu.open, false, "A second click must cancel the pending open.");
+  pendingHide.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(cancelMenu.open, false, "A cancelled opening must stay closed after acknowledgment.");
+
+  const pendingEscape = deferred<void>();
+  const escapeMenu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: null },
+    viewportPresets: [{ id: "desktop", label: "Desktop" }],
+    dependencies: {
+      textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void) =>
+        Object.assign(new Element(), { textContent: label, action }),
+    },
+    onSelectViewport: async () => {},
+    onViewportMenuOpenChange: async (_token: object, open: boolean) => {
+      if (open) await pendingEscape.promise;
+      return true;
+    },
+  });
+  escapeMenu.children[0]!.dispatch("click");
+  escapeMenu.dispatch("keydown", "Escape");
+  pendingEscape.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(escapeMenu.open, false, "Escape must cancel an opening before it is visible.");
+
+  const firstOpen = deferred<void>();
+  const reopenOverlayCalls: boolean[] = [];
+  const reopenMenu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: null },
+    viewportPresets: [{ id: "desktop", label: "Desktop" }],
+    dependencies: {
+      textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void) =>
+        Object.assign(new Element(), { textContent: label, action }),
+    },
+    onSelectViewport: async () => {},
+    onViewportMenuOpenChange: async (_token: object, open: boolean) => {
+      reopenOverlayCalls.push(open);
+      if (open && reopenOverlayCalls.filter(Boolean).length === 1) await firstOpen.promise;
+      return true;
+    },
+  });
+  const reopenTrigger = reopenMenu.children[0]!;
+  reopenTrigger.dispatch("click");
+  reopenTrigger.dispatch("click");
+  reopenTrigger.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  firstOpen.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reopenMenu.open, true, "A stale open completion must not close the newest attempt.");
+  assert.equal(reopenOverlayCalls.at(-1), true, "The newest overlay must remain held.");
+  reopenMenu.dispatch("keydown", "Escape");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reopenMenu.open, false);
+  assert.equal(reopenOverlayCalls.at(-1), false);
+
+  const activeTokens = new Set<object>();
+  let oldToken: object | null = null;
+  let newToken: object | null = null;
+  const oldHide = deferred<void>();
+  const oldMenu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: null },
+    viewportPresets: [{ id: "desktop", label: "Desktop" }],
+    dependencies: {
+      textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void) =>
+        Object.assign(new Element(), { textContent: label, action }),
+    },
+    onSelectViewport: async () => {},
+    onViewportMenuOpenChange: async (token: object, open: boolean) => {
+      oldToken ??= token;
+      if (open) {
+        await oldHide.promise;
+        activeTokens.add(token);
+      } else activeTokens.delete(token);
+      return true;
+    },
+  });
+  oldMenu.children[0]!.dispatch("click");
+  oldMenu.isConnected = false;
+  const replacementMenu = create({
+    state: { kind: "ready" },
+    agentState: { viewport: null },
+    viewportPresets: [{ id: "desktop", label: "Desktop" }],
+    dependencies: {
+      textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+      fluentIcon: () => new Element(),
+      button: (label: string, action: () => void) =>
+        Object.assign(new Element(), { textContent: label, action }),
+    },
+    onSelectViewport: async () => {},
+    onViewportMenuOpenChange: async (token: object, open: boolean) => {
+      newToken ??= token;
+      if (open) activeTokens.add(token);
+      else activeTokens.delete(token);
+      return true;
+    },
+  });
+  replacementMenu.children[0]!.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  oldHide.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(oldMenu.open, false, "A detached opening must not reopen after acknowledgment.");
+  assert.notEqual(oldToken, newToken);
+  assert.equal(activeTokens.has(newToken!), true,
+    "A detached old menu must not release the replacement menu's overlay.");
 });
 
 test("the image editor waits for browser hide and restores it on close or hide failure", async () => {

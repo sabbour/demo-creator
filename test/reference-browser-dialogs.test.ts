@@ -281,6 +281,8 @@ test("the author can stop sharing while the browser is loading", async () => {
   const declarations = [
     "browserAgentIsDriving",
     "browserAgentActionStatus",
+    "browserUserHasControl",
+    "browserDriverStatusText",
     "createViewportMenu",
     "appendBrowserCanvasControls",
   ].map(name => {

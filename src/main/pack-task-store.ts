@@ -120,6 +120,28 @@ export class PackTaskMetadataStore {
     return records;
   }
 
+  async reconcileAbsentPackSession(owner: PackTaskOwnerContext): Promise<void> {
+    await this.enqueue(owner.packId, async () => {
+      const state = await this.readState(owner.packId);
+      const nextTasks = state.tasks.map((entry) => {
+        if (entry.agentStatus !== "running" && entry.agentStatus !== "idle") return entry;
+        return {
+          ...entry,
+          agentStatus: "interrupted" as const,
+          agentRevision: entry.agentRevision + 1,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+      if (JSON.stringify(nextTasks) === JSON.stringify(state.tasks)) {
+        return;
+      }
+      await this.writeState(owner.packId, packTaskStateSchema.parse({
+        ...state,
+        tasks: nextTasks,
+      }));
+    });
+  }
+
   async syncPackAgentTasks(
     owner: PackTaskOwnerContext,
     parentSessionId: string,
@@ -141,9 +163,8 @@ export class PackTaskMetadataStore {
       const reported = new Set(tasks.map(({ task }) => task.id));
       for (let index = 0; index < nextTasks.length; index += 1) {
         const entry = nextTasks[index]!;
-        if (entry.parentSessionId !== parentSessionId ||
-            entry.agentStatus !== "running" ||
-            reported.has(entry.agentTaskId)) {
+        if (entry.agentStatus !== "running" && entry.agentStatus !== "idle") continue;
+        if (entry.parentSessionId === parentSessionId && reported.has(entry.agentTaskId)) {
           continue;
         }
         nextTasks[index] = {
@@ -194,6 +215,8 @@ export class PackTaskMetadataStore {
     parentChatId: string;
     parentSessionId: string;
     agentTaskId: string;
+    selectedConversationId: string;
+    recipientId: string;
     conversationRevision: number;
     canvas: ConversationRecord["canvas"];
   } | null> {
@@ -205,6 +228,8 @@ export class PackTaskMetadataStore {
       parentChatId: state.parentChatId,
       parentSessionId: task.parentSessionId,
       agentTaskId: task.agentTaskId,
+      selectedConversationId: state.selectedConversationId,
+      recipientId: state.recipientId,
       conversationRevision: state.conversationRevision,
       canvas: {
         type: "pack",

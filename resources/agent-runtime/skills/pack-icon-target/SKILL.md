@@ -23,6 +23,8 @@ For the same scalable SVG design offered at several sizes, choose one size that 
 
 Compare designs, styles, and shapes before treating files as duplicates. Keep distinct filled, regular, outline, and other visual styles as separate variants. Keep different shapes as separate variants even when their names or folders are similar. Treat size-only differences as the same scalable SVG design.
 
+When a discovery or import tool takes preferred variant folders, put only folder names that represent interchangeable sizes or format copies in that list. Do not put filled, regular, outline, or other visual-style or shape folders in `preferVariants` or `preferVariantFolders`. These tools remove listed folders from the grouping key and category path, then rank them as alternatives. Leaving visual-style and shape folders outside the list keeps each design separate.
+
 ## SVG icon sites
 
 Recognize an SVG site from a grid of repeated graphics or candidates with `kind: "svg"`. Discovery supports visible inline `<svg>` and `<img>` elements, including `<img src="*.svg">` and inline SVG `<use>` references. It does not collect CSS backgrounds or a bare sprite `<use>` outside an SVG. Raster `<img>` sources are supported.
@@ -40,9 +42,9 @@ Use the host's source evidence and unique Pack names. Report duplicates, categor
 Reason from what the listing shows. Do not assume a site layout.
 
 1. Read the listing with `browser_snapshot`. Find the container that holds the file and folder links, and the folders that hold the icons the author asked for. Open a folder with `browser_navigate` when you need to see what it holds.
-2. Look for variants: the same file names in parallel folders, or the same icon in several sizes or file types. Apply "Choose icon variants" before selecting files. Prefer SVG over raster files. Prefer the form without added text or decoration unless the author asked for another. Tell the author in chat which variants you chose and why; if a folder offers only one variant, say so in chat.
-3. Call `browser_discover_icon_inventory` once from the top folder of the requested scope with `source: "linkedFiles"`, `containerSelector`, `followFolders: true`, `fileTypes` in preference order, and `preferVariants` with the variant folder names in preference order. Use `exclude` for folders or files that are out of scope; the host does not open them.
-4. Read `linkedFiles` in the result. If `repeatedNames.count` is above zero, the listing still has the same icon in several folders. Run discovery once more with `preferVariants` or `exclude`. Check `foldersVisited` and `filesKept` against what the listing shows.
+2. Look for variants: the same file names in parallel folders, or the same icon in several sizes or file types. Apply "Choose icon variants" before selecting files. Prefer SVG over raster files. Prefer the form without added text or decoration unless the author asked for another. Tell the author in chat which size and visual styles you kept and why; if a folder offers only one variant, say so in chat.
+3. Call `browser_discover_icon_inventory` once from the top folder of the requested scope with `source: "linkedFiles"`, `containerSelector`, `followFolders: true`, and `fileTypes` in preference order. Put only interchangeable size folder names in `preferVariants`, in preference order. Leave visual-style and shape folders in the category path. Use `exclude` for folders or files that are out of scope; the host does not open them.
+4. Read `linkedFiles` in the result. `repeatedNames.count` can include distinct visual styles with the same base name. If the repeated folders differ by size, run discovery once more with those size folders in `preferVariants`. If they differ by style or shape, keep them as separate icons and use `exclude` only for a style or shape outside the author's scope. Check `foldersVisited` and `filesKept` against what the listing shows.
 5. The host names icons from file names and categories from folder names. It leaves variant folder names out of categories. Do not rename icons yourself.
 6. Call `pack_download_icons` once. The host resolves the first file: it reads the file directly, or opens its file page and finds the byte address there. It then infers how the other listing links map to byte addresses and downloads them in parallel batches. It opens a file page again only for a file whose derived address fails. You do not open file pages for the download.
 
@@ -52,13 +54,13 @@ A host counts only when the approved page itself loaded the file. A file that a 
 
 ## Download-based sources
 
-If a source offers the requested icons as a download, get the file through the approved source, inspect what it contains, and choose one size per scalable SVG design while preserving distinct designs, styles, and shapes. Tell the author what you chose and why; if a folder offers only one variant, say so in chat. Use the author's scope and the listed files to make that choice.
+If a source offers the requested icons as a download, get the file through the approved source, inspect what it contains, and choose one size per scalable SVG design while preserving distinct designs, styles, and shapes. Tell the author what you chose and why. Use the author's scope and the listed files to make that choice.
 
 Pack setup does not have the download-file tools. In Pack setup, fill the scope with Canvas tools. When `set-scope` saves a complete icon scope before any icon inventory discovery, the host ends setup and continues in the icon workspace. Do not call `pack_download_icons` and do not inspect the page again. In the icon workspace:
 
 1. Call `pack_fetch_source_file` with `tabId`, `url` matching a link in the approved page, and `format` (`zip`, `svg`, `png`, `webp`, or `jpeg`). Set `requestLinkedSiteApproval: true` only when the approved page links directly to a separate publishing site. Do not request approval for a redirect target.
 2. For a ZIP archive, call `pack_list_archive_entries` to inspect its folders and files. Open an embedded ZIP only when needed by passing the parent `archiveId` as `fileId` and the embedded member's `entryId`.
-3. Call `pack_import_source_icons` with `action: "plan"` to resolve one variant per icon and check the selected counts and categories, then call `pack_import_source_icons` with `action: "commit"`.
+3. Call `pack_import_source_icons` with `action: "plan"` to choose one size per scalable SVG design and check the selected counts and categories. Put only interchangeable size folder names in `preferVariantFolders`. Leave visual-style and shape folders out so the tool preserves them as separate categories and icon keys. Then call `pack_import_source_icons` with `action: "commit"`.
 4. After importing the complete requested selection, call `pack_build` once to save and preview the Pack. If a source fails, report the missing scope and do not build a partial selection as the complete request.
 
 ## Download

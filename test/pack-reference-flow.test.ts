@@ -478,6 +478,7 @@ function harness() {
     m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: null,
     m1dBrowserOperationPending: false,
     m1dBrowserTabActive: false,
+    canvasTabSelectionSequence: 0,
     m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
     m1dOpeningClosePending: new Set<string>(), m1dDialogs: { busy: false },
     m1dAddressValue: "",
@@ -2692,15 +2693,48 @@ test("Pack editor Open source site keeps the editor selected when the browser fa
   };
   await assert.rejects(h.actions.openPackCreatorReference("ref"), /Browser start failed/);
   assert.equal(tabWhileOpening, true);
-  const browserOpen = h.context.m1dBrowserPaneOpen || h.context.m1dReferenceBrowserState !== null;
-  // renderCanvasHost selects the Pack editor when !(browserOpen && m1dBrowserTabActive).
-  assert.equal(browserOpen && h.context.m1dBrowserTabActive, false);
   assert.equal(h.context.m1dBrowserPaneOpen, false);
   assert.equal(h.context.m1dBrowserTabActive, false);
   assert.equal(notices.length, 1);
   const [noticeText, noticeIsError] = notices[0]!;
   assert.match(noticeText, /Browser start failed/);
   assert.equal(noticeIsError, true);
+});
+
+test("Pack editor Open source site failure keeps a tab the user chose while it was opening", async () => {
+  const h = harness();
+  Object.assign(h.context, {
+    render: () => {},
+    disposePackCreator: { showNotice: () => {} },
+    suppressCanvasAutoFollow: () => {},
+    leaveBrowserBeforeCanvasChange: (change: () => void) => change(),
+    openSharedBrowser: async () => {},
+  });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const code = ["selectPackViewTab", "selectBrowserCanvasTab"].map((name) => {
+    const declaration = file.statements.find((item) => ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration);
+    return ts.transpileModule(declaration.getText(), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+  }).join("\n");
+  const select = runInNewContext(`${code}; ({selectPackViewTab, selectBrowserCanvasTab})`, h.context) as {
+    selectPackViewTab(target: "editor"): void;
+    selectBrowserCanvasTab(): void;
+  };
+  await h.actions.updatePackWorkspace(h.snapshot);
+  h.context.m1dBrowserPaneOpen = false;
+  h.context.m1dBrowserTabActive = false;
+  h.context.m1dReferenceBrowserState = null;
+  h.api.referenceBrowser.openOwned = async () => {
+    select.selectPackViewTab("editor");
+    select.selectBrowserCanvasTab();
+    throw new Error("Browser start failed.");
+  };
+  await assert.rejects(h.actions.openPackCreatorReference("ref"), /Browser start failed/);
+  assert.equal(h.context.m1dBrowserPaneOpen, true);
+  assert.equal(h.context.m1dBrowserTabActive, true);
 });
 
 test("a stale owner during opening closes the browser rather than showing it", async () => {

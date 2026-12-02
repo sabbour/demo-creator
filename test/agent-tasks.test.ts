@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdir, rm } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import type { SessionEvent } from "@github/copilot-sdk";
 import {
@@ -6,6 +8,7 @@ import {
   shouldRefreshAgentTasks,
   type AgentTaskSession,
 } from "../src/main/agent-tasks.js";
+import { PackTaskMetadataStore } from "../src/main/pack-task-store.js";
 
 const parentSessionId = "parent-session";
 const agentTaskId = "child-agent";
@@ -205,4 +208,249 @@ test("agent task event refresh filters deltas and coalesces overlapping meaningf
   assert.equal(listCalls, 2);
   await adapter.refreshAfterEvent(context(), { type: "assistant.message_delta" } as never);
   assert.equal(listCalls, 2);
+});
+
+test("Pack child tasks sync real SDK tasks, filter transcripts, enforce owner isolation, and report send failures", async () => {
+  const scratchRoot = path.join(process.cwd(), `.test-pack-tasks-${Date.now()}`);
+  await mkdir(scratchRoot, { recursive: true });
+  try {
+    const packA = { packId: "pack-a", packLabel: "Pack A", packKind: "components" as const };
+    const packB = { packId: "pack-b", packLabel: "Pack B", packKind: "icons" as const };
+    const packSessionId = "pack-parent-session";
+    const packAgentId = "pack-child-agent";
+    let sessionActive = true;
+    const sentMessages: string[] = [];
+    let sendSucceeds = true;
+
+    const session: AgentTaskSession = {
+      sessionId: packSessionId,
+      rpc: {
+        tasks: {
+          list: async () => ({
+            tasks: [{
+              type: "agent",
+              id: packAgentId,
+              displayName: "Inspect target site",
+              description: "Inspect target site",
+              status: "running",
+              startedAt: "2026-12-01T00:00:00.000Z",
+              prompt: "Inspect",
+            }],
+          }),
+          getProgress: async ({ id }) => ({ type: "agent", id }),
+          sendMessage: async ({ id, message }) => {
+            assert.equal(id, packAgentId);
+            sentMessages.push(message);
+            return sendSucceeds ? { sent: true } : { sent: false, error: "Pack child task stopped." };
+          },
+        },
+      },
+      getEvents: async () => [
+        {
+          ...event("user.message", "pack-child-user", "Scan the nav"),
+          agentId: packAgentId,
+        } as SessionEvent,
+        {
+          ...event("assistant.message", "pack-child-assistant", "Found 4 items"),
+          agentId: packAgentId,
+        } as SessionEvent,
+        {
+          ...event("assistant.message", "other-child-msg", "Foreign child"),
+          agentId: "other-agent",
+        } as SessionEvent,
+      ],
+    };
+
+    const packStore = new PackTaskMetadataStore(scratchRoot);
+    const adapter = new AgentTasksAdapter(
+      {
+        projectAgentTaskSession: () => undefined,
+        packAgentTaskSession: (packId) => (sessionActive && packId === "pack-a" ? session : undefined),
+        onAgentTaskEvent: () => () => {},
+      },
+      metadata(),
+      packStore,
+    );
+
+    adapter.observe({
+      ownerType: "pack",
+      ownerId: "pack-a",
+      packId: "pack-a",
+      parentSessionId: packSessionId,
+      event: {
+        ...event("assistant.message", "pack-observed", "Observed Pack child event"),
+        agentId: packAgentId,
+      } as SessionEvent,
+    });
+    await adapter.refreshPack(packA);
+
+    const records = await adapter.listPackConversations(packA);
+    assert.equal(records.length, 1);
+    const taskRecord = records[0]!;
+    assert.equal(taskRecord.ownerType, "pack");
+    assert.equal(taskRecord.ownerId, "pack-a");
+    assert.equal(taskRecord.parentChatId, "pack:pack-a");
+    assert.equal(taskRecord.agentTaskId, packAgentId);
+    assert.equal(taskRecord.status, "running");
+
+    const transcript = await adapter.packTranscript(packA, {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: taskRecord.id,
+    });
+    assert.deepEqual(transcript?.messages.map((m) => [m.role, m.text]), [
+      ["user", "Scan the nav"],
+      ["assistant", "Found 4 items"],
+      ["assistant", "Observed Pack child event"],
+    ]);
+
+    // Cross-owner isolation: Pack B cannot read Pack A's transcript or route Pack A's task.
+    await assert.rejects(
+      () => adapter.packTranscript(packB, {
+        owner: { ownerType: "pack", ownerId: "pack-a" },
+        conversationId: taskRecord.id,
+      }),
+      /owner does not match/,
+    );
+    assert.equal(await adapter.packTranscript(packB, {
+      owner: { ownerType: "pack", ownerId: "pack-b" },
+      conversationId: taskRecord.id,
+    }), null);
+
+    // Route and send message to Pack child task.
+    const route = await adapter.setPackConversationRoute(packA, {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: taskRecord.id,
+      recipientId: taskRecord.sessionId!,
+      canvasInstanceId: "pack-a",
+      expectedConversationRevision: 0,
+    });
+    assert.deepEqual(await adapter.sendPack(packA, route, "Continue scan"), { sent: true });
+    sendSucceeds = false;
+    assert.deepEqual(await adapter.sendPack(packA, route, "Retry"), {
+      sent: false,
+      error: "Pack child task stopped.",
+    });
+    assert.deepEqual(sentMessages, ["Continue scan", "Retry"]);
+
+    // Cross-owner route rejection on sendPack.
+    await assert.rejects(
+      () => adapter.sendPack(packB, route, "Wrong owner"),
+      /does not belong to the resolved Pack/,
+    );
+
+    // Mismatched canvasInstanceId rejection on sendPack.
+    await assert.rejects(
+      () => adapter.sendPack(packA, { ...route, canvasInstanceId: "pack-b" }, "Wrong canvas"),
+      /Canvas does not belong to this Pack/,
+    );
+
+    // Route back to the Pack parent; both the stale child route and the parent-recipient route must reject sendPack.
+    const parentRoute = await adapter.setPackConversationRoute(packA, {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: taskRecord.id,
+      recipientId: "pack:pack-a",
+      canvasInstanceId: "pack-a",
+      expectedConversationRevision: route.conversationRevision,
+    });
+    await assert.rejects(
+      () => adapter.sendPack(packA, route, "Stale route"),
+      /route is out of date/,
+    );
+    await assert.rejects(
+      () => adapter.sendPack(packA, parentRoute, "Parent recipient"),
+      /not this child task/,
+    );
+
+    // Absent parent session reconciles persisted running tasks to interrupted without restarting anything.
+    sessionActive = false;
+    const childRouteAfterParent = await adapter.setPackConversationRoute(packA, {
+      owner: { ownerType: "pack", ownerId: "pack-a" },
+      conversationId: taskRecord.id,
+      recipientId: taskRecord.sessionId!,
+      canvasInstanceId: "pack-a",
+      expectedConversationRevision: parentRoute.conversationRevision,
+    });
+    await assert.rejects(
+      () => adapter.sendPack(packA, childRouteAfterParent, "After disconnect"),
+      /Pack parent agent session is no longer active/,
+    );
+    await adapter.refreshPack(packA);
+    const reconciledAfterAbsent = await adapter.listPackConversations(packA);
+    assert.equal(reconciledAfterAbsent[0]?.taskState, "interrupted");
+    assert.equal(reconciledAfterAbsent[0]?.status, "interrupted");
+
+    // Replaced parent session also reconciles running and idle tasks from the previous parent session to interrupted.
+    sessionActive = true;
+    await adapter.refreshPack(packA);
+    assert.equal((await adapter.listPackConversations(packA))[0]?.taskState, "running");
+
+    // Seed an idle task under the active session, then verify absent-parent and replaced-parent reconciliation.
+    const idleSession: AgentTaskSession = {
+      sessionId: packSessionId,
+      rpc: {
+        tasks: {
+          list: async () => ({
+            tasks: [{
+              type: "agent",
+              id: packAgentId,
+              displayName: "Inspect target site",
+              description: "Inspect target site",
+              status: "idle",
+              startedAt: "2026-12-01T00:00:00.000Z",
+              prompt: "Inspect",
+            }],
+          }),
+          getProgress: async ({ id }) => ({ type: "agent", id }),
+          sendMessage: async () => ({ sent: true }),
+        },
+      },
+      getEvents: async () => [],
+    };
+    const idleAdapter = new AgentTasksAdapter(
+      {
+        projectAgentTaskSession: () => undefined,
+        packAgentTaskSession: (packId) => (sessionActive && packId === "pack-a" ? idleSession : undefined),
+        onAgentTaskEvent: () => () => {},
+      },
+      metadata(),
+      packStore,
+    );
+    await idleAdapter.refreshPack(packA);
+    assert.equal((await idleAdapter.listPackConversations(packA))[0]?.taskState, "idle");
+
+    sessionActive = false;
+    const globalRecords = await idleAdapter.listAllPackConversations([packA]);
+    assert.equal(globalRecords[0]?.taskState, "interrupted");
+    assert.equal(globalRecords[0]?.status, "interrupted");
+
+    sessionActive = true;
+    await idleAdapter.refreshPack(packA);
+    assert.equal((await idleAdapter.listPackConversations(packA))[0]?.taskState, "idle");
+
+    const replacementAdapter = new AgentTasksAdapter(
+      {
+        projectAgentTaskSession: () => undefined,
+        packAgentTaskSession: (packId) => (packId === "pack-a" ? {
+          sessionId: "pack-parent-session-2",
+          rpc: {
+            tasks: {
+              list: async () => ({ tasks: [] }),
+              getProgress: async () => ({}),
+              sendMessage: async () => ({ sent: true }),
+            },
+          },
+          getEvents: async () => [],
+        } : undefined),
+        onAgentTaskEvent: () => () => {},
+      },
+      metadata(),
+      packStore,
+    );
+    await replacementAdapter.refreshPack(packA);
+    const reconciledAfterReplace = await replacementAdapter.listPackConversations(packA);
+    assert.equal(reconciledAfterReplace[0]?.taskState, "interrupted");
+    assert.equal(reconciledAfterReplace[0]?.status, "interrupted");
+  } finally {
+    await rm(scratchRoot, { recursive: true, force: true });
+  }
 });

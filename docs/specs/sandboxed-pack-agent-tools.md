@@ -556,10 +556,15 @@ with 1,466 tiles, retain all 1,466 tile identities. Report the source total
 and gap as `expectedTotal` and `countGap`; use `null` when unknown. After
 a failed retry, include the unresolved category or page in `unresolvedTargets`
 and set `partial` even when the tile count matches the source total. When
-no grid resolves, report the failure without offering a download. A readiness
-or identity failure during acquisition stops the import; keep the last
-saved draft. **Try again** rediscovers the source list under the current
-site decision before another download.
+no grid resolves, report the failure without offering a download.
+`Execution context was destroyed` read interruptions from page navigation
+restart the same category at most twice. Each restart repeats cancellation,
+deadline, share-owner, permitted-origin, and category validation. During
+navigation restarts, acquisition retains icons already acquired, including
+those from the interrupted category. Other readiness or identity failures,
+and errors after the restart limit, stop the import and keep the last saved
+draft. **Try again** rediscovers the source list under the current site
+decision before another download.
 
 ### Linked-file icon sources
 

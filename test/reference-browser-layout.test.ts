@@ -529,6 +529,8 @@ test("cleanup state does not reopen the browser from Home", async () => {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
   const panel = {};
+  const releasedTokens: Array<{ token: object; open: boolean }> = [];
+  const menuToken = {};
   const browserHost = {
     hidden: true,
     children: [] as unknown[],
@@ -541,6 +543,7 @@ test("cleanup state does not reopen the browser from Home", async () => {
     m1dReferenceBrowserState: null,
     m1dBrowserCleanup: { remember: () => {} },
     m1dBrowserNotice: "",
+    m1dViewportMenuOverlayTokens: new Set([menuToken]),
     browserHost,
     packScreen: false,
     canvasPanelCollapsed: false,
@@ -550,6 +553,9 @@ test("cleanup state does not reopen the browser from Home", async () => {
     HTMLElement: class {},
     isHomeDestination: () => true,
     createM1dReferenceBrowserPanel: () => panel,
+    setRendererOverlayOpen: (token: object, open: boolean) => {
+      releasedTokens.push({ token, open });
+    },
     updateM1dReferenceBrowserPanel: () => {},
     render: () => {},
   };
@@ -560,6 +566,8 @@ test("cleanup state does not reopen the browser from Home", async () => {
   context.render();
   assert.equal(browserHost.hidden, true);
   assert.equal(browserHost.children.length, 0);
+  assert.deepEqual(releasedTokens, [{ token: menuToken, open: false }]);
+  assert.equal(context.m1dViewportMenuOverlayTokens.size, 0);
 });
 
 test("layout follows scroll and view changes without exposing a hidden surface", async () => {

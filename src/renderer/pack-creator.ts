@@ -21,6 +21,10 @@ import type {
 } from "../shared/pack-intake.js";
 import type { PackChatStateV1, PackChatWorkspaceChangeV1 } from "../shared/pack-chat.js";
 import type { PackIconChatChangeV2 } from "../shared/pack-chat.js";
+import type {
+  ConversationRecord,
+  ConversationTranscript,
+} from "../shared/conversation.js";
 import {
   packRuntimeProfileV1,
   type PackLibraryRecordV1,
@@ -46,6 +50,344 @@ import { rendererErrorText as errorText } from "./renderer-error-text.js";
 
 export interface PackCreatorCopilotState extends CopilotStatus {
   selectedModelId: string;
+}
+
+export interface PackConversationState {
+  packId: string | null;
+  records: ConversationRecord[];
+  selected: ConversationRecord | null;
+  transcript: ConversationTranscript | null;
+  loading: boolean;
+  error: string;
+  replyToTask: boolean;
+  conversationRevision: number;
+  recipientId: string;
+}
+
+export interface PackConversationController {
+  readonly state: Readonly<PackConversationState>;
+  setPackId(packId: string | null): void;
+  refresh(): Promise<void>;
+  inspect(record: ConversationRecord): Promise<void>;
+  setReplyToTask(reply: boolean): Promise<void>;
+  backToPackChat(): Promise<void>;
+  send(message: string): Promise<void>;
+}
+
+export interface PackConversationControllerOptions {
+  api: Pick<
+    DesktopApi,
+    "listConversationRecords" | "loadConversationTranscript" | "setConversationRoute"
+  >;
+  onChange(state: Readonly<PackConversationState>): void;
+}
+
+export function createPackConversationController(
+  options: PackConversationControllerOptions,
+): PackConversationController {
+  let generation = 0;
+  let state: PackConversationState = {
+    packId: null,
+    records: [],
+    selected: null,
+    transcript: null,
+    loading: false,
+    error: "",
+    replyToTask: false,
+    conversationRevision: 0,
+    recipientId: "",
+  };
+  const publish = (next: Partial<PackConversationState>) => {
+    state = { ...state, ...next };
+    options.onChange(state);
+  };
+  const current = (token: number, packId: string) =>
+    token === generation && state.packId === packId;
+  const parentChatId = (packId = state.packId) =>
+    packId ? `pack:${packId}` : "";
+  const routeRevision = () =>
+    state.conversationRevision || state.transcript?.conversationRevision || 0;
+  const assertCurrentPack = (packId: string, record?: ConversationRecord) => {
+    if (state.packId !== packId ||
+        record && (record.ownerType !== "pack" || record.ownerId !== packId)) {
+      throw new Error("The selected task belongs to another Pack.");
+    }
+  };
+  const applyRoute = (
+    packId: string,
+    route: Awaited<ReturnType<DesktopApi["setConversationRoute"]>>,
+  ) => {
+    if (!current(generation, packId) ||
+        (route.ownerType && route.ownerType !== "pack") ||
+        (route.ownerId && route.ownerId !== packId) ||
+        route.canvasInstanceId !== packId) {
+      throw new Error("The Pack conversation route is no longer current.");
+    }
+    publish({
+      conversationRevision: route.conversationRevision,
+      recipientId: route.recipientId,
+      replyToTask: Boolean(
+        state.selected?.sessionId && route.recipientId === state.selected.sessionId,
+      ),
+    });
+  };
+
+  const controller: PackConversationController = {
+    get state() {
+      return state;
+    },
+    setPackId(packId) {
+      if (state.packId === packId) return;
+      generation += 1;
+      state = {
+        packId,
+        records: [],
+        selected: null,
+        transcript: null,
+        loading: false,
+        error: "",
+        replyToTask: false,
+        conversationRevision: 0,
+        recipientId: parentChatId(packId),
+      };
+      options.onChange(state);
+    },
+    async refresh() {
+      const packId = state.packId;
+      if (!packId) return;
+      const token = ++generation;
+      publish({ loading: true, error: "" });
+      try {
+        const result = await options.api.listConversationRecords({
+          ownerType: "pack",
+          ownerId: packId,
+        });
+        if (!current(token, packId)) return;
+        const records = result.records.filter((record) =>
+          record.ownerType === "pack" &&
+          record.ownerId === packId &&
+          record.kind === "agent-task");
+        const selected = state.selected
+          ? records.find((record) => record.id === state.selected?.id) ?? null
+          : null;
+        const error = result.errors
+          .filter((item) => item.ownerType === "pack" && item.ownerId === packId)
+          .map((item) => item.message)
+          .join(" ");
+        publish({
+          records,
+          selected,
+          transcript: selected ? state.transcript : null,
+          recipientId: selected ? state.recipientId : parentChatId(packId),
+          replyToTask: Boolean(selected && state.replyToTask),
+          error,
+          loading: false,
+        });
+      } catch (error) {
+        if (current(token, packId)) publish({ loading: false, error: errorText(error) });
+      }
+    },
+    async inspect(record) {
+      const packId = state.packId;
+      if (!packId) return;
+      assertCurrentPack(packId, record);
+      const token = ++generation;
+      publish({
+        selected: record,
+        transcript: null,
+        loading: true,
+        error: "",
+        replyToTask: false,
+        conversationRevision: record.conversationRevision ?? 0,
+        recipientId: record.parentChatId,
+      });
+      try {
+        const transcript = await options.api.loadConversationTranscript({
+          owner: { ownerType: "pack", ownerId: packId },
+          conversationId: record.id,
+        });
+        if (!current(token, packId)) return;
+        if (transcript.ownerType !== "pack" || transcript.ownerId !== packId ||
+            transcript.conversationId !== record.id ||
+            transcript.canvas.instanceId !== packId) {
+          throw new Error("The task transcript belongs to another Pack.");
+        }
+        const route = await options.api.setConversationRoute({
+          owner: { ownerType: "pack", ownerId: packId },
+          conversationId: record.id,
+          recipientId: record.parentChatId,
+          canvasInstanceId: packId,
+          expectedConversationRevision: transcript.conversationRevision,
+        });
+        if (!current(token, packId)) return;
+        applyRoute(packId, route);
+        publish({
+          transcript,
+          loading: false,
+          conversationRevision: route.conversationRevision,
+          recipientId: route.recipientId,
+          replyToTask: false,
+        });
+      } catch (error) {
+        if (current(token, packId)) publish({ loading: false, error: errorText(error) });
+      }
+    },
+    async setReplyToTask(reply) {
+      const packId = state.packId;
+      const record = state.selected;
+      if (!packId || !record) return;
+      assertCurrentPack(packId, record);
+      const recipientId = reply ? record.sessionId : record.parentChatId;
+      if (!recipientId) throw new Error("The task session is no longer available.");
+      const token = generation;
+      const route = await options.api.setConversationRoute({
+        owner: { ownerType: "pack", ownerId: packId },
+        conversationId: record.id,
+        recipientId,
+        canvasInstanceId: packId,
+        expectedConversationRevision: routeRevision(),
+      });
+      if (!current(token, packId) || state.selected?.id !== record.id) return;
+      applyRoute(packId, route);
+    },
+    async backToPackChat() {
+      const packId = state.packId;
+      const record = state.selected;
+      if (!packId || !record) return;
+      assertCurrentPack(packId, record);
+      const token = generation;
+      const route = await options.api.setConversationRoute({
+        owner: { ownerType: "pack", ownerId: packId },
+        conversationId: record.parentChatId,
+        recipientId: record.parentChatId,
+        canvasInstanceId: packId,
+        expectedConversationRevision: routeRevision(),
+      });
+      if (!current(token, packId) || state.selected?.id !== record.id) return;
+      applyRoute(packId, route);
+      publish({
+        selected: null,
+        transcript: null,
+        error: "",
+        replyToTask: false,
+        recipientId: route.recipientId,
+      });
+    },
+    async send(message) {
+      const packId = state.packId;
+      const record = state.selected;
+      if (!packId || !record || !state.replyToTask || !record.sessionId) {
+        throw new Error("Reply to the selected Pack task before sending.");
+      }
+      assertCurrentPack(packId, record);
+      const text = message.trim();
+      if (!text) throw new Error("Enter a message before you send.");
+      const token = generation;
+      const route = await options.api.setConversationRoute({
+        owner: { ownerType: "pack", ownerId: packId },
+        conversationId: record.id,
+        recipientId: record.sessionId,
+        canvasInstanceId: packId,
+        expectedConversationRevision: routeRevision(),
+        message: text,
+      });
+      if (!current(token, packId) || state.selected?.id !== record.id) return;
+      applyRoute(packId, route);
+      if (!route.delivery?.sent) {
+        throw new Error(route.delivery?.error || "The task did not receive the message.");
+      }
+      await controller.inspect(record);
+    },
+  };
+  return controller;
+}
+
+export function packTaskStateLabel(record: ConversationRecord): string {
+  switch (record.taskState) {
+    case "running": return "Running";
+    case "completed": return "Completed";
+    case "interrupted":
+    case "cancelled": return "Interrupted";
+    case "failed": return "Failed";
+    case "idle": return "Idle";
+    default: return record.status;
+  }
+}
+
+export function renderPackTaskList(
+  state: Readonly<PackConversationState>,
+  inspect: (record: ConversationRecord) => void,
+): HTMLElement | null {
+  if (!state.packId || !state.records.length) return null;
+  const list = node("section", undefined, "parent-chat-task-list pack-conversation-task-list");
+  list.setAttribute("aria-label", "Tasks in this Pack chat");
+  list.append(node("h3", "Tasks in this chat"));
+  const rows = node("div", undefined, "parent-chat-task-rows");
+  for (const record of state.records) {
+    const row = fluentButton(record.label, {
+      type: "button",
+      appearance: "transparent",
+      className: "button button-quiet parent-chat-task-link",
+      "aria-label": `Open task ${record.label}, ${packTaskStateLabel(record)}`,
+    });
+    row.classList.toggle("active", state.selected?.id === record.id);
+    row.addEventListener("click", () => inspect(record));
+    row.append(node("span", packTaskStateLabel(record),
+      `conversation-status status-${record.taskState ?? record.status}`));
+    rows.append(row);
+  }
+  list.append(rows);
+  return list;
+}
+
+export function renderPackTaskTranscript(
+  state: Readonly<PackConversationState>,
+): HTMLElement | null {
+  if (!state.selected) return null;
+  const host = node("div", undefined, "pack-task-transcript");
+  host.setAttribute("aria-label", `${state.selected.label} transcript`);
+  if (state.loading) {
+    host.setAttribute("aria-busy", "true");
+    host.append(node("p", "Loading task transcript…", "pack-muted"));
+    return host;
+  }
+  if (state.error) {
+    const error = node("p", state.error, "pack-notice-error");
+    error.setAttribute("role", "alert");
+    host.append(error);
+    return host;
+  }
+  const header = node("header", undefined, "project-task-inspection-header");
+  const title = node("div", undefined, "project-task-inspection-title");
+  title.append(
+    node("h3", state.selected.label),
+    node("span", packTaskStateLabel(state.selected),
+      `conversation-status status-${state.selected.taskState ?? state.selected.status}`),
+  );
+  header.append(
+    title,
+    node("p", `Task started by ${state.selected.ownerLabel} chat.`,
+      "project-task-inspection-owner"),
+  );
+  host.append(header);
+  const messages = state.transcript?.messages ?? [];
+  if (!messages.length) {
+    host.append(node("p", "This task has no transcript messages yet.", "pack-muted"));
+    return host;
+  }
+  for (const message of messages) {
+    const article = node(
+      "article",
+      undefined,
+      `chat-message chat-message-${message.role}`,
+    );
+    article.setAttribute("aria-label", message.role === "user" ? "Your message" : "Task message");
+    const body = node("div", undefined, "chat-message-body");
+    body.append(node("p", message.text, "chat-message-text"));
+    article.append(body);
+    host.append(article);
+  }
+  return host;
 }
 
 export interface PackCreatorOptions {

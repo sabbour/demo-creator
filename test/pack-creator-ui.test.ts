@@ -29,7 +29,11 @@ import type {
   PackEvidenceReviewItemV1,
   PackLibraryAcceptancePreviewV1,
 } from "../src/shared/pack-creator-api.js";
-import type { PackCreatorOptions, PackDemoTarget } from "../src/renderer/pack-creator.js";
+import type {
+  PackConversationState,
+  PackCreatorOptions,
+  PackDemoTarget,
+} from "../src/renderer/pack-creator.js";
 import { createPackIconCollectionManifestV2 } from "./pack-creator-fixtures.js";
 import {
   packPreviewExecutionModeText,
@@ -832,6 +836,216 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+test("Pack task controller inspects a child with the Pack parent recipient", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const record = {
+    id: "task-record",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-a",
+    ownerLabel: "Pack A",
+    parentChatId: "pack:pack-a",
+    sessionId: "task-session",
+    agentTaskId: "agent-task",
+    agentRevision: 1,
+    taskState: "running",
+    recipientId: "pack:pack-a",
+    status: "running",
+    label: "Build icons",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    conversationRevision: 4,
+    canvas: { type: "pack", instanceId: "pack-a", packWorkspaceId: "pack-a" },
+  } satisfies import("../src/shared/conversation.js").ConversationRecord;
+  const states: PackConversationState[] = [];
+  const controller = packCreatorUi.createPackConversationController({
+    api: {
+      listConversationRecords: async () => ({ records: [record], errors: [] }),
+      loadConversationTranscript: async (request) => {
+        requests.push(request);
+        return {
+          conversationId: record.id,
+          ownerType: "pack",
+          ownerId: "pack-a",
+          parentChatId: record.parentChatId,
+          sessionId: record.sessionId,
+          agentTaskId: record.agentTaskId,
+          projectVersion: "",
+          conversationRevision: 4,
+          messages: [],
+          canvas: record.canvas,
+        };
+      },
+      setConversationRoute: async (request) => {
+        requests.push(request);
+        return {
+          conversationId: request.conversationId,
+          recipientId: request.recipientId,
+          parentChatId: record.parentChatId,
+          canvasInstanceId: "pack-a",
+          ownerType: "pack",
+          ownerId: "pack-a",
+          projectId: "",
+          projectVersion: "",
+          conversationRevision: request.expectedConversationRevision + 1,
+        };
+      },
+    },
+    onChange(state) {
+      states.push({ ...state });
+    },
+  });
+
+  controller.setPackId("pack-a");
+  await controller.inspect(record);
+
+  assert.equal(controller.state.recipientId, record.parentChatId);
+  assert.equal(controller.state.replyToTask, false);
+  assert.equal(controller.state.transcript?.conversationId, record.id);
+  assert.equal(
+    (requests[0] as { owner: { ownerId: string } }).owner.ownerId,
+    "pack-a",
+  );
+  assert.equal(
+    (requests[1] as { recipientId: string }).recipientId,
+    record.parentChatId,
+  );
+  assert.equal(states.at(-1)?.loading, false);
+});
+
+test("Pack task controller changes recipient only after an explicit reply action", async () => {
+  const record = {
+    id: "task-record",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-a",
+    ownerLabel: "Pack A",
+    parentChatId: "pack:pack-a",
+    sessionId: "task-session",
+    agentTaskId: "agent-task",
+    taskState: "idle",
+    recipientId: "pack:pack-a",
+    status: "needs-you",
+    label: "Review icons",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    conversationRevision: 2,
+    canvas: { type: "pack", instanceId: "pack-a" },
+  } satisfies import("../src/shared/conversation.js").ConversationRecord;
+  const recipients: string[] = [];
+  const controller = packCreatorUi.createPackConversationController({
+    api: {
+      listConversationRecords: async () => ({ records: [record], errors: [] }),
+      loadConversationTranscript: async () => ({
+        conversationId: record.id,
+        ownerType: "pack",
+        ownerId: "pack-a",
+        parentChatId: record.parentChatId,
+        sessionId: record.sessionId,
+        agentTaskId: record.agentTaskId,
+        projectVersion: "",
+        conversationRevision: 2,
+        messages: [],
+        canvas: record.canvas,
+      }),
+      setConversationRoute: async (request) => {
+        recipients.push(request.recipientId);
+        return {
+          conversationId: request.conversationId,
+          recipientId: request.recipientId,
+          parentChatId: record.parentChatId,
+          canvasInstanceId: "pack-a",
+          ownerType: "pack",
+          ownerId: "pack-a",
+          projectId: "",
+          projectVersion: "",
+          conversationRevision: request.expectedConversationRevision + 1,
+        };
+      },
+    },
+    onChange() {},
+  });
+
+  controller.setPackId("pack-a");
+  await controller.inspect(record);
+  await controller.setReplyToTask(true);
+
+  assert.deepEqual(recipients, [record.parentChatId, record.sessionId]);
+  assert.equal(controller.state.replyToTask, true);
+  assert.equal(controller.state.recipientId, record.sessionId);
+});
+
+test("Pack task controller rejects foreign and stale transcript results", async () => {
+  let resolveTranscript!: (
+    value: import("../src/shared/conversation.js").ConversationTranscript,
+  ) => void;
+  const transcript = new Promise<import("../src/shared/conversation.js").ConversationTranscript>(
+    (resolve) => { resolveTranscript = resolve; },
+  );
+  const record = {
+    id: "task-a",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-a",
+    ownerLabel: "Pack A",
+    parentChatId: "pack:pack-a",
+    sessionId: "task-session",
+    agentTaskId: "agent-task",
+    taskState: "running",
+    recipientId: "pack:pack-a",
+    status: "running",
+    label: "Build icons",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    canvas: { type: "pack", instanceId: "pack-a" },
+  } satisfies import("../src/shared/conversation.js").ConversationRecord;
+  let routeCalls = 0;
+  const controller = packCreatorUi.createPackConversationController({
+    api: {
+      listConversationRecords: async () => ({ records: [], errors: [] }),
+      loadConversationTranscript: async () => transcript,
+      setConversationRoute: async (request) => {
+        routeCalls += 1;
+        return {
+          conversationId: request.conversationId,
+          recipientId: request.recipientId,
+          parentChatId: record.parentChatId,
+          canvasInstanceId: "pack-a",
+          ownerType: "pack",
+          ownerId: "pack-a",
+          projectId: "",
+          projectVersion: "",
+          conversationRevision: request.expectedConversationRevision + 1,
+        };
+      },
+    },
+    onChange() {},
+  });
+
+  controller.setPackId("pack-a");
+  await assert.rejects(
+    controller.inspect({ ...record, ownerId: "pack-b", parentChatId: "pack:pack-b" }),
+    /another Pack/u,
+  );
+  const inspecting = controller.inspect(record);
+  controller.setPackId("pack-b");
+  resolveTranscript({
+    conversationId: record.id,
+    ownerType: "pack",
+    ownerId: "pack-a",
+    parentChatId: record.parentChatId,
+    sessionId: record.sessionId,
+    agentTaskId: record.agentTaskId,
+    projectVersion: "",
+    conversationRevision: 3,
+    messages: [],
+    canvas: record.canvas,
+  });
+  await inspecting;
+
+  assert.equal(controller.state.packId, "pack-b");
+  assert.equal(controller.state.selected, null);
+  assert.equal(controller.state.transcript, null);
+  assert.equal(routeCalls, 0);
+});
 
 function makePackIntake(
   intakeId: string,

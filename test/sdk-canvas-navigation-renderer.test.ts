@@ -221,6 +221,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     browserHost,
     content: canvasWorkArea,
     canvasTitle,
+    canvasPanelCollapsed: false,
     isHomeDestination: () => !context.project || context.homeSelected,
     document: {
       activeElement: null,
@@ -260,6 +261,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     createM1dReferenceBrowserPanel: () => hostNode(),
     updateM1dReferenceBrowserPanel: () => {}
   };
+  context.isM1dBrowserVisible = loadFunction(source, "isM1dBrowserVisible", context);
   const renderCanvasHost = loadFunction(source, "renderCanvasHost", context);
   const renderSharedBrowserPane = loadFunction(source, "renderSharedBrowserPane", context);
   context.renderBreadcrumb = loadFunction(source, "renderBreadcrumb", context);
@@ -397,6 +399,92 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   context.view = { kind: "project" };
   render();
   assert.equal(nodeText(canvasBreadcrumb), "Projects›Demo");
+});
+
+test("Pack Open source site failure shows the editor and its error in the rendered canvas", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const canvasTabs = hostNode();
+  const canvasWorkArea = hostNode();
+  const browserHost = hostNode();
+  const packNoticeNode = hostNode();
+  canvasWorkArea.append(packNoticeNode);
+  const context: TestContext = {
+    project: null,
+    homeSelected: false,
+    welcomeSetupOpen: false,
+    packScreen: true,
+    chatState: null,
+    view: { kind: "project" },
+    m1dBrowserPaneOpen: false,
+    m1dReferenceBrowserState: null,
+    m1dBrowserTabActive: false,
+    m1dBrowserOpening: null,
+    m1dBrowserOperationPending: false,
+    m1dBrowserCleanupRestoreError: false,
+    canvasPanelCollapsed: false,
+    canvasTabSelectionSequence: 0,
+    sdkCanvasAvailability: new Map(),
+    canvasTabs,
+    canvasWorkArea,
+    browserHost,
+    content: canvasWorkArea,
+    canvasTitle: hostNode(),
+    isHomeDestination: () => !context.project || context.homeSelected,
+    document: { activeElement: null, createElement: () => hostNode(), getElementById: () => null },
+    HTMLElement: class HTMLElement {},
+    HTMLInputElement: class HTMLInputElement {},
+    HTMLTextAreaElement: class HTMLTextAreaElement {},
+    mustGet: () => hostNode(),
+    button: (label: string) => Object.assign(hostNode(), { textContent: label }),
+    browserIconButton: (_label: string, _icon: string, _action: unknown, _disabled: boolean, id: string) =>
+      Object.assign(hostNode(), { id }),
+    packView: "editor",
+    packSnapshot: null,
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace-1", revision: 0, brief: { product: { name: "Fluent UI System Icons" } } },
+    packComponentName: null,
+    packOwner: { workspaceId: "workspace-1", revision: 0, ownerGeneration: 1 },
+    packNotice: "",
+    disposePackCreator: {
+      showNotice: (text: string) => { packNoticeNode.textContent = text; },
+    },
+    selectPackViewTab: () => {},
+    runPackOperation: () => {},
+    closePackWorkspace: async () => true,
+    fluentTextElement: (_tag: string, text: string) => Object.assign(hostNode(), { textContent: text }),
+    updateFluentButton: () => {},
+    canvasLabel: () => "Editor",
+    getMentionDisplayLabel: () => null,
+    selectWorkspaceCanvasTab: () => {},
+    selectBrowserCanvasTab: () => {},
+    createM1dReferenceBrowserPanel: () => hostNode(),
+    updateM1dReferenceBrowserPanel: () => {},
+    renderBreadcrumb: () => {},
+    renderWorkspaceBreadcrumb: () => {},
+    rendererErrorText: (error: Error) => error.message,
+    openPackReference: async () => {
+      context.m1dBrowserPaneOpen = true;
+      context.m1dBrowserTabActive = true;
+      (context.render as () => void)();
+      throw new Error("Browser start failed.");
+    },
+  };
+  context.isM1dBrowserVisible = loadFunction(source, "isM1dBrowserVisible", context);
+  const renderCanvasHost = loadFunction(source, "renderCanvasHost", context);
+  const renderSharedBrowserPane = loadFunction(source, "renderSharedBrowserPane", context);
+  context.render = () => {
+    renderCanvasHost();
+    renderSharedBrowserPane();
+  };
+  const openPackCreatorReference = loadFunction(source, "openPackCreatorReference", context) as
+    (referenceId: string) => Promise<void>;
+
+  await assert.rejects(openPackCreatorReference("ref"), /Browser start failed/u);
+
+  assert.equal(canvasWorkArea.hidden, false);
+  assert.equal(browserHost.hidden, true);
+  assert.equal(findTab(canvasTabs, "canvas-tab-pack-editor")!.getAttribute("aria-selected"), "true");
+  assert.match(nodeText(canvasWorkArea), /Browser start failed\./u);
 });
 
 test("shared breadcrumb lives in the workspace command header", async () => {

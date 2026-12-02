@@ -56,6 +56,10 @@ export interface BrowserCanvasProps {
   onCloseBrowser(): void | Promise<void>;
   onShowAccessInformation(): void | Promise<void>;
   onSelectViewport(presetId: string): void | Promise<void>;
+  onViewportMenuOpenChange?(
+    token: object,
+    open: boolean,
+  ): boolean | Promise<boolean>;
   appendOverflowActions?(menu: HTMLElement, toolbar: HTMLElement): void;
 }
 
@@ -482,6 +486,50 @@ function createViewportMenu(props: BrowserCanvasProps): HTMLDetailsElement {
   const viewportMenu = document.createElement("details");
   viewportMenu.id = "m1d-browser-viewport";
   viewportMenu.className = "reference-browser-viewport-menu";
+  const overlayToken = {};
+  let menuGeneration = 0;
+  let desiredOpen = false;
+  let opening: Promise<void> | null = null;
+  const changeOverlay = (open: boolean): boolean | Promise<boolean> =>
+    props.onViewportMenuOpenChange?.(overlayToken, open) ?? true;
+  const close = async (): Promise<void> => {
+    desiredOpen = false;
+    menuGeneration++;
+    opening = null;
+    viewportMenu.open = false;
+    await changeOverlay(false);
+  };
+  const open = async (): Promise<void> => {
+    if (desiredOpen) {
+      await close();
+      return;
+    }
+    desiredOpen = true;
+    const generation = ++menuGeneration;
+    opening = Promise.resolve(changeOverlay(true)).then((accepted) => {
+      if (generation !== menuGeneration || !desiredOpen) return;
+      if (!accepted || !viewportMenu.isConnected) {
+        viewportMenu.open = false;
+        void changeOverlay(false);
+        return;
+      }
+      viewportMenu.open = true;
+    }).finally(() => {
+      if (generation === menuGeneration) opening = null;
+    });
+    await opening;
+  };
+  const closeOnOutsideClick = (event: Event): void => {
+    if (!viewportMenu.isConnected) {
+      document.removeEventListener("click", closeOnOutsideClick);
+      void close();
+      return;
+    }
+    if (!(event.target instanceof Node) || viewportMenu.contains(event.target)) return;
+    if (desiredOpen || opening) {
+      void close();
+    }
+  };
   const viewportTrigger = document.createElement("summary");
   viewportTrigger.className = "reference-browser-viewport-select";
   viewportTrigger.setAttribute("aria-label", "Page viewport");
@@ -491,14 +539,19 @@ function createViewportMenu(props: BrowserCanvasProps): HTMLDetailsElement {
     props.dependencies.textElement("span", "", "reference-browser-viewport-scale"),
     props.dependencies.fluentIcon("chevron-down", "reference-browser-viewport-chevron"),
   );
+  viewportTrigger.addEventListener("click", (event) => {
+    if (props.state?.kind !== "ready") return;
+    event.preventDefault();
+    void open();
+  });
   const viewportOptions = document.createElement("div");
   viewportOptions.className = "reference-browser-viewport-options";
   viewportOptions.setAttribute("role", "menu");
   viewportOptions.setAttribute("aria-label", "Viewport presets");
   for (const preset of props.viewportPresets) {
-    const option = props.dependencies.button(preset.label, () => {
-      viewportMenu.open = false;
-      void props.onSelectViewport(preset.id);
+    const option = props.dependencies.button(preset.label, async () => {
+      await close();
+      await props.onSelectViewport(preset.id);
     }, {
       className: "button button-quiet reference-browser-viewport-option",
       disabled: props.state?.kind !== "ready",
@@ -512,10 +565,18 @@ function createViewportMenu(props: BrowserCanvasProps): HTMLDetailsElement {
     viewportTrigger.setAttribute("aria-disabled", "true");
     viewportMenu.addEventListener("click", (event) => event.preventDefault());
   }
+  viewportMenu.addEventListener("toggle", () => {
+    if (viewportMenu.open) {
+      document.addEventListener("click", closeOnOutsideClick);
+    } else {
+      document.removeEventListener("click", closeOnOutsideClick);
+    }
+    if (!viewportMenu.open && desiredOpen) void close();
+  });
   viewportMenu.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !viewportMenu.open) return;
+    if (event.key !== "Escape" || (!viewportMenu.open && !desiredOpen && !opening)) return;
     event.preventDefault();
-    viewportMenu.open = false;
+    void close();
     viewportTrigger.focus();
   });
   return viewportMenu;
