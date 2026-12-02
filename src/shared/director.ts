@@ -3,6 +3,11 @@ import type { ConversationRecord } from "./conversation.js";
 export const directorIpcChannels = {
   load: "director:load",
   invalidated: "director:invalidated",
+  prepareSend: "director:prepare-send",
+  send: "director:send",
+  removeQueue: "director:remove-queue",
+  loadTimeline: "director:load-timeline",
+  timelineChanged: "director:timeline-changed",
 } as const;
 
 export type DirectorOwnerKind = "project" | "pack";
@@ -16,6 +21,26 @@ export type DirectorWorkState =
   | "offline";
 export type DirectorEvidenceAvailability = "current" | "unknown" | "offline";
 
+export type DirectorReasonCode =
+  | "eligible"
+  | "claim-conflict"
+  | "dependency"
+  | "no-capacity"
+  | "unknown-state"
+  | "busy"
+  | "stale"
+  | "unsupported"
+  | "unavailable";
+
+export interface DirectorAgentBinding {
+  agentName: string;
+  taskName: string;
+  declarationRevision: string;
+  supportedOperations: string[];
+  ready: boolean;
+  readinessReason?: string;
+}
+
 export interface DirectorOwner {
   id: string;
   kind: DirectorOwnerKind;
@@ -26,6 +51,11 @@ export interface DirectorOwner {
   state: DirectorWorkState;
   availability: DirectorEvidenceAvailability;
   lastUpdatedAt: string;
+  ownerEpoch?: string;
+  agentBinding?: DirectorAgentBinding;
+  editions?: Array<{ id: string; name: string }>;
+  packVersion?: string;
+  draftRevision?: number;
 }
 
 export interface DirectorWorkRow {
@@ -107,3 +137,155 @@ export function directorStateForConversation(
   if (record.taskState === "idle" && record.status === "needs-you") return "idle";
   return record.status;
 }
+
+export type DirectorTargetRef =
+  | {
+      kind: "project";
+      projectId: string;
+      editionId: string;
+      taskId?: string;
+      agentId?: string;
+    }
+  | {
+      kind: "pack";
+      packId: string;
+      lifecycle: "draft" | "intake" | "accepted";
+      workspaceId?: string;
+      version?: string;
+      draftRevision?: number;
+      taskId?: string;
+      agentId?: string;
+    };
+
+export type DirectorExecutionMode = "interactive" | "plan" | "autopilot";
+
+export interface DirectorSendPrepareRequest {
+  target: DirectorTargetRef;
+  message: string;
+  modelId: string;
+  reasoningEffort?: string;
+  mode?: DirectorExecutionMode;
+}
+
+export interface DirectorPreparedSend {
+  prepareId: string;
+  requestId: string;
+  target: DirectorTargetRef;
+  ownerId: string;
+  ownerLabel: string;
+  ownerEpoch: string;
+  routeKey: string;
+  agentDeclaration: {
+    agentName: string;
+    taskName: string;
+    declarationRevision: string;
+    supportedOperations: string[];
+  };
+  bindings: {
+    projectId?: string;
+    editionId?: string;
+    projectVersion?: string;
+    packId?: string;
+    workspaceId?: string;
+    version?: string;
+    draftRevision?: number;
+    workRevision: number;
+    contentHash: string;
+  };
+  coordinationSnapshot: {
+    revision: number;
+    activeCount: number;
+    queuedCount: number;
+    targetSummary: string;
+    claimsSummary: string[];
+    monitorFields: string[];
+  };
+  ownerDisclosure: {
+    summary: string;
+    instructions: string;
+    payloadPreview: string;
+    modelId: string;
+    reasoningEffort?: string;
+    mode: DirectorExecutionMode;
+    contextWindowTokens?: number;
+  };
+  message: string;
+  requiresWritableDraft?: boolean;
+}
+
+export interface DirectorSendRequest {
+  prepareId: string;
+  expectedRequestId: string;
+}
+
+export interface DirectorTimelineUpdate {
+  id: string;
+  revision: number;
+  statusLabel: string;
+  message: string;
+  nextStep?: string;
+  decisionId?: string;
+  createdAt: string;
+}
+
+export type DirectorTimelineEntryStatus =
+  | "checking"
+  | "queued"
+  | "running"
+  | "needs-you"
+  | "needs-review"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "not-sent"
+  | "unknown";
+
+export interface DirectorTimelineEntry {
+  id: string;
+  requestId: string;
+  ownerId: string;
+  ownerKind: DirectorOwnerKind;
+  ownerLabel: string;
+  routeKey: string;
+  target: DirectorTargetRef;
+  userMessage: string;
+  status: DirectorTimelineEntryStatus;
+  reasonCode?: DirectorReasonCode;
+  blockerMessage?: string;
+  assistantUpdates: DirectorTimelineUpdate[];
+  createdAt: string;
+  updatedAt: string;
+  canRemove?: boolean;
+  canRetry?: boolean;
+}
+
+export interface DirectorQueueEntry {
+  requestId: string;
+  ownerId: string;
+  ownerLabel: string;
+  routeKey: string;
+  status: "checking" | "queued" | "not-sent";
+  reasonCode: DirectorReasonCode;
+  blockerMessage?: string;
+  blockerIds?: string[];
+  submittedAt: string;
+}
+
+export interface DirectorTimelineSnapshot {
+  revision: number;
+  entries: DirectorTimelineEntry[];
+  queue: DirectorQueueEntry[];
+}
+
+export interface DirectorSendResult {
+  requestId: string;
+  status: "checking" | "queued" | "running" | "needs-review" | "not-sent" | "rejected";
+  reasonCode?: DirectorReasonCode;
+  blockerMessage?: string;
+  timeline: DirectorTimelineSnapshot;
+}
+
+export interface DirectorRemoveQueueRequest {
+  requestId: string;
+}
+

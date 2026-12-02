@@ -429,6 +429,20 @@ const api: DesktopApi = {
     ipcRenderer.on(directorIpcChannels.invalidated, handler);
     return () => ipcRenderer.removeListener(directorIpcChannels.invalidated, handler);
   },
+  prepareDirectorSend: (request) =>
+    ipcRenderer.invoke(directorIpcChannels.prepareSend, request),
+  sendDirectorRequest: (request) =>
+    ipcRenderer.invoke(directorIpcChannels.send, request),
+  removeDirectorQueueItem: (request) =>
+    ipcRenderer.invoke(directorIpcChannels.removeQueue, request),
+  loadDirectorTimeline: () =>
+    ipcRenderer.invoke(directorIpcChannels.loadTimeline),
+  onDirectorTimelineChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: import("../shared/director.js").DirectorTimelineSnapshot) =>
+      listener(snapshot);
+    ipcRenderer.on(directorIpcChannels.timelineChanged, handler);
+    return () => ipcRenderer.removeListener(directorIpcChannels.timelineChanged, handler);
+  },
   loadConversationTranscript: (request) =>
     ipcRenderer.invoke("conversation:transcript", request),
   setConversationRoute: (request) =>

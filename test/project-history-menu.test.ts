@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import type { AutosaveState } from "../src/shared/autosave.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -49,10 +50,13 @@ test("project history updates do not replace an open menu", async () => {
   };
   const retryButton = { hidden: false };
   const openProjectButton = {};
+  const retryImportedProjectButton = { hidden: true };
+  const retryImportedPackButton = { hidden: true };
+  const workspaceBackButton = { hidden: true };
   const historyCalls: string[] = [];
   const menus: MenuHost[] = [];
   let busy = false;
-  const state = {
+  const state: AutosaveState = {
     status: "saved",
     savedAt: null,
     error: null,
@@ -66,6 +70,9 @@ test("project history updates do not replace an open menu", async () => {
     projectAutosaveState: state,
     projectHistoryMenu: null,
     projectConflict: false,
+    importedProjectRetry: null,
+    importedPackRetry: null,
+    directorHistory: [],
     packScreen: false,
     packBusy: false,
     checkingCopilot: false,
@@ -80,6 +87,9 @@ test("project history updates do not replace an open menu", async () => {
       if (selector === "#project-history-menu") return menuContainer;
       if (selector === "#retry-project-save") return retryButton;
       if (selector === "#open-project-button") return openProjectButton;
+      if (selector === "#retry-imported-project-button") return retryImportedProjectButton;
+      if (selector === "#retry-imported-pack-button") return retryImportedPackButton;
+      if (selector === "#workspace-back") return workspaceBackButton;
       throw new Error(`Unexpected selector ${selector}.`);
     },
     isDirty: () => false,
@@ -136,4 +146,16 @@ test("project history updates do not replace an open menu", async () => {
   updateHeader();
   assert.deepEqual(menuState(menu), [["Undo", true], ["Redo", true]]);
   assert.deepEqual(historyCalls, ["undo", "redo"]);
+
+  state.status = "error";
+  state.error = "The saved Project changed on disk.";
+  state.savedAt = null;
+  updateHeader();
+
+  assert.equal(saveStateText(context), "Couldn't save. The saved Project changed on disk.");
+  assert.equal(retryButton.hidden, false);
 });
+
+function saveStateText(context: TestContext): string {
+  return (context.saveState as { textContent: string }).textContent;
+}

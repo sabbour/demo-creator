@@ -5,7 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { a2uiCatalogId, welcomeProjectSetupTemplate } from "../shared/a2ui.js";
 import { guardAgentToolLoops } from "./agent-tool-loop-guard.js";
 
-export type AgentProfileName = "pack" | "pack-component" | "demo";
+export type AgentProfileName = "pack" | "pack-component" | "demo" | "chief-director";
 
 export type AgentTaskName =
   | "pack-intake"
@@ -14,7 +14,9 @@ export type AgentTaskName =
   | "pack-candidate"
   | "demo-welcome-setup"
   | "demo-story-single"
-  | "demo-story-batch";
+  | "demo-story-batch"
+  | "director-coordinate"
+  | "director-monitor";
 
 export type AgentSkillName =
   | "pack-canvas-protocol"
@@ -25,7 +27,8 @@ export type AgentSkillName =
   | "pack-component-extract"
   | "pack-component-fidelity-audit"
   | "demo-story-a2ui"
-  | "demo-shared-browser";
+  | "demo-shared-browser"
+  | "director-coordination";
 
 interface AgentTaskDefinition {
   agent: AgentProfileName;
@@ -183,6 +186,27 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     browserSkill: "demo-shared-browser",
     allowedBrowserTools: commonBrowserTools,
   },
+  "director-coordinate": {
+    agent: "chief-director",
+    taskFile: "director-coordinate.md",
+    baseSkills: ["director-coordination"],
+    browserSkill: null,
+    allowedBrowserTools: [
+      "director_get_work_state",
+      "director_coordinate_request",
+      "director_report_status",
+    ],
+  },
+  "director-monitor": {
+    agent: "chief-director",
+    taskFile: "director-monitor.md",
+    baseSkills: ["director-coordination"],
+    browserSkill: null,
+    allowedBrowserTools: [
+      "director_get_work_state",
+      "director_report_status",
+    ],
+  },
 };
 
 const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]+$/;
@@ -339,7 +363,13 @@ function loadAgentProfile(
     throw new Error(`Agent profile "${agentName}.agent.md" declared mismatched name "${declaredName}".`);
   }
   const description = requireFrontMatterString(frontMatter, "description", `agent profile (${agentName})`);
-  let displayName = agentName === "demo" ? "Demo" : agentName === "pack-component" ? "Component Pack" : "Pack";
+  let displayName = agentName === "demo"
+    ? "Demo"
+    : agentName === "pack-component"
+      ? "Component Pack"
+      : agentName === "chief-director"
+        ? "Chief Director"
+        : "Pack";
   if (frontMatter.displayName !== undefined) {
     displayName = requireFrontMatterString(frontMatter, "displayName", `agent profile (${agentName})`);
   }
@@ -458,7 +488,7 @@ export function assembleAgentTaskRuntime(
 
 /** Returns the host tool names that agent instructions mention, in first-mention order. */
 export function namedAgentTools(text: string): string[] {
-  return [...new Set(Array.from(text.matchAll(/\b(?:browser|canvas|pack)_[a-z_]+\b/gu), ([name]) => name))];
+  return [...new Set(Array.from(text.matchAll(/\b(?:browser|canvas|pack|director)_[a-z_]+\b/gu), ([name]) => name))];
 }
 
 export function agentTaskAllowedTools(taskName: AgentTaskName): readonly string[] {

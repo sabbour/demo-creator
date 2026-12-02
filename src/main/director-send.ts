@@ -1,0 +1,1376 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import type { Tool } from "@github/copilot-sdk";
+import { defineTool } from "@github/copilot-sdk";
+import { z } from "zod";
+import {
+  directorIpcChannels,
+  type DirectorExecutionMode,
+  type DirectorPreparedSend,
+  type DirectorQueueEntry,
+  type DirectorReasonCode,
+  type DirectorRemoveQueueRequest,
+  type DirectorSendPrepareRequest,
+  type DirectorSendRequest,
+  type DirectorSendResult,
+  type DirectorTargetRef,
+  type DirectorTimelineEntry,
+  type DirectorTimelineSnapshot,
+  type DirectorTimelineUpdate,
+} from "../shared/director.js";
+import type { DirectorBoardResourceClaim } from "./director-board.js";
+import {
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  formatAgentTaskSendPrompt,
+  resolveAgentRuntimeDirectory,
+  type AgentTaskName,
+} from "./agent-runtime.js";
+
+const DIRECTOR_SEND_FILE = "director-send-state.json";
+const MAX_TIMELINE_ENTRIES = 80;
+
+export interface DirectorSendOwnerBinding {
+  ownerId: string;
+  ownerKind: "project" | "pack";
+  ownerLabel: string;
+  ownerEpoch: string;
+  routeKey: string;
+  lifecycle: "open" | "closed" | "draft" | "intake" | "accepted";
+  taskName: AgentTaskName;
+  supportedOperations: string[];
+  ready: boolean;
+  readinessReason?: string;
+  bindings: DirectorPreparedSend["bindings"];
+  claims: DirectorBoardResourceClaim[];
+  claimsKnown: boolean;
+  dependenciesReady: boolean;
+  dependencyBlockerIds?: string[];
+  capacityLimit: number;
+  activeCapacityUsed: number;
+}
+
+export interface DirectorSendOwnerPreparation {
+  instructions: string;
+  payloadPreview: string;
+  summary: string;
+  contextWindowTokens?: number;
+  preparedHandle: unknown;
+}
+
+export interface DirectorSendDispatchOutcome {
+  accepted: boolean;
+  reasonCode?: DirectorReasonCode;
+  blockerMessage?: string;
+  uncertain?: boolean;
+}
+
+export interface DirectorOwnerEvent {
+  requestId: string;
+  ownerId: string;
+  ownerEpoch: string;
+  eventRevision: number;
+  state: "running" | "needs-you" | "completed" | "failed" | "interrupted" | "unknown";
+  reasonCode?: DirectorReasonCode;
+  blockerMessage?: string;
+  decisionId?: string;
+  requiresAuthorAction?: boolean;
+  statusLabel?: string;
+  message?: string;
+  nextStep?: string;
+}
+
+export interface DirectorCoordinationTurnRequest {
+  taskName: "director-coordinate" | "director-monitor";
+  systemInstructions: string;
+  agentProfilePrompt: string;
+  prompt: string;
+  tools: Tool[];
+  skillDirectories: string[];
+  enableSkills: boolean;
+}
+
+export interface DirectorSendServiceOptions {
+  userDataDirectory: string;
+  packagedResourcesPath?: string;
+  agentRuntimeDirectory?: string;
+  resolveOwner(target: DirectorTargetRef): Promise<DirectorSendOwnerBinding | null>;
+  prepareOwnerRequest(
+    owner: DirectorSendOwnerBinding,
+    request: {
+      requestId: string;
+      target: DirectorTargetRef;
+      message: string;
+      modelId: string;
+      reasoningEffort?: string;
+      mode: DirectorExecutionMode;
+    },
+  ): Promise<DirectorSendOwnerPreparation>;
+  dispatchOwnerRequest(
+    owner: DirectorSendOwnerBinding,
+    prepared: PreparedEntry,
+  ): Promise<DirectorSendDispatchOutcome>;
+  authorizeStart?(owner: DirectorSendOwnerBinding): Promise<void>;
+  externalClaims?(): readonly DirectorBoardResourceClaim[];
+  runCoordinationTurn(turn: DirectorCoordinationTurnRequest): Promise<void>;
+  onTimelineChanged?(snapshot: DirectorTimelineSnapshot): void;
+  now?: () => number;
+}
+
+export interface PreparedEntry {
+  prepared: DirectorPreparedSend;
+  owner: DirectorSendOwnerBinding;
+  ownerPreparedHandle: unknown;
+  createdAt: string;
+}
+
+interface ActiveReservation {
+  requestId: string;
+  ownerId: string;
+  ownerEpoch: string;
+  claims: DirectorBoardResourceClaim[];
+  capacityWeight: number;
+}
+
+interface QueuedEntry {
+  requestId: string;
+  prepared: DirectorPreparedSend;
+  ownerPreparedHandle: unknown;
+  reasonCode: DirectorReasonCode;
+  blockerMessage: string;
+  blockerIds: string[];
+  submittedAt: string;
+}
+
+interface PersistedDirectorSendState {
+  version: 1;
+  revision: number;
+  entries: DirectorTimelineEntry[];
+  queue: Array<{
+    requestId: string;
+    ownerId: string;
+    ownerLabel: string;
+    routeKey: string;
+    status: "checking" | "queued" | "not-sent";
+    reasonCode: DirectorReasonCode;
+    blockerMessage?: string;
+    blockerIds?: string[];
+    submittedAt: string;
+  }>;
+}
+
+const coordinateActionSchema = z.strictObject({
+  snapshotRevision: z.number().int().nonnegative(),
+  action: z.enum(["start", "queue"]),
+  reasonCode: z.enum([
+    "eligible",
+    "claim-conflict",
+    "dependency",
+    "no-capacity",
+    "unknown-state",
+  ]),
+  blockerIds: z.array(z.string().min(1)).max(20).optional(),
+});
+
+const reportStatusSchema = z.strictObject({
+  revision: z.number().int().nonnegative(),
+  statusCode: z.string().min(1).max(60),
+  message: z.string().min(1).max(1000),
+  nextStep: z.string().min(1).max(300).optional(),
+  decisionId: z.string().min(1).max(120).optional(),
+});
+
+export class DirectorSendService {
+  private readonly prepared = new Map<string, PreparedEntry>();
+  private readonly queued = new Map<string, QueuedEntry>();
+  private readonly activeReservations = new Map<string, ActiveReservation>();
+  private readonly lastEventRevision = new Map<string, number>();
+  private readonly reportedRevisions = new Map<string, Set<number>>();
+  private entries: DirectorTimelineEntry[] = [];
+  private persistedQueue: PersistedDirectorSendState["queue"] = [];
+  private revision = 0;
+  private loaded = false;
+  private guard = Promise.resolve();
+
+  constructor(private readonly options: DirectorSendServiceOptions) {}
+
+  async load(): Promise<DirectorTimelineSnapshot> {
+    return this.inGuard(async () => {
+      await this.ensureLoaded();
+      return this.snapshot();
+    });
+  }
+
+  activeClaims(): readonly DirectorBoardResourceClaim[] {
+    const claims: DirectorBoardResourceClaim[] = [];
+    for (const reservation of this.activeReservations.values()) {
+      claims.push(...reservation.claims);
+    }
+    return claims;
+  }
+
+  async prepareSend(requestValue: unknown): Promise<DirectorPreparedSend> {
+    await this.ensureLoaded();
+    const request = parsePrepareRequest(requestValue);
+    if (request.target.kind === "pack" && request.target.lifecycle === "accepted") {
+      throw new Error(
+        "Accepted Pack versions are read-only. Select or create a writable Pack draft before sending.",
+      );
+    }
+    const owner = await this.options.resolveOwner(request.target);
+    if (!owner) {
+      throw new Error("The selected workspace target is not open or available.");
+    }
+    if (owner.lifecycle === "accepted") {
+      throw new Error(
+        "Accepted Pack versions are read-only. Select or create a writable Pack draft before sending.",
+      );
+    }
+    if (!owner.ready) {
+      throw new Error(owner.readinessReason ?? "The selected target agent is not ready.");
+    }
+    const runtimeDir = resolveAgentRuntimeDirectory(
+      this.options.packagedResourcesPath,
+      this.options.agentRuntimeDirectory,
+    );
+    const assembled = assembleAgentTaskRuntime(owner.taskName, {
+      agentRuntimeDirectory: runtimeDir,
+    });
+    const declarationRevision = sha256Hex(
+      JSON.stringify({
+        agentName: assembled.agentName,
+        taskName: owner.taskName,
+        profilePrompt: assembled.profile.prompt,
+        taskInstructions: assembled.taskInstructions,
+        skills: assembled.skillNames,
+      }),
+    );
+
+    const requestId = randomUUID();
+    const prepareId = randomUUID();
+    const mode: DirectorExecutionMode = request.mode ?? "interactive";
+    const ownerPrep = await this.options.prepareOwnerRequest(owner, {
+      requestId,
+      target: request.target,
+      message: request.message,
+      modelId: request.modelId,
+      ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
+      mode,
+    });
+
+    const snapshotRev = this.revision + 1;
+    const prepared: DirectorPreparedSend = {
+      prepareId,
+      requestId,
+      target: request.target,
+      ownerId: owner.ownerId,
+      ownerLabel: owner.ownerLabel,
+      ownerEpoch: owner.ownerEpoch,
+      routeKey: owner.routeKey,
+      agentDeclaration: {
+        agentName: assembled.agentName,
+        taskName: owner.taskName,
+        declarationRevision,
+        supportedOperations: [...owner.supportedOperations],
+      },
+      bindings: owner.bindings,
+      coordinationSnapshot: {
+        revision: snapshotRev,
+        activeCount: this.activeReservations.size,
+        queuedCount: this.queued.size,
+        targetSummary: `${owner.ownerLabel} (${owner.ownerKind})`,
+        claimsSummary: owner.claimsKnown
+          ? owner.claims.map((c) => `${c.access}:${c.id}`)
+          : ["unknown-state"],
+        monitorFields: [
+          "requestId",
+          "ownerId",
+          "eventRevision",
+          "state",
+          "reasonCode",
+          "requiresAuthorAction",
+        ],
+      },
+      ownerDisclosure: {
+        summary: ownerPrep.summary,
+        instructions: ownerPrep.instructions || formatAgentDisclosure(assembled),
+        payloadPreview: ownerPrep.payloadPreview,
+        modelId: request.modelId,
+        ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
+        mode,
+        ...(typeof ownerPrep.contextWindowTokens === "number"
+          ? { contextWindowTokens: ownerPrep.contextWindowTokens }
+          : {}),
+      },
+      message: request.message,
+    };
+
+    this.prepared.set(prepareId, {
+      prepared,
+      owner,
+      ownerPreparedHandle: ownerPrep.preparedHandle,
+      createdAt: this.nowIso(),
+    });
+    return prepared;
+  }
+
+  async send(requestValue: unknown): Promise<DirectorSendResult> {
+    await this.ensureLoaded();
+    const req = parseSendRequest(requestValue);
+    const entry = this.prepared.get(req.prepareId);
+    if (!entry || entry.prepared.requestId !== req.expectedRequestId) {
+      return {
+        requestId: req.expectedRequestId,
+        status: "rejected",
+        reasonCode: "stale",
+        blockerMessage: "The prepared request is missing or expired. Review a fresh disclosure before sending.",
+        timeline: this.snapshot(),
+      };
+    }
+    this.prepared.delete(req.prepareId);
+
+    // Recheck live owner, epoch, versions, declaration, and readiness after async prep.
+    const liveOwner = await this.options.resolveOwner(entry.prepared.target);
+    const validationError = this.validateLiveOwnerMatchesPrepared(liveOwner, entry.prepared);
+    if (validationError || !liveOwner) {
+      return {
+        requestId: entry.prepared.requestId,
+        status: "rejected",
+        reasonCode: validationError?.reasonCode ?? "unavailable",
+        blockerMessage: validationError?.message ?? "The target workspace is no longer available.",
+        timeline: this.snapshot(),
+      };
+    }
+
+    const requestId = entry.prepared.requestId;
+    const nowIso = this.nowIso();
+    const timelineEntry: DirectorTimelineEntry = {
+      id: randomUUID(),
+      requestId,
+      ownerId: liveOwner.ownerId,
+      ownerKind: liveOwner.ownerKind,
+      ownerLabel: liveOwner.ownerLabel,
+      routeKey: liveOwner.routeKey,
+      target: entry.prepared.target,
+      userMessage: entry.prepared.message,
+      status: "checking",
+      assistantUpdates: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      canRemove: true,
+    };
+
+    await this.inGuard(async () => {
+      this.entries = [...this.entries, timelineEntry].slice(-MAX_TIMELINE_ENTRIES);
+      this.revision += 1;
+      await this.persist();
+    });
+    this.emitTimeline();
+
+    // Run Chief Director coordination turn with strictly bounded snapshot data.
+    const runtimeDir = resolveAgentRuntimeDirectory(
+      this.options.packagedResourcesPath,
+      this.options.agentRuntimeDirectory,
+    );
+    const coordRuntime = assembleAgentTaskRuntime("director-coordinate", {
+      agentRuntimeDirectory: runtimeDir,
+    });
+
+    let coordinationActionRecorded = false;
+    let recordedStatus: DirectorSendResult["status"] = "queued";
+    let recordedReason: DirectorReasonCode = "unknown-state";
+    let recordedBlockerMessage: string | undefined;
+    let dispatchNeeded: { owner: DirectorSendOwnerBinding } | null = null;
+
+    const snapshotRev = entry.prepared.coordinationSnapshot.revision;
+    const coordTools = this.buildCoordinationTools({
+      requestId,
+      prepared: entry.prepared,
+      snapshotRevision: snapshotRev,
+      onCoordinate: async (parsed) => {
+        if (coordinationActionRecorded) {
+          return {
+            disposition: recordedStatus,
+            requestId,
+            reasonCode: recordedReason,
+          };
+        }
+        const admission = await this.inGuard(async () => {
+          const freshOwner = await this.options.resolveOwner(entry.prepared.target);
+          const stale = this.validateLiveOwnerMatchesPrepared(freshOwner, entry.prepared);
+          if (stale || !freshOwner) {
+            return {
+              status: "needs-review" as const,
+              reasonCode: stale?.reasonCode ?? ("stale" as const),
+              blockerMessage: stale?.message ?? "The target changed before admission.",
+              blockerIds: [] as string[],
+              dispatch: false,
+            };
+          }
+          if (this.options.authorizeStart) {
+            try {
+              await this.options.authorizeStart(freshOwner);
+            } catch (err) {
+              return {
+                status: "queued" as const,
+                reasonCode: "unavailable" as const,
+                blockerMessage: err instanceof Error ? err.message : "Start permission is unavailable.",
+                blockerIds: [] as string[],
+                dispatch: false,
+              };
+            }
+          }
+          const check = this.evaluateAdmission(freshOwner);
+          if (parsed.action === "start" && check.eligible) {
+            this.activeReservations.set(requestId, {
+              requestId,
+              ownerId: freshOwner.ownerId,
+              ownerEpoch: freshOwner.ownerEpoch,
+              claims: freshOwner.claims,
+              capacityWeight: 1,
+            });
+            this.updateEntry(requestId, {
+              status: "running",
+              reasonCode: "eligible",
+              blockerMessage: undefined,
+              canRemove: false,
+              canRetry: false,
+            });
+            this.syncPersistedQueue();
+            await this.persist();
+            return {
+              status: "running" as const,
+              reasonCode: "eligible" as const,
+              blockerMessage: undefined,
+              blockerIds: [] as string[],
+              dispatch: true,
+              owner: freshOwner,
+            };
+          }
+
+          const reasonCode = check.eligible ? parsed.reasonCode : check.reasonCode;
+          const blockerMessage = check.eligible
+            ? "Queued by Chief Director coordination."
+            : check.blockerMessage;
+          const blockerIds = check.eligible ? (parsed.blockerIds ?? []) : check.blockerIds;
+          this.queued.set(requestId, {
+            requestId,
+            prepared: entry.prepared,
+            ownerPreparedHandle: entry.ownerPreparedHandle,
+            reasonCode,
+            blockerMessage,
+            blockerIds,
+            submittedAt: this.nowIso(),
+          });
+          this.updateEntry(requestId, {
+            status: "queued",
+            reasonCode,
+            blockerMessage,
+            canRemove: true,
+            canRetry: false,
+          });
+          this.syncPersistedQueue();
+          await this.persist();
+          return {
+            status: "queued" as const,
+            reasonCode,
+            blockerMessage,
+            blockerIds,
+            dispatch: false,
+          };
+        });
+
+        coordinationActionRecorded = true;
+        recordedStatus = admission.status;
+        recordedReason = admission.reasonCode;
+        recordedBlockerMessage = admission.blockerMessage;
+        if (admission.dispatch && admission.owner) {
+          dispatchNeeded = { owner: admission.owner };
+        }
+        this.emitTimeline();
+        return {
+          disposition: recordedStatus,
+          requestId,
+          reasonCode: recordedReason,
+          ...(recordedBlockerMessage ? { blockerMessage: recordedBlockerMessage } : {}),
+        };
+      },
+      onReportStatus: async (report) => {
+        await this.appendAssistantUpdate(requestId, liveOwner.ownerId, report);
+      },
+    });
+
+    const disclosedCoordData = JSON.stringify({
+      requestId,
+      snapshotRevision: snapshotRev,
+      target: {
+        ownerId: liveOwner.ownerId,
+        ownerKind: liveOwner.ownerKind,
+        label: liveOwner.ownerLabel,
+        routeKey: liveOwner.routeKey,
+      },
+      claimsKnown: liveOwner.claimsKnown,
+      claims: liveOwner.claims,
+      dependenciesReady: liveOwner.dependenciesReady,
+      dependencyBlockerIds: liveOwner.dependencyBlockerIds ?? [],
+      capacityLimit: liveOwner.capacityLimit,
+      activeCapacityUsed: liveOwner.activeCapacityUsed + this.activeReservations.size,
+      externalClaims: this.options.externalClaims?.() ?? [],
+    });
+
+    try {
+      await this.options.runCoordinationTurn({
+        taskName: "director-coordinate",
+        systemInstructions: coordRuntime.systemInstructions,
+        agentProfilePrompt: coordRuntime.profile.prompt,
+        prompt: formatAgentTaskSendPrompt(coordRuntime.taskInstructions, disclosedCoordData),
+        tools: coordTools,
+        skillDirectories: coordRuntime.skillDirectories,
+        enableSkills: coordRuntime.enableSkills,
+      });
+    } catch (error) {
+      if (!coordinationActionRecorded) {
+        const message = error instanceof Error
+          ? error.message
+          : "Chief Director coordination failed before recording an action.";
+        await this.inGuard(async () => {
+          this.queued.set(requestId, {
+            requestId,
+            prepared: entry.prepared,
+            ownerPreparedHandle: entry.ownerPreparedHandle,
+            reasonCode: "unknown-state",
+            blockerMessage: message,
+            blockerIds: [],
+            submittedAt: this.nowIso(),
+          });
+          this.updateEntry(requestId, {
+            status: "queued",
+            reasonCode: "unknown-state",
+            blockerMessage: message,
+            canRemove: true,
+            canRetry: true,
+          });
+          this.syncPersistedQueue();
+          await this.persist();
+        });
+        this.emitTimeline();
+        return {
+          requestId,
+          status: "queued",
+          reasonCode: "unknown-state",
+          blockerMessage: message,
+          timeline: this.snapshot(),
+        };
+      }
+    }
+
+    if (!coordinationActionRecorded) {
+      // Model returned without calling director_coordinate_request: keep queued, never silently dispatch.
+      await this.inGuard(async () => {
+        const message = "Coordination did not record an action. The request remains queued.";
+        this.queued.set(requestId, {
+          requestId,
+          prepared: entry.prepared,
+          ownerPreparedHandle: entry.ownerPreparedHandle,
+          reasonCode: "unknown-state",
+          blockerMessage: message,
+          blockerIds: [],
+          submittedAt: this.nowIso(),
+        });
+        this.updateEntry(requestId, {
+          status: "queued",
+          reasonCode: "unknown-state",
+          blockerMessage: message,
+          canRemove: true,
+          canRetry: true,
+        });
+        this.syncPersistedQueue();
+        await this.persist();
+      });
+      this.emitTimeline();
+      return {
+        requestId,
+        status: "queued",
+        reasonCode: "unknown-state",
+        blockerMessage: "Coordination did not record an action. The request remains queued.",
+        timeline: this.snapshot(),
+      };
+    }
+
+    if (dispatchNeeded) {
+      const targetDispatch = dispatchNeeded as { owner: DirectorSendOwnerBinding };
+      await this.dispatchReserved(targetDispatch.owner, entry);
+    }
+
+    const finalEntry = this.entries.find((item) => item.requestId === requestId);
+    return {
+      requestId,
+      status: (finalEntry?.status as DirectorSendResult["status"]) ?? recordedStatus,
+      ...(finalEntry?.reasonCode ? { reasonCode: finalEntry.reasonCode } : {}),
+      ...(finalEntry?.blockerMessage ? { blockerMessage: finalEntry.blockerMessage } : {}),
+      timeline: this.snapshot(),
+    };
+  }
+
+  async removeQueueItem(requestValue: unknown): Promise<DirectorTimelineSnapshot> {
+    await this.ensureLoaded();
+    const { requestId } = parseRemoveQueueRequest(requestValue);
+    await this.inGuard(async () => {
+      this.queued.delete(requestId);
+      const existing = this.entries.find((item) => item.requestId === requestId);
+      if (existing && (existing.status === "queued" || existing.status === "checking")) {
+        this.updateEntry(requestId, {
+          status: "not-sent",
+          blockerMessage: "Removed from queue before dispatch.",
+          canRemove: false,
+          canRetry: true,
+        });
+      }
+      this.syncPersistedQueue();
+      await this.persist();
+    });
+    const snap = this.snapshot();
+    this.emitTimeline();
+    return snap;
+  }
+
+  async recheckQueue(): Promise<void> {
+    await this.ensureLoaded();
+    const toDispatch: Array<{ owner: DirectorSendOwnerBinding; entry: PreparedEntry }> = [];
+
+    await this.inGuard(async () => {
+      const ordered = [...this.queued.values()].sort((a, b) =>
+        a.submittedAt.localeCompare(b.submittedAt));
+      let changed = false;
+
+      for (const item of ordered) {
+        if (!this.queued.has(item.requestId)) continue;
+        const freshOwner = await this.options.resolveOwner(item.prepared.target);
+        const stale = this.validateLiveOwnerMatchesPrepared(freshOwner, item.prepared);
+        if (stale || !freshOwner) {
+          this.queued.delete(item.requestId);
+          this.updateEntry(item.requestId, {
+            status: "needs-review",
+            reasonCode: stale?.reasonCode ?? "stale",
+            blockerMessage: stale?.message ?? "Target or input changed while queued. Review and send again.",
+            canRemove: false,
+            canRetry: true,
+          });
+          changed = true;
+          continue;
+        }
+        if (this.options.authorizeStart) {
+          try {
+            await this.options.authorizeStart(freshOwner);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Start permission is unavailable.";
+            if (item.blockerMessage !== msg) {
+              item.reasonCode = "unavailable";
+              item.blockerMessage = msg;
+              this.updateEntry(item.requestId, {
+                reasonCode: "unavailable",
+                blockerMessage: msg,
+              });
+              changed = true;
+            }
+            continue;
+          }
+        }
+        const check = this.evaluateAdmission(freshOwner);
+        if (!check.eligible) {
+          if (item.reasonCode !== check.reasonCode || item.blockerMessage !== check.blockerMessage) {
+            item.reasonCode = check.reasonCode;
+            item.blockerMessage = check.blockerMessage;
+            item.blockerIds = check.blockerIds;
+            this.updateEntry(item.requestId, {
+              reasonCode: check.reasonCode,
+              blockerMessage: check.blockerMessage,
+            });
+            changed = true;
+          }
+          continue;
+        }
+
+        // Blockers cleared and target/input unchanged: reserve and dispatch once!
+        this.queued.delete(item.requestId);
+        this.activeReservations.set(item.requestId, {
+          requestId: item.requestId,
+          ownerId: freshOwner.ownerId,
+          ownerEpoch: freshOwner.ownerEpoch,
+          claims: freshOwner.claims,
+          capacityWeight: 1,
+        });
+        this.updateEntry(item.requestId, {
+          status: "running",
+          reasonCode: "eligible",
+          blockerMessage: undefined,
+          canRemove: false,
+          canRetry: false,
+        });
+        changed = true;
+        toDispatch.push({
+          owner: freshOwner,
+          entry: {
+            prepared: item.prepared,
+            owner: freshOwner,
+            ownerPreparedHandle: item.ownerPreparedHandle,
+            createdAt: item.submittedAt,
+          },
+        });
+      }
+
+      if (changed) {
+        this.syncPersistedQueue();
+        await this.persist();
+      }
+    });
+
+    if (toDispatch.length > 0) {
+      this.emitTimeline();
+      await Promise.all(
+        toDispatch.map(({ owner, entry }) => this.dispatchReserved(owner, entry)),
+      );
+    }
+  }
+
+  async recordOwnerEvent(event: DirectorOwnerEvent): Promise<void> {
+    await this.ensureLoaded();
+    let accepted = false;
+    let isMaterial = false;
+    let ownerLabel = "";
+    let routeKey = "";
+
+    await this.inGuard(async () => {
+      const entry = this.entries.find((item) => item.requestId === event.requestId);
+      if (!entry) return;
+      if (entry.ownerId !== event.ownerId) return;
+      const reservation = this.activeReservations.get(event.requestId);
+      if (reservation && reservation.ownerEpoch !== event.ownerEpoch) return;
+
+      const lastRev = this.lastEventRevision.get(event.requestId) ?? -1;
+      if (event.eventRevision <= lastRev) return;
+      this.lastEventRevision.set(event.requestId, event.eventRevision);
+      accepted = true;
+      ownerLabel = entry.ownerLabel;
+      routeKey = entry.routeKey;
+
+      const terminal =
+        event.state === "completed" ||
+        event.state === "failed" ||
+        event.state === "interrupted";
+      if (terminal) {
+        this.activeReservations.delete(event.requestId);
+      }
+
+      this.updateEntry(event.requestId, {
+        status: event.state,
+        ...(event.reasonCode ? { reasonCode: event.reasonCode } : {}),
+        blockerMessage: event.blockerMessage,
+        canRemove: false,
+        canRetry: event.state === "failed" || event.state === "interrupted",
+      });
+      await this.persist();
+
+      isMaterial =
+        event.state === "needs-you" ||
+        event.state === "completed" ||
+        event.state === "failed" ||
+        event.state === "interrupted" ||
+        Boolean(event.requiresAuthorAction) ||
+        Boolean(event.blockerMessage);
+    });
+
+    if (!accepted) return;
+    this.emitTimeline();
+
+    if (event.state === "completed" || event.state === "failed" || event.state === "interrupted") {
+      await this.recheckQueue();
+    }
+
+    if (isMaterial) {
+      await this.runMonitorTurn(event, ownerLabel, routeKey);
+    }
+  }
+
+  private async runMonitorTurn(
+    event: DirectorOwnerEvent,
+    ownerLabel: string,
+    routeKey: string,
+  ): Promise<void> {
+    try {
+      const runtimeDir = resolveAgentRuntimeDirectory(
+        this.options.packagedResourcesPath,
+        this.options.agentRuntimeDirectory,
+      );
+      const monitorRuntime = assembleAgentTaskRuntime("director-monitor", {
+        agentRuntimeDirectory: runtimeDir,
+      });
+      const monitorTools = this.buildMonitorTools({
+        requestId: event.requestId,
+        ownerId: event.ownerId,
+        event,
+        ownerLabel,
+        routeKey,
+        onReportStatus: async (report) => {
+          await this.appendAssistantUpdate(event.requestId, event.ownerId, report);
+        },
+      });
+      const boundedStatus = JSON.stringify({
+        requestId: event.requestId,
+        ownerId: event.ownerId,
+        eventRevision: event.eventRevision,
+        state: event.state,
+        reasonCode: event.reasonCode ?? null,
+        requiresAuthorAction: Boolean(event.requiresAuthorAction || event.state === "needs-you"),
+        decisionId: event.decisionId ?? null,
+      });
+      await this.options.runCoordinationTurn({
+        taskName: "director-monitor",
+        systemInstructions: monitorRuntime.systemInstructions,
+        agentProfilePrompt: monitorRuntime.profile.prompt,
+        prompt: formatAgentTaskSendPrompt(monitorRuntime.taskInstructions, boundedStatus),
+        tools: monitorTools,
+        skillDirectories: monitorRuntime.skillDirectories,
+        enableSkills: monitorRuntime.enableSkills,
+      });
+    } catch {
+      // Owner status and link are already visible locally when the monitor model fails.
+    }
+  }
+
+  private async dispatchReserved(
+    owner: DirectorSendOwnerBinding,
+    entry: PreparedEntry,
+  ): Promise<void> {
+    const requestId = entry.prepared.requestId;
+    try {
+      const outcome = await this.options.dispatchOwnerRequest(owner, entry);
+      if (!outcome.accepted) {
+        await this.inGuard(async () => {
+          if (!outcome.uncertain) {
+            this.activeReservations.delete(requestId);
+          }
+          this.updateEntry(requestId, {
+            status: outcome.uncertain ? "unknown" : "failed",
+            ...(outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}),
+            blockerMessage: outcome.blockerMessage ?? "The owning workspace rejected the request.",
+            canRemove: false,
+            canRetry: !outcome.uncertain,
+          });
+          await this.persist();
+        });
+        this.emitTimeline();
+        if (!outcome.uncertain) {
+          await this.recheckQueue();
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Dispatch failed.";
+      await this.inGuard(async () => {
+        this.activeReservations.delete(requestId);
+        this.updateEntry(requestId, {
+          status: "failed",
+          reasonCode: "unavailable",
+          blockerMessage: message,
+          canRemove: false,
+          canRetry: true,
+        });
+        await this.persist();
+      });
+      this.emitTimeline();
+      await this.recheckQueue();
+    }
+  }
+
+  private buildCoordinationTools(ctx: {
+    requestId: string;
+    prepared: DirectorPreparedSend;
+    snapshotRevision: number;
+    onCoordinate: (args: z.infer<typeof coordinateActionSchema>) => Promise<unknown>;
+    onReportStatus: (args: z.infer<typeof reportStatusSchema>) => Promise<void>;
+  }): Tool[] {
+    return [
+      defineTool("director_get_work_state", {
+        description: "Read the revisioned work state attached to this coordination turn.",
+        parameters: z.strictObject({}),
+        handler: async () => ({
+          snapshotRevision: ctx.snapshotRevision,
+          requestId: ctx.requestId,
+          targetSummary: ctx.prepared.coordinationSnapshot.targetSummary,
+          claimsSummary: ctx.prepared.coordinationSnapshot.claimsSummary,
+          activeCount: ctx.prepared.coordinationSnapshot.activeCount,
+          queuedCount: ctx.prepared.coordinationSnapshot.queuedCount,
+        }),
+      }) as Tool<unknown>,
+      defineTool("director_coordinate_request", {
+        description: "Request start or queue for the bound submission.",
+        parameters: coordinateActionSchema,
+        handler: async (args) => {
+          if (args.snapshotRevision !== ctx.snapshotRevision) {
+            throw new Error("Snapshot revision mismatch.");
+          }
+          return ctx.onCoordinate(args);
+        },
+      }) as Tool<unknown>,
+      defineTool("director_report_status", {
+        description: "Add a short author update to the bound timeline entry.",
+        parameters: reportStatusSchema,
+        handler: async (args) => {
+          await ctx.onReportStatus(args);
+          return { recorded: true, revision: args.revision };
+        },
+      }) as Tool<unknown>,
+    ];
+  }
+
+  private buildMonitorTools(ctx: {
+    requestId: string;
+    ownerId: string;
+    event: DirectorOwnerEvent;
+    ownerLabel: string;
+    routeKey: string;
+    onReportStatus: (args: z.infer<typeof reportStatusSchema>) => Promise<void>;
+  }): Tool[] {
+    return [
+      defineTool("director_get_work_state", {
+        description: "Read the bound owner status fields for this monitor turn.",
+        parameters: z.strictObject({}),
+        handler: async () => ({
+          requestId: ctx.requestId,
+          ownerId: ctx.ownerId,
+          ownerLabel: ctx.ownerLabel,
+          routeKey: ctx.routeKey,
+          eventRevision: ctx.event.eventRevision,
+          state: ctx.event.state,
+          reasonCode: ctx.event.reasonCode ?? null,
+          requiresAuthorAction: Boolean(ctx.event.requiresAuthorAction || ctx.event.state === "needs-you"),
+          decisionId: ctx.event.decisionId ?? null,
+        }),
+      }) as Tool<unknown>,
+      defineTool("director_report_status", {
+        description: "Add a short author update to the bound timeline entry.",
+        parameters: reportStatusSchema,
+        handler: async (args) => {
+          if (args.revision !== ctx.event.eventRevision) {
+            throw new Error("Event revision mismatch.");
+          }
+          await ctx.onReportStatus(args);
+          return { recorded: true, revision: args.revision };
+        },
+      }) as Tool<unknown>,
+    ];
+  }
+
+  private async appendAssistantUpdate(
+    requestId: string,
+    ownerId: string,
+    report: z.infer<typeof reportStatusSchema>,
+  ): Promise<void> {
+    let changed = false;
+    await this.inGuard(async () => {
+      const entry = this.entries.find((item) => item.requestId === requestId && item.ownerId === ownerId);
+      if (!entry) return;
+      let seen = this.reportedRevisions.get(requestId);
+      if (!seen) {
+        seen = new Set<number>();
+        this.reportedRevisions.set(requestId, seen);
+      }
+      if (seen.has(report.revision)) return;
+      seen.add(report.revision);
+
+      const update: DirectorTimelineUpdate = {
+        id: randomUUID(),
+        revision: report.revision,
+        statusLabel: report.statusCode,
+        message: report.message,
+        ...(report.nextStep ? { nextStep: report.nextStep } : {}),
+        ...(report.decisionId ? { decisionId: report.decisionId } : {}),
+        createdAt: this.nowIso(),
+      };
+      entry.assistantUpdates = [...entry.assistantUpdates, update];
+      entry.updatedAt = this.nowIso();
+      this.revision += 1;
+      changed = true;
+      await this.persist();
+    });
+    if (changed) this.emitTimeline();
+  }
+
+  private evaluateAdmission(owner: DirectorSendOwnerBinding): {
+    eligible: boolean;
+    reasonCode: DirectorReasonCode;
+    blockerMessage: string;
+    blockerIds: string[];
+  } {
+    if (!owner.claimsKnown) {
+      return {
+        eligible: false,
+        reasonCode: "unknown-state",
+        blockerMessage: "Required resource claims are unknown.",
+        blockerIds: [owner.ownerId],
+      };
+    }
+    if (!owner.dependenciesReady) {
+      return {
+        eligible: false,
+        reasonCode: "dependency",
+        blockerMessage: "A required upstream result is not ready.",
+        blockerIds: owner.dependencyBlockerIds ?? [],
+      };
+    }
+    const activeForOwner = [...this.activeReservations.values()].filter(
+      (res) => res.ownerId === owner.ownerId,
+    ).length;
+    if (owner.activeCapacityUsed + activeForOwner >= owner.capacityLimit) {
+      return {
+        eligible: false,
+        reasonCode: "no-capacity",
+        blockerMessage: `${owner.ownerLabel} is busy with an active operation.`,
+        blockerIds: [owner.ownerId],
+      };
+    }
+    const existingClaims = [
+      ...this.activeClaims(),
+      ...(this.options.externalClaims?.() ?? []),
+    ];
+    for (const claim of owner.claims) {
+      if (claim.unknown) {
+        return {
+          eligible: false,
+          reasonCode: "unknown-state",
+          blockerMessage: "A required resource claim is unknown.",
+          blockerIds: [claim.id],
+        };
+      }
+      for (const active of existingClaims) {
+        if (active.unknown) {
+          return {
+            eligible: false,
+            reasonCode: "unknown-state",
+            blockerMessage: "An active run holds an unknown resource claim.",
+            blockerIds: [active.id],
+          };
+        }
+        if (claimsOverlap(claim.id, active.id) &&
+            (claim.access !== "read" || active.access !== "read")) {
+          return {
+            eligible: false,
+            reasonCode: "claim-conflict",
+            blockerMessage: `Resource "${claim.id}" is held by another active operation.`,
+            blockerIds: [claim.id],
+          };
+        }
+      }
+    }
+    return {
+      eligible: true,
+      reasonCode: "eligible",
+      blockerMessage: "",
+      blockerIds: [],
+    };
+  }
+
+  private validateLiveOwnerMatchesPrepared(
+    live: DirectorSendOwnerBinding | null,
+    prepared: DirectorPreparedSend,
+  ): { reasonCode: DirectorReasonCode; message: string } | null {
+    if (!live) {
+      return { reasonCode: "unavailable", message: "The selected workspace is no longer available." };
+    }
+    if (live.lifecycle === "accepted") {
+      return {
+        reasonCode: "unsupported",
+        message: "Accepted Pack versions are read-only. Select a writable draft.",
+      };
+    }
+    if (!live.ready) {
+      return {
+        reasonCode: "unavailable",
+        message: live.readinessReason ?? "The target agent is not ready.",
+      };
+    }
+    if (live.ownerEpoch !== prepared.ownerEpoch) {
+      return { reasonCode: "stale", message: "The workspace was reopened or replaced." };
+    }
+    if (live.bindings.projectVersion !== prepared.bindings.projectVersion ||
+        live.bindings.draftRevision !== prepared.bindings.draftRevision ||
+        live.bindings.workRevision !== prepared.bindings.workRevision ||
+        live.bindings.contentHash !== prepared.bindings.contentHash) {
+      return {
+        reasonCode: "stale",
+        message: "The workspace content or draft changed after disclosure.",
+      };
+    }
+    const runtimeDir = resolveAgentRuntimeDirectory(
+      this.options.packagedResourcesPath,
+      this.options.agentRuntimeDirectory,
+    );
+    const assembled = assembleAgentTaskRuntime(live.taskName, {
+      agentRuntimeDirectory: runtimeDir,
+    });
+    const currentDeclarationRev = sha256Hex(
+      JSON.stringify({
+        agentName: assembled.agentName,
+        taskName: live.taskName,
+        profilePrompt: assembled.profile.prompt,
+        taskInstructions: assembled.taskInstructions,
+        skills: assembled.skillNames,
+      }),
+    );
+    if (currentDeclarationRev !== prepared.agentDeclaration.declarationRevision) {
+      return {
+        reasonCode: "stale",
+        message: "The agent declaration changed after disclosure.",
+      };
+    }
+    return null;
+  }
+
+  private updateEntry(
+    requestId: string,
+    patch: {
+      status?: DirectorTimelineEntry["status"];
+      reasonCode?: DirectorReasonCode;
+      blockerMessage?: string | undefined;
+      canRemove?: boolean;
+      canRetry?: boolean;
+    },
+  ): void {
+    this.entries = this.entries.map((item) => {
+      if (item.requestId !== requestId) return item;
+      const next: DirectorTimelineEntry = {
+        ...item,
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.reasonCode !== undefined ? { reasonCode: patch.reasonCode } : {}),
+        ...(patch.canRemove !== undefined ? { canRemove: patch.canRemove } : {}),
+        ...(patch.canRetry !== undefined ? { canRetry: patch.canRetry } : {}),
+        updatedAt: this.nowIso(),
+      };
+      if ("blockerMessage" in patch) {
+        if (patch.blockerMessage === undefined) {
+          delete next.blockerMessage;
+        } else {
+          next.blockerMessage = patch.blockerMessage;
+        }
+      }
+      return next;
+    });
+    this.revision += 1;
+  }
+
+  private syncPersistedQueue(): void {
+    const liveQueue: DirectorQueueEntry[] = [...this.queued.values()].map((q) => ({
+      requestId: q.requestId,
+      ownerId: q.prepared.ownerId,
+      ownerLabel: q.prepared.ownerLabel,
+      routeKey: q.prepared.routeKey,
+      status: "queued" as const,
+      reasonCode: q.reasonCode,
+      blockerMessage: q.blockerMessage,
+      blockerIds: q.blockerIds,
+      submittedAt: q.submittedAt,
+    }));
+    const notSentRestored = this.persistedQueue.filter((item) => item.status === "not-sent");
+    this.persistedQueue = [...liveQueue, ...notSentRestored];
+  }
+
+  private snapshot(): DirectorTimelineSnapshot {
+    return {
+      revision: this.revision,
+      entries: structuredClone(this.entries),
+      queue: structuredClone(this.persistedQueue),
+    };
+  }
+
+  private emitTimeline(): void {
+    this.options.onTimelineChanged?.(this.snapshot());
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    this.loaded = true;
+    const filePath = path.join(this.options.userDataDirectory, DIRECTOR_SEND_FILE);
+    try {
+      const raw = await readFile(filePath, "utf8");
+      const parsed = JSON.parse(raw) as PersistedDirectorSendState;
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.entries)) {
+        this.revision = typeof parsed.revision === "number" ? parsed.revision : 0;
+        // On restart, retained checking/queued entries become not-sent; running becomes unknown.
+        this.entries = parsed.entries.map((entry) => {
+          if (entry.status === "checking" || entry.status === "queued") {
+            return {
+              ...entry,
+              status: "not-sent" as const,
+              blockerMessage: "App restarted before dispatch. Review and send again.",
+              canRemove: false,
+              canRetry: true,
+            };
+          }
+          if (entry.status === "running") {
+            return {
+              ...entry,
+              status: "unknown" as const,
+              blockerMessage: "Reconcile the previous request with the owning workspace before retrying.",
+              canRemove: false,
+              canRetry: false,
+            };
+          }
+          return entry;
+        });
+        this.persistedQueue = (parsed.queue ?? []).map((q) => ({
+          ...q,
+          status: "not-sent" as const,
+          blockerMessage: "App restarted before dispatch.",
+        }));
+      }
+    } catch {
+      // Fresh store.
+    }
+  }
+
+  private async persist(): Promise<void> {
+    const filePath = path.join(this.options.userDataDirectory, DIRECTOR_SEND_FILE);
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const data: PersistedDirectorSendState = {
+      version: 1,
+      revision: this.revision,
+      entries: this.entries,
+      queue: this.persistedQueue,
+    };
+    const temp = `${filePath}.${randomUUID()}.tmp`;
+    await writeFile(temp, JSON.stringify(data, null, 2), "utf8");
+    await rename(temp, filePath);
+  }
+
+  private inGuard<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.guard.then(work, work);
+    this.guard = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private nowIso(): string {
+    return new Date(this.options.now?.() ?? Date.now()).toISOString();
+  }
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function claimsOverlap(left: string, right: string): boolean {
+  if (left === right) return true;
+  const parsePhysical = (value: string) => {
+    const match = /^(project-(root|file)):(.+)$/u.exec(value);
+    if (!match?.[2] || !match[3]) return undefined;
+    return {
+      kind: match[2] as "root" | "file",
+      value: path.resolve(match[3]).toLowerCase(),
+    };
+  };
+  const a = parsePhysical(left);
+  const b = parsePhysical(right);
+  if (!a || !b) return false;
+  if (a.kind === "file" && b.kind === "file") return a.value === b.value;
+  const root = a.kind === "root" ? a : b;
+  const other = root === a ? b : a;
+  return other.value === root.value || other.value.startsWith(`${root.value}${path.sep}`);
+}
+
+const targetRefSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("project"),
+    projectId: z.string().min(1),
+    editionId: z.string().min(1),
+    taskId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("pack"),
+    packId: z.string().min(1),
+    lifecycle: z.enum(["draft", "intake", "accepted"]),
+    workspaceId: z.string().min(1).optional(),
+    version: z.string().min(1).optional(),
+    draftRevision: z.number().int().nonnegative().optional(),
+    taskId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+  }),
+]);
+
+const prepareRequestSchema = z.strictObject({
+  target: targetRefSchema,
+  message: z.string().trim().min(1, "Enter a message to send.").max(12000),
+  modelId: z.string().min(1, "Select an available model."),
+  reasoningEffort: z.string().min(1).optional(),
+  mode: z.enum(["interactive", "plan", "autopilot"]).optional(),
+});
+
+const sendRequestSchema = z.strictObject({
+  prepareId: z.string().min(1),
+  expectedRequestId: z.string().min(1),
+});
+
+const removeQueueSchema = z.strictObject({
+  requestId: z.string().min(1),
+});
+
+function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
+  const parsed = prepareRequestSchema.parse(value);
+  const target: DirectorTargetRef = parsed.target.kind === "project"
+    ? {
+        kind: "project",
+        projectId: parsed.target.projectId,
+        editionId: parsed.target.editionId,
+        ...(parsed.target.taskId ? { taskId: parsed.target.taskId } : {}),
+        ...(parsed.target.agentId ? { agentId: parsed.target.agentId } : {}),
+      }
+    : {
+        kind: "pack",
+        packId: parsed.target.packId,
+        lifecycle: parsed.target.lifecycle,
+        ...(parsed.target.workspaceId ? { workspaceId: parsed.target.workspaceId } : {}),
+        ...(parsed.target.version ? { version: parsed.target.version } : {}),
+        ...(parsed.target.draftRevision !== undefined ? { draftRevision: parsed.target.draftRevision } : {}),
+        ...(parsed.target.taskId ? { taskId: parsed.target.taskId } : {}),
+        ...(parsed.target.agentId ? { agentId: parsed.target.agentId } : {}),
+      };
+  return {
+    target,
+    message: parsed.message,
+    modelId: parsed.modelId,
+    ...(parsed.reasoningEffort ? { reasoningEffort: parsed.reasoningEffort } : {}),
+    ...(parsed.mode ? { mode: parsed.mode } : {}),
+  };
+}
+
+function parseSendRequest(value: unknown): DirectorSendRequest {
+  return sendRequestSchema.parse(value);
+}
+
+function parseRemoveQueueRequest(value: unknown): DirectorRemoveQueueRequest {
+  return removeQueueSchema.parse(value);
+}
+
+export function registerDirectorSendIpc(options: {
+  ipcMain: Pick<IpcMain, "handle">;
+  requireTrustedWindow(event: IpcMainInvokeEvent): unknown;
+  service: DirectorSendService;
+}): void {
+  options.ipcMain.handle(directorIpcChannels.prepareSend, async (event, request) => {
+    options.requireTrustedWindow(event);
+    return options.service.prepareSend(request);
+  });
+  options.ipcMain.handle(directorIpcChannels.send, async (event, request) => {
+    options.requireTrustedWindow(event);
+    return options.service.send(request);
+  });
+  options.ipcMain.handle(directorIpcChannels.removeQueue, async (event, request) => {
+    options.requireTrustedWindow(event);
+    return options.service.removeQueueItem(request);
+  });
+  options.ipcMain.handle(directorIpcChannels.loadTimeline, async (event) => {
+    options.requireTrustedWindow(event);
+    return options.service.load();
+  });
+}

@@ -2245,6 +2245,51 @@ export class CopilotService {
     }
   }
 
+  async runDirectorTurn(options: {
+    modelId: string;
+    systemInstructions: string;
+    agentProfilePrompt: string;
+    prompt: string;
+    tools: Tool[];
+    skillDirectories: string[];
+    enableSkills: boolean;
+  }): Promise<void> {
+    if (!this.readinessSnapshot.ready) {
+      throw new Error("Copilot is not ready.");
+    }
+    const client = await this.ensureClient(this.readinessGeneration);
+    const paths = runtimePaths(this.userDataDirectory, `director-${randomUUID()}`);
+    await prepareRuntimePaths(paths);
+    const session = await client.createSession(
+      sessionOptions(
+        options.modelId,
+        paths.clientWorkingDirectory,
+        paths.ghConfigDirectory,
+        [options.systemInstructions, options.agentProfilePrompt].join("\n\n"),
+        undefined,
+        undefined,
+        options.tools,
+        {
+          agentName: "chief-director",
+          profile: {
+            name: "chief-director",
+            displayName: "Chief Director",
+            description: "Chief Director",
+            prompt: options.agentProfilePrompt,
+          },
+          enableSkills: options.enableSkills,
+          skillDirectories: options.skillDirectories,
+        },
+      ),
+    );
+    try {
+      await session.sendAndWait(options.prompt, z.unknown(), 60_000);
+    } finally {
+      await session.disconnect().catch(() => {});
+      await rm(paths.root, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   private async generateStory(
     prompt: string,
     modelId: string,

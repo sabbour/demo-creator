@@ -132,10 +132,19 @@ import type { AutosaveState } from "../shared/autosave.js";
 import {
   acceptDirectorProjection,
   expireDirectorProjection,
+  type DirectorPreparedSend,
   type DirectorProjection,
   type DirectorOwner,
+  type DirectorTimelineEntry,
+  type DirectorTimelineSnapshot,
   type DirectorWorkRow,
 } from "../shared/director.js";
+import {
+  buildDirectorTargetOptions,
+  DirectorDraftStore,
+  directorTimelineStatusLabel,
+  shouldSendOnComposerKeydown,
+} from "./director-composer.js";
 import {
   directorActiveWork,
   directorNavigation,
@@ -2193,6 +2202,13 @@ let selectedProjectBoardLoading = false;
 let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
+let directorTimeline: DirectorTimelineSnapshot | null = null;
+const directorDrafts = new DirectorDraftStore();
+let directorSelectedTargetKey: string | null = null;
+let directorPreparedSend: DirectorPreparedSend | null = null;
+let directorSendError = "";
+let directorSendPending = false;
+let directorComposerComposing = false;
 const directorHistory: Array<{
   destination: DirectorDestination;
 }> = [];
@@ -3742,7 +3758,8 @@ function setNotice(text: string, isError = false): void {
 function updateHeader(): void {
   projectLabel.textContent = project?.name ?? "No project open";
   saveState.textContent = project
-    ? projectAutosaveState.status === "error" ? "Couldn't save ·"
+    ? projectAutosaveState.status === "error"
+      ? `Couldn't save. ${projectAutosaveState.error || "The project could not be saved."}`
       : projectAutosaveState.pending || autosaveQueued > 0 || isDirty() ? "Saving…"
       : projectAutosaveState.savedAt ? `Saved at ${new Date(projectAutosaveState.savedAt).toLocaleTimeString()}` : "Saved"
     : "";
@@ -3753,7 +3770,7 @@ function updateHeader(): void {
   saveState.setAttribute("aria-label", saveDetail);
   saveState.title = saveDetail;
   mustGet<HTMLButtonElement>("#retry-project-save").hidden =
-    isHomeDestination() || !project || projectAutosaveState.status !== "error";
+    !project || projectAutosaveState.status !== "error";
   const historyActions = [
     { label: "Undo", disabled: !projectAutosaveState.canUndo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("undo")) },
     { label: "Redo", disabled: !projectAutosaveState.canRedo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("redo")) }
@@ -16072,6 +16089,17 @@ function renderContent(): void {
     const layout = document.createElement("div");
     layout.className = "director-welcome director-mock-split";
 
+    const targetOptions = buildDirectorTargetOptions(directorProjection);
+    const selectedTarget =
+      targetOptions.find((item) => item.key === directorSelectedTargetKey) ??
+      targetOptions.find((item) => item.ready) ??
+      targetOptions[0] ??
+      null;
+    if (selectedTarget && directorSelectedTargetKey !== selectedTarget.key) {
+      directorSelectedTargetKey = selectedTarget.key;
+    }
+    const activeDraftKey = selectedTarget ? selectedTarget.key : "director:unselected";
+
     const threadPane = document.createElement("section");
     threadPane.className = "director-pane director-thread-pane";
     const threadHead = document.createElement("header");
@@ -16088,51 +16116,146 @@ function renderContent(): void {
     );
     const thread = document.createElement("div");
     thread.className = "director-thread";
-    thread.append(
-      directorMessage(
-        "You",
-        "10:07 AM",
-        "Get the checkout demo ready for review. Keep me posted on the narration and the new UI components.",
-        true,
-      ),
-      directorMessage("Chief Director", "10:17 AM", directorSummaryText(), false),
-    );
+    const entries = directorTimeline?.entries ?? [];
+    if (!entries.length) {
+      thread.append(
+        directorMessage(
+          "Chief Director",
+          "",
+          directorSummaryText(),
+          false,
+        ),
+      );
+    } else {
+      for (const entry of entries) {
+        thread.append(
+          directorMessage(
+            "You",
+            new Date(entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            entry.userMessage,
+            true,
+          ),
+        );
+        thread.append(renderDirectorTimelineStatusCard(entry));
+      }
+    }
+
+    if (directorPreparedSend) {
+      thread.append(renderDirectorDisclosureCard(directorPreparedSend));
+    }
+
     const composer = document.createElement("form");
     composer.className = "director-composer";
     composer.setAttribute("aria-label", "Chief Director composer");
-    composer.addEventListener("submit", (event) => event.preventDefault());
+    const submitPrepare = async () => {
+      if (directorSendPending || !selectedTarget || !selectedTarget.ready) return;
+      const text = directorDrafts.get(activeDraftKey).trim();
+      if (!text) return;
+      directorSendPending = true;
+      directorSendError = "";
+      renderContent();
+      try {
+        const modelId = selectedModelId || modelChoices[0]?.id || "";
+        directorPreparedSend = await window.demoCreator.prepareDirectorSend({
+          target: selectedTarget.target,
+          message: directorDrafts.get(activeDraftKey),
+          modelId,
+          ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {}),
+          mode: packChatExecutionMode,
+        });
+      } catch (error) {
+        directorSendError = error instanceof Error ? error.message : "Could not prepare request.";
+      } finally {
+        directorSendPending = false;
+        renderContent();
+      }
+    };
+    composer.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitPrepare();
+    });
     const recipient = document.createElement("div");
     recipient.className = "director-recipient";
-    recipient.append(
-      textElement("span", "To", "director-to-label"),
-      textElement("strong", "Chief Director", "director-recipient-name"),
-    );
+    recipient.append(textElement("span", "To", "director-to-label"));
+    if (targetOptions.length > 0) {
+      const select = document.createElement("select");
+      select.className = "director-recipient-select";
+      select.setAttribute("aria-label", "Target workspace");
+      for (const option of targetOptions) {
+        const opt = document.createElement("option");
+        opt.value = option.key;
+        opt.textContent = option.label;
+        opt.selected = selectedTarget?.key === option.key;
+        select.append(opt);
+      }
+      select.addEventListener("change", () => {
+        directorSelectedTargetKey = select.value;
+        directorPreparedSend = null;
+        directorSendError = "";
+        renderContent();
+      });
+      recipient.append(select);
+    } else {
+      recipient.append(textElement("strong", "No verified target", "director-recipient-name"));
+    }
+
     const composerInner = document.createElement("div");
     composerInner.className = "director-composer-inner";
     const textarea = document.createElement("textarea");
     textarea.rows = 2;
     textarea.maxLength = 12000;
-    textarea.disabled = true;
+    textarea.value = directorDrafts.get(activeDraftKey);
+    textarea.disabled = !selectedTarget?.ready || directorSendPending;
     textarea.setAttribute("aria-label", "Message Chief Director");
-    textarea.placeholder = "Write a message…";
+    textarea.placeholder = selectedTarget?.ready
+      ? `Message ${selectedTarget.label}…`
+      : selectedTarget?.reason ?? "Open a Project or Pack draft to send…";
+    textarea.addEventListener("compositionstart", () => {
+      directorComposerComposing = true;
+    });
+    textarea.addEventListener("compositionend", () => {
+      directorComposerComposing = false;
+    });
+    textarea.addEventListener("input", () => {
+      directorDrafts.set(activeDraftKey, textarea.value);
+      if (directorPreparedSend && directorPreparedSend.message !== textarea.value) {
+        directorPreparedSend = null;
+      }
+    });
+    textarea.addEventListener("keydown", (event) => {
+      const action = shouldSendOnComposerKeydown(event, directorComposerComposing);
+      if (action === "send") {
+        event.preventDefault();
+        void submitPrepare();
+      }
+    });
     const controls = document.createElement("div");
     controls.className = "director-composer-controls";
-    for (const label of ["Chief Director", "Interactive", "GPT-6.2 Sol · Default"]) {
+    for (const label of ["Chief Director", packChatExecutionMode === "plan" ? "Plan" : packChatExecutionMode === "autopilot" ? "Autopilot" : "Interactive", selectedModelId || "Default"]) {
       controls.append(button(label, () => {}, {
         className: "button director-composer-control",
         disabled: true,
       }));
     }
-    const send = button("", () => {}, {
+    const send = button("", () => {
+      void submitPrepare();
+    }, {
       className: "button button-primary icon-button director-send",
       iconName: "send",
       ariaLabel: "Send message",
-      disabled: true,
+      disabled: !selectedTarget?.ready || directorSendPending,
     });
     send.type = "submit";
     controls.append(send);
     composerInner.append(textarea, controls);
-    composer.append(recipient, composerInner);
+    composer.append(recipient);
+    if (selectedTarget && !selectedTarget.ready && selectedTarget.reason) {
+      composer.append(textElement("p", selectedTarget.reason, "director-send-note"));
+    }
+    if (directorSendError) {
+      composer.append(textElement("p", directorSendError, "director-send-error"));
+    }
+    composer.append(composerInner);
     threadPane.append(threadHead, thread, composer);
 
     const glance = document.createElement("aside");
@@ -16217,6 +16340,91 @@ function renderContent(): void {
       article.append(avatar, content);
     }
     return article;
+  }
+
+  function renderDirectorTimelineStatusCard(entry: DirectorTimelineEntry): HTMLElement {
+    const card = document.createElement("article");
+    card.className = "director-message director-timeline-card";
+    const content = document.createElement("div");
+    content.className = "director-message-content";
+    const head = document.createElement("div");
+    head.className = "director-message-head";
+    head.append(
+      textElement("strong", `${entry.ownerLabel} · ${directorTimelineStatusLabel(entry.status)}`),
+      textElement("time", new Date(entry.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })),
+    );
+    content.append(head);
+    if (entry.blockerMessage) {
+      content.append(textElement("p", entry.blockerMessage));
+    }
+    for (const update of entry.assistantUpdates) {
+      content.append(textElement("p", `${update.statusLabel}: ${update.message}${update.nextStep ? ` Next: ${update.nextStep}` : ""}`));
+    }
+    const actions = document.createElement("div");
+    actions.className = "director-timeline-actions";
+    actions.append(button("Open workspace", () => {
+      const owner = directorProjection?.owners.find((item) => item.routeKey === entry.routeKey || item.id === entry.ownerId);
+      if (owner) void openDirectorOwner(owner);
+    }, { className: "button" }));
+    if (entry.canRemove) {
+      actions.append(button("Remove from queue", () => {
+        void window.demoCreator.removeDirectorQueueItem({ requestId: entry.requestId }).then((snap) => {
+          directorTimeline = snap;
+          renderContent();
+        });
+      }, { className: "button" }));
+    }
+    content.append(actions);
+    const avatar = document.createElement("span");
+    avatar.className = "director-message-avatar";
+    avatar.append(fluentIcon("director"));
+    card.append(avatar, content);
+    return card;
+  }
+
+  function renderDirectorDisclosureCard(prepared: DirectorPreparedSend): HTMLElement {
+    const card = document.createElement("section");
+    card.className = "director-disclosure-card";
+    card.append(
+      textElement("h3", "Review before sending"),
+      textElement("p", `Coordination snapshot (#${prepared.coordinationSnapshot.revision}): ${prepared.coordinationSnapshot.targetSummary} · Claims: ${prepared.coordinationSnapshot.claimsSummary.join(", ") || "none"}`),
+      textElement("p", `Owner disclosure (${prepared.ownerDisclosure.summary}): ${prepared.ownerDisclosure.payloadPreview}`),
+    );
+    const actions = document.createElement("div");
+    actions.className = "director-timeline-actions";
+    actions.append(
+      button("Confirm Send", () => {
+        if (directorSendPending) return;
+        directorSendPending = true;
+        directorSendError = "";
+        const submittedKey = directorSelectedTargetKey ?? "director:unselected";
+        const submittedText = prepared.message;
+        renderContent();
+        void window.demoCreator.sendDirectorRequest({
+          prepareId: prepared.prepareId,
+          expectedRequestId: prepared.requestId,
+        }).then((result) => {
+          directorTimeline = result.timeline;
+          if (result.status !== "rejected") {
+            directorDrafts.clearSubmitted(submittedKey, submittedText);
+            directorPreparedSend = null;
+          } else {
+            directorSendError = result.blockerMessage ?? "The request was rejected.";
+          }
+        }).catch((error: unknown) => {
+          directorSendError = error instanceof Error ? error.message : "Send failed.";
+        }).finally(() => {
+          directorSendPending = false;
+          renderContent();
+        });
+      }, { className: "button button-primary", disabled: directorSendPending }),
+      button("Cancel", () => {
+        directorPreparedSend = null;
+        renderContent();
+      }, { className: "button" }),
+    );
+    card.append(actions);
+    return card;
   }
 
   function renderDirectorRecentSessions(): HTMLElement {
@@ -22311,6 +22519,14 @@ window.demoCreator.onDirectorInvalidated(() => {
   void refreshDirectorProjection();
   void refreshDirectorDecisions();
   if (directorDestination === "task-board") void refreshDirectorBoard();
+});
+window.demoCreator.onDirectorTimelineChanged?.((snapshot) => {
+  directorTimeline = snapshot;
+  if (isHomeDestination() && directorDestination === "chief-director") renderContent();
+});
+void window.demoCreator.loadDirectorTimeline?.().then((snapshot) => {
+  directorTimeline = snapshot;
+  if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 window.demoCreator.onDirectorDecisionsChanged?.(() => {
   void refreshDirectorDecisions();

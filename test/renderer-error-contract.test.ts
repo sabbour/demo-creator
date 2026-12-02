@@ -25,6 +25,10 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
   context.rendererErrorText = rendererErrorText;
+  context.replyToSelectedTask ??= false;
+  context.projectPackBusy ??= false;
+  context.storyChatExecutionMode ??= "interactive";
+  context.directorDecisions ??= null;
   if (["sendChatRequest", "sendM1dReviewedPage"].includes(name)) {
     loadFunction(source, "updateChatProposalAfterSend", context);
   }
@@ -512,6 +516,7 @@ test("chat send failures reach workspace status with the failed card text", asyn
   failed.context.chatHistory = makeNode();
   failed.context.document = { createElement: makeNode };
   failed.context.formatChatTime = () => "";
+  failed.context.fluentIcon = () => makeNode();
   failed.context.textElement = () => makeNode();
   failed.context.renderChatMarkdown = () => makeNode();
   failed.context.fluentChatError = (text: string, requestId: string) => {
@@ -670,7 +675,8 @@ test("no-change single and batch replies keep the exact response and clear the s
     "balanced",
     batchSelection.referenceContexts,
     "00000000-0000-4000-8000-000000000101",
-    "user-1"
+    "user-1",
+    "interactive"
   ]]);
   assert.equal(batch.input.value, "");
   assert.equal(batch.context.composerValueBeforeInput, "");

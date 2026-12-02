@@ -106,8 +106,13 @@ export class DirectorBoardQueue {
     eligible: boolean;
     blocker?: DirectorBoardBlocker;
   }>();
+  private cachedActiveClaims: DirectorBoardResourceClaim[] = [];
 
   constructor(private readonly options: DirectorBoardOptions) {}
+
+  activeClaims(): readonly DirectorBoardResourceClaim[] {
+    return this.cachedActiveClaims;
+  }
 
   async list(retry = false): Promise<DirectorBoardSnapshot> {
     return this.inGuard(async () => {
@@ -901,21 +906,31 @@ export class DirectorBoardQueue {
     return {
       revision: state.revision,
       queueRevisions: { ...state.queueRevisions },
-      tickets: state.tickets.map((ticket) => ({
-        ...ticket,
-        controllable: true as const,
-        canStart: Boolean(this.eligibility.get(ticket.id)?.eligible) &&
-          ticket.runState === "queued",
-        canStop: ticket.currentRunId !== undefined &&
-          activeRuns(state).some((run) =>
-            run.id === ticket.currentRunId && run.state !== "stopping"),
-        ...(this.eligibility.get(ticket.id) ?? {
-          eligible: false,
-          blocker: { code: "runtime-unavailable" as const, message: "Ticket eligibility is unknown." },
-        }),
-        upNext: this.isUpNext(state, ticket),
-        ...(this.waits.has(ticket.id) ? { wait: this.waits.get(ticket.id) } : {}),
-      })),
+      tickets: state.tickets.map((ticket) => {
+        const admission = this.eligibility.get(ticket.id);
+        const queuedWithoutAdmission = ticket.runState === "queued" && !admission;
+        return {
+          ...ticket,
+          controllable: true as const,
+          canStart: Boolean(admission?.eligible) && ticket.runState === "queued",
+          canStop: ticket.currentRunId !== undefined &&
+            activeRuns(state).some((run) =>
+              run.id === ticket.currentRunId && run.state !== "stopping"),
+          eligible: Boolean(admission?.eligible),
+          ...(admission?.blocker
+            ? { blocker: admission.blocker }
+            : queuedWithoutAdmission
+              ? {
+                  blocker: {
+                    code: "runtime-unavailable" as const,
+                    message: "Ticket eligibility is unknown.",
+                  },
+                }
+              : {}),
+          upNext: this.isUpNext(state, ticket),
+          ...(this.waits.has(ticket.id) ? { wait: this.waits.get(ticket.id) } : {}),
+        };
+      }),
       runs: structuredClone(state.runs),
       ...(error ? { error, retryable } : {}),
     };
@@ -929,6 +944,15 @@ export class DirectorBoardQueue {
 
   private async refreshEligibility(state: DirectorBoardStoreState): Promise<void> {
     const active = activeRuns(state);
+    this.cachedActiveClaims = active.flatMap((run) =>
+      run.resourceClaims.map((saved): DirectorBoardResourceClaim => {
+        const [access, ...idParts] = saved.split(":");
+        return {
+          id: idParts.join(":"),
+          access: access === "read" ? "read" : "write",
+        };
+      }),
+    );
     for (const ticket of state.tickets) {
       if (ticket.runState !== "queued") {
         this.eligibility.delete(ticket.id);
@@ -939,7 +963,7 @@ export class DirectorBoardQueue {
           eligible: false,
           blocker: {
             code: "runtime-unavailable",
-            message: "The isolated Project runtime has not proved overlapping sessions.",
+            message: "The isolated Project runtime is unavailable.",
           },
         });
         continue;

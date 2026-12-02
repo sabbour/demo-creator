@@ -122,6 +122,7 @@ import { ProjectBoardRuntime } from "./director-board-runtime.js";
 import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
 import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./director-decisions.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
+import { DirectorSendService, registerDirectorSendIpc } from "./director-send.js";
 import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
@@ -2229,10 +2230,15 @@ const directorBoardRuntime = new ProjectBoardRuntime({
     });
   },
 });
+let directorSend: DirectorSendService | undefined;
 const directorBoard = new DirectorBoardQueue({
   store: new DirectorBoardStore(app.getPath("userData")),
   runtime: directorBoardRuntime,
-  onChanged: () => invalidateDirector(),
+  externalClaims: () => directorSend?.activeClaims() ?? [],
+  onChanged: () => {
+    invalidateDirector();
+    void directorSend?.recheckQueue().catch(() => {});
+  },
 });
 registerDirectorBoardIpc({
   ipcMain,
@@ -2240,6 +2246,193 @@ registerDirectorBoardIpc({
   board: directorBoard,
   onChanged: () => invalidateDirector(),
 });
+directorSend = new DirectorSendService({
+  userDataDirectory: app.getPath("userData"),
+  ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
+  externalClaims: () => directorBoard.activeClaims(),
+  resolveOwner: async (target) => {
+    const status = copilot.status();
+    if (target.kind === "project") {
+      if (!projectStore.hasOpenProject()) return null;
+      const context = projectStore.getOpenProjectContext();
+      if (context.project.id !== target.projectId) return null;
+      const edition = context.project.editions.find((item) => item.id === target.editionId);
+      if (!edition) return null;
+      const storyHash = (await import("node:crypto")).createHash("sha256")
+        .update(JSON.stringify(edition.story)).digest("hex");
+      return {
+        ownerId: context.project.id,
+        ownerKind: "project",
+        ownerLabel: context.project.name,
+        ownerEpoch: `${context.project.id}:${context.version}`,
+        routeKey: `project:${context.project.id}`,
+        lifecycle: "open",
+        taskName: "demo-story-single",
+        supportedOperations: ["story-edit"],
+        ready: status.ready && !projectOperationBusy(),
+        ...(status.ready ? {} : { readinessReason: status.message }),
+        bindings: {
+          projectId: context.project.id,
+          editionId: edition.id,
+          projectVersion: context.version,
+          workRevision: 1,
+          contentHash: storyHash,
+        },
+        claims: [{ id: `project-file:${context.filePath}`, access: "write" }],
+        claimsKnown: true,
+        dependenciesReady: true,
+        capacityLimit: 1,
+        activeCapacityUsed: projectOperationBusy() ? 1 : 0,
+      };
+    }
+    const inventory = await packWorkspaces.listDirectorInventory();
+    const item = inventory.find((entry) => entry.ownerId === target.packId);
+    if (!item) return null;
+    const isIcon = item.ownerId.startsWith("icon-") || target.workspaceId?.startsWith("icon-");
+    return {
+      ownerId: item.ownerId,
+      ownerKind: "pack",
+      ownerLabel: item.label,
+      ownerEpoch: `${item.ownerId}:${item.revision}`,
+      routeKey: `pack:${item.ownerId}`,
+      lifecycle: item.lifecycle,
+      taskName: isIcon ? "pack-icons-chat" : "pack-components-chat",
+      supportedOperations: ["pack-chat"],
+      ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
+      ...(item.lifecycle === "accepted"
+        ? { readinessReason: "Accepted Pack versions are read-only. Select a writable draft." }
+        : !status.ready
+          ? { readinessReason: status.message }
+          : item.state === "running"
+            ? { readinessReason: "This Pack is busy with an active operation." }
+            : {}),
+      bindings: {
+        packId: item.ownerId,
+        workspaceId: target.workspaceId ?? item.ownerId,
+        ...(item.version ? { version: item.version } : {}),
+        draftRevision: item.revision,
+        workRevision: item.revision,
+        contentHash: `${item.ownerId}:${item.revision}:${item.candidateRevision ?? 0}`,
+      },
+      claims: [{ id: `pack-workspace:${item.ownerId}`, access: "write" }],
+      claimsKnown: true,
+      dependenciesReady: true,
+      capacityLimit: 1,
+      activeCapacityUsed: item.state === "running" ? 1 : 0,
+    };
+  },
+  prepareOwnerRequest: async (owner, req) => {
+    if (owner.ownerKind === "project" && req.target.kind === "project") {
+      const preview = await chat.prepareRequest(
+        req.message,
+        req.target.editionId,
+        req.modelId,
+        req.reasoningEffort,
+        undefined,
+        req.mode,
+      );
+      return {
+        instructions: preview.instructions,
+        payloadPreview: preview.prompt,
+        summary: `Project ${owner.ownerLabel} · ${preview.editionName}`,
+        ...(typeof preview.contextWindowTokens === "number"
+          ? { contextWindowTokens: preview.contextWindowTokens }
+          : {}),
+        preparedHandle: { kind: "project", consentId: preview.consentId },
+      };
+    }
+    const win = mainWindow as ReferenceBrowserWindow;
+    if (!win) throw new Error("The Pack workspace window is unavailable.");
+    const workspaceId = owner.bindings.workspaceId ?? owner.ownerId;
+    const review = await packWorkspaces.preparePackChat(win, {
+      binding: { workspaceId, revision: owner.bindings.draftRevision ?? 0 },
+      message: req.message,
+      modelId: req.modelId,
+      ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
+      mode: req.mode,
+      preserveDraft: true,
+    });
+    return {
+      instructions: "",
+      payloadPreview: review.contextSummary,
+      summary: `Pack ${owner.ownerLabel}`,
+      preparedHandle: { kind: "pack", binding: review.binding, reviewId: review.reviewId },
+    };
+  },
+  dispatchOwnerRequest: async (owner, entry) => {
+    const handle = entry.ownerPreparedHandle as
+      | { kind: "project"; consentId: string }
+      | { kind: "pack"; binding: { workspaceId: string; revision: number }; reviewId: string };
+    const requestId = entry.prepared.requestId;
+    if (handle.kind === "project") {
+      try {
+        const candidate = await chat.sendPreparedRequest(handle.consentId);
+        void directorSend?.recordOwnerEvent({
+          requestId,
+          ownerId: owner.ownerId,
+          ownerEpoch: owner.ownerEpoch,
+          eventRevision: 1,
+          state: "completed",
+          statusLabel: "Completed",
+          message: candidate.message,
+        });
+        return { accepted: true };
+      } catch (error) {
+        return {
+          accepted: false,
+          reasonCode: "unavailable",
+          blockerMessage: error instanceof Error ? error.message : "Project send failed.",
+        };
+      }
+    }
+    const win = mainWindow as ReferenceBrowserWindow;
+    if (!win) {
+      return { accepted: false, reasonCode: "unavailable", blockerMessage: "Window unavailable." };
+    }
+    try {
+      await packWorkspaces.sendPackChat(win, {
+        binding: handle.binding,
+        reviewId: handle.reviewId,
+      });
+      void directorSend?.recordOwnerEvent({
+        requestId,
+        ownerId: owner.ownerId,
+        ownerEpoch: owner.ownerEpoch,
+        eventRevision: 1,
+        state: "completed",
+        statusLabel: "Completed",
+      });
+      return { accepted: true };
+    } catch (error) {
+      return {
+        accepted: false,
+        reasonCode: "unavailable",
+        blockerMessage: error instanceof Error ? error.message : "Pack send failed.",
+      };
+    }
+  },
+  runCoordinationTurn: async (turn) => {
+    const saved = await appSettingsStore.getChatModelPreference();
+    const modelId = saved.preference?.modelId ?? copilot.status().models[0]?.id;
+    if (!modelId) throw new Error("A Copilot model is not ready.");
+    await copilot.runDirectorTurn({
+      modelId,
+      ...turn,
+    });
+  },
+  onTimelineChanged: (snapshot) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(directorIpcChannels.timelineChanged, snapshot);
+    }
+    invalidateDirector();
+  },
+});
+registerDirectorSendIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  service: directorSend,
+});
+void directorSend.load().catch(() => {});
 void directorBoard.recover()
   .then(() => invalidateDirector())
   .catch((error: unknown) => console.error("Task board recovery failed:", error));

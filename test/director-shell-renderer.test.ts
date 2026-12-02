@@ -130,10 +130,10 @@ test("Task board keeps the approved lane and ticket scale", () => {
   const css = readFileSync("src/renderer/styles.css", "utf8");
   assert.match(source, /className = "board"/);
   assert.match(source, /"Move to next"/);
-  assert.equal(source.includes('"Start now"'), false);
-  assert.match(css, /\.director-board-queue \.lane h2 \{[^}]*font-size: 16px;/);
+  assert.match(source, /if \(ticketValue\.canStart && ticketValue\.runState === "queued"\) \{\s+foot\.append\(actionButton\("Start now"/);
+  assert.match(css, /\.director-board-queue \.lane h2 \{[^}]*font-size: 17px;/);
   assert.match(css, /\.director-board-queue \.lane > p \{[^}]*font-size: 13px;/);
-  assert.match(css, /\.director-board-queue \.ticket p \{[^}]*font-size: 14px;[^}]*line-height: 1\.45;/);
+  assert.match(css, /\.director-board-queue \.ticket p \{[^}]*font-size: 13px;[^}]*line-height: 19\.5px;/);
   assert.match(css, /\.director-board-queue \.director-ticket-title \{[^}]*font: 600 16px\/1\.375/);
   assert.match(css, /\.director-board-queue \.director-ticket-select select \{[^}]*font-size: 12px;/);
   assert.match(css, /\.director-board-queue \.ticket-foot button \{[^}]*font-size: 12px;/);

@@ -320,7 +320,7 @@ summary:focus-visible {
   padding: 0;
 }
 
-.workspace-body.home-inbox {
+.workspace-body.home-inbox:has(.director-board-queue) {
   padding-bottom: var(--size480);
   background: var(--canvas);
 }
@@ -511,10 +511,10 @@ summary:focus-visible {
 
 .sidebar .sidebar-header .sidebar-section-toggle.fui-Button,
 .sidebar .sidebar-header .sidebar-section-toggle.fui-Button .nav-label {
-  color: var(--colorNeutralForeground1);
-  font-family: var(--fontFamilyBase);
-  font-size: 14px;
-  line-height: 21px;
+  color: var(--colorNeutralForeground3);
+  font-family: inherit;
+  font-size: var(--fontSizeBase200);
+  line-height: 24px;
   font-weight: var(--fontWeightSemibold);
 }
 
@@ -780,7 +780,7 @@ summary:focus-visible {
   position: relative;
   display: flex;
   min-width: 0;
-  height: 48px;
+  height: auto;
   min-height: 48px;
   align-items: center;
   justify-content: space-between;
@@ -793,46 +793,24 @@ summary:focus-visible {
   -webkit-app-region: no-drag;
 }
 
-.workspace-body.home-inbox .workspace-commandbar {
-  position: relative;
+.sidebar .sidebar-header-actions {
+  gap: 0;
 }
 
-.workspace-body.home-inbox .notice,
-.workspace-body.home-inbox #save-state {
+.sidebar .sidebar-header-actions .sidebar-action-button.icon-button {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+}
+
+.workspace:has(.workspace-body.home-inbox) #project-label {
   display: none !important;
 }
 
-.workspace-body.home-inbox #notice:not(:empty) {
-  position: absolute;
-  z-index: 50;
-  top: calc(100% + 8px);
-  right: 20px;
-  display: block !important;
-  max-width: min(520px, calc(100vw - 300px));
-  padding: 8px 12px;
-  overflow-wrap: anywhere;
-  border: 1px solid var(--colorNeutralStroke2);
-  border-radius: var(--borderRadiusMedium);
-  background: var(--colorNeutralBackground1);
-  box-shadow: var(--shadow8);
-  color: var(--colorNeutralForeground2);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.workspace-body.home-inbox #notice.notice-error:not(:empty) {
-  border-color: var(--colorStatusDangerForeground1);
-  color: var(--colorStatusDangerForeground1);
-}
-
-.workspace-body.home-inbox #project-label,
-.workspace-body.home-inbox #retry-project-save {
-  display: none !important;
-}
-
-.workspace-body.home-inbox #workspace-back {
-  width: 18px;
-  min-width: 18px;
+.workspace:has(.workspace-body.home-inbox) #workspace-back {
+  width: 32px;
+  min-width: 32px;
   height: 18px;
   min-height: 18px;
   padding: 0;
@@ -865,6 +843,8 @@ summary:focus-visible {
 
 .workspace-command-status {
   flex: 1;
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 
 .workspace-command-status .workspace-breadcrumb {
@@ -875,21 +855,11 @@ summary:focus-visible {
   background: transparent;
 }
 
-.workspace-body.home-inbox .workspace-command-status .workspace-breadcrumb {
-  position: absolute;
-  top: 0;
-  right: 20px;
-  bottom: 0;
-  left: 60px;
-  width: auto;
-  min-width: 0;
-}
-
 #canvas-breadcrumb {
-  position: absolute !important;
-  inset: 0 20px 0 60px !important;
+  position: static !important;
   width: auto !important;
   min-width: 0 !important;
+  flex: 1 1 160px;
   display: flex !important;
   align-items: center;
 }
@@ -899,17 +869,14 @@ summary:focus-visible {
   flex-wrap: wrap;
 }
 
-.workspace-body.home-inbox .workspace-command-actions {
-  display: none;
+.workspace-command-status .notice,
+.workspace-command-status .save-state {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: normal;
 }
 
-.workspace-body.home-inbox .notice,
-.workspace-body.home-inbox .save-state,
-.workspace-body.home-inbox .notice:empty {
-  display: none;
-}
-
-.workspace-body.home-inbox .workspace-command-status {
+.workspace:has(.workspace-body.home-inbox) .workspace-command-status {
   gap: 8px;
 }
 
@@ -4078,7 +4045,7 @@ summary:focus-visible {
   padding: 0 36px 34px;
 }
 
-.workspace-body.home-inbox .content {
+.workspace-body.home-inbox:has(.director-board-queue) .content {
   overflow-y: auto;
   padding-bottom: 112px;
   scroll-padding-bottom: 112px;
@@ -5772,6 +5739,10 @@ summary:focus-visible {
 }
 
 .workspace-body.home-inbox .content {
+  padding: 0;
+}
+
+.workspace-body.home-inbox:has(.director-board-queue) .content {
   padding: 0 0 112px;
   scroll-padding-bottom: 112px;
 }

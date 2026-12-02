@@ -448,6 +448,28 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onDirectorInvalidated(
     listener: (event: import("./director.js").DirectorInvalidation) => void,
   ): () => void;
+  prepareDirectorSend(
+    request: import("./director.js").DirectorSendPrepareRequest,
+  ): Promise<import("./director.js").DirectorPreparedSend>;
+  sendDirectorRequest(
+    request: import("./director.js").DirectorSendRequest,
+  ): Promise<import("./director.js").DirectorSendResult>;
+  removeDirectorQueueItem(
+    request: import("./director.js").DirectorRemoveQueueRequest,
+  ): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  loadDirectorTimeline(): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  onDirectorTimelineChanged(
+    listener: (snapshot: import("./director.js").DirectorTimelineSnapshot) => void,
+  ): () => void;
+  listWorkspaceFiles(
+    request: import("./workspace-files.js").WorkspaceFileListRequest,
+  ): Promise<import("./workspace-files.js").WorkspaceFileListResult>;
+  readWorkspaceFile(
+    request: import("./workspace-files.js").WorkspaceFileReadRequest,
+  ): Promise<import("./workspace-files.js").WorkspaceFileReadResult>;
+  saveWorkspaceTextEdit(
+    request: import("./workspace-files.js").WorkspaceFileSaveRequest,
+  ): Promise<import("./workspace-files.js").WorkspaceFileSaveResult>;
   loadConversationTranscript(
     request: import("./conversation.js").ConversationTranscriptRequest,
   ): Promise<import("./conversation.js").ConversationTranscript>;

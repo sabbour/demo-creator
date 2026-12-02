@@ -229,6 +229,11 @@ test("same-Project starts overlap with distinct sessions and Stop is run-specifi
   const sessions = runtime.starts.map((item) => item.run.runtimeSessionId);
   assert.equal(new Set(sessions).size, 2);
   assert.equal((await queue.list()).runs.filter((run) => run.state !== "completed").length, 2);
+  for (const activeTicket of (await queue.list()).tickets.filter((item) =>
+    item.runState === "starting" || item.runState === "running")) {
+    assert.equal(activeTicket.eligible, false);
+    assert.equal(activeTicket.blocker, undefined);
+  }
 
   const stop = await queue.stop({
     actionId: randomUUID(),
@@ -237,6 +242,10 @@ test("same-Project starts overlap with distinct sessions and Stop is run-specifi
     expectedRunState: "running",
   });
   assert.equal(stop.outcome, "stopped");
+  const interrupted = (await queue.list()).tickets.find((item) =>
+    item.operation === "draft-captions")!;
+  assert.equal(interrupted.eligible, false);
+  assert.equal(interrupted.blocker, undefined);
   assert.deepEqual(runtime.stopped, [captionsStart.runId]);
   const afterStop = await queue.list();
   assert.equal(afterStop.runs.find((run) => run.id === narrationStart.runId)?.state, "running");
@@ -249,6 +258,26 @@ test("same-Project starts overlap with distinct sessions and Stop is run-specifi
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(completed, true);
+});
+
+test("queued tickets without admission evidence fail closed with an explicit blocker", async (t) => {
+  const directory = await workspace(t);
+  const runtime = new RecordingRuntime();
+  runtime.readyValue = false;
+  const queue = new DirectorBoardQueue({
+    store: new DirectorBoardStore(directory),
+    runtime,
+  });
+  await queue.enqueue(enqueue());
+  const ticket = (await queue.list()).tickets[0]!;
+  assert.equal(ticket.runState, "queued");
+  assert.equal(ticket.canStart, false);
+  assert.equal(ticket.eligible, false);
+  assert.equal(ticket.blocker?.code, "runtime-unavailable");
+  assert.equal(
+    ticket.blocker?.message,
+    "The isolated Project runtime is unavailable.",
+  );
 });
 
 test("last slot and exclusive claims produce explicit blockers", async (t) => {

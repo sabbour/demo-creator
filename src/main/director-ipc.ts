@@ -148,6 +148,11 @@ async function loadProjects(options: DirectorIpcOptions): Promise<{
         state,
         availability: copilotAvailability(options.copilotStatus(), state),
         lastUpdatedAt: latestTimestamp(visible),
+        ownerEpoch: `${projectId}:${context.version}`,
+        editions: context.project.editions.map((edition) => ({
+          id: edition.id,
+          name: edition.name,
+        })),
       });
       work.push(...visible.map((record) => projectWorkRow(projectId, record)));
     } catch (error) {
@@ -225,6 +230,9 @@ async function loadPacks(options: DirectorIpcOptions): Promise<{
       : aggregateState(recordsByOwner.get(item.ownerId) ?? [], item.state),
     availability,
     lastUpdatedAt: latestTimestamp(recordsByOwner.get(item.ownerId) ?? [], item.updatedAt),
+    ownerEpoch: `${item.ownerId}:${item.revision}`,
+    draftRevision: item.revision,
+    ...(item.version ? { packVersion: item.version } : {}),
   }));
   const work = owners.flatMap((owner) => {
     const item = inventory.get(owner.id)!;
