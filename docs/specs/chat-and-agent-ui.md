@@ -2902,27 +2902,67 @@ and keep Apply and other approvals on their existing paths.
 
 ##### Board-managed Project queue
 
-- Use one lane per Project for board-managed work. Pack work stays
-  independent. Create or enqueue a ticket explicitly from work the Project
-  runtime supports the board starting and stopping. Do not promote SDK
-  children or user questions into tickets. Use child task metadata for
-  progress and links, not queue ownership.
-- Show **In progress**, **Queue**, and **Done**, and keep **Interrupted**
-  distinct from Done, cancellation, and failure. Save stable ticket and
-  Project IDs, Bug/Request kind, creation order, priority, state, revision,
-  and correlated runtime request ID in a separate local board store.
-  Start with an empty board on upgrade. Preserve the last committed state
-  on failure and offer scoped retry; never replace unreadable data with empty.
-- Choose the oldest eligible ticket by default and use a stable tie break.
-  **Move next** prioritizes the selected queued ticket without stopping the
-  active run. Editing the ticket kind does not reorder it.
-- A new ticket and **Move next** leave active work in place. **Stop** is a
-  separate action on the active run in its owning workspace. Wait for cleanup
-  before starting work that needs the same capacity or resources. An interrupted
-  ticket needs an explicit restart. After a crash or uncertain dispatch,
-  reconcile runtime IDs before offering retry; a saved **Starting** row
-  never launches work on its own.
-  See [ADR 0037](../architecture/decisions/0037-project-board-queues.md).
+The [existing board](../../src/main/director-board.ts) lists reported work
+and supports priority edits. The **Accepted** design uses one durable queue
+per Project. The queue sets ticket order, not a limit on active runs.
+Enqueue tickets explicitly for supported Project operations. Native child
+tasks, author questions, and Pack work stay with their own sources.
+
+**Queue and cards.** Show **In progress**, **Queue**, and **Done**, with
+**Interrupted**, cancelled, and failed distinct from Done. Save ticket ID,
+Project and edition, Bug/Request kind, creation order, priority, state, and
+revision. Keep each run's identity separate from its ticket. Start the new
+queue empty on upgrade and retain legacy board data for rollback. On a
+store failure, keep the last committed view, preserve unreadable data, and
+offer a scoped reload. Main accepts board actions from the trusted app
+window and checks the exact Project, ticket, and revision before a runtime
+lookup or write.
+**Up next** identifies the highest-priority eligible ticket for that Project.
+Break ties by creation order and then stable ticket ID. **Move to next**
+changes priority and sends nothing. Editing the kind preserves order.
+
+**Start now.** Start the selected ticket when the work is eligible. When
+work is active, offer **Start in parallel** in the confirmation. After
+admission, show the selected ticket in **In progress** with its own task
+link. Mark the run **Running** when the owner reports the start. Other runs,
+links, and results stay in place, including in the same Project. Opening a
+task preserves the composer recipient.
+
+**Start when available.** If a resource conflicts, a required result is
+unfinished, or the runtime has no free slot, keep the ticket in **Queue**.
+Show the blocker, with a link to the related work when available. Offer
+**Start when available** for these blockers. A blocked **Start now** grants
+no permission to start later. Refresh missing or stale scheduling evidence.
+
+- The author authorizes one start for the exact ticket revision, Project
+  and owner lifetime, edition, operation, and reviewed input. Main freezes
+  the reviewed input before recording the wait. Bind a required result
+  to its exact producer run and output reference.
+- **Cancel wait** removes the authorization and keeps the ticket queued.
+  Changed input or owner binding expires the wait and requires fresh review
+  and an explicit start action. After app restart, restore the ticket
+  without its wait. If admission wins a race with cancellation, show the
+  run and leave **Stop** in its owning Project.
+- When a blocker clears, Main rechecks the exact binding, current
+  permissions, dependencies, resources, readiness, and capacity under the
+  [shared admission rules](#chief-director-scheduling-and-supervision-accepted).
+  Once all blockers clear, Main consumes the authorization and starts once
+  without another click. A wait holds no runtime slot or execution claims
+  and grants no permissions. The Project checks permissions at execution
+  and keeps its existing approvals for effects.
+
+**Stop and recovery.** **Stop** is a separate action on one exact run in
+its owning Project. Release the run's resources after the owner confirms
+that it ended and cleaned up. A failed Stop leaves a still-active run in
+place. Show **Interrupted** after Stop and cleanup; an explicit restart
+creates a new attempt. On reopen or an uncertain dispatch, match the saved owner,
+attempt, and runtime IDs. Attach to live work or record its terminal result
+without replaying the operation. Keep claims when the outcome is unknown.
+Offer retry when the owner establishes that the attempt never dispatched,
+or that it ended and released its claims. A saved **Starting** record
+never dispatches work on its own. See
+[ADR 0037](../architecture/decisions/0037-project-board-queues.md) for the
+isolated Project runner and durable run records.
 
 ##### Director timeline and scoped Send
 
@@ -3115,7 +3155,10 @@ and owner records for labels, counts, links, messages, and times. Do not
 fill empty views with sample activity.
 
 See [ADR 0040](../architecture/decisions/0040-chief-director-admission.md)
-for the split between coordination and execution.
+for the split between coordination and execution. The
+[Task board](#board-managed-project-queue) shares the admission checks and
+reservations. Send authorizes release for a queued Director request; a
+queued board ticket needs an explicit **Start when available**.
 
 | Criterion | How to verify | Status |
 | --- | --- | --- |
@@ -3165,7 +3208,14 @@ See [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.m
 | 2 — Shell and navigation | Start on Chief Director with the agreed sidebar order and no Home. Open each Pack directly to its Canvas and Chat and preserve Project routes. With the compact rail, reach every main view and a task by keyboard; check Escape, Back, narrow layouts, focus and high contrast. Verify exact owner and recipient after each route change. A failed save during a switch retains the old owner, edits and focus with retry. Opening a pinned Pack while a newer build runs keeps the exact pin. Check 14 px and 1.5 line height in all chat contexts; zoom and verify wrapping and access to Send. | Planned |
 | 2a — Open and Import | Open a Project, Pack draft and exact accepted Pack version. Import a real Project and PACKFMT-9 ZIP; restart and reopen both. Check unchanged source and pins. Cancel or reject malformed, escaping, or conflicting input, tampered Pack bytes, and missing exact Pack dependencies without partial installation or route change. A safely openable Project with a missing Pack keeps its unresolved pin and affected preview unavailable. Reimport an identical Pack ZIP and get one record. Simulate commit failure and Open failure after commit; the first leaves no usable partial owner, and the second opens the installed owner on retry. | Planned |
 | 3 — Decisions | Answer from inbox and origin at the same time: one source action, same outcome. Cancel confirmation, answer with a stale revision or wrong Pack, and try a closed or expired request; none takes effect. Deny a browser request and observe no authorized operation. Allow one Pack origin and verify another Pack and origin remain outside the grant. After restart, answered history is readable and no expired action or grant replays. | Planned |
-| 4 — Board | Queue equal-time tickets with one ineligible ticket. Check deterministic order, durable Move next without a runtime change, and kind edits without reordering. While a Project run is active, enqueue and prioritize a ticket without stopping the run. Use the owner's explicit Stop and hold cleanup; the queued ticket waits. Verify the interrupted ticket needs an explicit restart, concurrent Pack work continues, and restart from a saved Starting row dispatches nothing. | Planned |
+| 4 — Board: explicit tickets and order | List work for two same-name Projects, a native child, a pending question, and a Pack build before the board store exists. The list creates no ticket or store file. Enqueue a supported operation; reopen and find one runnable ticket under the exact Project. Keep legacy rows separate. Move a queued ticket and edit its kind while work runs. Reopen and check saved order and **Up next** per Project, including an older ineligible ticket. Neither edit starts or stops work. | Planned |
+| 4 — Board: same-Project start and Stop | On the pinned runtime, hold **Draft narration** in **Checkout demo**. Cancel **Start in parallel** for **Add captions** and observe no start or stop. Confirm it and observe two active runs with distinct handles and task links. Opening either task preserves the composer recipient. Stop captions in the Project; narration continues and saves its own review result. Restart the interrupted ticket explicitly and observe a new attempt. | Planned |
+| 4 — Board: capacity and resources | Race two independent starts for two slots: both dispatch. Race two starts for the last slot, a shared `demo.yaml` write across editions, or a capture slot across owners: one dispatch and a specific blocker. Keep the reservation through cleanup. A missing resource claim leaves eligibility unknown. | Planned |
+| 4 — Board: start when available | Block a ticket in turn with a conflicting resource, an unfinished result, and a full runtime. Check the displayed blocker and **Start when available**. Clearing each blocker without authorization sends nothing. Repeat with an authorized wait: one dispatch for the bound owner and input. With two blockers, clear the first and observe no dispatch until both clear. A foreign result and a Stop acknowledgement release nothing. Redeliver the authorization and release events; no second dispatch. | Planned |
+| 4 — Board: cancel or expire a wait | Cancel a wait, then redeliver the old action and clear its blocker. Repeat after changing the reviewed input or owner binding, and after app restart. Each ticket stays queued with no dispatch. After fresh review, **Start now** starts an eligible ticket once. If admission wins the cancel race, the new run continues. | Planned |
+| 4 — Board: permissions and isolation | Reject a stale revision, wrong Project, untrusted window, and Pack target before a runtime lookup or write. Revoke a start permission while waiting; clearing the blocker sends nothing. Withhold approval for a later owner effect; the effect stays blocked. Stop or fail a board run while independent foreground and Pack work continue with unchanged sessions, drafts, grants, and pins. Deliver a matching task ID from a foreign owner; it changes no board run. | Planned |
+| 4 — Board: exact recovery | Restore live, terminal, never-sent, and unknown attempts. Attach or settle exact matches. Hold claims for an unknown attempt and offer explicit retry for a never-sent attempt. Deliver completion before the send response, plus duplicate, older, and retired-owner events. Observe correct run state and no duplicate or replayed dispatch. A failed Stop leaves the run active. | Planned |
+| 4 — Board: store and view failures | Fail the **Starting** write: the committed view stays, no work dispatches, and the unused reservation releases. Fail a write after dispatch: reconcile the same attempt. Load an unreadable store without replacing it. Deliver an old list result after a newer action; the newer cards stay visible. In both sidebar layouts, keep focus and announce the outcome. | Planned |
 | 5 — Director Send | Switch and restore drafts across Director, Project, Project child, Pack and Pack child. Check exact recipient, composition, Enter behavior and no implicit send. Race scope, declaration, draft or connection changes against Send; no stale request is sent. With two Projects and two Packs, each request contains its disclosed input alone. Follow up with the exact owning agent; reject stale and unsupported targets. Request a change from an accepted Pack and require a writable draft and fresh disclosure. Run two Packs concurrently; report Busy for a contended operation without dispatch. Stop one Pack and verify the other Pack's run, status, decision, transcript and draft, and the Project pin, stay isolated. Send twice: both exchanges appear in the timeline, with distinct request owners and no prior transcript in the second payload. | Planned |
 | 6 — Workspace files | Switch owners and refs during a slow read; no stale file or diff appears. Check added, modified, deleted and empty changes, text, media and unsupported states. Reject a foreign ID, root escape and immutable edit. Cancel without a write. Save one authorized edit per workspace type and reopen to verify persisted text and diff with unchanged bases, accepted bytes and pins. Simulate a concurrent write, disk failure and owner switch during Save; keep drafts and external or committed bytes as applicable, and never write to the newly selected owner. | Planned |
 

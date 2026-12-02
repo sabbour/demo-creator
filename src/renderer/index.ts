@@ -143,8 +143,15 @@ import {
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
-import { renderDirectorBoardQueue } from "./director-board.js";
+import {
+  acceptDirectorBoardSnapshot,
+  directorBoardActionKey,
+  renderDirectorBoardQueue,
+  requestDirectorBoardStart,
+} from "./director-board.js";
 import type {
+  DirectorBoardActionResult,
+  DirectorBoardRunDetails,
   DirectorBoardSnapshot,
   DirectorBoardTicket,
 } from "../shared/director-board.js";
@@ -288,6 +295,18 @@ type View =
 const root = document.querySelector<HTMLElement>("#app");
 if (!root) {
   throw new Error("The app view could not be loaded.");
+}
+
+function scheduleDirectorBoardRefresh(): void {
+  if (directorBoardRefreshTimer) return;
+  const boardVisible = isHomeDestination() &&
+    (directorDestination === "task-board" || directorDestination === "active-work");
+  const taskVisible = Boolean(selectedProjectBoardTicketId);
+  if (!boardVisible && !taskVisible) return;
+  directorBoardRefreshTimer = setTimeout(() => {
+    directorBoardRefreshTimer = null;
+    void refreshDirectorBoard().finally(scheduleDirectorBoardRefresh);
+  }, 2000);
 }
 
 function renderChatRecipient(): void {
@@ -835,7 +854,9 @@ async function selectDirectorDestination(
     directorDestination = destination;
     void refreshConversationRecords();
     void refreshDirectorProjection();
-    if (destination === "task-board") void refreshDirectorBoard();
+    if (destination === "task-board" || destination === "active-work") void refreshDirectorBoard();
+    scheduleDirectorBoardRefresh();
+    setNotice("");
     render();
     return;
   }
@@ -873,7 +894,8 @@ async function selectDirectorDestination(
   render();
   void refreshConversationRecords();
   void refreshDirectorProjection();
-  if (destination === "task-board") void refreshDirectorBoard();
+  if (destination === "task-board" || destination === "active-work") void refreshDirectorBoard();
+  scheduleDirectorBoardRefresh();
 }
 
 async function selectHomeDestination(): Promise<void> {
@@ -890,7 +912,7 @@ async function refreshDirectorProjection(): Promise<void> {
     if (generation !== directorLoadGeneration) return;
     directorProjection = acceptDirectorProjection(directorProjection, incoming);
     setNotice(
-      `${directorProjection.owners.length} workspace${directorProjection.owners.length === 1 ? "" : "s"} loaded.`,
+      "",
     );
   } catch (error) {
     if (generation !== directorLoadGeneration) return;
@@ -908,34 +930,103 @@ async function refreshDirectorProjection(): Promise<void> {
 
 async function refreshDirectorBoard(retry = false): Promise<void> {
   if (directorBoardLoading) return;
+  const generation = ++directorBoardLoadGeneration;
   directorBoardLoading = true;
   if (isHomeDestination() && directorDestination === "task-board") renderContent();
   try {
-    directorBoard = await window.demoCreator.listDirectorBoard(retry);
+    const incoming = await window.demoCreator.listDirectorBoard(retry);
+    if (generation !== directorBoardLoadGeneration) return;
+    directorBoard = acceptDirectorBoardSnapshot(directorBoard, incoming);
+    if (selectedProjectBoardTicketId && selectedProjectBoardRunId) {
+      const selectedTicket = directorBoard.tickets.find((ticket) =>
+        ticket.id === selectedProjectBoardTicketId);
+      if (selectedTicket && project?.id === selectedTicket.owner.id) {
+        const latestRun = [...directorBoard.runs]
+          .filter((run) => run.ticketId === selectedTicket.id)
+          .sort((left, right) => right.attempt - left.attempt)[0];
+        if (latestRun && latestRun.id !== selectedProjectBoardRunId) {
+          selectedProjectBoardRunId = latestRun.id;
+          selectedProjectBoardDetails = null;
+          selectedProjectBoardError = "";
+        }
+        renderContent();
+      }
+    }
   } catch (error) {
+    if (generation !== directorBoardLoadGeneration) return;
     directorBoard = {
       revision: directorBoard?.revision ?? 0,
+      queueRevisions: directorBoard?.queueRevisions ?? {},
       tickets: directorBoard?.tickets ?? [],
+      runs: directorBoard?.runs ?? [],
       error: rendererErrorText(error, "The Task board could not be loaded."),
       retryable: true,
     };
   } finally {
-    directorBoardLoading = false;
-    if (isHomeDestination() && directorDestination === "task-board") renderContent();
+    if (generation === directorBoardLoadGeneration) {
+      directorBoardLoading = false;
+      if (isHomeDestination() && directorDestination === "task-board") renderContent();
+      if (selectedProjectBoardTicketId && selectedProjectBoardRunId &&
+          !selectedProjectBoardDetails && !selectedProjectBoardLoading) {
+        const selectedRun = directorBoard?.runs.find((run) =>
+          run.id === selectedProjectBoardRunId);
+        if (selectedRun?.state === "completed") void loadSelectedDirectorBoardRun();
+      }
+    }
   }
 }
 
 async function mutateDirectorBoard(
-  operation: () => Promise<DirectorBoardSnapshot>,
-  announcement: string,
+  operation: () => Promise<DirectorBoardSnapshot | DirectorBoardActionResult>,
+  announcement: string | ((result: DirectorBoardSnapshot | DirectorBoardActionResult) => string),
+  pendingKey = "",
 ): Promise<void> {
+  if (pendingKey) directorBoardPendingActions.add(pendingKey);
+  const active = document.activeElement instanceof HTMLElement
+    ? document.activeElement : null;
+  const actionKey = active?.dataset.boardAction ?? "";
+  renderContent();
   try {
-    directorBoard = await operation();
-    setNotice(announcement);
+    const result = await operation();
+    const incoming = "snapshot" in result ? result.snapshot : result;
+    directorBoard = acceptDirectorBoardSnapshot(directorBoard, incoming);
+    const selectedTicket = directorBoard.tickets.find((ticket) =>
+      ticket.id === selectedProjectBoardTicketId);
+    if (selectedTicket) {
+      const latestRun = [...directorBoard.runs]
+        .filter((run) => run.ticketId === selectedTicket.id)
+        .sort((left, right) => right.attempt - left.attempt)[0];
+      if (latestRun && latestRun.id !== selectedProjectBoardRunId) {
+        selectedProjectBoardRunId = latestRun.id;
+        selectedProjectBoardDetails = null;
+        selectedProjectBoardError = "";
+      }
+    }
+    directorBoardLoadGeneration += 1;
+    directorBoardLoading = false;
+    const outcome = "outcome" in result ? result.outcome : "";
+    if (outcome === "blocked" && "blocker" in result && result.blocker?.message) {
+      setNotice(result.blocker.message, true);
+    } else {
+      setNotice(typeof announcement === "function" ? announcement(result) : announcement);
+    }
     renderContent();
+    requestAnimationFrame(() => {
+      if (actionKey) {
+        const replacement = content.querySelector<HTMLElement>(
+            `[data-board-action="${actionKey.replace(/\\/gu, "\\\\").replace(/"/gu, "\\\"")}"]`,
+        );
+        replacement?.focus();
+      }
+    });
   } catch (error) {
     setNotice(rendererErrorText(error, "The Task board operation failed."), true);
     await refreshDirectorBoard();
+  } finally {
+    if (pendingKey) {
+      directorBoardPendingActions.delete(pendingKey);
+      renderContent();
+    }
   }
 }
 
@@ -1011,6 +1102,53 @@ function confirmDirectorDecisionAction(
   host.addEventListener("close", () => closeDialog(false));
   host.showModal();
   cancelBtn.focus();
+}
+
+function confirmDirectorBoardStart(
+  ticket: DirectorBoardTicket,
+): Promise<boolean> {
+  const running = directorBoard?.runs.some((run) =>
+    run.state === "starting" || run.state === "running" || run.state === "stopping") ?? false;
+  if (!running) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "dialog";
+    const titleId = `board-start-${safeDomId(ticket.id)}`;
+    dialog.setAttribute("aria-labelledby", titleId);
+    dialog.setAttribute("data-initial-focus-container", "");
+    const heading = document.createElement("div");
+    heading.className = "dialog-heading";
+    const title = document.createElement("h2");
+    title.id = titleId;
+    title.textContent = "Start in parallel?";
+    const description = document.createElement("p");
+    description.textContent =
+      `Work is already running. Start ${ticket.title} in ${ticket.owner.label} alongside it?`;
+    heading.append(title);
+    const actions = document.createElement("div");
+    actions.className = "dialog-actions";
+    const cancel = button("Cancel", () => dialog.close("cancel"), {
+      className: "button button-quiet",
+    });
+    const confirm = button("Start in parallel", () => dialog.close("confirm"), {
+      className: "button button-primary",
+    });
+    actions.append(cancel, confirm);
+    dialog.append(heading, description, actions);
+    dialog.addEventListener("close", () => {
+      resolve(dialog.returnValue === "confirm");
+      dialog.remove();
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    cancel.focus();
+  });
+}
+
+function safeDomId(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/gu, "-");
 }
 
 function directorDecisionActions(): DirectorDecisionRendererActions {
@@ -1095,6 +1233,92 @@ async function openDirectorWork(row: DirectorWorkRow): Promise<void> {
     if (record) {
       if (record.kind === "agent-task") await selectProjectConversation(record);
       else await selectProjectParentConversation();
+    }
+  }
+}
+
+async function openDirectorBoardTicket(ticket: DirectorBoardTicket): Promise<void> {
+  const owner: DirectorOwner = {
+    id: ticket.owner.id,
+    kind: "project",
+    label: ticket.owner.label,
+    routeKey: ticket.owner.routeKey,
+    source: "projects",
+    lifecycle: "open",
+    state: "running",
+    availability: "current",
+    lastUpdatedAt: ticket.createdAt,
+  };
+  await openDirectorOwner(owner);
+  if (!project || project.id !== ticket.owner.id) {
+    setNotice(`Project ${ticket.owner.label} is not available to open.`, true);
+    return;
+  }
+  if (isDirty() && !(await flushBeforeProjectSwitch())) return;
+  selectedProjectBoardTicketId = ticket.id;
+  selectedProjectBoardRunId = ticket.currentRunId ??
+    [...(directorBoard?.runs ?? [])]
+      .filter((run) => run.ticketId === ticket.id)
+      .sort((left, right) => right.attempt - left.attempt)[0]?.id ?? null;
+  selectedProjectBoardDetails = null;
+  selectedProjectBoardError = "";
+  openCanvas("project", undefined, undefined, undefined, "nav-project-overview");
+  scheduleDirectorBoardRefresh();
+  if (selectedProjectConversation) {
+    selectedProjectConversation = null;
+    selectedProjectTranscript = null;
+    selectedProjectTranscriptError = "";
+    selectedProjectTranscriptLoading = false;
+    replyToSelectedTask = false;
+  }
+  await loadSelectedDirectorBoardRun();
+}
+
+function clearSelectedDirectorBoardRun(): void {
+  selectedProjectBoardGeneration += 1;
+  selectedProjectBoardTicketId = null;
+  selectedProjectBoardRunId = null;
+  selectedProjectBoardDetails = null;
+  selectedProjectBoardError = "";
+  selectedProjectBoardLoading = false;
+}
+
+async function loadSelectedDirectorBoardRun(): Promise<void> {
+  const ticket = directorBoard?.tickets.find((item) =>
+    item.id === selectedProjectBoardTicketId &&
+    item.owner.id === project?.id);
+  const runId = selectedProjectBoardRunId;
+  const generation = ++selectedProjectBoardGeneration;
+  selectedProjectBoardDetails = null;
+  selectedProjectBoardError = "";
+  selectedProjectBoardLoading = Boolean(ticket && runId);
+  renderContent();
+  if (!ticket || !runId) {
+    selectedProjectBoardLoading = false;
+    renderContent();
+    return;
+  }
+  try {
+    const result = await window.demoCreator.getDirectorRun({
+      ownerId: ticket.owner.id,
+      runId,
+    });
+    if (generation !== selectedProjectBoardGeneration ||
+        selectedProjectBoardTicketId !== ticket.id ||
+        selectedProjectBoardRunId !== runId ||
+        project?.id !== ticket.owner.id) return;
+    directorBoard = acceptDirectorBoardSnapshot(directorBoard, result.snapshot);
+    selectedProjectBoardDetails = result.snapshot.details ?? null;
+    if (!selectedProjectBoardDetails) {
+      selectedProjectBoardError = "This run result is not available.";
+    }
+  } catch (error) {
+    if (generation !== selectedProjectBoardGeneration) return;
+    selectedProjectBoardError = rendererErrorText(error, "The task result could not be loaded.");
+  } finally {
+    if (generation === selectedProjectBoardGeneration) {
+      selectedProjectBoardLoading = false;
+      renderContent();
     }
   }
 }
@@ -1216,6 +1440,7 @@ async function selectProjectConversation(
   replyToTask = false,
 ): Promise<void> {
   if (!project || !activeProjectFilePath || !record.projectVersion) return;
+  clearSelectedDirectorBoardRun();
   selectedProjectTranscriptError = "";
   selectedProjectTranscriptLoading = true;
   selectedProjectConversation = record;
@@ -1264,6 +1489,7 @@ async function selectProjectConversation(
 }
 
 async function selectProjectParentConversation(): Promise<void> {
+  clearSelectedDirectorBoardRun();
   const task = selectedProjectConversation;
   const canvasInstanceId = chatState?.activeCanvasInstanceId;
   if (task?.kind === "agent-task" && task.projectFilePath &&
@@ -1955,6 +2181,16 @@ let directorLoading = false;
 let directorLoadError = "";
 let directorBoard: DirectorBoardSnapshot | null = null;
 let directorBoardLoading = false;
+let directorBoardLoadGeneration = 0;
+const directorBoardPendingActions = new Set<string>();
+let directorBoardRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+const directorBoardWaitActions = new Map<string, string>();
+let selectedProjectBoardTicketId: string | null = null;
+let selectedProjectBoardRunId: string | null = null;
+let selectedProjectBoardDetails: DirectorBoardRunDetails | null = null;
+let selectedProjectBoardError = "";
+let selectedProjectBoardLoading = false;
+let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
 const directorHistory: Array<{
@@ -3498,6 +3734,7 @@ async function copyActiveScriptForReview(edition: Edition): Promise<void> {
 }
 
 function setNotice(text: string, isError = false): void {
+  notice.replaceChildren();
   notice.textContent = rendererErrorText(text, "");
   notice.classList.toggle("notice-error", isError);
 }
@@ -3515,7 +3752,8 @@ function updateHeader(): void {
     : saveState.textContent ?? "";
   saveState.setAttribute("aria-label", saveDetail);
   saveState.title = saveDetail;
-  mustGet<HTMLButtonElement>("#retry-project-save").hidden = !project || projectAutosaveState.status !== "error";
+  mustGet<HTMLButtonElement>("#retry-project-save").hidden =
+    isHomeDestination() || !project || projectAutosaveState.status !== "error";
   const historyActions = [
     { label: "Undo", disabled: !projectAutosaveState.canUndo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("undo")) },
     { label: "Redo", disabled: !projectAutosaveState.canRedo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("redo")) }
@@ -11720,6 +11958,7 @@ async function loadChatState(freshProject = false): Promise<string> {
   selectedProjectTranscript = null;
   selectedProjectTranscriptError = "";
   replyToSelectedTask = false;
+  clearSelectedDirectorBoardRun();
   const active = restored.state.canvases.find((canvas) =>
     canvas.instanceId === restored.state.activeCanvasInstanceId
   );
@@ -11788,6 +12027,7 @@ function restoreChatStateAfterReload(state: ChatUiState, projectVersion: string)
   selectedProjectTranscript = null;
   selectedProjectTranscriptError = "";
   replyToSelectedTask = false;
+  clearSelectedDirectorBoardRun();
   const active = restored.canvases.find((canvas) =>
     canvas.instanceId === restored.activeCanvasInstanceId
   );
@@ -15821,7 +16061,7 @@ function renderContent(): void {
         fluentIconContainerElement(owner?.kind === "pack" ? "folder" : "document", "nav-icon"),
         fluentTextElement("strong", owner?.label ?? "Workspace", "director-row-owner"),
         fluentTextElement("span", directorStateLabel(row.state), "director-row-status"),
-        fluentIconContainerElement("chevron-right", "director-row-icon"),
+        fluentIconContainerElement("arrow-right", "director-row-icon"),
       ] });
       list.append(item);
     }
@@ -15836,9 +16076,14 @@ function renderContent(): void {
     threadPane.className = "director-pane director-thread-pane";
     const threadHead = document.createElement("header");
     threadHead.className = "director-pane-head";
-    threadHead.append(
+    const threadTitle = document.createElement("div");
+    threadTitle.className = "director-pane-title";
+    threadTitle.append(
       fluentIcon("director", "director-title-icon"),
       textElement("h1", "Chief Director"),
+    );
+    threadHead.append(
+      threadTitle,
       textElement("p", "Coordinate work across Projects and Library."),
     );
     const thread = document.createElement("div");
@@ -15915,8 +16160,6 @@ function renderContent(): void {
     actions.append(
       quickStart("Open project", "document", openProject),
       quickStart("Open Pack", "folder", openPackWorkspace),
-      quickStart("New project", "add", openNewProject),
-      quickStart("New Pack", "add", startNewPackFromSidebar),
     );
     glance.append(
       glanceHead,
@@ -15992,9 +16235,14 @@ function renderContent(): void {
       });
       updateFluentButton(row, { children: [
         fluentIconContainerElement(owner.kind === "pack" ? "folder" : "document", "nav-icon"),
-        fluentTextElement("span", owner.label, "director-session-name"),
-        fluentTextElement("span", directorStateLabel(owner.state), "director-session-state"),
-        fluentIconContainerElement("chevron-right", "director-session-trail"),
+        fluentTextElement("strong", owner.label, "director-session-name"),
+        fluentTextElement(
+          "span",
+          `${owner.kind === "pack" ? "Pack" : "Project"} chat`,
+          "director-session-state",
+        ),
+        fluentTextElement("span", directorStateLabel(owner.state), "director-session-status"),
+        fluentIconContainerElement("arrow-right", "director-session-trail"),
       ] });
       list.append(row);
     }
@@ -16021,9 +16269,9 @@ function renderContent(): void {
               : "board",
           "nav-icon",
         ),
-        fluentTextElement("span", item.label, "director-session-name"),
+        fluentTextElement("strong", item.label, "director-session-name"),
         fluentTextElement("span", detail, "director-session-state"),
-        fluentIconContainerElement("chevron-right", "director-session-trail"),
+        fluentIconContainerElement("arrow-right", "director-session-trail"),
       ] });
       list.append(row);
     }
@@ -16056,6 +16304,34 @@ function renderContent(): void {
       const title = directorStateLabel(group.state);
       layout.append(directorSection(title, directorRows(group.rows)));
     }
+    const boardRuns = directorBoard?.runs.filter((run) =>
+      run.state === "starting" || run.state === "running" || run.state === "stopping") ?? [];
+    if (boardRuns.length) {
+      const realRuns = document.createElement("div");
+      realRuns.className = "director-real-run-list";
+      for (const run of boardRuns) {
+        const ticket = directorBoard?.tickets.find((item) => item.id === run.ticketId);
+        if (!ticket) continue;
+        const row = button("", () => { void openDirectorBoardTicket(ticket); }, {
+          className: "director-work-row",
+          ariaLabel: `Open ${ticket.title} in ${ticket.owner.label}`,
+        });
+        updateFluentButton(row, { children: [
+          fluentIconContainerElement("activity", "nav-icon"),
+          fluentTextElement("strong", ticket.title, "director-row-owner"),
+          fluentTextElement(
+            "span",
+            `${ticket.owner.label} · ${run.state}`,
+            "director-row-status",
+          ),
+          fluentIconContainerElement("chevron-right", "director-row-icon"),
+        ] });
+        realRuns.append(row);
+      }
+      if (realRuns.childElementCount) {
+        layout.append(directorSection("Project queue runs", realRuns));
+      }
+    }
     return layout;
   }
 
@@ -16068,9 +16344,79 @@ function renderContent(): void {
       return textElement("p", "Loading Task board…", "director-empty");
     }
     return renderDirectorBoardQueue(directorBoard, {
-      open: (ticket) => {
-        const row = directorProjection?.work.find((item) => item.id === ticket.id);
-        if (row) void openDirectorWork(row);
+      open: (ticket) => { void openDirectorBoardTicket(ticket); },
+      start: (ticket) => {
+        requestDirectorBoardStart(directorBoard, ticket, confirmDirectorBoardStart,
+          (confirmedTicket, actionId) => {
+          void mutateDirectorBoard(() => window.demoCreator.startDirectorTicket({
+            actionId,
+            ownerId: confirmedTicket.owner.id,
+            ticketId: confirmedTicket.id,
+            expectedRevision: confirmedTicket.revision,
+            frozenInputId: confirmedTicket.frozenInput.id,
+          }), `${confirmedTicket.title} started.`,
+          directorBoardActionKey(confirmedTicket, "start"));
+        }, newId);
+      },
+      restart: (ticket) => {
+        requestDirectorBoardStart(directorBoard, ticket, confirmDirectorBoardStart,
+          (confirmedTicket, actionId) => {
+          void mutateDirectorBoard(() => window.demoCreator.restartDirectorTicket({
+            actionId,
+            ownerId: confirmedTicket.owner.id,
+            ticketId: confirmedTicket.id,
+            expectedRevision: confirmedTicket.revision,
+            frozenInputId: confirmedTicket.frozenInput.id,
+          }), `${confirmedTicket.title} restarted.`,
+          directorBoardActionKey(confirmedTicket, "restart"));
+        }, newId);
+      },
+      wait: (ticket) => {
+        const actionId = ticket.wait?.actionId ?? directorBoardWaitActions.get(ticket.id) ??
+          newId();
+        directorBoardWaitActions.set(ticket.id, actionId);
+        void mutateDirectorBoard(() => window.demoCreator.waitDirectorTicket({
+          actionId,
+          ownerId: ticket.owner.id,
+          ticketId: ticket.id,
+          expectedRevision: ticket.revision,
+          frozenInputId: ticket.frozenInput.id,
+        }), (result) =>
+          "outcome" in result && result.outcome === "started"
+            ? `${ticket.title} started after admission.`
+            : `${ticket.title} will start when the saved input and resources are available.`,
+        directorBoardActionKey(ticket, "wait"));
+      },
+      cancelWait: (ticket) => {
+        const actionId = ticket.wait?.actionId ?? directorBoardWaitActions.get(ticket.id);
+        if (!actionId) {
+          setNotice("This wait authorization is no longer available. Refresh the Task board.",
+            true);
+          return;
+        }
+        void mutateDirectorBoard(async () => {
+          const result = await window.demoCreator.cancelDirectorTicketWait({
+            actionId,
+            ownerId: ticket.owner.id,
+            ticketId: ticket.id,
+          });
+          directorBoardWaitActions.delete(ticket.id);
+          return result;
+        }, `Waiting was cancelled for ${ticket.title}.`,
+        directorBoardActionKey(ticket, "cancel-wait"));
+      },
+      review: (ticket) => {
+        void mutateDirectorBoard(() => window.demoCreator.reviewDirectorTicket({
+          actionId: newId(),
+          ownerId: ticket.owner.id,
+          ticketId: ticket.id,
+          editionId: ticket.editionId,
+          expectedRevision: ticket.revision,
+        }), (result) =>
+          "outcome" in result && result.outcome === "queued"
+            ? `${ticket.title} is ready for its next action.`
+            : `${ticket.title} could not be reviewed.`,
+        directorBoardActionKey(ticket, "review"));
       },
       updateKind: (ticket, kind) => {
         void mutateDirectorBoard(async () => {
@@ -16080,18 +16426,21 @@ function renderContent(): void {
             expectedRevision: ticket.revision,
             kind,
           });
-        }, `${ticket.title} is now a ${kind.toLowerCase()}.`);
+        }, `${ticket.title} is now a ${kind.toLowerCase()}.`,
+        directorBoardActionKey(ticket, "kind"));
       },
       moveNext: (ticket) => {
         void mutateDirectorBoard(async () => window.demoCreator.moveDirectorTicketNext({
           ownerId: ticket.owner.id,
           ticketId: ticket.id,
           expectedRevision: ticket.revision,
-          queueRevision: directorBoard?.revision ?? 0,
-        }), `${ticket.title} is up next. The current run is unchanged.`);
+          queueRevision: directorBoard?.queueRevisions[ticket.owner.id] ??
+            directorBoard?.revision ?? 0,
+        }), `${ticket.title} is up next. The current run is unchanged.`,
+        directorBoardActionKey(ticket, "move"));
       },
       retry: () => { void refreshDirectorBoard(true); },
-    });
+    }, { pendingActions: directorBoardPendingActions });
   }
 
   function renderDirectorHierarchy(): HTMLElement {
@@ -16294,6 +16643,15 @@ function renderProject(): void {
   }
   const page = document.createElement("div");
   page.className = "page project-overview";
+  const boardTicket = directorBoard?.tickets.find((ticket) =>
+    ticket.id === selectedProjectBoardTicketId &&
+    ticket.owner.id === project?.id);
+  const boardRun = directorBoard?.runs.find((run) =>
+    run.id === selectedProjectBoardRunId &&
+    run.ticketId === boardTicket?.id);
+  if (boardTicket && selectedProjectBoardTicketId) {
+    page.append(renderOwningProjectTask(boardTicket, boardRun));
+  }
   const edition = project.editions.find((item) => item.id === project?.defaultEditionId) ?? project.editions[0];
   const cues = edition?.story.cues ?? [];
   const heading = document.createElement("div");
@@ -16419,7 +16777,151 @@ function renderProject(): void {
     ));
     page.append(fields, summary, next);
   }
+  if (edition) {
+    const tasks = makeSection(
+      "Project tasks",
+      `${edition.name || "Untitled edition"} · Create a durable Task board ticket from the saved Project input.`,
+    );
+    tasks.classList.add("project-board-actions");
+    const controls = document.createElement("div");
+    controls.className = "project-board-action-list";
+    for (const [operation, label] of [
+      ["draft-narration", "Draft narration"],
+      ["draft-captions", "Draft captions"],
+    ] as const) {
+      controls.append(button(label, () => {
+        if (isDirty() || projectAutosaveState.status === "saving") {
+          setNotice("Save the Project before adding a Task board ticket.", true);
+          return;
+        }
+        if (!project) return;
+        const owner = project;
+        void mutateDirectorBoard(() => window.demoCreator.enqueueDirectorTicket({
+          actionId: newId(),
+          ownerId: owner.id,
+          editionId: edition.id,
+          operation,
+          title: label,
+          detail: `${label} for ${edition.name || "Untitled edition"}`,
+        }), `${label} was added to the Task board for ${owner.name}.`);
+      }, {
+        className: "button button-quiet",
+        disabled: isDirty() || projectAutosaveState.status === "saving",
+      }));
+    }
+    tasks.append(controls);
+    page.append(tasks);
+  }
   content.append(page);
+}
+
+function renderOwningProjectTask(
+  ticket: DirectorBoardTicket,
+  run: DirectorBoardSnapshot["runs"][number] | undefined,
+): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "section project-board-task";
+  section.setAttribute("aria-labelledby", "project-board-task-title");
+  const heading = textElement("h2", ticket.title);
+  heading.id = "project-board-task-title";
+  const meta = textElement(
+    "p",
+    `${ticket.owner.label} · ${ticket.editionId} · ${
+      ticket.operation === "draft-narration" ? "Draft narration" : "Draft captions"
+    }`,
+    "section-description",
+  );
+  const close = button("Close task", () => {
+    clearSelectedDirectorBoardRun();
+    render();
+  }, { className: "button button-quiet" });
+  const head = document.createElement("div");
+  head.className = "project-board-task-heading";
+  head.append(heading, close);
+  section.append(head, meta);
+  const status = textElement(
+    "p",
+    run ? `Run status: ${run.state}` : `Task status: ${ticket.runState}`,
+    "project-board-task-status",
+  );
+  section.append(status);
+  if (ticket.blocker) {
+    section.append(textElement("p", ticket.blocker.message, "project-board-task-blocker"));
+  }
+  if (selectedProjectBoardLoading) {
+    section.append(textElement("p", "Loading the task result…", "director-empty"));
+  } else if (selectedProjectBoardError) {
+    const error = textElement("p", selectedProjectBoardError, "director-load-error");
+    error.setAttribute("role", "alert");
+    error.append(button("Retry", () => { void loadSelectedDirectorBoardRun(); }));
+    section.append(error);
+  } else if (selectedProjectBoardDetails?.result) {
+    const result = document.createElement("pre");
+    result.className = "project-board-result";
+    result.textContent = JSON.stringify(selectedProjectBoardDetails.result.value, null, 2);
+    section.append(result);
+  } else if (run?.state === "completed") {
+    section.append(textElement("p", "This run has no result.", "director-plain-empty"));
+  }
+  const controls = document.createElement("div");
+  controls.className = "project-board-task-actions";
+  if (run && (run.state === "starting" || run.state === "running")) {
+    const expectedRunState = run.state;
+    controls.append(button("Stop this run", () => {
+      void mutateDirectorBoard(() => window.demoCreator.stopDirectorRun({
+        actionId: newId(),
+        ownerId: ticket.owner.id,
+        runId: run.id,
+        expectedRunState,
+      }), `${ticket.title} was stopped. Other runs are unchanged.`);
+    }, {
+      className: "button button-danger",
+      disabled: selectedProjectBoardLoading,
+    }));
+  }
+  if (run && (run.state === "failed" || run.state === "interrupted")) {
+    controls.append(button("Restart", () => {
+      void mutateDirectorBoard(() => window.demoCreator.restartDirectorTicket({
+        actionId: newId(),
+        ownerId: ticket.owner.id,
+        ticketId: ticket.id,
+        expectedRevision: ticket.revision,
+        frozenInputId: ticket.frozenInput.id,
+      }), `${ticket.title} restarted.`);
+    }, { className: "button" }));
+  }
+  const result = selectedProjectBoardDetails?.result;
+  if (run?.state === "completed" && result &&
+      ticket.operation === "draft-narration") {
+    controls.append(button("Apply to Project", () => {
+      if (isDirty() || projectAutosaveState.status === "saving") {
+        setNotice("Save the Project before applying this narration result.", true);
+        return;
+      }
+      void mutateDirectorBoard(async () => {
+        const applied = await window.demoCreator.applyDirectorRun({
+          actionId: newId(),
+          ownerId: ticket.owner.id,
+          runId: run.id,
+          expectedResultHash: result.hash,
+          expectedProjectVersion: ticket.frozenInput.projectVersion,
+        });
+        if (applied.outcome === "applied") {
+          const snapshot = await window.demoCreator.reloadProject();
+          applySnapshot(snapshot, true);
+        }
+        return applied;
+      }, `${ticket.title} was applied to ${ticket.owner.label}.`);
+    }, { className: "button button-primary" }));
+  } else if (run?.state === "completed" && ticket.operation === "draft-captions") {
+    controls.append(textElement(
+      "p",
+      "Caption drafts are review-only. Project Apply is not available for captions.",
+      "project-board-review-only",
+    ));
+  }
+  if (controls.childElementCount) section.append(controls);
+  return section;
 }
 
 function renderReferences(): void {

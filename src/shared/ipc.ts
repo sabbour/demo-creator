@@ -405,6 +405,33 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onConversationRecordsChanged(listener: () => void): () => void;
   loadDirectorProjection(): Promise<import("./director.js").DirectorProjection>;
   listDirectorBoard(retry?: boolean): Promise<import("./director-board.js").DirectorBoardSnapshot>;
+  enqueueDirectorTicket(
+    request: import("./director-board.js").DirectorBoardEnqueueRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  startDirectorTicket(
+    request: import("./director-board.js").DirectorBoardStartRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  restartDirectorTicket(
+    request: import("./director-board.js").DirectorBoardStartRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  waitDirectorTicket(
+    request: import("./director-board.js").DirectorBoardWaitRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  cancelDirectorTicketWait(
+    request: import("./director-board.js").DirectorBoardCancelWaitRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  stopDirectorRun(
+    request: import("./director-board.js").DirectorBoardStopRunRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  getDirectorRun(
+    request: import("./director-board.js").DirectorBoardGetRunRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  applyDirectorRun(
+    request: import("./director-board.js").DirectorBoardApplyRunRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
+  reviewDirectorTicket(
+    request: import("./director-board.js").DirectorBoardReviewRequest,
+  ): Promise<import("./director-board.js").DirectorBoardActionResult>;
   updateDirectorTicketKind(
     request: import("./director-board.js").DirectorBoardTicketMutation & {
       kind: import("./director-board.js").DirectorBoardTicketKind;

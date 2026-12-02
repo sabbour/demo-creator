@@ -32,11 +32,12 @@
 
 .workspace-breadcrumb {
   min-width: 0;
-  padding: var(--size100) var(--size160);
-  border-bottom: 1px solid var(--line);
+  padding: 0;
+  border-bottom: 0;
   background: var(--surface);
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 16.25px;
+  color: var(--colorNeutralForeground2);
 }
 
 .workspace-breadcrumb[hidden],
@@ -46,9 +47,10 @@
 
 .workspace-breadcrumb ol {
   display: flex;
+  width: 100%;
   min-width: 0;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--size40) var(--size80);
   margin: 0;
   padding: 0;
@@ -56,7 +58,7 @@
 }
 
 .workspace-breadcrumb-link {
-  min-height: 32px;
+  min-height: 0;
   padding: 0;
   border: 0;
   background: transparent;
@@ -67,7 +69,14 @@
 }
 
 .workspace-breadcrumb-separator {
-  color: var(--colorNeutralForeground3);
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+  align-items: center;
+  justify-content: center;
+  color: var(--colorNeutralForeground2);
+  font-size: 13px;
+  line-height: 16.25px;
 }
 
 .workspace-breadcrumb-current {

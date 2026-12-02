@@ -255,6 +255,11 @@ export function runtimePaths(userDataDirectory: string, runId: string): RuntimeP
   };
 }
 
+export async function prepareRuntimePaths(paths: RuntimePaths): Promise<void> {
+  await mkdir(paths.clientWorkingDirectory, { recursive: true });
+  await mkdir(paths.ghConfigDirectory, { recursive: true });
+}
+
 export function runtimeEnvironment(
   environment: NodeJS.ProcessEnv,
   ghConfigDirectory: string
@@ -2865,8 +2870,7 @@ export class CopilotService {
     const paths = runtimePaths(this.userDataDirectory, runId);
     let client: DraftClient | undefined;
     try {
-      await mkdir(paths.clientWorkingDirectory, { recursive: true });
-      await mkdir(paths.ghConfigDirectory, { recursive: true });
+      await prepareRuntimePaths(paths);
       if (!this.isReadinessCurrent(readinessGeneration)) {
         await this.removeRuntimeRoot(paths.root, { recursive: true, force: true });
         throw new ReadinessInvalidatedError();

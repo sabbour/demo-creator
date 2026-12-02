@@ -30,11 +30,17 @@ the bound owner, permissions, and current resources. It reserves those
 resources before sending a fresh turn to the owner. The owner enforces
 approvals for its effects. A new request leaves active work in place.
 
-Main starts a queued request automatically when it verifies that the
+Main starts a queued Director request automatically when it verifies that the
 blockers have cleared, no new blocker exists, and the submitted target
 and input are unchanged. Main applies the same checks and reservations
 as for an immediate start. Changes to the target or input require fresh
 disclosure and a new Send.
+
+The [Task board](./0037-project-board-queues.md#decision) shares Main's
+admission checks and reservation guard. Send authorizes release for the
+submitted Director request. A queued board ticket needs the author's
+explicit **Start when available** authorization under the
+[board wait rules](../../specs/chat-and-agent-ui.md#board-managed-project-queue).
 
 Main tracks each coordinated request and supplies bounded owner status
 to fresh Chief Director monitor turns. The Chief Director reports

@@ -118,6 +118,7 @@ import { directorIpcChannels } from "../shared/director.js";
 import { DirectorBoardStore } from "./director-board-store.js";
 import { DirectorBoardQueue } from "./director-board.js";
 import { registerDirectorBoardIpc } from "./director-board-ipc.js";
+import { ProjectBoardRuntime } from "./director-board-runtime.js";
 import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
 import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./director-decisions.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
@@ -2046,7 +2047,9 @@ const projectLifecycleIpcOptions: ProjectLifecycleIpcOptions = {
   },
   flushPendingProject: () => autosave.flush(),
   openProjectFile,
-  isProjectBusy: projectOperationBusy,
+  isProjectBusy: () => projectOperationBusy() ||
+    (projectStore.hasOpenProject() &&
+      directorBoard.isOwnerBusy(projectStore.getOpenProjectContext().project.id)),
   packLibrary,
   onProjectPackDependenciesChanged: () => chat.invalidateForProjectWrite(),
   clearProjectTransient: () => {
@@ -2179,16 +2182,70 @@ const directorIpc = registerDirectorIpc({
   },
 });
 invalidateDirector = directorIpc.invalidate;
+const directorBoardRuntime = new ProjectBoardRuntime({
+  userDataDirectory: app.getPath("userData"),
+  projectStore,
+  packagedResourcesPath: app.isPackaged ? process.resourcesPath : undefined,
+  model: async () => {
+    const saved = await appSettingsStore.getChatModelPreference();
+    const modelId = saved.preference?.modelId ?? copilot.status().models[0]?.id;
+    if (!modelId) throw new Error("A Copilot model is not ready.");
+    const model = copilot.status().models.find((candidate) => candidate.id === modelId);
+    return {
+      modelId,
+      reasoningEffort: saved.preference?.reasoningEffort ??
+        model?.defaultReasoningEffort,
+    };
+  },
+  authorizeStart: async (context) => {
+    if (!copilot.status().ready) throw new Error("Copilot is not ready.");
+    const current = projectStore.getOpenProjectContext();
+    if (current.project.id !== context.project.id ||
+        current.version !== context.version ||
+        current.filePath !== context.filePath) {
+      throw new Error("The Project binding changed.");
+    }
+    await projectStore.assertCurrentVersion(context.version);
+  },
+  authorizeApply: async (context, editionId, expectedProjectVersion) => {
+    await authorizePermission({
+      capability: "project.apply",
+      target: context.project.id,
+      facts: {
+        kind: "project.apply",
+        format: "story-v1",
+        projectId: context.project.id,
+        targetIds: [editionId],
+        currentTargetIds: context.project.editions.map((edition) => edition.id),
+        expectedRevision: expectedProjectVersion,
+        currentRevision: context.version,
+        proposalDigestValid: true,
+      },
+    }, undefined, () => {
+      const current = projectStore.getOpenProjectContext();
+      return current.project.id === context.project.id &&
+        current.filePath === context.filePath &&
+        current.version === expectedProjectVersion;
+    });
+  },
+});
 const directorBoard = new DirectorBoardQueue({
   store: new DirectorBoardStore(app.getPath("userData")),
-  runtimeControl: (ownerId, ticketId) => agentTasks.runtimeControl(ownerId, ticketId),
+  runtime: directorBoardRuntime,
+  onChanged: () => invalidateDirector(),
 });
 registerDirectorBoardIpc({
   ipcMain,
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),
   board: directorBoard,
-  loadProjection: () => directorIpc.load(),
   onChanged: () => invalidateDirector(),
+});
+void directorBoard.recover()
+  .then(() => invalidateDirector())
+  .catch((error: unknown) => console.error("Task board recovery failed:", error));
+projectStore.onDidChange(() => {
+  void directorBoard.recheckWaits()
+    .catch((error: unknown) => console.error("Task board wait refresh failed:", error));
 });
 const notifyDirectorDecisionsChanged = () => {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {

@@ -394,6 +394,24 @@ const api: DesktopApi = {
   loadDirectorProjection: () => ipcRenderer.invoke(directorIpcChannels.load),
   listDirectorBoard: (retry?: boolean) =>
     ipcRenderer.invoke(directorBoardIpcChannels.list, retry),
+  enqueueDirectorTicket: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.enqueue, request),
+  startDirectorTicket: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.start, request),
+  restartDirectorTicket: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.restart, request),
+  waitDirectorTicket: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.wait, request),
+  cancelDirectorTicketWait: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.cancelWait, request),
+  stopDirectorRun: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.stopRun, request),
+  getDirectorRun: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.getRun, request),
+  applyDirectorRun: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.applyRun, request),
+  reviewDirectorTicket: (request) =>
+    ipcRenderer.invoke(directorBoardIpcChannels.reviewTicket, request),
   updateDirectorTicketKind: (request) =>
     ipcRenderer.invoke(directorBoardIpcChannels.updateTicketKind, request),
   moveDirectorTicketNext: (request) =>
