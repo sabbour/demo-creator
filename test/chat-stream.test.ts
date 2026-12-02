@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
+import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
 import type { CanvasSessionTransport } from "../src/main/sdk-canvas-adapter.js";
 import { ChatService } from "../src/main/chat-service.js";
 import { ProjectStore } from "../src/main/project-store.js";
@@ -90,6 +91,15 @@ class StreamingClient implements DraftClient {
     const canvasSession = nativeCanvasTransport(config, "streaming-session");
     return {
       ...(canvasSession ? { canvasSession } : {}),
+      ...(config.sessionId ? { agentTaskSession: {
+        sessionId: config.sessionId,
+        rpc: { tasks: {
+          list: async () => ({ tasks: [] }),
+          getProgress: async () => ({}),
+          sendMessage: async () => ({ sent: true }),
+        } },
+        getEvents: async () => [],
+      } } : {}),
       getSelectedAgent: async () => config.agent ?? null,
       onMessageDelta: (listener) => {
         this.listener = this.lateListener = listener;
@@ -109,6 +119,9 @@ class StreamingClient implements DraftClient {
       disconnect: async () => { this.disconnected += 1; }
     };
   }
+  async resumeSession(sessionId: string, config: SessionConfig): Promise<DraftSession> {
+    return this.createSession({ ...config, sessionId });
+  }
 }
 
 async function setup(timeout = 120_000) {
@@ -120,10 +133,36 @@ async function setup(timeout = 120_000) {
   const saved = await store.create(projectDirectory, project);
   const client = new StreamingClient();
   const copilot = new CopilotService(directory.path, () => client, undefined, undefined, timeout);
+  bindProjectSessions(copilot, store, directory.path);
   await copilot.check();
   const events: ChatStreamEvent[] = [];
   const chat = new ChatService(store, copilot, () => false, (event) => events.push(event), async () => {});
   return { directory, store, client, copilot, events, chat, saved, project };
+}
+
+function bindProjectSessions(
+  copilot: CopilotService,
+  store: ProjectStore,
+  directory: string,
+): void {
+  const metadata = new ChatMetadataStore(directory);
+  copilot.setProjectSessionPersistence({
+    binding: async (projectId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      return metadata.projectCopilotSession(context);
+    },
+    created: async (projectId, sessionId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.markCopilotSessionCreated(context, sessionId);
+    },
+    canvases: async (projectId, sessionId, canvases, bindings) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.updateCopilotSessionCanvases(context, sessionId, canvases, bindings);
+    },
+  });
 }
 
 test("partial JSON previews only the top-level message across every split and escaped Unicode", () => {

@@ -121,7 +121,7 @@ import { registerDirectorBoardIpc } from "./director-board-ipc.js";
 import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
 import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./director-decisions.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
-import { ProjectQuestionProducer } from "./project-questions.js";
+import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
@@ -2223,6 +2223,7 @@ registerDirectorDecisionsIpc({
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),
   service: directorDecisions,
 });
+bindProjectQuestionsToProjectStore(projectStore, projectQuestions);
 
 ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {
   requireTrustedAppWindow(event);

@@ -569,7 +569,6 @@ export class PackIconCollectionWorkspaceService {
     }
     const closed = await this.close(window, workspaceBinding(open.snapshot));
     if (!closed) throw new Error("The incomplete icon Pack workspace could not be closed.");
-    if (!ownerIsCurrent()) throw new Error("The Pack workspace owner changed during close.");
     const deleted = await this.options.store.delete(workspaceId);
     if (!deleted) throw new Error("The incomplete icon Pack workspace could not be removed.");
   }

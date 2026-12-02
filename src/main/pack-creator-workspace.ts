@@ -2449,6 +2449,28 @@ export class PackCreatorWorkspaceService {
         // Plan mode stops after presenting the plan without executing downloads or workspace promotion.
       } else if (active.requestedDownload) {
         await this.runRequestedIntakeDownload(window, active, updated);
+      } else if (
+        updated.kind === "icons" &&
+        this.packIntakeReadyForWorkspace(updated) &&
+        canContinueWorkspace &&
+        !a2uiSurface &&
+        await this.options.getDiscoveredInventory?.(
+          window,
+          undefined,
+          `intake:${updated.intakeId}`,
+        )
+      ) {
+        active.autoPromotion = true;
+        this.autoPromotingPackIntakes.add(window);
+        try {
+          await this.createPackWorkspaceFromIntake(window, {
+            intakeId: updated.intakeId,
+            revision: updated.revision,
+          });
+        } finally {
+          active.autoPromotion = false;
+          this.autoPromotingPackIntakes.delete(window);
+        }
       } else if (creationContinuation && this.packIntakeReadyForWorkspace(updated) &&
           canContinueWorkspace && !a2uiSurface) {
         active.autoPromotion = true;
@@ -2758,8 +2780,20 @@ export class PackCreatorWorkspaceService {
       };
       let cleanupFailures: Error[] = [];
       if (pending) {
-        cleanupFailures = await this.rollbackCreatedIntakeWorkspace(
-          window, updated, pending.sourceOwner, pending.workspaceKind, pending.snapshot.workspaceId);
+        const failedIconSnapshot = pending.workspaceKind === "icons"
+          ? this.options.getIconCollections?.()?.currentSnapshot(window)
+          : null;
+        const failedTaskMessage = failedIconSnapshot?.creationTask?.message ?? "";
+        const failedTaskPersists = failedIconSnapshot?.workspaceId === pending.snapshot.workspaceId &&
+          ["failed", "stopped"].includes(failedIconSnapshot.creationTask?.status ?? "") &&
+          (failedTaskMessage.includes("Pack build failed") ||
+            failedTaskMessage.includes("Icon identity changed"));
+        if (failedTaskPersists) {
+          await this.finishPackIntakeWorkspaceMigration(window, pending);
+        } else {
+          cleanupFailures = await this.rollbackCreatedIntakeWorkspace(
+            window, updated, pending.sourceOwner, pending.workspaceKind, pending.snapshot.workspaceId);
+        }
         if (cleanupFailures.length === 0 &&
             this.pendingPackIntakeWorkspaces.get(window)?.intakeId === pendingIdentity!.intakeId &&
             this.pendingPackIntakeWorkspaces.get(window)?.snapshot.workspaceId === pendingIdentity!.workspaceId &&
@@ -3112,6 +3146,7 @@ export class PackCreatorWorkspaceService {
         const icons = this.options.getIconCollections?.();
         if (!icons) throw new Error("The icon Pack workspace is unavailable.");
         await icons.rollbackCreated(window, workspaceId, ownerIsCurrent);
+        ownerClearedByClose = true;
       } else {
         const workspace = this.openWorkspaces.get(window);
         if (!workspace || workspace.service.currentSnapshot().workspaceId !== workspaceId) {

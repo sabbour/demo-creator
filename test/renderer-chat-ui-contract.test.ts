@@ -1749,6 +1749,7 @@ test("a saved project version refreshes single proposal controls and batch propo
     packScreen: false,
     chatHistory: history,
     chatLiveCard: liveCard,
+    directorDecisions: null,
     chatState: {
       messages: [{
         id: "candidate-message",

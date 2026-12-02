@@ -38,6 +38,7 @@ function createHarness() {
     packView: "component",
     packComponentName: "old",
     packOperation: null as Promise<void> | null,
+    packLibraryChatLoadGeneration: 0,
     packIntakeState: null as { intakeId: string } | null,
     packChatWorkspaceSnapshot: { workspaceId: "draft-a", revision: 1 } as
       { workspaceId: string; revision: number } | null,

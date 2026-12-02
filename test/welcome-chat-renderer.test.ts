@@ -92,7 +92,15 @@ function loadFunctions(source: string, names: string[], context: TestContext): R
   context.updateWelcomeChatStreamNode ??= () => {};
   context.finalizePackChatActivity ??= finalizePackChatActivity;
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
-  const declarations = names.map((name) => findFunction(source, name).getText(file));
+  const declarations = names.flatMap((name) => {
+    if (name === "selectHomeDestination") {
+      return [
+        findFunction(source, "selectDirectorDestination").getText(file),
+        findFunction(source, name).getText(file),
+      ];
+    }
+    return [findFunction(source, name).getText(file)];
+  });
   const code = [
     ...declarations,
     `globalThis.__welcomeRenderer = { ${names.join(", ")} };`
@@ -111,9 +119,9 @@ test.before(async () => {
   ]);
 });
 
-test("Home entry resolves an unavailable startup context before loading Welcome Chat", async () => {
-  let enterCalls = 0;
-  let loadCalls = 0;
+test("Home entry refreshes the Chief Director without requiring a loaded project", async () => {
+  let projectionRefreshes = 0;
+  let conversationRefreshes = 0;
   const context: TestContext = {
     project: null,
     homeSelected: false,
@@ -124,15 +132,11 @@ test("Home entry resolves an unavailable startup context before loading Welcome 
     welcomeChatLoading: false,
     welcomeChatLoadError: "Home Chat could not be loaded. Retry to load it again.",
     render() {},
-    window: {
-      demoCreator: {
-        enterWelcomeChatHome: async () => { enterCalls += 1; }
-      }
-    },
-    loadWelcomeChatState: async () => {
-      loadCalls += 1;
-      context.welcomeChatContextId = "home-context";
-    },
+    directorDestination: "task-board",
+    directorHistory: [],
+    refreshConversationRecords: async () => { conversationRefreshes += 1; },
+    refreshDirectorProjection: async () => { projectionRefreshes += 1; },
+    refreshDirectorBoard: async () => {},
     welcomeChatLoadPromise: Promise.resolve()
   };
   const api = loadFunctions(rendererSource, [
@@ -142,10 +146,11 @@ test("Home entry resolves an unavailable startup context before loading Welcome 
 
   await api.selectHomeDestination();
 
-  assert.equal(enterCalls, 1);
-  assert.equal(loadCalls, 1);
-  assert.equal(context.welcomeChatContextId, "home-context");
-  assert.equal(context.welcomeChatLoadError, "");
+  assert.equal(context.directorDestination, "chief-director");
+  assert.equal(conversationRefreshes, 1);
+  assert.equal(projectionRefreshes, 1);
+  assert.equal(context.welcomeChatLoadError,
+    "Home Chat could not be loaded. Retry to load it again.");
 });
 
 test("a Home Chat load error offers a named action back to the loaded project", () => {
@@ -220,6 +225,10 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
     composerValueBeforeInput: projectDraft,
     projectChatDraft: "",
     projectChatSelection: { start: 0, end: 0 },
+    directorDestination: "decision-inbox",
+    directorHistory: [],
+    refreshDirectorProjection: async () => {},
+    refreshDirectorBoard: async () => {},
     welcomeChatState: { draft: "Home draft." },
     welcomeChatContextId: "home-context",
     welcomeChatLoading: false,

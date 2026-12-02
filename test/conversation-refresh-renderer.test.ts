@@ -21,6 +21,7 @@ test("streaming deltas do not notify the renderer to reload all task records", a
   let observed = 0;
   let refreshed = 0;
   let notified = 0;
+  let invalidated = 0;
   const listener: { current?: (event: unknown) => void } = {};
   runInNewContext(transpile(registration.getText(parsed)), {
     copilot: { onAgentTaskEvent: (callback: (event: unknown) => void) => {
@@ -31,6 +32,7 @@ test("streaming deltas do not notify the renderer to reload all task records", a
       refreshAfterEvent: async () => { refreshed += 1; },
     },
     shouldRefreshAgentTasks,
+    invalidateDirector: () => { invalidated += 1; },
     projectStore: {
       hasOpenProject: () => true,
       getOpenProjectContext: () => ({ project: { id: "project-a" } }),
@@ -52,6 +54,7 @@ test("streaming deltas do not notify the renderer to reload all task records", a
   assert.equal(observed, 4);
   assert.equal(refreshed, 1);
   assert.equal(notified, 1);
+  assert.equal(invalidated, 1);
 });
 
 test("task record refresh updates the parent chat and keeps composer focus and owner state", async () => {
@@ -87,6 +90,7 @@ test("task record refresh updates the parent chat and keeps composer focus and o
       listConversationRecords: async () => ({ records, errors: [] }),
     } },
     isHomeDestination: () => false,
+    renderSidebarPreservingFocus() {},
     renderSidebar() {},
     renderChatPanel() { chatRenders += 1; },
   };

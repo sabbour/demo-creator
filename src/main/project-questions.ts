@@ -297,3 +297,36 @@ function toDecisionRecord(record: ProjectQuestionRecord): DirectorDecisionRecord
     ...(record.errorMessage ? { errorMessage: record.errorMessage } : {}),
   };
 }
+
+export type ProjectStoreQuestionChange =
+  | { kind: "opened" | "saved"; context: { project: { id: string } } }
+  | { kind: "closed" };
+
+export interface ProjectStoreQuestionLifecycleSource {
+  hasOpenProject(): boolean;
+  getOpenProjectContext(): { project: { id: string } };
+  onDidChange(listener: (change: ProjectStoreQuestionChange) => void): () => void;
+}
+
+export function bindProjectQuestionsToProjectStore(
+  projectStore: ProjectStoreQuestionLifecycleSource,
+  projectQuestions: ProjectQuestionProducer,
+): () => void {
+  let activeProjectId = projectStore.hasOpenProject()
+    ? projectStore.getOpenProjectContext().project.id
+    : null;
+  return projectStore.onDidChange((change) => {
+    if (change.kind === "closed") {
+      if (activeProjectId) {
+        projectQuestions.closeProject(activeProjectId);
+        activeProjectId = null;
+      }
+      return;
+    }
+    const nextProjectId = change.context.project.id;
+    if (activeProjectId && activeProjectId !== nextProjectId) {
+      projectQuestions.closeProject(activeProjectId);
+    }
+    activeProjectId = nextProjectId;
+  });
+}

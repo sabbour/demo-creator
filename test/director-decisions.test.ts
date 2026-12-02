@@ -7,7 +7,11 @@ import { BrowserOriginApprovalManager } from "../src/main/browser-agent-ipc.js";
 import { DirectorDecisionService } from "../src/main/director-decisions.js";
 import { DirectorDecisionHistoryStore } from "../src/main/director-decisions-store.js";
 import { PackSiteApprovalStore } from "../src/main/permissions.js";
-import { ProjectQuestionProducer } from "../src/main/project-questions.js";
+import {
+  bindProjectQuestionsToProjectStore,
+  ProjectQuestionProducer,
+  type ProjectStoreQuestionChange,
+} from "../src/main/project-questions.js";
 import {
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
@@ -28,7 +32,7 @@ function fakeWindow(): BrowserWindow {
 
 async function workspace(t: { after(callback: () => Promise<void>): void }) {
   await mkdir("test-artifacts", { recursive: true });
-  const directory = await mkdtemp(path.join("test-artifacts", "director-decisions-"));
+  const directory = await mkdtemp(path.resolve("test-artifacts", "director-decisions-"));
   t.after(async () => {
     await rm(directory, { recursive: true, force: true });
   });
@@ -258,7 +262,7 @@ test("denying a Pack request authorizes no op and allowing one Pack origin keeps
   assert.equal(denyRes.accepted, true);
   assert.equal(denyRes.decision.redactedOutcome, "Denied");
   assert.deepEqual(await denyPrompt, { approved: false, reason: "denied" });
-  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://deny.example"), false);
+  assert.equal((await siteStore.get("pack:pack-a")).origins.includes("https://deny.example"), false);
 
   // 2. Allow Pack A for https://allowed.example -> Pack B and https://other.example stay outside grant
   const allowPrompt = browserApprovals.requestApproval(
@@ -281,11 +285,11 @@ test("denying a Pack request authorizes no op and allowing one Pack origin keeps
   });
   assert.equal(allowRes.accepted, true);
   assert.deepEqual(await allowPrompt, { approved: true });
-  await siteStore.allowOrigin("pack:pack-a", "https://allowed.example");
+  await siteStore.approve("pack:pack-a", "https://allowed.example");
 
-  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://allowed.example"), true);
-  assert.equal(siteStore.isOriginApprovedSync("pack:pack-b", "https://allowed.example"), false);
-  assert.equal(siteStore.isOriginApprovedSync("pack:pack-a", "https://other.example"), false);
+  assert.equal((await siteStore.get("pack:pack-a")).origins.includes("https://allowed.example"), true);
+  assert.equal((await siteStore.get("pack:pack-b")).origins.includes("https://allowed.example"), false);
+  assert.equal((await siteStore.get("pack:pack-a")).origins.includes("https://other.example"), false);
 });
 
 test("after restart, durable redacted history is readable, not actionable, and nothing is replayed", async (t) => {
@@ -523,4 +527,71 @@ test("renderer decision card cancels confirmation without resolving and renders 
     refresh: () => undefined,
   }) as unknown as FakeEl;
   assert.equal(inbox.children.length, 2); // Needs you + Answered sections
+});
+
+test("bindProjectQuestionsToProjectStore cancels pending questions on project switch and close", async () => {
+  const questions = new ProjectQuestionProducer();
+  let currentProjectId: string | null = "proj-1";
+  const listeners = new Set<(change: ProjectStoreQuestionChange) => void>();
+  const store = {
+    hasOpenProject: () => currentProjectId !== null,
+    getOpenProjectContext: () => ({ project: { id: currentProjectId! } }),
+    onDidChange: (listener: (change: ProjectStoreQuestionChange) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const emit = (change: ProjectStoreQuestionChange) => {
+    for (const listener of listeners) listener(change);
+  };
+
+  bindProjectQuestionsToProjectStore(store, questions);
+
+  const q1 = questions.askQuestion({
+    questionId: "q-switch",
+    projectId: "proj-1",
+    projectLabel: "Project One",
+    question: "Which build?",
+    reason: "Pick one",
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+  });
+
+  // Saving or reloading the same project keeps the pending question open.
+  emit({ kind: "saved", context: { project: { id: "proj-1" } } });
+  emit({ kind: "opened", context: { project: { id: "proj-1" } } });
+  assert.equal(questions.getDecision("q-switch")?.state, "pending");
+
+  // Switching to another project cancels pending questions for the previous project.
+  currentProjectId = "proj-2";
+  emit({ kind: "opened", context: { project: { id: "proj-2" } } });
+  assert.deepEqual(await q1.result, {
+    answered: false,
+    state: "cancelled",
+    reason: "Project closed",
+  });
+  assert.equal(questions.getDecision("q-switch")?.state, "cancelled");
+
+  // Closing the active project cancels its pending questions.
+  const q2 = questions.askQuestion({
+    questionId: "q-close",
+    projectId: "proj-2",
+    projectLabel: "Project Two",
+    question: "Which target?",
+    reason: "Pick one",
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+  });
+  currentProjectId = null;
+  emit({ kind: "closed" });
+  assert.deepEqual(await q2.result, {
+    answered: false,
+    state: "cancelled",
+    reason: "Project closed",
+  });
+  assert.equal(questions.getDecision("q-close")?.state, "cancelled");
 });

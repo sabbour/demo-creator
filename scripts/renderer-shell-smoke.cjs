@@ -260,6 +260,10 @@ async function verify() {
     boardRevision += 1;
     return { revision: boardRevision, tickets: boardTickets };
   });
+  handle("director:decisions:list", () => ({ decisions: [] }));
+  handle("director:decisions:resolve", () => {
+    throw new Error("The decision was not found.");
+  });
   handle("pack-creator:list-workspaces", () => []);
   handle("pack-icon-collection:list-drafts", () => []);
   handle("pack-creator:list-accepted-packs", () => [{

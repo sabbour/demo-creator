@@ -61,6 +61,8 @@ function makeSendChatRequestHarness(mode: ChatExecutionMode) {
     activeChatMessageId: "",
     currentChatSessionId: "",
     chatSessionScopeOverride: null,
+    replyToSelectedTask: false,
+    selectedProjectConversation: null,
     chatMentions: [],
     composerValueBeforeInput: "Edit the intro",
     localVoiceController: null,

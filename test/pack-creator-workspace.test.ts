@@ -3605,6 +3605,7 @@ test("icon intake does not download a cached inventory that the agent did not re
         version: "1.0.0",
         intendedContents: "The listed icon files.",
       },
+      confirmedScopeFields: ["productName", "intendedContents", "references"],
       a2uiMessages: [],
     }),
     (workspaceId) => store.workspaceDirectory(workspaceId),
@@ -7195,7 +7196,7 @@ test("Pack intake and workspace accept 16,001 and 16,384 character replies when 
         assert.equal(state.messages.at(-1)?.text.length, length);
         assert.equal(state.messages.at(-1)?.status, "complete");
       }
-      assert.equal(terminalAttempts, path === "intake" ? 2 : 1);
+      assert.equal(terminalAttempts, 1);
     } finally {
       harness.destroy();
     }

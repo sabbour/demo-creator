@@ -876,7 +876,9 @@ async function selectDirectorDestination(
   if (destination === "task-board") void refreshDirectorBoard();
 }
 
-const selectHomeDestination = () => selectDirectorDestination("chief-director");
+async function selectHomeDestination(): Promise<void> {
+  await selectDirectorDestination("chief-director");
+}
 
 async function refreshDirectorProjection(): Promise<void> {
   const generation = ++directorLoadGeneration;
@@ -8722,7 +8724,11 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   const originApprovals = renderInlineBrowserOriginApprovals();
   const snapshot = packChatWorkspaceSnapshot;
   const intake = !snapshot ? packIntakeState : null;
-  const messages = snapshot
+  const messages: ReadonlyArray<
+    PackChatMessageV1 | PackIntakeStateV1["messages"][number] | (PackLibraryChatStateV1["messages"][number] & {
+      choice?: PackChoiceCardV1;
+    })
+  > = snapshot
     ? packChatState?.workspaceId === snapshot.workspaceId ? packChatState.messages : []
     : intake?.messages ?? packLibraryChatState?.messages ?? [];
   const activityState = packChatActivityState;
@@ -8849,10 +8855,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
         body.append(textElement("p", "Answer in Chat. The interactive choices are unavailable.",
           "chat-message-outcome"));
       }
-      if ("choice" in entry && entry.choice &&
-          typeof entry.choice === "object" && "choiceId" in entry.choice) {
-        body.append(renderPackChoiceCard(entry.choice as PackChoiceCardV1));
-      }
+      if (entry.choice) body.append(renderPackChoiceCard(entry.choice));
     }
     const acceptedWhileSending = entry.role === "user" &&
       entry.status === "sending" &&

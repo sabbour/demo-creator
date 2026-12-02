@@ -18,6 +18,7 @@ import {
   resolveAgentRuntimeDirectory
 } from "../src/main/agent-runtime.js";
 import { ChatService } from "../src/main/chat-service.js";
+import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import type { IndexedArchiveEntry } from "../src/main/archive-reader.js";
 import { PackDownloadSourceService } from "../src/main/pack-download-sources.js";
@@ -66,6 +67,15 @@ class InspectableClient implements DraftClient {
     const canvases = config.canvases ?? [];
     const extensionId = config.canvasProvider?.id ?? "";
     return {
+      ...(config.sessionId ? { agentTaskSession: {
+        sessionId: config.sessionId,
+        rpc: { tasks: {
+          list: async () => ({ tasks: [] }),
+          getProgress: async () => ({}),
+          sendMessage: async () => ({ sent: true }),
+        } },
+        getEvents: async () => [],
+      } } : {}),
       ...(canvases.length ? {
         canvasSession: {
           sessionId: "inspectable-session",
@@ -99,6 +109,9 @@ class InspectableClient implements DraftClient {
       },
       disconnect: async () => {},
     };
+  }
+  async resumeSession(sessionId: string, config: SessionConfig): Promise<DraftSession> {
+    return this.createSession({ ...config, sessionId });
   }
 }
 
@@ -756,6 +769,23 @@ test("production paths keep system, agent role, task instructions, and bound dat
     const project = sampleProject();
     project.description = "DEMO_PROJECT_SECRET_SENTINEL";
     await store.create(projectDirectory, project);
+    const metadata = new ChatMetadataStore(dir.path);
+    service.setProjectSessionPersistence({
+      binding: async (projectId) => {
+        assert.equal(store.getOpenProjectContext().project.id, projectId);
+        return metadata.projectCopilotSession(store.getOpenProjectContext());
+      },
+      created: async (projectId, sessionId) => {
+        assert.equal(store.getOpenProjectContext().project.id, projectId);
+        await metadata.markCopilotSessionCreated(store.getOpenProjectContext(), sessionId);
+      },
+      canvases: async (projectId, sessionId, canvases, bindings) => {
+        assert.equal(store.getOpenProjectContext().project.id, projectId);
+        await metadata.updateCopilotSessionCanvases(
+          store.getOpenProjectContext(), sessionId, canvases, bindings,
+        );
+      },
+    });
     const chat = new ChatService(store, service, undefined, undefined, async () => {});
 
     // 1. Demo Story Chat through ChatService (preview + Send)
