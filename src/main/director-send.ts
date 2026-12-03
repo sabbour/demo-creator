@@ -73,6 +73,44 @@ export interface DirectorSendDispatchOutcome {
   uncertain?: boolean;
 }
 
+export function directorOwnerStreamEvent(
+  owner: Pick<DirectorSendOwnerBinding, "ownerId" | "ownerEpoch">,
+  requestId: string,
+  event: import("../shared/chat-stream.js").ChatStreamEvent,
+): DirectorOwnerEvent | null {
+  const message = event.type === "delta" ? event.delta
+    : event.type === "complete" ? event.message
+    : event.type === "error" ? event.message
+    : event.type === "cancelled" ? "Request stopped."
+    : event.type === "intent" ? event.intent
+    : event.type === "tool-start" ? event.label
+    : event.type === "tool-progress" ? `${event.completed} of ${event.total}`
+    : event.type === "tool-complete" ? (event.success ? "Tool completed." : event.reason ?? "Tool failed.")
+    : event.type === "skill-invoked" ? `Used ${event.skillName}`
+    : undefined;
+  const terminal = event.type === "complete" ||
+    event.type === "error" ||
+    event.type === "cancelled";
+  if (!message && !terminal) return null;
+  return {
+    requestId,
+    ownerId: owner.ownerId,
+    ownerEpoch: owner.ownerEpoch,
+    eventRevision: event.sequence,
+    state: event.type === "complete" ? "completed"
+      : event.type === "error" ? "failed"
+      : event.type === "cancelled" ? "interrupted"
+      : "running",
+    statusLabel: event.type === "tool-start" ? "Tool"
+      : event.type === "tool-progress" ? "Progress"
+      : event.type === "tool-complete" ? "Tool complete"
+      : event.type === "skill-invoked" ? "Skill"
+      : event.type === "complete" ? "Completed"
+      : "Reply",
+    ...(message ? { message } : {}),
+  };
+}
+
 export interface DirectorOwnerEvent {
   requestId: string;
   ownerId: string;
@@ -681,6 +719,23 @@ export class DirectorSendService {
     return this.snapshot();
   }
 
+  async retireProjectCandidate(requestValue: unknown): Promise<DirectorTimelineSnapshot> {
+    await this.ensureLoaded();
+    const { requestId } = parseStopRequest(requestValue);
+    await this.inGuard(async () => {
+      this.entries = this.entries.map((entry) => {
+        if (entry.requestId !== requestId) return entry;
+        const next = { ...entry };
+        delete next.projectCandidate;
+        delete next.projectCandidateMode;
+        return next;
+      });
+      await this.persist();
+    });
+    this.emitTimeline();
+    return this.snapshot();
+  }
+
   async recheckQueue(): Promise<void> {
     await this.ensureLoaded();
     const toDispatch: Array<{ owner: DirectorSendOwnerBinding; entry: PreparedEntry }> = [];
@@ -790,8 +845,7 @@ export class DirectorSendService {
     await this.inGuard(async () => {
       const entry = this.entries.find((item) => item.requestId === event.requestId);
       if (!entry) return;
-      if (["completed", "failed", "interrupted"].includes(entry.status) &&
-          !["completed", "failed", "interrupted"].includes(event.state)) return;
+      if (["completed", "failed", "interrupted"].includes(entry.status)) return;
       if (entry.ownerId !== event.ownerId) return;
       const reservation = this.activeReservations.get(event.requestId);
       if (reservation && reservation.ownerEpoch !== event.ownerEpoch) return;
@@ -821,14 +875,28 @@ export class DirectorSendService {
       if (event.message && ["running", "completed", "failed", "interrupted"].includes(event.state)) {
         const entry = this.entries.find((item) => item.requestId === event.requestId);
         if (entry) {
-          const existingReply = event.statusLabel === "Reply"
+          const existingReply = event.statusLabel === "Reply" && event.state === "running"
             ? entry.assistantUpdates.at(-1)
-            : undefined;
+            : event.state !== "running"
+              ? [...entry.assistantUpdates].reverse().find((update) =>
+                  update.statusLabel === "Reply")
+              : undefined;
           if (existingReply?.statusLabel === "Reply") {
+            if (event.state !== "running") {
+              entry.assistantUpdates = entry.assistantUpdates.filter((update) =>
+                update === existingReply || update.statusLabel !== "Reply");
+            }
             existingReply.revision = event.eventRevision;
-            existingReply.message = `${existingReply.message}${event.message}`.slice(-16_384);
+            existingReply.message = event.state === "running"
+              ? `${existingReply.message}${event.message}`.slice(-16_384)
+              : event.message.slice(-16_384);
+            existingReply.statusLabel = event.statusLabel ?? existingReply.statusLabel;
             existingReply.createdAt = this.nowIso();
           } else {
+            if (event.state !== "running") {
+              entry.assistantUpdates = entry.assistantUpdates.filter((update) =>
+                update.statusLabel !== "Reply");
+            }
             entry.assistantUpdates = [...entry.assistantUpdates, {
               id: randomUUID(),
               revision: event.eventRevision,
@@ -933,6 +1001,8 @@ export class DirectorSendService {
       }
       if (!outcome.accepted) {
         await this.inGuard(async () => {
+          const current = this.entries.find((item) => item.requestId === requestId);
+          if (!current || ["completed", "failed", "interrupted"].includes(current.status)) return;
           if (!outcome.uncertain) {
             this.activeReservations.delete(requestId);
           }
@@ -954,6 +1024,8 @@ export class DirectorSendService {
       if (this.stoppedRequests.delete(requestId)) return;
       const message = error instanceof Error ? error.message : "Dispatch failed.";
       await this.inGuard(async () => {
+        const current = this.entries.find((item) => item.requestId === requestId);
+        if (!current || ["completed", "failed", "interrupted"].includes(current.status)) return;
         this.activeReservations.delete(requestId);
         this.updateEntry(requestId, {
           status: "failed",
@@ -1474,6 +1546,10 @@ export function registerDirectorSendIpc(options: {
   options.ipcMain.handle(directorIpcChannels.stop, async (event, request) => {
     options.requireTrustedWindow(event);
     return options.service.stopRequest(request);
+  });
+  options.ipcMain.handle(directorIpcChannels.retireProjectCandidate, async (event, request) => {
+    options.requireTrustedWindow(event);
+    return options.service.retireProjectCandidate(request);
   });
   options.ipcMain.handle(directorIpcChannels.loadTimeline, async (event) => {
     options.requireTrustedWindow(event);

@@ -128,6 +128,7 @@ export interface ProjectCreationAttempt {
   creationId: string;
   recoveryDirectory?: string;
   onTargetChosen?(recoveryDirectory: string): Promise<void>;
+  beforeFirstWrite?(): void;
 }
 
 export class ProjectCreationOutcomeError extends Error {
@@ -204,6 +205,7 @@ export class ProjectLifecycleStore {
     this.assertSafeTarget(directoryPath);
     await assertPathIdentities(parent.components);
     await attempt?.onTargetChosen?.(directoryPath);
+    attempt?.beforeFirstWrite?.();
 
     if (attempt?.recoveryDirectory) {
       try {

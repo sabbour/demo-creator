@@ -53,7 +53,7 @@ import {
 import { browserAgentChannels } from "../shared/browser-agent.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
-import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, packChatBinding } from "./pack-creator-workspace.js";
 import { PackDownloadSourceService } from "./pack-download-sources.js";
 import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
 import { PackIconCollectionStore } from "./pack-icon-collection-store.js";
@@ -124,9 +124,19 @@ import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./directo
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import {
   DirectorSendService,
+  directorOwnerStreamEvent,
   directorTimelineMaterialKey,
   registerDirectorSendIpc,
 } from "./director-send.js";
+import {
+  DirectorCreationService,
+  registerDirectorCreationIpc,
+} from "./director-creation.js";
+import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import {
+  packSetupFromResponse,
+  projectSetupFromResponse,
+} from "./director-creation-setup.js";
 import { WorkspaceFilesService, registerWorkspaceFilesIpc } from "./workspace-files.js";
 import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
@@ -2087,6 +2097,142 @@ registerWelcomeChatIpcHandlers({
     createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, attempt)
 });
 
+const directorCreation = new DirectorCreationService({
+  userDataDirectory: app.getPath("userData"),
+  isModelAvailable: (modelId) => copilot.isModelAvailable(modelId),
+  resolveRoute: (request) => copilot.generateDirectorRoute(request.message, request.modelId),
+  runSetup: async (request, isCurrent) => {
+    if (request.kind === "project") {
+      if (!isCurrent()) throw new Error("The project setup request changed.");
+      const generated = await copilot.generateWelcomeProject(
+        request.message,
+        request.modelId,
+        undefined,
+        Object.keys(request.currentValues).length
+          ? [{ role: "user", text: JSON.stringify({ currentSetup: request.currentValues }) }]
+          : [],
+      );
+      return projectSetupFromResponse(
+        generated,
+        request.requestId,
+        request.attemptId,
+        request.currentValues,
+      );
+    }
+    if (!isCurrent()) throw new Error("The Pack setup request changed.");
+    const raw = await copilot.generatePackIntakeResponse(
+      request.message,
+      request.modelId,
+      new AbortController().signal,
+      JSON.stringify({
+        executionMode: request.mode,
+        currentScope: request.currentValues,
+        message: request.message,
+        directive: "Return proposal data only. Never create, navigate, download, or approve anything. Ask the author to choose Icon Pack or Component Pack when type is missing or ambiguous.",
+      }),
+    );
+    return packSetupFromResponse(packIntakeResponseSchemaV1.parse(raw), request.currentValues);
+  },
+  parseSetup: (value) => value as import("../shared/director-creation.js").DirectorCreationSetupData,
+  stopSetup: async () => copilot.abortCurrentRequest(),
+  createProject: (event, project, attempt) =>
+    createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, {
+      creationId: attempt.creationId,
+      ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {}),
+      onTargetChosen: attempt.onTargetChosen,
+      beforeFirstWrite: attempt.beforeFirstWrite,
+      isCurrent: attempt.isCurrent,
+    }),
+  createPack: async (proposal, attempt) => {
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error("The Director window is unavailable.");
+    const window = mainWindow as ReferenceBrowserWindow;
+    const componentOwner = packWorkspaces.currentSnapshot(window);
+    if (componentOwner?.workspaceId === attempt.expectedWorkspaceId) {
+      return {
+        ownerId: componentOwner.workspaceId,
+        packId: componentOwner.workspaceId,
+        workspaceId: componentOwner.workspaceId,
+        revision: componentOwner.revision,
+        warnings: [],
+      };
+    }
+    const iconOwner = packIconCollections.currentSnapshot(window);
+    if (iconOwner?.workspaceId === attempt.expectedWorkspaceId) {
+      return {
+        ownerId: iconOwner.workspaceId,
+        packId: iconOwner.workspaceId,
+        workspaceId: iconOwner.workspaceId,
+        revision: iconOwner.revision,
+        warnings: [],
+      };
+    }
+    const savedComponent = (await packWorkspaces.listWorkspaces())
+      .find((item) => item.workspaceId === attempt.expectedWorkspaceId && item.kind === "draft");
+    if (savedComponent) {
+      const snapshot = await packWorkspaces.load(window, savedComponent.workspaceId);
+      if (!snapshot) throw new Error("The saved Pack owner could not be loaded.");
+      return {
+        ownerId: snapshot.workspaceId,
+        packId: snapshot.workspaceId,
+        workspaceId: snapshot.workspaceId,
+        revision: snapshot.revision,
+        warnings: [],
+      };
+    }
+    const savedIcon = (await packIconCollections.list())
+      .find((item) => item.workspaceId === attempt.expectedWorkspaceId);
+    if (savedIcon) {
+      const snapshot = await packIconCollections.load(window, savedIcon.workspaceId);
+      if (!snapshot) throw new Error("The saved icon Pack owner could not be loaded.");
+      return {
+        ownerId: snapshot.workspaceId,
+        packId: snapshot.workspaceId,
+        workspaceId: snapshot.workspaceId,
+        revision: snapshot.revision,
+        warnings: [],
+      };
+    }
+    if (packWorkspaces.currentSnapshot(window) || packIconCollections.currentSnapshot(window) ||
+        packWorkspaces.currentPackIntake(window)) {
+      throw new Error("Close the other Pack workspace before creating this Pack. The other Pack was not changed.");
+    }
+    let state = packWorkspaces.startPackIntake(window, attempt.intakeId, proposal.packKind);
+    state = await packWorkspaces.updatePackIntakeScope(window, {
+      intakeId: attempt.intakeId,
+      revision: state.revision,
+      scope: {
+        productName: proposal.productName,
+        surfaces: proposal.surfaces,
+        references: proposal.references,
+        version: proposal.version,
+        intendedContents: proposal.intendedContents,
+      },
+      confirmedFields: proposal.packKind === "icons"
+        ? ["productName", "references", "version", "intendedContents"]
+        : ["productName", "surfaces", "references"],
+    });
+    await packWorkspaces.savePackIntake(window, attempt.intakeId);
+    const snapshot = await packWorkspaces.createPackWorkspaceFromIntake(window, {
+      intakeId: attempt.intakeId,
+      revision: state.revision,
+      expectedWorkspaceId: attempt.expectedWorkspaceId,
+    });
+    return {
+      ownerId: snapshot.workspaceId,
+      packId: snapshot.workspaceId,
+      workspaceId: snapshot.workspaceId,
+      revision: snapshot.revision,
+      warnings: [],
+    };
+  },
+});
+registerDirectorCreationIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  service: directorCreation,
+});
+void directorCreation.load().catch(() => {});
+
 ipcMain.handle("project:open", async () => {
   if (projectOperationBusy()) {
     throw new Error("Wait for the current chat request to finish.");
@@ -2254,34 +2400,8 @@ function forwardDirectorOwnerStream(event: ChatStreamEvent): void {
   if (["complete", "error", "cancelled"].includes(event.type)) {
     owner.terminalStream = true;
   }
-  const message = event.type === "delta" ? event.delta
-    : event.type === "complete" ? event.message
-    : event.type === "error" ? event.message
-    : event.type === "cancelled" ? "Request stopped."
-    : event.type === "intent" ? event.intent
-    : event.type === "tool-start" ? event.label
-    : event.type === "tool-progress" ? `${event.completed} of ${event.total}`
-    : event.type === "tool-complete" ? (event.success ? "Tool completed." : event.reason ?? "Tool failed.")
-    : event.type === "skill-invoked" ? `Used ${event.skillName}`
-    : undefined;
-  if (!message) return;
-  void directorSend?.recordOwnerEvent({
-    requestId: directorRequestId,
-    ownerId: owner.ownerId,
-    ownerEpoch: owner.ownerEpoch,
-    eventRevision: event.sequence,
-    state: event.type === "complete" ? "completed"
-      : event.type === "error" ? "failed"
-      : event.type === "cancelled" ? "interrupted"
-      : "running",
-    statusLabel: event.type === "tool-start" ? "Tool"
-      : event.type === "tool-progress" ? "Progress"
-      : event.type === "tool-complete" ? "Tool complete"
-      : event.type === "skill-invoked" ? "Skill"
-      : event.type === "complete" ? "Completed"
-      : "Reply",
-    message,
-  });
+  const ownerEvent = directorOwnerStreamEvent(owner, directorRequestId, event);
+  if (ownerEvent) void directorSend?.recordOwnerEvent(ownerEvent);
 }
 const directorBoard = new DirectorBoardQueue({
   store: new DirectorBoardStore(app.getPath("userData")),
@@ -2444,25 +2564,7 @@ directorSend = new DirectorSendService({
     const currentSnapshot = isIconWorkspace
       ? packIconCollections.currentSnapshot(win)!
       : packWorkspaces.currentSnapshot(win)!;
-    const binding = "kind" in currentSnapshot
-      ? {
-          workspaceId: currentSnapshot.workspaceId,
-          expectedWorkspaceRevision: currentSnapshot.revision,
-          requestId: null,
-          candidateId: currentSnapshot.candidate?.candidateId ?? null,
-          expectedCandidateRevision: currentSnapshot.candidate?.revision ?? null,
-          candidateHash: currentSnapshot.candidate?.contentHash ?? null,
-          browserEpoch: null,
-        }
-      : {
-          workspaceId: currentSnapshot.workspaceId,
-          expectedWorkspaceRevision: currentSnapshot.revision,
-          requestId: currentSnapshot.request?.requestId ?? null,
-          candidateId: currentSnapshot.candidate?.candidateId ?? null,
-          expectedCandidateRevision: currentSnapshot.candidate?.revision ?? null,
-          candidateHash: currentSnapshot.candidate?.contentHash ?? null,
-          browserEpoch: null,
-        };
+    const binding = packChatBinding(currentSnapshot);
     const review = await packWorkspaces.preparePackChat(win, {
       binding,
       message: req.message,

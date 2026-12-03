@@ -35,7 +35,7 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, fitIconPng, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
@@ -488,6 +488,7 @@ test("zero-length Director Pack references validate duplicate labels and preserv
     preserveDraft: true,
     packReferences: [selected],
   });
+
   const state = await harness.service.loadPackChat(harness.window, binding);
   assert.equal(state.draft, "Keep this draft");
   assert.deepEqual(state.packReferences, [existing]);
@@ -496,6 +497,7 @@ test("zero-length Director Pack references validate duplicate labels and preserv
     binding,
     reviewId: review.reviewId,
   });
+
   assert.equal(completed.draft, "Keep this draft");
   assert.deepEqual(completed.packReferences, [existing]);
   harness.dependencyChoices[0]!.contentHash = hash;
@@ -514,6 +516,63 @@ test("zero-length Director Pack references validate duplicate labels and preserv
   const after = await harness.service.loadPackChat(harness.window, binding);
   assert.equal(after.draft, "Keep this draft");
   assert.deepEqual(after.packReferences, [existing]);
+});
+
+test("Director owner binding is accepted by real component and icon Pack chat preparation", async () => {
+  const componentHarness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => ({ message: "Done", changeSet: null }));
+  const component = componentHarness.service.create(componentHarness.window, makeBrief());
+  const componentBinding = packChatBinding(component);
+  const componentReview = await componentHarness.service.preparePackChat(componentHarness.window, {
+    binding: componentBinding,
+    message: "Use this component Pack",
+    modelId: "model-live",
+    preserveDraft: true,
+  });
+  const componentState = await componentHarness.service.sendPackChat(componentHarness.window, {
+    binding: componentBinding,
+    reviewId: componentReview.reviewId,
+  });
+  assert.equal(componentState.messages.at(-1)?.text, "Done");
+
+  const icon = makeIconChatSnapshot();
+  let iconService: PackIconCollectionWorkspaceService;
+  const iconHarness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => ({ message: "Icon done", changeSet: null }),
+    () => iconService,
+  );
+  iconService = {
+    currentSnapshot: (window: ReferenceBrowserWindow) =>
+      window === iconHarness.window ? icon : null,
+  } as unknown as PackIconCollectionWorkspaceService;
+  iconHarness.service.handleIconCollectionSnapshot(iconHarness.window, icon);
+  const iconBinding = packChatBinding(icon);
+  assert.deepEqual(iconBinding, {
+    workspaceId: icon.workspaceId,
+    expectedWorkspaceRevision: 1,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  });
+  const iconReview = await iconHarness.service.preparePackChat(iconHarness.window, {
+    binding: iconBinding,
+    message: "Use this icon Pack",
+    modelId: "model-live",
+    preserveDraft: true,
+  });
+  const iconState = await iconHarness.service.sendPackChat(iconHarness.window, {
+    binding: iconBinding,
+    reviewId: iconReview.reviewId,
+  });
+  assert.equal(iconState.messages.at(-1)?.text, "Icon done");
 });
 
 test("the real workspace pin tool keeps mention-only requests unchanged and persists approved pins", async () => {

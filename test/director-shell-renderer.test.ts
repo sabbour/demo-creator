@@ -16,6 +16,9 @@ import {
   applyDirectorProjectCandidate,
   authorizeDirectorA2UIAction,
   directorTimelineTerminalChanged,
+  directorProjectActionBlocker,
+  runDirectorCandidateAction,
+  directorCandidateMutationActionVisible,
   insertDirectorVoiceText,
   prepareDirectorComposerMessage,
 } from "../src/renderer/director-composer.js";
@@ -223,6 +226,28 @@ test("Director preparation receives the selected model and voice inserts into th
   assert.match(readFileSync("src/renderer/composer-settings.ts", "utf8"), /icon: h\(ProviderIcon, \{ modelId: item\.id \}\)/);
 });
 
+test("Director marks Pack intakes unavailable instead of routing them as drafts", () => {
+  const options = buildDirectorTargetOptions({
+    revision: 1,
+    coverage: [],
+    work: [],
+    owners: [{
+      id: "intake-one",
+      kind: "pack",
+      label: "Intake",
+      routeKey: "pack:intake-one",
+      source: "packs",
+      lifecycle: "intake",
+      state: "idle",
+      availability: "current",
+      lastUpdatedAt: "2026-12-02T00:00:00.000Z",
+      draftRevision: 1,
+    }],
+  });
+  assert.equal(options[0]?.ready, false);
+  assert.match(options[0]?.reason ?? "", /continue its setup/);
+});
+
 test("Director retry stays in the original owner and never replays another transcript", () => {
   const projection = {
     revision: 1,
@@ -294,9 +319,14 @@ test("Director Project card actions use authorized current-owner APIs", async ()
     diff: [],
   } as any;
   await applyDirectorProjectCandidate(single, owner, {
-    applyChatCandidate: async (id) => { calls.push(`single:${id}`); return {}; },
-    applyChatBatchCandidate: async (id) => { calls.push(`batch:${id}`); return {}; },
+    applyChatCandidate: async (id) => { calls.push(`single:${id}`); return {
+      snapshot: { project: {} as any, version: "v2" }, warnings: [], undoId: "undo-single",
+    } as any; },
+    applyChatBatchCandidate: async (id) => { calls.push(`batch:${id}`); return {
+      snapshot: { project: {} as any, version: "v2" }, warnings: [], undoId: "undo-batch",
+    } as any; },
   });
+
   await assert.rejects(
     applyDirectorProjectCandidate({ ...single, projectVersion: "v1" }, owner, {
       applyChatCandidate: async () => assert.fail("stale owner must not apply"),
@@ -318,6 +348,69 @@ test("Director Project card actions use authorized current-owner APIs", async ()
     authorize: async () => ({ projectId: "project-other", editionId: "edition-current" }),
   }, "reviewStory"), /another owner/);
   assert.deepEqual(calls, ["single:single", "authorize"]);
+  assert.match(directorProjectActionBlocker("plan", {
+    dirty: false, conflict: false, metadataPending: false,
+  })!, /read-only/);
+  assert.match(directorProjectActionBlocker("autopilot", {
+    dirty: false, conflict: false, metadataPending: false,
+  })!, /owning Project/);
+  assert.match(directorProjectActionBlocker("interactive", {
+    dirty: true, conflict: false, metadataPending: false,
+  })!, /Save/);
+  assert.equal(directorProjectActionBlocker("interactive", {
+    dirty: false, conflict: false, metadataPending: false,
+  }), null);
+});
+
+test("Director apply and discard retirement retry each owner mutation once", async () => {
+  for (const mutation of ["apply", "discard"]) {
+    let mutations = 0;
+    let retirements = 0;
+    const state = { mutationComplete: false };
+    const retire = async () => {
+      retirements += 1;
+      if (retirements === 1) throw new Error("retirement unavailable");
+      return mutation;
+    };
+    await assert.rejects(runDirectorCandidateAction(
+      state,
+      async () => { mutations += 1; return mutation; },
+      () => {},
+      retire,
+    ), /retirement unavailable/);
+    const result = await runDirectorCandidateAction(
+      state,
+      async () => { mutations += 1; return mutation; },
+      () => {},
+      retire,
+    );
+    assert.equal(mutations, 1);
+    assert.equal(retirements, 2);
+    assert.equal(result.result, mutation);
+  }
+});
+
+test("Director normal apply and discard retire after one owner mutation", async () => {
+  for (const mutation of ["apply", "discard"]) {
+    let mutations = 0;
+    let retirements = 0;
+    const result = await runDirectorCandidateAction(
+      { mutationComplete: false },
+      async () => { mutations += 1; return mutation; },
+      () => {},
+      async () => { retirements += 1; return "retired"; },
+    );
+    assert.equal(result.result, mutation);
+    assert.equal(result.retirement, "retired");
+    assert.equal(mutations, 1);
+    assert.equal(retirements, 1);
+  }
+});
+
+test("Director hides owner mutations while retirement retry is pending", () => {
+  assert.equal(directorCandidateMutationActionVisible(false, false), true);
+  assert.equal(directorCandidateMutationActionVisible(true, false), false);
+  assert.equal(directorCandidateMutationActionVisible(false, true), false);
 });
 
 test("Director usage refreshes only on terminal timeline transitions", () => {

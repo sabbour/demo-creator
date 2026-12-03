@@ -16,6 +16,10 @@ import {
   packPathSchema,
 } from "../shared/packs.js";
 import { parsePackManifestYamlForFormat } from "../shared/pack-validation.js";
+import {
+  directorPackCreationBindingSchemaV1,
+  type DirectorPackCreationBindingV1,
+} from "../shared/pack-intake.js";
 
 export interface PackIconStoredAssetV2 {
   assetId: string;
@@ -27,6 +31,7 @@ export interface PackIconCollectionStoredWorkspaceV2 {
   snapshot: PackIconCollectionWorkspaceSnapshotV2;
   assets: PackIconStoredAssetV2[];
   draftPackage: PackIconCollectionDraftPackageV2 | null;
+  directorCreation?: DirectorPackCreationBindingV1;
 }
 
 const storedLegacySchemaV2 = z.strictObject({
@@ -44,6 +49,7 @@ const storedLegacySchemaV2 = z.strictObject({
       contentBase64: z.string().max(44_739_244),
     })).max(packLimitsV1.files),
   }).nullable(),
+  directorCreation: directorPackCreationBindingSchemaV1.optional(),
 });
 
 const storedBlobRefSchema = z.strictObject({
@@ -66,6 +72,7 @@ const storedStagedSchemaV3 = z.strictObject({
       blob: storedBlobRefSchema,
     })).max(packLimitsIconCollectionV2.files),
   }).nullable(),
+  directorCreation: directorPackCreationBindingSchemaV1.optional(),
 });
 
 const storedSchema = z.union([storedLegacySchemaV2, storedStagedSchemaV3]);
@@ -112,9 +119,16 @@ export class PackIconCollectionStore {
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(stored.snapshot);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved icon Pack identity changed.");
     if (stored.schemaVersion === 2) {
-      return this.loadLegacyV2(stored, snapshot);
+      return {
+        ...this.loadLegacyV2(stored, snapshot),
+        ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
+      };
     }
-    return this.loadStagedV3(directory, stored, snapshot);
+    const loaded = await this.loadStagedV3(directory, stored, snapshot);
+    return {
+      ...loaded,
+      ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
+    };
   }
 
   private loadLegacyV2(
@@ -283,6 +297,9 @@ export class PackIconCollectionStore {
       snapshot,
       assets,
       draftPackage,
+      ...(value.directorCreation ? {
+        directorCreation: directorPackCreationBindingSchemaV1.parse(value.directorCreation),
+      } : {}),
     });
     const data = Buffer.from(JSON.stringify(index), "utf8");
     if (data.byteLength > 64 * 1024 * 1024) throw new Error("The saved icon Pack index exceeds its storage limit.");

@@ -583,7 +583,7 @@ function iconWorkspaceBinding(snapshot: PackIconCollectionWorkspaceSnapshotV2): 
   };
 }
 
-function packChatBinding(
+export function packChatBinding(
   snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2,
 ): PackWorkspaceBindingV1 {
   return "kind" in snapshot ? iconWorkspaceBinding(snapshot) : workspaceBinding(snapshot);
@@ -2942,12 +2942,13 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     briefValue: unknown,
     publishInitial: boolean,
+    workspaceId = `workspace-${randomUUID()}`,
   ): PackWorkspaceSnapshotV1 {
     this.assertNoOpenWorkspace(window);
     const brief = packBriefSchemaV1.parse(briefValue);
     const snapshot = validatePackWorkspaceSnapshot({
       schemaVersion: 1,
-      workspaceId: `workspace-${randomUUID()}`,
+      workspaceId,
       revision: 0,
       request: null,
       brief,
@@ -2975,22 +2976,56 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     requestValue: unknown,
     commitPromotion = true,
+    directorCreation?: import("../shared/pack-intake.js").DirectorPackCreationBindingV1,
   ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIntakeCreateRequestSchemaV1.parse(requestValue);
     if (!this.packIntakes.has(window)) {
       const existing = this.currentPackChatWorkspace(window);
       if (existing) {
+        const existingId = existing.kind === "icons"
+          ? existing.service.currentSnapshot(window)?.workspaceId
+          : existing.workspace.service.currentSnapshot().workspaceId;
+        if (directorCreation && existingId !== directorCreation.workspaceId) {
+          throw new Error("The active Pack does not match this Director creation attempt.");
+        }
         return existing.kind === "icons"
           ? existing.service.currentSnapshot(window)!
           : existing.workspace.service.currentSnapshot();
       }
     }
     const state = this.requirePackIntake(window, request.intakeId);
+    if (directorCreation) {
+      if (directorCreation.intakeId !== state.intakeId ||
+          directorCreation.packKind !== state.kind) {
+        throw new Error("The Pack creation binding does not match this intake.");
+      }
+      const existingComponent = await this.options.store.loadWorkspace(directorCreation.workspaceId);
+      const iconCollections = this.options.getIconCollections?.();
+      const existingIcon = iconCollections
+        ? await iconCollections.list()
+          .then((items) => items.find((item) => item.workspaceId === directorCreation.workspaceId) ?? null)
+        : null;
+      if (existingComponent) {
+        if (JSON.stringify(existingComponent.directorCreation) !== JSON.stringify(directorCreation)) {
+          throw new Error("The saved Pack creation binding changed.");
+        }
+        return this.attachRecoveredPackWorkspace(window, existingComponent.snapshot);
+      }
+      if (existingIcon) {
+        const recovered = await this.attachRecoveredIconWorkspace(window, existingIcon);
+        const savedBinding = iconCollections?.currentDirectorCreationBinding(window);
+        if (JSON.stringify(savedBinding) !== JSON.stringify(directorCreation)) {
+          throw new Error("The saved icon Pack creation binding changed.");
+        }
+        return recovered;
+      }
+    }
     const pending = this.pendingPackIntakeWorkspaces.get(window);
     const sourceOwner = pending?.sourceOwner ?? this.options.browserOwners.getBrowserBinding(window);
     if (sourceOwner?.kind !== "pack-intake" || sourceOwner.intakeId !== state.intakeId) {
       throw new Error("The Pack intake browser owner changed.");
     }
+
     if (pending) {
       if (pending.intakeId !== request.intakeId || pending.revision !== request.revision ||
           state.revision !== request.revision) {
@@ -3032,7 +3067,7 @@ export class PackCreatorWorkspaceService {
           version,
           intendedContents: state.scope.intendedContents.trim(),
           references: state.scope.references,
-        }));
+        }), directorCreation);
         createdWorkspaceId = snapshot.workspaceId;
         workspaceKind = "icons";
         if (inventory) {
@@ -3048,7 +3083,7 @@ export class PackCreatorWorkspaceService {
           surfaces: state.scope.surfaces,
           references: state.scope.references,
         });
-        snapshot = await this.createSaved(window, intake);
+        snapshot = await this.createSaved(window, intake, directorCreation);
         createdWorkspaceId = snapshot.workspaceId;
         workspaceKind = "components";
       }
@@ -3099,6 +3134,28 @@ export class PackCreatorWorkspaceService {
       }
       throw packPromotionError(error, cleanupFailures);
     }
+  }
+
+  private async attachRecoveredPackWorkspace(
+    window: ReferenceBrowserWindow,
+    snapshot: PackWorkspaceSnapshotV1,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    const current = this.currentSnapshot(window);
+    return current?.workspaceId === snapshot.workspaceId
+      ? current
+      : (await this.load(window, snapshot.workspaceId))!;
+  }
+
+  private async attachRecoveredIconWorkspace(
+    window: ReferenceBrowserWindow,
+    item: { workspaceId: string },
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const icons = this.options.getIconCollections?.();
+    if (!icons) throw new Error("The icon Pack workspace is unavailable.");
+    const current = icons.currentSnapshot(window);
+    return current?.workspaceId === item.workspaceId
+      ? current
+      : (await icons.load(window, item.workspaceId))!;
   }
 
   private async rollbackCreatedIntakeWorkspace(
@@ -3401,9 +3458,18 @@ export class PackCreatorWorkspaceService {
         })) };
   }
 
-  async createSaved(window: ReferenceBrowserWindow, intakeValue: unknown): Promise<PackWorkspaceSnapshotV1> {
+  async createSaved(
+    window: ReferenceBrowserWindow,
+    intakeValue: unknown,
+    directorCreation?: import("../shared/pack-intake.js").DirectorPackCreationBindingV1,
+  ): Promise<PackWorkspaceSnapshotV1> {
     const intake = briefFromIntake(intakeValue);
-    const snapshot = this.createWorkspace(window, intake.brief, false);
+    const snapshot = this.createWorkspace(
+      window,
+      intake.brief,
+      false,
+      directorCreation?.workspaceId,
+    );
     const workspace = this.openWorkspaces.get(window);
     if (!workspace) throw new Error("The Pack workspace owner changed.");
     const binding = workspaceBinding(snapshot);
@@ -3417,7 +3483,7 @@ export class PackCreatorWorkspaceService {
         assertWorkspaceCurrent();
         await this.options.store.saveReference(snapshot.workspaceId, reference.referenceId, reference.url);
       }
-      await workspace.service.saveBrief(binding, assertWorkspaceCurrent);
+      await workspace.service.saveBrief(binding, assertWorkspaceCurrent, directorCreation);
       assertWorkspaceCurrent();
       const saved = workspace.service.currentSnapshot();
       this.publish(window, saved, workspace.service);

@@ -7,6 +7,7 @@ export const directorIpcChannels = {
   send: "director:send",
   removeQueue: "director:remove-queue",
   stop: "director:stop",
+  retireProjectCandidate: "director:retire-project-candidate",
   loadTimeline: "director:load-timeline",
   timelineChanged: "director:timeline-changed",
 } as const;

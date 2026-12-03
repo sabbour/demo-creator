@@ -79,6 +79,7 @@ import type { PackBuildService } from "./pack-build-service.js";
 import type { PackChatToolWorkerStatusListenerV1 } from "./pack-build-worker.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
 import type { ResourceBlob } from "../shared/resources.js";
+import type { DirectorPackCreationBindingV1 } from "../shared/pack-intake.js";
 import {
   PackPreviewIsolationError,
   type PackPreviewAssetV1,
@@ -1000,6 +1001,7 @@ export class PackCreatorService {
   async saveBrief(
     binding: PackWorkspaceBindingV1,
     assertOwnerCurrent?: () => void,
+    directorCreation?: DirectorPackCreationBindingV1,
   ): Promise<PackSaveAcknowledgementV1> {
     if (this.workspaceSaved && !this.snapshot.candidate &&
         same(binding, this.currentBinding()) &&
@@ -1034,7 +1036,13 @@ export class PackCreatorService {
         throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before saving the brief.");
       }
       assertOwnerCurrent?.();
-      await this.dependencies.store.saveBrief(savedSnapshot, expected, assertOwnerCurrent, evidence);
+      await this.dependencies.store.saveBrief(
+        savedSnapshot,
+        expected,
+        assertOwnerCurrent,
+        evidence,
+        directorCreation,
+      );
       this.workspaceSaved = true;
     } finally {
       for (const item of evidence) {

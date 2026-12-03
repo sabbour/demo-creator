@@ -1,0 +1,250 @@
+import { z } from "zod";
+
+export const directorCreationIpcChannels = {
+  load: "director-creation:load",
+  prepare: "director-creation:prepare",
+  send: "director-creation:send",
+  edit: "director-creation:edit",
+  confirm: "director-creation:confirm",
+  stop: "director-creation:stop",
+} as const;
+
+export const directorCreationKindSchema = z.enum(["project", "pack"]);
+export type DirectorCreationKind = z.infer<typeof directorCreationKindSchema>;
+
+export const directorPackKindSchema = z.enum(["icons", "components"]);
+export type DirectorPackKind = z.infer<typeof directorPackKindSchema>;
+
+export const directorCreationModeSchema = z.enum(["interactive", "plan", "autopilot"]);
+export type DirectorCreationMode = z.infer<typeof directorCreationModeSchema>;
+
+export const directorProjectProposalSchema = z.strictObject({
+  kind: z.literal("project"),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().min(1).max(12_000),
+});
+export type DirectorProjectProposal = z.infer<typeof directorProjectProposalSchema>;
+
+export const directorPackProposalSchema = z.strictObject({
+  kind: z.literal("pack"),
+  packKind: directorPackKindSchema,
+  productName: z.string().trim().min(1).max(120),
+  surfaces: z.array(z.string().trim().min(1).max(2048)).max(64),
+  references: z.array(z.string().url().max(2048)).max(64),
+  version: z.string().trim().max(128),
+  intendedContents: z.string().trim().max(4096),
+  approvedRequest: z.string().trim().min(1).max(16_384),
+});
+export type DirectorPackProposal = z.infer<typeof directorPackProposalSchema>;
+
+export type DirectorCreationProposal =
+  | DirectorProjectProposal
+  | DirectorPackProposal;
+
+export const directorCreationNeedsDetailsSchema = z.strictObject({
+  kind: directorCreationKindSchema,
+  packKind: directorPackKindSchema.optional(),
+  productName: z.string().max(120).optional(),
+  name: z.string().max(120).optional(),
+  description: z.string().max(12_000).optional(),
+  surfaces: z.array(z.string().max(2048)).max(64).optional(),
+  references: z.array(z.string().max(2048)).max(64).optional(),
+  version: z.string().max(128).optional(),
+  intendedContents: z.string().max(4096).optional(),
+  approvedRequest: z.string().max(16_384).optional(),
+  missing: z.array(z.string().min(1).max(128)).max(16),
+  message: z.string().trim().min(1).max(16_384),
+});
+export type DirectorCreationNeedsDetails =
+  z.infer<typeof directorCreationNeedsDetailsSchema>;
+
+export type DirectorCreationSetupData =
+  | { complete: true; proposal: DirectorCreationProposal }
+  | { complete: false; details: DirectorCreationNeedsDetails };
+
+export interface DirectorCreationDisclosure {
+  summary: string;
+  message: string;
+  currentValues: Record<string, unknown>;
+  modelId: string;
+  mode: DirectorCreationMode;
+}
+
+export interface DirectorCreationPrepared {
+  kind: "setup";
+  requestId: string;
+  attemptId: string;
+  proposalRevision: number;
+  disclosure: DirectorCreationDisclosure;
+}
+
+export interface DirectorCreationClarification {
+  kind: "clarification";
+  message: string;
+}
+
+export interface DirectorCreationInformation {
+  kind: "information";
+  message: string;
+}
+
+export const directorCreationRouteSchema = z.enum([
+  "new-project",
+  "new-pack",
+  "owner",
+  "clarification",
+  "information",
+]);
+export type DirectorCreationRoute = z.infer<typeof directorCreationRouteSchema>;
+
+export const directorCreationRouteResponseSchema = z.strictObject({
+  route: directorCreationRouteSchema,
+  message: z.string().trim().min(1).max(1000),
+});
+export type DirectorCreationRouteResponse =
+  z.infer<typeof directorCreationRouteResponseSchema>;
+
+export interface DirectorCreationRouteReview {
+  kind: "route";
+  requestId: string;
+  disclosure: DirectorCreationDisclosure;
+}
+
+export type DirectorCreationRouteResult =
+  | { kind: "owner" }
+  | DirectorCreationClarification
+  | DirectorCreationInformation;
+
+export type DirectorCreationPrepareResult =
+  | DirectorCreationPrepared
+  | DirectorCreationRouteReview
+  | { kind: "owner" }
+  | DirectorCreationClarification
+  | DirectorCreationInformation;
+
+export interface DirectorCreationState {
+  schemaVersion: 1;
+  lifetimeId: string;
+  attemptId: string;
+  requestId: string;
+  kind: DirectorCreationKind;
+  proposalRevision: number;
+  confirmationRevision: number | null;
+  mode: DirectorCreationMode;
+  modelId: string;
+  draft: string;
+  proposal: DirectorCreationProposal | null;
+  details: DirectorCreationNeedsDetails | null;
+  message: string;
+  status: "review" | "needs-details" | "setup-running" | "creating" | "stopped" | "created" | "recovery";
+  stopped: boolean;
+  intakeId?: string;
+  projectId?: string;
+  expectedWorkspaceId?: string;
+  targetDirectory?: string;
+  result?: {
+    kind: DirectorCreationKind;
+    ownerId: string;
+    workspaceId?: string;
+    packId?: string;
+    projectFilePath?: string;
+    warnings: string[];
+    nextAction?: {
+      target: {
+        kind: "project" | "pack";
+        projectId?: string;
+        editionId?: string;
+        packId?: string;
+        lifecycle: "draft";
+        workspaceId?: string;
+        draftRevision?: number;
+      };
+      requestText: string;
+      structuredValues: Record<string, unknown>;
+    };
+  };
+  error?: string;
+}
+
+export interface DirectorCreationNextAction {
+  target: NonNullable<DirectorCreationState["result"]>["nextAction"] extends
+    { target: infer T } | undefined ? T : never;
+  requestText: string;
+  structuredValues: Record<string, unknown>;
+}
+
+export const directorCreationPrepareRequestSchema = z.strictObject({
+  message: z.string().trim().min(1).max(12_000),
+  modelId: z.string().min(1).max(255),
+  mode: directorCreationModeSchema.optional(),
+  kind: directorCreationKindSchema.optional(),
+  ownerSelected: z.boolean().optional(),
+  route: directorCreationRouteSchema.optional(),
+  attemptId: z.string().uuid().optional(),
+});
+
+export const directorCreationSendRequestSchema = z.strictObject({
+  requestId: z.string().uuid(),
+  attemptId: z.string().uuid(),
+});
+
+export const directorCreationConfirmRequestSchema = z.strictObject({
+  attemptId: z.string().uuid(),
+  proposalRevision: z.number().int().nonnegative(),
+  lifetimeId: z.string().uuid(),
+});
+
+export const directorCreationEditRequestSchema = z.strictObject({
+  attemptId: z.string().uuid(),
+  proposalRevision: z.number().int().nonnegative(),
+  proposal: z.unknown(),
+});
+
+export const directorCreationStopRequestSchema = z.strictObject({
+  attemptId: z.string().uuid(),
+});
+
+export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
+  z.lazy(() => z.strictObject({
+    schemaVersion: z.literal(1),
+    lifetimeId: z.string().uuid(),
+    attemptId: z.string().uuid(),
+    requestId: z.string().uuid(),
+    kind: directorCreationKindSchema,
+    proposalRevision: z.number().int().nonnegative(),
+    confirmationRevision: z.number().int().nonnegative().nullable(),
+    mode: directorCreationModeSchema,
+    modelId: z.string().min(1),
+    draft: z.string().max(16_384),
+    proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]).nullable(),
+    details: directorCreationNeedsDetailsSchema.nullable(),
+    message: z.string().max(16_384),
+    status: z.enum(["review", "needs-details", "setup-running", "creating", "stopped", "created", "recovery"]),
+    stopped: z.boolean(),
+    intakeId: z.string().min(1).max(255).optional(),
+    projectId: z.string().uuid().optional(),
+    expectedWorkspaceId: z.string().min(1).max(255).optional(),
+    targetDirectory: z.string().min(1).max(32_767).optional(),
+    result: z.unknown().optional(),
+    error: z.string().max(16_384).optional(),
+  })) as z.ZodType<DirectorCreationState>;
+
+export function directorCreationCurrentValues(
+  proposal: DirectorCreationProposal | null,
+  details: DirectorCreationNeedsDetails | null,
+): Record<string, unknown> {
+  const value = proposal ?? details;
+  if (!value) return {};
+  if (value.kind === "project") {
+    return { name: value.name ?? "", description: value.description ?? "" };
+  }
+  return {
+    packType: value.packKind ?? "",
+    productName: value.productName ?? "",
+    intendedSurfaces: value.surfaces ?? [],
+    referenceUrls: value.references ?? [],
+    version: value.version ?? "",
+    intendedContents: value.intendedContents ?? "",
+    request: value.approvedRequest ?? "",
+  };
+}

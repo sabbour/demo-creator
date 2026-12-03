@@ -8,6 +8,7 @@ import {
 import { projectIpcChannels } from "../shared/project-ipc.js";
 import { packWorkspaceImportChannel } from "../shared/pack-workspace-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
+import { directorCreationIpcChannels } from "../shared/director-creation.js";
 import { directorBoardIpcChannels } from "../shared/director-board.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import { workspaceFilesIpcChannels } from "../shared/workspace-files.js";
@@ -438,6 +439,19 @@ const api: DesktopApi = {
     ipcRenderer.invoke(directorIpcChannels.removeQueue, request),
   stopDirectorRequest: (request) =>
     ipcRenderer.invoke(directorIpcChannels.stop, request),
+  retireDirectorProjectCandidate: (request) =>
+    ipcRenderer.invoke(directorIpcChannels.retireProjectCandidate, request),
+  loadDirectorCreation: () => ipcRenderer.invoke(directorCreationIpcChannels.load),
+  prepareDirectorCreation: (request) =>
+    ipcRenderer.invoke(directorCreationIpcChannels.prepare, request),
+  sendDirectorCreation: (request) =>
+    ipcRenderer.invoke(directorCreationIpcChannels.send, request),
+  editDirectorCreation: (request) =>
+    ipcRenderer.invoke(directorCreationIpcChannels.edit, request),
+  confirmDirectorCreation: (request) =>
+    ipcRenderer.invoke(directorCreationIpcChannels.confirm, request),
+  stopDirectorCreation: (request) =>
+    ipcRenderer.invoke(directorCreationIpcChannels.stop, request),
   loadDirectorTimeline: () =>
     ipcRenderer.invoke(directorIpcChannels.loadTimeline),
   onDirectorTimelineChanged: (listener) => {

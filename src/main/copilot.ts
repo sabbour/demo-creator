@@ -1643,6 +1643,7 @@ export class CopilotService {
     if (typeof message !== "string" || !message.trim() || message.length > 12_000) {
       throw new Error("Enter a message of 1 to 12,000 characters.");
     }
+
     if (reasoningEffort && !this.isReasoningEffortAvailable(modelId, reasoningEffort)) {
       throw new Error("The selected reasoning effort is no longer available for this model.");
     }
@@ -1665,6 +1666,23 @@ export class CopilotService {
       onActivity,
       "demo-welcome-setup"
     );
+  }
+
+  async generateDirectorRoute(
+    message: string,
+    modelId: string,
+  ): Promise<import("../shared/director-creation.js").DirectorCreationRoute> {
+    const { directorCreationRouteResponseSchema } = await import("../shared/director-creation.js");
+    const result = await this.generateWithSchema<
+      import("../shared/director-creation.js").DirectorCreationRouteResponse
+    >(
+      JSON.stringify({ message }),
+      modelId,
+      "Classify the current Director message. Use owner for an unambiguous request to work in the selected existing owner. Use new-project or new-pack only for an explicit request to create that workspace. Use information for a question that does not request creation. Use clarification when the intent is uncertain. Do not use owner files or history.",
+      directorCreationRouteResponseSchema,
+      (value) => directorCreationRouteResponseSchema.parse(value),
+    );
+    return result.route;
   }
 
   async generateDescriptionChat(

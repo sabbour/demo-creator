@@ -460,6 +460,38 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   stopDirectorRequest(
     request: import("./director.js").DirectorStopRequest,
   ): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  retireDirectorProjectCandidate(
+    request: import("./director.js").DirectorStopRequest,
+  ): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  loadDirectorCreation(): Promise<import("./director-creation.js").DirectorCreationState[]>;
+  prepareDirectorCreation(
+    request: import("zod").z.input<
+      typeof import("./director-creation.js").directorCreationPrepareRequestSchema
+    >,
+  ): Promise<import("./director-creation.js").DirectorCreationPrepareResult>;
+  sendDirectorCreation(
+    request: import("zod").z.input<
+      typeof import("./director-creation.js").directorCreationSendRequestSchema
+    >,
+  ): Promise<
+    import("./director-creation.js").DirectorCreationState |
+    import("./director-creation.js").DirectorCreationRouteResult
+  >;
+  editDirectorCreation(
+    request: import("zod").z.input<
+      typeof import("./director-creation.js").directorCreationEditRequestSchema
+    >,
+  ): Promise<import("./director-creation.js").DirectorCreationState>;
+  confirmDirectorCreation(
+    request: import("zod").z.input<
+      typeof import("./director-creation.js").directorCreationConfirmRequestSchema
+    >,
+  ): Promise<import("./director-creation.js").DirectorCreationState>;
+  stopDirectorCreation(
+    request: import("zod").z.input<
+      typeof import("./director-creation.js").directorCreationStopRequestSchema
+    >,
+  ): Promise<import("./director-creation.js").DirectorCreationState>;
   loadDirectorTimeline(): Promise<import("./director.js").DirectorTimelineSnapshot>;
   onDirectorTimelineChanged(
     listener: (snapshot: import("./director.js").DirectorTimelineSnapshot) => void,

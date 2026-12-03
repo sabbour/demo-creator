@@ -145,9 +145,12 @@ import {
   recipientDraftKey,
   directorRetryDraft,
   directorProjectCandidateCurrent,
+  directorProjectActionBlocker,
   directorTimelineTerminalChanged,
   applyDirectorProjectCandidate,
   authorizeDirectorA2UIAction,
+  runDirectorCandidateAction,
+  type DirectorCandidateRetirementState,
   directorTimelineStatusLabel,
   insertDirectorVoiceText,
   prepareDirectorComposerMessage,
@@ -2254,6 +2257,9 @@ let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
+const directorCandidateActions = new Map<string, DirectorCandidateRetirementState<
+  import("../shared/chat.js").ChatApplyResult | void
+>>();
 let directorComposerComposing = false;
 let directorMessageInput: HTMLTextAreaElement | null = null;
 let directorVoiceDraftKey: string | null = null;
@@ -16717,51 +16723,115 @@ function renderContent(): void {
       }
       const actions = document.createElement("div");
       actions.className = "director-timeline-actions";
+      const applyActionKey = `apply:${entry.requestId}:${candidate.candidateId}`;
+      const discardActionKey = `discard:${entry.requestId}:${candidate.candidateId}`;
+      const pendingRetirement =
+        directorCandidateActions.get(applyActionKey)?.mutationComplete
+          ? { key: applyActionKey, action: directorCandidateActions.get(applyActionKey)! }
+          : directorCandidateActions.get(discardActionKey)?.mutationComplete
+            ? { key: discardActionKey, action: directorCandidateActions.get(discardActionKey)! }
+            : null;
+      if (pendingRetirement) {
+        actions.append(button("Retry save", () => {
+          void runDirectorCandidateAction(
+            pendingRetirement.action,
+            () => Promise.reject(new Error("Owner mutation already completed.")),
+            () => {},
+            () => window.demoCreator.retireDirectorProjectCandidate({
+              requestId: entry.requestId,
+            }),
+          ).then(({ retirement }) => {
+            directorTimeline = retirement;
+            directorCandidateActions.delete(pendingRetirement.key);
+            renderContent();
+            void refreshDirectorProjection();
+          }).catch((error: unknown) => {
+            setNotice(rendererErrorText(error, "Director retirement could not be saved."), true);
+          });
+        }, { className: "button button-primary" }));
+        proposal.append(actions);
+        content.append(proposal);
+      } else {
       actions.append(button("Apply change", () => {
-        if (isDirty() || projectConflict || metadataNeedsRetry || metadataSavePendingCount > 0) {
-          setNotice("Save or resolve the current Project changes and chat state before applying this proposal.", true);
-          return;
-        }
         const owner = directorProjection?.owners.find((item) =>
           item.kind === "project" && item.id === candidate.projectId);
         if (!directorProjectCandidateCurrent(candidate, owner)) {
           setNotice("The Project changed. Open the owner and review the current proposal there.", true);
           return;
         }
-        if (entry.projectCandidateMode === "plan") {
-          setNotice("Plan is read-only. Open the Project to review and execute the plan.", true);
+        const blocker = directorProjectActionBlocker(entry.projectCandidateMode, {
+          dirty: isDirty(),
+          conflict: projectConflict,
+          metadataPending: metadataNeedsRetry || metadataSavePendingCount > 0,
+        });
+        if (blocker) {
+          setNotice(blocker, true);
           return;
         }
-        if (entry.projectCandidateMode === "autopilot") {
-          setNotice("Autopilot applies validated changes in the owning Project. Open the Project to review the result.", true);
-          return;
-        }
-        void applyDirectorProjectCandidate(candidate, owner, {
-          applyChatCandidate: (candidateId) => window.demoCreator.applyChatCandidate(candidateId),
-          applyChatBatchCandidate: (candidateId) => window.demoCreator.applyChatBatchCandidate(candidateId),
-        }).then((result: any) => {
+        const actionKey = applyActionKey;
+        const existingAction = directorCandidateActions.get(actionKey);
+        const action = (existingAction?.mutationComplete
+          ? existingAction as DirectorCandidateRetirementState<
+              import("../shared/chat.js").ChatApplyResult
+            >
+          : { mutationComplete: false }) as DirectorCandidateRetirementState<
+            import("../shared/chat.js").ChatApplyResult
+          >;
+        directorCandidateActions.set(actionKey, action);
+        void runDirectorCandidateAction(
+          action,
+          () => applyDirectorProjectCandidate(candidate, owner, {
+            applyChatCandidate: (candidateId) => window.demoCreator.applyChatCandidate(candidateId),
+            applyChatBatchCandidate: (candidateId) => window.demoCreator.applyChatBatchCandidate(candidateId),
+          }),
+          (result) => {
           applySnapshot(result.snapshot);
           retireChatProposal(candidate.candidateId, "applied");
           chatUndoId = result.undoId;
           void persistChatState(true);
-          delete entry.projectCandidate;
-          delete entry.projectCandidateMode;
+          },
+          () => window.demoCreator.retireDirectorProjectCandidate({
+            requestId: entry.requestId,
+          }),
+        ).then(({ result, retirement }) => {
+          directorTimeline = retirement;
+          directorCandidateActions.delete(actionKey);
           setNotice(result.warnings.join(" ") || "Project change applied.");
           void refreshDirectorProjection();
         }).catch((error: unknown) => {
-          setNotice(rendererErrorText(error, "The Project change could not be applied."), true);
+          setNotice(rendererErrorText(error, action.mutationComplete
+            ? "The Project change applied. Director retirement can be retried."
+            : "The Project change could not be applied."), true);
+          if (action.mutationComplete) renderContent();
         });
       }, { className: "button button-primary" }));
       actions.append(button("Discard", () => {
-        void ("diff" in candidate
-          ? window.demoCreator.discardChatCandidate(candidate.candidateId)
-          : window.demoCreator.discardChatBatchCandidate(candidate.candidateId)).then(() => {
-          delete entry.projectCandidate;
-          delete entry.projectCandidateMode;
-          renderContent();
+        const actionKey = discardActionKey;
+        const action = directorCandidateActions.get(actionKey) ??
+          { mutationComplete: false } as DirectorCandidateRetirementState<void>;
+        directorCandidateActions.set(actionKey, action);
+        void runDirectorCandidateAction(
+          action,
+          () => "diff" in candidate
+            ? window.demoCreator.discardChatCandidate(candidate.candidateId)
+            : window.demoCreator.discardChatBatchCandidate(candidate.candidateId),
+          () => {},
+          () => window.demoCreator.retireDirectorProjectCandidate({
+            requestId: entry.requestId,
+          }),
+        ).then(({ retirement }) => {
+            directorTimeline = retirement;
+            directorCandidateActions.delete(actionKey);
+            renderContent();
+        }).catch((error: unknown) => {
+          setNotice(rendererErrorText(error, action.mutationComplete
+            ? "The proposal was discarded. Director retirement can be retried."
+            : "The proposal could not be discarded."), true);
+          if (action.mutationComplete) renderContent();
         });
       }, { className: "button button-quiet" }));
       proposal.append(actions);
+      }
       if ("a2uiSurface" in candidate && candidate.a2uiSurface) {
         proposal.append(renderA2UISurface(candidate.a2uiSurface.root, candidate.a2uiSurface.components, {
           ariaLabel: "Project proposal actions",

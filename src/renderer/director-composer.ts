@@ -90,6 +90,17 @@ export function directorProjectCandidateCurrent(
     owner.ownerEpoch === `${candidate.projectId}:${candidate.projectVersion}`;
 }
 
+export function directorProjectActionBlocker(
+  mode: DirectorExecutionMode | undefined,
+  state: { dirty: boolean; conflict: boolean; metadataPending: boolean },
+): string | null {
+  if (mode === "plan") return "Plan is read-only.";
+  if (mode === "autopilot") return "Autopilot applies in the owning Project.";
+  if (state.dirty || state.conflict) return "Save or resolve Project changes.";
+  if (state.metadataPending) return "Save chat state.";
+  return null;
+}
+
 export function directorTimelineTerminalChanged(
   previous: DirectorTimelineSnapshot | null,
   next: DirectorTimelineSnapshot,
@@ -101,14 +112,42 @@ export function directorTimelineTerminalChanged(
   });
 }
 
+export interface DirectorCandidateRetirementState<TResult> {
+  mutationComplete: boolean;
+  result?: TResult;
+}
+
+export async function runDirectorCandidateAction<TResult, TRetirement>(
+  state: DirectorCandidateRetirementState<TResult>,
+  mutate: () => Promise<TResult>,
+  install: (result: TResult) => void | Promise<void>,
+  retire: () => Promise<TRetirement>,
+): Promise<{ result: TResult; retirement: TRetirement }> {
+  if (!state.mutationComplete) {
+    state.result = await mutate();
+    await install(state.result);
+    state.mutationComplete = true;
+  }
+  const result = state.result!;
+  const retirement = await retire();
+  return { result, retirement };
+}
+
+export function directorCandidateMutationActionVisible(
+  applyPending: boolean,
+  discardPending: boolean,
+): boolean {
+  return !applyPending && !discardPending;
+}
+
 export async function applyDirectorProjectCandidate(
   candidate: DirectorTimelineEntry["projectCandidate"] & {},
   owner: DirectorOwner | undefined,
   api: {
-    applyChatCandidate(candidateId: string): Promise<unknown>;
-    applyChatBatchCandidate(candidateId: string): Promise<unknown>;
+    applyChatCandidate(candidateId: string): Promise<import("../shared/chat.js").ChatApplyResult>;
+    applyChatBatchCandidate(candidateId: string): Promise<import("../shared/chat.js").ChatApplyResult>;
   },
-): Promise<unknown> {
+): Promise<import("../shared/chat.js").ChatApplyResult> {
   if (!directorProjectCandidateCurrent(candidate, owner)) {
     throw new Error("The Project changed. Review the current proposal again.");
   }

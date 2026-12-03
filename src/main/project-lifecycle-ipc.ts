@@ -46,6 +46,7 @@ export interface ProjectCreationAttempt {
   creationId: string;
   recoveryDirectory?: string;
   onTargetChosen?(recoveryDirectory: string): Promise<void>;
+  beforeFirstWrite?(): void;
   isCurrent(): boolean;
 }
 
@@ -89,7 +90,8 @@ export async function createProjectWithLifecycle(
       return options.lifecycle.createDedicated(parentDirectory, requestedProject, attempt ? {
         creationId: attempt.creationId,
         ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {}),
-        ...(attempt.onTargetChosen ? { onTargetChosen: attempt.onTargetChosen } : {})
+        ...(attempt.onTargetChosen ? { onTargetChosen: attempt.onTargetChosen } : {}),
+        ...(attempt.beforeFirstWrite ? { beforeFirstWrite: attempt.beforeFirstWrite } : {}),
       } : undefined);
     })
   );

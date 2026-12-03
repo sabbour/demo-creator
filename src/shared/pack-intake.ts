@@ -157,6 +157,20 @@ export const packIntakeCreateRequestSchemaV1 = z.strictObject({
 });
 export type PackIntakeCreateRequestV1 = z.infer<typeof packIntakeCreateRequestSchemaV1>;
 
+export const directorPackCreationBindingSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  attemptId: z.string().uuid(),
+  intakeId: packIdSchema,
+  confirmedRevision: z.number().int().nonnegative(),
+  packKind: z.enum(["icons", "components"]),
+  requestId: z.string().uuid(),
+  lifetimeId: z.string().uuid(),
+  workspaceId: packIdSchema,
+  packId: packIdSchema,
+});
+export type DirectorPackCreationBindingV1 =
+  z.infer<typeof directorPackCreationBindingSchemaV1>;
+
 export const packIntakeReferenceRequestSchemaV1 = z.strictObject({
   intakeId: packIdSchema,
   url: z.string().url().max(2048),

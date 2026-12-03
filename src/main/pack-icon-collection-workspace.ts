@@ -34,6 +34,7 @@ import {
   type PackIconSourceFileEvidenceReceiptV2,
   type PackManifestV2IconCollection,
 } from "../shared/packs.js";
+import type { DirectorPackCreationBindingV1 } from "../shared/pack-intake.js";
 import {
   computePackContentHashV2IconCollection,
   computePackIconCollectionValidationBindingV2,
@@ -70,6 +71,7 @@ interface OpenIconWorkspace {
   snapshot: PackIconCollectionWorkspaceSnapshotV2;
   assets: PackIconStoredAssetV2[];
   draftPackage: PackIconCollectionDraftPackageV2 | null;
+  directorCreation?: DirectorPackCreationBindingV1;
 }
 interface ActiveIconTask {
   taskId: string;
@@ -486,7 +488,11 @@ export class PackIconCollectionWorkspaceService {
 
   constructor(private readonly options: PackIconCollectionWorkspaceOptions) {}
 
-  async create(window: ReferenceBrowserWindow, intakeValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+  async create(
+    window: ReferenceBrowserWindow,
+    intakeValue: unknown,
+    directorCreation?: DirectorPackCreationBindingV1,
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     this.assertNoOpenWorkspace(window);
     const intake = packIconCollectionIntakeSchemaV2.parse(intakeValue);
     const productId = derivedId("product", intake.productName);
@@ -501,7 +507,7 @@ export class PackIconCollectionWorkspaceService {
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       schemaVersion: 2,
       kind: "icon-collection",
-      workspaceId: `icon-workspace-${randomUUID()}`,
+      workspaceId: directorCreation?.workspaceId ?? `icon-workspace-${randomUUID()}`,
       revision: 0,
       brief: packIconCollectionBriefSchemaV2.parse({
         schemaVersion: 2,
@@ -519,7 +525,12 @@ export class PackIconCollectionWorkspaceService {
       creationTask: null,
       findings: [],
     });
-    const workspace: OpenIconWorkspace = { snapshot, assets: [], draftPackage: null };
+    const workspace: OpenIconWorkspace = {
+      snapshot,
+      assets: [],
+      draftPackage: null,
+      ...(directorCreation ? { directorCreation } : {}),
+    };
     await this.options.store.save(workspace);
     this.attach(window, workspace);
     return snapshot;
@@ -577,6 +588,12 @@ export class PackIconCollectionWorkspaceService {
 
   currentSnapshot(window: ReferenceBrowserWindow): PackIconCollectionWorkspaceSnapshotV2 | null {
     return this.open.get(window)?.snapshot ?? null;
+  }
+
+  currentDirectorCreationBinding(
+    window: ReferenceBrowserWindow,
+  ): DirectorPackCreationBindingV1 | undefined {
+    return this.open.get(window)?.directorCreation;
   }
 
   async updateBrief(

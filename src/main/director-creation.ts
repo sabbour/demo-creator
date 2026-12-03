@@ -1,0 +1,669 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import {
+  directorCreationConfirmRequestSchema,
+  directorCreationEditRequestSchema,
+  directorCreationIpcChannels,
+  directorCreationNeedsDetailsSchema,
+  directorCreationPrepareRequestSchema,
+  directorCreationSendRequestSchema,
+  directorCreationStopRequestSchema,
+  directorCreationStateSchema,
+  directorPackProposalSchema,
+  directorProjectProposalSchema,
+  directorCreationCurrentValues,
+  type DirectorCreationKind,
+  type DirectorCreationMode,
+  type DirectorCreationNeedsDetails,
+  type DirectorCreationPrepareResult,
+  type DirectorCreationProposal,
+  type DirectorCreationSetupData,
+  type DirectorCreationState,
+  type DirectorCreationRoute,
+  type DirectorCreationRouteResult,
+} from "../shared/director-creation.js";
+import type { CreateProjectResult } from "../shared/ipc.js";
+import type { DemoProject } from "../shared/model.js";
+import { directorSetupData, validateDirectorProposal } from "./director-creation-setup.js";
+
+interface PendingCreation {
+  state: DirectorCreationState;
+  completion?: Promise<DirectorCreationState>;
+}
+
+export interface DirectorCreationServiceOptions {
+  userDataDirectory: string;
+  isModelAvailable(modelId: string): boolean;
+  runSetup(
+    request: {
+      requestId: string;
+      attemptId: string;
+      message: string;
+      modelId: string;
+      mode: DirectorCreationMode;
+      kind: DirectorCreationKind;
+      currentValues: Record<string, unknown>;
+    },
+    isCurrent: () => boolean,
+  ): Promise<unknown>;
+  parseSetup(value: unknown, kind: DirectorCreationKind): DirectorCreationSetupData;
+  resolveRoute?(request: {
+    requestId: string;
+    message: string;
+    modelId: string;
+  }): Promise<DirectorCreationRoute>;
+  stopSetup?(requestId: string): Promise<void>;
+  createProject(
+    event: IpcMainInvokeEvent,
+    project: DemoProject,
+    attempt: {
+      creationId: string;
+      expectedWorkspaceId: string;
+      recoveryDirectory?: string;
+      onTargetChosen(directory: string): Promise<void>;
+      isCurrent(): boolean;
+      beforeFirstWrite(): void;
+    },
+  ): Promise<CreateProjectResult | null>;
+  createPack(
+    proposal: Extract<DirectorCreationProposal, { kind: "pack" }>,
+    attempt: {
+      attemptId: string;
+      intakeId: string;
+      expectedWorkspaceId: string;
+      requestId: string;
+      proposalRevision: number;
+      lifetimeId: string;
+      isCurrent(): boolean;
+    },
+  ): Promise<{
+    ownerId: string;
+    packId: string;
+    workspaceId: string;
+    revision: number;
+    warnings: string[];
+  }>;
+  now?: () => Date;
+}
+
+export class DirectorCreationService {
+  private readonly states = new Map<string, PendingCreation>();
+  private readonly creationQueue = new Map<string, Promise<DirectorCreationState>>();
+  private readonly activeSetups = new Set<string>();
+  private readonly routeRequests = new Map<string, {
+    requestId: string;
+    message: string;
+    modelId: string;
+    completion?: Promise<DirectorCreationRouteResult>;
+  }>();
+  private guard = Promise.resolve();
+
+  constructor(private readonly options: DirectorCreationServiceOptions) {}
+
+  async load(): Promise<DirectorCreationState[]> {
+    await this.inGuard(async () => {
+      if (this.states.size) return;
+      let files: string[];
+      try {
+        files = (await readDirectory(this.directory())).filter((name) => name.endsWith(".json"));
+      } catch (error) {
+        if (isMissing(error)) return;
+        throw error;
+      }
+      for (const file of files) {
+        const recordPath = path.join(this.directory(), file);
+        try {
+          const state = this.validateState(JSON.parse(await readFile(recordPath, "utf8")));
+          this.states.set(state.attemptId, { state });
+        } catch (error) {
+          throw new Error(`The saved Director creation attempt "${path.basename(file, ".json")}" is unreadable: ${
+            error instanceof Error ? error.message : "invalid record"
+          }`);
+        }
+      }
+    });
+    return [...this.states.values()].map(({ state }) => structuredClone(state));
+  }
+
+  async prepare(requestValue: unknown): Promise<DirectorCreationPrepareResult> {
+    const request = directorCreationPrepareRequestSchema.parse(requestValue);
+    if (request.route === "owner") return { kind: "clarification", message: "Select the exact owner you want to use." };
+    if (request.route === "information") {
+      return this.informationResult();
+    }
+    const route = request.route
+      ? request.route === "new-project" ? "project" : "pack"
+      : request.kind ?? (!request.ownerSelected
+        ? undefined
+        : "owner");
+    if (request.ownerSelected && request.route === undefined && !request.kind) {
+      return { kind: "owner" } as DirectorCreationPrepareResult;
+    }
+    if (!route) {
+      const routeRequestId = randomUUID();
+      this.routeRequests.set(routeRequestId, {
+        requestId: routeRequestId,
+        message: request.message,
+        modelId: request.modelId,
+      });
+      return {
+        kind: "route",
+        requestId: routeRequestId,
+        disclosure: {
+          summary: "Choose what to do with this message",
+          message: request.message,
+          currentValues: {},
+          modelId: request.modelId,
+          mode: request.mode ?? "interactive",
+        },
+      };
+    }
+    if (route === "owner") return { kind: "owner" } as DirectorCreationPrepareResult;
+    if (!this.options.isModelAvailable(request.modelId)) {
+      throw new Error("Check Copilot and choose an available model before setup.");
+    }
+    const current = request.attemptId ? this.states.get(request.attemptId)?.state : undefined;
+    if (current && !["stopped", "needs-details", "review"].includes(current.status)) {
+      throw new Error("Resolve the saved creation attempt before preparing another request.");
+    }
+    const attemptId = current?.attemptId ?? randomUUID();
+    const requestId = randomUUID();
+    const mode = request.mode ?? "interactive";
+    const state: DirectorCreationState = {
+      schemaVersion: 1,
+      lifetimeId: current?.lifetimeId ?? randomUUID(),
+      attemptId,
+      requestId,
+      kind: route,
+      proposalRevision: current?.proposalRevision ?? 0,
+      confirmationRevision: null,
+      mode,
+      modelId: request.modelId,
+      draft: request.message,
+      proposal: current?.proposal ?? null,
+      details: current?.details ?? null,
+      message: "",
+      status: "needs-details",
+      stopped: false,
+      ...(current?.intakeId ? { intakeId: current.intakeId } : {}),
+      ...(current?.projectId ? { projectId: current.projectId } : {}),
+      ...(current?.expectedWorkspaceId ? { expectedWorkspaceId: current.expectedWorkspaceId } : {}),
+      ...(current?.targetDirectory ? { targetDirectory: current.targetDirectory } : {}),
+    };
+    await this.inGuard(async () => {
+      this.states.set(attemptId, { state });
+      await this.persist(state);
+    });
+    return {
+      kind: "setup",
+      requestId,
+      attemptId,
+      proposalRevision: state.proposalRevision,
+      disclosure: {
+        summary: `Set up a new ${route === "project" ? "Project" : "Pack"}`,
+        message: request.message,
+        currentValues: directorCreationCurrentValues(state.proposal, state.details),
+        modelId: request.modelId,
+        mode,
+      },
+    };
+  }
+
+  async send(requestValue: unknown): Promise<DirectorCreationState | DirectorCreationRouteResult> {
+    const request = directorCreationSendRequestSchema.parse(requestValue);
+    const routePending = this.routeRequests.get(request.requestId);
+    if (routePending) {
+      if (routePending.completion) return routePending.completion;
+      const completion = this.sendRoute(routePending).finally(() => {
+        this.routeRequests.delete(routePending.requestId);
+      });
+      routePending.completion = completion;
+      return completion;
+    }
+    const pending = this.require(request.attemptId);
+    if (pending.state.requestId !== request.requestId || pending.state.stopped) {
+      throw new Error("The setup request changed. Review a fresh disclosure before sending.");
+    }
+    let completion: Promise<DirectorCreationState>;
+    const reserved = this.inGuard(async () => {
+      const live = this.require(request.attemptId).state;
+      if (live.requestId !== request.requestId || live.stopped ||
+          live.status !== "needs-details" && live.status !== "review") {
+        throw new Error("The setup request changed. Review a fresh disclosure before sending.");
+      }
+      const running = { ...live, status: "setup-running" as const };
+      this.states.set(request.attemptId, { state: running });
+      await this.persist(running);
+      return running;
+    });
+    completion = reserved.then(async (state) => {
+    this.activeSetups.add(state.requestId);
+    let raw: unknown;
+    try {
+      raw = await this.options.runSetup({
+        requestId: state.requestId,
+        attemptId: state.attemptId,
+        message: state.draft,
+        modelId: state.modelId,
+        mode: state.mode,
+        kind: state.kind,
+        currentValues: directorCreationCurrentValues(state.proposal, state.details),
+      }, () => this.isCurrent(state));
+    } finally {
+      this.activeSetups.delete(state.requestId);
+    }
+    const parsed = this.options.parseSetup(raw, state.kind);
+    let result: DirectorCreationState | undefined;
+    await this.inGuard(async () => {
+      const live = this.require(state.attemptId).state;
+      if (!this.isCurrentSetup(state, live)) {
+        result = structuredClone(live);
+        return;
+      }
+      const next = this.nextState(live, parsed);
+      this.states.set(state.attemptId, { state: next });
+      await this.persist(next);
+      result = structuredClone(next);
+    });
+    return result!;
+    });
+    pending.completion = completion;
+    return completion.finally(() => {
+      if (pending.completion === completion) delete pending.completion;
+    });
+  }
+
+  async edit(requestValue: unknown): Promise<DirectorCreationState> {
+    const request = directorCreationEditRequestSchema.parse(requestValue);
+    let next!: DirectorCreationState;
+    await this.inGuard(async () => {
+    const state = this.require(request.attemptId).state;
+    if (state.status === "creating" || state.status === "created" || state.status === "recovery") {
+      throw new Error("This creation attempt is already in progress or complete.");
+    }
+    if (request.proposalRevision !== state.proposalRevision) {
+      throw new Error("The proposal changed. Review the current values.");
+    }
+    const proposal = state.kind === "project"
+      ? directorProjectProposalSchema.parse(request.proposal)
+      : directorPackProposalSchema.parse(request.proposal);
+    validateDirectorProposal(proposal);
+    next = {
+      ...state,
+      proposal,
+      details: null,
+      proposalRevision: state.proposalRevision + 1,
+      confirmationRevision: null,
+      requestId: randomUUID(),
+      status: "review",
+      stopped: false,
+      message: "",
+    };
+      this.states.set(state.attemptId, { state: next });
+      await this.persist(next);
+    });
+    return structuredClone(next);
+  }
+
+  async confirm(event: IpcMainInvokeEvent, requestValue: unknown): Promise<DirectorCreationState> {
+    const request = directorCreationConfirmRequestSchema.parse(requestValue);
+    let pending!: PendingCreation;
+    let confirmed!: DirectorCreationState;
+    await this.inGuard(async () => {
+    pending = this.require(request.attemptId);
+    const current = pending.state;
+    if (current.status === "created" && current.result) return structuredClone(current);
+    if (current.status === "recovery" && current.result) return structuredClone(current);
+    if (current.mode === "plan") throw new Error("Plan mode is read-only. Switch to Interactive mode to create.");
+    const existing = this.creationQueue.get(current.attemptId);
+    if (existing &&
+        current.proposalRevision === request.proposalRevision &&
+        current.lifetimeId === request.lifetimeId) return existing;
+    if (!current.proposal || current.proposalRevision !== request.proposalRevision ||
+        current.lifetimeId !== request.lifetimeId ||
+        (current.confirmationRevision !== null && current.status !== "recovery") ||
+        current.stopped) {
+      throw new Error("The proposal changed or stopped. Review the current proposal before confirming.");
+    }
+    confirmed = {
+      ...current,
+      confirmationRevision: current.proposalRevision,
+      status: "creating",
+      stopped: false,
+    };
+    pending.state = confirmed;
+    await this.persist(confirmed);
+    });
+    const completion = Promise.resolve().then(() => this.commit(event, confirmed)).finally(() => {
+      this.creationQueue.delete(confirmed.attemptId);
+    });
+    this.creationQueue.set(confirmed.attemptId, completion);
+    return completion;
+  }
+
+  async stop(requestValue: unknown): Promise<DirectorCreationState> {
+    const request = directorCreationStopRequestSchema.parse(requestValue);
+    const state = this.require(request.attemptId).state;
+    if (state.status === "created") return structuredClone(state);
+    const next: DirectorCreationState = {
+      ...state,
+      status: "stopped",
+      stopped: true,
+      confirmationRevision: null,
+      error: "Creation stopped.",
+    };
+    await this.inGuard(async () => {
+      this.states.set(state.attemptId, { state: next });
+      await this.persist(next);
+    });
+    if (this.activeSetups.delete(state.requestId)) {
+      await this.options.stopSetup?.(state.requestId).catch(() => undefined);
+    }
+    return structuredClone(next);
+  }
+
+  private async commit(event: IpcMainInvokeEvent, state: DirectorCreationState): Promise<DirectorCreationState> {
+    await this.inGuard(async () => {
+      const live = this.require(state.attemptId).state;
+      if (!this.isCurrent(state)) {
+        throw new Error(live.stopped
+          ? "Creation stopped before the first write."
+          : "The creation proposal changed before it started.");
+      }
+      await this.persist(state);
+    });
+    try {
+      if (state.proposal?.kind === "project") {
+        const expectedWorkspaceId = state.expectedWorkspaceId ?? state.attemptId;
+        const project: DemoProject = {
+          schemaVersion: 1,
+          id: state.projectId ?? randomUUID(),
+          name: state.proposal.name,
+          description: state.proposal.description,
+          references: [],
+          editions: [],
+        };
+        const boundState = {
+          ...state,
+          projectId: project.id,
+          expectedWorkspaceId,
+        };
+        await this.inGuard(async () => {
+          if (!this.isCurrent(state)) throw new Error("Creation stopped before binding the Project.");
+          this.states.set(state.attemptId, { state: boundState });
+          await this.persist(boundState);
+        });
+        const result = await this.options.createProject(event, project, {
+          creationId: state.attemptId,
+          expectedWorkspaceId,
+          ...(state.targetDirectory ? { recoveryDirectory: state.targetDirectory } : {}),
+          onTargetChosen: async (directory) => {
+            await this.inGuard(async () => {
+              const live = this.require(state.attemptId).state;
+              if (live.stopped) {
+                throw new Error("Creation stopped before the first Project write.");
+              }
+              if (!this.isCurrent(state) || live.targetDirectory && live.targetDirectory !== directory) {
+                throw new Error("The project proposal changed before the folder was saved.");
+              }
+              const next = { ...live, targetDirectory: directory };
+              this.states.set(state.attemptId, { state: next });
+              await this.persist(next);
+            });
+          },
+          isCurrent: () => this.isCurrent(state),
+          beforeFirstWrite: () => {
+            if (!this.isCurrent(state)) throw new Error("Creation stopped before the first Project write.");
+          },
+        });
+        if (!result) {
+          const cancelled = { ...this.require(state.attemptId).state, status: "review" as const, confirmationRevision: null, stopped: false };
+          this.states.set(state.attemptId, { state: cancelled });
+          await this.persist(cancelled);
+          return structuredClone(cancelled);
+        }
+        return this.finish(state, {
+          kind: "project",
+          ownerId: project.id,
+          projectFilePath: result.projectFilePath,
+          warnings: result.warnings,
+          nextAction: {
+            target: {
+              kind: "project",
+              projectId: project.id,
+              editionId: result.snapshot.project.defaultEditionId!,
+              lifecycle: "draft",
+            },
+            requestText: state.draft,
+            structuredValues: directorCreationCurrentValues(state.proposal, state.details),
+          },
+        });
+      }
+      if (!state.proposal || state.proposal.kind !== "pack") {
+        throw new Error("The Pack proposal is missing.");
+      }
+      const expectedWorkspaceId = state.expectedWorkspaceId ??
+        (state.proposal.packKind === "icons" ? "icon-workspace-" : "workspace-") +
+          state.attemptId;
+      const intakeId = state.intakeId ?? `director-intake-${state.attemptId}`;
+      const bound = { ...state, expectedWorkspaceId, intakeId };
+      await this.inGuard(async () => {
+        if (!this.isCurrent(state)) throw new Error("Creation stopped before binding the Pack.");
+        this.states.set(state.attemptId, { state: bound });
+        await this.persist(bound);
+      });
+      const result = await this.options.createPack(state.proposal, {
+        attemptId: state.attemptId,
+        intakeId,
+        expectedWorkspaceId,
+        requestId: state.requestId,
+        proposalRevision: state.proposalRevision,
+        lifetimeId: state.lifetimeId,
+        isCurrent: () => this.isCurrent(state),
+      });
+      return this.finish(state, {
+        kind: "pack",
+        ownerId: result.packId,
+        packId: result.packId,
+        workspaceId: result.workspaceId,
+        warnings: result.warnings,
+        nextAction: {
+          target: {
+            kind: "pack",
+            packId: result.packId,
+            lifecycle: "draft",
+            workspaceId: result.workspaceId,
+            draftRevision: result.revision,
+          },
+          requestText: state.proposal.approvedRequest,
+          structuredValues: directorCreationCurrentValues(state.proposal, null),
+        },
+      });
+    } catch (error) {
+      const next: DirectorCreationState = {
+        ...this.require(state.attemptId).state,
+        status: "recovery",
+        error: error instanceof Error ? error.message : "Creation needs recovery.",
+      };
+      await this.inGuard(async () => {
+        this.states.set(state.attemptId, { state: next });
+        await this.persist(next);
+      });
+      throw error;
+    }
+  }
+
+  private async finish(
+    state: DirectorCreationState,
+    result: NonNullable<DirectorCreationState["result"]>,
+  ): Promise<DirectorCreationState> {
+    const live = this.require(state.attemptId).state;
+    const next: DirectorCreationState = {
+      ...live,
+      status: "created",
+      stopped: false,
+      result,
+    };
+    delete next.error;
+    await this.inGuard(async () => {
+      this.states.set(state.attemptId, { state: next });
+      await this.persist(next);
+    });
+    return structuredClone(next);
+  }
+
+  private nextState(
+    state: DirectorCreationState,
+    parsed: DirectorCreationSetupData,
+  ): DirectorCreationState {
+    if (!parsed.complete) {
+      const details = directorCreationNeedsDetailsSchema.parse(parsed.details);
+      if (details.kind !== state.kind) throw new Error("Setup returned the wrong workspace type.");
+      return {
+        ...state,
+        proposal: null,
+        details,
+        message: details.message,
+        confirmationRevision: null,
+        status: "needs-details",
+      };
+    }
+    let proposal = state.kind === "project"
+      ? directorProjectProposalSchema.parse(parsed.proposal)
+      : directorPackProposalSchema.parse(parsed.proposal);
+    if (proposal.kind === "pack") {
+      proposal = { ...proposal, approvedRequest: state.draft };
+    }
+    validateDirectorProposal(proposal);
+    return {
+      ...state,
+      proposal,
+      details: null,
+      proposalRevision: state.proposalRevision + 1,
+      confirmationRevision: null,
+      status: "review",
+      message: "",
+    };
+  }
+
+  private informationResult(): DirectorCreationRouteResult {
+    return {
+      kind: "information",
+      message: "Use New Project or New Pack to create a workspace. Review the details before confirming.",
+    };
+  }
+
+  private async sendRoute(
+    pending: { requestId: string; message: string; modelId: string },
+  ): Promise<DirectorCreationRouteResult> {
+    if (!this.options.resolveRoute) {
+      return { kind: "clarification", message: "Choose New Project, New Pack, or the existing owner you want to use." };
+    }
+    const route = await this.options.resolveRoute(pending);
+    if (route === "owner") return { kind: "owner" };
+    if (route === "information") return this.informationResult();
+    if (route === "new-project" || route === "new-pack") {
+      return {
+        kind: "clarification",
+        message: `Choose New ${route === "new-project" ? "Project" : "Pack"} to open setup.`,
+      };
+    }
+    return { kind: "clarification", message: "Choose New Project, New Pack, or the existing owner you want to use." };
+  }
+
+  private isCurrent(state: DirectorCreationState): boolean {
+    const live = this.states.get(state.attemptId)?.state;
+    return Boolean(live && live.lifetimeId === state.lifetimeId &&
+      live.proposalRevision === state.proposalRevision &&
+      live.requestId === state.requestId &&
+      live.confirmationRevision === state.confirmationRevision &&
+      !live.stopped);
+  }
+
+  private isCurrentSetup(
+    original: DirectorCreationState,
+    live: DirectorCreationState,
+  ): boolean {
+    return live.lifetimeId === original.lifetimeId &&
+      live.requestId === original.requestId &&
+      live.proposalRevision === original.proposalRevision &&
+      live.status === "setup-running" &&
+      !live.stopped;
+  }
+
+  private require(attemptId: string): PendingCreation {
+    const state = this.states.get(attemptId);
+    if (!state) throw new Error("The saved creation attempt is no longer available.");
+    return state;
+  }
+
+  private validateState(value: unknown): DirectorCreationState {
+    return directorCreationStateSchema.parse(value);
+  }
+
+  private async persist(state: DirectorCreationState): Promise<void> {
+    await mkdir(this.directory(), { recursive: true });
+    const target = path.join(this.directory(), `${state.attemptId}.json`);
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    try {
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private directory(): string {
+    return path.join(this.options.userDataDirectory, "director-creation");
+  }
+
+  private inGuard<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.guard.then(action, action);
+    this.guard = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+export function registerDirectorCreationIpc(options: {
+  ipcMain: Pick<IpcMain, "handle">;
+  requireTrustedWindow(event: IpcMainInvokeEvent): unknown;
+  service: DirectorCreationService;
+}): void {
+  options.ipcMain.handle(directorCreationIpcChannels.load, async (event) => {
+    options.requireTrustedWindow(event);
+    return options.service.load();
+  });
+  options.ipcMain.handle(directorCreationIpcChannels.prepare, async (event, value) => {
+    options.requireTrustedWindow(event);
+    return options.service.prepare(value);
+  });
+  options.ipcMain.handle(directorCreationIpcChannels.send, async (event, value) => {
+    options.requireTrustedWindow(event);
+    return options.service.send(value);
+  });
+  options.ipcMain.handle(directorCreationIpcChannels.edit, async (event, value) => {
+    options.requireTrustedWindow(event);
+    return options.service.edit(value);
+  });
+  options.ipcMain.handle(directorCreationIpcChannels.confirm, async (event, value) => {
+    options.requireTrustedWindow(event);
+    return options.service.confirm(event, value);
+  });
+  options.ipcMain.handle(directorCreationIpcChannels.stop, async (event, value) => {
+    options.requireTrustedWindow(event);
+    return options.service.stop(value);
+  });
+}
+
+function isMissing(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error &&
+    error.code === "ENOENT");
+}
+
+async function readDirectory(directory: string): Promise<string[]> {
+  const { readdir } = await import("node:fs/promises");
+  return readdir(directory);
+}

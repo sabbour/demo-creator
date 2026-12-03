@@ -5,7 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
+  directorPackCreationBindingSchemaV1,
   packIntakeStateSchemaV1,
+  type DirectorPackCreationBindingV1,
   type PackIntakeStateV1,
 } from "../shared/pack-intake.js";
 import {
@@ -52,6 +54,7 @@ export interface PackStoredWorkspaceV1 {
   snapshot: PackWorkspaceSnapshotV1;
   draftPackage: PackDraftPackageV1 | null;
   evidence?: PackStoredEvidenceV1[];
+  directorCreation?: DirectorPackCreationBindingV1;
 }
 
 export interface PackStoredEvidenceV1 {
@@ -113,6 +116,7 @@ const storedSnapshotSchema = z.strictObject({
   snapshot: z.unknown(),
   evidence: z.array(storedEvidenceSchema).max(
     128 + packLimitsDependencyV1.icons).optional(),
+  directorCreation: directorPackCreationBindingSchemaV1.optional(),
 });
 const storedDraftSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -267,7 +271,12 @@ export class PackStore {
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved Pack workspace identity changed.");
     if (!snapshot.candidate) {
       const evidence = this.parseStoredEvidence(stored.evidence ?? [], snapshot.selectedEvidence);
-      return { snapshot, draftPackage: null, evidence };
+      return {
+        snapshot,
+        draftPackage: null,
+        evidence,
+        ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
+      };
     }
     const draftPath = path.join(directory, this.draftFileName(
       snapshot.revision,
@@ -290,7 +299,12 @@ export class PackStore {
       stored.evidence ?? [],
       snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId)),
     );
-    return { snapshot, draftPackage: draft, evidence: supplementalEvidence };
+    return {
+      snapshot,
+      draftPackage: draft,
+      evidence: supplementalEvidence,
+      ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
+    };
   }
 
   async saveDraftTextFile(
@@ -562,6 +576,7 @@ export class PackStore {
     expected: PackStoreExpectedV1,
     assertOwnerCurrent?: () => void,
     evidenceValue: readonly PackStoredEvidenceV1[] = [],
+    directorCreation?: DirectorPackCreationBindingV1,
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (snapshot.candidate) throw new Error("A candidate workspace requires candidate persistence.");
@@ -571,7 +586,7 @@ export class PackStore {
     }
     this.savingWorkspaces.add(snapshot.workspaceId);
     try {
-      await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent);
+      await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent, directorCreation);
     } finally {
       this.savingWorkspaces.delete(snapshot.workspaceId);
     }
@@ -615,11 +630,13 @@ export class PackStore {
     await this.ensureDirectory(directory);
 
     const currentBytes = await this.readRegularFile(path.join(directory, "workspace.json"));
+    let persistedDirectorCreation: DirectorPackCreationBindingV1 | undefined;
     if (currentBytes) {
       let raw: unknown;
       try { raw = JSON.parse(currentBytes.toString("utf8")); }
       catch { throw new Error("The saved Pack workspace is not valid JSON. No draft was changed."); }
       const currentEnvelope = storedSnapshotSchema.parse(raw);
+      persistedDirectorCreation = currentEnvelope.directorCreation;
       const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
       if (current.revision !== expected.workspaceRevision || !sameCandidate(current.candidate, expected)) {
         throw new Error("The saved Pack workspace or candidate changed. Reload before saving.");
@@ -649,6 +666,7 @@ export class PackStore {
       schemaVersion: 1,
       snapshot: persistedSnapshot,
       ...(evidence.length ? { evidence } : {}),
+      ...(persistedDirectorCreation ? { directorCreation: persistedDirectorCreation } : {}),
     }), "utf8");
     assertOwnerCurrent?.();
     await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
@@ -659,6 +677,7 @@ export class PackStore {
     expected: PackStoreExpectedV1,
     evidence: StoredEvidenceEnvelope[],
     assertOwnerCurrent?: () => void,
+    directorCreation?: DirectorPackCreationBindingV1,
   ): Promise<void> {
     assertOwnerCurrent?.();
     const directory = this.workspaceDirectory(snapshot.workspaceId);
@@ -666,11 +685,13 @@ export class PackStore {
     await this.ensureDirectory(directory);
     const workspacePath = path.join(directory, "workspace.json");
     const currentBytes = await this.readRegularFile(workspacePath);
+    let persistedDirectorCreation: DirectorPackCreationBindingV1 | undefined;
     if (currentBytes) {
       let raw: unknown;
       try { raw = JSON.parse(currentBytes.toString("utf8")); }
       catch { throw new Error("The saved Pack workspace is not valid JSON. No brief was changed."); }
       const currentEnvelope = storedSnapshotSchema.parse(raw);
+      persistedDirectorCreation = currentEnvelope.directorCreation;
       const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
       if (current.workspaceId !== snapshot.workspaceId ||
           current.revision !== expected.workspaceRevision ||
@@ -678,6 +699,10 @@ export class PackStore {
         throw new Error("The saved Pack workspace changed. Reload before saving the brief.");
       }
       if (current.candidate) throw new Error("A saved candidate requires draft persistence.");
+      if (directorCreation && currentEnvelope.directorCreation &&
+          JSON.stringify(currentEnvelope.directorCreation) !== JSON.stringify(directorCreation)) {
+        throw new Error("The saved Pack creation binding changed.");
+      }
     } else if (expected.workspaceRevision !== 0 || expected.candidateId !== null ||
         expected.candidateRevision !== null || expected.candidateHash !== null) {
       throw new Error("The saved Pack workspace changed. Reload before saving the brief.");
@@ -689,6 +714,11 @@ export class PackStore {
         schemaVersion: 1,
         snapshot: { ...snapshot, creationTask: null },
         ...(evidence.length ? { evidence } : {}),
+        ...(directorCreation || persistedDirectorCreation ? {
+          directorCreation: directorPackCreationBindingSchemaV1.parse(
+            directorCreation ?? persistedDirectorCreation,
+          ),
+        } : {}),
       }), "utf8"),
       true,
       assertOwnerCurrent,
