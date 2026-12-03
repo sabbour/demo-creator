@@ -21,8 +21,14 @@ import {
   directorCandidateMutationActionVisible,
   insertDirectorVoiceText,
   prepareDirectorComposerMessage,
+  DirectorCreationController,
+  directorUsesCreationRoute,
 } from "../src/renderer/director-composer.js";
 import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
+import type {
+  DirectorCreationProposal,
+  DirectorCreationState,
+} from "../src/shared/director-creation.js";
 
 test("Director navigation keeps the agreed order and has no Home destination", () => {
   assert.deepEqual(
@@ -180,11 +186,172 @@ test("Director preparation receives the selected model and voice inserts into th
     reasoningEffort: "high",
     mode: "interactive",
   });
-
   assert.equal(result, prepared);
   assert.equal(requests[0]?.modelId, "gpt-selected");
   assert.equal(requests[0]?.reasoningEffort, "high");
+});
 
+test("Director creation stays available without a target and restores attempts", async () => {
+    assert.equal(directorUsesCreationRoute("Build an Azure icon Pack", true), false);
+    assert.equal(directorUsesCreationRoute("Update the selected owner", true), false);
+    assert.equal(directorUsesCreationRoute("Hello", false), true);
+    assert.equal(directorUsesCreationRoute("Build the demo for this project", true), false);
+    assert.equal(directorUsesCreationRoute("make the intro in this project faster", true), false);
+    assert.equal(directorUsesCreationRoute("start the pack review", true), false);
+    assert.equal(directorUsesCreationRoute("Create a new Pack for Azure icons", true), true);
+    assert.equal(directorUsesCreationRoute("set up an icon pack", true), true);
+    assert.equal(directorUsesCreationRoute("How do I create a Project?", true), true);
+
+    const restored = {
+      schemaVersion: 1,
+      lifetimeId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      requestId: "33333333-3333-4333-8333-333333333333",
+      kind: "pack",
+      proposalRevision: 0,
+      confirmationRevision: null,
+      mode: "interactive",
+      modelId: "model",
+      draft: "Create a Pack",
+      proposal: null,
+      details: null,
+      message: "",
+      status: "needs-details",
+      stopped: false,
+    } satisfies DirectorCreationState;
+    const controller = new DirectorCreationController({
+      load: async () => [restored],
+      prepare: async () => { throw new Error("unused"); },
+      send: async () => { throw new Error("unused"); },
+      edit: async () => { throw new Error("unused"); },
+      confirm: async () => { throw new Error("unused"); },
+      stop: async () => { throw new Error("unused"); },
+    }, async () => undefined);
+    await controller.restore();
+    assert.equal(controller.state?.attemptId, restored.attemptId);
+});
+
+test("Director creation edit, confirm, Stop, and setup errors use one attempt", async () => {
+    const proposal: DirectorCreationProposal = {
+      kind: "pack",
+      packKind: "icons",
+      productName: "Azure",
+      surfaces: [],
+      references: ["https://iconcloud.design"],
+      version: "1.0.0",
+      intendedContents: "Azure icons",
+      approvedRequest: "Create an Azure icon Pack",
+    };
+    const state: DirectorCreationState = {
+      schemaVersion: 1,
+      lifetimeId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      requestId: "33333333-3333-4333-8333-333333333333",
+      kind: "pack",
+      proposalRevision: 0,
+      confirmationRevision: null,
+      mode: "interactive",
+      modelId: "model",
+      draft: proposal.approvedRequest,
+      proposal: null,
+      details: { kind: "pack", missing: ["packKind"], message: "Choose a Pack type." },
+      message: "Choose a Pack type.",
+      status: "needs-details",
+      stopped: false,
+    };
+    const calls: string[] = [];
+    const opened: string[] = [];
+    const created: DirectorCreationState = {
+      ...state,
+      proposal,
+      proposalRevision: 1,
+      status: "created",
+      result: {
+        kind: "pack",
+        ownerId: "pack-id",
+        packId: "pack-id",
+        workspaceId: "workspace-id",
+        warnings: [],
+      },
+    };
+    const controller = new DirectorCreationController({
+      load: async () => [],
+      prepare: async () => ({
+        kind: "setup",
+        requestId: state.requestId,
+        attemptId: state.attemptId,
+        proposalRevision: 0,
+        disclosure: {
+          summary: "Set up a Pack",
+          message: state.draft,
+          currentValues: {},
+          modelId: "model",
+          mode: "interactive",
+        },
+      }),
+      send: async () => ({ ...state, status: "needs-details" }),
+      edit: async () => {
+        calls.push("edit");
+        return { ...state, proposal, details: null, status: "review", proposalRevision: 1 };
+      },
+      confirm: async () => {
+        calls.push("confirm");
+        return created;
+      },
+      stop: async () => {
+        calls.push("stop");
+        return { ...state, status: "stopped", stopped: true };
+      },
+    }, async (result) => { opened.push(result.result!.ownerId); });
+    await controller.prepare({ message: state.draft, modelId: "model", kind: "pack" });
+    await controller.send();
+    await controller.edit(proposal);
+    await controller.confirm();
+    assert.deepEqual(calls, ["edit", "confirm"]);
+    assert.deepEqual(opened, ["pack-id"]);
+    await controller.stop();
+    assert.equal(calls.at(-1), "stop");
+});
+
+test("Director creation setup errors remain retryable", async () => {
+    const controller = new DirectorCreationController({
+      load: async () => [],
+      prepare: async () => ({
+        kind: "setup",
+        requestId: "33333333-3333-4333-8333-333333333333",
+        attemptId: "22222222-2222-4222-8222-222222222222",
+        proposalRevision: 0,
+        disclosure: {
+          summary: "Set up a Project",
+          message: "Create a Project",
+          currentValues: {},
+          modelId: "model",
+          mode: "interactive",
+        },
+      }),
+      send: async () => { throw new Error("Setup failed. Review the current details and send again."); },
+      edit: async () => { throw new Error("unused"); },
+      confirm: async () => { throw new Error("unused"); },
+      stop: async () => { throw new Error("unused"); },
+    }, async () => undefined);
+    await controller.prepare({ message: "Create a Project", modelId: "model", kind: "project" });
+    await assert.rejects(controller.send(), /Setup failed/);
+    assert.match(controller.error, /send again/);
+    assert.equal(controller.pending, false);
+});
+
+test("Director creation keeps Fluent roots reusable and uses A2UI controls", () => {
+    const fluent = readFileSync("src/renderer/fluent.ts", "utf8");
+    const director = readFileSync("src/renderer/index.ts", "utf8");
+
+    assert.match(fluent, /if \(!active\) \{\s+root = createRoot\(container\)/);
+    assert.match(fluent, /mounted\.unmount\(\)/);
+    assert.match(director, /renderDirectorCreationState[\s\S]*renderA2UISurface/);
+    assert.match(director, /"directorConfirmCreation"/);
+    assert.doesNotMatch(director, /renderDirectorCreationForm/);
+});
+
+test("Director preparation voice assertions", () => {
   const drafts = new DirectorDraftStore();
   const events: string[] = [];
   const textarea: {
@@ -506,7 +673,8 @@ test("Chief Director shell follows the mock thread and glance layout", () => {
   assert.ok(source.includes('destination.icon as FluentIconName'));
   assert.ok(source.includes('destination.id === "decision-inbox"'));
   assert.ok(source.includes('fluentIcon("director", "director-title-icon")'));
-  assert.ok(source.includes('className = "director-composer-controls"'));
+  assert.ok(source.includes('className = "director-composer-controls chat-composer-toolbar"'));
+  assert.match(css, /\.director-composer-controls \.director-send \{[^}]*position: static;[^}]*margin: 0 0 0 auto;/s);
   assert.match(css, /\.director-welcome \{[^}]*grid-template-columns: minmax\(0, 1fr\) min\(48%, clamp\(315px, 35vw, 420px\)\)/);
   assert.match(css, /\.sidebar \.sidebar-director-link\.active \{[^}]*var\(--colorBrandBackground2\)/);
 });

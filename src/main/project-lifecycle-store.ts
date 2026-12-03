@@ -205,8 +205,6 @@ export class ProjectLifecycleStore {
     this.assertSafeTarget(directoryPath);
     await assertPathIdentities(parent.components);
     await attempt?.onTargetChosen?.(directoryPath);
-    attempt?.beforeFirstWrite?.();
-
     if (attempt?.recoveryDirectory) {
       try {
         const info = await lstat(directoryPath);
@@ -215,9 +213,11 @@ export class ProjectLifecycleStore {
         }
       } catch (error) {
         if (errorCode(error) !== "ENOENT") throw error;
+        attempt.beforeFirstWrite?.();
         await mkdir(directoryPath, { recursive: false });
       }
     } else {
+      attempt?.beforeFirstWrite?.();
       await mkdir(directoryPath, { recursive: false });
     }
 

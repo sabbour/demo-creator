@@ -4380,6 +4380,11 @@ summary:focus-visible {
   border-left: 2px solid var(--colorNeutralStroke2);
 }
 
+.director-creation-state,
+.director-creation-disclosure {
+  scroll-margin: 12px;
+}
+
 .director-progress-label {
   color: var(--colorNeutralForeground2);
   font-size: 12px;
@@ -4442,14 +4447,12 @@ summary:focus-visible {
 }
 
 .director-composer-controls {
-  position: relative;
   display: flex;
   min-width: 0;
   min-height: 26px;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  padding-right: 34px;
+  gap: var(--size40);
   color: var(--colorNeutralForeground1);
   font-size: 13px;
   line-height: 19.5px;
@@ -4471,17 +4474,6 @@ summary:focus-visible {
   flex: 0 0 auto;
 }
 
-.director-composer .copilot-usage-trigger,
-.director-composer #chat-microphone {
-  width: var(--size280);
-  min-width: var(--size280);
-  height: var(--size280);
-  min-height: var(--size280);
-  padding: 0;
-  border: 0;
-  background: transparent;
-}
-
 .director-composer .copilot-usage-trigger:focus-visible,
 .director-composer #chat-microphone:focus-visible {
   outline: 2px solid var(--colorFocusRing);
@@ -4497,17 +4489,15 @@ summary:focus-visible {
 }
 
 .director-composer-controls .director-send {
-  position: absolute;
-  top: 50%;
-  right: 0;
-  flex: 0 0 26px;
-  width: 26px;
-  min-width: 26px;
-  height: 26px;
-  margin: 0;
+  position: static;
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  min-height: 24px;
+  margin: 0 0 0 auto;
   padding: 0;
   border-radius: 50%;
-  transform: translateY(-50%);
   border: 1px solid transparent;
   color: var(--colorNeutralForegroundDisabled);
   font-size: 14px;
@@ -4516,8 +4506,8 @@ summary:focus-visible {
 }
 
 .director-composer-controls .director-send.fui-Button {
-  height: 26px;
-  min-height: 26px;
+  height: 24px;
+  min-height: 24px;
 }
 
 .director-composer-controls .director-send.fui-Button:disabled {

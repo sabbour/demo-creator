@@ -53,9 +53,16 @@ import {
 import { browserAgentChannels } from "../shared/browser-agent.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
-import { PackCreatorWorkspaceService, packChatBinding } from "./pack-creator-workspace.js";
+import {
+  PackCreatorWorkspaceService,
+  componentPackIdFromProductName,
+  packChatBinding,
+} from "./pack-creator-workspace.js";
 import { PackDownloadSourceService } from "./pack-download-sources.js";
-import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
+import {
+  PackIconCollectionWorkspaceService,
+  iconPackIdFromProductName,
+} from "./pack-icon-collection-workspace.js";
 import { PackIconCollectionStore } from "./pack-icon-collection-store.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
 import { PackStore } from "./pack-store.js";
@@ -124,6 +131,7 @@ import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./directo
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import {
   DirectorSendService,
+  directorPackTaskName,
   directorOwnerStreamEvent,
   directorTimelineMaterialKey,
   registerDirectorSendIpc,
@@ -133,6 +141,7 @@ import {
   registerDirectorCreationIpc,
 } from "./director-creation.js";
 import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import { directorCreationSetupDataSchema } from "../shared/director-creation.js";
 import {
   packSetupFromResponse,
   projectSetupFromResponse,
@@ -2097,13 +2106,16 @@ registerWelcomeChatIpcHandlers({
     createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, attempt)
 });
 
+const directorSetupAbortControllers = new Map<string, AbortController>();
 const directorCreation = new DirectorCreationService({
   userDataDirectory: app.getPath("userData"),
   isModelAvailable: (modelId) => copilot.isModelAvailable(modelId),
-  resolveRoute: (request) => copilot.generateDirectorRoute(request.message, request.modelId),
+  resolveRoute: (request) =>
+    copilot.generateDirectorRoute(request.message, request.modelId, request.ownerSelected),
   runSetup: async (request, isCurrent) => {
     if (request.kind === "project") {
       if (!isCurrent()) throw new Error("The project setup request changed.");
+      await copilot.waitForRequestIdle();
       const generated = await copilot.generateWelcomeProject(
         request.message,
         request.modelId,
@@ -2119,22 +2131,45 @@ const directorCreation = new DirectorCreationService({
         request.currentValues,
       );
     }
+    const controller = new AbortController();
     if (!isCurrent()) throw new Error("The Pack setup request changed.");
-    const raw = await copilot.generatePackIntakeResponse(
-      request.message,
-      request.modelId,
-      new AbortController().signal,
-      JSON.stringify({
-        executionMode: request.mode,
-        currentScope: request.currentValues,
-        message: request.message,
-        directive: "Return proposal data only. Never create, navigate, download, or approve anything. Ask the author to choose Icon Pack or Component Pack when type is missing or ambiguous.",
-      }),
-    );
-    return packSetupFromResponse(packIntakeResponseSchemaV1.parse(raw), request.currentValues);
+    directorSetupAbortControllers.set(request.requestId, controller);
+    try {
+      await copilot.waitForRequestIdle(controller.signal);
+      const raw = await copilot.generateDirectorPackSetupResponse(
+        request.message,
+        request.modelId,
+        controller.signal,
+        JSON.stringify({
+          executionMode: request.mode,
+          currentScope: request.currentValues,
+          message: request.message,
+          directive: "Return proposal data only. Never create, navigate, download, or approve anything. Ask the author to choose Icon Pack or Component Pack when type is missing or ambiguous.",
+        }),
+      );
+      return packSetupFromResponse(packIntakeResponseSchemaV1.parse(raw), {
+        ...request.currentValues,
+        request: request.message,
+      });
+    } finally {
+      if (directorSetupAbortControllers.get(request.requestId) === controller) {
+        directorSetupAbortControllers.delete(request.requestId);
+      }
+    }
   },
-  parseSetup: (value) => value as import("../shared/director-creation.js").DirectorCreationSetupData,
-  stopSetup: async () => copilot.abortCurrentRequest(),
+  parseSetup: (value, kind) => {
+    const setup = directorCreationSetupDataSchema.parse(value);
+    const setupKind = setup.complete ? setup.proposal.kind : setup.details.kind;
+    if (setupKind !== kind) throw new Error("Setup returned the wrong workspace type.");
+    return setup;
+  },
+  recordSetupDiagnostic: async (details) => {
+    await copilot.recordLifecycle("director-setup-failed", details);
+  },
+  stopSetup: async (requestId) => {
+    directorSetupAbortControllers.get(requestId)?.abort();
+    await copilot.abortCurrentRequest();
+  },
   createProject: (event, project, attempt) =>
     createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, {
       creationId: attempt.creationId,
@@ -2146,11 +2181,29 @@ const directorCreation = new DirectorCreationService({
   createPack: async (proposal, attempt) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error("The Director window is unavailable.");
     const window = mainWindow as ReferenceBrowserWindow;
+    const binding = {
+      schemaVersion: 1 as const,
+      attemptId: attempt.attemptId,
+      intakeId: attempt.intakeId,
+      confirmedRevision: attempt.proposalRevision,
+      packKind: proposal.packKind,
+      requestId: attempt.requestId,
+      lifetimeId: attempt.lifetimeId,
+      workspaceId: attempt.expectedWorkspaceId,
+      packId: proposal.packKind === "icons"
+        ? iconPackIdFromProductName(proposal.productName)
+        : componentPackIdFromProductName(proposal.productName),
+    };
     const componentOwner = packWorkspaces.currentSnapshot(window);
     if (componentOwner?.workspaceId === attempt.expectedWorkspaceId) {
+      if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
+      const stored = await packStore.loadWorkspace(attempt.expectedWorkspaceId);
+      if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
+        throw new Error("The current Pack does not match this Director creation attempt.");
+      }
       return {
         ownerId: componentOwner.workspaceId,
-        packId: componentOwner.workspaceId,
+        packId: binding.packId,
         workspaceId: componentOwner.workspaceId,
         revision: componentOwner.revision,
         warnings: [],
@@ -2158,9 +2211,14 @@ const directorCreation = new DirectorCreationService({
     }
     const iconOwner = packIconCollections.currentSnapshot(window);
     if (iconOwner?.workspaceId === attempt.expectedWorkspaceId) {
+      if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
+      const stored = await packIconCollectionStore.load(attempt.expectedWorkspaceId);
+      if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
+        throw new Error("The current icon Pack does not match this Director creation attempt.");
+      }
       return {
         ownerId: iconOwner.workspaceId,
-        packId: iconOwner.workspaceId,
+        packId: binding.packId,
         workspaceId: iconOwner.workspaceId,
         revision: iconOwner.revision,
         warnings: [],
@@ -2169,11 +2227,16 @@ const directorCreation = new DirectorCreationService({
     const savedComponent = (await packWorkspaces.listWorkspaces())
       .find((item) => item.workspaceId === attempt.expectedWorkspaceId && item.kind === "draft");
     if (savedComponent) {
+      if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
+      const stored = await packStore.loadWorkspace(savedComponent.workspaceId);
+      if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
+        throw new Error("The saved Pack does not match this Director creation attempt.");
+      }
       const snapshot = await packWorkspaces.load(window, savedComponent.workspaceId);
       if (!snapshot) throw new Error("The saved Pack owner could not be loaded.");
       return {
         ownerId: snapshot.workspaceId,
-        packId: snapshot.workspaceId,
+        packId: binding.packId,
         workspaceId: snapshot.workspaceId,
         revision: snapshot.revision,
         warnings: [],
@@ -2182,21 +2245,35 @@ const directorCreation = new DirectorCreationService({
     const savedIcon = (await packIconCollections.list())
       .find((item) => item.workspaceId === attempt.expectedWorkspaceId);
     if (savedIcon) {
+      if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
+      const stored = await packIconCollectionStore.load(savedIcon.workspaceId);
+      if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
+        throw new Error("The saved icon Pack does not match this Director creation attempt.");
+      }
       const snapshot = await packIconCollections.load(window, savedIcon.workspaceId);
       if (!snapshot) throw new Error("The saved icon Pack owner could not be loaded.");
       return {
         ownerId: snapshot.workspaceId,
-        packId: snapshot.workspaceId,
+        packId: binding.packId,
         workspaceId: snapshot.workspaceId,
         revision: snapshot.revision,
         warnings: [],
       };
     }
-    if (packWorkspaces.currentSnapshot(window) || packIconCollections.currentSnapshot(window) ||
-        packWorkspaces.currentPackIntake(window)) {
+    if (packWorkspaces.currentSnapshot(window) || packIconCollections.currentSnapshot(window)) {
       throw new Error("Close the other Pack workspace before creating this Pack. The other Pack was not changed.");
     }
-    let state = packWorkspaces.startPackIntake(window, attempt.intakeId, proposal.packKind);
+    let state = packWorkspaces.currentPackIntake(window);
+    if (state && state.intakeId !== attempt.intakeId) {
+      throw new Error("Another Pack intake is active. It was not changed.");
+    }
+    if (!state) {
+      const savedIntake = await packStore.loadPackIntake(attempt.intakeId);
+      state = savedIntake
+        ? await packWorkspaces.openPackIntake(window, attempt.intakeId)
+        : packWorkspaces.startPackIntake(window, attempt.intakeId, proposal.packKind);
+    }
+    if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
     state = await packWorkspaces.updatePackIntakeScope(window, {
       intakeId: attempt.intakeId,
       revision: state.revision,
@@ -2211,15 +2288,32 @@ const directorCreation = new DirectorCreationService({
         ? ["productName", "references", "version", "intendedContents"]
         : ["productName", "surfaces", "references"],
     });
+    if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
     await packWorkspaces.savePackIntake(window, attempt.intakeId);
-    const snapshot = await packWorkspaces.createPackWorkspaceFromIntake(window, {
-      intakeId: attempt.intakeId,
-      revision: state.revision,
-      expectedWorkspaceId: attempt.expectedWorkspaceId,
-    });
+    if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
+    let snapshot: Awaited<ReturnType<typeof packWorkspaces.createPackWorkspaceFromIntake>>;
+    try {
+      snapshot = await packWorkspaces.createPackWorkspaceFromIntake(window, {
+        intakeId: attempt.intakeId,
+        revision: state.revision,
+      }, true, binding, attempt.isCurrent);
+    } catch (error) {
+      const [storedComponent, storedIcon] = await Promise.all([
+        packStore.loadWorkspace(binding.workspaceId),
+        packIconCollectionStore.load(binding.workspaceId),
+      ]);
+      const exact = JSON.stringify(binding);
+      if (storedComponent && JSON.stringify(storedComponent.directorCreation) === exact) {
+        snapshot = storedComponent.snapshot;
+      } else if (storedIcon && JSON.stringify(storedIcon.directorCreation) === exact) {
+        snapshot = storedIcon.snapshot;
+      } else {
+        throw error;
+      }
+    }
     return {
       ownerId: snapshot.workspaceId,
-      packId: snapshot.workspaceId,
+      packId: binding.packId,
       workspaceId: snapshot.workspaceId,
       revision: snapshot.revision,
       warnings: [],
@@ -2231,7 +2325,9 @@ registerDirectorCreationIpc({
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),
   service: directorCreation,
 });
-void directorCreation.load().catch(() => {});
+void directorCreation.load().catch((error: unknown) => {
+  console.error("Director creation recovery is unavailable:", error);
+});
 
 ipcMain.handle("project:open", async () => {
   if (projectOperationBusy()) {
@@ -2460,7 +2556,6 @@ directorSend = new DirectorSendService({
     const inventory = await packWorkspaces.listDirectorInventory();
     const item = inventory.find((entry) => entry.ownerId === target.packId);
     if (!item) return null;
-    const isIcon = item.ownerId.startsWith("icon-") || target.workspaceId?.startsWith("icon-");
     return {
       ownerId: item.ownerId,
       ownerKind: "pack",
@@ -2468,7 +2563,7 @@ directorSend = new DirectorSendService({
       ownerEpoch: `${item.ownerId}:${item.revision}`,
       routeKey: `pack:${item.ownerId}`,
       lifecycle: item.lifecycle,
-      taskName: isIcon ? "pack-icons-chat" : "pack-components-chat",
+      taskName: directorPackTaskName(item.packKind),
       supportedOperations: ["pack-chat"],
       ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
       ...(item.lifecycle === "accepted"
@@ -2717,10 +2812,13 @@ directorSend = new DirectorSendService({
     const saved = await appSettingsStore.getChatModelPreference();
     const modelId = saved.preference?.modelId ?? copilot.status().models[0]?.id;
     if (!modelId) throw new Error("A Copilot model is not ready.");
-    await copilot.runDirectorTurn({
+    return copilot.runDirectorTurn({
       modelId,
       ...turn,
     });
+  },
+  recordCoordinationDiagnostic: async (details) => {
+    await copilot.recordLifecycle("director-coordination-unresolved", details);
   },
   onTimelineChanged: (snapshot) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {

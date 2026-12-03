@@ -142,6 +142,10 @@ function derivedId(prefix: string, value: string): string {
   return `${prefix}-${slug.slice(0, 110)}`;
 }
 
+export function iconPackIdFromProductName(productName: string): string {
+  return derivedId("product", productName);
+}
+
 function packageFile(
   pathValue: string,
   role: "icon-original" | "icon-transformed" | "license" | "test-evidence",
@@ -492,6 +496,7 @@ export class PackIconCollectionWorkspaceService {
     window: ReferenceBrowserWindow,
     intakeValue: unknown,
     directorCreation?: DirectorPackCreationBindingV1,
+    isDirectorCurrent?: () => boolean,
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     this.assertNoOpenWorkspace(window);
     const intake = packIconCollectionIntakeSchemaV2.parse(intakeValue);
@@ -531,6 +536,9 @@ export class PackIconCollectionWorkspaceService {
       draftPackage: null,
       ...(directorCreation ? { directorCreation } : {}),
     };
+    if (isDirectorCurrent && !isDirectorCurrent()) {
+      throw new Error("The Director Pack creation stopped before the owner write.");
+    }
     await this.options.store.save(workspace);
     this.attach(window, workspace);
     return snapshot;
@@ -829,6 +837,7 @@ export class PackIconCollectionWorkspaceService {
       findings: mergeIconFindings(workspace.snapshot.findings, skipped),
     });
     const nextWorkspace: OpenIconWorkspace = {
+      ...workspace,
       snapshot: next,
       assets: [...workspace.assets, ...newAssets.map((item) => item.stored)],
       draftPackage: null,
@@ -1752,7 +1761,12 @@ export class PackIconCollectionWorkspaceService {
           message,
         }))),
       });
-      const nextWorkspace: OpenIconWorkspace = { snapshot: next, assets: workspace.assets, draftPackage };
+      const nextWorkspace: OpenIconWorkspace = {
+        ...workspace,
+        snapshot: next,
+        assets: workspace.assets,
+        draftPackage,
+      };
       await this.options.store.save(nextWorkspace);
       if (!this.isCurrentTask(window, active, workspace)) return;
       this.open.set(window, nextWorkspace);

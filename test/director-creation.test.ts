@@ -5,7 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DirectorCreationService } from "../src/main/director-creation.js";
+import {
+  packSetupFromResponse,
+  projectSetupFromResponse,
+} from "../src/main/director-creation-setup.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type { DirectorCreationState } from "../src/shared/director-creation.js";
+import { sendDirectorIconPackNextAction } from "../src/renderer/director-composer.js";
+import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
+import type { SessionConfig } from "@github/copilot-sdk";
 
 function projectProposal() {
   return {
@@ -20,6 +28,13 @@ async function harness(
     parse?: (value: unknown, kind: "project" | "pack") => any;
     createProject?: (...args: any[]) => Promise<any>;
     createPack?: (...args: any[]) => Promise<any>;
+    resolveRoute?: (request: any) => Promise<any>;
+    setupBlock?: Promise<void>;
+    runSetup?: (request: any, isCurrent: () => boolean) => Promise<unknown>;
+    recordSetupDiagnostic?: (details: {
+      cause: string;
+      error: string;
+    }) => Promise<void>;
   } = {},
 ) {
   const directory = await mkdtemp(path.join(process.cwd(), ".director-creation-test-"));
@@ -29,8 +44,11 @@ async function harness(
   const service = new DirectorCreationService({
     userDataDirectory: directory,
     isModelAvailable: (modelId) => modelId === "model",
-    runSetup: async (request) => {
+    ...(options.resolveRoute ? { resolveRoute: options.resolveRoute } : {}),
+    runSetup: async (request, isCurrent) => {
       setup.push(request);
+      if (options.runSetup) return options.runSetup(request, isCurrent);
+      await options.setupBlock;
       return { proposal: request.kind === "project" ? projectProposal() : {
         kind: "pack",
         packKind: "icons",
@@ -43,6 +61,9 @@ async function harness(
       } };
     },
     parseSetup: options.parse ?? ((value) => ({ complete: true, proposal: (value as any).proposal })),
+    ...(options.recordSetupDiagnostic
+      ? { recordSetupDiagnostic: options.recordSetupDiagnostic }
+      : {}),
     createProject: async (...args) => {
       createProjectCalls += 1;
       return options.createProject
@@ -105,12 +126,142 @@ test("Director creation works with zero owners and resolves before owner prepara
   }
 });
 
+test("Director sends a confirmed icon Pack request exactly once", async () => {
+  const workspaceId = "icon-workspace-attempt-1";
+  const binding = {
+    workspaceId,
+    expectedWorkspaceRevision: 0,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const state = {
+    attemptId: "attempt-1",
+    lifetimeId: "lifetime-1",
+    modelId: "model",
+    mode: "interactive",
+    result: {
+      kind: "pack",
+      ownerId: workspaceId,
+      workspaceId,
+      packId: "icon-pack",
+      warnings: [],
+      nextAction: {
+        target: { kind: "pack", packId: workspaceId, lifecycle: "draft", workspaceId },
+        requestText: "Import all Azure icons.",
+        structuredValues: {},
+      },
+    },
+  } as unknown as DirectorCreationState;
+  const sent = new Set<string>();
+  let prepareCalls = 0;
+  let sendCalls = 0;
+  let messages: any[] = [];
+  const api = {
+    loadPackChat: async () => ({ messages } as any),
+    preparePackChat: async () => {
+      prepareCalls += 1;
+      return { binding, reviewId: "review-1" };
+    },
+    sendPackChat: async () => {
+      sendCalls += 1;
+      messages = [{ role: "user", text: "Import all Azure icons." }];
+      return { messages } as any;
+    },
+  };
+  assert.equal(await sendDirectorIconPackNextAction(state, binding, api, sent), true);
+  assert.equal(await sendDirectorIconPackNextAction(state, binding, api, sent), false);
+  assert.equal(prepareCalls, 1);
+  assert.equal(sendCalls, 1);
+  assert.equal(await sendDirectorIconPackNextAction(
+    state,
+    binding,
+    api,
+    new Set<string>(),
+  ), false);
+  assert.equal(prepareCalls, 1);
+  assert.equal(sendCalls, 1);
+});
+
+test("Director Pack setup registers no canvas or browser tools", async () => {
+  const directory = await mkdtemp(path.join(process.cwd(), ".director-setup-tools-test-"));
+  let config: SessionConfig | undefined;
+  const session: DraftSession = {
+    sendAndWait: async () => ({
+      message: "Review the Pack details.",
+      scope: {
+        productName: "Azure icons",
+        surfaces: [],
+        references: ["https://iconcloud.design"],
+        kind: "icons",
+      },
+      a2uiMessages: [],
+    }),
+    disconnect: async () => {},
+  };
+  const client: DraftClient = {
+    start: async () => {},
+    stop: async () => [],
+    getAuthStatus: async () => ({
+      isAuthenticated: true,
+      authType: "user",
+      host: "https://github.com",
+      login: "alice",
+    }),
+    listModels: async () => [{
+      id: "model-live",
+      name: "Live model",
+      capabilities: {
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
+        limits: { max_context_window_tokens: 10000 },
+      },
+    } as any],
+    createSession: async (next) => {
+      config = next;
+      return session;
+    },
+  };
+  const service = new CopilotService(directory, () => client);
+  try {
+    await service.check();
+    await service.generateDirectorPackSetupResponse(
+      "Create Azure icons",
+      "model-live",
+      new AbortController().signal,
+      "Return proposal data only.",
+    );
+    assert.equal(config?.tools?.length ?? 0, 0);
+    assert.equal(config?.canvases?.length ?? 0, 0);
+    assert.equal(config?.canvasProvider, undefined);
+  } finally {
+    await service.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("Director creation asks clarification and answers information without setup", async () => {
-  const h = await harness();
+  const h = await harness({ resolveRoute: async (request) =>
+    request.message.includes("new Project") ? "new-project" : "information" });
   try {
     const clarification = await h.service.prepare({ message: "Open the demo", modelId: "model" });
     assert.equal(clarification.kind, "route");
-    const owner = await h.service.prepare({ message: "Update this demo", modelId: "model", ownerSelected: true });
+    const classified = await h.service.send({ requestId: clarification.requestId });
+    assert.equal(classified.kind, "information");
+    const selectedCreation = await h.service.prepare({
+      message: "Create a new Project",
+      modelId: "model",
+      ownerSelected: true,
+    });
+    assert.equal(selectedCreation.kind, "route");
+    assert.equal((await h.service.send({ requestId: selectedCreation.requestId })).kind, "clarification");
+    const owner = await h.service.prepare({
+      message: "Update this demo",
+      modelId: "model",
+      ownerSelected: true,
+      route: "owner",
+    });
     assert.equal(owner.kind, "owner");
     assert.equal((await h.service.prepare({
       message: "How do I create a Project?",
@@ -146,6 +297,222 @@ test("Director Pack setup requires a type and does not default it", async () => 
     }), /proposal changed|current proposal/i);
   } finally {
     await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director reserves one setup Send and drops a second call", async () => {
+  let finish!: () => void;
+  const block = new Promise<void>((resolve) => { finish = resolve; });
+  const h = await harness({ setupBlock: block });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+    });
+    assert.equal(prepared.kind, "setup");
+    const first = h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    const second = h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    finish();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(h.setup.length, 1);
+    assert.deepEqual(firstResult, secondResult);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director restores setup status after runSetup rejection and permits a resend", async () => {
+  let calls = 0;
+  const h = await harness({
+    runSetup: async (request) => {
+      calls += 1;
+      if (calls === 1) throw new Error("sensitive model failure");
+      return { proposal: request.kind === "project" ? projectProposal() : null };
+    },
+  });
+
+  test("Director identifies a concurrent Copilot request and records a safe diagnostic", async () => {
+    const diagnostics: Array<{ cause: string; error: string }> = [];
+    const h = await harness({
+      runSetup: async () => {
+        throw new Error("Wait for the current Copilot request to finish. Secret prompt: hidden");
+      },
+      recordSetupDiagnostic: async (details) => {
+        diagnostics.push(details);
+      },
+    });
+    try {
+      const prepared = await h.service.prepare({
+        message: "Create a Project",
+        modelId: "model",
+        kind: "project",
+      });
+      assert.equal(prepared.kind, "setup");
+      const expected = "Another Copilot request is in progress. Wait for it to finish, then send again.";
+      await assert.rejects(
+        () => h.service.send({ requestId: prepared.requestId, attemptId: prepared.attemptId }),
+        (error: unknown) => error instanceof Error && error.message === expected,
+      );
+      const [saved] = await h.service.load();
+      assert.equal(saved?.error, expected);
+      assert.equal(diagnostics[0]?.cause, "request-in-flight");
+      assert.equal(diagnostics[0]?.error.includes("Secret prompt"), false);
+    } finally {
+      await rm(h.directory, { recursive: true, force: true });
+    }
+  });
+
+  test("Director identifies a model that is not ready without exposing the cause", async () => {
+    const h = await harness({
+      runSetup: async () => {
+        throw new Error("Copilot is not ready.");
+      },
+    });
+    try {
+      const prepared = await h.service.prepare({
+        message: "Create a Pack",
+        modelId: "model",
+        kind: "pack",
+      });
+      assert.equal(prepared.kind, "setup");
+      await assert.rejects(
+        () => h.service.send({ requestId: prepared.requestId, attemptId: prepared.attemptId }),
+        (error: unknown) => error instanceof Error &&
+          error.message === "Copilot is not ready. Wait for it to connect, then send again.",
+      );
+    } finally {
+      await rm(h.directory, { recursive: true, force: true });
+    }
+  });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+    });
+    assert.equal(prepared.kind, "setup");
+    await assert.rejects(
+      () => h.service.send({ requestId: prepared.requestId, attemptId: prepared.attemptId }),
+      /Setup failed/,
+    );
+    const reopened = new DirectorCreationService({
+      userDataDirectory: h.directory,
+      isModelAvailable: () => true,
+      runSetup: async () => { throw new Error("must not run"); },
+      parseSetup: () => { throw new Error("must not parse"); },
+      createProject: async () => { throw new Error("must not create project"); },
+      createPack: async () => { throw new Error("must not create pack"); },
+    });
+    const [saved] = await reopened.load();
+    assert.equal(saved?.status, "needs-details");
+    assert.equal(saved?.error, "Setup failed. Review the current details and send again.");
+    const resent = await h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    assert.equal("status" in resent && resent.status, "review");
+    assert.equal(calls, 2);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director restores review status after parseSetup rejection and permits a resend", async () => {
+  let calls = 0;
+  const h = await harness({
+    parse: (value) => {
+      calls += 1;
+      if (calls === 2) throw new Error("sensitive parse failure");
+      return { complete: true, proposal: (value as any).proposal };
+    },
+  });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+    });
+    assert.equal(prepared.kind, "setup");
+    const initial = await h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    assert.equal("status" in initial && initial.status, "review");
+    await assert.rejects(
+      () => h.service.send({ requestId: prepared.requestId, attemptId: prepared.attemptId }),
+      /Setup failed/,
+    );
+    const [saved] = await h.service.load();
+    assert.equal(saved?.status, "review");
+    const resent = await h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    assert.equal("status" in resent && resent.status, "review");
+    assert.equal("error" in resent ? resent.error : undefined, undefined);
+    assert.equal(calls, 3);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Production setup adapters retain current values and return missing Pack fields", () => {
+  const messages = [JSON.stringify({
+    version: "1.0",
+    createSurface: {
+      surfaceId: "setup",
+      catalogId: a2uiCatalogId,
+      sendDataModel: false,
+      components: [{
+        id: "root",
+        component: "Column",
+        children: ["name"],
+      }, {
+        id: "name",
+        component: "TextField",
+        label: "Project name",
+        value: { "@path": "/project/name" },
+        variant: "shortText",
+      }],
+      dataModel: {
+        project: {
+          name: "",
+          description: "Existing description",
+        },
+      },
+    },
+  })];
+  const project = projectSetupFromResponse(
+    { message: "Name the Project.", a2uiMessages: messages },
+    randomUUID(),
+    randomUUID(),
+    { name: "Demo", description: "Existing description" },
+  );
+  assert.equal(project.complete, true);
+  if (project.complete) assert.equal(project.proposal.kind, "project");
+
+  const pack = packSetupFromResponse({
+    message: "Choose the Pack type.",
+    kind: "icons",
+    scope: {
+      productName: "Azure",
+      surfaces: null,
+      references: ["https://iconcloud.design"],
+      version: null,
+      intendedContents: null,
+    },
+    a2uiMessages: [],
+  }, { request: "Collect Azure icons" });
+  assert.equal(pack.complete, false);
+  if (!pack.complete) {
+    assert.deepEqual(pack.details.missing, ["version", "intended contents"]);
   }
 });
 
@@ -206,10 +573,13 @@ test("Director canceled folder picker keeps the draft and writes no Project", as
 
 test("Director Stop while target save is pending prevents the first Project write", async () => {
   let saveTarget!: () => void;
+  let targetReached!: () => void;
   const targetPending = new Promise<void>((resolve) => { saveTarget = resolve; });
+  const reached = new Promise<void>((resolve) => { targetReached = resolve; });
   const h = await harness({
     createProject: async (_event, _project, attempt) => {
       await attempt.onTargetChosen("C:\\projects\\demo");
+      targetReached();
       await targetPending;
       attempt.beforeFirstWrite();
       return null;
@@ -222,7 +592,7 @@ test("Director Stop while target save is pending prevents the first Project writ
       proposalRevision: sent.proposalRevision,
       lifetimeId: sent.lifetimeId,
     });
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await reached;
     await h.service.stop({ attemptId: sent.attemptId });
     saveTarget();
     await assert.rejects(confirming, /stopped before the first Project write/i);
@@ -240,6 +610,7 @@ test("Director recovery persists exact Pack ownership and reuses it", async () =
       proposalRevision: sent.proposalRevision,
       lifetimeId: sent.lifetimeId,
     });
+
     const reopened = new DirectorCreationService({
       userDataDirectory: h.directory,
       isModelAvailable: () => false,
@@ -259,6 +630,57 @@ test("Director recovery persists exact Pack ownership and reuses it", async () =
     });
     assert.equal(same.result?.workspaceId, result.result?.workspaceId);
   } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director retries a persisted creating state without replaying a second setup", async () => {
+  const h = await harness();
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => { started = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const originalCreate = (h.service as any).options.createPack as (...args: any[]) => Promise<any>;
+  (h.service as any).options.createPack = async (...args: any[]) => {
+    started();
+    await blocked;
+    return originalCreate(...args);
+  };
+  try {
+    const { sent } = await prepare(h.service, "Create an Icon Pack");
+    const pending = h.service.confirm({} as never, {
+      attemptId: sent.attemptId,
+      proposalRevision: sent.proposalRevision,
+      lifetimeId: sent.lifetimeId,
+    });
+    await entered;
+    const reopened = new DirectorCreationService({
+      userDataDirectory: h.directory,
+      isModelAvailable: () => true,
+      runSetup: async () => { throw new Error("setup must not replay"); },
+      parseSetup: () => { throw new Error("setup must not parse"); },
+      createProject: async () => { throw new Error("wrong owner type"); },
+      createPack: async (_proposal, attempt) => ({
+        ownerId: attempt.expectedWorkspaceId,
+        packId: attempt.expectedWorkspaceId,
+        workspaceId: attempt.expectedWorkspaceId,
+        revision: 0,
+        warnings: [],
+      }),
+    });
+    const [saved] = await reopened.load();
+    assert.ok(saved);
+    assert.equal(saved.status, "creating");
+    const recovered = await reopened.confirm({} as never, {
+      attemptId: saved.attemptId,
+      proposalRevision: saved.proposalRevision,
+      lifetimeId: saved.lifetimeId,
+    });
+    assert.equal(recovered.result?.workspaceId, saved.expectedWorkspaceId);
+    release();
+    await pending;
+  } finally {
+    release?.();
     await rm(h.directory, { recursive: true, force: true });
   }
 });

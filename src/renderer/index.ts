@@ -141,6 +141,7 @@ import {
 } from "../shared/director.js";
 import {
   buildDirectorTargetOptions,
+  DirectorCreationController,
   DirectorDraftStore,
   recipientDraftKey,
   directorRetryDraft,
@@ -153,9 +154,19 @@ import {
   type DirectorCandidateRetirementState,
   directorTimelineStatusLabel,
   insertDirectorVoiceText,
+  directorCreationKind,
+  directorExplicitCreationKind,
+  directorCreationIsInformation,
+  directorUsesCreationRoute,
   prepareDirectorComposerMessage,
+  sendDirectorIconPackNextAction,
   shouldSendOnComposerKeydown,
 } from "./director-composer.js";
+import type {
+  DirectorCreationPrepareResult,
+  DirectorCreationProposal,
+  DirectorCreationState,
+} from "../shared/director-creation.js";
 import {
   applyWorkspaceSaveResult,
   createWorkspaceFilesViewState,
@@ -2257,6 +2268,47 @@ let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
+let directorCreationResultMessage = "";
+let directorCreationRouteMessage = "";
+const directorCreation = new DirectorCreationController({
+  load: () => window.demoCreator.loadDirectorCreation(),
+  prepare: (request) => window.demoCreator.prepareDirectorCreation(request),
+  send: (request) => window.demoCreator.sendDirectorCreation(request),
+  edit: (request) => window.demoCreator.editDirectorCreation(request),
+  confirm: (request) => window.demoCreator.confirmDirectorCreation(request),
+  stop: (request) => window.demoCreator.stopDirectorCreation(request),
+}, async (state) => {
+  await openDirectorCreationResult(state);
+});
+const directorCreationFieldDrafts = new Map<string, Record<string, string>>();
+const directorCreationNextActionsSent = new Set<string>();
+
+async function openDirectorCreationResult(state: DirectorCreationState): Promise<void> {
+  const result = state.result;
+  if (!result) return;
+  if (result.kind === "project" && result.projectFilePath) {
+    await openRecentProject(result.projectFilePath);
+    directorCreationResultMessage = "Project created and opened.";
+  } else if (result.kind === "pack" && result.workspaceId) {
+    await refreshLibraryConversationItems();
+    const row = sidebarPackRows().find((item) =>
+      item.drafts.some((draft) =>
+        ("workspaceId" in draft.item && draft.item.workspaceId === result.workspaceId)));
+    if (row) await openSidebarPack(row, false, result.workspaceId);
+    if (row && packChatWorkspaceSnapshot &&
+        packChatWorkspaceSnapshot.workspaceId === result.workspaceId) {
+      await sendDirectorIconPackNextAction(
+        state,
+        packChatWorkspaceBinding(packChatWorkspaceSnapshot),
+        window.demoCreator,
+        directorCreationNextActionsSent,
+      );
+    }
+    directorCreationResultMessage = row
+      ? "Pack created and opened."
+      : "Pack created.";
+  }
+}
 const directorCandidateActions = new Map<string, DirectorCandidateRetirementState<
   import("../shared/chat.js").ChatApplyResult | void
 >>();
@@ -10739,10 +10791,10 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
   return renderA2UISurface(surface.root, surface.components, {
     ariaLabel: "Interactive response",
     isActionCurrent: (action) =>
-      action !== "submitProjectSetup" && action !== "answerQuestion" &&
+      (action === "reviewStory" || action === "openCurrentEditor") &&
       isA2UIChatSurfaceCurrent(surface),
     onAction: (action) => {
-      if (action !== "submitProjectSetup" && action !== "answerQuestion") {
+      if (action === "reviewStory" || action === "openCurrentEditor") {
         void activateA2UIAction(surface, action);
       }
     }
@@ -10806,8 +10858,44 @@ function renderWelcomeChatSurface(surface: A2UIWelcomeSurface): HTMLElement {
   });
 }
 
-type RenderableA2UIComponent = A2UIChatComponent | A2UIWelcomeComponent;
-type RenderableA2UIAction = A2UIChatAction | "submitProjectSetup";
+type DirectorCreationA2UIAction =
+  | "directorSendSetup"
+  | "directorCancelSetup"
+  | "directorChooseProject"
+  | "directorChoosePack"
+  | "directorReviewDetails"
+  | "directorConfirmCreation"
+  | "directorEditCreation"
+  | "directorStopCreation"
+  | "directorRetryCreation";
+type RenderableA2UIAction =
+  | A2UIChatAction
+  | "submitProjectSetup"
+  | DirectorCreationA2UIAction;
+type DirectorCreationA2UIComponent = {
+  id: string;
+  component: "TextField";
+  label: string;
+  variant: "shortText" | "longText";
+  value: { "@path": string };
+};
+type RenderableA2UIComponent =
+  | A2UIChatComponent
+  | A2UIWelcomeComponent
+  | DirectorCreationA2UIComponent
+  | {
+      id: string;
+      component: "Button";
+      child: string;
+      variant?: "default" | "primary" | "borderless";
+      action: {
+        functionCall: {
+          "@call": DirectorCreationA2UIAction;
+          catalogId?: string;
+          args: Record<string, never>;
+        };
+      };
+    };
 
 function renderA2UISurface(
   rootId: string,
@@ -10817,10 +10905,10 @@ function renderA2UISurface(
     isActionCurrent(action: RenderableA2UIAction, componentId: string): boolean;
     onAction(action: RenderableA2UIAction, componentId: string): void;
     isFieldCurrent?(): boolean;
-    fieldValue?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
-    fieldError?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
+    fieldValue?(component: Extract<RenderableA2UIComponent, { component: "TextField" }>): string;
+    fieldError?(component: Extract<RenderableA2UIComponent, { component: "TextField" }>): string;
     onFieldInput?(
-      component: Extract<A2UIWelcomeComponent, { component: "TextField" }>,
+      component: Extract<RenderableA2UIComponent, { component: "TextField" }>,
       value: string,
       control: HTMLInputElement | HTMLTextAreaElement
     ): void;
@@ -10849,9 +10937,13 @@ function renderA2UISurface(
       const control = component.variant === "longText"
         ? document.createElement("textarea")
         : document.createElement("input");
-      control.name = nameField ? "projectName" : "projectDescription";
+      control.name = nameField
+        ? "projectName"
+        : component.label === "Project description"
+          ? "projectDescription"
+          : component.id;
       if (control instanceof HTMLInputElement) control.type = "text";
-      control.maxLength = nameField ? 120 : 12_000;
+      control.maxLength = nameField || component.variant === "shortText" ? 120 : 12_000;
       if (control instanceof HTMLTextAreaElement) control.rows = 5;
       control.value = options.fieldValue?.(component) ?? "";
       control.setAttribute("aria-required", "true");
@@ -16275,16 +16367,92 @@ function renderContent(): void {
     if (directorPreparedSend) {
       thread.append(renderDirectorDisclosureCard(directorPreparedSend));
     }
+    if (directorCreation.prepared) {
+      thread.append(renderDirectorCreationDisclosure(directorCreation.prepared));
+    }
+    if (directorCreation.state) {
+      thread.append(renderDirectorCreationState(directorCreation.state));
+    }
+    if (directorCreationRouteMessage) {
+      thread.append(renderA2UISurface("root", [
+        { id: "root", component: "Column", children: ["message", "actions"] },
+        { id: "message", component: "Text", text: directorCreationRouteMessage },
+        { id: "actions", component: "Row", children: ["project", "pack"] },
+        { id: "project-label", component: "Text", text: "New Project" },
+        { id: "project", component: "Button", child: "project-label", action: {
+          functionCall: { "@call": "directorChooseProject", args: {} },
+        } },
+        { id: "pack-label", component: "Text", text: "New Pack" },
+        { id: "pack", component: "Button", child: "pack-label", action: {
+          functionCall: { "@call": "directorChoosePack", args: {} },
+        } },
+      ], {
+        ariaLabel: "Choose Director creation type",
+        isActionCurrent: () => true,
+        onAction: (action) => {
+          const kind = action === "directorChooseProject" ? "project" : "pack";
+          const message = directorDrafts.get(activeDraftKey).trim();
+          if (!message) return;
+          void directorCreation.prepare({
+            message,
+            modelId: selectedModelId,
+            mode: directorExecutionMode,
+            ownerSelected: Boolean(selectedTarget),
+            kind,
+            ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
+          }).then(() => {
+            directorCreationRouteMessage = "";
+            renderContent();
+          }).catch((error: unknown) => {
+            directorSendError = rendererErrorText(error, "Setup could not be prepared.");
+            renderContent();
+          });
+        },
+      }));
+    }
 
     const composer = document.createElement("form");
     composer.className = "director-composer";
     composer.setAttribute("aria-label", "Chief Director composer");
     const submitPrepare = async () => {
       if (directorSendPending || localVoiceController?.sendBlocked ||
-          !copilotReady || !selectedModelId ||
-          !selectedTarget || !selectedTarget.ready) return;
+          !copilotReady || !selectedModelId) return;
       const text = directorDrafts.get(activeDraftKey).trim();
       if (!text) return;
+      const useCreation = directorUsesCreationRoute(text, Boolean(selectedTarget));
+      if (useCreation) {
+        directorSendPending = true;
+        directorSendError = "";
+        directorPreparedSend = null;
+        renderContent();
+        try {
+          const modelId = selectedModelId || modelChoices[0]?.id || "";
+          const kind = selectedTarget
+            ? directorExplicitCreationKind(text)
+            : directorCreationKind(text);
+          await directorCreation.prepare({
+            message: text,
+            modelId,
+            mode: directorExecutionMode,
+            ownerSelected: Boolean(selectedTarget),
+            ...(!kind && directorCreationIsInformation(text) ? { route: "information" as const } : {}),
+            ...(kind ? { kind } : {}),
+            ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
+          });
+          directorCreationResultMessage = "";
+          directorCreationRouteMessage = "";
+        } catch (error) {
+          directorSendError = error instanceof Error ? error.message : "Could not prepare setup.";
+        } finally {
+          directorSendPending = false;
+          renderContent();
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(
+            ".director-creation-disclosure button",
+          )?.focus());
+        }
+        return;
+      }
+      if (!selectedTarget?.ready) return;
       const selectedPackReferenceKeys = [...(
         directorPackReferenceSelections.get(activeDraftKey) ?? []
       )];
@@ -16406,11 +16574,11 @@ function renderContent(): void {
     textarea.rows = 2;
     textarea.maxLength = 12000;
     textarea.value = directorDrafts.get(activeDraftKey);
-    textarea.disabled = !selectedTarget?.ready || directorSendPending;
+    textarea.disabled = directorSendPending;
     textarea.setAttribute("aria-label", "Message Chief Director");
     textarea.placeholder = selectedTarget?.ready
       ? `Message ${selectedTarget.label}…`
-      : selectedTarget?.reason ?? "Open a Project or Pack draft to send…";
+      : "Describe a new Project or Pack…";
     textarea.addEventListener("compositionstart", () => {
       directorComposerComposing = true;
     });
@@ -16487,7 +16655,7 @@ function renderContent(): void {
     });
     requestAnimationFrame(() => resizeDirectorComposer(textarea));
     const controls = document.createElement("div");
-    controls.className = "director-composer-controls";
+    controls.className = "director-composer-controls chat-composer-toolbar";
     controls.append(textElement("span", "Chief Director", "director-composer-agent"));
     composerSettings.update({
       models: modelChoices,
@@ -16566,7 +16734,9 @@ function renderContent(): void {
       className: "button button-primary icon-button director-send",
       iconName: "send",
       ariaLabel: "Send message",
-      disabled: !selectedTarget?.ready || directorSendPending ||
+      disabled: (Boolean(selectedTarget) && !selectedTarget?.ready &&
+          !directorUsesCreationRoute(textarea.value.trim(), Boolean(selectedTarget))) ||
+        directorSendPending ||
         !copilotReady || !selectedModelId ||
         Boolean(localVoiceController?.sendBlocked),
     });
@@ -16954,6 +17124,311 @@ function renderContent(): void {
       }, { className: "button" }),
     );
     card.append(actions);
+    return card;
+  }
+
+  function renderDirectorCreationDisclosure(
+    prepared: DirectorCreationPrepareResult,
+  ): HTMLElement {
+    if (prepared.kind === "owner") return document.createElement("section");
+    if (prepared.kind === "information" || prepared.kind === "clarification") {
+      return renderA2UISurface("root", [
+        { id: "root", component: "Column", children: ["title", "message"] },
+        { id: "title", component: "Text", text: "Chief Director", variant: "caption" },
+        { id: "message", component: "Text", text: prepared.message },
+      ], {
+        ariaLabel: "Director creation information",
+        isActionCurrent: () => false,
+        onAction: () => {},
+      });
+    }
+    const components: RenderableA2UIComponent[] = [
+      { id: "root", component: "Column", children: ["title", "summary", "message", "model", "actions"] },
+      { id: "title", component: "Text", text: "Review setup details", variant: "caption" },
+      { id: "summary", component: "Text", text: prepared.disclosure.summary },
+      { id: "message", component: "Text", text: prepared.disclosure.message },
+      {
+        id: "model",
+        component: "Text",
+        text: `Model: ${prepared.disclosure.modelId} · Mode: ${prepared.disclosure.mode}`,
+        variant: "caption",
+      },
+      { id: "actions", component: "Row", children: directorCreation.pending
+        ? ["stop-label", "stop"]
+        : ["send-label", "send", "cancel-label", "cancel"] },
+      { id: "send-label", component: "Text", text: "Send for setup" },
+      { id: "send", component: "Button", child: "send-label", variant: "primary", action: {
+        functionCall: { "@call": "directorSendSetup", args: {} },
+      } },
+      { id: "cancel-label", component: "Text", text: "Cancel" },
+      { id: "cancel", component: "Button", child: "cancel-label", action: {
+        functionCall: { "@call": "directorCancelSetup", args: {} },
+      } },
+      { id: "stop-label", component: "Text", text: "Stop" },
+      { id: "stop", component: "Button", child: "stop-label", action: {
+        functionCall: { "@call": "directorStopCreation", args: {} },
+      } },
+    ];
+    const card = renderA2UISurface("root", components, {
+      ariaLabel: "Director setup disclosure",
+      isActionCurrent: (action) =>
+        action === "directorStopCreation" ? directorCreation.pending :
+          !directorCreation.pending,
+      onAction: (action) => {
+        if (action === "directorCancelSetup") {
+          directorCreation.prepared = null;
+          renderContent();
+          requestAnimationFrame(() => directorMessageInput?.focus());
+          return;
+        }
+        if (action === "directorStopCreation") {
+          void directorCreation.stop().catch((error: unknown) => {
+            directorSendError = rendererErrorText(error, "Setup could not be stopped.");
+          }).finally(() => renderContent());
+          return;
+        }
+        if (action === "directorSendSetup" && !directorCreation.pending) {
+        const operation = directorCreation.send();
+        renderContent();
+        void operation.then((result) => {
+          if ("kind" in result && result.kind !== undefined &&
+              ["owner", "clarification", "information"].includes(result.kind)) {
+            directorCreationRouteMessage = result.kind === "owner"
+              ? "This request belongs to the selected workspace. Send it from the workspace composer."
+              : result.message ?? "Choose how to handle this request.";
+          } else {
+            directorDrafts.clearSubmitted(
+              directorSelectedTargetKey ?? "director:unselected",
+              directorCreation.state?.draft ?? "",
+            );
+          }
+        }).catch(() => undefined).finally(() => {
+          directorSendPending = false;
+          renderContent();
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(
+            ".director-creation-state",
+          )?.focus());
+        });
+        }
+      },
+    });
+    card.classList.add("director-creation-disclosure");
+    return card;
+  }
+
+  function renderDirectorCreationState(state: DirectorCreationState): HTMLElement {
+    const pending = state.status === "setup-running" || state.status === "creating" ||
+      directorCreation.pending;
+    const components: RenderableA2UIComponent[] = [
+      { id: "root", component: "Column", children: [] },
+    ];
+    const root = components[0] as Extract<RenderableA2UIComponent, { component: "Column" }>;
+    const addText = (id: string, text: string, variant?: "caption" | "body") => {
+      components.push({ id, component: "Text", text, ...(variant ? { variant } : {}) });
+      root.children.push(id);
+    };
+    const addButton = (
+      id: string,
+      label: string,
+      action: DirectorCreationA2UIAction,
+      variant?: "default" | "primary" | "borderless",
+    ) => {
+      components.push(
+        { id: `${id}-label`, component: "Text", text: label },
+        {
+          id,
+          component: "Button",
+          child: `${id}-label`,
+          ...(variant ? { variant } : {}),
+          action: { functionCall: { "@call": action, args: {} } },
+        },
+      );
+    };
+    if (state.status === "needs-details") {
+      addText("title", "Complete the details", "caption");
+      addText("message", state.message || state.details?.message || "Add the missing details.");
+      const values = state.proposal ?? state.details;
+      const fields = state.kind === "project"
+        ? [
+            ["name", "Project name", values && "name" in values ? values.name ?? "" : "", "shortText"],
+            ["description", "Project description", values && "description" in values
+              ? values.description ?? "" : "", "longText"],
+          ] as const
+        : [
+            ["packKind", "Pack type (icons or components)", values && "packKind" in values
+              ? values.packKind ?? "" : "", "shortText"],
+            ["productName", "Collection name", values && "productName" in values
+              ? values.productName ?? "" : "", "shortText"],
+            ["version", "Version", values && "version" in values
+              ? values.version ?? "" : "", "shortText"],
+            ["surfaces", "Intended surfaces (one per line)", values && "surfaces" in values
+              ? (values.surfaces ?? []).join("\n") : "", "longText"],
+            ["intendedContents", "Intended contents", values && "intendedContents" in values
+              ? values.intendedContents ?? "" : "", "longText"],
+            ["references", "Reference URLs (one per line)", values && "references" in values
+              ? (values.references ?? []).join("\n") : "", "longText"],
+          ] as const;
+      const currentDraft = directorCreationFieldDrafts.get(state.attemptId) ??
+        Object.fromEntries(fields.map(([id, _label, value]) => [id, value]));
+      directorCreationFieldDrafts.set(state.attemptId, currentDraft);
+      for (const [id, label, _value, variant] of fields) {
+        components.push({
+          id,
+          component: "TextField",
+          label,
+          value: { "@path": `/creation/${id}` },
+          variant,
+        });
+        root.children.push(id);
+      }
+      addButton("review", "Review details", "directorReviewDetails", "primary");
+      addButton("cancel", "Cancel", "directorCancelSetup");
+      root.children.push("review", "cancel");
+    } else if (state.status === "review" && state.proposal) {
+      addText("title", "Confirm the creation", "caption");
+      const proposal = state.proposal;
+      if (proposal.kind === "project") {
+        addText("proposal-name", `Name: ${proposal.name}`);
+        addText("proposal-description", `Description: ${proposal.description}`);
+      } else {
+        addText("proposal-type", `Type: ${proposal.packKind === "icons" ? "Icon Pack" : "Component Pack"}`);
+        addText("proposal-collection", `Collection: ${proposal.productName}`);
+        addText("proposal-version", `Version: ${proposal.version}`);
+        addText("proposal-contents", `Intended contents: ${proposal.intendedContents}`);
+        addText("proposal-surfaces", `Surfaces: ${proposal.surfaces.join(", ") || "None"}`);
+        addText("proposal-references", `References: ${proposal.references.join(", ") || "None"}`);
+      }
+      if (state.proposal.kind === "project") {
+        addText("location", "Confirm to choose the Project location.", "caption");
+      }
+      addButton("confirm", "Confirm", "directorConfirmCreation", "primary");
+      addButton("edit", "Edit", "directorEditCreation");
+      addButton("cancel", "Cancel", "directorCancelSetup");
+      root.children.push("confirm", "edit", "cancel");
+    } else if (pending) {
+      addText("title", state.status === "creating" ? "Creating workspace" : "Preparing proposal", "caption");
+      addText("status", state.status === "creating" ? "Creating the workspace." : "Preparing the details.");
+      addButton("stop", "Stop", "directorStopCreation");
+      root.children.push("stop");
+    } else if (state.status === "created" && state.result) {
+      addText("title", `${state.kind === "project" ? "Project" : "Pack"} created`, "caption");
+      addText("result", directorCreationResultMessage ||
+        `Opened ${state.result.kind === "project" ? "the new Project" : "the new Pack"}.`);
+      if (state.result.projectFilePath) {
+        addText("path", state.result.projectFilePath, "caption");
+      }
+    } else {
+      addText("title", state.status === "stopped" ? "Creation stopped" : "Creation paused", "caption");
+      addText("message", state.message || state.error || "Review the proposal before continuing.");
+    }
+    if (directorCreation.error || state.error) {
+      addText("error", directorCreation.error || state.error || "Creation failed.");
+      addButton("retry", "Retry", "directorRetryCreation", "primary");
+      root.children.push("retry");
+    }
+    const card = renderA2UISurface("root", components, {
+      ariaLabel: `${state.kind === "project" ? "Project" : "Pack"} creation`,
+      isActionCurrent: (action) => {
+        if (action === "directorConfirmCreation") {
+          return !pending && directorExecutionMode !== "plan" && state.status === "review";
+        }
+        if (action === "directorReviewDetails") return !pending && state.status === "needs-details";
+        return !pending || action === "directorStopCreation";
+      },
+      isFieldCurrent: () => !pending && state.status === "needs-details",
+      fieldValue: (component) =>
+        directorCreationFieldDrafts.get(state.attemptId)?.[component.id] ?? "",
+      fieldError: () => "",
+      onFieldInput: (component, value) => {
+        const draft = directorCreationFieldDrafts.get(state.attemptId) ?? {};
+        draft[component.id] = value;
+        directorCreationFieldDrafts.set(state.attemptId, draft);
+      },
+      onAction: (action) => {
+        if (action === "directorReviewDetails") {
+          const values = directorCreationFieldDrafts.get(state.attemptId) ?? {};
+          const proposal: DirectorCreationProposal = state.kind === "project" ? {
+            kind: "project",
+            name: (values.name ?? "").trim(),
+            description: (values.description ?? "").trim(),
+          } : {
+            kind: "pack",
+            packKind: (values.packKind ?? "").trim() as "icons" | "components",
+            productName: (values.productName ?? "").trim(),
+            surfaces: (values.surfaces ?? "").split("\n").map((item) => item.trim()).filter(Boolean),
+            references: (values.references ?? "").split("\n").map((item) => item.trim()).filter(Boolean),
+            version: (values.version ?? "").trim(),
+            intendedContents: (values.intendedContents ?? "").trim(),
+            approvedRequest: state.proposal?.kind === "pack"
+              ? state.proposal.approvedRequest
+              : state.details?.approvedRequest || state.draft,
+          };
+          void directorCreation.edit(proposal).then(() => renderContent()).catch((error: unknown) => {
+            directorCreation.error = rendererErrorText(error, "The details could not be saved.");
+            renderContent();
+          });
+          return;
+        }
+        if (action === "directorConfirmCreation") {
+          const operation = directorCreation.confirm();
+          renderContent();
+          void operation.catch(() => undefined).finally(() => renderContent());
+          return;
+        }
+        if (action === "directorEditCreation") {
+          directorCreationFieldDrafts.delete(state.attemptId);
+          directorCreation.adopt({ ...state, status: "needs-details" });
+          renderContent();
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(
+            ".director-creation-state input, .director-creation-state textarea",
+          )?.focus());
+          return;
+        }
+        if (action === "directorCancelSetup" || action === "directorStopCreation") {
+          void directorCreation.stop().catch((error: unknown) => {
+            directorSendError = rendererErrorText(error, "The creation could not be stopped.");
+          }).finally(() => {
+            renderContent();
+            requestAnimationFrame(() => document.querySelector<HTMLElement>(
+              ".director-creation-state",
+            )?.focus());
+          });
+          return;
+        }
+        if (action === "directorRetryCreation") {
+          if (state.proposal) {
+            const operation = directorCreation.confirm();
+            renderContent();
+            void operation.catch(() => undefined).finally(() => renderContent());
+          } else {
+            void directorCreation.prepare({
+              message: state.draft,
+              modelId: state.modelId,
+              mode: state.mode,
+              kind: state.kind,
+              attemptId: state.attemptId,
+            }).then(() => renderContent()).catch((retryError: unknown) => {
+              directorCreation.error = rendererErrorText(retryError, "Setup could not be retried.");
+              renderContent();
+            });
+          }
+        }
+      },
+    });
+    card.classList.add("director-creation-state");
+    card.tabIndex = -1;
+    if (pending) {
+      const status = Array.from(card.querySelectorAll<HTMLElement>("p")).find((item) =>
+        item.textContent === "Preparing the details." ||
+        item.textContent === "Creating the workspace.");
+      status?.setAttribute("role", "status");
+      status?.setAttribute("aria-live", "polite");
+    }
+    if (directorCreation.error || state.error) {
+      Array.from(card.querySelectorAll<HTMLElement>("p"))
+        .find((item) => item.textContent === (directorCreation.error || state.error))
+        ?.setAttribute("role", "alert");
+    }
     return card;
   }
 
@@ -23244,6 +23719,13 @@ void window.demoCreator.loadDirectorTimeline?.().then((snapshot) => {
 });
 window.demoCreator.onDirectorDecisionsChanged?.(() => {
   void refreshDirectorDecisions();
+});
+
+void directorCreation.restore().then(() => {
+  if (directorDestination === "chief-director" && isHomeDestination()) renderContent();
+}).catch((error: unknown) => {
+  directorSendError = rendererErrorText(error, "Saved creation attempts could not be restored.");
+  if (directorDestination === "chief-director" && isHomeDestination()) renderContent();
 });
 void refreshDirectorDecisions();
 mustGet<HTMLButtonElement>("#show-canvas").addEventListener("click", () =>

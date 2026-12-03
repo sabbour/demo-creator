@@ -174,6 +174,7 @@ export interface ToolCallDiagnostic {
   durationMs: number;
   success: boolean;
   errorCode?: string | undefined;
+  error?: string | undefined;
   resultChars: number;
 }
 
@@ -184,6 +185,9 @@ export function toolCallDiagnostic(
 ) {
   const toolName = sanitizeDiagnosticIdentifier(call.toolName);
   const errorCode = sanitizeDiagnosticIdentifier(call.errorCode);
+  const error = typeof call.error === "string"
+    ? sanitizePackChatActivityText(call.error, 300)
+    : undefined;
   const taskName = sanitizeDiagnosticIdentifier(metadata.taskName);
   const modelId = sanitizeDiagnosticIdentifier(metadata.modelId);
   const count = (value: number) => Number.isSafeInteger(value) && value >= 0 ? value : -1;
@@ -198,6 +202,7 @@ export function toolCallDiagnostic(
     durationMs: count(call.durationMs),
     success: call.success === true,
     ...(errorCode ? { errorCode } : {}),
+    ...(error ? { error } : {}),
     resultChars: count(call.resultChars),
   };
 }

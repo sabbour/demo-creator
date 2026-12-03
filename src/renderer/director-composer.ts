@@ -8,6 +8,67 @@ import type {
   DirectorTimelineEntry,
   DirectorTimelineSnapshot,
 } from "../shared/director.js";
+import type {
+  DirectorCreationKind,
+  DirectorCreationPrepareResult,
+  DirectorCreationProposal,
+  DirectorCreationState,
+} from "../shared/director-creation.js";
+import type {
+  PackChatPrepareRequestV1,
+  PackChatStateV1,
+} from "../shared/pack-chat.js";
+import type { PackWorkspaceBindingV1 } from "../shared/pack-creator.js";
+
+export interface DirectorCreationPrepareRequest {
+  message: string;
+  modelId: string;
+  mode?: "interactive" | "plan" | "autopilot";
+  kind?: DirectorCreationKind;
+  ownerSelected?: boolean;
+  route?: "new-project" | "new-pack" | "owner" | "clarification" | "information";
+  attemptId?: string;
+}
+
+export async function sendDirectorIconPackNextAction(
+  state: DirectorCreationState,
+  binding: PackWorkspaceBindingV1,
+  api: {
+    loadPackChat(binding: PackWorkspaceBindingV1): Promise<PackChatStateV1>;
+    preparePackChat(request: PackChatPrepareRequestV1): Promise<{ reviewId: string; binding: PackWorkspaceBindingV1 }>;
+    sendPackChat(request: {
+      binding: PackWorkspaceBindingV1;
+      reviewId: string;
+    }): Promise<PackChatStateV1>;
+  },
+  sent: Set<string>,
+): Promise<boolean> {
+  const result = state.result;
+  const nextAction = result?.nextAction;
+  const expectedWorkspaceId = `icon-workspace-${state.attemptId}`;
+  if (result?.kind !== "pack" || !nextAction ||
+      result.workspaceId !== expectedWorkspaceId ||
+      nextAction.target.workspaceId !== expectedWorkspaceId ||
+      binding.workspaceId !== expectedWorkspaceId) {
+    return false;
+  }
+  const key = `${state.lifetimeId}:${expectedWorkspaceId}`;
+  if (sent.has(key)) return false;
+  sent.add(key);
+  const chat = await api.loadPackChat(binding);
+  if (chat.messages.some((message) =>
+    message.role === "user" && message.text === nextAction.requestText)) {
+    return false;
+  }
+  const review = await api.preparePackChat({
+    binding,
+    message: nextAction.requestText,
+    modelId: state.modelId,
+    mode: state.mode,
+  });
+  await api.sendPackChat({ binding: review.binding, reviewId: review.reviewId });
+  return true;
+}
 
 export interface DirectorTargetOption {
   key: string;
@@ -188,10 +249,188 @@ export function recipientDraftKey(target: DirectorTargetRef | null): string {
       ? `project-child:${target.projectId}:${target.editionId}:${target.taskId}`
       : `project:${target.projectId}:${target.editionId}`;
   }
+
   return target.taskId
     ? `pack-child:${target.packId}:${target.taskId}`
     : `pack:${target.packId}:${target.lifecycle}:${target.version ?? "draft"}`;
 }
+
+export function directorCreationKind(
+    message: string,
+  ): DirectorCreationKind | null {
+    if (/\b(how|what|can you|help me)\b.*\b(create|make|new|set up)\b.*\b(project|pack)\b/iu.test(message)) {
+      return null;
+    }
+
+    if (/\b(create|make|new|set up|start|build)\b.*\bproject\b/iu.test(message)) return "project";
+    if (/\b(create|make|new|set up|start|build)\b.*\bpack\b/iu.test(message)) return "pack";
+    if (/\bproject\b.*\b(create|make|set up|start)\b/iu.test(message)) return "project";
+    if (/\bpack\b.*\b(create|make|set up|start)\b/iu.test(message)) return "pack";
+    return null;
+  }
+
+export function directorCreationIsInformation(message: string): boolean {
+  return /\b(how|what|where|when|why|can i)\b.*\b(create|make|set up|new)\b.*\b(project|pack)\b/iu.test(message) ||
+    /\b(explain|tell me about)\b.*\b(create|project|pack)\b/iu.test(message);
+}
+
+export function directorExplicitCreationKind(
+  message: string,
+): DirectorCreationKind | null {
+  if (directorCreationIsInformation(message)) return null;
+  const normalized = message.toLocaleLowerCase();
+  if (
+    /\b(create|make|set up|start|build)\s+(a|an|another)?\s*new\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized) ||
+    /\bnew\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized) ||
+    /\b(create|make|set up)\s+(a|an|another)\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized)
+  ) return "project";
+  if (
+    /\b(create|make|set up|start|build)\s+(a|an|another)?\s*new\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized) ||
+    /\bnew\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized) ||
+    /\b(create|make|set up)\s+(a|an|another)\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized)
+  ) return "pack";
+  return null;
+}
+
+export function directorUsesCreationRoute(
+    message: string,
+    selectedTargetExists: boolean,
+  ): boolean {
+    return !selectedTargetExists ||
+      directorExplicitCreationKind(message) !== null ||
+      directorCreationIsInformation(message);
+  }
+
+export interface DirectorCreationControllerApi {
+    load(): Promise<DirectorCreationState[]>;
+    prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult>;
+    send(request: { requestId: string; attemptId?: string }): Promise<DirectorCreationState | {
+      kind: "owner" | "clarification" | "information";
+      message?: string;
+    }>;
+    edit(request: {
+      attemptId: string;
+      proposalRevision: number;
+      proposal: DirectorCreationProposal;
+    }): Promise<DirectorCreationState>;
+    confirm(request: {
+      attemptId: string;
+      proposalRevision: number;
+      lifetimeId: string;
+    }): Promise<DirectorCreationState>;
+    stop(request: { attemptId: string }): Promise<DirectorCreationState>;
+  }
+
+export class DirectorCreationController {
+    state: DirectorCreationState | null = null;
+    prepared: DirectorCreationPrepareResult | null = null;
+    error = "";
+    pending = false;
+    private confirmation: Promise<DirectorCreationState> | null = null;
+
+    constructor(
+      private readonly api: DirectorCreationControllerApi,
+      private readonly openResult: (state: DirectorCreationState) => Promise<void>,
+    ) {}
+
+    async restore(): Promise<void> {
+      const attempts = await this.api.load();
+      this.state = [...attempts].reverse().find((attempt) =>
+        attempt.status !== "created") ?? null;
+    }
+
+    async prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult> {
+      this.error = "";
+      const result = await this.api.prepare(request);
+      this.prepared = result;
+      if (result.kind === "setup" && this.state?.attemptId !== result.attemptId) {
+        this.state = null;
+      }
+      return result;
+    }
+
+    adopt(state: DirectorCreationState): void {
+      this.state = state;
+      this.prepared = null;
+      this.error = state.error ?? "";
+    }
+
+    async send(): Promise<DirectorCreationState | { kind: string; message?: string }> {
+      const prepared = this.prepared;
+      if (!prepared || prepared.kind === "owner" ||
+          prepared.kind === "clarification" || prepared.kind === "information") {
+        throw new Error("Prepare the creation request before sending.");
+      }
+      this.error = "";
+      this.pending = true;
+      try {
+        const result = await this.api.send({
+          requestId: prepared.requestId,
+          ...(prepared.kind === "setup" ? { attemptId: prepared.attemptId } : {}),
+        });
+        this.prepared = null;
+        if ("attemptId" in result) this.state = result;
+        return result;
+      } catch (error) {
+        this.error = error instanceof Error ? error.message : "Setup failed.";
+        const attemptId = prepared.kind === "setup" ? prepared.attemptId : null;
+        if (attemptId) {
+          try {
+            this.state = (await this.api.load()).find((item) =>
+              item.attemptId === attemptId) ?? this.state;
+          } catch {}
+        }
+        throw error;
+      } finally {
+        this.pending = false;
+      }
+    }
+
+    async edit(proposal: DirectorCreationProposal): Promise<DirectorCreationState> {
+      if (!this.state) throw new Error("No creation attempt is available.");
+      this.state = await this.api.edit({
+        attemptId: this.state.attemptId,
+        proposalRevision: this.state.proposalRevision,
+        proposal,
+      });
+      this.error = "";
+      this.prepared = null;
+      return this.state;
+    }
+
+    async confirm(): Promise<DirectorCreationState> {
+      if (this.confirmation) return this.confirmation;
+      const state = this.state;
+      if (!state) throw new Error("No creation attempt is available.");
+      this.error = "";
+      this.pending = true;
+      this.confirmation = this.api.confirm({
+        attemptId: state.attemptId,
+        proposalRevision: state.proposalRevision,
+        lifetimeId: state.lifetimeId,
+      }).then(async (result) => {
+        this.state = result;
+        if (result.status === "created" && result.result) await this.openResult(result);
+        return result;
+      }).catch((error) => {
+        this.error = error instanceof Error ? error.message : "Creation failed.";
+        throw error;
+      }).finally(() => {
+        this.pending = false;
+        this.confirmation = null;
+      });
+      return this.confirmation;
+    }
+
+    async stop(): Promise<DirectorCreationState> {
+      const attemptId = this.state?.attemptId ??
+        (this.prepared?.kind === "setup" ? this.prepared.attemptId : null);
+      if (!attemptId) throw new Error("No creation attempt is available.");
+      this.state = await this.api.stop({ attemptId });
+      this.prepared = null;
+      return this.state;
+    }
+  }
 
 export function buildDirectorTargetOptions(
   projection: DirectorProjection | null,

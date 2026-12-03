@@ -18,6 +18,7 @@ export interface DirectorPackInventory {
   ownerId: string;
   label: string;
   lifecycle: "draft" | "intake" | "accepted";
+  packKind?: "icons" | "components";
   revision: number;
   state: Exclude<DirectorWorkState, "offline">;
   updatedAt: string;

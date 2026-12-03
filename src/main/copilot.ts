@@ -79,6 +79,7 @@ import {
   CopilotDiagnostics,
   DiagnosticLoggingError,
   diagnosticLoggingNotices,
+  sanitizeCopilotUpstreamMessage,
   type ToolCallDiagnostic
 } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
@@ -153,6 +154,7 @@ export interface DraftSession {
   getActiveAccount?(): Promise<unknown>;
   getSelectedAgent?(): Promise<string | null>;
   sendAndWait(prompt: string, schema: z.ZodType, timeout?: number, responseGrammarBudget?: number): Promise<unknown>;
+  sendAndWaitUnstructured?(prompt: string, timeout?: number): Promise<unknown>;
   sendWithAttachments?(
     prompt: string, schema: z.ZodType, attachments: ResourceBlob[], timeout?: number, responseGrammarBudget?: number,
   ): Promise<unknown>;
@@ -513,6 +515,7 @@ export class CopilotService {
                     durationMs: start ? Date.now() - start.at : -1,
                     success: Boolean(event.data.success),
                     errorCode: event.data.error?.code,
+                    error: sanitizeCopilotUpstreamMessage(event.data.error?.message),
                     resultChars: event.data.result?.content?.length ?? event.data.error?.message?.length ?? 0,
                   });
                 }),
@@ -612,6 +615,8 @@ export class CopilotService {
             },
             sendAndWait: (prompt, schema, timeout, budget) =>
               session.sendAndWait(prompt, strictResponseSchema(schema, budget), timeout),
+            sendAndWaitUnstructured: (prompt, timeout) =>
+              session.sendAndWait(prompt, timeout),
             sendWithAttachments: (prompt, schema, attachments, timeout, budget) =>
               session.sendAndWait({ prompt, attachments }, strictResponseSchema(schema, budget), timeout),
             abort: () => session.abort(), disconnect: () => session.disconnect()
@@ -1671,12 +1676,13 @@ export class CopilotService {
   async generateDirectorRoute(
     message: string,
     modelId: string,
+    ownerSelected = false,
   ): Promise<import("../shared/director-creation.js").DirectorCreationRoute> {
     const { directorCreationRouteResponseSchema } = await import("../shared/director-creation.js");
     const result = await this.generateWithSchema<
       import("../shared/director-creation.js").DirectorCreationRouteResponse
     >(
-      JSON.stringify({ message }),
+      JSON.stringify({ message, ownerSelected }),
       modelId,
       "Classify the current Director message. Use owner for an unambiguous request to work in the selected existing owner. Use new-project or new-pack only for an explicit request to create that workspace. Use information for a question that does not request creation. Use clarification when the intent is uncertain. Do not use owner files or history.",
       directorCreationRouteResponseSchema,
@@ -2060,6 +2066,30 @@ export class CopilotService {
     );
   }
 
+  async generateDirectorPackSetupResponse(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+    context: string,
+  ): Promise<unknown> {
+    return this.generateWithSchema(
+      context,
+      modelId,
+      "",
+      packIntakeResponseSchemaV1,
+      (value) => this.parseMeaningfulPackResponse(
+        packIntakeResponseSchemaV1.parse(value)),
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      false,
+      signal,
+      false,
+    );
+  }
+
   async generatePackLibraryChatResponse(
     prompt: string,
     modelId: string,
@@ -2271,41 +2301,84 @@ export class CopilotService {
     tools: Tool[];
     skillDirectories: string[];
     enableSkills: boolean;
-  }): Promise<void> {
+  }): Promise<{ coordinateSucceeded: boolean }> {
+    await this.waitForRequestIdle();
     if (!this.readinessSnapshot.ready) {
       throw new Error("Copilot is not ready.");
     }
     const client = await this.ensureClient(this.readinessGeneration);
     const paths = runtimePaths(this.userDataDirectory, `director-${randomUUID()}`);
     await prepareRuntimePaths(paths);
-    const session = await client.createSession(
-      sessionOptions(
-        options.modelId,
-        paths.clientWorkingDirectory,
-        paths.ghConfigDirectory,
-        [options.systemInstructions, options.agentProfilePrompt].join("\n\n"),
-        undefined,
-        undefined,
-        options.tools,
-        {
-          agentName: "chief-director",
-          profile: {
-            name: "chief-director",
-            displayName: "Chief Director",
-            description: "Chief Director",
-            prompt: options.agentProfilePrompt,
-          },
-          enableSkills: options.enableSkills,
-          skillDirectories: options.skillDirectories,
-        },
-      ),
-    );
+    let session: DraftSession | undefined;
     try {
-      await session.sendAndWait(options.prompt, z.unknown(), 60_000);
+      session = await client.createSession(
+        sessionOptions(
+          options.modelId,
+          paths.clientWorkingDirectory,
+          paths.ghConfigDirectory,
+          [options.systemInstructions, options.agentProfilePrompt].join("\n\n"),
+          undefined,
+          undefined,
+          options.tools,
+          {
+            agentName: "chief-director",
+            profile: {
+              name: "chief-director",
+              displayName: "Chief Director",
+              description: "Chief Director",
+              prompt: options.agentProfilePrompt,
+            },
+            enableSkills: options.enableSkills,
+            skillDirectories: options.skillDirectories,
+          },
+        ),
+      );
+      const requestId = randomUUID();
+      let coordinateSucceeded = false;
+      const diagnosticWrites: Promise<void>[] = [];
+      const unsubscribeToolCalls = session.onToolCall?.((call) => {
+        if (call.toolName === "director_coordinate_request" && call.success) {
+          coordinateSucceeded = true;
+        }
+        diagnosticWrites.push(this.diagnostics.recordToolCall(requestId, call, {
+          taskName: "director-coordinate",
+          modelId: options.modelId,
+        }));
+      });
+      if (session.sendAndWaitUnstructured) {
+        await session.sendAndWaitUnstructured(options.prompt, 60_000);
+      } else {
+        await session.sendAndWait(options.prompt, z.unknown(), 60_000);
+      }
+      unsubscribeToolCalls?.();
+      await Promise.allSettled(diagnosticWrites);
+      return { coordinateSucceeded };
     } finally {
-      await session.disconnect().catch(() => {});
+      await session?.disconnect().catch(() => {});
       await rm(paths.root, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  async waitForRequestIdle(signal?: AbortSignal): Promise<void> {
+    if (!this.requestInFlight) return;
+    await new Promise<void>((resolve, reject) => {
+      const finish = () => {
+        this.usageIdleWaiters.delete(finish);
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        this.usageIdleWaiters.delete(finish);
+        reject(new Error("The Copilot request was stopped."));
+      };
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      this.usageIdleWaiters.add(finish);
+      signal?.addEventListener("abort", abort, { once: true });
+      if (!this.requestInFlight) finish();
+    });
   }
 
   private async generateStory(

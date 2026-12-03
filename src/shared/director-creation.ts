@@ -58,9 +58,17 @@ export const directorCreationNeedsDetailsSchema = z.strictObject({
 export type DirectorCreationNeedsDetails =
   z.infer<typeof directorCreationNeedsDetailsSchema>;
 
-export type DirectorCreationSetupData =
-  | { complete: true; proposal: DirectorCreationProposal }
-  | { complete: false; details: DirectorCreationNeedsDetails };
+export const directorCreationSetupDataSchema = z.discriminatedUnion("complete", [
+  z.strictObject({
+    complete: z.literal(true),
+    proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]),
+  }),
+  z.strictObject({
+    complete: z.literal(false),
+    details: directorCreationNeedsDetailsSchema,
+  }),
+]);
+export type DirectorCreationSetupData = z.infer<typeof directorCreationSetupDataSchema>;
 
 export interface DirectorCreationDisclosure {
   summary: string;
@@ -166,6 +174,28 @@ export interface DirectorCreationState {
   error?: string;
 }
 
+const directorCreationResultSchema = z.strictObject({
+  kind: directorCreationKindSchema,
+  ownerId: z.string().min(1).max(255),
+  workspaceId: z.string().min(1).max(255).optional(),
+  packId: z.string().min(1).max(255).optional(),
+  projectFilePath: z.string().min(1).max(32_767).optional(),
+  warnings: z.array(z.string().max(16_384)).max(100),
+  nextAction: z.strictObject({
+    target: z.strictObject({
+      kind: directorCreationKindSchema,
+      projectId: z.string().uuid().optional(),
+      editionId: z.string().min(1).max(255).optional(),
+      packId: z.string().min(1).max(255).optional(),
+      lifecycle: z.literal("draft"),
+      workspaceId: z.string().min(1).max(255).optional(),
+      draftRevision: z.number().int().nonnegative().optional(),
+    }),
+    requestText: z.string().min(1).max(16_384),
+    structuredValues: z.record(z.string(), z.unknown()),
+  }).optional(),
+});
+
 export interface DirectorCreationNextAction {
   target: NonNullable<DirectorCreationState["result"]>["nextAction"] extends
     { target: infer T } | undefined ? T : never;
@@ -185,7 +215,7 @@ export const directorCreationPrepareRequestSchema = z.strictObject({
 
 export const directorCreationSendRequestSchema = z.strictObject({
   requestId: z.string().uuid(),
-  attemptId: z.string().uuid(),
+  attemptId: z.string().uuid().optional(),
 });
 
 export const directorCreationConfirmRequestSchema = z.strictObject({
@@ -225,7 +255,7 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
     projectId: z.string().uuid().optional(),
     expectedWorkspaceId: z.string().min(1).max(255).optional(),
     targetDirectory: z.string().min(1).max(32_767).optional(),
-    result: z.unknown().optional(),
+    result: directorCreationResultSchema.optional(),
     error: z.string().max(16_384).optional(),
   })) as z.ZodType<DirectorCreationState>;
 

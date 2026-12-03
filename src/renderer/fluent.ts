@@ -251,6 +251,7 @@ function FluentOverlayMenu(
 interface MountedRoot {
   container: HTMLElement;
   root: Root;
+  unmount(): void;
   render(): void;
 }
 
@@ -271,11 +272,25 @@ function mountFluentRoot(
   container: HTMLElement,
   renderNode: () => ReactNode
 ): MountedRoot {
-  const root = createRoot(container);
-  const mounted: MountedRoot = {
+  let active = false;
+  let root: Root;
+  const mounted = {
     container,
-    root,
-    render: () => {
+    get root(): Root {
+      return root;
+    },
+    unmount(): void {
+      if (!active) return;
+      active = false;
+      mountedRoots.delete(mounted);
+      root.unmount();
+    },
+    render(): void {
+      if (!active) {
+        root = createRoot(container);
+        active = true;
+        mountedRoots.add(mounted);
+      }
       flushSync(() => {
         root.render(
           React.createElement(
@@ -286,8 +301,7 @@ function mountFluentRoot(
         );
       });
     }
-  };
-  mountedRoots.add(mounted);
+  } satisfies MountedRoot;
   mounted.render();
   const provider = container.querySelector<HTMLElement>(".fui-FluentProvider");
   if (!provider) {
@@ -335,8 +349,7 @@ export function installFluentProvider(root: HTMLElement): void {
   rootsObserver ??= new MutationObserver(() => {
     for (const mounted of mountedRoots) {
       if (!mounted.container.isConnected) {
-        mountedRoots.delete(mounted);
-        mounted.root.unmount();
+        mounted.unmount();
       }
 
     }
@@ -1416,8 +1429,7 @@ export function fluentDialogFromElement(
             return;
           }
           disposed = true;
-          mountedRoots.delete(mounted);
-          mounted.root.unmount();
+          mounted.unmount();
           host.remove();
         }
       }

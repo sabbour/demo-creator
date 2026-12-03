@@ -6,9 +6,75 @@ import test from "node:test";
 import {
   DirectorSendService,
   directorOwnerStreamEvent,
+  directorPackTaskName,
   directorTimelineMaterialKey,
   type DirectorSendOwnerBinding,
 } from "../src/main/director-send.js";
+import {
+  CopilotService,
+  type DraftClient,
+  type DraftSession,
+} from "../src/main/copilot.js";
+
+test("Director resolves icon inventory to the icon Pack agent", () => {
+  assert.equal(directorPackTaskName("icons"), "pack-icons-chat");
+  assert.equal(directorPackTaskName("components"), "pack-components-chat");
+});
+
+test("Director tool calls can use Copilot while a Director turn is active", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-tool-guard-"));
+  let service!: CopilotService;
+  const client: DraftClient = {
+    start: async () => {},
+    stop: async () => [],
+    getAuthStatus: async () => ({
+      isAuthenticated: true,
+      authType: "user",
+      host: "https://github.com",
+      login: "alice",
+    }),
+    listModels: async () => [{
+      id: "model-live",
+      name: "Live model",
+      capabilities: {
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
+        limits: { max_context_window_tokens: 10000 },
+      },
+    } as any],
+    createSession: async (config): Promise<DraftSession> => ({
+      sendAndWait: async () => ({}),
+      sendAndWaitUnstructured: async () => {
+        const coordinate = config.tools?.find((tool) => tool.name === "director_coordinate_request");
+        assert.ok(coordinate?.handler);
+        service.assertReviewedPageTransportAvailable();
+        await coordinate.handler!({}, {} as never);
+      },
+      disconnect: async () => {},
+    }),
+  };
+  service = new CopilotService(dir, () => client);
+  try {
+    await service.check();
+    const result = await service.runDirectorTurn({
+      modelId: "model-live",
+      systemInstructions: "Coordinate.",
+      agentProfilePrompt: "Coordinate.",
+      prompt: "Start the request.",
+      tools: [{
+        name: "director_coordinate_request",
+        description: "Coordinate the request.",
+        parameters: undefined,
+        handler: async () => ({ recorded: true }),
+      } as any],
+      skillDirectories: [],
+      enableSkills: false,
+    });
+    assert.equal(result.coordinateSucceeded, false);
+  } finally {
+    await service.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 import {
   buildDirectorTargetOptions,
   DirectorDraftStore,
@@ -172,6 +238,97 @@ test("Director final reply replaces streamed deltas and keeps one update", async
           reasonCode: "eligible",
         }, {} as never);
       },
+    });
+
+    test("Director retries one turn that records no coordinate action", async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "director-coordinate-retry-"));
+      try {
+        let turns = 0;
+        let dispatched = 0;
+        const service = new DirectorSendService({
+          userDataDirectory: dir,
+          resolveOwner: async () => makeProjectOwner(),
+          prepareOwnerRequest: async (_owner, request) => ({
+            instructions: "instructions",
+            payloadPreview: request.message,
+            summary: "Checkout demo",
+            preparedHandle: { requestId: request.requestId },
+          }),
+          dispatchOwnerRequest: async () => {
+            dispatched += 1;
+            return { accepted: true };
+          },
+          runCoordinationTurn: async (turn) => {
+            turns += 1;
+            if (turns === 1) {
+              assert.equal(turn.prompt.includes("must call director_coordinate_request"), false);
+              return;
+            }
+            assert.equal(turn.prompt.includes("must call director_coordinate_request"), true);
+            const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+            const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+            const state = await stateTool.handler!(undefined as never, {} as never) as {
+              snapshotRevision: number;
+            };
+            await coordinate.handler!({
+              snapshotRevision: state.snapshotRevision,
+              action: "queue",
+              reasonCode: "dependency",
+              blockerIds: null,
+            }, {} as never);
+            return { coordinateSucceeded: true };
+          },
+        });
+        const prepared = await service.prepareSend({
+          target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+          message: "Retry coordination",
+          modelId: "gpt-6.2-sol",
+        });
+        const result = await service.send({
+          prepareId: prepared.prepareId,
+          expectedRequestId: prepared.requestId,
+        });
+        assert.equal(turns, 2);
+        assert.equal(dispatched, 0);
+        assert.equal(result.status, "queued");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("Director records why two coordinate turns remain unresolved", async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "director-coordinate-diagnostic-"));
+      try {
+        const diagnostics: Array<{ cause: string; attempts: number }> = [];
+        const service = new DirectorSendService({
+          userDataDirectory: dir,
+          resolveOwner: async () => makeProjectOwner(),
+          prepareOwnerRequest: async (_owner, request) => ({
+            instructions: "instructions",
+            payloadPreview: request.message,
+            summary: "Checkout demo",
+            preparedHandle: { requestId: request.requestId },
+          }),
+          dispatchOwnerRequest: async () => ({ accepted: true }),
+          runCoordinationTurn: async () => ({ coordinateSucceeded: false }),
+          recordCoordinationDiagnostic: async (details) => {
+            diagnostics.push(details);
+          },
+        });
+        const prepared = await service.prepareSend({
+          target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+          message: "Record coordination failure",
+          modelId: "gpt-6.2-sol",
+        });
+        const result = await service.send({
+          prepareId: prepared.prepareId,
+          expectedRequestId: prepared.requestId,
+        });
+        assert.equal(result.status, "queued");
+        assert.deepEqual(diagnostics, [{ cause: "no-coordinate-action", attempts: 2 }]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
     const prepared = await service.prepareSend({
       target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },

@@ -358,6 +358,9 @@ export class PackStore {
         schemaVersion: 1,
         snapshot: nextSnapshot,
         ...(currentEnvelope.evidence?.length ? { evidence: currentEnvelope.evidence } : {}),
+        ...(currentEnvelope.directorCreation ? {
+          directorCreation: currentEnvelope.directorCreation,
+        } : {}),
       }),
       "utf8",
     );

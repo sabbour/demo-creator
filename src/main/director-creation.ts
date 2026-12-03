@@ -27,6 +27,7 @@ import {
 import type { CreateProjectResult } from "../shared/ipc.js";
 import type { DemoProject } from "../shared/model.js";
 import { directorSetupData, validateDirectorProposal } from "./director-creation-setup.js";
+import { sanitizeCopilotUpstreamMessage } from "./copilot-diagnostics.js";
 
 interface PendingCreation {
   state: DirectorCreationState;
@@ -49,10 +50,15 @@ export interface DirectorCreationServiceOptions {
     isCurrent: () => boolean,
   ): Promise<unknown>;
   parseSetup(value: unknown, kind: DirectorCreationKind): DirectorCreationSetupData;
+  recordSetupDiagnostic?(details: {
+    cause: "request-in-flight" | "model-not-ready" | "request-stopped" | "setup-failed";
+    error: string;
+  }): Promise<void>;
   resolveRoute?(request: {
     requestId: string;
     message: string;
     modelId: string;
+    ownerSelected: boolean;
   }): Promise<DirectorCreationRoute>;
   stopSetup?(requestId: string): Promise<void>;
   createProject(
@@ -96,6 +102,7 @@ export class DirectorCreationService {
     requestId: string;
     message: string;
     modelId: string;
+    ownerSelected: boolean;
     completion?: Promise<DirectorCreationRouteResult>;
   }>();
   private guard = Promise.resolve();
@@ -115,7 +122,16 @@ export class DirectorCreationService {
       for (const file of files) {
         const recordPath = path.join(this.directory(), file);
         try {
-          const state = this.validateState(JSON.parse(await readFile(recordPath, "utf8")));
+          let state = this.validateState(JSON.parse(await readFile(recordPath, "utf8")));
+          if (state.status === "setup-running") {
+            state = {
+              ...state,
+              status: "needs-details",
+              stopped: false,
+              message: "The setup request was interrupted. Review the current details and Send again.",
+            };
+            await this.persist(state);
+          }
           this.states.set(state.attemptId, { state });
         } catch (error) {
           throw new Error(`The saved Director creation attempt "${path.basename(file, ".json")}" is unreadable: ${
@@ -129,24 +145,23 @@ export class DirectorCreationService {
 
   async prepare(requestValue: unknown): Promise<DirectorCreationPrepareResult> {
     const request = directorCreationPrepareRequestSchema.parse(requestValue);
-    if (request.route === "owner") return { kind: "clarification", message: "Select the exact owner you want to use." };
+    if (request.route === "owner") return { kind: "owner" };
     if (request.route === "information") {
       return this.informationResult();
     }
     const route = request.route
       ? request.route === "new-project" ? "project" : "pack"
-      : request.kind ?? (!request.ownerSelected
-        ? undefined
-        : "owner");
-    if (request.ownerSelected && request.route === undefined && !request.kind) {
-      return { kind: "owner" } as DirectorCreationPrepareResult;
-    }
+      : request.kind;
     if (!route) {
+      if (!this.options.isModelAvailable(request.modelId)) {
+        throw new Error("Check Copilot and choose an available model before routing this message.");
+      }
       const routeRequestId = randomUUID();
       this.routeRequests.set(routeRequestId, {
         requestId: routeRequestId,
         message: request.message,
         modelId: request.modelId,
+        ownerSelected: request.ownerSelected === true,
       });
       return {
         kind: "route",
@@ -154,24 +169,29 @@ export class DirectorCreationService {
         disclosure: {
           summary: "Choose what to do with this message",
           message: request.message,
-          currentValues: {},
+          currentValues: request.ownerSelected ? { selectedOwner: true } : {},
           modelId: request.modelId,
           mode: request.mode ?? "interactive",
         },
       };
     }
-    if (route === "owner") return { kind: "owner" } as DirectorCreationPrepareResult;
     if (!this.options.isModelAvailable(request.modelId)) {
       throw new Error("Check Copilot and choose an available model before setup.");
     }
-    const current = request.attemptId ? this.states.get(request.attemptId)?.state : undefined;
+    const observed = request.attemptId ? this.states.get(request.attemptId)?.state : undefined;
+    if (observed && !["stopped", "needs-details", "review"].includes(observed.status)) {
+      throw new Error("Resolve the saved creation attempt before preparing another request.");
+    }
+    const attemptId = observed?.attemptId ?? randomUUID();
+    const requestId = randomUUID();
+    const mode = request.mode ?? "interactive";
+    let state!: DirectorCreationState;
+    await this.inGuard(async () => {
+    const current = request.attemptId ? this.require(request.attemptId).state : undefined;
     if (current && !["stopped", "needs-details", "review"].includes(current.status)) {
       throw new Error("Resolve the saved creation attempt before preparing another request.");
     }
-    const attemptId = current?.attemptId ?? randomUUID();
-    const requestId = randomUUID();
-    const mode = request.mode ?? "interactive";
-    const state: DirectorCreationState = {
+    state = {
       schemaVersion: 1,
       lifetimeId: current?.lifetimeId ?? randomUUID(),
       attemptId,
@@ -192,7 +212,6 @@ export class DirectorCreationService {
       ...(current?.expectedWorkspaceId ? { expectedWorkspaceId: current.expectedWorkspaceId } : {}),
       ...(current?.targetDirectory ? { targetDirectory: current.targetDirectory } : {}),
     };
-    await this.inGuard(async () => {
       this.states.set(attemptId, { state });
       await this.persist(state);
     });
@@ -222,52 +241,103 @@ export class DirectorCreationService {
       routePending.completion = completion;
       return completion;
     }
-    const pending = this.require(request.attemptId);
+    if (!request.attemptId) throw new Error("Choose a Director route before sending setup.");
+    const attemptId = request.attemptId;
+    const pending = this.require(attemptId);
+    if (pending.completion &&
+        pending.state.requestId === request.requestId) return pending.completion;
     if (pending.state.requestId !== request.requestId || pending.state.stopped) {
       throw new Error("The setup request changed. Review a fresh disclosure before sending.");
     }
     let completion: Promise<DirectorCreationState>;
     const reserved = this.inGuard(async () => {
-      const live = this.require(request.attemptId).state;
+      const live = this.require(attemptId).state;
       if (live.requestId !== request.requestId || live.stopped ||
           live.status !== "needs-details" && live.status !== "review") {
         throw new Error("The setup request changed. Review a fresh disclosure before sending.");
       }
+      const previousStatus = live.status;
       const running = { ...live, status: "setup-running" as const };
-      this.states.set(request.attemptId, { state: running });
+      delete running.error;
+      this.states.set(attemptId, { state: running });
       await this.persist(running);
-      return running;
+      return { running, previousStatus };
     });
-    completion = reserved.then(async (state) => {
-    this.activeSetups.add(state.requestId);
-    let raw: unknown;
-    try {
-      raw = await this.options.runSetup({
-        requestId: state.requestId,
-        attemptId: state.attemptId,
-        message: state.draft,
-        modelId: state.modelId,
-        mode: state.mode,
-        kind: state.kind,
-        currentValues: directorCreationCurrentValues(state.proposal, state.details),
-      }, () => this.isCurrent(state));
-    } finally {
-      this.activeSetups.delete(state.requestId);
-    }
-    const parsed = this.options.parseSetup(raw, state.kind);
-    let result: DirectorCreationState | undefined;
-    await this.inGuard(async () => {
-      const live = this.require(state.attemptId).state;
-      if (!this.isCurrentSetup(state, live)) {
-        result = structuredClone(live);
-        return;
+    completion = reserved.then(async ({ running: state, previousStatus }) => {
+      this.activeSetups.add(state.requestId);
+      try {
+        let raw: unknown;
+        try {
+          raw = await this.options.runSetup({
+            requestId: state.requestId,
+            attemptId: state.attemptId,
+            message: state.draft,
+            modelId: state.modelId,
+            mode: state.mode,
+            kind: state.kind,
+            currentValues: directorCreationCurrentValues(state.proposal, state.details),
+          }, () => this.isCurrent(state));
+        } finally {
+          this.activeSetups.delete(state.requestId);
+        }
+        const parsed = this.options.parseSetup(raw, state.kind);
+        let result: DirectorCreationState | undefined;
+        await this.inGuard(async () => {
+          const live = this.require(state.attemptId).state;
+          if (!this.isCurrentSetup(state, live)) {
+            result = structuredClone(live);
+            return;
+          }
+          const next = this.nextState(live, parsed);
+          this.states.set(state.attemptId, { state: next });
+          await this.persist(next);
+          result = structuredClone(next);
+        });
+        return result!;
+      } catch (error) {
+        const sanitizedError = sanitizeCopilotUpstreamMessage(error) ?? "Setup failed.";
+        const cause = /current Copilot request|another request|request in progress/iu.test(sanitizedError)
+          ? "request-in-flight"
+          : /Copilot is not ready|available model|check Copilot|model is not ready/iu.test(sanitizedError)
+            ? "model-not-ready"
+            : /request (?:was|is) stopped|aborted|cancelled/iu.test(sanitizedError)
+              ? "request-stopped"
+              : "setup-failed";
+        const diagnosticError = cause === "request-in-flight"
+          ? "The current Copilot request was still in progress."
+          : cause === "model-not-ready"
+            ? "Copilot was not ready."
+            : cause === "request-stopped"
+              ? "The Copilot request was stopped."
+              : "Setup failed.";
+        await this.options.recordSetupDiagnostic?.({
+          cause,
+          error: diagnosticError,
+        }).catch(() => {});
+        const errorMessage = cause === "request-in-flight"
+          ? "Another Copilot request is in progress. Wait for it to finish, then send again."
+          : cause === "model-not-ready"
+            ? "Copilot is not ready. Wait for it to connect, then send again."
+            : cause === "request-stopped"
+              ? "Setup stopped. Review the current details, then send again."
+              : "Setup failed. Review the current details and send again.";
+        let restored = false;
+        await this.inGuard(async () => {
+          const live = this.require(state.attemptId).state;
+          if (!this.isCurrentSetup(state, live)) return;
+          const next: DirectorCreationState = {
+            ...live,
+            status: previousStatus,
+            stopped: false,
+            error: errorMessage,
+          };
+          this.states.set(state.attemptId, { state: next });
+          await this.persist(next);
+          restored = true;
+        });
+        if (!restored) throw error;
+        throw new Error(errorMessage);
       }
-      const next = this.nextState(live, parsed);
-      this.states.set(state.attemptId, { state: next });
-      await this.persist(next);
-      result = structuredClone(next);
-    });
-    return result!;
     });
     pending.completion = completion;
     return completion.finally(() => {
@@ -309,37 +379,51 @@ export class DirectorCreationService {
 
   async confirm(event: IpcMainInvokeEvent, requestValue: unknown): Promise<DirectorCreationState> {
     const request = directorCreationConfirmRequestSchema.parse(requestValue);
-    let pending!: PendingCreation;
-    let confirmed!: DirectorCreationState;
-    await this.inGuard(async () => {
-    pending = this.require(request.attemptId);
-    const current = pending.state;
-    if (current.status === "created" && current.result) return structuredClone(current);
-    if (current.status === "recovery" && current.result) return structuredClone(current);
-    if (current.mode === "plan") throw new Error("Plan mode is read-only. Switch to Interactive mode to create.");
-    const existing = this.creationQueue.get(current.attemptId);
-    if (existing &&
-        current.proposalRevision === request.proposalRevision &&
-        current.lifetimeId === request.lifetimeId) return existing;
-    if (!current.proposal || current.proposalRevision !== request.proposalRevision ||
-        current.lifetimeId !== request.lifetimeId ||
-        (current.confirmationRevision !== null && current.status !== "recovery") ||
-        current.stopped) {
-      throw new Error("The proposal changed or stopped. Review the current proposal before confirming.");
-    }
-    confirmed = {
-      ...current,
-      confirmationRevision: current.proposalRevision,
-      status: "creating",
-      stopped: false,
-    };
-    pending.state = confirmed;
-    await this.persist(confirmed);
+    const existing = this.creationQueue.get(request.attemptId);
+    if (existing) return existing;
+    const completion = Promise.resolve().then(async () => {
+      let confirmed!: DirectorCreationState;
+      await this.inGuard(async () => {
+        const pending = this.require(request.attemptId);
+        const current = pending.state;
+        if (current.status === "created" && current.result) {
+          confirmed = current;
+          return;
+        }
+        if (current.status === "recovery" && current.result) {
+          confirmed = current;
+          return;
+        }
+        if (current.proposal) validateDirectorProposal(current.proposal);
+        if (current.mode === "plan") {
+          throw new Error("Plan mode is read-only. Switch to Interactive mode to create.");
+        }
+        if (!current.proposal || current.proposalRevision !== request.proposalRevision ||
+            current.lifetimeId !== request.lifetimeId ||
+            current.stopped ||
+            (current.confirmationRevision !== null &&
+              current.status !== "recovery" &&
+              current.status !== "creating")) {
+          throw new Error("The proposal changed or stopped. Review the current proposal before confirming.");
+        }
+        confirmed = {
+          ...current,
+          confirmationRevision: current.proposalRevision,
+          status: "creating",
+          stopped: false,
+        };
+        pending.state = confirmed;
+        await this.persist(confirmed);
+      });
+      return confirmed.status === "created"
+        ? structuredClone(confirmed)
+        : this.commit(event, confirmed);
+    }).finally(() => {
+      if (this.creationQueue.get(request.attemptId) === completion) {
+        this.creationQueue.delete(request.attemptId);
+      }
     });
-    const completion = Promise.resolve().then(() => this.commit(event, confirmed)).finally(() => {
-      this.creationQueue.delete(confirmed.attemptId);
-    });
-    this.creationQueue.set(confirmed.attemptId, completion);
+    this.creationQueue.set(request.attemptId, completion);
     return completion;
   }
 
@@ -419,9 +503,22 @@ export class DirectorCreationService {
           },
         });
         if (!result) {
-          const cancelled = { ...this.require(state.attemptId).state, status: "review" as const, confirmationRevision: null, stopped: false };
-          this.states.set(state.attemptId, { state: cancelled });
-          await this.persist(cancelled);
+          let cancelled!: DirectorCreationState;
+          await this.inGuard(async () => {
+            const live = this.require(state.attemptId).state;
+            if (live.stopped) {
+              cancelled = structuredClone(live);
+              return;
+            }
+            cancelled = {
+              ...live,
+              status: "review",
+              confirmationRevision: null,
+              stopped: false,
+            };
+            this.states.set(state.attemptId, { state: cancelled });
+            await this.persist(cancelled);
+          });
           return structuredClone(cancelled);
         }
         return this.finish(state, {
@@ -465,14 +562,14 @@ export class DirectorCreationService {
       });
       return this.finish(state, {
         kind: "pack",
-        ownerId: result.packId,
+        ownerId: result.ownerId,
         packId: result.packId,
         workspaceId: result.workspaceId,
         warnings: result.warnings,
         nextAction: {
           target: {
             kind: "pack",
-            packId: result.packId,
+            packId: result.ownerId,
             lifecycle: "draft",
             workspaceId: result.workspaceId,
             draftRevision: result.revision,
@@ -482,12 +579,16 @@ export class DirectorCreationService {
         },
       });
     } catch (error) {
-      const next: DirectorCreationState = {
-        ...this.require(state.attemptId).state,
-        status: "recovery",
-        error: error instanceof Error ? error.message : "Creation needs recovery.",
-      };
+      const live = this.require(state.attemptId).state;
+      if (live.stopped) throw error;
       await this.inGuard(async () => {
+        const current = this.require(state.attemptId).state;
+        if (current.stopped) return;
+        const next: DirectorCreationState = {
+          ...current,
+          status: "recovery",
+          error: error instanceof Error ? error.message : "Creation needs recovery.",
+        };
         this.states.set(state.attemptId, { state: next });
         await this.persist(next);
       });
@@ -556,7 +657,12 @@ export class DirectorCreationService {
   }
 
   private async sendRoute(
-    pending: { requestId: string; message: string; modelId: string },
+    pending: {
+      requestId: string;
+      message: string;
+      modelId: string;
+      ownerSelected: boolean;
+    },
   ): Promise<DirectorCreationRouteResult> {
     if (!this.options.resolveRoute) {
       return { kind: "clarification", message: "Choose New Project, New Pack, or the existing owner you want to use." };
@@ -600,7 +706,17 @@ export class DirectorCreationService {
   }
 
   private validateState(value: unknown): DirectorCreationState {
-    return directorCreationStateSchema.parse(value);
+    const state = directorCreationStateSchema.parse(value);
+    if (state.proposal?.kind !== undefined && state.proposal.kind !== state.kind) {
+      throw new Error("The saved proposal kind does not match the creation attempt.");
+    }
+    if (state.details && state.details.kind !== state.kind) {
+      throw new Error("The saved setup details do not match the creation attempt.");
+    }
+    if (state.status === "created" && !state.result) {
+      throw new Error("The saved creation result is missing.");
+    }
+    return state;
   }
 
   private async persist(state: DirectorCreationState): Promise<void> {

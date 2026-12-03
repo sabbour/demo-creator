@@ -58,6 +58,12 @@ export interface DirectorSendOwnerBinding {
   activeCapacityUsed: number;
 }
 
+export function directorPackTaskName(
+  kind: "icons" | "components" | undefined,
+): "pack-icons-chat" | "pack-components-chat" {
+  return kind === "icons" ? "pack-icons-chat" : "pack-components-chat";
+}
+
 export interface DirectorSendOwnerPreparation {
   instructions: string;
   payloadPreview: string;
@@ -136,6 +142,10 @@ export interface DirectorCoordinationTurnRequest {
   enableSkills: boolean;
 }
 
+export interface DirectorCoordinationTurnResult {
+  coordinateSucceeded: boolean;
+}
+
 export interface DirectorSendServiceOptions {
   userDataDirectory: string;
   packagedResourcesPath?: string;
@@ -161,7 +171,13 @@ export interface DirectorSendServiceOptions {
   stopOwnerRequest?(requestId: string): Promise<boolean>;
   authorizeStart?(owner: DirectorSendOwnerBinding): Promise<void>;
   externalClaims?(): readonly DirectorBoardResourceClaim[];
-  runCoordinationTurn(turn: DirectorCoordinationTurnRequest): Promise<void>;
+  runCoordinationTurn(
+    turn: DirectorCoordinationTurnRequest,
+  ): Promise<void | DirectorCoordinationTurnResult>;
+  recordCoordinationDiagnostic?(details: {
+    cause: string;
+    attempts: number;
+  }): Promise<void>;
   onTimelineChanged?(snapshot: DirectorTimelineSnapshot): void;
   now?: () => number;
 }
@@ -218,7 +234,8 @@ const coordinateActionSchema = z.strictObject({
     "no-capacity",
     "unknown-state",
   ]),
-  blockerIds: z.array(z.string().min(1)).max(20).optional(),
+  blockerIds: z.array(z.string().min(1)).max(20).nullable().optional()
+    .transform((value) => value ?? undefined),
 });
 
 const reportStatusSchema = z.strictObject({
@@ -572,21 +589,35 @@ export class DirectorSendService {
       externalClaims: this.options.externalClaims?.() ?? [],
     });
 
+    const coordinationTurn = {
+      taskName: "director-coordinate" as const,
+      systemInstructions: coordRuntime.systemInstructions,
+      agentProfilePrompt: coordRuntime.profile.prompt,
+      prompt: formatAgentTaskSendPrompt(coordRuntime.taskInstructions, disclosedCoordData),
+      tools: coordTools,
+      skillDirectories: coordRuntime.skillDirectories,
+      enableSkills: coordRuntime.enableSkills,
+    };
+    let coordinationAttempts = 0;
     try {
-      await this.options.runCoordinationTurn({
-        taskName: "director-coordinate",
-        systemInstructions: coordRuntime.systemInstructions,
-        agentProfilePrompt: coordRuntime.profile.prompt,
-        prompt: formatAgentTaskSendPrompt(coordRuntime.taskInstructions, disclosedCoordData),
-        tools: coordTools,
-        skillDirectories: coordRuntime.skillDirectories,
-        enableSkills: coordRuntime.enableSkills,
-      });
+      coordinationAttempts += 1;
+      await this.options.runCoordinationTurn(coordinationTurn);
+      if (!coordinationActionRecorded) {
+        coordinationAttempts += 1;
+        await this.options.runCoordinationTurn({
+          ...coordinationTurn,
+          prompt: `${coordinationTurn.prompt}\n\nThe previous turn recorded no action. You must call director_coordinate_request now, using the current snapshot revision.`,
+        });
+      }
     } catch (error) {
       if (!coordinationActionRecorded) {
         const message = error instanceof Error
           ? error.message
           : "Chief Director coordination failed before recording an action.";
+        await this.options.recordCoordinationDiagnostic?.({
+          cause: "turn-failed",
+          attempts: coordinationAttempts,
+        });
         await this.inGuard(async () => {
           this.queued.set(requestId, {
             requestId,
@@ -623,6 +654,10 @@ export class DirectorSendService {
     }
 
     if (!coordinationActionRecorded) {
+      await this.options.recordCoordinationDiagnostic?.({
+        cause: "no-coordinate-action",
+        attempts: 2,
+      });
       // Model returned without calling director_coordinate_request: keep queued, never silently dispatch.
       await this.inGuard(async () => {
         const message = "Coordination did not record an action. The request remains queued.";

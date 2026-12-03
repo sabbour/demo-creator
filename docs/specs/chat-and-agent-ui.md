@@ -3049,8 +3049,9 @@ Sends keep their contracts. See
 - **CHAT-93 — Describe and confirm creation in Director.** Accept an
   explicit new Project or Pack request in the Director composer without
   requiring an existing workspace. Keep its questions, proposal, and
-  confirmation in Director Chat. Use a validated in-chat interaction
-  under CHAT-69 and keep the relevant Canvas bound under CHAT-70.
+  confirmation in Director Chat. Render setup questions, proposal review,
+  confirmation, cancellation, Stop, Retry, and errors as A2UI cards under
+  CHAT-69. Keep the relevant Canvas bound under CHAT-70.
 
   **Resolve intent before loading owner context.** Use the current
   message and any explicit in-chat route choice. A clear request for a

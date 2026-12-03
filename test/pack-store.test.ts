@@ -133,6 +133,30 @@ test("saves and lists a brief-only workspace without creating a candidate packag
     candidateHash: null,
   });
 
+  test("component Pack owner write persists Director recovery binding", async () => {
+    const store = new PackStore("C:\\pack-director-binding-test", new MemoryFileSystem());
+    const workspace = makeWorkspace([]);
+    const creation = {
+      schemaVersion: 1 as const,
+      attemptId: "00000000-0000-4000-8000-000000000001",
+      intakeId: "director-intake",
+      confirmedRevision: 2,
+      packKind: "components" as const,
+      requestId: "00000000-0000-4000-8000-000000000002",
+      lifetimeId: "00000000-0000-4000-8000-000000000003",
+      workspaceId: workspace.workspaceId,
+      packId: workspace.workspaceId,
+    };
+    await store.saveBrief(workspace, {
+      workspaceRevision: 0,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    }, undefined, [], creation);
+    const loaded = await store.loadWorkspace(workspace.workspaceId);
+    assert.deepEqual(loaded?.directorCreation, creation);
+  });
+
   const listed = await store.listWorkspaces();
   assert.equal(listed.length, 1);
   const listedDraft = listed.find((item) => item.kind === "draft");

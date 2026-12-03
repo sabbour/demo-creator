@@ -106,6 +106,35 @@ test("icon workspace creation deduplicates normalized reference URLs", async () 
       references: ["https://iconcloud.design", "https://iconcloud.design/"],
     });
 
+    test("icon Pack owner write persists Director recovery binding", async () => {
+      const { root, store, service } = await setup();
+      try {
+        const workspaceId = "icon-workspace-director";
+        const creation = {
+          schemaVersion: 1 as const,
+          attemptId: "00000000-0000-4000-8000-000000000011",
+          intakeId: "director-intake",
+          confirmedRevision: 3,
+          packKind: "icons" as const,
+          requestId: "00000000-0000-4000-8000-000000000012",
+          lifetimeId: "00000000-0000-4000-8000-000000000013",
+          workspaceId,
+          packId: workspaceId,
+        };
+        const snapshot = await service.create(window, {
+          schemaVersion: 2,
+          productName: "Azure icons",
+          version: "1.0.0",
+          intendedContents: "Azure service icons",
+          references: ["https://iconcloud.design"],
+        }, creation);
+        const loaded = await store.load(snapshot.workspaceId);
+        assert.deepEqual(loaded?.directorCreation, creation);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     assert.equal(created.references.length, 1);
     assert.equal(created.references[0]?.url, "https://iconcloud.design/");
   } finally {

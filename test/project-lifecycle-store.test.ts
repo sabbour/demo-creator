@@ -189,6 +189,7 @@ test("a retry opens the matching saved project before attempting another create"
       creationId,
       onTargetChosen: async (target) => { recoveryDirectory = target; }
     });
+
     assert.equal(createCount, 1);
     assert.ok(recoveryDirectory);
 
@@ -196,6 +197,7 @@ test("a retry opens the matching saved project before attempting another create"
       creationId,
       recoveryDirectory
     });
+
     assert.equal(createCount, 1, "A matching project must be opened instead of created again.");
     assert.equal(retry.projectFilePath, first.projectFilePath);
     assert.deepEqual(retry.snapshot.project, first.snapshot.project);
@@ -208,6 +210,27 @@ test("a retry opens the matching saved project before attempting another create"
       /needs recovery/
     );
     assert.equal(createCount, 1, "A different project at the saved target must not be overwritten.");
+  } finally {
+    await directory.cleanup();
+  }
+});
+
+test("Project Stop wins immediately before the first child-directory write", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const { projectsDirectory, lifecycle } = await setup(directory.path);
+    const creationId = randomUUID();
+    let target = "";
+    await assert.rejects(() => lifecycle.createDedicated(
+      projectsDirectory,
+      { ...sampleProject(), id: randomUUID() },
+      {
+        creationId,
+        onTargetChosen: async (directoryPath) => { target = directoryPath; },
+        beforeFirstWrite: () => { throw new Error("Creation stopped."); },
+      },
+    ), /Creation stopped/);
+    await assert.rejects(() => lstat(target), { code: "ENOENT" });
   } finally {
     await directory.cleanup();
   }
@@ -572,7 +595,12 @@ test("failed ownership registry writes leave Delete disabled", async () => {
       }
     });
 
-    const created = await lifecycle.createDedicated(projectsDirectory, sampleProject());
+    const creationId = randomUUID();
+    let recoveryDirectory = "";
+    const created = await lifecycle.createDedicated(projectsDirectory, sampleProject(), {
+      creationId,
+      onTargetChosen: async (target) => { recoveryDirectory = target; },
+    });
     assert.equal(created.ownershipRegistered, false);
     assert.ok(created.warnings.some((warning) => /Delete is disabled/.test(warning)));
     await recentProjects.remember(created.snapshot.project.name, created.projectFilePath);
@@ -580,6 +608,12 @@ test("failed ownership registry writes leave Delete disabled", async () => {
     const prepared = await lifecycle.prepareDelete(created.projectFilePath);
     assert.equal(prepared.kind, "unavailable");
     assert.ok((await readdir(path.dirname(created.projectFilePath))).includes(".demo-creator-owner.json"));
+    const retried = await lifecycle.createDedicated(projectsDirectory, sampleProject(), {
+      creationId,
+      recoveryDirectory,
+    });
+    assert.equal(retried.projectFilePath, created.projectFilePath);
+    assert.deepEqual(await readdir(projectsDirectory), [path.basename(recoveryDirectory)]);
   } finally {
     await testDirectory.cleanup();
   }

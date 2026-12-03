@@ -1185,6 +1185,10 @@ export function componentPackStarterCandidate(snapshot: PackWorkspaceSnapshotV1)
   };
 }
 
+export function componentPackIdFromProductName(productName: string): string {
+  return `${derivedId("product", productName)}-components`.slice(0, 128);
+}
+
 /** Evidence locators hold origin and path only; the provenance keeps the full address. */
 function referenceLocatorUrl(value: string): string {
   const url = new URL(value);
@@ -2977,6 +2981,7 @@ export class PackCreatorWorkspaceService {
     requestValue: unknown,
     commitPromotion = true,
     directorCreation?: import("../shared/pack-intake.js").DirectorPackCreationBindingV1,
+    isDirectorCurrent?: () => boolean,
   ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIntakeCreateRequestSchemaV1.parse(requestValue);
     if (!this.packIntakes.has(window)) {
@@ -3061,13 +3066,16 @@ export class PackCreatorWorkspaceService {
           `intake:${state.intakeId}`,
         );
         if (inventory) normalizePackIconDiscoveredInventoryV2(inventory);
+        if (isDirectorCurrent && !isDirectorCurrent()) {
+          throw new Error("The Director Pack creation stopped before the owner write.");
+        }
         snapshot = await iconCollections.create(window, packIconCollectionIntakeSchemaV2.parse({
           schemaVersion: 2,
           productName: state.scope.productName.trim(),
           version,
           intendedContents: state.scope.intendedContents.trim(),
           references: state.scope.references,
-        }), directorCreation);
+        }), directorCreation, isDirectorCurrent);
         createdWorkspaceId = snapshot.workspaceId;
         workspaceKind = "icons";
         if (inventory) {
@@ -3083,7 +3091,12 @@ export class PackCreatorWorkspaceService {
           surfaces: state.scope.surfaces,
           references: state.scope.references,
         });
-        snapshot = await this.createSaved(window, intake, directorCreation);
+        snapshot = await this.createSaved(
+          window,
+          intake,
+          directorCreation,
+          isDirectorCurrent,
+        );
         createdWorkspaceId = snapshot.workspaceId;
         workspaceKind = "components";
       }
@@ -3462,6 +3475,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     intakeValue: unknown,
     directorCreation?: import("../shared/pack-intake.js").DirectorPackCreationBindingV1,
+    isDirectorCurrent?: () => boolean,
   ): Promise<PackWorkspaceSnapshotV1> {
     const intake = briefFromIntake(intakeValue);
     const snapshot = this.createWorkspace(
@@ -3477,11 +3491,17 @@ export class PackCreatorWorkspaceService {
       if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace) {
         throw new Error("The Pack workspace owner changed.");
       }
+      if (isDirectorCurrent && !isDirectorCurrent()) {
+        throw new Error("The Director Pack creation stopped before the owner write.");
+      }
     };
     try {
       for (const reference of intake.references) {
         assertWorkspaceCurrent();
         await this.options.store.saveReference(snapshot.workspaceId, reference.referenceId, reference.url);
+      }
+      if (isDirectorCurrent && !isDirectorCurrent()) {
+        throw new Error("The Director Pack creation stopped before the owner write.");
       }
       await workspace.service.saveBrief(binding, assertWorkspaceCurrent, directorCreation);
       assertWorkspaceCurrent();
@@ -5918,6 +5938,7 @@ export class PackCreatorWorkspaceService {
           ownerId: item.workspaceId,
           label: item.name ?? item.workspaceId,
           lifecycle: "draft",
+          packKind: "components",
           revision: 0,
           state: "unknown",
           updatedAt: new Date(0).toISOString(),
@@ -5942,6 +5963,7 @@ export class PackCreatorWorkspaceService {
         ownerId: item.workspaceId,
         label: item.name,
         lifecycle: "draft",
+        packKind: "components",
         revision: item.revision,
         state: snapshot?.request?.status === "generating" ||
           snapshot?.request?.status === "planning" ||
@@ -5970,6 +5992,7 @@ export class PackCreatorWorkspaceService {
           ownerId: item.workspaceId,
           label: item.name,
           lifecycle: "draft",
+          packKind: "icons",
           revision: 0,
           state: "unknown",
           updatedAt: new Date(0).toISOString(),
@@ -5982,6 +6005,7 @@ export class PackCreatorWorkspaceService {
         ownerId: item.workspaceId,
         label: item.name,
         lifecycle: "draft",
+        packKind: "icons",
         revision: item.revision,
         state: "idle",
         updatedAt: new Date(0).toISOString(),
