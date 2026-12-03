@@ -9,6 +9,7 @@ import {
   directorPackTaskName,
   directorTimelineMaterialKey,
   type DirectorSendOwnerBinding,
+  chooseDirectorTarget,
 } from "../src/main/director-send.js";
 import {
   CopilotService,
@@ -19,6 +20,78 @@ import {
 test("Director resolves icon inventory to the icon Pack agent", () => {
   assert.equal(directorPackTaskName("icons"), "pack-icons-chat");
   assert.equal(directorPackTaskName("components"), "pack-components-chat");
+});
+
+test("Director coordination records a typed worker plan without starting it", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-worker-plan-"));
+  const proposed = {
+    id: "plan-pack-import",
+    revision: 1,
+    workers: [{
+      workerId: "import-icons",
+      ownerId: "icon-workspace-1",
+      ownerKind: "pack" as const,
+      ownerLabel: "Azure Icons",
+      operation: "pack-chat",
+      agent: "pack-icons-chat",
+      input: "Import the approved icon source.",
+      inputHash: "a".repeat(64),
+      expectedSlot: "pack-result",
+      dependencies: [],
+      claims: [{ id: "pack-workspace:icon-workspace-1", access: "write" as const }],
+    }],
+  };
+  let dispatches = 0;
+  try {
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeIconPackOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Icons",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => {
+        dispatches += 1;
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const state = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const propose = turn.tools.find((item) => item.name === "director_propose_worker_plan")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const snapshot = await state.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await propose.handler!(proposed, {} as never);
+        await coordinate.handler!({
+          snapshotRevision: snapshot.snapshotRevision,
+          action: "queue",
+          reasonCode: "dependency",
+          blockerIds: [],
+        }, {} as never);
+      },
+    });
+    const prepared = await service.prepareSend({
+      target: {
+        kind: "pack",
+        packId: "icon-workspace-1",
+        lifecycle: "draft",
+        workspaceId: "icon-workspace-1",
+      },
+      message: "Split this Pack work.",
+      modelId: "model",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    const entry = (await service.load()).entries.at(-1)!;
+    assert.deepEqual(entry.workerPlan, proposed);
+    assert.equal(dispatches, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("Director tool calls can use Copilot while a Director turn is active", async () => {
@@ -108,6 +181,298 @@ function makeProjectOwner(overrides: Partial<DirectorSendOwnerBinding> = {}): Di
     ...overrides,
   };
 }
+
+function makeIconPackOwner(
+  workspaceId = "icon-workspace-1",
+): DirectorSendOwnerBinding {
+  return makeProjectOwner({
+    ownerId: workspaceId,
+    ownerKind: "pack",
+    ownerLabel: "Azure Icons",
+    ownerEpoch: `${workspaceId}:0`,
+    routeKey: `pack:${workspaceId}`,
+    lifecycle: "draft",
+    taskName: "pack-icons-chat",
+    bindings: {
+      packId: workspaceId,
+      workspaceId,
+      draftRevision: 0,
+      workRevision: 0,
+      contentHash: `${workspaceId}:0:0`,
+    },
+    claims: [{ id: `pack-workspace:${workspaceId}`, access: "write" }],
+  });
+}
+
+test("Director confirmed creation starts the exact icon Pack turn once", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-confirmed-start-"));
+  let service!: DirectorSendService;
+  let prepareCalls = 0;
+  let dispatchCalls = 0;
+  const expectedTurn = "Import all Azure icons from https://iconcloud.design.";
+  try {
+    service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeIconPackOwner(),
+      prepareOwnerRequest: async (owner, request) => {
+        prepareCalls += 1;
+        assert.equal(owner.taskName, "pack-icons-chat");
+        assert.equal(request.message, expectedTurn);
+        return {
+          instructions: "icon Pack instructions",
+          payloadPreview: request.message,
+          summary: "Azure Icons",
+          preparedHandle: { requestId: request.requestId },
+          firstTurn: request.message,
+        };
+      },
+      dispatchOwnerRequest: async () => {
+        dispatchCalls += 1;
+        await service.recordDispatchStarted(
+          (await service.load()).entries.at(-1)!.requestId,
+          "sdk-icon-session",
+        );
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+
+    test("Director coordination tool parameters convert to JSON Schema", async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "director-tool-schema-"));
+      try {
+        const service = new DirectorSendService({
+          userDataDirectory: dir,
+          resolveOwner: async () => makeIconPackOwner(),
+          prepareOwnerRequest: async (_owner, request) => ({
+            instructions: "instructions",
+            payloadPreview: request.message,
+            summary: "Azure Icons",
+            preparedHandle: {},
+          }),
+          dispatchOwnerRequest: async () => ({ accepted: true }),
+          runCoordinationTurn: async (turn) => {
+            for (const tool of turn.tools) {
+              assert.doesNotThrow(() => (tool.parameters as any).toJSONSchema());
+            }
+          },
+        });
+        const prepared = await service.prepareSend({
+          target: {
+            kind: "pack",
+            packId: "icon-workspace-1",
+            lifecycle: "draft",
+            workspaceId: "icon-workspace-1",
+          },
+          message: "Import Azure icons.",
+          modelId: "model",
+        });
+        await service.send({
+          prepareId: prepared.prepareId,
+          expectedRequestId: prepared.requestId,
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("Director confirmed coordination failure is terminal and not queued", async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "director-coordination-failure-"));
+      try {
+        const service = new DirectorSendService({
+          userDataDirectory: dir,
+          resolveOwner: async () => makeIconPackOwner(),
+          prepareOwnerRequest: async (_owner, request) => ({
+            instructions: "instructions",
+            payloadPreview: request.message,
+            summary: "Azure Icons",
+            preparedHandle: {},
+            firstTurn: request.message,
+          }),
+          dispatchOwnerRequest: async () => ({ accepted: true }),
+          runCoordinationTurn: async () => {
+            throw new Error("Transforms cannot be represented in JSON Schema");
+          },
+        });
+        const result = await service.startConfirmedCreation({
+          startKey: "attempt-schema:1:icon-import",
+          target: {
+            kind: "pack",
+            packId: "icon-workspace-1",
+            lifecycle: "draft",
+            workspaceId: "icon-workspace-1",
+          },
+          message: "Import Azure icons.",
+          modelId: "model",
+          mode: "interactive",
+          disclosedFirstTurn: "Import Azure icons.",
+        });
+        assert.equal(result.status, "failed");
+        assert.match(result.blockerMessage ?? "", /Transforms cannot be represented/u);
+        const snapshot = await service.load();
+        assert.equal(snapshot.entries.at(-1)?.status, "failed");
+        assert.equal(snapshot.entries.at(-1)?.canRetry, true);
+        assert.deepEqual(snapshot.queue, []);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+    const request = {
+      startKey: "attempt-1:1:icon-import",
+      target: {
+        kind: "pack" as const,
+        packId: "icon-workspace-1",
+        lifecycle: "draft" as const,
+        workspaceId: "icon-workspace-1",
+        draftRevision: 0,
+      },
+      message: expectedTurn,
+      modelId: "gpt-6.2-sol",
+      mode: "interactive" as const,
+      disclosedFirstTurn: expectedTurn,
+    };
+    await service.startConfirmedCreation(request);
+    await service.startConfirmedCreation(request);
+    assert.equal(prepareCalls, 1);
+    assert.equal(dispatchCalls, 1);
+    const entry = (await service.load()).entries.at(-1);
+    assert.equal(entry?.sdkSessionId, "sdk-icon-session");
+    assert.equal(entry?.dispatchState, "about-to-send");
+    assert.equal(entry?.ownerBinding?.workspaceId, "icon-workspace-1");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Director confirmed start failure stays failed and is not replayed", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-confirmed-failure-"));
+  const request = {
+    startKey: "attempt-2:1:icon-import",
+    target: {
+      kind: "pack" as const,
+      packId: "icon-workspace-2",
+      lifecycle: "draft" as const,
+      workspaceId: "icon-workspace-2",
+      draftRevision: 0,
+    },
+    message: "Import Fluent icons.",
+    modelId: "gpt-6.2-sol",
+    mode: "interactive" as const,
+    disclosedFirstTurn: "Import Fluent icons.",
+  };
+  let dispatchCalls = 0;
+  const makeService = () => new DirectorSendService({
+    userDataDirectory: dir,
+    resolveOwner: async () => makeIconPackOwner("icon-workspace-2"),
+    prepareOwnerRequest: async (_owner, prepared) => ({
+      instructions: "instructions",
+      payloadPreview: prepared.message,
+      summary: "Fluent Icons",
+      preparedHandle: {},
+      firstTurn: prepared.message,
+    }),
+    dispatchOwnerRequest: async () => {
+      dispatchCalls += 1;
+      throw new Error("SDK session creation failed.");
+    },
+    runCoordinationTurn: async (turn) => {
+      const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+      const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+      const state = await stateTool.handler!(undefined as never, {} as never) as {
+        snapshotRevision: number;
+      };
+      await coordinate.handler!({
+        snapshotRevision: state.snapshotRevision,
+        action: "start",
+        reasonCode: "eligible",
+      }, {} as never);
+    },
+  });
+
+  test("Director tracks and stops one confirmed owner session independently", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "director-independent-stop-"));
+    const stopped: string[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async (target) => makeIconPackOwner(
+        target.kind === "pack" ? target.workspaceId : undefined,
+      ),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: request.target.kind === "pack" ? request.target.workspaceId! : "Pack",
+        preparedHandle: { requestId: request.requestId },
+        firstTurn: request.message,
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      stopOwnerRequest: async (requestId) => {
+        stopped.push(requestId);
+        return true;
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+    try {
+      const start = (workspaceId: string) => service.startConfirmedCreation({
+        startKey: `${workspaceId}:1:icon-import`,
+        target: {
+          kind: "pack",
+          packId: workspaceId,
+          lifecycle: "draft",
+          workspaceId,
+          draftRevision: 0,
+        },
+        message: `Import ${workspaceId}.`,
+        modelId: "model",
+        mode: "interactive",
+        disclosedFirstTurn: `Import ${workspaceId}.`,
+      });
+      await start("icon-workspace-a");
+      await start("icon-workspace-b");
+      const before = await service.load();
+      const firstRequestId = before.entries[0]!.requestId;
+      const secondRequestId = before.entries[1]!.requestId;
+      await service.stopRequest({ requestId: firstRequestId });
+      const after = await service.load();
+      assert.deepEqual(stopped, [firstRequestId]);
+      assert.equal(after.entries.find((item) => item.requestId === firstRequestId)?.status, "interrupted");
+      assert.equal(after.entries.find((item) => item.requestId === secondRequestId)?.status, "running");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  try {
+    const first = makeService();
+    const result = await first.startConfirmedCreation(request);
+    assert.equal(result.status, "failed");
+    const reopened = makeService();
+    await reopened.startConfirmedCreation(request);
+    assert.equal(dispatchCalls, 1);
+    assert.equal((await reopened.load()).entries.at(-1)?.status, "failed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("DirectorStop cancels the exact active owner request", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-stop-"));
@@ -344,6 +709,7 @@ test("Director final reply replaces streamed deltas and keeps one update", async
     assert.equal(updates.filter((update) => update.statusLabel === "Completed").length, 1);
     assert.equal(updates.find((update) => update.statusLabel === "Completed")?.message, "Hello world");
     assert.equal(updates.some((update) => update.statusLabel === "Tool"), true);
+    assert.equal(updates.find((update) => update.statusLabel === "Tool")?.toolCallId, "tool");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -461,6 +827,66 @@ test("Director prepares project attachments in the exact owner disclosure", asyn
     assert.equal(
       prepared.ownerDisclosure.payloadPreview,
       "references: reference-a,reference-b",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("chooseDirectorTarget orders hint, named label, open Project, first Pack", () => {
+  const project = { kind: "project" as const, projectId: "p", editionId: "e" };
+  const packA = { kind: "pack" as const, packId: "a", lifecycle: "draft" as const };
+  const packB = { kind: "pack" as const, packId: "b", lifecycle: "draft" as const };
+  const candidates = [
+    { target: packA, label: "Alpha", ready: true },
+    { target: project, label: "Checkout", ready: true },
+    { target: packB, label: "Beta", ready: true },
+  ];
+  assert.equal(chooseDirectorTarget(candidates, "hi", packB), packB);
+  assert.equal(chooseDirectorTarget(candidates, "fix beta icons"), packB);
+  assert.equal(chooseDirectorTarget(candidates, "hello"), project);
+  assert.equal(chooseDirectorTarget(candidates.filter((c) => c.target !== project), "hello"), packA);
+  assert.equal(chooseDirectorTarget(candidates.map((c) => ({ ...c, ready: false })), "hello"), null);
+});
+
+test("Director prepares an untargeted send with the target chosen in main", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-untargeted-"));
+  try {
+    const resolved: unknown[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      listTargetCandidates: async () => [{
+        target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+        label: "Checkout",
+        ready: true,
+      }],
+      resolveOwner: async (target) => {
+        resolved.push(target);
+        return makeProjectOwner();
+      },
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    await service.prepareSend({ message: "Add a step", modelId: "gpt-6.2-sol" });
+    assert.deepEqual(resolved[0], { kind: "project", projectId: "proj-1", editionId: "ed-1" });
+
+    const empty = new DirectorSendService({
+      userDataDirectory: dir,
+      listTargetCandidates: async () => [],
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async () => { throw new Error("unexpected"); },
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    await assert.rejects(
+      empty.prepareSend({ message: "Add a step", modelId: "gpt-6.2-sol" }),
+      /No Project or Pack is ready/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

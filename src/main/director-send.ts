@@ -22,6 +22,11 @@ import {
   type DirectorTimelineUpdate,
 } from "../shared/director.js";
 import type { DirectorBoardResourceClaim } from "./director-board.js";
+import type { DirectorAdmissionGuard } from "./director-admission.js";
+import {
+  directorWorkerPlanProposalSchema,
+  type DirectorWorkerPlanProposal,
+} from "../shared/director-workers.js";
 import {
   assembleAgentTaskRuntime,
   formatAgentDisclosure,
@@ -70,6 +75,7 @@ export interface DirectorSendOwnerPreparation {
   summary: string;
   contextWindowTokens?: number;
   preparedHandle: unknown;
+  firstTurn?: string;
 }
 
 export interface DirectorSendDispatchOutcome {
@@ -113,6 +119,8 @@ export function directorOwnerStreamEvent(
       : event.type === "skill-invoked" ? "Skill"
       : event.type === "complete" ? "Completed"
       : "Reply",
+    ...("toolCallId" in event ? { toolCallId: event.toolCallId } : {}),
+    ...(event.type === "tool-complete" ? { toolSuccess: event.success } : {}),
     ...(message ? { message } : {}),
   };
 }
@@ -129,6 +137,8 @@ export interface DirectorOwnerEvent {
   requiresAuthorAction?: boolean;
   statusLabel?: string;
   message?: string;
+  toolCallId?: string;
+  toolSuccess?: boolean;
   nextStep?: string;
 }
 
@@ -151,6 +161,7 @@ export interface DirectorSendServiceOptions {
   packagedResourcesPath?: string;
   agentRuntimeDirectory?: string;
   resolveOwner(target: DirectorTargetRef): Promise<DirectorSendOwnerBinding | null>;
+  listTargetCandidates?(): Promise<readonly DirectorTargetCandidate[]>;
   prepareOwnerRequest(
     owner: DirectorSendOwnerBinding,
     request: {
@@ -171,6 +182,7 @@ export interface DirectorSendServiceOptions {
   stopOwnerRequest?(requestId: string): Promise<boolean>;
   authorizeStart?(owner: DirectorSendOwnerBinding): Promise<void>;
   externalClaims?(): readonly DirectorBoardResourceClaim[];
+  admission?: DirectorAdmissionGuard;
   runCoordinationTurn(
     turn: DirectorCoordinationTurnRequest,
   ): Promise<void | DirectorCoordinationTurnResult>;
@@ -187,6 +199,7 @@ export interface PreparedEntry {
   owner: DirectorSendOwnerBinding;
   ownerPreparedHandle: unknown;
   createdAt: string;
+  firstTurn?: string;
 }
 
 interface ActiveReservation {
@@ -234,8 +247,7 @@ const coordinateActionSchema = z.strictObject({
     "no-capacity",
     "unknown-state",
   ]),
-  blockerIds: z.array(z.string().min(1)).max(20).nullable().optional()
-    .transform((value) => value ?? undefined),
+  blockerIds: z.array(z.string().min(1)).max(20).nullable().optional(),
 });
 
 const reportStatusSchema = z.strictObject({
@@ -269,6 +281,7 @@ export class DirectorSendService {
   }
 
   activeClaims(): readonly DirectorBoardResourceClaim[] {
+    if (this.options.admission) return this.options.admission.claims();
     const claims: DirectorBoardResourceClaim[] = [];
     for (const reservation of this.activeReservations.values()) {
       claims.push(...reservation.claims);
@@ -279,12 +292,28 @@ export class DirectorSendService {
   async prepareSend(requestValue: unknown): Promise<DirectorPreparedSend> {
     await this.ensureLoaded();
     const request = parsePrepareRequest(requestValue);
-    if (request.target.kind === "pack" && request.target.lifecycle === "accepted") {
+    let target = request.target;
+    if (!target) {
+      if (!this.options.listTargetCandidates) {
+        throw new Error("Select a Project or Pack target before sending.");
+      }
+      const chosen = chooseDirectorTarget(
+        await this.options.listTargetCandidates(),
+        request.message,
+      );
+      if (!chosen) {
+        throw new Error(
+          "No Project or Pack is ready. Describe a new Project or Pack to create one.",
+        );
+      }
+      target = chosen;
+    }
+    if (target.kind === "pack" && target.lifecycle === "accepted") {
       throw new Error(
         "Accepted Pack versions are read-only. Select or create a writable Pack draft before sending.",
       );
     }
-    const owner = await this.options.resolveOwner(request.target);
+    const owner = await this.options.resolveOwner(target);
     if (!owner) {
       throw new Error("The selected workspace target is not open or available.");
     }
@@ -318,7 +347,7 @@ export class DirectorSendService {
     const mode: DirectorExecutionMode = request.mode ?? "interactive";
     const ownerPrep = await this.options.prepareOwnerRequest(owner, {
       requestId,
-      target: request.target,
+      target: target,
       message: request.message,
       modelId: request.modelId,
       ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
@@ -333,7 +362,7 @@ export class DirectorSendService {
     const prepared: DirectorPreparedSend = {
       prepareId,
       requestId,
-      target: request.target,
+      target: target,
       ownerId: owner.ownerId,
       ownerLabel: owner.ownerLabel,
       ownerEpoch: owner.ownerEpoch,
@@ -381,11 +410,73 @@ export class DirectorSendService {
       owner,
       ownerPreparedHandle: ownerPrep.preparedHandle,
       createdAt: this.nowIso(),
+      ...(ownerPrep.firstTurn !== undefined ? { firstTurn: ownerPrep.firstTurn } : {}),
     });
     return prepared;
   }
 
   async send(requestValue: unknown): Promise<DirectorSendResult> {
+    return this.sendPrepared(requestValue);
+  }
+
+  async startConfirmedCreation(request: {
+    startKey: string;
+    target: DirectorTargetRef;
+    message: string;
+    modelId: string;
+    mode: DirectorExecutionMode;
+    disclosedFirstTurn: string;
+  }): Promise<DirectorSendResult> {
+    await this.ensureLoaded();
+    const prior = this.entries.find((entry) => entry.startKey === request.startKey);
+    if (prior) return this.resultForEntry(prior);
+    let prepared: DirectorPreparedSend;
+    try {
+      prepared = await this.prepareSend({
+        target: request.target,
+        message: request.message,
+        modelId: request.modelId,
+        mode: request.mode,
+      });
+    } catch (error) {
+      return this.recordConfirmedStartFailure(request, error);
+    }
+    const entry = this.prepared.get(prepared.prepareId);
+    if (!entry || entry.prepared.message !== request.disclosedFirstTurn ||
+        entry.firstTurn !== request.disclosedFirstTurn) {
+      this.prepared.delete(prepared.prepareId);
+      return this.recordConfirmedStartFailure(
+        request,
+        new Error("The Pack owner prepared a different first turn. Review it before starting."),
+      );
+    }
+    return this.sendPrepared({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    }, request.startKey);
+  }
+
+  async recordDispatchStarted(requestId: string, sessionId: string): Promise<void> {
+    const entry = this.entries.find((item) => item.requestId === requestId);
+    if (!entry) throw new Error("The Director request is missing before owner dispatch.");
+    await this.inGuard(async () => {
+      const current = this.entries.find((item) => item.requestId === requestId);
+      if (!current) throw new Error("The Director request is missing before owner dispatch.");
+      this.updateEntry(requestId, {
+        status: "running",
+        sdkSessionId: sessionId,
+        dispatchState: "about-to-send",
+        blockerMessage: undefined,
+      });
+      await this.persist();
+    });
+    this.emitTimeline();
+  }
+
+  private async sendPrepared(
+    requestValue: unknown,
+    startKey?: string,
+  ): Promise<DirectorSendResult> {
     await this.ensureLoaded();
     const req = parseSendRequest(requestValue);
     const entry = this.prepared.get(req.prepareId);
@@ -425,6 +516,10 @@ export class DirectorSendService {
       target: entry.prepared.target,
       userMessage: entry.prepared.message,
       status: "checking",
+      ...(startKey ? {
+        startKey,
+        ownerBinding: structuredClone(entry.prepared.bindings),
+      } : {}),
       assistantUpdates: [],
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -500,6 +595,25 @@ export class DirectorSendService {
               claims: freshOwner.claims,
               capacityWeight: 1,
             });
+            const reservation = this.options.admission
+              ? await this.options.admission.reserve({
+                  id: requestId,
+                  kind: "director",
+                  claims: freshOwner.claims,
+                }, async () => undefined)
+              : undefined;
+            if (reservation && "blocker" in reservation) {
+              this.activeReservations.delete(requestId);
+              return {
+                status: "queued" as const,
+                reasonCode: reservation.blocker,
+                blockerMessage: reservation.blocker === "no-capacity"
+                  ? "All two worker slots are in use."
+                  : "A required resource is held by another operation.",
+                blockerIds: freshOwner.claims.map((claim) => claim.id),
+                dispatch: false,
+              };
+            }
             this.updateEntry(requestId, {
               status: "running",
               reasonCode: "eligible",
@@ -619,22 +733,33 @@ export class DirectorSendService {
           attempts: coordinationAttempts,
         });
         await this.inGuard(async () => {
-          this.queued.set(requestId, {
-            requestId,
-            prepared: entry.prepared,
-            ownerPreparedHandle: entry.ownerPreparedHandle,
-            reasonCode: "unknown-state",
-            blockerMessage: message,
-            blockerIds: [],
-            submittedAt: this.nowIso(),
-          });
-          this.updateEntry(requestId, {
-            status: "queued",
-            reasonCode: "unknown-state",
-            blockerMessage: message,
-            canRemove: true,
-            canRetry: true,
-          });
+          if (startKey) {
+            this.activeReservations.delete(requestId);
+            this.updateEntry(requestId, {
+              status: "failed",
+              reasonCode: "unknown-state",
+              blockerMessage: message,
+              canRemove: false,
+              canRetry: true,
+            });
+          } else {
+            this.queued.set(requestId, {
+              requestId,
+              prepared: entry.prepared,
+              ownerPreparedHandle: entry.ownerPreparedHandle,
+              reasonCode: "unknown-state",
+              blockerMessage: message,
+              blockerIds: [],
+              submittedAt: this.nowIso(),
+            });
+            this.updateEntry(requestId, {
+              status: "queued",
+              reasonCode: "unknown-state",
+              blockerMessage: message,
+              canRemove: true,
+              canRetry: true,
+            });
+          }
           this.lastEventRevision.set(
             requestId,
             (this.lastEventRevision.get(requestId) ?? 0) + 1,
@@ -645,7 +770,7 @@ export class DirectorSendService {
         this.emitTimeline();
         return {
           requestId,
-          status: "queued",
+          status: startKey ? "failed" : "queued",
           reasonCode: "unknown-state",
           blockerMessage: message,
           timeline: this.snapshot(),
@@ -898,6 +1023,7 @@ export class DirectorSendService {
         event.state === "interrupted";
       if (terminal) {
         this.activeReservations.delete(event.requestId);
+          void this.options.admission?.release(event.requestId);
       }
 
       this.updateEntry(event.requestId, {
@@ -937,6 +1063,8 @@ export class DirectorSendService {
               revision: event.eventRevision,
               statusLabel: event.statusLabel ?? "Progress",
               message: event.message.slice(-16_384),
+              ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+              ...(typeof event.toolSuccess === "boolean" ? { toolSuccess: event.toolSuccess } : {}),
               ...(event.nextStep ? { nextStep: event.nextStep } : {}),
               createdAt: this.nowIso(),
             }].slice(-40);
@@ -1040,6 +1168,7 @@ export class DirectorSendService {
           if (!current || ["completed", "failed", "interrupted"].includes(current.status)) return;
           if (!outcome.uncertain) {
             this.activeReservations.delete(requestId);
+            await this.options.admission?.release(requestId);
           }
           this.updateEntry(requestId, {
             status: outcome.uncertain ? "unknown" : "failed",
@@ -1070,6 +1199,7 @@ export class DirectorSendService {
           canRetry: true,
         });
         await this.persist();
+        await this.options.admission?.release(requestId);
       });
       this.emitTimeline();
       await this.recheckQueue();
@@ -1086,6 +1216,7 @@ export class DirectorSendService {
     return [
       defineTool("director_get_work_state", {
         description: "Read the revisioned work state attached to this coordination turn.",
+        skipPermission: true,
         parameters: z.strictObject({}),
         handler: async () => ({
           snapshotRevision: ctx.snapshotRevision,
@@ -1098,6 +1229,7 @@ export class DirectorSendService {
       }) as Tool<unknown>,
       defineTool("director_coordinate_request", {
         description: "Request start or queue for the bound submission.",
+        skipPermission: true,
         parameters: coordinateActionSchema,
         handler: async (args) => {
           if (args.snapshotRevision !== ctx.snapshotRevision) {
@@ -1106,8 +1238,18 @@ export class DirectorSendService {
           return ctx.onCoordinate(args);
         },
       }) as Tool<unknown>,
+      defineTool("director_propose_worker_plan", {
+        description: "Propose an exact reviewed multi-worker plan. This only records a proposal; it does not start work.",
+        skipPermission: true,
+        parameters: directorWorkerPlanProposalSchema,
+        handler: async (plan) => {
+          await this.recordWorkerPlan(ctx.prepared.requestId, plan);
+          return { recorded: true, planId: plan.id, revision: plan.revision };
+        },
+      }) as Tool<unknown>,
       defineTool("director_report_status", {
         description: "Add a short author update to the bound timeline entry.",
+        skipPermission: true,
         parameters: reportStatusSchema,
         handler: async (args) => {
           await ctx.onReportStatus(args);
@@ -1115,6 +1257,21 @@ export class DirectorSendService {
         },
       }) as Tool<unknown>,
     ];
+  }
+
+  private async recordWorkerPlan(
+    requestId: string,
+    plan: DirectorWorkerPlanProposal,
+  ): Promise<void> {
+    await this.inGuard(async () => {
+      const entry = this.entries.find((item) => item.requestId === requestId);
+      if (!entry) throw new Error("The Director request is unavailable.");
+      entry.workerPlan = structuredClone(plan);
+      entry.updatedAt = this.nowIso();
+      this.revision += 1;
+      await this.persist();
+    });
+    this.emitTimeline();
   }
 
   private buildMonitorTools(ctx: {
@@ -1128,6 +1285,7 @@ export class DirectorSendService {
     return [
       defineTool("director_get_work_state", {
         description: "Read the bound owner status fields for this monitor turn.",
+        skipPermission: true,
         parameters: z.strictObject({}),
         handler: async () => ({
           requestId: ctx.requestId,
@@ -1143,6 +1301,7 @@ export class DirectorSendService {
       }) as Tool<unknown>,
       defineTool("director_report_status", {
         description: "Add a short author update to the bound timeline entry.",
+        skipPermission: true,
         parameters: reportStatusSchema,
         handler: async (args) => {
           if (args.revision !== ctx.event.eventRevision) {
@@ -1222,6 +1381,23 @@ export class DirectorSendService {
         blockerMessage: `${owner.ownerLabel} is busy with an active operation.`,
         blockerIds: [owner.ownerId],
       };
+    }
+    if (this.options.admission) {
+      const blocker = this.options.admission.blocker({
+        id: `${owner.ownerId}:candidate`,
+        kind: "director",
+        claims: owner.claims,
+      });
+      if (blocker) {
+        return {
+          eligible: false,
+          reasonCode: blocker,
+          blockerMessage: blocker === "no-capacity"
+            ? "All two worker slots are in use."
+            : "A required resource is held by another operation.",
+          blockerIds: owner.claims.map((claim) => claim.id),
+        };
+      }
     }
     const existingClaims = [
       ...this.activeClaims(),
@@ -1326,6 +1502,8 @@ export class DirectorSendService {
       status?: DirectorTimelineEntry["status"];
       reasonCode?: DirectorReasonCode;
       blockerMessage?: string | undefined;
+      sdkSessionId?: string;
+      dispatchState?: "about-to-send";
       canRemove?: boolean;
       canRetry?: boolean;
     },
@@ -1336,6 +1514,8 @@ export class DirectorSendService {
         ...item,
         ...(patch.status !== undefined ? { status: patch.status } : {}),
         ...(patch.reasonCode !== undefined ? { reasonCode: patch.reasonCode } : {}),
+        ...(patch.sdkSessionId !== undefined ? { sdkSessionId: patch.sdkSessionId } : {}),
+        ...(patch.dispatchState !== undefined ? { dispatchState: patch.dispatchState } : {}),
         ...(patch.canRemove !== undefined ? { canRemove: patch.canRemove } : {}),
         ...(patch.canRetry !== undefined ? { canRetry: patch.canRetry } : {}),
         updatedAt: this.nowIso(),
@@ -1374,6 +1554,59 @@ export class DirectorSendService {
       entries: structuredClone(this.entries),
       queue: structuredClone(this.persistedQueue),
     };
+  }
+
+  private resultForEntry(entry: DirectorTimelineEntry): DirectorSendResult {
+    return {
+      requestId: entry.requestId,
+      status: entry.status as DirectorSendResult["status"],
+      ...(entry.reasonCode ? { reasonCode: entry.reasonCode } : {}),
+      ...(entry.blockerMessage ? { blockerMessage: entry.blockerMessage } : {}),
+      timeline: this.snapshot(),
+    };
+  }
+
+  private async recordConfirmedStartFailure(
+    request: {
+      startKey: string;
+      target: DirectorTargetRef;
+      message: string;
+      modelId: string;
+      mode: DirectorExecutionMode;
+    },
+    error: unknown,
+  ): Promise<DirectorSendResult> {
+    const message = error instanceof Error ? error.message : "The confirmed Pack start failed.";
+    const now = this.nowIso();
+    const ownerId = request.target.kind === "pack"
+      ? request.target.packId
+      : request.target.projectId;
+    const entry: DirectorTimelineEntry = {
+      id: randomUUID(),
+      requestId: randomUUID(),
+      startKey: request.startKey,
+      ownerId,
+      ownerKind: request.target.kind,
+      ownerLabel: request.target.kind === "pack" ? "Created Pack" : "Project",
+      routeKey: `${request.target.kind}:${ownerId}`,
+      target: request.target,
+      userMessage: request.message,
+      status: "failed",
+      reasonCode: "unavailable",
+      blockerMessage: message,
+      assistantUpdates: [],
+      createdAt: now,
+      updatedAt: now,
+      canRemove: false,
+      canRetry: true,
+    };
+    await this.inGuard(async () => {
+      this.entries = [...this.entries, entry].slice(-MAX_TIMELINE_ENTRIES);
+      this.revision += 1;
+      await this.persist();
+    });
+    this.emitTimeline();
+    return this.resultForEntry(entry);
   }
 
   private emitTimeline(): void {
@@ -1491,7 +1724,7 @@ const targetRefSchema = z.discriminatedUnion("kind", [
 ]);
 
 const prepareRequestSchema = z.strictObject({
-  target: targetRefSchema,
+  target: targetRefSchema.optional(),
   message: z.string().trim().min(1, "Enter a message to send.").max(12000),
   modelId: z.string().min(1, "Select an available model."),
   reasoningEffort: z.string().min(1).optional(),
@@ -1516,9 +1749,39 @@ const removeQueueSchema = z.strictObject({
 });
 const stopRequestSchema = removeQueueSchema;
 
+export interface DirectorTargetCandidate {
+  target: DirectorTargetRef;
+  label: string;
+  ready: boolean;
+}
+
+/**
+ * Picks the owner for an untargeted message. An explicit hint wins when it is
+ * ready. Otherwise a ready candidate whose label the message names wins, then
+ * the open Project, then the first ready Pack.
+ */
+export function chooseDirectorTarget(
+  candidates: readonly DirectorTargetCandidate[],
+  message: string,
+  hint?: DirectorTargetRef,
+): DirectorTargetRef | null {
+  const ready = candidates.filter((item) => item.ready);
+  if (hint) {
+    const key = JSON.stringify(hint);
+    const hinted = ready.find((item) => JSON.stringify(item.target) === key);
+    if (hinted) return hinted.target;
+  }
+  const text = message.toLowerCase();
+  const named = ready.find((item) =>
+    item.label.trim().length > 0 && text.includes(item.label.trim().toLowerCase()));
+  if (named) return named.target;
+  return (ready.find((item) => item.target.kind === "project") ?? ready[0])?.target ?? null;
+}
+
 function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
   const parsed = prepareRequestSchema.parse(value);
-  const target: DirectorTargetRef = parsed.target.kind === "project"
+  const target: DirectorTargetRef | undefined = !parsed.target ? undefined
+    : parsed.target.kind === "project"
     ? {
         kind: "project",
         projectId: parsed.target.projectId,
@@ -1537,7 +1800,7 @@ function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
         ...(parsed.target.agentId ? { agentId: parsed.target.agentId } : {}),
       };
   return {
-    target,
+    ...(target ? { target } : {}),
     message: parsed.message,
     modelId: parsed.modelId,
     ...(parsed.reasoningEffort ? { reasoningEffort: parsed.reasoningEffort } : {}),

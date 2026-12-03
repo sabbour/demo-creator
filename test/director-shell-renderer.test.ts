@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
 import {
   directorActiveWork,
   directorNavigation,
@@ -23,6 +26,8 @@ import {
   prepareDirectorComposerMessage,
   DirectorCreationController,
   directorUsesCreationRoute,
+  directorTimelineActivityView,
+  directorTimelineMessageUpdates,
 } from "../src/renderer/director-composer.js";
 import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
 import type {
@@ -81,8 +86,12 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
   const opened: Array<string> = [];
   const notices: string[] = [];
   const acceptedRecords: Array<Record<string, any>> = [];
+  let refreshCalls = 0;
   const context = {
     sidebarPackRows: () => rows,
+    refreshLibraryConversationItems: async () => {
+      refreshCalls += 1;
+    },
     setNotice: (notice: string) => { notices.push(notice); },
     isHomeDestination: () => false,
     directorDestination: null,
@@ -161,6 +170,7 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
     "workspace:icon-workspace",
   ]);
   assert.deepEqual(acceptedRecords, [{ version: "1.0.0" }]);
+  assert.equal(refreshCalls, 3);
   assert.deepEqual(notices, []);
 });
 
@@ -389,7 +399,10 @@ test("Director preparation voice assertions", () => {
   assert.match(source, /contextId: `director:\$\{directorVoiceDraftKey\}`/);
   assert.match(source, /insertDirectorVoiceText\(\s*directorMessageInput,\s*directorDrafts,\s*directorVoiceDraftKey/);
   assert.match(source, /onDirectorInvalidated\(\(\) => \{\s*void refreshDirectorProjection\(\);\s*void refreshLibraryConversationItems\(\)/);
-  assert.match(source, /controls\.append\(composerSettings\.host, copilotUsageControl, chatMicrophone\)/);
+  const settingsIndex = source.indexOf("controls.append(composerSettings.host, copilotUsageControl)");
+  const attachmentsIndex = source.indexOf("controls.append(attachmentMenu)", settingsIndex);
+  const usageIndex = source.indexOf("controls.append(chatMicrophone)", attachmentsIndex);
+  assert.ok(settingsIndex >= 0 && attachmentsIndex > settingsIndex && usageIndex > attachmentsIndex);
   assert.match(readFileSync("src/renderer/composer-settings.ts", "utf8"), /icon: h\(ProviderIcon, \{ modelId: item\.id \}\)/);
 });
 
@@ -452,6 +465,72 @@ test("Director retry stays in the original owner and never replays another trans
   assert.match(source, /renderDirectorTimelineStatusCard[\s\S]*renderChatMarkdown\(update\.message/);
   assert.match(source, /resizeDirectorComposer\(textarea\)/);
   assert.match(source, /mode: directorExecutionMode/);
+});
+
+test("Director presents stream activity with the Pack Chat treatment", () => {
+  const entry = {
+    requestId: "request-1",
+    ownerKind: "pack",
+    status: "completed",
+    assistantUpdates: [
+      { id: "reply-1", revision: 1, statusLabel: "Reply", message: "Working", createdAt: "" },
+      { id: "skill-1", revision: 2, statusLabel: "Skill", message: "Used pack-canvas-protocol", createdAt: "" },
+      { id: "tool-1", revision: 3, statusLabel: "Tool", message: "Inspecting Canvas actions", toolCallId: "call-1", createdAt: "" },
+      { id: "progress-1", revision: 4, statusLabel: "Progress", message: "1 of 2", toolCallId: "call-1", createdAt: "" },
+      { id: "tool-complete-1", revision: 5, statusLabel: "Tool complete", message: "Tool completed.", toolCallId: "call-1", toolSuccess: true, createdAt: "" },
+      { id: "reply-2", revision: 6, statusLabel: "Completed", message: "The Pack is ready.", createdAt: "" },
+    ],
+  } as DirectorTimelineEntry;
+
+  const activity = directorTimelineActivityView(entry);
+  assert.equal(activity?.status, "complete");
+  assert.deepEqual(activity?.skills, ["pack-canvas-protocol"]);
+  assert.deepEqual(activity?.tools.map((tool) => ({
+    label: tool.label,
+    status: tool.status,
+  })), [{ label: "Inspecting Canvas actions", status: "complete" }]);
+  assert.deepEqual(
+    directorTimelineMessageUpdates(entry).map((update) => update.statusLabel),
+    ["Reply", "Completed"],
+  );
+
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activityView\)/);
+  assert.match(source, /for \(const update of directorTimelineMessageUpdates\(entry\)\)/);
+});
+
+test("Director presents lowercase running reports and next steps as Pack Chat activity", () => {
+  const entry = {
+    requestId: "request-report",
+    ownerKind: "pack",
+    status: "completed",
+    assistantUpdates: [
+      { id: "reply-1", revision: 1, statusLabel: "Completed", message: "Director turn complete.", createdAt: "" },
+      {
+        id: "report-1",
+        revision: 2,
+        statusLabel: "running",
+        message: "The Pack is collecting Azure architecture icons.",
+        nextStep: "The author confirms the collection before packaging.",
+        createdAt: "",
+      },
+    ],
+  } as DirectorTimelineEntry;
+
+  const activity = directorTimelineActivityView(entry);
+  assert.equal(activity?.status, "running");
+  assert.equal(activity?.intent, "The Pack is collecting Azure architecture icons.");
+  assert.equal(activity?.nextStep, "The author confirms the collection before packaging.");
+  assert.deepEqual(
+    directorTimelineMessageUpdates(entry).map((update) => update.statusLabel),
+    ["Completed"],
+  );
+  const markup = renderToStaticMarkup(React.createElement(PackChatActivity, {
+    state: activity!,
+  }));
+  assert.match(markup, /The Pack is collecting Azure architecture icons\./);
+  assert.match(markup, /Next step: The author confirms the collection before packaging\./);
+  assert.doesNotMatch(markup, /director-progress-label/);
 });
 
 test("Director Project cards reject stale owners before applying", () => {
@@ -674,7 +753,8 @@ test("Chief Director shell follows the mock thread and glance layout", () => {
   assert.ok(source.includes('destination.id === "decision-inbox"'));
   assert.ok(source.includes('fluentIcon("director", "director-title-icon")'));
   assert.ok(source.includes('className = "director-composer-controls chat-composer-toolbar"'));
-  assert.match(css, /\.director-composer-controls \.director-send \{[^}]*position: static;[^}]*margin: 0 0 0 auto;/s);
+  assert.match(css, /\.director-composer-controls \.director-send \{[^}]*position: static;[^}]*margin: 0;/s);
+   assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: auto;/s);
   assert.match(css, /\.director-welcome \{[^}]*grid-template-columns: minmax\(0, 1fr\) min\(48%, clamp\(315px, 35vw, 420px\)\)/);
   assert.match(css, /\.sidebar \.sidebar-director-link\.active \{[^}]*var\(--colorBrandBackground2\)/);
 });

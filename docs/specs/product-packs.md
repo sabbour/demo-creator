@@ -171,22 +171,26 @@ Library intake remain available.
   binding before another create. Return the exact Pack or show the
   recovery blocker. Never substitute a different open Pack. Keep active
   work, prior Pack versions and Project pins unchanged.
-- Show the new Pack's link and status in Director. Present a ready-to-review
-  next action for the new Pack, such as collecting the requested icons.
-  Prefill it with the disclosed, author-approved request text and structured
-  intake fields. The author can review, edit and send it without retyping
-  the request. After recovery, show the same approved values as an unsent
-  action if the author has not sent it. Bind the new action to the exact
-  Pack draft and show the owner service's exact input disclosure before
-  a fresh Send. Owner preparation applies current source and other
-  approvals. Creating the Pack authorizes neither that Send nor any
-  change set.
+- Show the new Pack's link and status in Director. For an Icon Pack request
+  that includes collecting icons, show the exact first-turn input before the
+  final creation confirmation: the import request text, source, requested
+  icons or scope, and any other fields the owner would receive. Include the
+  target draft and Pack icon agent, as required by
+  [CHAT-95](./chat-and-agent-ui.md#director-chat-and-creation--proposed).
+  The final confirmation authorizes creation and that import session. It
+  replaces PACK-56's separate Send for this disclosed icon import. Type
+  confirmation alone does not start it. When no start is listed, including
+  Component Pack creation, keep any prefilled next action unsent for review
+  and a separate Send.
 
-  For Director intake, skip automatic continuation into Pack Chat for
-  both types. Keep intake messages, including assistant replies, in the
-  intake view. Do not copy them into the owner's chat state or model
-  input. Transfer only the explicitly approved request fields. Fresh
-  evidence follows the owner's existing disclosure and approval rules.
+  After the owner write, Main checks that the saved attempt resolves to the
+  exact Pack draft and that owner preparation still matches the disclosed
+  input. If the owner needs different input, show it for fresh confirmation
+  before starting. Start through Director admission and show the import
+  status separately from creation. Pack creation or a reply from the agent
+  is not evidence that the icon import succeeded. Keep intake messages and
+  assistant suggestions out of owner input. The start grants no approval for
+  tool actions, downloads, change sets, acceptance, or publication.
 
 ### Chief Director Pack routing and files (Proposed)
 
@@ -2694,8 +2698,8 @@ late result after Stop, owner replacement, or window close.
 | --- | --- | --- |
 | Director confirms the right type before creating a Pack (PACK-56). | In Director, request Azure and Fluent UI icon Packs in separate attempts, then request a Component Pack. Verify the proposed type and material input, retained setup in Director, and the matching new Library owner after confirmation and valid intake. Try an unknown type, conflicting types, an invalid value, a changed source, and Decline. Verify clarification or renewed review and no premature owner. | Planned |
 | Source access still needs its own approval (PACK-56). | Use a controlled source page. Confirm the type, then deny the required site or share approval. Inspect browser operations, disclosed input and downloads for zero unauthorized access. Allow the exact source and compare the disclosed input with the approved scope. Repeat with another Pack and verify the first Pack's grant and transcript are not reused. | Planned |
-| Pack creation hands off the approved request without sending it (PACK-56). | For icon and component intake, add an unapproved assistant suggestion and earlier intake messages. Confirm creation and verify no owner turn, change set, download, or copied chat messages from promotion. Review the prefilled action in Director, then Send, and inspect the fresh request ID, exact draft binding and approved fields in the payload. Verify that the requested icons can be collected without retyping the prompt and that source checks still apply. | Planned |
-| The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and retry the saved attempt. Verify that durable state binds the original Pack and draft IDs and Director restores the unsent approved action. Verify no second owner write or owner turn. Repeat with concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
+| Icon Pack confirmation starts the reviewed import without a sidebar row (PACK-56/CHAT-95). | Request separate Azure and Fluent UI Icon Packs from `https://iconcloud.design` with a controlled source fixture. Hold the sidebar refresh or return stale rows. Confirm each exact import in its creation review; assert one tracked `pack-icons-chat` SDK session per draft, the disclosed payload with no intake transcript, and collection of the requested icons when source access is approved. Deny source access and assert no access or download. Confirm a Component Pack or an Icon Pack with no listed import and assert no owner turn. | Planned |
+| The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and recover the saved attempt. Verify that Director shows the original Pack and draft IDs and does not replay the import or create another Pack. Confirm the exact original draft and current input to start work again when no prior start exists. Race concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
 
 ### Pack ownership and Project dependencies — all checks Planned
 

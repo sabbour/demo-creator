@@ -25,6 +25,7 @@ import type {
   DirectorBoardStore,
   DirectorBoardStoreState,
 } from "./director-board-store.js";
+import type { DirectorAdmissionGuard } from "./director-admission.js";
 
 export interface DirectorBoardPreparedOwner {
   owner: DirectorBoardTicket["owner"];
@@ -96,6 +97,7 @@ export interface DirectorBoardOptions {
   store: DirectorBoardStore;
   runtime: DirectorBoardRuntimeAdapter;
   externalClaims?(): readonly DirectorBoardResourceClaim[];
+  admission?: DirectorAdmissionGuard;
   onChanged?(): void;
 }
 
@@ -111,6 +113,7 @@ export class DirectorBoardQueue {
   constructor(private readonly options: DirectorBoardOptions) {}
 
   activeClaims(): readonly DirectorBoardResourceClaim[] {
+    if (this.options.admission) return this.options.admission.claims();
     return this.cachedActiveClaims;
   }
 
@@ -127,6 +130,11 @@ export class DirectorBoardQueue {
     await this.inGuard(async () => {
       const loaded = await this.options.store.load();
       if (loaded.error) return;
+      await this.options.admission?.restore(activeRuns(loaded.state).map((run) => ({
+        id: run.id,
+        kind: "board" as const,
+        claims: run.resourceClaims.map(savedClaim),
+      })));
       for (const run of activeRuns(loaded.state)) {
         const ticket = loaded.state.tickets.find((item) => item.id === run.ticketId);
         if (!ticket) continue;
@@ -593,7 +601,20 @@ export class DirectorBoardQueue {
     }
     const active = activeRuns(state);
     const admission = await this.options.runtime.admit(ticket, active);
+    const guardBlocker = this.options.admission
+      ? this.options.admission.blocker({
+          id: ticket.id,
+          kind: "board",
+          claims: admission.claims,
+        })
+      : undefined;
     const blocker = admission.blocker ??
+      (guardBlocker ? {
+        code: guardBlocker,
+        message: guardBlocker === "no-capacity"
+          ? "All two worker slots are in use."
+          : "A required resource is held by another operation.",
+      } satisfies DirectorBoardBlocker : undefined) ??
       dependencyBlocker(state, ticket, admission.dependencyOutputHash) ??
       capacityBlocker(active, this.options.runtime.capacity()) ??
       claimBlocker(ticket, [
@@ -622,7 +643,7 @@ export class DirectorBoardQueue {
       createdAt: new Date().toISOString(),
     };
     let dispatchTicket: DirectorBoardRecord | undefined;
-    const write = await this.options.store.update((candidate) => {
+    const commit = () => this.options.store.update((candidate) => {
       const next = structuredClone(candidate);
       const saved = requireTicket(next, ticket.id);
       requireOwner(saved, request.ownerId);
@@ -647,8 +668,31 @@ export class DirectorBoardQueue {
       dispatchTicket = structuredClone(saved);
       return next;
     });
+    const reserved = this.options.admission
+      ? await this.options.admission.reserve({
+          id: run.id,
+          kind: "board",
+          claims: admission.claims,
+        }, commit)
+      : { result: await commit() };
+    const write = "result" in reserved ? reserved.result : undefined;
+    if (!write) {
+      if (!("blocker" in reserved)) throw new Error("The admission result is unavailable.");
+      return {
+        actionId: request.actionId,
+        outcome: "blocked",
+        blocker: {
+          code: reserved.blocker,
+          message: reserved.blocker === "no-capacity"
+            ? "All two worker slots are in use."
+            : "A required resource is held by another operation.",
+        },
+        snapshot: this.snapshot(state),
+      };
+    }
     if (write.error || !dispatchTicket ||
         !write.state.runs.some((saved) => saved.id === run.id)) {
+      await this.options.admission?.release(run.id);
       this.waits.delete(ticket.id);
       return {
         actionId: request.actionId,
@@ -786,7 +830,20 @@ export class DirectorBoardQueue {
         continue;
       }
       const admission = await this.options.runtime.admit(ticket, activeRuns(state));
+      const guardBlocker = this.options.admission
+        ? this.options.admission.blocker({
+            id: ticket.id,
+            kind: "board",
+            claims: admission.claims,
+          })
+        : undefined;
       let blocker = admission.blocker ??
+        (guardBlocker ? {
+          code: guardBlocker,
+          message: guardBlocker === "no-capacity"
+            ? "All two worker slots are in use."
+            : "A required resource is held by another operation.",
+        } satisfies DirectorBoardBlocker : undefined) ??
         dependencyBlocker(state, ticket, admission.dependencyOutputHash) ??
         capacityBlocker(activeRuns(state), this.options.runtime.capacity()) ??
         claimBlocker(ticket, [
@@ -825,7 +882,7 @@ export class DirectorBoardQueue {
     resultHash?: string,
     cleanupError?: string,
   ): Promise<ReturnType<DirectorBoardStore["update"]> extends Promise<infer T> ? T : never> {
-    return this.options.store.update((candidate) => {
+    const updated = await this.options.store.update((candidate) => {
       const next = structuredClone(candidate);
       const run = next.runs.find((item) => item.id === runId);
       if (!run || terminal(run.state) || run.state === state) return next;
@@ -847,6 +904,8 @@ export class DirectorBoardQueue {
       next.revision += 1;
       return next;
     });
+    if (terminal(state)) await this.options.admission?.release(runId);
+    return updated;
   }
 
   private async writeAction(
@@ -969,7 +1028,20 @@ export class DirectorBoardQueue {
         continue;
       }
       const admission = await this.options.runtime.admit(ticket, active);
+      const guardBlocker = this.options.admission
+        ? this.options.admission.blocker({
+            id: ticket.id,
+            kind: "board",
+            claims: admission.claims,
+          })
+        : undefined;
       const blocker = admission.blocker ??
+        (guardBlocker ? {
+          code: guardBlocker,
+          message: guardBlocker === "no-capacity"
+            ? "All two worker slots are in use."
+            : "A required resource is held by another operation.",
+        } satisfies DirectorBoardBlocker : undefined) ??
         dependencyBlocker(state, ticket, admission.dependencyOutputHash) ??
         capacityBlocker(active, this.options.runtime.capacity()) ??
         claimBlocker(ticket, [
@@ -1276,4 +1348,12 @@ function oldestFirst(left: DirectorBoardRecord, right: DirectorBoardRecord): num
 
 export function directorBoardInputHash(value: Omit<DirectorBoardFrozenInput, "hash">): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function savedClaim(value: string): DirectorBoardResourceClaim {
+  const [access, ...parts] = value.split(":");
+  return {
+    id: parts.join(":"),
+    access: access === "read" || access === "exclusive" ? access : "write",
+  };
 }

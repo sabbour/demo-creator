@@ -146,6 +146,8 @@ export const generatedChatBatchResponseSchema = z.object({
 
 export interface DraftSession {
   readonly workspacePath?: string | undefined;
+  on?(eventType: string, listener: (event: any) => void): () => void;
+  getEvents?(): Promise<SessionEvent[]>;
   onMessageDelta?(listener: (delta: string) => void): () => void;
   onPackActivity?(listener: (update: PackChatActivityUpdate) => void): () => void;
   onToolCall?(listener: (call: ToolCallDiagnostic) => void): () => void;
@@ -466,6 +468,8 @@ export class CopilotService {
     agentTaskSession: AgentTaskSession;
     sessionRoot: string;
   }>();
+  private readonly ownerSessionStartListeners = new Map<string,
+    (sessionId: string, taskName: AgentTaskName) => Promise<void>>();
   private readonly agentTaskEventListeners = new Set<
     (event: AgentTaskEventNotification) => void
   >();
@@ -494,6 +498,8 @@ export class CopilotService {
 
       function wrapDraftSession(session: Awaited<ReturnType<CopilotClient["createSession"]>>): DraftSession {
           return {
+            on: (eventType, listener) => session.on(eventType as never, listener as never),
+            getEvents: () => session.getEvents(),
             canvasSession: session,
             agentTaskSession: {
               sessionId: session.sessionId,
@@ -671,6 +677,13 @@ export class CopilotService {
     }));
   }
 
+  getAgentTaskRuntime(taskName: AgentTaskName): AssembledAgentTaskRuntime {
+    return assembleAgentTaskRuntime(taskName, {
+      agentRuntimeDirectory: this.agentRuntimeDirectory,
+      browserTools: this.browserToolsProvider?.(taskName) ?? [],
+    });
+  }
+
   setDiagnosticLoggingFailureListener(listener: () => void): void {
     this.diagnosticLoggingFailureListener = listener;
   }
@@ -692,6 +705,18 @@ export class CopilotService {
 
   recordLifecycle(event: string, details: Record<string, string | number | boolean | null>): Promise<void> {
     return this.diagnostics.recordLifecycle(event, details);
+  }
+
+  observeOwnerSessionStart(
+    ownerId: string,
+    listener: (sessionId: string, taskName: AgentTaskName) => Promise<void>,
+  ): () => void {
+    this.ownerSessionStartListeners.set(ownerId, listener);
+    return () => {
+      if (this.ownerSessionStartListeners.get(ownerId) === listener) {
+        this.ownerSessionStartListeners.delete(ownerId);
+      }
+    };
   }
 
   currentRequestSignal(): AbortSignal | undefined {
@@ -2791,6 +2816,13 @@ export class CopilotService {
           throw new Error(
             `Copilot did not confirm selection of agent "${agentRuntime.agentName}" before Send.`
           );
+        }
+      }
+      if (packId && taskName && session.agentTaskSession?.sessionId) {
+        const listener = this.ownerSessionStartListeners.get(packId);
+        if (listener) {
+          this.ownerSessionStartListeners.delete(packId);
+          await listener(session.agentTaskSession.sessionId, taskName);
         }
       }
       if (quotaEligible) {

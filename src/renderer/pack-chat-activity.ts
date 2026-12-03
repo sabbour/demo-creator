@@ -11,13 +11,13 @@ import {
 } from "@fluentui/react-icons";
 import {
   summarizePackChatActivity,
-  type PackChatActivityState,
   type PackChatActivityToolItem,
+  type PackChatActivityViewState,
 } from "../shared/pack-chat-activity.js";
 
 const h = React.createElement;
 
-function statusIcon(status: PackChatActivityToolItem["status"] | PackChatActivityState["status"]): ReactElement {
+function statusIcon(status: PackChatActivityToolItem["status"] | PackChatActivityViewState["status"]): ReactElement {
   if (status === "running") {
     return h(Spinner, { size: "extra-tiny", "aria-hidden": true });
   }
@@ -33,7 +33,7 @@ function statusIcon(status: PackChatActivityToolItem["status"] | PackChatActivit
   return h(DismissRegular, { className: "pack-chat-activity-icon pack-chat-activity-icon-failed", "aria-hidden": true });
 }
 
-export function PackChatActivity({ state }: { state: PackChatActivityState }): ReactElement {
+export function PackChatActivity({ state }: { state: PackChatActivityViewState }): ReactElement {
   const [expandedOverride, setExpandedOverride] = React.useState<boolean | null>(null);
   const hasDetails = Boolean(state.intent) || Boolean(state.skills?.length) || state.tools.length > 0;
   const expanded = hasDetails && (expandedOverride ?? state.status === "running");
@@ -103,6 +103,9 @@ export function PackChatActivity({ state }: { state: PackChatActivityState }): R
           },
           state.intent
             ? h("div", { className: "pack-chat-activity-intent" }, state.intent)
+            : null,
+          state.nextStep
+            ? h("div", { className: "pack-chat-activity-next" }, `Next step: ${state.nextStep}`)
             : null,
           state.skills?.length
             ? h(

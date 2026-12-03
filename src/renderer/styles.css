@@ -2235,6 +2235,12 @@ summary:focus-visible {
   color: var(--colorNeutralForeground2);
 }
 
+.pack-chat-activity-next {
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  color: var(--colorNeutralForeground3);
+}
+
 .pack-chat-activity-skills {
   font-size: var(--fontSizeBase200);
   line-height: var(--lineHeightBase200);
@@ -4394,6 +4400,58 @@ summary:focus-visible {
   color: var(--colorNeutralForeground1);
 }
 
+.director-timeline-card .pack-chat-activity-host {
+  margin: 2px 0 8px;
+}
+
+.director-timeline-card .pack-chat-activity {
+  margin-bottom: 0;
+}
+
+.director-worker-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size80);
+  margin-top: var(--size120);
+}
+
+.director-worker-plan {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size60);
+  margin-bottom: var(--size80);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+}
+
+.director-worker-card,
+.director-worker-approval {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size60);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+}
+
+.director-worker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size60);
+}
+
+.director-worker-detail,
+.director-worker-error {
+  margin: 0;
+  color: var(--colorNeutralForeground2);
+}
+
+.director-worker-error {
+  color: var(--colorStatusDangerForeground1);
+}
+
 .director-progress-next {
   margin: 0;
   color: var(--muted);
@@ -4480,6 +4538,10 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
+.director-composer-controls > #chat-microphone {
+  margin-left: auto;
+}
+
 .director-composer .chat-voice-status-row {
   margin: var(--size40) 0 0;
 }
@@ -4495,7 +4557,7 @@ summary:focus-visible {
   min-width: 24px;
   height: 24px;
   min-height: 24px;
-  margin: 0 0 0 auto;
+  margin: 0;
   padding: 0;
   border-radius: 50%;
   border: 1px solid transparent;
@@ -5385,10 +5447,10 @@ summary:focus-visible {
 
 .sidebar .pack-nav-heading .project-nav-title-button.fui-Button {
   display: grid;
-  grid-template-columns: var(--size160) minmax(0, 1fr);
+  grid-template-columns: 18px minmax(0, 1fr);
   align-items: center;
   column-gap: var(--size80);
-  padding: 0;
+  padding: 4.5px 10px;
 }
 
 .pack-tree-children {
@@ -5441,9 +5503,22 @@ summary:focus-visible {
 
 .sidebar-inventory-error {
   display: flex;
-  align-items: flex-start;
-  flex-direction: column;
-  gap: var(--size40);
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size80);
+  padding: 0 10px;
+}
+
+.sidebar-inventory-error .sidebar-empty {
+  min-width: 0;
+  margin: var(--size40) 0;
+  flex: 1 1 auto;
+}
+
+.sidebar-inventory-error .fui-Button {
+  min-width: 0;
+  flex: 0 0 auto;
 }
 
 .project-unavailable {

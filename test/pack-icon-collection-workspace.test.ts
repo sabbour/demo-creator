@@ -184,6 +184,21 @@ test("icon workspace close preserves a replacement opened while task cleanup wai
   service["tasks"].delete(window);
 });
 
+test("loading the Pack that is already open in the window republishes it instead of throwing", async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const created = await service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    version: "1.0.0",
+    intendedContents: "Azure icons.",
+    references: [],
+  });
+  const loaded = await service.load(window, created.workspaceId);
+  assert.equal(loaded?.workspaceId, created.workspaceId);
+  await assert.rejects(() => service.load(window, "icon-workspace-other"));
+});
+
 async function waitForTask(
   service: PackIconCollectionWorkspaceService,
   taskId: string,

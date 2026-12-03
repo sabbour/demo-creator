@@ -162,7 +162,8 @@ export type DirectorTargetRef =
 export type DirectorExecutionMode = "interactive" | "plan" | "autopilot";
 
 export interface DirectorSendPrepareRequest {
-  target: DirectorTargetRef;
+  /** Optional hint. When absent, the main process Director chooses the owner. */
+  target?: DirectorTargetRef;
   message: string;
   modelId: string;
   reasoningEffort?: string;
@@ -233,6 +234,8 @@ export interface DirectorTimelineUpdate {
   revision: number;
   statusLabel: string;
   message: string;
+  toolCallId?: string;
+  toolSuccess?: boolean;
   nextStep?: string;
   decisionId?: string;
   createdAt: string;
@@ -253,6 +256,10 @@ export type DirectorTimelineEntryStatus =
 export interface DirectorTimelineEntry {
   id: string;
   requestId: string;
+  startKey?: string;
+  sdkSessionId?: string;
+  dispatchState?: "about-to-send";
+  ownerBinding?: DirectorPreparedSend["bindings"];
   ownerId: string;
   ownerKind: DirectorOwnerKind;
   ownerLabel: string;
@@ -269,6 +276,7 @@ export interface DirectorTimelineEntry {
   updatedAt: string;
   canRemove?: boolean;
   canRetry?: boolean;
+  workerPlan?: import("./director-workers.js").DirectorWorkerPlanProposal;
 }
 
 export interface DirectorQueueEntry {
@@ -291,7 +299,7 @@ export interface DirectorTimelineSnapshot {
 
 export interface DirectorSendResult {
   requestId: string;
-  status: "checking" | "queued" | "running" | "needs-review" | "not-sent" | "rejected";
+  status: DirectorTimelineEntryStatus | "rejected";
   reasonCode?: DirectorReasonCode;
   blockerMessage?: string;
   timeline: DirectorTimelineSnapshot;

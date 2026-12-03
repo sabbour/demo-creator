@@ -78,5 +78,15 @@
     "status": "active",
     "createdAt": "2026-11-24T19:09:03.980Z",
     "updatedAt": "2026-11-24T19:09:03.980Z"
+  },
+  {
+    "id": "f4303c6d-f16c-48f1-88ab-6b3ac9aff8f9",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Chief Director: prefer Copilot SDK",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-chief-director-prefer-copilot-sdk-f4303c6d.md",
+    "status": "active",
+    "createdAt": "2026-12-03T10:12:24.277Z",
+    "updatedAt": "2026-12-03T10:12:24.277Z"
   }
 ]

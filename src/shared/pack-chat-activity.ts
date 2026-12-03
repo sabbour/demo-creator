@@ -236,6 +236,10 @@ export interface PackChatActivityState {
   tools: PackChatActivityToolItem[];
 }
 
+export type PackChatActivityViewState = Omit<PackChatActivityState, "scope"> & {
+  nextStep?: string;
+};
+
 export type PackChatActivityOutcome = "complete" | "error" | "stopped";
 
 export function finalizePackChatActivity(
@@ -412,7 +416,7 @@ export function applyPackChatActivityEvent(
   }
 }
 
-export function summarizePackChatActivity(state: PackChatActivityState): string {
+export function summarizePackChatActivity(state: PackChatActivityViewState): string {
   const count = state.tools.length;
   const countText = count === 1 ? "1 tool" : `${count} tools`;
   if (state.status === "running") {

@@ -31,11 +31,15 @@ designs remain Proposed.
 See [Chief Director across Projects and Packs](#chief-director-across-projects-and-packs-accepted).
 Acceptance checks are Planned.
 
-**Status of the Director chat and creation amendment (CHAT-92–94):** Proposed.
+**Status of the Director chat, creation, and work sessions amendment (CHAT-92–95):** Proposed.
 The author chose to restore the earlier chat features and to describe and
 confirm new Packs and Projects in Director. The requirements below propose
 how to deliver that interaction. Acceptance is Planned.
 See [Director chat and creation](#director-chat-and-creation--proposed).
+
+**Status of the Chief Director multi-worker amendment:** Proposed.
+See [Chief Director multi-worker coordination](#chief-director-multi-worker-coordination--proposed).
+Acceptance checks are Planned.
 
 **Status of the CHAT-55 Welcome form amendment:** Accepted on 2026-11-12.
 The model-generated A2UI form approach is approved. Implementation and
@@ -3041,7 +3045,20 @@ Sends keep their contracts. See
   [composer](#unified-composer), [dictation](#local-voice-dictation), and
   [scoped Send](#director-timeline-and-scoped-send) contracts. Insert
   dictation in the current draft for review; never send it automatically.
-  Keep the setup draft separate from each owner draft. Restore the connection
+  Place the microphone beside Send in the composer controls. Place the
+  **Premium requests** control in the composer footer controls, before the
+  microphone, so it never overlaps the input.
+
+  Do not require the author to choose a target. The author sends the message
+  without a target, and the main-process Director chooses the Project or Pack
+  that handles it. Director picks in this order: an explicit `@` reference
+  used as a hint; a Project or Pack whose name the message contains; the open
+  Project; the first ready Pack. If none is ready, Director tells the author
+  to describe a new Project or Pack to create. Show no target picker and no
+  "No verified target" state. Creating a Project or Pack still needs explicit
+  confirmation under CHAT-93. Owner binding, owner epoch, readiness, and
+  approval checks are unchanged and run on the chosen owner. `@` references
+  stay optional context and never decide the route alone. Keep the setup draft separate from each owner draft. Restore the connection
   to the existing service when Director lacks a control's app-to-service
   path. Keep each feature's existing prerequisites; if a control cannot
   act in setup or for the current target, show why.
@@ -3077,7 +3094,8 @@ Sends keep their contracts. See
   Decline, close, or Stop before commitment leaves the request available for
   deliberate review and creates no workspace. Only the author's
   confirmation on the current proposal authorizes creation. Plan mode
-  stays read-only. Pack-specific review and intake follow
+  stays read-only until the author explicitly confirms execution under
+  CHAT-95. Pack-specific review and intake follow
   [PACK-56](./product-packs.md#pack-56--create-a-pack-from-director-proposed).
 
 - **CHAT-94 — Create a Project in the chosen location.** Show and validate
@@ -3129,11 +3147,169 @@ block a new creation for that attempt and show the recovery action. Retry
 metadata separately when the owner already exists.
 
 The new owner runs its own work after binding. Use its preparation and exact
-disclosure for a fresh Send under the existing admission rules. Transfer
+disclosure for a fresh Send or a start confirmed under CHAT-95. Transfer
 approved setup values through the owner service, not a Director transcript.
 An update to an existing Project or Pack follows scoped Send and applicable
 edit approvals; it never becomes a new-owner request by default. An
 accepted Pack version stays read-only and existing Project pins stay intact.
+
+- **CHAT-95 — Start and track work sessions from Director (Proposed).**
+  Director can propose work for a verified owner. The first creation flow
+  that includes a start is Icon Pack import (PACK-56). A proposal without
+  listed work authorizes no session. Ordinary owner-targeted Sends retain
+  their existing behavior.
+
+  **Confirm what will run.** Before the author confirms a Director plan or
+  creation that includes a start, list each session's target, operation,
+  owner agent, and exact first-turn disclosure from the owner service.
+  Include the coordination and monitor disclosure used for Send. For a new
+  Pack, show the proposed draft and bind it to the saved creation attempt.
+  The author confirms creation and the listed starts together, or confirms
+  the listed starts on a plan for existing owners. This confirmation replaces
+  a separate Send for those exact starts. An edit or a change to the disclosed
+  input, target, or agent requires a new review and confirmation. Decline
+  starts nothing. Browser sharing, site access, and other owner approvals
+  still apply to the session's actions.
+
+  **Start the right session.** Main admits each confirmed start through the
+  existing Director scheduling and reservation checks. Main binds each
+  request to its exact owner and starts a distinct Copilot software
+  development kit (SDK) session with that owner's agent definition and task.
+  For creation, Main uses the owner returned by the saved creation attempt.
+  Sidebar refresh, selection, and navigation do not affect admission.
+  Repeated confirmation of the same revision does not dispatch a second
+  session.
+
+  **Show and control work.** Main tracks each start in the Director work
+  list and timeline. Show **Queued** with its blocker, **Running** after
+  the owner starts, **Needs input** with the owner's question or decision
+  link, **Done** on success, and **Failed** with the reason and next action.
+  Main supplies status to Director monitor turns and updates the app view
+  even when the monitor model is unavailable. **Open** goes to the exact
+  owner and session without sending. Before a session exists, **Open** goes
+  to the owner when available. **Stop** removes queued work or requests
+  cancellation of that session alone. If Stop wins before dispatch, do
+  not start the session. Show **Stopped** when removal or cancellation
+  is confirmed. If work finishes first, show its actual outcome.
+
+  **Recover without replay.** Show a failed or uncertain start separately
+  from successful creation, with a link to the created owner. An uncertain
+  start must be reconciled before another dispatch. Closing the app does
+  not authorize a queued or interrupted start on restart. Reopen the
+  recorded result, or show the interruption and require fresh disclosure
+  and confirmation before retrying.
+
+##### Chief Director multi-worker coordination — Proposed
+
+The author gives Director an outcome that needs several pieces of work.
+Director acts as chief of staff: it proposes the workers and their order,
+starts independent work in parallel after review, and shows what each worker
+needs or produced. The author can open, stop, or resume one worker without
+changing the others. A worker is one named operation in a reviewed plan. An
+attempt is one execution of that operation in its owning Project or Pack.
+See [ADR 0042](../architecture/decisions/0042-director-worker-sessions.md).
+
+**Chat and agent selection.** The Chief Director chat uses the Director
+agent. Each child session chat uses its selected agent, regardless of
+whether a Project or a Pack owns the work. Use the same child session
+controls for both owner types. Pack Chat activity cards show Pack activity,
+not Director worker controls.
+
+**Review and start.** In the Chief Director chat, the Director agent
+proposes supported operations and explicit dependencies. Main resolves exact
+targets, validates the graph, prepares disclosures through the owners, and
+rejects ambiguous targets, unsupported operations, or cycles. The model
+does not choose a fallback owner, send directly, or override a blocker.
+Show the plan revision, each worker's exact owner, agent, operation,
+first-turn input, expected output, and any dependency. For an input that
+does not exist yet, show the producer and exact output slot and say how the
+result enters the consumer's first turn. Main shows the resolved dependency
+in the child session's request details before dispatch. The author confirms
+the whole revision in the Chief Director chat or declines it. An edit
+invalidates the review. Main commits the whole confirmed revision before
+admitting any worker. Confirmation authorizes the listed starts in this
+app run; a repeated confirmation
+returns the recorded plan. Existing single-target Send, board waits and
+creation confirmations keep their release rules.
+
+**Admit each worker.** Main uses the shared admission rules in
+[ADR 0040](../architecture/decisions/0040-chief-director-admission.md).
+The Project or Pack supplies the exact binding and permissions. The selected
+agent's adapter supplies the resource claims for admission.
+Compare canonical file and root claims across owners and editions. Shared
+reads of stable data can overlap. A write conflicts with a read or write
+of the same file or an overlapping root. The read that freezes input also
+needs a claim. Compare exclusive resources such as a browser capture slot
+by physical resource, not owner name. Unknown claims block admission.
+Count reserved slots through start, input waits, Stop, and cleanup. Propose
+two isolated worker slots across owners for the first release, subject to
+each owner's and runtime's lower limits. The foreground limit stays one.
+Queue blocked workers without reserving execution resources. Show their
+blockers and links, and let independent workers pass them. Main rechecks
+affected workers on confirmed result, cleanup, or capacity changes and
+admits ready workers in reviewed plan order, using stable worker IDs to
+break ties. An owner must obtain a new claim before using an undeclared
+resource.
+
+**Bind dependencies to results.** Bind each edge to the producer owner,
+worker, exact attempt, and named output slot before the consumer starts.
+For a producer not yet admitted, use its planned first-attempt ID. The
+producer owner publishes an immutable output reference, schema version and
+content hash for that slot. Release the edge after the producer records
+success and cleanup, and the consumer owner verifies the reference, hash,
+schema and permission to read and use the exact output. Show the output
+reference in the child session chat for the consumer. A failed, stopped, or
+uncertain producer leaves its dependents blocked. A different attempt or
+result requires revised disclosure and confirmation for affected consumers.
+Cross-owner
+transfer requires both owners to authorize the disclosed artifact and its
+destination. Worker transcripts, credentials, and pending approvals are
+never dependency outputs.
+
+**Track and control each worker.** In the Chief Director chat and the
+child session chat for that worker, show **Queued** with its reason,
+**Starting**, **Running**, **Needs input**, **Stopping**, **Done**,
+**Failed**, **Interrupted**, **Recovery required**, or **Not sent**, as
+defined in [the worker lifecycle contract](#director-worker-lifecycle--proposed).
+Show an exact owner and session link as soon as the session exists. Let the
+author stop that worker from its row in the Chief Director chat or from its
+child session chat. **Stop** removes queued work from execution or stops
+the exact active attempt. Opening or switching chats never sends work. Main
+updates the views and links even with the monitor model offline. Director
+summarizes material changes from bounded status and result metadata, never
+another owner's transcript. Director presents a new plan for changes outside
+the reviewed plan.
+
+**Show decisions where work waits.** Show the exact question, action and
+scope in the child session chat and in the Chief Director chat's decision
+view. Use the same approval record in both places. Start confirmation
+grants no browser access, file change, Apply, acceptance, or publish
+permission. The owner checks policy on each effect. An approval for a pending
+action binds to the
+owner lifetime, attempt, request or tool call, action details and input
+revision. Decide it once through the owner. The owner orders the effect
+commit against Stop, input changes and owner retirement. At the commit
+point, revalidate the exact approval binding under that guard. If
+invalidation wins, perform no effect. If commit wins, record that effect
+as committed; Stop does not undo it. Restart invalidates pending approvals.
+The owner's existing durable permission settings retain their own rules.
+Denial rejects the exact effect, leaves other workers alone, and returns
+the decision to the worker. The worker reports a permitted alternative or
+ends with a reason. No model or dependency release grants approval.
+
+**Resume deliberately.** A restart restores plan history, worker links
+and unsettled attempts. Queued work shows **Not sent** and needs a new review.
+Restore claims before admitting work that could conflict. Attach to the
+exact live session when available, or open its saved records to reconcile
+the previous attempt. Do not replay a turn, tool call, approval, or queued
+start. After a stopped or interrupted attempt has ended and released its
+resources, offer **Resume** in the Chief Director chat and the child session
+chat. Show the last safe owner-approved checkpoint and current input.
+On confirmation, start a new attempt with a fresh first turn and new session.
+If no checkpoint exists, offer **Start again** with
+fresh disclosure after the same settlement checks. A change to input,
+target or authorization requires a new review. An unresolved outcome
+keeps its claims and offers **Reconcile**, not another start.
 
 ##### Chief Director scheduling and supervision (Accepted)
 
@@ -4071,6 +4247,68 @@ new orchestration runtime.
 
 ## Contracts and boundaries
 
+### Director worker lifecycle — Proposed
+
+- **Identity.** Main keeps the plan ID and revision, worker ID, start
+  action ID, attempt ID, owner request ID and reservation. Bind each attempt
+  to the registered owner ID and lifetime, exact Project and edition with
+  saved revisions and Pack version/hash pins, or exact Pack and writable
+  draft with saved draft revision and any pinned versions. Include the
+  owner operation, agent and model settings, frozen input reference/hash,
+  dependency bindings, and caller-assigned SDK session ID. Keep the SDK
+  user-message ID separate from the event ID. Save `data.messageId` when
+  the accepted `user.message` event supplies it during `sendAndWait`.
+  Main keeps references and outcomes; the owner stores input, output
+  and approvals.
+- **Agent preparation.** Main looks up the adapter by the selected agent ID.
+  The adapter loads that agent's runtime definition and prepares its model,
+  instructions, tools, input, and resource claims. Main rejects a missing
+  adapter rather than selecting a different agent. The owner type binds the
+  work to its workspace; it does not select a chat control.
+- **Before dispatch.** Under the same guard for Director and board
+  admission, recheck the review and owner, reserve claims, and commit
+  **Starting** before creating or sending to the session. A failed commit
+  sends nothing and releases unused claims. Deduplicate action IDs. Keep
+  at most one unsettled attempt per worker. Create the session outside the
+  guard. Then under the guard recheck Stop and the exact binding, commit
+  dispatch intent, and hand off the first `sendAndWait` call without
+  waiting for completion. If Stop or a binding change wins before intent,
+  send nothing. Clean up the exact session even if creation returns late;
+  hold claims until that cleanup settles. After intent, the send outcome
+  needs evidence. Stop targets that attempt and blocks new effects. Settle
+  the exact attempt without resending.
+- **Progress.** Subscribe before `sendAndWait`. The exact session's
+  accepted user message or owner start event establishes **Running**. An open owner
+  decision establishes **Needs input**. Match owner lifetime, attempt,
+  session and, where the event supplies it, originating message ID. Buffer
+  early events until the message is bound; after restart, recover a lost
+  acknowledgement from a unique root `user.message` with a message ID in
+  the exact reserved session. Without that identity, do not infer a result
+  from SDK history; follow **Reconcile**. Apply
+  ordered owner revisions and deduplicate SDK event IDs. Ignore older
+  revisions and retired bindings. Late events never reopen a terminal worker.
+- **Terminal evidence.** Use SDK `sendAndWait` for request-correlated
+  completion and pass the response schema for structured results. The owner
+  journals the outcome for the bound dispatch and cleanup of its callbacks,
+  tools, browser work and staging. **Done** requires SDK completion, a valid
+  result committed by the owner, and cleanup. A settled failed run shows
+  **Failed**. After dispatch, Stop aborts the exact session. Report
+  **Interrupted** after cancellation and cleanup, or the real result if
+  work finished first. An abort acknowledgement, timeout, or missing
+  session lookup is not settlement.
+- **Reconcile after restart.** Use SDK history for message identity and the
+  owner journal for completion and cleanup. The runtime does not retain
+  `session.idle` on disk. When no terminal record survives, confirm that
+  the exact attempt's runtime exited, then reconcile its owned resources and
+  effects against owner records and actual state. When every effect is
+  accounted for and cleanup is complete, record **Interrupted** and release
+  claims once, without declaring success. Unknown effects or cleanup keep
+  the attempt in **Recovery required** with claims held. When the journal
+  proves dispatch never started, settle after setup cleanup without
+  looking for a message.
+
+### Shared Chat and Canvas contracts
+
 CHAT-69 through CHAT-72 define the accepted product-wide interaction
 contract. The host owns shared task state, revision validation, and action
 authorization; Chat/A2UI and Canvas are views over that state. Agent-visible
@@ -4973,6 +5211,19 @@ Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
+### Director multi-worker acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Real workers run in parallel and Stop targets one worker. | Confirm two independent drafts in the same edition from the Chief Director chat on the pinned runtime. Hold both active with distinct SDK session IDs. Stop one from the Chief Director chat and delay cleanup. Its reservation stays held; the other worker keeps reporting progress and commits its own result. Repeat with independent Project and Pack operations and stop one from its child session chat. Open either child session without sending a message. | Planned |
+| The selected agent prepares the worker without owner-specific chat controls. | Review Project and Pack work with different registered agents. Verify that each child session uses its selected agent's model, instructions, tools, and claims. Verify that the Chief Director chat uses the Director agent. Check that the Chief Director chat and child session chats show worker controls and dependency details, and that Pack Chat activity cards and ordinary Project Chat do not expose these controls. Try an unregistered agent and verify that no worker starts. | Planned |
+| Stop or a binding change can win during session creation. | Pause SDK session creation. Stop the worker or change its bound input, then let creation return. Expect zero sends, cleanup of that exact session and reservation release after cleanup. Repeat after dispatch intent is committed: settle the exact attempt without another send. | Planned |
+| Admission uses real limits across Director and the board. | Race board **Start now** against a Director worker for the last slot. With free slots, race them for a write to the same file across editions. Expect one start and the correct capacity or file blocker. Repeat with a shared capture slot and an unknown claim. Add independent later work and observe it pass a blocked worker. | Planned |
+| The exact output releases its consumer. | Queue captions behind a narration attempt. Supply a result from another attempt, a changed hash, and a denied cross-owner transfer. Observe zero consumer starts. Publish the exact authorized output and settle its producer; observe one consumer start with the correct reference and bytes. Deliver duplicate notifications and reject a cyclic graph before any dispatch. | Planned |
+| Both chats use the same approval through the effect commit. | Double-confirm a plan in the Chief Director chat. Deny a worker's request in its child session chat. Verify that the denial appears in the Chief Director chat, each ready worker starts once, no denied effect occurs, and other workers continue. Pause the next approval resolver after its initial validation. Stop the worker or edit its bound input, then release the resolver. Observe zero protected effects. Restart and deliver the old approval from both chats; observe zero effects and no replay. | Planned |
+| Recovery finds exact attempts and resumes explicitly. | Interrupt the app before the Starting commit, after intent, after SDK acceptance but before the message ID is saved, and during cleanup. Observe no new sends and recovery of exact journaled results. With confirmed runtime exit and accounted-for effects, **Reconcile** reports **Interrupted** and releases claims. With an ambiguous effect, it keeps **Recovery required** and holds claims. Confirm **Resume** after settlement and inspect the new session's actual first-turn payload: it includes the reviewed checkpoint and current input, with no prior transcript or approval. | Planned |
+| Status comes from evidence. | Disable the monitor model, deliver a terminal event before the send acknowledgement, then repeat events and deliver older revisions and an event from a retired owner. Observe one current outcome, correct decision and session links, and no new starts. | Planned |
+
 ### Director chat and creation acceptance
 
 | Criterion | How to verify | State or evidence |
@@ -4982,6 +5233,9 @@ Failure and recovery checks remain Planned.
 | Project creation uses the confirmed details and selected parent (CHAT-94). | Enter incomplete and invalid details, then valid details and a path in Chat. Verify no picker before confirmation. Cancel the picker and check that nothing was written and the draft remains. Confirm again and pick a different parent. Verify one new child in that parent, the exact saved details, the Default edition, ownership and recent Project entry. Verify the new Project receives no automatic Story request or setup transcript. | Planned |
 | Each confirmed attempt creates at most one owner (CHAT-93/94). | Submit the same action concurrently. Race an edit, Stop or context retirement against a pending response, picker or commit. Interrupt after a commit but before the reply, then restart. Verify no stale write, one owner when commit completes, no replay, and recovery against the saved attempt. Fail metadata after commit and verify retry repairs metadata without creating a second owner. | Planned |
 | Project Stop and the first write have one order (CHAT-94). | Hold the durable target save, press Stop, then finish the save. Verify that the exact target has no child directory and the draft remains. Invert the order: let the guarded first write start before Stop and finish a valid commit. Verify Director reports the one created Project at the chosen target. | Planned |
+| Plan confirmation starts the disclosed owner session (CHAT-95). | Propose work for a verified existing owner with a different owner selected. Verify the review names the intended owner, agent and exact input. Decline or change the reviewed input and assert no session starts from that review. Confirm the current review twice and assert one SDK session with the selected owner profile and reviewed first turn, without a separate Send. | Planned |
+| Director tracks and controls individual sessions (CHAT-95). | Hold one owner busy, confirm work for it, and confirm independent work for another owner. Verify Queued and Running appear at the same time. Release the blocker, then have the owner request input and finish. Assert Director shows Running, Needs input and Done from owner events even with the monitor model offline. Open the exact session, stop a separate queued and running request, and verify no other work stops or sends again. | Planned |
+| A start failure stays visible (CHAT-95). | Create a Pack, then fail SDK session creation. Verify Director shows the created Pack, Failed with the cause, and no success status for the import. Interrupt after dispatch but before acknowledgment and verify recovery does not repeat the turn. Restart with queued work and assert no new owner turn. | Planned |
 
 ### Resource Chat acceptance (Planned)
 
@@ -5248,6 +5502,37 @@ initial helper failure and the completed verification results.
 | Text in a captured page that asks the agent to publish doesn't produce an approval or action. | Test with a seeded instruction in a capture. | Planned |
 
 ## Rollout and compatibility
+
+### Director multi-worker implementation order
+
+1. Reuse the board's isolated narration and caption runner and owner
+   journal. Add exact start, status, Stop, cleanup, and recovery reporting
+   for managed workers. Run one bounded interactive turn per attempt.
+   Save staged results for review; Apply follows the existing owner
+   approval. Register adapters by agent ID. Use the selected agent's
+   adapter to prepare its model, instructions, tools, and claims outside
+   the chat controls. Support one Pack operation after its adapter and
+   owner paths provide the same approval and cleanup evidence.
+2. Extend Director's durable store for reviewed plans and attempts. Wire
+   Director and the board to one check-and-reserve guard in Main. Restore
+   claims before accepting starts. Keep old timeline, ticket and session
+   records readable; loading them creates no authorization or worker.
+3. Give the existing Director model turn a typed plan proposal tool. Use
+   Main's deterministic release, dependency and recovery rules. Wire
+   plan review and start into the Chief Director chat. Show worker status,
+   dependencies, approvals, Stop and Resume there and in the child session
+   chats. Use the same records in both chats. Keep the board's separate
+   start and wait controls.
+4. Enable supported operations after the planned overlap, Stop, and
+   recovery checks on the pinned runtime. The existing Icon Pack import
+   browser-prompt failure affects import workers: their **Needs input**
+   state and decision link depend on the Pack owner's exact approval
+   record. The second-creation restart failure affects plans that create
+   an owner: admit those workers from the durable creation result, never
+   from sidebar discovery. Start with operations on existing owners and
+   keep these regressions on their owner paths.
+
+### Product-wide interaction rollout
 
 **Product-wide interaction amendment — Accepted.** Deliver CHAT-69 through
 CHAT-72 across the workflow inventory above. Replace static setup and

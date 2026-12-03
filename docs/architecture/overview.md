@@ -436,7 +436,8 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0038](./decisions/0038-app-owned-working-file-snapshots.md) | Edit app-owned Project and Pack working snapshots, not immutable bases or Git worktrees. | Proposed; acceptance Planned |
 | [ADR 0039](./decisions/0039-managed-project-import.md) | Import supported Projects and declared local assets into a managed destination without changing identity. | Proposed; acceptance Planned |
 | [ADR 0040](./decisions/0040-chief-director-admission.md) | Let the Chief Director coordinate requests and report owner progress. Main enforces start, queue, and permission rules. | Accepted; acceptance Planned |
-| [ADR 0041](./decisions/0041-director-creation-before-owner-routing.md) | Resolve creation intent before preparing owner context. Confirm in Director Chat and commit through the existing Project or Pack service. | Proposed; acceptance Planned |
+| [ADR 0041](./decisions/0041-director-creation-before-owner-routing.md) | Confirm creation and disclosed work in Director. Commit through the owner service and track each confirmed start through Director admission. | Proposed; acceptance Planned |
+| [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Director workers in isolated owner sessions. Reuse SDK execution and recovery with shared admission and per-worker controls. | Proposed; acceptance Planned |
 
 ## 10. Quality Requirements
 

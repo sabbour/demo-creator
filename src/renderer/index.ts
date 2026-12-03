@@ -139,6 +139,10 @@ import {
   type DirectorTimelineSnapshot,
   type DirectorWorkRow,
 } from "../shared/director.js";
+import type {
+  DirectorWorkerAttempt,
+  DirectorWorkerSnapshot,
+} from "../shared/director-workers.js";
 import {
   buildDirectorTargetOptions,
   DirectorCreationController,
@@ -153,13 +157,14 @@ import {
   runDirectorCandidateAction,
   type DirectorCandidateRetirementState,
   directorTimelineStatusLabel,
+  directorTimelineActivityView,
+  directorTimelineMessageUpdates,
   insertDirectorVoiceText,
   directorCreationKind,
   directorExplicitCreationKind,
   directorCreationIsInformation,
   directorUsesCreationRoute,
   prepareDirectorComposerMessage,
-  sendDirectorIconPackNextAction,
   shouldSendOnComposerKeydown,
 } from "./director-composer.js";
 import type {
@@ -1245,6 +1250,13 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
 
 async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
   if (owner.kind === "pack") {
+    if (owner.lifecycle !== "accepted") {
+      const load = owner.id.startsWith("icon-workspace-")
+        ? window.demoCreator.loadPackIconCollection(owner.id)
+        : window.demoCreator.loadPackWorkspace(owner.id);
+      await load.catch(() => null);
+      await refreshLibraryConversationItems();
+    }
     const rows = sidebarPackRows();
     const row = owner.lifecycle === "accepted"
       ? rows.find((item) => item.packId === owner.id)
@@ -2262,6 +2274,7 @@ let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
 let directorTimeline: DirectorTimelineSnapshot | null = null;
+let directorWorkers: DirectorWorkerSnapshot = { plans: [], attempts: [], approvals: [] };
 const directorDrafts = new DirectorDraftStore();
 let directorSelectedTargetKey: string | null = null;
 let directorPreparedSend: DirectorPreparedSend | null = null;
@@ -2281,7 +2294,6 @@ const directorCreation = new DirectorCreationController({
   await openDirectorCreationResult(state);
 });
 const directorCreationFieldDrafts = new Map<string, Record<string, string>>();
-const directorCreationNextActionsSent = new Set<string>();
 
 async function openDirectorCreationResult(state: DirectorCreationState): Promise<void> {
   const result = state.result;
@@ -2295,15 +2307,6 @@ async function openDirectorCreationResult(state: DirectorCreationState): Promise
       item.drafts.some((draft) =>
         ("workspaceId" in draft.item && draft.item.workspaceId === result.workspaceId)));
     if (row) await openSidebarPack(row, false, result.workspaceId);
-    if (row && packChatWorkspaceSnapshot &&
-        packChatWorkspaceSnapshot.workspaceId === result.workspaceId) {
-      await sendDirectorIconPackNextAction(
-        state,
-        packChatWorkspaceBinding(packChatWorkspaceSnapshot),
-        window.demoCreator,
-        directorCreationNextActionsSent,
-      );
-    }
     directorCreationResultMessage = row
       ? "Pack created and opened."
       : "Pack created.";
@@ -16314,15 +16317,10 @@ function renderContent(): void {
     layout.className = "director-welcome director-mock-split";
 
     const targetOptions = buildDirectorTargetOptions(directorProjection);
-    const selectedTarget =
-      targetOptions.find((item) => item.key === directorSelectedTargetKey) ??
-      targetOptions.find((item) => item.ready) ??
-      targetOptions[0] ??
-      null;
-    if (selectedTarget && directorSelectedTargetKey !== selectedTarget.key) {
-      directorSelectedTargetKey = selectedTarget.key;
-    }
-    const activeDraftKey = selectedTarget ? selectedTarget.key : "director:unselected";
+    // Only an explicit @-reference sets a target hint. The main process Director chooses the owner.
+    const targetHint = targetOptions.find((item) => item.key === directorSelectedTargetKey) ?? null;
+    const ownerAvailable = targetOptions.some((item) => item.ready);
+    const activeDraftKey = targetHint ? targetHint.key : "director:unselected";
 
     const threadPane = document.createElement("section");
     threadPane.className = "director-pane director-thread-pane";
@@ -16367,6 +16365,8 @@ function renderContent(): void {
     if (directorPreparedSend) {
       thread.append(renderDirectorDisclosureCard(directorPreparedSend));
     }
+    const workerCards = renderDirectorWorkerCards();
+    if (workerCards) thread.append(workerCards);
     if (directorCreation.prepared) {
       thread.append(renderDirectorCreationDisclosure(directorCreation.prepared));
     }
@@ -16397,7 +16397,7 @@ function renderContent(): void {
             message,
             modelId: selectedModelId,
             mode: directorExecutionMode,
-            ownerSelected: Boolean(selectedTarget),
+            ownerSelected: ownerAvailable,
             kind,
             ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
           }).then(() => {
@@ -16419,7 +16419,7 @@ function renderContent(): void {
           !copilotReady || !selectedModelId) return;
       const text = directorDrafts.get(activeDraftKey).trim();
       if (!text) return;
-      const useCreation = directorUsesCreationRoute(text, Boolean(selectedTarget));
+      const useCreation = directorUsesCreationRoute(text, ownerAvailable);
       if (useCreation) {
         directorSendPending = true;
         directorSendError = "";
@@ -16427,14 +16427,14 @@ function renderContent(): void {
         renderContent();
         try {
           const modelId = selectedModelId || modelChoices[0]?.id || "";
-          const kind = selectedTarget
+          const kind = ownerAvailable
             ? directorExplicitCreationKind(text)
             : directorCreationKind(text);
           await directorCreation.prepare({
             message: text,
             modelId,
             mode: directorExecutionMode,
-            ownerSelected: Boolean(selectedTarget),
+            ownerSelected: ownerAvailable,
             ...(!kind && directorCreationIsInformation(text) ? { route: "information" as const } : {}),
             ...(kind ? { kind } : {}),
             ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
@@ -16452,7 +16452,6 @@ function renderContent(): void {
         }
         return;
       }
-      if (!selectedTarget?.ready) return;
       const selectedPackReferenceKeys = [...(
         directorPackReferenceSelections.get(activeDraftKey) ?? []
       )];
@@ -16489,7 +16488,7 @@ function renderContent(): void {
         const prepared = await prepareDirectorComposerMessage(
           (request) => window.demoCreator.prepareDirectorSend(request),
           {
-          target: selectedTarget.target,
+          ...(targetHint?.ready ? { target: targetHint.target } : {}),
           message: directorDrafts.get(activeDraftKey),
           modelId,
           ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {}),
@@ -16518,7 +16517,7 @@ function renderContent(): void {
           },
         );
         if (generation !== directorPrepareGeneration ||
-            directorSelectedTargetKey !== recipientKey) return;
+            (directorSelectedTargetKey ?? "director:unselected") !== recipientKey) return;
         const nowAvailable = new Set(libraryAcceptedItems.map((item) =>
           `${item.packId}@${item.version}:${item.contentHash}`));
         if (selectedPackReferenceKeys.some((key) => !nowAvailable.has(key))) {
@@ -16540,32 +16539,11 @@ function renderContent(): void {
     });
     const recipient = document.createElement("div");
     recipient.className = "director-recipient";
-    recipient.append(textElement("span", "To", "director-to-label"));
-    if (targetOptions.length > 0) {
-      const select = document.createElement("select");
-      select.className = "director-recipient-select";
-      select.setAttribute("aria-label", "Target workspace");
-      for (const option of targetOptions) {
-        const opt = document.createElement("option");
-        opt.value = option.key;
-        opt.textContent = option.label;
-        opt.selected = selectedTarget?.key === option.key;
-        select.append(opt);
-      }
-      select.addEventListener("change", () => {
-        if (!cancelVoiceBeforeComposerSwitch()) return;
-        directorSelectedTargetKey = select.value;
-        directorPrepareGeneration += 1;
-        directorSendPending = false;
-        directorPreparedSend = null;
-        directorSendError = "";
-        renderContent();
-      });
-      recipient.append(select);
-    } else {
-      recipient.append(textElement("strong", "No verified target", "director-recipient-name"));
-    }
-
+    recipient.append(textElement(
+      "span",
+      "Chief Director chooses the Project or Pack for your message.",
+      "director-to-label",
+    ));
     const composerInner = document.createElement("div");
     composerInner.className = "director-composer-inner";
     const textarea = document.createElement("textarea");
@@ -16576,9 +16554,7 @@ function renderContent(): void {
     textarea.value = directorDrafts.get(activeDraftKey);
     textarea.disabled = directorSendPending;
     textarea.setAttribute("aria-label", "Message Chief Director");
-    textarea.placeholder = selectedTarget?.ready
-      ? `Message ${selectedTarget.label}…`
-      : "Describe a new Project or Pack…";
+    textarea.placeholder = "Message Chief Director…";
     textarea.addEventListener("compositionstart", () => {
       directorComposerComposing = true;
     });
@@ -16675,9 +16651,9 @@ function renderContent(): void {
       },
       onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open),
     });
-    controls.append(composerSettings.host, copilotUsageControl, chatMicrophone);
-    if (selectedTarget?.target.kind === "project" &&
-        project?.id === selectedTarget.target.projectId &&
+    controls.append(composerSettings.host, copilotUsageControl);
+    if (targetHint?.target.kind === "project" &&
+        project?.id === targetHint.target.projectId &&
         project.references.length) {
       const attachmentMenu = document.createElement("details");
       attachmentMenu.className = "director-attachment-menu";
@@ -16699,10 +16675,10 @@ function renderContent(): void {
       }
       controls.append(attachmentMenu);
     }
-    if (selectedTarget?.target.kind === "pack" &&
-        selectedTarget.target.lifecycle !== "accepted" &&
-        !selectedTarget.target.workspaceId?.startsWith("icon-") &&
-        !selectedTarget.target.packId.startsWith("icon-")) {
+    if (targetHint?.target.kind === "pack" &&
+        targetHint.target.lifecycle !== "accepted" &&
+        !targetHint.target.workspaceId?.startsWith("icon-") &&
+        !targetHint.target.packId.startsWith("icon-")) {
       const attachmentMenu = document.createElement("details");
       attachmentMenu.className = "director-attachment-menu";
       attachmentMenu.append(textElement("summary", "Accepted Pack references"));
@@ -16728,15 +16704,14 @@ function renderContent(): void {
       }
       controls.append(attachmentMenu);
     }
+    controls.append(chatMicrophone);
     const send = button("", () => {
       void submitPrepare();
     }, {
       className: "button button-primary icon-button director-send",
       iconName: "send",
       ariaLabel: "Send message",
-      disabled: (Boolean(selectedTarget) && !selectedTarget?.ready &&
-          !directorUsesCreationRoute(textarea.value.trim(), Boolean(selectedTarget))) ||
-        directorSendPending ||
+      disabled: directorSendPending ||
         !copilotReady || !selectedModelId ||
         Boolean(localVoiceController?.sendBlocked),
     });
@@ -16747,8 +16722,8 @@ function renderContent(): void {
     renderMentionPicker();
     composerInner.append(slashPicker, mentionPicker);
     composer.append(recipient);
-    if (selectedTarget && !selectedTarget.ready && selectedTarget.reason) {
-      composer.append(textElement("p", selectedTarget.reason, "director-send-note"));
+    if (targetHint && !targetHint.ready && targetHint.reason) {
+      composer.append(textElement("p", targetHint.reason, "director-send-note"));
     }
     if (directorSendError) {
       composer.append(textElement("p", directorSendError, "director-send-error"));
@@ -16847,6 +16822,110 @@ function renderContent(): void {
     return article;
   }
 
+  function directorWorkerStatusLabel(attempt: DirectorWorkerAttempt): string {
+    const labels: Record<DirectorWorkerAttempt["status"], string> = {
+      queued: "Queued",
+      starting: "Starting",
+      running: "Running",
+      "needs-input": "Needs input",
+      stopping: "Stopping",
+      done: "Done",
+      failed: "Failed",
+      interrupted: "Interrupted",
+      "recovery-required": "Recovery required",
+      "not-sent": "Not sent",
+    };
+    return labels[attempt.status];
+  }
+
+  function renderDirectorWorkerCards(): HTMLElement | null {
+      if (!directorWorkers.attempts.length) return null;
+      const section = document.createElement("section");
+      section.className = "director-worker-list";
+      section.append(textElement("h2", "Child sessions"));
+      for (const attempt of directorWorkers.attempts.slice().sort((left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt))) {
+        const proposal = directorWorkers.plans
+          .find((plan) => plan.id === attempt.planId)?.workers
+          .find((worker) => worker.workerId === attempt.workerId);
+        const article = document.createElement("article");
+        article.className = `director-worker-card director-worker-${attempt.status}`;
+        article.append(
+          textElement("strong", proposal
+            ? `${proposal.ownerLabel} · ${directorWorkerStatusLabel(attempt)}`
+            : directorWorkerStatusLabel(attempt)),
+          textElement("p", `${proposal?.agent ?? "Agent"} · ${proposal?.operation ?? attempt.workerId}`),
+        );
+        if (proposal?.dependencies.length) {
+          article.append(textElement(
+            "p",
+            `Depends on ${proposal.dependencies.map((item) =>
+              `${item.workerId}:${item.slot}`).join(", ")}`,
+            "director-worker-detail",
+          ));
+        }
+
+        if (attempt.error) article.append(textElement("p", attempt.error, "director-worker-error"));
+        const controls = document.createElement("div");
+        controls.className = "director-worker-actions";
+        if (["queued", "starting", "running", "needs-input"].includes(attempt.status)) {
+          controls.append(button("Stop", () => {
+            void window.demoCreator.stopDirectorWorker({ attemptId: attempt.id })
+              .then((snapshot) => {
+                directorWorkers = snapshot;
+                renderContent();
+              })
+              .catch((error: unknown) =>
+                setNotice(rendererErrorText(error, "The worker could not be stopped."), true));
+          }, { className: "button" }));
+        }
+        if (["interrupted", "failed"].includes(attempt.status) && attempt.cleanupSettled) {
+          controls.append(button("Resume", () => {
+            void window.demoCreator.resumeDirectorWorker({ attemptId: attempt.id })
+              .then((snapshot) => {
+                directorWorkers = snapshot;
+                renderContent();
+              })
+              .catch((error: unknown) =>
+                setNotice(rendererErrorText(error, "The worker could not be resumed."), true));
+          }, { className: "button" }));
+        }
+        article.append(controls);
+        section.append(article);
+      }
+      for (const approval of directorWorkers.approvals.filter((item) => item.state === "pending")) {
+        const card = document.createElement("article");
+        card.className = "director-worker-approval";
+        card.append(
+          textElement("strong", "Worker action needs approval"),
+          textElement("p", approval.action),
+        );
+        const actions = document.createElement("div");
+        actions.className = "director-worker-actions";
+        actions.append(button("Approve", () => {
+          void window.demoCreator.approveDirectorWorkerEffect({
+            approvalId: approval.id,
+            decision: "approved",
+          }).then((snapshot) => {
+            directorWorkers = snapshot;
+            renderContent();
+          });
+        }, { className: "button button-primary" }));
+        actions.append(button("Deny", () => {
+          void window.demoCreator.approveDirectorWorkerEffect({
+            approvalId: approval.id,
+            decision: "denied",
+          }).then((snapshot) => {
+            directorWorkers = snapshot;
+            renderContent();
+          });
+        }, { className: "button" }));
+        card.append(actions);
+        section.append(card);
+      }
+      return section;
+  }
+
   function renderDirectorTimelineStatusCard(entry: DirectorTimelineEntry): HTMLElement {
     const card = document.createElement("article");
     card.className = "director-message director-timeline-card";
@@ -16862,7 +16941,34 @@ function renderContent(): void {
     if (entry.blockerMessage) {
       content.append(textElement("p", entry.blockerMessage));
     }
-    for (const update of entry.assistantUpdates) {
+    if (entry.workerPlan) {
+      const plan = entry.workerPlan;
+      const review = document.createElement("section");
+      review.className = "director-worker-plan";
+      review.append(
+        textElement("strong", `Worker plan revision ${plan.revision}`),
+        ...plan.workers.map((worker) =>
+          textElement("p", `${worker.ownerLabel} · ${worker.operation} · ${worker.agent}`)),
+      );
+      const confirm = button("Confirm and start workers", () => {
+        void window.demoCreator.startDirectorWorkerPlan({
+          ...plan,
+          confirmedAt: new Date().toISOString(),
+        }).then((snapshot) => {
+          directorWorkers = snapshot;
+          renderContent();
+        }).catch((error: unknown) =>
+          setNotice(rendererErrorText(error, "The worker plan could not be started."), true));
+      }, { className: "button button-primary" });
+      review.append(confirm);
+      content.append(review);
+    }
+
+    const activityView = directorTimelineActivityView(entry);
+    if (activityView) {
+      content.append(fluentPackChatActivity(activityView).host);
+    }
+    for (const update of directorTimelineMessageUpdates(entry)) {
       const updateRow = document.createElement("section");
       updateRow.className = "director-progress-step";
       updateRow.append(
@@ -23713,8 +23819,16 @@ window.demoCreator.onDirectorTimelineChanged?.((snapshot) => {
   if (terminalChanged) void refreshCopilotUsage(true);
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
+window.demoCreator.onDirectorWorkersChanged?.((snapshot) => {
+  directorWorkers = snapshot;
+  if (isHomeDestination() && directorDestination === "chief-director") renderContent();
+});
 void window.demoCreator.loadDirectorTimeline?.().then((snapshot) => {
   directorTimeline = snapshot;
+  if (isHomeDestination() && directorDestination === "chief-director") renderContent();
+});
+void window.demoCreator.loadDirectorWorkers?.().then((snapshot) => {
+  directorWorkers = snapshot;
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 window.demoCreator.onDirectorDecisionsChanged?.(() => {

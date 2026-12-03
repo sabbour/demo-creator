@@ -91,6 +91,7 @@ export interface DirectorCreationServiceOptions {
     revision: number;
     warnings: string[];
   }>;
+  onPackCreated?(state: DirectorCreationState): Promise<void>;
   now?: () => Date;
 }
 
@@ -560,7 +561,7 @@ export class DirectorCreationService {
         lifetimeId: state.lifetimeId,
         isCurrent: () => this.isCurrent(state),
       });
-      return this.finish(state, {
+      const finished = await this.finish(state, {
         kind: "pack",
         ownerId: result.ownerId,
         packId: result.packId,
@@ -578,6 +579,10 @@ export class DirectorCreationService {
           structuredValues: directorCreationCurrentValues(state.proposal, null),
         },
       });
+      if (state.proposal.packKind === "icons") {
+        await this.options.onPackCreated?.(finished);
+      }
+      return finished;
     } catch (error) {
       const live = this.require(state.attemptId).state;
       if (live.stopped) throw error;

@@ -21,6 +21,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
 import { CopilotService } from "./copilot.js";
+import { CopilotClient } from "@github/copilot-sdk";
 import { reportDiagnosticLoggingFailure } from "./copilot-diagnostics.js";
 import { z } from "zod";
 import { ResourceService } from "./resource-service.js";
@@ -124,6 +125,13 @@ import { registerDirectorIpc } from "./director-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
 import { DirectorBoardStore } from "./director-board-store.js";
 import { DirectorBoardQueue } from "./director-board.js";
+import { DirectorAdmissionGuard } from "./director-admission.js";
+import {
+  DirectorWorkerService,
+  registerDirectorWorkerIpc,
+} from "./director-workers.js";
+import { DirectorAgentAdapterRegistry } from "./director-agent-adapters.js";
+import { directorWorkerIpcChannels } from "../shared/director-workers.js";
 import { registerDirectorBoardIpc } from "./director-board-ipc.js";
 import { ProjectBoardRuntime } from "./director-board-runtime.js";
 import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
@@ -131,6 +139,7 @@ import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./directo
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import {
   DirectorSendService,
+  type DirectorTargetCandidate,
   directorPackTaskName,
   directorOwnerStreamEvent,
   directorTimelineMaterialKey,
@@ -2107,6 +2116,7 @@ registerWelcomeChatIpcHandlers({
 });
 
 const directorSetupAbortControllers = new Map<string, AbortController>();
+let directorSend: DirectorSendService | undefined;
 const directorCreation = new DirectorCreationService({
   userDataDirectory: app.getPath("userData"),
   isModelAvailable: (modelId) => copilot.isModelAvailable(modelId),
@@ -2169,6 +2179,30 @@ const directorCreation = new DirectorCreationService({
   stopSetup: async (requestId) => {
     directorSetupAbortControllers.get(requestId)?.abort();
     await copilot.abortCurrentRequest();
+  },
+  onPackCreated: async (state) => {
+    const result = state.result;
+    const nextAction = result?.nextAction;
+    if (!directorSend || result?.kind !== "pack" || !nextAction ||
+        nextAction.target.kind !== "pack" || !nextAction.target.workspaceId) {
+      return;
+    }
+    await directorSend.startConfirmedCreation({
+      startKey: `${state.attemptId}:${state.proposalRevision}:icon-import`,
+      target: {
+        kind: "pack",
+        packId: result.ownerId,
+        lifecycle: "draft",
+        workspaceId: nextAction.target.workspaceId,
+        ...(typeof nextAction.target.draftRevision === "number"
+          ? { draftRevision: nextAction.target.draftRevision }
+          : {}),
+      },
+      message: nextAction.requestText,
+      modelId: state.modelId,
+      mode: state.mode,
+      disclosedFirstTurn: nextAction.requestText,
+    });
   },
   createProject: (event, project, attempt) =>
     createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, {
@@ -2310,6 +2344,9 @@ const directorCreation = new DirectorCreationService({
       } else {
         throw error;
       }
+    }
+    if (packOwners.getBinding(window)?.workspaceId !== snapshot.workspaceId) {
+      throw new Error("The Pack was created but its workspace owner is unavailable. Open the Pack again.");
     }
     return {
       ownerId: snapshot.workspaceId,
@@ -2480,7 +2517,6 @@ const directorBoardRuntime = new ProjectBoardRuntime({
     });
   },
 });
-let directorSend: DirectorSendService | undefined;
 let lastDirectorMaterialTimeline = "";
 const activeDirectorOwnerRequests = new Map<string,
   | { kind: "project"; requestId: string; ownerId: string; ownerEpoch: string; lastStreamRevision?: number; terminalStream?: boolean }
@@ -2499,10 +2535,69 @@ function forwardDirectorOwnerStream(event: ChatStreamEvent): void {
   const ownerEvent = directorOwnerStreamEvent(owner, directorRequestId, event);
   if (ownerEvent) void directorSend?.recordOwnerEvent(ownerEvent);
 }
+const directorAdmission = new DirectorAdmissionGuard(2);
+const directorAgentAdapters = new DirectorAgentAdapterRegistry();
+directorAgentAdapters.register({
+  id: "pack-icons-chat",
+  taskName: () => "pack-icons-chat",
+  prepare: async ({ proposal, checkpoint, runtime }) => {
+    const preference = await appSettingsStore.getChatModelPreference();
+    const modelId = preference.preference?.modelId ?? copilot.status().models[0]?.id;
+    if (!modelId) throw new Error("A structured-output Copilot model is unavailable.");
+    const inventory = await packWorkspaces.listDirectorInventory();
+    const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
+    if (!owner || owner.lifecycle !== "draft" || owner.state === "running") {
+      throw new Error("The exact Pack owner is not available for this worker.");
+    }
+    const agentRuntime = runtime("pack-icons-chat");
+    return {
+      modelId,
+      ...(preference.preference?.reasoningEffort
+        ? { reasoningEffort: preference.preference.reasoningEffort as never }
+        : {}),
+      instructions: agentRuntime.taskInstructions,
+      input: { operation: proposal.operation, ownerId: proposal.ownerId, value: proposal.input },
+      ...(checkpoint ? { checkpoint } : {}),
+      tools: agentRuntime.tools,
+      availableTools: agentRuntime.tools.map((tool) => tool.name),
+      claims: proposal.claims,
+      agentRuntime,
+    };
+  },
+});
+directorAgentAdapters.register({
+  id: "pack-components-chat",
+  taskName: () => "pack-components-chat",
+  prepare: async ({ proposal, checkpoint, runtime }) => {
+    const preference = await appSettingsStore.getChatModelPreference();
+    const modelId = preference.preference?.modelId ?? copilot.status().models[0]?.id;
+    if (!modelId) throw new Error("A structured-output Copilot model is unavailable.");
+    const inventory = await packWorkspaces.listDirectorInventory();
+    const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
+    if (!owner || owner.lifecycle !== "draft" || owner.state === "running") {
+      throw new Error("The exact Pack owner is not available for this worker.");
+    }
+    const agentRuntime = runtime("pack-components-chat");
+    return {
+      modelId,
+      ...(preference.preference?.reasoningEffort
+        ? { reasoningEffort: preference.preference.reasoningEffort as never }
+        : {}),
+      instructions: agentRuntime.taskInstructions,
+      input: { operation: proposal.operation, ownerId: proposal.ownerId, value: proposal.input },
+      ...(checkpoint ? { checkpoint } : {}),
+      tools: agentRuntime.tools,
+      availableTools: agentRuntime.tools.map((tool) => tool.name),
+      claims: proposal.claims,
+      agentRuntime,
+    };
+  },
+});
 const directorBoard = new DirectorBoardQueue({
   store: new DirectorBoardStore(app.getPath("userData")),
   runtime: directorBoardRuntime,
-  externalClaims: () => directorSend?.activeClaims() ?? [],
+  admission: directorAdmission,
+  externalClaims: () => [],
   onChanged: () => {
     invalidateDirector();
     void directorSend?.recheckQueue().catch(() => {});
@@ -2514,10 +2609,94 @@ registerDirectorBoardIpc({
   board: directorBoard,
   onChanged: () => invalidateDirector(),
 });
+const directorWorkers = new DirectorWorkerService({
+  userDataDirectory: app.getPath("userData"),
+  admission: directorAdmission,
+  clientFactory: (options) => {
+    const client = new CopilotClient(options);
+    return {
+      start: () => client.start(),
+      stop: () => client.stop(),
+      getAuthStatus: () => client.getAuthStatus(),
+      listModels: () => client.listModels(),
+      createSession: async (config) => {
+        const session = await client.createSession(config);
+        return {
+          on: (type: string, listener: (event: unknown) => void) =>
+            session.on(type as never, listener as never),
+          getEvents: () => session.getEvents(),
+          sendAndWait: ((...args: unknown[]) =>
+            (session.sendAndWait as (...values: unknown[]) => Promise<unknown>)(...args)) as never,
+          abort: () => session.abort(),
+          disconnect: () => session.disconnect(),
+        };
+      },
+      resumeSession: async (id, config) => {
+        const session = await client.resumeSession(id, config);
+        return {
+          on: (type: string, listener: (event: unknown) => void) =>
+            session.on(type as never, listener as never),
+          getEvents: () => session.getEvents(),
+          sendAndWait: (() => Promise.reject(new Error("Recovery must not send."))) as never,
+          abort: () => session.abort(),
+          disconnect: () => session.disconnect(),
+        };
+      },
+    };
+  },
+  runtime: {
+    prepare: async (proposal, checkpoint) => {
+      const adapter = directorAgentAdapters.get(proposal.agent);
+      const prepared = await adapter.prepare({
+        proposal,
+        ...(checkpoint ? { checkpoint } : {}),
+        runtime: (taskName) => copilot.getAgentTaskRuntime(taskName),
+      });
+      return { proposal, ...prepared };
+    },
+  },
+  ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
+  onChanged: () => {
+    const window = mainWindow;
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+      void directorWorkers.load().then((snapshot) =>
+        window.webContents.send(directorWorkerIpcChannels.changed, snapshot));
+    }
+  },
+});
+registerDirectorWorkerIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  service: directorWorkers,
+});
 directorSend = new DirectorSendService({
   userDataDirectory: app.getPath("userData"),
   ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
-  externalClaims: () => directorBoard.activeClaims(),
+  admission: directorAdmission,
+  externalClaims: () => [],
+  listTargetCandidates: async () => {
+    const status = copilot.status();
+    const candidates: DirectorTargetCandidate[] = [];
+    if (projectStore.hasOpenProject()) {
+      const context = projectStore.getOpenProjectContext();
+      const edition = context.project.editions[0];
+      if (edition) {
+        candidates.push({
+          target: { kind: "project", projectId: context.project.id, editionId: edition.id },
+          label: context.project.name,
+          ready: status.ready && !projectOperationBusy(),
+        });
+      }
+    }
+    for (const item of await packWorkspaces.listDirectorInventory()) {
+      candidates.push({
+        target: { kind: "pack", packId: item.ownerId, lifecycle: item.lifecycle },
+        label: item.label,
+        ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
+      });
+    }
+    return candidates;
+  },
   resolveOwner: async (target) => {
     const status = copilot.status();
     if (target.kind === "project") {
@@ -2685,6 +2864,7 @@ directorSend = new DirectorSendService({
         : review.contextSummary,
       summary: `Pack ${owner.ownerLabel}`,
       preparedHandle: { kind: "pack", binding: review.binding, reviewId: review.reviewId },
+      firstTurn: review.prompt,
     };
   },
   dispatchOwnerRequest: async (owner, entry) => {
@@ -2735,6 +2915,16 @@ directorSend = new DirectorSendService({
     if (!win) {
       return { accepted: false, reasonCode: "unavailable", blockerMessage: "Window unavailable." };
     }
+    const stopObservingSession = copilot.observeOwnerSessionStart(
+      handle.binding.workspaceId,
+      async (sessionId, taskName) => {
+        if (taskName !== "pack-icons-chat" &&
+            taskName !== "pack-components-chat") {
+          throw new Error(`Unexpected Pack owner task "${taskName}".`);
+        }
+        await directorSend?.recordDispatchStarted(requestId, sessionId);
+      },
+    );
     try {
       activeDirectorOwnerRequests.set(requestId, {
         kind: "pack",
@@ -2790,6 +2980,7 @@ directorSend = new DirectorSendService({
         blockerMessage: error instanceof Error ? error.message : "Pack send failed.",
       };
     } finally {
+      stopObservingSession();
       activeDirectorOwnerRequests.delete(requestId);
     }
   },
@@ -2899,6 +3090,8 @@ registerWorkspaceFilesIpc({
 void directorBoard.recover()
   .then(() => invalidateDirector())
   .catch((error: unknown) => console.error("Task board recovery failed:", error));
+void directorWorkers.recover()
+  .catch((error: unknown) => console.error("Director worker recovery failed:", error));
 projectStore.onDidChange(() => {
   void directorBoard.recheckWaits()
     .catch((error: unknown) => console.error("Task board wait refresh failed:", error));

@@ -11,7 +11,6 @@ import {
 } from "../src/main/director-creation-setup.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type { DirectorCreationState } from "../src/shared/director-creation.js";
-import { sendDirectorIconPackNextAction } from "../src/renderer/director-composer.js";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import type { SessionConfig } from "@github/copilot-sdk";
 
@@ -31,6 +30,7 @@ async function harness(
     resolveRoute?: (request: any) => Promise<any>;
     setupBlock?: Promise<void>;
     runSetup?: (request: any, isCurrent: () => boolean) => Promise<unknown>;
+    onPackCreated?: (state: DirectorCreationState) => Promise<void>;
     recordSetupDiagnostic?: (details: {
       cause: string;
       error: string;
@@ -92,6 +92,7 @@ async function harness(
             warnings: [],
           };
     },
+    ...(options.onPackCreated ? { onPackCreated: options.onPackCreated } : {}),
   });
   return {
     directory,
@@ -126,63 +127,25 @@ test("Director creation works with zero owners and resolves before owner prepara
   }
 });
 
-test("Director sends a confirmed icon Pack request exactly once", async () => {
-  const workspaceId = "icon-workspace-attempt-1";
-  const binding = {
-    workspaceId,
-    expectedWorkspaceRevision: 0,
-    requestId: null,
-    candidateId: null,
-    expectedCandidateRevision: null,
-    candidateHash: null,
-    browserEpoch: null,
-  };
-  const state = {
-    attemptId: "attempt-1",
-    lifetimeId: "lifetime-1",
-    modelId: "model",
-    mode: "interactive",
-    result: {
-      kind: "pack",
-      ownerId: workspaceId,
-      workspaceId,
-      packId: "icon-pack",
-      warnings: [],
-      nextAction: {
-        target: { kind: "pack", packId: workspaceId, lifecycle: "draft", workspaceId },
-        requestText: "Import all Azure icons.",
-        structuredValues: {},
-      },
-    },
-  } as unknown as DirectorCreationState;
-  const sent = new Set<string>();
-  let prepareCalls = 0;
-  let sendCalls = 0;
-  let messages: any[] = [];
-  const api = {
-    loadPackChat: async () => ({ messages } as any),
-    preparePackChat: async () => {
-      prepareCalls += 1;
-      return { binding, reviewId: "review-1" };
-    },
-    sendPackChat: async () => {
-      sendCalls += 1;
-      messages = [{ role: "user", text: "Import all Azure icons." }];
-      return { messages } as any;
-    },
-  };
-  assert.equal(await sendDirectorIconPackNextAction(state, binding, api, sent), true);
-  assert.equal(await sendDirectorIconPackNextAction(state, binding, api, sent), false);
-  assert.equal(prepareCalls, 1);
-  assert.equal(sendCalls, 1);
-  assert.equal(await sendDirectorIconPackNextAction(
-    state,
-    binding,
-    api,
-    new Set<string>(),
-  ), false);
-  assert.equal(prepareCalls, 1);
-  assert.equal(sendCalls, 1);
+test("Director routes a committed icon Pack start without sidebar data", async () => {
+  let created: DirectorCreationState | undefined;
+  const h = await harness({
+    onPackCreated: async (state) => { created = structuredClone(state); },
+  });
+  try {
+    const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
+    assert.equal("status" in sent && sent.status, "review");
+    const result = await h.service.confirm({} as never, {
+      attemptId: sent.attemptId,
+      proposalRevision: sent.proposalRevision,
+      lifetimeId: sent.lifetimeId,
+    });
+    assert.equal(result.status, "created");
+    assert.equal(created?.result?.kind, "pack");
+    assert.equal(created?.result?.nextAction?.requestText, "Create a new Pack for Azure icons");
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
 });
 
 test("Director Pack setup registers no canvas or browser tools", async () => {
@@ -235,6 +198,72 @@ test("Director Pack setup registers no canvas or browser tools", async () => {
     assert.equal(config?.tools?.length ?? 0, 0);
     assert.equal(config?.canvases?.length ?? 0, 0);
     assert.equal(config?.canvasProvider, undefined);
+  } finally {
+    await service.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Director icon work starts a separate Pack agent SDK session", async () => {
+  const directory = await mkdtemp(path.join(process.cwd(), ".director-icon-session-test-"));
+  const configs: SessionConfig[] = [];
+  let sentPrompt = "";
+  let createCalls = 0;
+  const client: DraftClient = {
+    start: async () => {},
+    stop: async () => [],
+    getAuthStatus: async () => ({
+      isAuthenticated: true,
+      authType: "user",
+      host: "https://github.com",
+      login: "alice",
+    }),
+    listModels: async () => [{
+      id: "model-live",
+      name: "Live model",
+      capabilities: {
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
+        limits: { max_context_window_tokens: 10000 },
+      },
+    } as any],
+    createSession: async (config) => {
+      createCalls += 1;
+      configs.push(config);
+      return {
+        agentTaskSession: {
+          sessionId: "icon-session-1",
+          rpc: {} as any,
+          getEvents: async () => [],
+        },
+        getSelectedAgent: async () => "pack",
+        sendAndWait: async (prompt) => {
+          sentPrompt = prompt;
+          return {
+            message: "Import started.",
+            changeSet: null,
+          };
+        },
+        disconnect: async () => {},
+      } as DraftSession;
+    },
+  };
+  const service = new CopilotService(directory, () => client);
+  try {
+    await service.check();
+    await service.generateIconPackChatResponse(
+      "Import all Azure icons.",
+      "model-live",
+      new AbortController().signal,
+      "Import all Azure icons.",
+      undefined,
+      undefined,
+      "request-1",
+      "icon-workspace-1",
+    );
+    assert.equal(createCalls, 1);
+    assert.equal(configs[0]?.agent, "pack");
+    assert.equal(configs[0]?.customAgents?.[0]?.name, "pack");
+    assert.match(sentPrompt, /Import all Azure icons\./u);
   } finally {
     await service.stop();
     await rm(directory, { recursive: true, force: true });

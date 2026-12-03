@@ -1455,9 +1455,21 @@ export class PackCreatorWorkspaceService {
     { key: string; files: PackSourceFileV1[] }
   >();
   private readonly activePackChoiceRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChoiceRequest>();
+  private readonly lastIconOwnerIds = new WeakMap<ReferenceBrowserWindow, string>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {
     this.options.browserOwners.onChanged((changedWindow) => {
+      const current = this.options.browserOwners.getCurrentOwner(changedWindow);
+      if (current) {
+        this.lastIconOwnerIds.set(changedWindow, current.workspaceId);
+      } else {
+        const icons = this.options.getIconCollections?.();
+        const openId = icons?.currentSnapshot(changedWindow)?.workspaceId;
+        if (icons && openId && openId === this.lastIconOwnerIds.get(changedWindow)) {
+          this.lastIconOwnerIds.delete(changedWindow);
+          void icons.close(changedWindow).catch(() => undefined);
+        }
+      }
       const entry = this.iconWorkspaceTaskFiles.get(changedWindow);
       if (!entry) return;
       const owner = this.options.browserOwners.getBrowserBinding(changedWindow);
@@ -3138,7 +3150,12 @@ export class PackCreatorWorkspaceService {
       );
       return await this.finishPackIntakeWorkspaceMigration(window, migration, !commitPromotion);
     } catch (error) {
-      if (commitPromotion) throw error;
+      if (commitPromotion) {
+        if (this.pendingPackIntakeWorkspaces.get(window) === migration) {
+          this.pendingPackIntakeWorkspaces.delete(window);
+        }
+        throw error;
+      }
       const cleanupFailures = await this.rollbackCreatedIntakeWorkspace(
         window, state, sourceOwner, workspaceKind, snapshot.workspaceId);
       if (cleanupFailures.length === 0 &&
@@ -9731,6 +9748,7 @@ export class PackCreatorWorkspaceService {
       this.clearPackChatToolStatus(window);
       void this.options.downloadSources?.closePack(binding.workspaceId).catch(() => undefined);
       this.options.browserOwners.clear(window);
+      void this.options.getIconCollections?.()?.close(window).catch(() => undefined);
     }
   }
 

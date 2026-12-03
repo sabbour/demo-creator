@@ -8,6 +8,7 @@ import {
 import { projectIpcChannels } from "../shared/project-ipc.js";
 import { packWorkspaceImportChannel } from "../shared/pack-workspace-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
+import { directorWorkerIpcChannels } from "../shared/director-workers.js";
 import { directorCreationIpcChannels } from "../shared/director-creation.js";
 import { directorBoardIpcChannels } from "../shared/director-board.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
@@ -454,6 +455,22 @@ const api: DesktopApi = {
     ipcRenderer.invoke(directorCreationIpcChannels.stop, request),
   loadDirectorTimeline: () =>
     ipcRenderer.invoke(directorIpcChannels.loadTimeline),
+  loadDirectorWorkers: () =>
+    ipcRenderer.invoke(directorWorkerIpcChannels.list),
+  startDirectorWorkerPlan: (plan) =>
+    ipcRenderer.invoke(directorWorkerIpcChannels.startPlan, plan),
+  stopDirectorWorker: (request) =>
+    ipcRenderer.invoke(directorWorkerIpcChannels.stop, request),
+  resumeDirectorWorker: (request) =>
+    ipcRenderer.invoke(directorWorkerIpcChannels.resume, request),
+  approveDirectorWorkerEffect: (request) =>
+    ipcRenderer.invoke(directorWorkerIpcChannels.approve, request),
+  onDirectorWorkersChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: import("../shared/director-workers.js").DirectorWorkerSnapshot) =>
+      listener(snapshot);
+    ipcRenderer.on(directorWorkerIpcChannels.changed, handler);
+    return () => ipcRenderer.removeListener(directorWorkerIpcChannels.changed, handler);
+  },
   onDirectorTimelineChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: import("../shared/director.js").DirectorTimelineSnapshot) =>
       listener(snapshot);

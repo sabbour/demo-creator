@@ -545,8 +545,13 @@ export class PackIconCollectionWorkspaceService {
   }
 
   async load(window: ReferenceBrowserWindow, workspaceIdValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2 | null> {
-    this.assertNoOpenWorkspace(window);
     const workspaceId = packIdSchema.parse(workspaceIdValue);
+    const alreadyOpen = this.open.get(window);
+    if (alreadyOpen && !window.isDestroyed() && alreadyOpen.snapshot.workspaceId === workspaceId) {
+      this.options.onSnapshot(window, alreadyOpen.snapshot);
+      return alreadyOpen.snapshot;
+    }
+    this.assertNoOpenWorkspace(window);
     const loaded = await this.options.store.load(workspaceId);
     if (!loaded) return null;
     const workspace: OpenIconWorkspace = loaded;

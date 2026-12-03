@@ -195,6 +195,7 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
       "director_get_work_state",
       "director_coordinate_request",
       "director_report_status",
+      "director_propose_worker_plan",
     ],
   },
   "director-monitor": {

@@ -90,8 +90,10 @@ import {
 } from "@fluentui/react-icons";
 import { copilotIconPaths } from "./icons.js";
 import { ComposerSettings, type ComposerSettingsState } from "./composer-settings.js";
-import { PackChatActivity } from "./pack-chat-activity.js";
-import type { PackChatActivityState } from "../shared/pack-chat-activity.js";
+import {
+  PackChatActivity,
+} from "./pack-chat-activity.js";
+import type { PackChatActivityViewState } from "../shared/pack-chat-activity.js";
 import { PackChatToolStatusIndicator } from "./pack-chat-tool-status.js";
 import type { PackChatToolStatusV1 } from "../shared/pack-chat-tool-status.js";
 
@@ -615,9 +617,9 @@ export function fluentComposerSettings(initial: ComposerSettingsState): {
   return { host, update: (next) => { state = next; mounted.render(); } };
 }
 
-export function fluentPackChatActivity(initial: PackChatActivityState): {
+export function fluentPackChatActivity(initial: PackChatActivityViewState): {
   host: HTMLElement;
-  update(state: PackChatActivityState): void;
+  update(state: PackChatActivityViewState): void;
   isMounted(): boolean;
 } {
   let state = initial;

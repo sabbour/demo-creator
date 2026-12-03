@@ -493,6 +493,22 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     >,
   ): Promise<import("./director-creation.js").DirectorCreationState>;
   loadDirectorTimeline(): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  loadDirectorWorkers(): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
+  startDirectorWorkerPlan(
+    plan: import("./director-workers.js").DirectorWorkerPlan,
+  ): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
+  stopDirectorWorker(
+    request: { attemptId: string },
+  ): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
+  resumeDirectorWorker(
+    request: { attemptId: string },
+  ): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
+  approveDirectorWorkerEffect(
+    request: { approvalId: string; decision: "approved" | "denied" },
+  ): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
+  onDirectorWorkersChanged(
+    listener: (snapshot: import("./director-workers.js").DirectorWorkerSnapshot) => void,
+  ): () => void;
   onDirectorTimelineChanged(
     listener: (snapshot: import("./director.js").DirectorTimelineSnapshot) => void,
   ): () => void;

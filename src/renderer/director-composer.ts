@@ -14,11 +14,11 @@ import type {
   DirectorCreationProposal,
   DirectorCreationState,
 } from "../shared/director-creation.js";
-import type {
-  PackChatPrepareRequestV1,
-  PackChatStateV1,
-} from "../shared/pack-chat.js";
-import type { PackWorkspaceBindingV1 } from "../shared/pack-creator.js";
+import {
+  sanitizePackChatActivityText,
+  type PackChatActivityViewState,
+  PackChatActivityToolItem,
+} from "../shared/pack-chat-activity.js";
 
 export interface DirectorCreationPrepareRequest {
   message: string;
@@ -28,46 +28,6 @@ export interface DirectorCreationPrepareRequest {
   ownerSelected?: boolean;
   route?: "new-project" | "new-pack" | "owner" | "clarification" | "information";
   attemptId?: string;
-}
-
-export async function sendDirectorIconPackNextAction(
-  state: DirectorCreationState,
-  binding: PackWorkspaceBindingV1,
-  api: {
-    loadPackChat(binding: PackWorkspaceBindingV1): Promise<PackChatStateV1>;
-    preparePackChat(request: PackChatPrepareRequestV1): Promise<{ reviewId: string; binding: PackWorkspaceBindingV1 }>;
-    sendPackChat(request: {
-      binding: PackWorkspaceBindingV1;
-      reviewId: string;
-    }): Promise<PackChatStateV1>;
-  },
-  sent: Set<string>,
-): Promise<boolean> {
-  const result = state.result;
-  const nextAction = result?.nextAction;
-  const expectedWorkspaceId = `icon-workspace-${state.attemptId}`;
-  if (result?.kind !== "pack" || !nextAction ||
-      result.workspaceId !== expectedWorkspaceId ||
-      nextAction.target.workspaceId !== expectedWorkspaceId ||
-      binding.workspaceId !== expectedWorkspaceId) {
-    return false;
-  }
-  const key = `${state.lifetimeId}:${expectedWorkspaceId}`;
-  if (sent.has(key)) return false;
-  sent.add(key);
-  const chat = await api.loadPackChat(binding);
-  if (chat.messages.some((message) =>
-    message.role === "user" && message.text === nextAction.requestText)) {
-    return false;
-  }
-  const review = await api.preparePackChat({
-    binding,
-    message: nextAction.requestText,
-    modelId: state.modelId,
-    mode: state.mode,
-  });
-  await api.sendPackChat({ binding: review.binding, reviewId: review.reviewId });
-  return true;
 }
 
 export interface DirectorTargetOption {
@@ -514,6 +474,101 @@ export function directorTimelineStatusLabel(status: DirectorTimelineEntry["statu
     case "not-sent": return "Not sent";
     default: return "Unknown";
   }
+}
+
+const directorActivityLabels = new Set(["Tool", "Progress", "Tool complete", "Skill"]);
+
+function directorStatusReport(
+  update: DirectorTimelineEntry["assistantUpdates"][number],
+): boolean {
+  return update.statusLabel === update.statusLabel.toLocaleLowerCase();
+}
+
+export function directorTimelineMessageUpdates(
+  entry: DirectorTimelineEntry,
+): DirectorTimelineEntry["assistantUpdates"] {
+  return entry.assistantUpdates.filter((update) =>
+    !directorActivityLabels.has(update.statusLabel) && !directorStatusReport(update));
+}
+
+export function directorTimelineActivityView(
+  entry: DirectorTimelineEntry,
+): PackChatActivityViewState | null {
+  const tools: PackChatActivityToolItem[] = [];
+  const skills: string[] = [];
+  const reports = entry.assistantUpdates.filter(directorStatusReport);
+  const latestReport = reports.at(-1);
+  for (const update of entry.assistantUpdates) {
+    if (update.statusLabel === "Tool") {
+      tools.push({
+        toolCallId: update.toolCallId ?? update.id,
+        label: update.message,
+        status: "running",
+      });
+    } else if (update.statusLabel === "Progress") {
+      const active = update.toolCallId
+        ? tools.find((tool) => tool.toolCallId === update.toolCallId && tool.status === "running")
+        : [...tools].reverse().find((tool) => tool.status === "running");
+      if (active) active.progressMessage = update.message;
+    } else if (update.statusLabel === "Tool complete") {
+      const active = update.toolCallId
+        ? tools.find((tool) => tool.toolCallId === update.toolCallId && tool.status === "running")
+        : [...tools].reverse().find((tool) => tool.status === "running");
+      if (active) {
+        const failed = update.toolSuccess === false ||
+          (typeof update.toolSuccess !== "boolean" && /\b(fail|error)\b/iu.test(update.message));
+        active.status = failed ? "failed" : "complete";
+        if (failed) active.failureReason = update.message;
+        delete active.progressMessage;
+      }
+    } else if (update.statusLabel === "Skill") {
+      const skill = update.message.replace(/^Used\s+/u, "").trim();
+      if (skill && !skills.includes(skill)) skills.push(skill);
+    }
+  }
+
+  if (!tools.length && !skills.length && !entry.assistantUpdates.some(
+    (update) => directorActivityLabels.has(update.statusLabel) || directorStatusReport(update),
+  )) {
+    return null;
+  }
+
+  const running = ["checking", "queued", "running"].includes(entry.status);
+  const reportStatus = latestReport?.statusLabel;
+  const reportedStatus: PackChatActivityViewState["status"] | undefined =
+    ["done", "completed", "complete"].includes(reportStatus ?? "") ? "complete"
+      : ["failed", "error"].includes(reportStatus ?? "") ? "error"
+        : ["stopped", "cancelled", "interrupted"].includes(reportStatus ?? "") ? "stopped"
+          : reportStatus === "running" ? "running"
+            : undefined;
+  const status: PackChatActivityViewState["status"] =
+    reportedStatus ?? (running ? "running"
+      : entry.status === "completed" ? "complete"
+        : entry.status === "failed" ? "error"
+          : "stopped");
+  const terminalToolStatus: PackChatActivityToolItem["status"] =
+    status === "complete" ? "unknown"
+      : status === "error" ? "failed"
+        : "stopped";
+  return {
+    requestId: entry.requestId,
+    agent: entry.ownerKind === "pack" ? "Pack" : "Demo",
+    status,
+    lastSequence: Math.max(0, ...entry.assistantUpdates.map((update) => update.revision)),
+    ...(latestReport
+      ? {
+          intent: sanitizePackChatActivityText(latestReport.message) ?? latestReport.message,
+          ...(latestReport.nextStep
+            ? { nextStep: sanitizePackChatActivityText(latestReport.nextStep) ?? latestReport.nextStep }
+            : {}),
+        }
+      : {}),
+    ...(skills.length ? { skills } : {}),
+    tools: tools.map((tool) =>
+      tool.status === "running" && status !== "running"
+        ? { toolCallId: tool.toolCallId, label: tool.label, status: terminalToolStatus }
+        : tool),
+  };
 }
 
 export function shouldSendOnComposerKeydown(
