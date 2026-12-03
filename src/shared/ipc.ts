@@ -457,6 +457,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   removeDirectorQueueItem(
     request: import("./director.js").DirectorRemoveQueueRequest,
   ): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  stopDirectorRequest(
+    request: import("./director.js").DirectorStopRequest,
+  ): Promise<import("./director.js").DirectorTimelineSnapshot>;
   loadDirectorTimeline(): Promise<import("./director.js").DirectorTimelineSnapshot>;
   onDirectorTimelineChanged(
     listener: (snapshot: import("./director.js").DirectorTimelineSnapshot) => void,

@@ -8,7 +8,18 @@ import {
   directorNavigation,
   directorStateLabel,
 } from "../src/renderer/director-shell.js";
-import type { DirectorProjection } from "../src/shared/director.js";
+import {
+  DirectorDraftStore,
+  buildDirectorTargetOptions,
+  directorRetryDraft,
+  directorProjectCandidateCurrent,
+  applyDirectorProjectCandidate,
+  authorizeDirectorA2UIAction,
+  directorTimelineTerminalChanged,
+  insertDirectorVoiceText,
+  prepareDirectorComposerMessage,
+} from "../src/renderer/director-composer.js";
+import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
 
 test("Director navigation keeps the agreed order and has no Home destination", () => {
   assert.deepEqual(
@@ -45,6 +56,288 @@ test("renderer opens Pack rows directly and applies shared 14 pixel chat text", 
   assert.equal(source.includes('button("Chat", () => { void openSidebarPackChat(row); }'), false);
   assert.match(css, /\.chat-message-body \{[^}]*font-size: 14px;[^}]*line-height: 1\.5;/);
   assert.match(css, /\.chat-composer \.fui-Textarea textarea \{[^}]*font-size: 14px;[^}]*line-height: 1\.5;/);
+});
+
+test("Director opens the exact Pack owner represented by each sidebar row", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    (statement.name?.text === "openDirectorOwner" || statement.name?.text === "openSidebarPack"));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  let rows: Array<Record<string, any>> = [];
+  const opened: Array<string> = [];
+  const notices: string[] = [];
+  const acceptedRecords: Array<Record<string, any>> = [];
+  const context = {
+    sidebarPackRows: () => rows,
+    setNotice: (notice: string) => { notices.push(notice); },
+    isHomeDestination: () => false,
+    directorDestination: null,
+    packLibraryChatLoadGeneration: 0,
+    directorHistory: [],
+    runPackOperation: async (operation: () => Promise<boolean>) => operation(),
+    packScreen: true,
+    leavePackForListAction: async () => true,
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: null,
+    disposePackCreator: {
+      openIntake: () => { opened.push("intake:fluent-intake"); },
+      openWorkspace: (snapshot: Record<string, any>) => { opened.push(`workspace:${snapshot.workspaceId}`); },
+      openAccepted: async (record: Record<string, any>) => { acceptedRecords.push(record); return true; },
+    },
+    window: {
+      demoCreator: {
+        openPackIntake: async (intakeId: string) => ({ intakeId }),
+        loadPackWorkspace: async (workspaceId: string) => ({ workspaceId }),
+        loadPackIconCollection: async (workspaceId: string) => ({ workspaceId }),
+      },
+    },
+    updatePackWorkspace: async () => {},
+    updateIconPackChat: async () => {},
+    render: () => {},
+    packSidebarNavigationErrors: new Map(),
+    renderSidebar: () => {},
+    rendererErrorText: (error: Error) => error.message,
+  };
+  const open = runInNewContext(`${code}\nopenDirectorOwner`, context) as
+    (owner: Record<string, any>) => Promise<void>;
+  const intake = {
+    key: "workspace:intake-workspace",
+    packId: null,
+    drafts: [{ kind: "setup", item: { workspaceId: "intake-workspace", intakeId: "fluent-intake" } }],
+  };
+  const component = {
+    key: "pack:component-pack",
+    packId: "component-pack",
+    drafts: [
+      { kind: "component", item: { workspaceId: "other-component-workspace", kind: "draft" } },
+      { kind: "component", item: { workspaceId: "component-workspace", kind: "draft" } },
+    ],
+  };
+  const icon = {
+    key: "pack:icon-pack",
+    packId: "icon-pack",
+    drafts: [{ kind: "icon", item: { workspaceId: "icon-workspace", status: "draft" } }],
+  };
+  const acceptedCollision = {
+    key: "pack:component-workspace",
+    packId: "component-workspace",
+    drafts: [],
+  };
+  const draftCollision = {
+    key: "workspace:accepted-pack",
+    packId: null,
+    drafts: [{ kind: "component", item: { workspaceId: "accepted-pack" } }],
+  };
+  const accepted = {
+    key: "pack:accepted-pack",
+    packId: "accepted-pack",
+    drafts: [{ kind: "component", item: { workspaceId: "accepted-draft-workspace", kind: "draft" } }],
+    accepted: [{ version: "2.0.0" }, { version: "1.0.0" }],
+  };
+  rows = [acceptedCollision, component, intake, icon, draftCollision, accepted];
+
+  await open({ kind: "pack", lifecycle: "intake", id: "intake-workspace", label: "Intake", routeKey: "pack:intake-workspace" });
+  await open({ kind: "pack", lifecycle: "draft", id: "component-workspace", label: "Component", routeKey: "pack:component-workspace" });
+  await open({ kind: "pack", lifecycle: "draft", id: "icon-workspace", label: "Icon", routeKey: "pack:icon-workspace" });
+  await open({ kind: "pack", lifecycle: "accepted", id: "accepted-pack", label: "Accepted", routeKey: "pack:accepted-pack", packVersion: "1.0.0" });
+
+  assert.deepEqual(opened, [
+    "intake:fluent-intake",
+    "workspace:component-workspace",
+    "workspace:icon-workspace",
+  ]);
+  assert.deepEqual(acceptedRecords, [{ version: "1.0.0" }]);
+  assert.deepEqual(notices, []);
+});
+
+test("Director preparation receives the selected model and voice inserts into the owner draft", async () => {
+  const requests: Array<any> = [];
+  const prepared = {
+    prepareId: "prepare-1",
+    requestId: "request-1",
+    modelId: "gpt-selected",
+  } as never;
+  const result = await prepareDirectorComposerMessage(async (request) => {
+    requests.push(request);
+    return prepared;
+  }, {
+    target: {
+      kind: "pack",
+      packId: "workspace-fluent",
+      lifecycle: "draft",
+      draftRevision: 3,
+    },
+    message: "Add icons",
+    modelId: "gpt-selected",
+    reasoningEffort: "high",
+    mode: "interactive",
+  });
+
+  assert.equal(result, prepared);
+  assert.equal(requests[0]?.modelId, "gpt-selected");
+  assert.equal(requests[0]?.reasoningEffort, "high");
+
+  const drafts = new DirectorDraftStore();
+  const events: string[] = [];
+  const textarea: {
+    value: string;
+    setRangeText(text: string, start: number, end: number): void;
+    dispatchEvent(): boolean;
+  } = {
+    value: "Create a Pack",
+    setRangeText(text: string, start: number, end: number) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    },
+    dispatchEvent() {
+      events.push("input");
+      return true;
+    },
+  };
+  let invalidated = 0;
+  const inserted = insertDirectorVoiceText(
+    textarea as unknown as HTMLTextAreaElement,
+    drafts,
+    "pack:workspace-fluent:draft:draft",
+    " Fluent UI",
+    textarea.value.length,
+    textarea.value.length,
+    () => { invalidated += 1; },
+  );
+
+  assert.equal(inserted, true);
+  assert.equal(textarea.value, "Create a Pack Fluent UI");
+  assert.equal(drafts.get("pack:workspace-fluent:draft:draft"), "Create a Pack Fluent UI");
+  assert.equal(invalidated, 1);
+  assert.deepEqual(events, ["input"]);
+
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /contextId: `director:\$\{directorVoiceDraftKey\}`/);
+  assert.match(source, /insertDirectorVoiceText\(\s*directorMessageInput,\s*directorDrafts,\s*directorVoiceDraftKey/);
+  assert.match(source, /onDirectorInvalidated\(\(\) => \{\s*void refreshDirectorProjection\(\);\s*void refreshLibraryConversationItems\(\)/);
+  assert.match(source, /controls\.append\(composerSettings\.host, copilotUsageControl, chatMicrophone\)/);
+  assert.match(readFileSync("src/renderer/composer-settings.ts", "utf8"), /icon: h\(ProviderIcon, \{ modelId: item\.id \}\)/);
+});
+
+test("Director retry stays in the original owner and never replays another transcript", () => {
+  const projection = {
+    revision: 1,
+    coverage: [],
+    owners: [{
+      id: "workspace-project",
+      kind: "project",
+      label: "Project",
+      routeKey: "project:workspace-project",
+      source: "projects",
+      lifecycle: "open",
+      state: "idle",
+      availability: "current",
+      lastUpdatedAt: "2026-12-02T00:00:00.000Z",
+      editions: [{ id: "edition-project", name: "Demo" }],
+    }],
+    work: [],
+  } as DirectorProjection;
+  const entry = {
+    ownerId: "workspace-project",
+    target: { kind: "project", projectId: "workspace-project", editionId: "edition-project" },
+    userMessage: "Retry only this request",
+  } as never;
+  const options = buildDirectorTargetOptions(projection);
+
+  assert.deepEqual(directorRetryDraft(entry, options), {
+    key: "project:workspace-project:edition-project",
+    message: "Retry only this request",
+  });
+  assert.equal(directorRetryDraft({ ...(entry as DirectorTimelineEntry), target: {
+    kind: "project", projectId: "other", editionId: "edition-other",
+  } }, options), null);
+
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /renderDirectorTimelineStatusCard[\s\S]*renderChatMarkdown\(update\.message/);
+  assert.match(source, /resizeDirectorComposer\(textarea\)/);
+  assert.match(source, /mode: directorExecutionMode/);
+});
+
+test("Director Project cards reject stale owners before applying", () => {
+  const owner = {
+    id: "project-current",
+    kind: "project",
+    ownerEpoch: "project-current:v2",
+  } as never;
+  assert.equal(directorProjectCandidateCurrent({
+    projectId: "project-current",
+    projectVersion: "v2",
+  }, owner), true);
+  assert.equal(directorProjectCandidateCurrent({
+    projectId: "project-current",
+    projectVersion: "v1",
+  }, owner), false);
+
+});
+
+test("Director Project card actions use authorized current-owner APIs", async () => {
+  const owner = {
+    id: "project-current",
+    kind: "project",
+    ownerEpoch: "project-current:v2",
+  } as never;
+  const calls: string[] = [];
+  const single = {
+    projectId: "project-current",
+    projectVersion: "v2",
+    candidateId: "single",
+    editionId: "edition-current",
+    diff: [],
+  } as any;
+  await applyDirectorProjectCandidate(single, owner, {
+    applyChatCandidate: async (id) => { calls.push(`single:${id}`); return {}; },
+    applyChatBatchCandidate: async (id) => { calls.push(`batch:${id}`); return {}; },
+  });
+  await assert.rejects(
+    applyDirectorProjectCandidate({ ...single, projectVersion: "v1" }, owner, {
+      applyChatCandidate: async () => assert.fail("stale owner must not apply"),
+      applyChatBatchCandidate: async () => assert.fail("stale owner must not apply"),
+    }),
+    /Project changed/,
+  );
+  const a2ui = {
+    ...single,
+    a2uiSurface: { requestId: "request-current", projectVersion: "v2" },
+  } as any;
+  await authorizeDirectorA2UIAction(a2ui, owner, {
+    authorize: async () => {
+      calls.push("authorize");
+      return { projectId: "project-current", editionId: "edition-current" };
+    },
+  }, "reviewStory");
+  await assert.rejects(authorizeDirectorA2UIAction(a2ui, owner, {
+    authorize: async () => ({ projectId: "project-other", editionId: "edition-current" }),
+  }, "reviewStory"), /another owner/);
+  assert.deepEqual(calls, ["single:single", "authorize"]);
+});
+
+test("Director usage refreshes only on terminal timeline transitions", () => {
+  const previous = {
+    revision: 1,
+    entries: [{ requestId: "one", status: "running" }],
+    queue: [],
+  } as any;
+  const delta = {
+    revision: 2,
+    entries: [{ requestId: "one", status: "running" }],
+    queue: [],
+  } as any;
+  const completed = {
+    revision: 3,
+    entries: [{ requestId: "one", status: "completed" }],
+    queue: [],
+  } as any;
+  assert.equal(directorTimelineTerminalChanged(previous, delta), false);
+  assert.equal(directorTimelineTerminalChanged(delta, completed), true);
 });
 
 test("sidebar collapse always keeps the rail visible and closes stale flyouts", () => {

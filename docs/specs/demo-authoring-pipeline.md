@@ -191,6 +191,12 @@ project service, or team sync. See
   the Proposed [CHAT-55 Welcome flow](./chat-and-agent-ui.md#create-a-project-from-welcome-chat--proposed).
   It does not bypass the required project fields, folder choice, or storage
   safeguards.
+
+  The Proposed [CHAT-94 Director flow](./chat-and-agent-ui.md#director-chat-and-creation--proposed)
+  also uses this lifecycle. The author reviews the Project name and
+  description in Director, then chooses the exact parent in the existing
+  folder picker. The app creates a dedicated child there under the same
+  storage and ownership checks. Existing Project editing is unchanged.
 - **PIPE-M1-2:** An edition links to project references only by their IDs. It
   cannot own, copy, or change the project reference records. An author must
   unlink a reference from every edition before deleting it.

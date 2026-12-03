@@ -122,13 +122,19 @@ import { ProjectBoardRuntime } from "./director-board-runtime.js";
 import { DirectorDecisionHistoryStore } from "./director-decisions-store.js";
 import { DirectorDecisionService, registerDirectorDecisionsIpc } from "./director-decisions.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
-import { DirectorSendService, registerDirectorSendIpc } from "./director-send.js";
+import {
+  DirectorSendService,
+  directorTimelineMaterialKey,
+  registerDirectorSendIpc,
+} from "./director-send.js";
+import { WorkspaceFilesService, registerWorkspaceFilesIpc } from "./workspace-files.js";
 import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
-import { chatStreamChannel } from "../shared/chat-stream.js";
+import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
+import type { PackWorkspaceBindingV1 } from "../shared/pack-creator.js";
 import {
   sdkCanvasNavigationAckChannel,
   sdkCanvasStatusChannel,
@@ -458,6 +464,7 @@ const chat = new ChatService(
   () => resources.isBusy,
   (event) => {
     if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(chatStreamChannel, event);
+    forwardDirectorOwnerStream(event);
   },
   (projectId, facts, stillCurrent) => authorizePermission({
     capability: "project.apply",
@@ -919,6 +926,7 @@ packWorkspaces = new PackCreatorWorkspaceService({
       window.webContents.send(packCreatorIpcChannels.chatToolStatusChanged, status);
     }
   },
+  onChatStream: forwardDirectorOwnerStream,
   onToolProgress: (toolCallId, completed, total) =>
     copilot.reportBrowserToolProgress(toolCallId, completed, total),
   onToolExecutionContext: (requestId, toolCallId, executionContext) =>
@@ -2231,6 +2239,50 @@ const directorBoardRuntime = new ProjectBoardRuntime({
   },
 });
 let directorSend: DirectorSendService | undefined;
+let lastDirectorMaterialTimeline = "";
+const activeDirectorOwnerRequests = new Map<string,
+  | { kind: "project"; requestId: string; ownerId: string; ownerEpoch: string; lastStreamRevision?: number; terminalStream?: boolean }
+  | { kind: "pack"; binding: PackWorkspaceBindingV1; requestId: string; ownerId: string; ownerEpoch: string; lastStreamRevision?: number; terminalStream?: boolean }
+>();
+
+function forwardDirectorOwnerStream(event: ChatStreamEvent): void {
+  const active = [...activeDirectorOwnerRequests.entries()].find(([, item]) =>
+    item.requestId === event.requestId);
+  if (!active) return;
+  const [directorRequestId, owner] = active;
+  owner.lastStreamRevision = event.sequence;
+  if (["complete", "error", "cancelled"].includes(event.type)) {
+    owner.terminalStream = true;
+  }
+  const message = event.type === "delta" ? event.delta
+    : event.type === "complete" ? event.message
+    : event.type === "error" ? event.message
+    : event.type === "cancelled" ? "Request stopped."
+    : event.type === "intent" ? event.intent
+    : event.type === "tool-start" ? event.label
+    : event.type === "tool-progress" ? `${event.completed} of ${event.total}`
+    : event.type === "tool-complete" ? (event.success ? "Tool completed." : event.reason ?? "Tool failed.")
+    : event.type === "skill-invoked" ? `Used ${event.skillName}`
+    : undefined;
+  if (!message) return;
+  void directorSend?.recordOwnerEvent({
+    requestId: directorRequestId,
+    ownerId: owner.ownerId,
+    ownerEpoch: owner.ownerEpoch,
+    eventRevision: event.sequence,
+    state: event.type === "complete" ? "completed"
+      : event.type === "error" ? "failed"
+      : event.type === "cancelled" ? "interrupted"
+      : "running",
+    statusLabel: event.type === "tool-start" ? "Tool"
+      : event.type === "tool-progress" ? "Progress"
+      : event.type === "tool-complete" ? "Tool complete"
+      : event.type === "skill-invoked" ? "Skill"
+      : event.type === "complete" ? "Completed"
+      : "Reply",
+    message,
+  });
+}
 const directorBoard = new DirectorBoardQueue({
   store: new DirectorBoardStore(app.getPath("userData")),
   runtime: directorBoardRuntime,
@@ -2323,6 +2375,35 @@ directorSend = new DirectorSendService({
   },
   prepareOwnerRequest: async (owner, req) => {
     if (owner.ownerKind === "project" && req.target.kind === "project") {
+      if (req.referenceIds?.length) {
+        const preview = await chat.prepareBatchRequest(
+          req.message,
+          [req.target.editionId],
+          req.modelId,
+          owner.bindings.projectVersion,
+          req.reasoningEffort,
+          req.referenceIds.map((referenceId) => ({
+            referenceId,
+            representation: { type: "resource" },
+          })),
+          false,
+          undefined,
+          req.mode,
+        );
+        return {
+          instructions: preview.instructions,
+          payloadPreview: preview.prompt,
+          summary: `Project ${owner.ownerLabel} · ${preview.editions.map((edition) => edition.editionName).join(", ")}`,
+          ...(typeof preview.contextWindowTokens === "number"
+            ? { contextWindowTokens: preview.contextWindowTokens }
+            : {}),
+          preparedHandle: {
+            kind: "project-batch",
+            consentId: preview.consentId,
+            requestId: preview.requestId,
+          },
+        };
+      }
       const preview = await chat.prepareRequest(
         req.message,
         req.target.editionId,
@@ -2338,51 +2419,119 @@ directorSend = new DirectorSendService({
         ...(typeof preview.contextWindowTokens === "number"
           ? { contextWindowTokens: preview.contextWindowTokens }
           : {}),
-        preparedHandle: { kind: "project", consentId: preview.consentId },
+        preparedHandle: {
+          kind: "project",
+          consentId: preview.consentId,
+          requestId: preview.requestId,
+        },
       };
     }
     const win = mainWindow as ReferenceBrowserWindow;
     if (!win) throw new Error("The Pack workspace window is unavailable.");
     const workspaceId = owner.bindings.workspaceId ?? owner.ownerId;
+    const isIconWorkspace = owner.taskName === "pack-icons-chat";
+    const current = isIconWorkspace
+      ? packIconCollections.currentSnapshot(win)
+      : packWorkspaces.currentSnapshot(win);
+    if (current?.workspaceId !== workspaceId) {
+      const opened = isIconWorkspace
+        ? await packIconCollections.load(win, workspaceId)
+        : await packWorkspaces.load(win, workspaceId);
+      if (!opened || opened.workspaceId !== workspaceId) {
+        throw new Error("Open the exact Pack workspace before sending this Director request.");
+      }
+    }
+    const currentSnapshot = isIconWorkspace
+      ? packIconCollections.currentSnapshot(win)!
+      : packWorkspaces.currentSnapshot(win)!;
+    const binding = "kind" in currentSnapshot
+      ? {
+          workspaceId: currentSnapshot.workspaceId,
+          expectedWorkspaceRevision: currentSnapshot.revision,
+          requestId: null,
+          candidateId: currentSnapshot.candidate?.candidateId ?? null,
+          expectedCandidateRevision: currentSnapshot.candidate?.revision ?? null,
+          candidateHash: currentSnapshot.candidate?.contentHash ?? null,
+          browserEpoch: null,
+        }
+      : {
+          workspaceId: currentSnapshot.workspaceId,
+          expectedWorkspaceRevision: currentSnapshot.revision,
+          requestId: currentSnapshot.request?.requestId ?? null,
+          candidateId: currentSnapshot.candidate?.candidateId ?? null,
+          expectedCandidateRevision: currentSnapshot.candidate?.revision ?? null,
+          candidateHash: currentSnapshot.candidate?.contentHash ?? null,
+          browserEpoch: null,
+        };
     const review = await packWorkspaces.preparePackChat(win, {
-      binding: { workspaceId, revision: owner.bindings.draftRevision ?? 0 },
+      binding,
       message: req.message,
       modelId: req.modelId,
       ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
       mode: req.mode,
       preserveDraft: true,
+      ...(req.packReferenceVersions?.length
+        ? {
+            packReferences: req.packReferenceVersions.map((reference) => ({
+              ...reference,
+              start: 0,
+              end: 0,
+            })),
+          }
+        : {}),
     });
     return {
       instructions: "",
-      payloadPreview: review.contextSummary,
+      payloadPreview: review.packReferences.length
+        ? `${review.contextSummary}\n${review.packReferences.map((reference) =>
+            `${reference.name} ${reference.version} (${reference.packId}) ${reference.contentHash}`).join("\n")}`
+        : review.contextSummary,
       summary: `Pack ${owner.ownerLabel}`,
       preparedHandle: { kind: "pack", binding: review.binding, reviewId: review.reviewId },
     };
   },
   dispatchOwnerRequest: async (owner, entry) => {
     const handle = entry.ownerPreparedHandle as
-      | { kind: "project"; consentId: string }
-      | { kind: "pack"; binding: { workspaceId: string; revision: number }; reviewId: string };
+      | { kind: "project"; consentId: string; requestId: string }
+      | { kind: "project-batch"; consentId: string; requestId: string }
+      | { kind: "pack"; binding: PackWorkspaceBindingV1; reviewId: string };
     const requestId = entry.prepared.requestId;
-    if (handle.kind === "project") {
+    if (handle.kind === "project" || handle.kind === "project-batch") {
+      activeDirectorOwnerRequests.set(requestId, {
+        kind: "project",
+        requestId: handle.requestId,
+        ownerId: owner.ownerId,
+        ownerEpoch: owner.ownerEpoch,
+      });
       try {
-        const candidate = await chat.sendPreparedRequest(handle.consentId);
-        void directorSend?.recordOwnerEvent({
-          requestId,
-          ownerId: owner.ownerId,
-          ownerEpoch: owner.ownerEpoch,
-          eventRevision: 1,
-          state: "completed",
-          statusLabel: "Completed",
-          message: candidate.message,
-        });
-        return { accepted: true };
+        const candidate = handle.kind === "project-batch"
+          ? await chat.sendPreparedBatchRequest(handle.consentId)
+          : await chat.sendPreparedRequest(handle.consentId);
+        const active = activeDirectorOwnerRequests.get(requestId);
+        if (!active?.terminalStream) {
+          const terminalRevision = (active?.lastStreamRevision ?? 0) + 1;
+          await directorSend?.recordOwnerEvent({
+            requestId,
+            ownerId: owner.ownerId,
+            ownerEpoch: owner.ownerEpoch,
+            eventRevision: terminalRevision,
+            state: "completed",
+            statusLabel: "Completed",
+            message: candidate.message,
+          });
+        }
+        return {
+          accepted: true,
+          ...("candidateId" in candidate ? { projectCandidate: candidate } : {}),
+        };
       } catch (error) {
         return {
           accepted: false,
           reasonCode: "unavailable",
           blockerMessage: error instanceof Error ? error.message : "Project send failed.",
         };
+      } finally {
+        activeDirectorOwnerRequests.delete(requestId);
       }
     }
     const win = mainWindow as ReferenceBrowserWindow;
@@ -2390,15 +2539,49 @@ directorSend = new DirectorSendService({
       return { accepted: false, reasonCode: "unavailable", blockerMessage: "Window unavailable." };
     }
     try {
-      await packWorkspaces.sendPackChat(win, {
+      activeDirectorOwnerRequests.set(requestId, {
+        kind: "pack",
+        binding: handle.binding,
+        requestId: handle.reviewId,
+        ownerId: owner.ownerId,
+        ownerEpoch: owner.ownerEpoch,
+      });
+      const state = await packWorkspaces.sendPackChat(win, {
         binding: handle.binding,
         reviewId: handle.reviewId,
       });
-      void directorSend?.recordOwnerEvent({
+      const message = [...state.messages]
+        .reverse()
+        .find((item) => item.requestId === handle.reviewId && item.role === "assistant");
+      if (message && message.status !== "complete") {
+        return {
+          accepted: false,
+          uncertain: message.status === "stopped",
+          reasonCode: "unavailable",
+          blockerMessage: message.text,
+        };
+      }
+      if (message?.text && !activeDirectorOwnerRequests.get(requestId)?.terminalStream) {
+        await directorSend?.recordOwnerEvent({
+          requestId,
+          ownerId: owner.ownerId,
+          ownerEpoch: owner.ownerEpoch,
+          eventRevision: (activeDirectorOwnerRequests.get(requestId)?.lastStreamRevision ?? 0) + 1,
+          state: "completed",
+          statusLabel: "Completed",
+          message: message.text,
+        });
+        return { accepted: true };
+      }
+      if (activeDirectorOwnerRequests.get(requestId)?.terminalStream) {
+        return { accepted: true };
+      }
+      const terminalRevision = (activeDirectorOwnerRequests.get(requestId)?.lastStreamRevision ?? 0) + 1;
+      await directorSend?.recordOwnerEvent({
         requestId,
         ownerId: owner.ownerId,
         ownerEpoch: owner.ownerEpoch,
-        eventRevision: 1,
+        eventRevision: terminalRevision,
         state: "completed",
         statusLabel: "Completed",
       });
@@ -2409,7 +2592,24 @@ directorSend = new DirectorSendService({
         reasonCode: "unavailable",
         blockerMessage: error instanceof Error ? error.message : "Pack send failed.",
       };
+    } finally {
+      activeDirectorOwnerRequests.delete(requestId);
     }
+  },
+  stopOwnerRequest: async (requestId) => {
+    const active = activeDirectorOwnerRequests.get(requestId);
+    if (!active) return false;
+    if (active.kind === "project") {
+      await chat.cancelCurrentRequest();
+      return true;
+    }
+    const win = mainWindow as ReferenceBrowserWindow;
+    if (!win) return false;
+    await packWorkspaces.stopPackChat(win, {
+      binding: active.binding,
+      requestId: active.requestId,
+    });
+    return true;
   },
   runCoordinationTurn: async (turn) => {
     const saved = await appSettingsStore.getChatModelPreference();
@@ -2424,7 +2624,11 @@ directorSend = new DirectorSendService({
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send(directorIpcChannels.timelineChanged, snapshot);
     }
-    invalidateDirector();
+    const material = directorTimelineMaterialKey(snapshot);
+    if (material !== lastDirectorMaterialTimeline) {
+      lastDirectorMaterialTimeline = material;
+      invalidateDirector();
+    }
   },
 });
 registerDirectorSendIpc({
@@ -2433,6 +2637,65 @@ registerDirectorSendIpc({
   service: directorSend,
 });
 void directorSend.load().catch(() => {});
+
+const workspaceFiles = new WorkspaceFilesService({
+  projectStore,
+  resolvePackOwner: async (owner) => {
+    if (owner.lifecycle === "accepted") {
+      if (!owner.version) return null;
+      const pkgDir = await packLibrary.resolveAcceptedPackageDirectory(owner.ownerId, owner.version);
+      if (!pkgDir) return null;
+      return {
+        ownerId: owner.ownerId,
+        lifecycle: "accepted",
+        version: owner.version,
+        rootDirectory: pkgDir,
+        workspaceRevision: owner.version,
+        ownerEpoch: `${owner.ownerId}:accepted:${owner.version}`,
+        readOnly: true,
+      };
+    }
+    const inventory = await packWorkspaces.listDirectorInventory();
+    const item = inventory.find(
+      (entry) => entry.ownerId === owner.ownerId && entry.lifecycle === owner.lifecycle,
+    );
+    if (!item) return null;
+    const isIcon = owner.ownerId.startsWith("icon-");
+    const workspaceDir = isIcon
+      ? packIconCollectionStore.workspaceDirectory(owner.ownerId)
+      : packStore.workspaceDirectory(owner.ownerId);
+    if (!existsSync(workspaceDir)) return null;
+    const stored = isIcon ? null : await packStore.loadWorkspace(owner.ownerId).catch(() => null);
+    const rev = String(stored?.snapshot.revision ?? item.revision);
+    return {
+      ownerId: owner.ownerId,
+      lifecycle: owner.lifecycle,
+      rootDirectory: workspaceDir,
+      workspaceRevision: rev,
+      ownerEpoch: `${owner.ownerId}:draft:${rev}`,
+      readOnly: isIcon,
+      ...(isIcon
+        ? {}
+        : {
+            saveTextFile: async (relativePath, text, expectedRevision) => {
+              const result = await packStore.saveDraftTextFile(
+                owner.ownerId,
+                relativePath,
+                text,
+                expectedRevision,
+              );
+              invalidateDirector();
+              return result;
+            },
+          }),
+    };
+  },
+});
+registerWorkspaceFilesIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  service: workspaceFiles,
+});
 void directorBoard.recover()
   .then(() => invalidateDirector())
   .catch((error: unknown) => console.error("Task board recovery failed:", error));

@@ -10,6 +10,7 @@ import { packWorkspaceImportChannel } from "../shared/pack-workspace-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
 import { directorBoardIpcChannels } from "../shared/director-board.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
+import { workspaceFilesIpcChannels } from "../shared/workspace-files.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
@@ -435,6 +436,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke(directorIpcChannels.send, request),
   removeDirectorQueueItem: (request) =>
     ipcRenderer.invoke(directorIpcChannels.removeQueue, request),
+  stopDirectorRequest: (request) =>
+    ipcRenderer.invoke(directorIpcChannels.stop, request),
   loadDirectorTimeline: () =>
     ipcRenderer.invoke(directorIpcChannels.loadTimeline),
   onDirectorTimelineChanged: (listener) => {
@@ -443,6 +446,12 @@ const api: DesktopApi = {
     ipcRenderer.on(directorIpcChannels.timelineChanged, handler);
     return () => ipcRenderer.removeListener(directorIpcChannels.timelineChanged, handler);
   },
+  listWorkspaceFiles: (request) =>
+    ipcRenderer.invoke(workspaceFilesIpcChannels.list, request),
+  readWorkspaceFile: (request) =>
+    ipcRenderer.invoke(workspaceFilesIpcChannels.read, request),
+  saveWorkspaceTextEdit: (request) =>
+    ipcRenderer.invoke(workspaceFilesIpcChannels.save, request),
   loadConversationTranscript: (request) =>
     ipcRenderer.invoke("conversation:transcript", request),
   setConversationRoute: (request) =>

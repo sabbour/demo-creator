@@ -6,6 +6,10 @@
 See [Pack ownership and Project dependencies](#pack-ownership-and-project-dependencies--accepted).
 Acceptance checks are Planned.
 
+**Status of Pack creation from Director (PACK-56):** Proposed.
+See [Create a Pack from Director](#pack-56--create-a-pack-from-director-proposed).
+Acceptance is Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -127,6 +131,62 @@ Pack Canvas follow the
   A new version leaves existing pins unchanged until the author explicitly
   updates them. Deleting a Project removes it from **Used by** and keeps
   the Pack and its saved versions in Library.
+
+### PACK-56 — Create a Pack from Director (Proposed)
+
+An author describes a new Pack in Director Chat and confirms its proposed
+type before the app creates a Pack owner. The [Director creation contract](./chat-and-agent-ui.md#director-chat-and-creation--proposed)
+defines setup disclosure, confirmation, and recovery. **New Pack** and
+Library intake remain available.
+
+- Show **Icon Pack** or **Component Pack** in the proposal. Show the
+  description to be used for intake and the requested source or scope if
+  it affects what the Pack will contain. Make a missing source clear when
+  intake still needs one. If the type is missing, unrecognized, or
+  ambiguous, ask the author to choose. Never substitute a default type.
+  Declining leaves the request available for editing and creates no Pack.
+- Continue the existing intake in Director for the confirmed type. Reuse
+  its validation, questions, and task state; do not redirect the author to
+  a separate setup chat. Require the existing details for the selected type:
+  name, version and intended contents for an Icon Pack; product name and
+  at least one intended surface for a Component Pack. The confirmation
+  applies to the material values the author saw. If intake resolves or
+  changes a material value before creation, show and confirm the revised
+  proposal. Apply the current confirmation check to every promotion path,
+  including automatic intake transitions. If intake is busy, show the
+  blocker and keep the request. Do not stop or replace another owner.
+- Keep any intake browser access within the exact intake owner and its
+  approved source scope. Use the existing browser sharing and site
+  approval rules before access, and the existing request preparation and
+  disclosure before sending page content to the agent. Type confirmation
+  grants neither browser access nor permission to download, accept,
+  publish, or declare rights. These actions retain their existing checks.
+- Promote the confirmed intake through the existing Pack owner services
+  in Library. At the owner write, durably bind the exact resulting Pack
+  identity (Pack ID and draft workspace ID) to the creation attempt,
+  intake ID, confirmed revision and type. Commit the owner and the binding
+  as one recoverable write: immediately after the owner exists on disk,
+  recovery must be able to find it by that attempt without in-memory
+  promotion state, a reply, or a later index write. On retry, reconcile that
+  binding before another create. Return the exact Pack or show the
+  recovery blocker. Never substitute a different open Pack. Keep active
+  work, prior Pack versions and Project pins unchanged.
+- Show the new Pack's link and status in Director. Present a ready-to-review
+  next action for the new Pack, such as collecting the requested icons.
+  Prefill it with the disclosed, author-approved request text and structured
+  intake fields. The author can review, edit and send it without retyping
+  the request. After recovery, show the same approved values as an unsent
+  action if the author has not sent it. Bind the new action to the exact
+  Pack draft and show the owner service's exact input disclosure before
+  a fresh Send. Owner preparation applies current source and other
+  approvals. Creating the Pack authorizes neither that Send nor any
+  change set.
+
+  For Director intake, skip automatic continuation into Pack Chat for
+  both types. Keep intake messages, including assistant replies, in the
+  intake view. Do not copy them into the owner's chat state or model
+  input. Transfer only the explicitly approved request fields. Fresh
+  evidence follows the owner's existing disclosure and approval rules.
 
 ### Chief Director Pack routing and files (Proposed)
 
@@ -2627,6 +2687,15 @@ late result after Stop, owner replacement, or window close.
   Show the failed stage and the next action.
 
 ## Acceptance and validation
+
+### Director Pack creation acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Director confirms the right type before creating a Pack (PACK-56). | In Director, request Azure and Fluent UI icon Packs in separate attempts, then request a Component Pack. Verify the proposed type and material input, retained setup in Director, and the matching new Library owner after confirmation and valid intake. Try an unknown type, conflicting types, an invalid value, a changed source, and Decline. Verify clarification or renewed review and no premature owner. | Planned |
+| Source access still needs its own approval (PACK-56). | Use a controlled source page. Confirm the type, then deny the required site or share approval. Inspect browser operations, disclosed input and downloads for zero unauthorized access. Allow the exact source and compare the disclosed input with the approved scope. Repeat with another Pack and verify the first Pack's grant and transcript are not reused. | Planned |
+| Pack creation hands off the approved request without sending it (PACK-56). | For icon and component intake, add an unapproved assistant suggestion and earlier intake messages. Confirm creation and verify no owner turn, change set, download, or copied chat messages from promotion. Review the prefilled action in Director, then Send, and inspect the fresh request ID, exact draft binding and approved fields in the payload. Verify that the requested icons can be collected without retyping the prompt and that source checks still apply. | Planned |
+| The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and retry the saved attempt. Verify that durable state binds the original Pack and draft IDs and Director restores the unsent approved action. Verify no second owner write or owner turn. Repeat with concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
 
 ### Pack ownership and Project dependencies — all checks Planned
 

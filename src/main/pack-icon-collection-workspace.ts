@@ -561,6 +561,7 @@ export class PackIconCollectionWorkspaceService {
     window: ReferenceBrowserWindow,
     workspaceIdValue: unknown,
     ownerIsCurrent: () => boolean,
+    beforeDelete?: () => void,
   ): Promise<void> {
     const workspaceId = packIdSchema.parse(workspaceIdValue);
     const open = this.open.get(window);
@@ -569,6 +570,7 @@ export class PackIconCollectionWorkspaceService {
     }
     const closed = await this.close(window, workspaceBinding(open.snapshot));
     if (!closed) throw new Error("The incomplete icon Pack workspace could not be closed.");
+    beforeDelete?.();
     const deleted = await this.options.store.delete(workspaceId);
     if (!deleted) throw new Error("The incomplete icon Pack workspace could not be removed.");
   }

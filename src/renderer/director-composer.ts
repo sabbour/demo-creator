@@ -3,6 +3,7 @@ import type {
   DirectorOwner,
   DirectorPreparedSend,
   DirectorProjection,
+  DirectorSendPrepareRequest,
   DirectorTargetRef,
   DirectorTimelineEntry,
   DirectorTimelineSnapshot,
@@ -36,6 +37,109 @@ export class DirectorDraftStore {
       this.drafts.delete(recipientKey);
     }
   }
+}
+
+export function insertDirectorVoiceText(
+  input: Pick<HTMLTextAreaElement, "value" | "setRangeText" | "dispatchEvent">,
+  drafts: DirectorDraftStore,
+  recipientKey: string,
+  text: string,
+  start: number,
+  end: number,
+  invalidatePreparation: () => void,
+): boolean {
+  if (start < 0 || end < start || end > input.value.length ||
+      input.value.length - (end - start) + text.length > 12_000) {
+    return false;
+  }
+  input.setRangeText(text, start, end, "end");
+  drafts.set(recipientKey, input.value);
+  invalidatePreparation();
+  const event = typeof InputEvent === "function" ? new InputEvent("input", {
+    bubbles: true,
+    inputType: "insertReplacementText",
+    data: text,
+  }) : new Event("input", { bubbles: true });
+  input.dispatchEvent(event);
+  return true;
+}
+
+export async function prepareDirectorComposerMessage(
+  prepare: (request: DirectorSendPrepareRequest) => Promise<DirectorPreparedSend>,
+  request: DirectorSendPrepareRequest,
+): Promise<DirectorPreparedSend> {
+  return prepare(request);
+}
+
+export function directorRetryDraft(
+  entry: DirectorTimelineEntry,
+  options: DirectorTargetOption[],
+): { key: string; message: string } | null {
+  const option = options.find((item) =>
+    item.target.kind === entry.target.kind &&
+    item.key === recipientDraftKey(entry.target));
+  return option?.ready ? { key: option.key, message: entry.userMessage } : null;
+}
+
+export function directorProjectCandidateCurrent(
+  candidate: { projectId: string; projectVersion: string },
+  owner: DirectorOwner | undefined,
+): boolean {
+  return owner?.kind === "project" &&
+    owner.id === candidate.projectId &&
+    owner.ownerEpoch === `${candidate.projectId}:${candidate.projectVersion}`;
+}
+
+export function directorTimelineTerminalChanged(
+  previous: DirectorTimelineSnapshot | null,
+  next: DirectorTimelineSnapshot,
+): boolean {
+  return next.entries.some((entry) => {
+    const earlier = previous?.entries.find((item) => item.requestId === entry.requestId);
+    return ["completed", "failed", "interrupted"].includes(entry.status) &&
+      earlier?.status !== entry.status;
+  });
+}
+
+export async function applyDirectorProjectCandidate(
+  candidate: DirectorTimelineEntry["projectCandidate"] & {},
+  owner: DirectorOwner | undefined,
+  api: {
+    applyChatCandidate(candidateId: string): Promise<unknown>;
+    applyChatBatchCandidate(candidateId: string): Promise<unknown>;
+  },
+): Promise<unknown> {
+  if (!directorProjectCandidateCurrent(candidate, owner)) {
+    throw new Error("The Project changed. Review the current proposal again.");
+  }
+  return "diff" in candidate
+    ? api.applyChatCandidate(candidate.candidateId)
+    : api.applyChatBatchCandidate(candidate.candidateId);
+}
+
+export async function authorizeDirectorA2UIAction(
+  candidate: Extract<DirectorTimelineEntry["projectCandidate"], { a2uiSurface?: unknown }>,
+  owner: DirectorOwner | undefined,
+  api: {
+    authorize(requestId: string, projectVersion: string, action: Exclude<
+      import("../shared/a2ui.js").A2UIChatAction, "answerQuestion"
+    >): Promise<{ projectId: string; editionId: string }>;
+  },
+  action: Exclude<import("../shared/a2ui.js").A2UIChatAction, "answerQuestion">,
+): Promise<{ projectId: string; editionId: string }> {
+  if (!directorProjectCandidateCurrent(candidate, owner) || !candidate.a2uiSurface) {
+    throw new Error("The Project changed. Review the current proposal again.");
+  }
+  const authorization = await api.authorize(
+    candidate.a2uiSurface.requestId,
+    candidate.projectVersion,
+    action,
+  );
+  if (authorization.projectId !== candidate.projectId ||
+      authorization.editionId !== candidate.editionId) {
+    throw new Error("The Project action approval belongs to another owner.");
+  }
+  return authorization;
 }
 
 export function recipientDraftKey(target: DirectorTargetRef | null): string {
@@ -96,7 +200,8 @@ export function buildDirectorTargetOptions(
         ...(typeof owner.draftRevision === "number" ? { draftRevision: owner.draftRevision } : {}),
       };
       const isAccepted = owner.lifecycle === "accepted";
-      const ready = !isAccepted &&
+      const isIntake = owner.lifecycle === "intake";
+      const ready = !isAccepted && !isIntake &&
         owner.availability === "current" &&
         owner.state !== "offline" &&
         owner.state !== "unknown";
@@ -107,6 +212,8 @@ export function buildDirectorTargetOptions(
         ready,
         ...(isAccepted
           ? { reason: "Accepted Pack versions are read-only. Select or create a writable draft." }
+          : isIntake
+            ? { reason: "Open this Pack intake in Packs to continue its setup before sending from Director." }
           : !ready
             ? { reason: owner.agentBinding?.readinessReason ?? "Pack target is unavailable." }
             : {}),

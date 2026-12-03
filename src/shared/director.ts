@@ -6,6 +6,7 @@ export const directorIpcChannels = {
   prepareSend: "director:prepare-send",
   send: "director:send",
   removeQueue: "director:remove-queue",
+  stop: "director:stop",
   loadTimeline: "director:load-timeline",
   timelineChanged: "director:timeline-changed",
 } as const;
@@ -165,6 +166,14 @@ export interface DirectorSendPrepareRequest {
   modelId: string;
   reasoningEffort?: string;
   mode?: DirectorExecutionMode;
+  referenceIds?: string[];
+  packReferenceVersions?: Array<{
+    packId: string;
+    version: string;
+    contentHash: string;
+    name: string;
+    label: string;
+  }>;
 }
 
 export interface DirectorPreparedSend {
@@ -253,6 +262,8 @@ export interface DirectorTimelineEntry {
   reasonCode?: DirectorReasonCode;
   blockerMessage?: string;
   assistantUpdates: DirectorTimelineUpdate[];
+  projectCandidate?: import("./chat.js").ChatCandidate | import("./chat.js").ChatBatchCandidate;
+  projectCandidateMode?: DirectorExecutionMode;
   createdAt: string;
   updatedAt: string;
   canRemove?: boolean;
@@ -286,6 +297,10 @@ export interface DirectorSendResult {
 }
 
 export interface DirectorRemoveQueueRequest {
+  requestId: string;
+}
+
+export interface DirectorStopRequest {
   requestId: string;
 }
 

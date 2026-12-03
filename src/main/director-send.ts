@@ -15,6 +15,7 @@ import {
   type DirectorSendPrepareRequest,
   type DirectorSendRequest,
   type DirectorSendResult,
+  type DirectorStopRequest,
   type DirectorTargetRef,
   type DirectorTimelineEntry,
   type DirectorTimelineSnapshot,
@@ -31,6 +32,11 @@ import {
 
 const DIRECTOR_SEND_FILE = "director-send-state.json";
 const MAX_TIMELINE_ENTRIES = 80;
+
+export function directorTimelineMaterialKey(snapshot: DirectorTimelineSnapshot): string {
+  return snapshot.entries.map((entry) =>
+    `${entry.requestId}:${entry.status}:${entry.canRetry}:${Boolean(entry.projectCandidate)}`).join("|");
+}
 
 export interface DirectorSendOwnerBinding {
   ownerId: string;
@@ -106,12 +112,15 @@ export interface DirectorSendServiceOptions {
       modelId: string;
       reasoningEffort?: string;
       mode: DirectorExecutionMode;
+      referenceIds?: string[];
+      packReferenceVersions?: DirectorSendPrepareRequest["packReferenceVersions"];
     },
   ): Promise<DirectorSendOwnerPreparation>;
   dispatchOwnerRequest(
     owner: DirectorSendOwnerBinding,
     prepared: PreparedEntry,
-  ): Promise<DirectorSendDispatchOutcome>;
+  ): Promise<DirectorSendDispatchOutcome & { projectCandidate?: DirectorTimelineEntry["projectCandidate"] }>;
+  stopOwnerRequest?(requestId: string): Promise<boolean>;
   authorizeStart?(owner: DirectorSendOwnerBinding): Promise<void>;
   externalClaims?(): readonly DirectorBoardResourceClaim[];
   runCoordinationTurn(turn: DirectorCoordinationTurnRequest): Promise<void>;
@@ -190,6 +199,7 @@ export class DirectorSendService {
   private readonly reportedRevisions = new Map<string, Set<number>>();
   private entries: DirectorTimelineEntry[] = [];
   private persistedQueue: PersistedDirectorSendState["queue"] = [];
+  private readonly stoppedRequests = new Set<string>();
   private revision = 0;
   private loaded = false;
   private guard = Promise.resolve();
@@ -257,6 +267,10 @@ export class DirectorSendService {
       message: request.message,
       modelId: request.modelId,
       ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
+      ...(request.referenceIds?.length ? { referenceIds: [...request.referenceIds] } : {}),
+      ...(request.packReferenceVersions?.length
+        ? { packReferenceVersions: structuredClone(request.packReferenceVersions) }
+        : {}),
       mode,
     });
 
@@ -552,6 +566,10 @@ export class DirectorSendService {
             canRemove: true,
             canRetry: true,
           });
+          this.lastEventRevision.set(
+            requestId,
+            (this.lastEventRevision.get(requestId) ?? 0) + 1,
+          );
           this.syncPersistedQueue();
           await this.persist();
         });
@@ -628,12 +646,39 @@ export class DirectorSendService {
           canRetry: true,
         });
       }
+
       this.syncPersistedQueue();
       await this.persist();
     });
     const snap = this.snapshot();
     this.emitTimeline();
     return snap;
+  }
+
+  async stopRequest(requestValue: unknown): Promise<DirectorTimelineSnapshot> {
+    await this.ensureLoaded();
+    const { requestId } = parseStopRequest(requestValue);
+    const entry = this.entries.find((item) => item.requestId === requestId);
+    if (!entry || !["checking", "running"].includes(entry.status)) return this.snapshot();
+    this.stoppedRequests.add(requestId);
+    const stopped = await this.options.stopOwnerRequest?.(requestId) ?? false;
+    if (!stopped) {
+      this.stoppedRequests.delete(requestId);
+      throw new Error("The owning workspace could not stop this request.");
+    }
+    await this.inGuard(async () => {
+      this.activeReservations.delete(requestId);
+      this.updateEntry(requestId, {
+        status: "interrupted",
+        blockerMessage: "Stopped by you.",
+        canRemove: false,
+        canRetry: true,
+      });
+      await this.persist();
+    });
+    this.emitTimeline();
+    await this.recheckQueue();
+    return this.snapshot();
   }
 
   async recheckQueue(): Promise<void> {
@@ -745,6 +790,8 @@ export class DirectorSendService {
     await this.inGuard(async () => {
       const entry = this.entries.find((item) => item.requestId === event.requestId);
       if (!entry) return;
+      if (["completed", "failed", "interrupted"].includes(entry.status) &&
+          !["completed", "failed", "interrupted"].includes(event.state)) return;
       if (entry.ownerId !== event.ownerId) return;
       const reservation = this.activeReservations.get(event.requestId);
       if (reservation && reservation.ownerEpoch !== event.ownerEpoch) return;
@@ -771,6 +818,29 @@ export class DirectorSendService {
         canRemove: false,
         canRetry: event.state === "failed" || event.state === "interrupted",
       });
+      if (event.message && ["running", "completed", "failed", "interrupted"].includes(event.state)) {
+        const entry = this.entries.find((item) => item.requestId === event.requestId);
+        if (entry) {
+          const existingReply = event.statusLabel === "Reply"
+            ? entry.assistantUpdates.at(-1)
+            : undefined;
+          if (existingReply?.statusLabel === "Reply") {
+            existingReply.revision = event.eventRevision;
+            existingReply.message = `${existingReply.message}${event.message}`.slice(-16_384);
+            existingReply.createdAt = this.nowIso();
+          } else {
+            entry.assistantUpdates = [...entry.assistantUpdates, {
+              id: randomUUID(),
+              revision: event.eventRevision,
+              statusLabel: event.statusLabel ?? "Progress",
+              message: event.message.slice(-16_384),
+              ...(event.nextStep ? { nextStep: event.nextStep } : {}),
+              createdAt: this.nowIso(),
+            }].slice(-40);
+          }
+          entry.updatedAt = this.nowIso();
+        }
+      }
       await this.persist();
 
       isMaterial =
@@ -847,6 +917,20 @@ export class DirectorSendService {
     const requestId = entry.prepared.requestId;
     try {
       const outcome = await this.options.dispatchOwnerRequest(owner, entry);
+      if (this.stoppedRequests.delete(requestId)) return;
+      if (outcome.accepted && outcome.projectCandidate) {
+        await this.inGuard(async () => {
+          this.entries = this.entries.map((item) => item.requestId === requestId
+            ? {
+                ...item,
+                projectCandidate: outcome.projectCandidate!,
+                projectCandidateMode: entry.prepared.ownerDisclosure.mode,
+              }
+            : item);
+          await this.persist();
+        });
+        this.emitTimeline();
+      }
       if (!outcome.accepted) {
         await this.inGuard(async () => {
           if (!outcome.uncertain) {
@@ -867,6 +951,7 @@ export class DirectorSendService {
         }
       }
     } catch (error) {
+      if (this.stoppedRequests.delete(requestId)) return;
       const message = error instanceof Error ? error.message : "Dispatch failed.";
       await this.inGuard(async () => {
         this.activeReservations.delete(requestId);
@@ -1304,6 +1389,14 @@ const prepareRequestSchema = z.strictObject({
   modelId: z.string().min(1, "Select an available model."),
   reasoningEffort: z.string().min(1).optional(),
   mode: z.enum(["interactive", "plan", "autopilot"]).optional(),
+  referenceIds: z.array(z.string().min(1).max(255)).max(128).optional(),
+  packReferenceVersions: z.array(z.strictObject({
+    packId: z.string().min(1),
+    version: z.string().min(1),
+    contentHash: z.string().min(1),
+    name: z.string().min(1),
+    label: z.string().min(1),
+  })).max(32).optional(),
 });
 
 const sendRequestSchema = z.strictObject({
@@ -1314,6 +1407,7 @@ const sendRequestSchema = z.strictObject({
 const removeQueueSchema = z.strictObject({
   requestId: z.string().min(1),
 });
+const stopRequestSchema = removeQueueSchema;
 
 function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
   const parsed = prepareRequestSchema.parse(value);
@@ -1341,6 +1435,10 @@ function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
     modelId: parsed.modelId,
     ...(parsed.reasoningEffort ? { reasoningEffort: parsed.reasoningEffort } : {}),
     ...(parsed.mode ? { mode: parsed.mode } : {}),
+    ...(parsed.referenceIds?.length ? { referenceIds: parsed.referenceIds } : {}),
+    ...(parsed.packReferenceVersions?.length
+      ? { packReferenceVersions: parsed.packReferenceVersions }
+      : {}),
   };
 }
 
@@ -1350,6 +1448,10 @@ function parseSendRequest(value: unknown): DirectorSendRequest {
 
 function parseRemoveQueueRequest(value: unknown): DirectorRemoveQueueRequest {
   return removeQueueSchema.parse(value);
+}
+
+function parseStopRequest(value: unknown): DirectorStopRequest {
+  return stopRequestSchema.parse(value);
 }
 
 export function registerDirectorSendIpc(options: {
@@ -1368,6 +1470,10 @@ export function registerDirectorSendIpc(options: {
   options.ipcMain.handle(directorIpcChannels.removeQueue, async (event, request) => {
     options.requireTrustedWindow(event);
     return options.service.removeQueueItem(request);
+  });
+  options.ipcMain.handle(directorIpcChannels.stop, async (event, request) => {
+    options.requireTrustedWindow(event);
+    return options.service.stopRequest(request);
   });
   options.ipcMain.handle(directorIpcChannels.loadTimeline, async (event) => {
     options.requireTrustedWindow(event);

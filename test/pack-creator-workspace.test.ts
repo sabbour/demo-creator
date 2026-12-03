@@ -447,6 +447,75 @@ test("exact Pack mentions persist, reach the model, and gate pin approval", asyn
   assert.equal(harness.dependencyResolutions.length, 0);
 });
 
+test("zero-length Director Pack references validate duplicate labels and preserve owner draft", async () => {
+  const hash = "c".repeat(64);
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => ({
+      message: "Reviewed.",
+      changeSet: null,
+    }));
+  harness.dependencyChoices.push(
+    { packId: "icons-one", version: "1.0.0", contentHash: hash, name: "Shared Icons", iconCount: 1 },
+    { packId: "icons-two", version: "1.0.0", contentHash: "d".repeat(64), name: "Shared Icons", iconCount: 1 },
+  );
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const existing = {
+    packId: "existing-icons",
+    version: "1.0.0",
+    contentHash: "e".repeat(64),
+    name: "Existing Icons",
+    label: "Existing Icons 1.0.0",
+    start: 0,
+    end: 0,
+  };
+  await harness.service.savePackChatDraft(
+    harness.window, binding, "Keep this draft", [existing],
+  );
+  const selected = {
+    packId: "icons-one",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Shared Icons",
+    label: "Shared Icons 1.0.0 (icons-one)",
+    start: 0,
+    end: 0,
+  };
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Pin the selected Pack",
+    modelId: "model-live",
+    preserveDraft: true,
+    packReferences: [selected],
+  });
+  const state = await harness.service.loadPackChat(harness.window, binding);
+  assert.equal(state.draft, "Keep this draft");
+  assert.deepEqual(state.packReferences, [existing]);
+  assert.deepEqual(review.packReferences, [selected]);
+  const completed = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  assert.equal(completed.draft, "Keep this draft");
+  assert.deepEqual(completed.packReferences, [existing]);
+  harness.dependencyChoices[0]!.contentHash = hash;
+  const staleReview = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Pin the selected Pack again",
+    modelId: "model-live",
+    preserveDraft: true,
+    packReferences: [selected],
+  });
+  harness.dependencyChoices[0]!.contentHash = "f".repeat(64);
+  await assert.rejects(harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: staleReview.reviewId,
+  }), /changed/u);
+  const after = await harness.service.loadPackChat(harness.window, binding);
+  assert.equal(after.draft, "Keep this draft");
+  assert.deepEqual(after.packReferences, [existing]);
+});
+
 test("the real workspace pin tool keeps mention-only requests unchanged and persists approved pins", async () => {
   const hash = "1".repeat(64);
   let seedCandidate = true;
@@ -7852,6 +7921,147 @@ test("a failed queued intake download restores intake Chat and removes its incom
   assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-intake");
   assert.ok(harness.activityEvents.some((event) =>
     event.requestId === intake.messages.at(-1)?.requestId && event.type === "error"));
+});
+
+test("failed queued icon download rollback keeps shared browser open and retry reaches collection on same browser ID", async (t) => {
+  const directory = await makeTestDirectory();
+  const store = new PackIconCollectionStore(directory.path);
+  const library = new PackLibraryStore(directory.path);
+  const sharedBrowserId = "browser-retry-shared";
+  let browserOpen = true;
+  let attempts = 0;
+  const acquiredBrowserIds: string[] = [];
+  const lifecycleEvents: Array<{ event: string; details: Record<string, string | number | boolean | null> }> = [];
+  const inventory = {
+    pageUrl: "https://icons.example.test/gallery",
+    inventoryHash: "b".repeat(64),
+    totalCount: 1,
+    observedCount: 1,
+    uniqueContentCount: 1,
+    expectedTotal: 1,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    findings: [],
+    discoveredAt: "2026-11-26T10:00:00.000Z",
+  };
+  let harness!: ReturnType<typeof createHarness>;
+  const iconService = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async (window) => {
+      attempts += 1;
+      const browserId = browserOpen ? sharedBrowserId : "";
+      acquiredBrowserIds.push(browserId);
+      if (!browserId) throw new Error("Target page, context or browser has been closed");
+      if (attempts === 1) {
+        throw new Error("The icon source failed: Bearer secret-token-123.");
+      }
+      return [{
+        stableId: "icon-one",
+        name: "Icon One",
+        selector: "svg",
+        pageUrl: inventory.pageUrl,
+        sourceUrl: null,
+        mime: "image/svg+xml",
+        bytes: new TextEncoder().encode(
+          "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\"/></svg>"),
+      }];
+    },
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
+  });
+  harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => ({ message: "The Pack stage finished.", changeSet: null, a2uiMessages: [] }),
+    () => iconService,
+    async () => {
+      await setScope(harness);
+      await downloadIcons(harness, "b".repeat(64));
+      return {
+        message: "Downloading the gallery icons.",
+        scope: { ...inventoryScope, surfaces: null },
+        a2uiMessages: [],
+      };
+    },
+    (workspaceId) => store.workspaceDirectory(workspaceId),
+    undefined,
+    async () => structuredClone(inventory),
+    () => (browserOpen ? sharedBrowserId : null),
+    {
+      isOriginApprovedForPack: () => true,
+      ensureOriginApprovedForPack: async () => {},
+      promotePackScope: async () => {},
+    },
+  );
+  // Mirror ReferenceBrowserController's owner listener: any null or mismatched owner closes the browser.
+  (harness.service as unknown as {
+    options: { recordLifecycle?: (event: string, details: Record<string, string | number | boolean | null>) => void };
+  }).options.recordLifecycle = (event, details) => {
+    lifecycleEvents.push({ event, details });
+  };
+  t.after(async () => {
+    harness.destroy();
+    await directory.cleanup();
+  });
+
+  const initialIntake = harness.service.startPackIntake(harness.window, `intake-${randomUUID()}`, "icons");
+  let sessionOwner = harness.browserOwners.getBrowserBinding(harness.window)!;
+  harness.browserOwners.onChanged((win) => {
+    if (win !== harness.window || !browserOpen) return;
+    const current = harness.browserOwners.getBrowserBinding(win);
+    if (current && current.ownerRequestId === sessionOwner.ownerRequestId &&
+        current.ownerGeneration === sessionOwner.ownerGeneration) {
+      sessionOwner = current;
+      return;
+    }
+    browserOpen = false;
+  });
+
+  const firstReview = await harness.service.preparePackIntake(harness.window, {
+    intakeId: initialIntake.intakeId,
+    revision: initialIntake.revision,
+    message: "Create an icon pack from https://icons.example.test/gallery",
+    modelId: "model-live",
+  });
+  const afterFirst = await harness.service.sendPackIntake(harness.window, {
+    intakeId: initialIntake.intakeId,
+    reviewId: firstReview.reviewId,
+  });
+
+  assert.equal(browserOpen, true, "Rollback must not publish a null/mismatched owner that closes the browser.");
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-intake");
+  assert.equal(iconService.currentSnapshot(harness.window), null);
+  assert.equal((await iconService.list()).length, 0);
+  assert.equal(afterFirst.draft, "");
+  assert.match(afterFirst.messages.at(-1)?.text ?? "", /The icon source failed/u);
+  const diagnostic = lifecycleEvents.find((item) => item.event === "pack-intake-download-failed");
+  assert.ok(diagnostic, "Expected pack-intake-download-failed lifecycle diagnostic before rollback.");
+  assert.equal(diagnostic.details.hasSharedBrowser, true);
+  assert.doesNotMatch(String(diagnostic.details.errorMessage ?? ""), /secret-token-123/u);
+
+  const retryReview = await harness.service.preparePackIntake(harness.window, {
+    intakeId: afterFirst.intakeId,
+    revision: afterFirst.revision,
+    message: "Create an icon pack from https://icons.example.test/gallery",
+    modelId: "model-live",
+    preserveDraft: true,
+  });
+  await harness.service.sendPackIntake(harness.window, {
+    intakeId: afterFirst.intakeId,
+    reviewId: retryReview.reviewId,
+  });
+
+  assert.equal(browserOpen, true);
+  assert.deepEqual(acquiredBrowserIds, [sharedBrowserId, sharedBrowserId]);
+  assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
 });
 
 test("a failed queued intake reports cleanup failure and keeps its recoverable workspace", async (t) => {

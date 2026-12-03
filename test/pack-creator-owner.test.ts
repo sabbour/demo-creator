@@ -134,3 +134,38 @@ test("bindWorkspace allows an ancestor directory junction while rejecting a leaf
     /not canonical/i,
   );
 });
+
+test("restoreIntake with expectedOwner atomically restores intake without publishing an empty owner", async (t) => {
+  const root = path.join(process.cwd(), `.pack-owner-restore-test-${randomUUID()}`);
+  const wsDir = path.join(root, "ws-one");
+  await mkdir(wsDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = makeWindow(8);
+  const intake = registry.bindIntake(window, "intake-restore", 2);
+  const workspace = registry.adoptIntake(window, intake, "ws-one", 0, wsDir);
+
+  const observed: Array<ReturnType<PackCreatorBrowserOwnerRegistry["getBrowserBinding"]>> = [];
+  registry.onChanged((changedWindow) => {
+    if (changedWindow === window) observed.push(registry.getBrowserBinding(window));
+  });
+
+  const restored = registry.restoreIntake(window, intake, 2, workspace);
+  await rm(wsDir, { recursive: true, force: true });
+
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0]?.kind, "pack-intake");
+  assert.equal(restored.ownerRequestId, intake.ownerRequestId);
+  assert.equal(restored.ownerGeneration, intake.ownerGeneration);
+  assert.equal(registry.getBrowserBinding(window), restored);
+
+  const otherWindow = makeWindow(9);
+  const otherIntake = registry.bindIntake(otherWindow, "intake-other", 0);
+  const otherWorkspace = registry.adoptIntake(otherWindow, otherIntake, "ws-other", 0);
+  registry.bind(otherWindow, "ws-newer", 0);
+  assert.throws(
+    () => registry.restoreIntake(otherWindow, otherIntake, 0, otherWorkspace),
+    /owner changed/i,
+  );
+});

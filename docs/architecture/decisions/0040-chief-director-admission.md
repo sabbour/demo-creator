@@ -63,4 +63,5 @@ requests after restart.
 
 - [ADR 0036: Route fresh Chief Director requests through workspace owners](./0036-chief-director-owner-routing.md)
 - [ADR 0037: Schedule board-managed work in per-Project queues](./0037-project-board-queues.md)
+- [ADR 0041: Confirm creation in Director before routing to an owner](./0041-director-creation-before-owner-routing.md) proposes a separate setup route before owner admission.
 - [Demo Creator architecture overview](../overview.md#9-architecture-decisions)

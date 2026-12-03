@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, lstat, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  packIdSchema,
   packLimitsV1,
   packLimitsDependencyV1,
   packLimitsIconCollectionV2,
@@ -620,6 +621,23 @@ export class PackLibraryStore {
     const validated = validatePackLibraryRecord(record, inspected, this.sha256);
     await this.verifyComponentPackDependencies(inspected.manifest, stored.files);
     return { ...stored, record: validated };
+  }
+
+  async resolveAcceptedPackageDirectory(packId: string, version: string): Promise<string | null> {
+    packIdSchema.parse(packId);
+    if (!version || version.includes("/") || version.includes("\\") || version.includes("..")) {
+      throw new Error("The accepted Pack version is invalid.");
+    }
+    const loaded = await this.load(packId, version);
+    if (!loaded) return null;
+    const key = packageKey(packId, version, this.sha256);
+    const packageDirectory = path.resolve(this.packageRoot, key);
+    const canonicalRoot = path.resolve(this.packageRoot);
+    const relative = path.relative(canonicalRoot, packageDirectory);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new Error("The accepted Pack directory escapes the library root.");
+    }
+    return packageDirectory;
   }
 
   async inspectProjectDependency(

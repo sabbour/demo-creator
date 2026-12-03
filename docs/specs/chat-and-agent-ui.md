@@ -31,6 +31,12 @@ designs remain Proposed.
 See [Chief Director across Projects and Packs](#chief-director-across-projects-and-packs-accepted).
 Acceptance checks are Planned.
 
+**Status of the Director chat and creation amendment (CHAT-92–94):** Proposed.
+The author chose to restore the earlier chat features and to describe and
+confirm new Packs and Projects in Director. The requirements below propose
+how to deliver that interaction. Acceptance is Planned.
+See [Director chat and creation](#director-chat-and-creation--proposed).
+
 **Status of the CHAT-55 Welcome form amendment:** Accepted on 2026-11-12.
 The model-generated A2UI form approach is approved. Implementation and
 acceptance remain Planned; the other CHAT-55 requirements remain Proposed.
@@ -3013,6 +3019,121 @@ for native child tasks. Enable Director Send after verified work and routing
 producers exist. F1 native filtering and cold resume remain separate
 CHAT-50 checks.
 
+##### Director chat and creation — Proposed
+
+Director currently prepares Sends against a selected, verified owner. The
+accepted navigation design launches existing setup outside the Director
+conversation. This amendment adds setup inside Director, including when
+there are no owners. Existing creation entry points and owner-targeted
+Sends keep their contracts. See
+[ADR 0041](../architecture/decisions/0041-director-creation-before-owner-routing.md).
+
+- **CHAT-92 — Restore the shared chat experience.** Use the shared composer
+  and restore all earlier chat features. Restore the live model picker with
+  provider icons and accessible provider names where known, supported
+  model settings, local voice input,
+  and the existing **Premium requests** quota control. Keep the reported
+  account usage units under [CHAT-56](#copilot-account-quota-indicator--proposed).
+
+  Retain readiness, keyboard and input-method behavior, supported mode and
+  tool controls, context selection and removal, request details, activity,
+  Stop and error recovery. Use the existing
+  [composer](#unified-composer), [dictation](#local-voice-dictation), and
+  [scoped Send](#director-timeline-and-scoped-send) contracts. Insert
+  dictation in the current draft for review; never send it automatically.
+  Keep the setup draft separate from each owner draft. Restore the connection
+  to the existing service when Director lacks a control's app-to-service
+  path. Keep each feature's existing prerequisites; if a control cannot
+  act in setup or for the current target, show why.
+
+- **CHAT-93 — Describe and confirm creation in Director.** Accept an
+  explicit new Project or Pack request in the Director composer without
+  requiring an existing workspace. Keep its questions, proposal, and
+  confirmation in Director Chat. Use a validated in-chat interaction
+  under CHAT-69 and keep the relevant Canvas bound under CHAT-70.
+
+  **Resolve intent before loading owner context.** Use the current
+  message and any explicit in-chat route choice. A clear request for a
+  new Project or Pack takes the setup route even when an existing owner
+  is selected. Keep that selection and its draft intact. Resolve and
+  prepare the selected owner only for an unambiguous owner request.
+  A name match or model suggestion does not select an owner. If it is
+  unclear whether the author wants a new workspace or work in an existing
+  one, ask before preparing either route. Keep clarification free of
+  owner context. If clarification uses a model, first
+  disclose the current message and any explicitly included setup fields
+  and send only those inputs on the author's Send. For an information
+  question about creation, answer without proposing creation.
+
+  Prepare setup under CHAT-73. Disclose the exact setup input before the
+  author sends it. Include the current message and disclosed setup values
+  for this request. Keep other owners' transcripts, files, references, and
+  grants out of setup input. Main (the app's main process) validates the
+  result as proposal data. Show the proposed action and material inputs.
+  Ask for missing or ambiguous required details and show validation errors
+  beside invalid values. Require an explicit action on the current
+  proposal. Editing a material value invalidates the earlier confirmation.
+  Decline, close, or Stop before commitment leaves the request available for
+  deliberate review and creates no workspace. Only the author's
+  confirmation on the current proposal authorizes creation. Plan mode
+  stays read-only. Pack-specific review and intake follow
+  [PACK-56](./product-packs.md#pack-56--create-a-pack-from-director-proposed).
+
+- **CHAT-94 — Create a Project in the chosen location.** Show and validate
+  the Project name and description using the existing CHAT-55 requirements.
+  Ask the author to supply or correct missing, invalid, or ambiguous
+  values. Ask for no Project type. After the author confirms the current
+  details, open the existing native parent-folder picker. A path in the
+  prompt is not a selection. Use exactly the selected parent and the
+  lifecycle's dedicated new child folder. Never substitute a location or
+  adopt an existing Project. Canceling the picker preserves the request
+  and details and writes no Project. Retry uses a saved exact target if
+  one exists; otherwise ask the author to choose the parent again.
+
+  Reuse [CHAT-55's lifecycle](#create-a-project-from-welcome-chat--proposed):
+  flush pending edits under existing guards, validate the target, save
+  `demo.yaml` with the Default edition, record ownership and recent
+  Projects, and activate the verified Project snapshot. Show the created
+  Project and its actual location in Director and report later metadata
+  warnings separately. The Project starts with normal Project and edition
+  ownership. Creation does not generate a Story or send the setup request
+  to the new Project.
+
+  **First Project write.** After asynchronous path validation and durable
+  target save complete, Main checks the exact proposal revision, attempt,
+  lifetime, and cancellation again. Make that check and the decision to
+  start the first creation write (creating the child directory) one
+  guarded operation against Stop and edits. The guard orders Stop and
+  entry to commit. Stop can win while target save is pending. If Stop
+  wins, retain the draft and write no child directory. If commit wins,
+  show the actual lifecycle outcome, including the created Project on
+  success. Report a failed or uncertain write through recovery, not as
+  a successful Stop or a reason to create a different Project.
+
+**Routing, cancellation, and recovery.** Main binds confirmation to the
+exact setup request, proposal revision and lifetime. Bind each model turn
+to a fresh request ID. Keep the stable creation attempt ID separate:
+repeated or concurrent actions on the same proposal resolve through one
+attempt, and a retry of that attempt cannot create a second owner. Store
+the bound attempt and any chosen target before committing. Recheck current
+readiness, cancellation, and bindings after asynchronous work and at
+commit. Reject stale actions and drop late results. If commitment wins a
+race with Stop, keep the created workspace and show the recorded outcome.
+
+After failure or restart, keep the setup draft and saved attempt available.
+Do not replay Send, confirmation, picker actions, or owner work. Reconcile
+the exact attempt with the existing lifecycle or intake record. Reopen a
+verified result instead of creating again. If the result is still unknown,
+block a new creation for that attempt and show the recovery action. Retry
+metadata separately when the owner already exists.
+
+The new owner runs its own work after binding. Use its preparation and exact
+disclosure for a fresh Send under the existing admission rules. Transfer
+approved setup values through the owner service, not a Director transcript.
+An update to an existing Project or Pack follows scoped Send and applicable
+edit approvals; it never becomes a new-owner request by default. An
+accepted Pack version stays read-only and existing Project pins stay intact.
+
 ##### Chief Director scheduling and supervision (Accepted)
 
 The Chief Director is the app agent for coordination and supervision. It
@@ -4850,6 +4971,16 @@ unknown or changed bytes. The A2UI integration must preserve these guards.
 Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
+
+### Director chat and creation acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Director restores all earlier chat features (CHAT-92). | Compare Director with the earlier shared chat controls. Select models with known and unknown providers, exercise model settings, dictate and edit without sending, and inspect reported and unavailable Premium requests quota. Exercise readiness, keyboard Send, mode, permissions, context selection and removal, request details, activity, Stop and recovery. Change targets and check that drafts and dictation stay isolated. | Planned |
+| Creation intent is resolved before any owner context is prepared (CHAT-93). | Send clear new Project and new Pack requests with no owner selected, then with an existing Project and an existing Pack selected. Inspect the setup disclosure and model payload for each. Send an ambiguous create-or-update request and verify clarification. For both creation and clarification, assert zero owner preparation calls and no owner files, references, grants, or transcripts in any payload. Verify that a clear update uses the selected owner's exact disclosure and that an information question starts no creation. | Planned |
+| Project creation uses the confirmed details and selected parent (CHAT-94). | Enter incomplete and invalid details, then valid details and a path in Chat. Verify no picker before confirmation. Cancel the picker and check that nothing was written and the draft remains. Confirm again and pick a different parent. Verify one new child in that parent, the exact saved details, the Default edition, ownership and recent Project entry. Verify the new Project receives no automatic Story request or setup transcript. | Planned |
+| Each confirmed attempt creates at most one owner (CHAT-93/94). | Submit the same action concurrently. Race an edit, Stop or context retirement against a pending response, picker or commit. Interrupt after a commit but before the reply, then restart. Verify no stale write, one owner when commit completes, no replay, and recovery against the saved attempt. Fail metadata after commit and verify retry repairs metadata without creating a second owner. | Planned |
+| Project Stop and the first write have one order (CHAT-94). | Hold the durable target save, press Stop, then finish the save. Verify that the exact target has no child directory and the draft remains. Invert the order: let the guarded first write start before Stop and finish a valid commit. Verify Director reports the one created Project at the chosen target. | Planned |
 
 ### Resource Chat acceptance (Planned)
 

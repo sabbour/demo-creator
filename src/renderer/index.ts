@@ -142,9 +142,26 @@ import {
 import {
   buildDirectorTargetOptions,
   DirectorDraftStore,
+  recipientDraftKey,
+  directorRetryDraft,
+  directorProjectCandidateCurrent,
+  directorTimelineTerminalChanged,
+  applyDirectorProjectCandidate,
+  authorizeDirectorA2UIAction,
   directorTimelineStatusLabel,
+  insertDirectorVoiceText,
+  prepareDirectorComposerMessage,
   shouldSendOnComposerKeydown,
 } from "./director-composer.js";
+import {
+  applyWorkspaceSaveResult,
+  createWorkspaceFilesViewState,
+  renderWorkspaceFilesView,
+  shouldAcceptWorkspaceFileResponse,
+  switchWorkspaceFilesOwner,
+  workspaceFileDraftKey,
+} from "./workspace-files.js";
+import type { WorkspaceFileOwnerRef } from "../shared/workspace-files.js";
 import {
   directorActiveWork,
   directorNavigation,
@@ -850,11 +867,14 @@ async function selectDirectorDestination(
   destination: DirectorDestination = "chief-director",
   rememberHistory = true,
 ): Promise<void> {
+  if (directorDestination === "chief-director" && destination !== "chief-director" &&
+      !cancelVoiceBeforeComposerSwitch()) return;
   if (packScreen) {
     if (packBusy) return;
     await runPackOperation(async () => { await closePackWorkspace(); });
     if (packScreen) return;
   }
+  void refreshLibraryConversationItems();
   if (isHomeDestination()) {
     welcomeSetupOpen = false;
     if (rememberHistory && directorDestination !== destination) {
@@ -1211,9 +1231,17 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
 
 async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
   if (owner.kind === "pack") {
-    const row = sidebarPackRows().find((item) =>
-      item.packId === owner.id || item.key === owner.routeKey);
-    if (row) await openSidebarPack(row, false);
+    const rows = sidebarPackRows();
+    const row = owner.lifecycle === "accepted"
+      ? rows.find((item) => item.packId === owner.id)
+      : rows.find((item) => item.drafts.some((draft) =>
+        draft.item.workspaceId === owner.id));
+    if (row) await openSidebarPack(
+      row,
+      false,
+      owner.lifecycle === "accepted" ? null : owner.id,
+      owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
+    );
     else setNotice(`Pack ${owner.label} is not available.`, true);
     return;
   }
@@ -1783,7 +1811,12 @@ async function openLibraryConversation(item: PackWorkspaceListItemV1): Promise<v
   });
 }
 
-async function openSidebarPack(row: SidebarPackRow, preserveActive = true): Promise<boolean> {
+async function openSidebarPack(
+  row: SidebarPackRow,
+  preserveActive = true,
+  workspaceId: string | null | undefined = undefined,
+  packVersion: string | null = null,
+): Promise<boolean> {
   if (preserveActive && row.key === activeSidebarPackKey()) return true;
   const previousDestination = isHomeDestination() ? directorDestination : null;
   packLibraryChatLoadGeneration += 1;
@@ -1794,7 +1827,11 @@ async function openSidebarPack(row: SidebarPackRow, preserveActive = true): Prom
     }
     if (!await leavePackForListAction()) return false;
     try {
-      const firstDraft = row.drafts[0];
+      const firstDraft = workspaceId === undefined
+        ? row.drafts[0]
+        : workspaceId === null
+          ? undefined
+          : row.drafts.find((draft) => draft.item.workspaceId === workspaceId);
       if (firstDraft?.kind === "setup") {
         packIntakeState = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
         packChatWorkspaceSnapshot = null;
@@ -1813,7 +1850,9 @@ async function openSidebarPack(row: SidebarPackRow, preserveActive = true): Prom
       } else if (firstDraft) {
         throw new Error("This Pack draft is unreadable.");
       } else {
-        const accepted = row.accepted[0];
+        const accepted = packVersion
+          ? row.accepted.find((record) => record.version === packVersion)
+          : row.accepted[0];
         if (!accepted || !await disposePackCreator?.openAccepted(accepted)) {
           throw new Error("The accepted Pack could not be opened.");
         }
@@ -2147,6 +2186,11 @@ const copilotUsageLastChecked = mustGet<HTMLElement>("#copilot-usage-last-checke
 const copilotUsageBuckets = mustGet<HTMLElement>("#copilot-usage-buckets");
 const copilotUsageRefreshButton = mustGet<HTMLButtonElement>("#copilot-usage-refresh");
 const copilotUsageCloseButton = mustGet<HTMLButtonElement>("#copilot-usage-close");
+const copilotUsageControlElement = copilotUsageButton.closest<HTMLElement>(".copilot-usage-control");
+const chatComposerToolbar = mustGet<HTMLElement>(".chat-composer-toolbar");
+const chatSendButton = mustGet<HTMLButtonElement>("#chat-send");
+if (!copilotUsageControlElement) throw new Error("The Copilot usage control is missing.");
+const copilotUsageControl = copilotUsageControlElement;
 const chatContextMenu = mustGet<HTMLElement>("#chat-context-menu");
 const chatContextButton = mustGet<HTMLButtonElement>("#chat-context-button");
 const chatMentionPicker = mustGet<HTMLElement>("#chat-mention-picker");
@@ -2170,12 +2214,13 @@ const chatContextEdition = fluentBadge(
   "chat-context-chip chat-context-edition-chip"
 );
 chatContextSummary.append(chatContextEdition);
+const chatSettingsControls = mustGet<HTMLElement>("#chat-settings-controls");
 const composerSettings = fluentComposerSettings({
   models: [], modelId: "", effort: "", disabled: false,
   onModel: selectComposerModel, onEffort: selectComposerEffort,
   onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open)
 });
-mustGet<HTMLElement>("#chat-settings-controls").append(composerSettings.host);
+chatSettingsControls.append(composerSettings.host);
 
 let project: DemoProject | null = null;
 let savedProject: DemoProject | null = null;
@@ -2208,7 +2253,15 @@ let directorSelectedTargetKey: string | null = null;
 let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
 let directorSendPending = false;
+let directorPrepareGeneration = 0;
 let directorComposerComposing = false;
+let directorMessageInput: HTMLTextAreaElement | null = null;
+let directorVoiceDraftKey: string | null = null;
+let directorVoiceDraftRevision = 0;
+let directorVoiceSelectionRevision = 0;
+const directorReferenceSelections = new Map<string, Set<string>>();
+const directorPackReferenceSelections = new Map<string, Set<string>>();
+const workspaceFilesState = createWorkspaceFilesViewState();
 const directorHistory: Array<{
   destination: DirectorDestination;
 }> = [];
@@ -3191,6 +3244,7 @@ let activeChatMessageId = "";
 let chatCommandPickerDismissed = false;
 let chatCommandActiveIndex = 0;
 let packChatExecutionMode: PackChatExecutionMode = "interactive";
+let directorExecutionMode: PackChatExecutionMode = "interactive";
 let storyChatExecutionMode: ChatExecutionMode = "interactive";
 let packBrowserAllSitesEnabled = false;
 let packBrowserAllSitesBusy = false;
@@ -5806,6 +5860,7 @@ function renderVoiceControllerUi(): void {
   renderVoiceSettingsControlsUi();
   const microphoneUnavailable = chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
     welcomeRequestActive || welcomeStopping || welcomeChatLoading || voiceModelInstallPending || downloadActive ||
+    (isDirectorChatComposer() && directorSendPending) ||
     state.phase === "requesting-permission" ||
     state.phase === "transcribing" ||
     state.phase === "cancelling" ||
@@ -5898,6 +5953,31 @@ function chatAgentLabel(
   return isComponentPack ? "Component Pack agent" : "Pack agent";
 }
 
+function isDirectorChatComposer(): boolean {
+  return isHomeDestination() && !welcomeSetupOpen && !packScreen &&
+    directorDestination === "chief-director";
+}
+
+function restoreChatComposerControls(): void {
+  if (composerSettings.host.parentElement !== chatSettingsControls) {
+    chatSettingsControls.append(composerSettings.host);
+  }
+  if (copilotUsageControl.parentElement !== chatComposerToolbar) {
+    chatSendButton.before(copilotUsageControl);
+  }
+  if (chatMicrophone.parentElement !== chatComposerToolbar) {
+    chatSendButton.before(chatMicrophone);
+  }
+  if (chatVoiceStatusRow.parentElement !== chatForm) {
+    chatVoiceAnnouncement.before(chatVoiceStatusRow);
+  }
+  if (chatVoiceReview.parentElement !== chatForm) {
+    chatVoiceAnnouncement.after(chatVoiceReview);
+  }
+  directorMessageInput = null;
+  directorVoiceDraftKey = null;
+}
+
 function renderChatPanel(): void {
   const isInbox = isHomeDestination() && !welcomeSetupOpen && !packScreen;
   const isWelcome = isHomeDestination() && welcomeSetupOpen && !packScreen;
@@ -5909,7 +5989,13 @@ function renderChatPanel(): void {
   chatPanel.classList.toggle("chat-panel-inbox", isInbox);
   workspaceBody.classList.toggle("home-inbox", isInbox);
   renderChatRecipient();
-  if (isInbox || isAcceptedPackView) return;
+  if (isInbox || isAcceptedPackView) {
+    directorMessageInput = isInbox && directorDestination === "chief-director"
+      ? directorMessageInput
+      : null;
+    return;
+  }
+  restoreChatComposerControls();
   mustGet<HTMLElement>(".chat-header h2").textContent = isWelcome
     ? "Welcome chat"
     : isPackChat
@@ -6048,6 +6134,7 @@ function renderChatPanel(): void {
     renderVoiceControllerUi();
     return;
   }
+
   chatModelCapabilityDescription.textContent = [
     ...(activeModel?.maxContextWindowTokens
       ? [`Context window: ${activeModel.maxContextWindowTokens.toLocaleString()} tokens.`]
@@ -6679,6 +6766,15 @@ function resizeChatComposer(): void {
   chatMessageInput.classList.toggle("chat-composer-overflow", contentRows > maxRows);
 }
 
+function resizeDirectorComposer(textarea: HTMLTextAreaElement): void {
+  textarea.rows = 2;
+  const styles = getComputedStyle(textarea);
+  const lineHeight = Number.parseFloat(styles.lineHeight) || 21;
+  const padding = Number.parseFloat(styles.paddingTop) + Number.parseFloat(styles.paddingBottom);
+  const contentRows = Math.max(2, Math.ceil((textarea.scrollHeight - padding) / lineHeight));
+  textarea.rows = Math.min(8, contentRows);
+}
+
 let composerValueBeforeInput = "";
 let composerDraftRevision = 0;
 let composerSelectionRevision = 0;
@@ -6707,6 +6803,9 @@ function markComposerDraftChange(previous: string, next: string): void {
 }
 
 function voiceComposerContextId(): string {
+  if (isDirectorChatComposer() && directorVoiceDraftKey) {
+    return `director:${directorVoiceDraftKey}`;
+  }
   return packScreen
     ? `pack:${packChatWorkspaceSnapshot?.workspaceId ?? ""}`
     : isHomeDestination() ? "home" : `project:${project?.id ?? ""}`;
@@ -6714,6 +6813,19 @@ function voiceComposerContextId(): string {
 
 const voiceComposerPort: VoiceComposerPort = {
   snapshot: (): VoiceComposerSnapshot => {
+    if (isDirectorChatComposer() && directorMessageInput && directorVoiceDraftKey) {
+      return {
+        projectId: null,
+        editionIds: [],
+        contextId: `director:${directorVoiceDraftKey}`,
+        text: directorMessageInput.value,
+        draftRevision: directorVoiceDraftRevision,
+        selectionRevision: directorVoiceSelectionRevision,
+        selectionStart: directorMessageInput.selectionStart,
+        selectionEnd: directorMessageInput.selectionEnd,
+        composing: directorComposerComposing,
+      };
+    }
     const selection = getChatSelection();
     const projectId = project?.id ?? null;
     return {
@@ -6729,6 +6841,18 @@ const voiceComposerPort: VoiceComposerPort = {
     };
   },
   insertPlainText: (text, start, end, selectionMode = "end", voiceEdit) => {
+    if (isDirectorChatComposer() && directorMessageInput && directorVoiceDraftKey) {
+      if (directorComposerComposing) return false;
+      return insertDirectorVoiceText(
+        directorMessageInput,
+        directorDrafts,
+        directorVoiceDraftKey,
+        text,
+        start,
+        end,
+        () => { directorPreparedSend = null; },
+      );
+    }
     if (chatImeComposing || start < 0 || end < start || end > chatMessageInput.value.length ||
         chatMessageInput.value.length - (end - start) + text.length > 12_000) {
       return false;
@@ -6755,7 +6879,9 @@ const voiceComposerPort: VoiceComposerPort = {
     return true;
   },
   finishLiveText: () => { voiceMentionState = null; },
-  focus: () => chatMessageInput.focus()
+  focus: () => (isDirectorChatComposer() && directorMessageInput
+    ? directorMessageInput
+    : chatMessageInput).focus()
 };
 
 function recordComposerSelection(): void {
@@ -16148,26 +16274,90 @@ function renderContent(): void {
     composer.className = "director-composer";
     composer.setAttribute("aria-label", "Chief Director composer");
     const submitPrepare = async () => {
-      if (directorSendPending || !selectedTarget || !selectedTarget.ready) return;
+      if (directorSendPending || localVoiceController?.sendBlocked ||
+          !copilotReady || !selectedModelId ||
+          !selectedTarget || !selectedTarget.ready) return;
       const text = directorDrafts.get(activeDraftKey).trim();
       if (!text) return;
+      const selectedPackReferenceKeys = [...(
+        directorPackReferenceSelections.get(activeDraftKey) ?? []
+      )];
+      const availablePackReferenceKeys = new Set(libraryAcceptedItems.map((item) =>
+        `${item.packId}@${item.version}:${item.contentHash}`));
+      const missingPackReference = selectedPackReferenceKeys.find((key) =>
+        !availablePackReferenceKeys.has(key));
+      if (missingPackReference) {
+        setNotice("An accepted Pack reference changed or is unavailable. Select the exact Pack version again.", true);
+        return;
+      }
+      const slashCommand = parsePackSlashCommand(text);
+      if (slashCommand) {
+        directorDrafts.set(activeDraftKey, "");
+        if (slashCommand.command === "allow-all") {
+          const enabled = slashCommand.action === "toggle"
+            ? !packBrowserAllSitesEnabled
+            : slashCommand.action === "on";
+          await setPackBrowserAllSitesEnabled(enabled);
+        } else {
+          directorExecutionMode = slashCommand.mode;
+        }
+        directorPreparedSend = null;
+        renderContent();
+        return;
+      }
       directorSendPending = true;
+      const generation = ++directorPrepareGeneration;
+      const recipientKey = activeDraftKey;
       directorSendError = "";
       renderContent();
       try {
         const modelId = selectedModelId || modelChoices[0]?.id || "";
-        directorPreparedSend = await window.demoCreator.prepareDirectorSend({
+        const prepared = await prepareDirectorComposerMessage(
+          (request) => window.demoCreator.prepareDirectorSend(request),
+          {
           target: selectedTarget.target,
           message: directorDrafts.get(activeDraftKey),
           modelId,
           ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {}),
-          mode: packChatExecutionMode,
-        });
+          mode: directorExecutionMode,
+          ...(directorReferenceSelections.get(activeDraftKey)?.size
+            ? { referenceIds: [...directorReferenceSelections.get(activeDraftKey)!] }
+            : {}),
+          ...(directorPackReferenceSelections.get(activeDraftKey)?.size
+            ? {
+                packReferenceVersions: libraryAcceptedItems
+                  .filter((item) => directorPackReferenceSelections.get(activeDraftKey)?.has(
+                    `${item.packId}@${item.version}:${item.contentHash}`))
+                  .map((item) => ({
+                    packId: item.packId,
+                    version: item.version,
+                    contentHash: item.contentHash,
+                    name: item.name ?? item.packId,
+                    label: libraryAcceptedItems.filter((other) =>
+                      (other.name ?? other.packId) === (item.name ?? item.packId) &&
+                      other.version === item.version).length > 1
+                      ? `${item.name ?? item.packId} ${item.version} (${item.packId})`
+                      : `${item.name ?? item.packId} ${item.version}`,
+                  })),
+              }
+            : {}),
+          },
+        );
+        if (generation !== directorPrepareGeneration ||
+            directorSelectedTargetKey !== recipientKey) return;
+        const nowAvailable = new Set(libraryAcceptedItems.map((item) =>
+          `${item.packId}@${item.version}:${item.contentHash}`));
+        if (selectedPackReferenceKeys.some((key) => !nowAvailable.has(key))) {
+          setNotice("An accepted Pack reference changed while the request was being prepared. Select it again.", true);
+          return;
+        }
+        directorPreparedSend = prepared;
       } catch (error) {
         directorSendError = error instanceof Error ? error.message : "Could not prepare request.";
       } finally {
         directorSendPending = false;
         renderContent();
+        requestAnimationFrame(() => directorMessageInput?.focus());
       }
     };
     composer.addEventListener("submit", (event) => {
@@ -16189,7 +16379,10 @@ function renderContent(): void {
         select.append(opt);
       }
       select.addEventListener("change", () => {
+        if (!cancelVoiceBeforeComposerSwitch()) return;
         directorSelectedTargetKey = select.value;
+        directorPrepareGeneration += 1;
+        directorSendPending = false;
         directorPreparedSend = null;
         directorSendError = "";
         renderContent();
@@ -16202,6 +16395,8 @@ function renderContent(): void {
     const composerInner = document.createElement("div");
     composerInner.className = "director-composer-inner";
     const textarea = document.createElement("textarea");
+    directorMessageInput = textarea;
+    directorVoiceDraftKey = activeDraftKey;
     textarea.rows = 2;
     textarea.maxLength = 12000;
     textarea.value = directorDrafts.get(activeDraftKey);
@@ -16216,11 +16411,66 @@ function renderContent(): void {
     textarea.addEventListener("compositionend", () => {
       directorComposerComposing = false;
     });
+    const slashPicker = document.createElement("div");
+    slashPicker.className = "director-slash-picker";
+    slashPicker.setAttribute("role", "listbox");
+    slashPicker.setAttribute("aria-label", "Director commands");
+    const renderSlashPicker = () => {
+      const suggestions = getPackSlashCommandSuggestions(
+        textarea.value,
+        packBrowserAllSitesEnabled,
+        true,
+      );
+      slashPicker.replaceChildren(...suggestions.map((suggestion) => {
+        const option = button(`${suggestion.command} — ${suggestion.description}`, () => {
+          textarea.value = suggestion.command;
+          directorDrafts.set(activeDraftKey, textarea.value);
+          textarea.focus();
+          textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+          renderSlashPicker();
+        }, { className: "director-slash-option", appearance: "transparent" });
+        option.setAttribute("role", "option");
+        return option;
+      }));
+      slashPicker.hidden = suggestions.length === 0;
+    };
+    const mentionPicker = document.createElement("div");
+    mentionPicker.className = "director-slash-picker director-mention-picker";
+    mentionPicker.setAttribute("role", "listbox");
+    mentionPicker.setAttribute("aria-label", "Director owners");
+    const renderMentionPicker = () => {
+      const match = /(?:^|\s)@([^\s@]*)$/u.exec(textarea.value);
+      const query = match?.[1]?.toLocaleLowerCase() ?? null;
+      const suggestions = query === null ? [] : targetOptions.filter((option) =>
+        option.ready && option.label.toLocaleLowerCase().includes(query));
+      mentionPicker.replaceChildren(...suggestions.slice(0, 8).map((option) => {
+        const control = button(option.label, () => {
+          const at = textarea.value.lastIndexOf("@");
+          textarea.value = `${textarea.value.slice(0, at)}@${option.label} `;
+          directorDrafts.set(activeDraftKey, "");
+          directorSelectedTargetKey = option.key;
+          directorDrafts.set(option.key, textarea.value);
+          directorPreparedSend = null;
+          textarea.focus();
+          renderContent();
+        }, { className: "director-slash-option", appearance: "transparent" });
+        control.setAttribute("role", "option");
+        return control;
+      }));
+      mentionPicker.hidden = suggestions.length === 0;
+    };
     textarea.addEventListener("input", () => {
+      directorVoiceDraftRevision += 1;
       directorDrafts.set(activeDraftKey, textarea.value);
+      resizeDirectorComposer(textarea);
+      renderSlashPicker();
+      renderMentionPicker();
       if (directorPreparedSend && directorPreparedSend.message !== textarea.value) {
         directorPreparedSend = null;
       }
+    });
+    textarea.addEventListener("select", () => {
+      directorVoiceSelectionRevision += 1;
     });
     textarea.addEventListener("keydown", (event) => {
       const action = shouldSendOnComposerKeydown(event, directorComposerComposing);
@@ -16229,13 +16479,80 @@ function renderContent(): void {
         void submitPrepare();
       }
     });
+    requestAnimationFrame(() => resizeDirectorComposer(textarea));
     const controls = document.createElement("div");
     controls.className = "director-composer-controls";
-    for (const label of ["Chief Director", packChatExecutionMode === "plan" ? "Plan" : packChatExecutionMode === "autopilot" ? "Autopilot" : "Interactive", selectedModelId || "Default"]) {
-      controls.append(button(label, () => {}, {
-        className: "button director-composer-control",
-        disabled: true,
-      }));
+    controls.append(textElement("span", "Chief Director", "director-composer-agent"));
+    composerSettings.update({
+      models: modelChoices,
+      modelId: selectedModelId,
+      effort: selectedReasoningEffort,
+      disabled: directorSendPending || checkingCopilot || !copilotReady ||
+        !modelChoices.length || Boolean(localVoiceController?.sendBlocked),
+      onModel: selectComposerModel,
+      onEffort: selectComposerEffort,
+      packControls: {
+        mode: directorExecutionMode,
+        onMode: (mode) => {
+          directorExecutionMode = mode;
+          directorPreparedSend = null;
+          renderContent();
+        },
+      },
+      onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open),
+    });
+    controls.append(composerSettings.host, copilotUsageControl, chatMicrophone);
+    if (selectedTarget?.target.kind === "project" &&
+        project?.id === selectedTarget.target.projectId &&
+        project.references.length) {
+      const attachmentMenu = document.createElement("details");
+      attachmentMenu.className = "director-attachment-menu";
+      attachmentMenu.append(textElement("summary", "Attachments"));
+      const selected = directorReferenceSelections.get(activeDraftKey) ?? new Set<string>();
+      for (const reference of project.references) {
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = selected.has(reference.id);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) selected.add(reference.id);
+          else selected.delete(reference.id);
+          directorReferenceSelections.set(activeDraftKey, selected);
+          directorPreparedSend = null;
+        });
+        label.append(checkbox, textElement("span", reference.title ?? reference.id));
+        attachmentMenu.append(label);
+      }
+      controls.append(attachmentMenu);
+    }
+    if (selectedTarget?.target.kind === "pack" &&
+        selectedTarget.target.lifecycle !== "accepted" &&
+        !selectedTarget.target.workspaceId?.startsWith("icon-") &&
+        !selectedTarget.target.packId.startsWith("icon-")) {
+      const attachmentMenu = document.createElement("details");
+      attachmentMenu.className = "director-attachment-menu";
+      attachmentMenu.append(textElement("summary", "Accepted Pack references"));
+      const selected = directorPackReferenceSelections.get(activeDraftKey) ?? new Set<string>();
+      for (const reference of libraryAcceptedItems.filter((item) =>
+        item.kind === "icons" || item.kind === undefined)) {
+        const key = `${reference.packId}@${reference.version}:${reference.contentHash}`;
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = selected.has(key);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) selected.add(key);
+          else selected.delete(key);
+          directorPackReferenceSelections.set(activeDraftKey, selected);
+          directorPreparedSend = null;
+        });
+        label.append(checkbox, textElement(
+          "span",
+          `${reference.name ?? reference.packId} ${reference.version}`,
+        ));
+        attachmentMenu.append(label);
+      }
+      controls.append(attachmentMenu);
     }
     const send = button("", () => {
       void submitPrepare();
@@ -16243,11 +16560,16 @@ function renderContent(): void {
       className: "button button-primary icon-button director-send",
       iconName: "send",
       ariaLabel: "Send message",
-      disabled: !selectedTarget?.ready || directorSendPending,
+      disabled: !selectedTarget?.ready || directorSendPending ||
+        !copilotReady || !selectedModelId ||
+        Boolean(localVoiceController?.sendBlocked),
     });
     send.type = "submit";
     controls.append(send);
     composerInner.append(textarea, controls);
+    renderSlashPicker();
+    renderMentionPicker();
+    composerInner.append(slashPicker, mentionPicker);
     composer.append(recipient);
     if (selectedTarget && !selectedTarget.ready && selectedTarget.reason) {
       composer.append(textElement("p", selectedTarget.reason, "director-send-note"));
@@ -16256,6 +16578,12 @@ function renderContent(): void {
       composer.append(textElement("p", directorSendError, "director-send-error"));
     }
     composer.append(composerInner);
+    composer.append(chatVoiceStatusRow, chatVoiceReview);
+    renderCopilotUsage();
+    renderVoiceControllerUi();
+    if (localVoiceController) {
+      void localVoiceController.onTargetChanged().finally(renderVoiceControllerUi);
+    }
     threadPane.append(threadHead, thread, composer);
 
     const glance = document.createElement("aside");
@@ -16331,7 +16659,8 @@ function renderContent(): void {
     const head = document.createElement("div");
     head.className = "director-message-head";
     head.append(textElement("strong", author), textElement("time", time));
-    content.append(head, textElement("p", body));
+    content.append(head, renderChatMarkdown(body, (url) =>
+      run(() => window.demoCreator.openExternalLink(url))));
     if (user) article.append(content);
     else {
       const avatar = document.createElement("span");
@@ -16358,7 +16687,113 @@ function renderContent(): void {
       content.append(textElement("p", entry.blockerMessage));
     }
     for (const update of entry.assistantUpdates) {
-      content.append(textElement("p", `${update.statusLabel}: ${update.message}${update.nextStep ? ` Next: ${update.nextStep}` : ""}`));
+      const updateRow = document.createElement("section");
+      updateRow.className = "director-progress-step";
+      updateRow.append(
+        textElement("strong", update.statusLabel, "director-progress-label"),
+        renderChatMarkdown(update.message, (url) =>
+          run(() => window.demoCreator.openExternalLink(url))),
+      );
+      if (update.nextStep) {
+        updateRow.append(textElement("p", `Next: ${update.nextStep}`, "director-progress-next"));
+      }
+      content.append(updateRow);
+    }
+    if (entry.projectCandidate) {
+      const candidate = entry.projectCandidate;
+      const candidateOwner = directorProjection?.owners.find((item) =>
+        item.kind === "project" && item.id === candidate.projectId);
+      const proposal = document.createElement("section");
+      proposal.className = "chat-proposal-summary director-project-proposal";
+      proposal.append(
+        textElement("strong", "Project change ready for review"),
+        textElement("p", candidate.message),
+      );
+      const diffs = "diff" in candidate
+        ? candidate.diff
+        : candidate.editions.flatMap((edition) => edition.diff);
+      for (const change of diffs) {
+        proposal.append(textElement("p", `${change.kind}: ${"label" in change ? change.label : "Story change"}`, "chat-card-context"));
+      }
+      const actions = document.createElement("div");
+      actions.className = "director-timeline-actions";
+      actions.append(button("Apply change", () => {
+        if (isDirty() || projectConflict || metadataNeedsRetry || metadataSavePendingCount > 0) {
+          setNotice("Save or resolve the current Project changes and chat state before applying this proposal.", true);
+          return;
+        }
+        const owner = directorProjection?.owners.find((item) =>
+          item.kind === "project" && item.id === candidate.projectId);
+        if (!directorProjectCandidateCurrent(candidate, owner)) {
+          setNotice("The Project changed. Open the owner and review the current proposal there.", true);
+          return;
+        }
+        if (entry.projectCandidateMode === "plan") {
+          setNotice("Plan is read-only. Open the Project to review and execute the plan.", true);
+          return;
+        }
+        if (entry.projectCandidateMode === "autopilot") {
+          setNotice("Autopilot applies validated changes in the owning Project. Open the Project to review the result.", true);
+          return;
+        }
+        void applyDirectorProjectCandidate(candidate, owner, {
+          applyChatCandidate: (candidateId) => window.demoCreator.applyChatCandidate(candidateId),
+          applyChatBatchCandidate: (candidateId) => window.demoCreator.applyChatBatchCandidate(candidateId),
+        }).then((result: any) => {
+          applySnapshot(result.snapshot);
+          retireChatProposal(candidate.candidateId, "applied");
+          chatUndoId = result.undoId;
+          void persistChatState(true);
+          delete entry.projectCandidate;
+          delete entry.projectCandidateMode;
+          setNotice(result.warnings.join(" ") || "Project change applied.");
+          void refreshDirectorProjection();
+        }).catch((error: unknown) => {
+          setNotice(rendererErrorText(error, "The Project change could not be applied."), true);
+        });
+      }, { className: "button button-primary" }));
+      actions.append(button("Discard", () => {
+        void ("diff" in candidate
+          ? window.demoCreator.discardChatCandidate(candidate.candidateId)
+          : window.demoCreator.discardChatBatchCandidate(candidate.candidateId)).then(() => {
+          delete entry.projectCandidate;
+          delete entry.projectCandidateMode;
+          renderContent();
+        });
+      }, { className: "button button-quiet" }));
+      proposal.append(actions);
+      if ("a2uiSurface" in candidate && candidate.a2uiSurface) {
+        proposal.append(renderA2UISurface(candidate.a2uiSurface.root, candidate.a2uiSurface.components, {
+          ariaLabel: "Project proposal actions",
+          isActionCurrent: (action, _componentId) =>
+            action !== "answerQuestion" &&
+            project?.id === candidate.projectId &&
+            version === candidate.projectVersion,
+          onAction: (action) => {
+            void authorizeDirectorA2UIAction(candidate as any, candidateOwner, {
+              authorize: (requestId, projectVersion, value) =>
+                window.demoCreator.authorizeChatA2UIAction(requestId, projectVersion, value),
+            }, action as Exclude<A2UIChatAction, "answerQuestion">).then((authorization) => {
+              if (version !== candidate.projectVersion) {
+                setNotice("The Project changed. Review the current owner proposal again.", true);
+                return;
+              }
+              void openCanvas("edition", authorization.editionId);
+              if (action === "openCurrentEditor") {
+                void window.demoCreator.openChatEditionCanvas(
+                  candidate.a2uiSurface!.requestId,
+                  candidate.projectVersion,
+                  newId(),
+                );
+              }
+            }).catch((error: unknown) => {
+              setNotice(rendererErrorText(error, "The A2UI action is not current."), true);
+            });
+          },
+          isFieldCurrent: () => false,
+        }));
+      }
+      content.append(proposal);
     }
     const actions = document.createElement("div");
     actions.className = "director-timeline-actions";
@@ -16372,6 +16807,31 @@ function renderContent(): void {
           directorTimeline = snap;
           renderContent();
         });
+      }, { className: "button" }));
+    }
+    if (entry.status === "running") {
+      actions.append(button("Stop", () => {
+        void window.demoCreator.stopDirectorRequest({ requestId: entry.requestId }).then((snap) => {
+          directorTimeline = snap;
+          renderContent();
+        }).catch((error: unknown) => {
+          setNotice(rendererErrorText(error, "The request could not be stopped."), true);
+        });
+      }, { className: "button" }));
+    }
+    if (entry.canRetry) {
+      actions.append(button("Review retry", () => {
+        const retry = directorRetryDraft(entry, buildDirectorTargetOptions(directorProjection));
+        if (!retry) {
+          setNotice("The original owner is no longer available for retry. Open the workspace from Director and try again.", true);
+          return;
+        }
+        directorSelectedTargetKey = retry.key;
+        directorDrafts.set(retry.key, retry.message);
+        directorPreparedSend = null;
+        directorSendError = "";
+        renderContent();
+        requestAnimationFrame(() => directorMessageInput?.focus());
       }, { className: "button" }));
     }
     content.append(actions);
@@ -16397,7 +16857,7 @@ function renderContent(): void {
         if (directorSendPending) return;
         directorSendPending = true;
         directorSendError = "";
-        const submittedKey = directorSelectedTargetKey ?? "director:unselected";
+        const submittedKey = recipientDraftKey(prepared.target);
         const submittedText = prepared.message;
         renderContent();
         void window.demoCreator.sendDirectorRequest({
@@ -16651,6 +17111,124 @@ function renderContent(): void {
     }, { pendingActions: directorBoardPendingActions });
   }
 
+  function openOwnerWorkspaceFiles(owner: DirectorOwner): void {
+    const ownerRef: WorkspaceFileOwnerRef = owner.kind === "project"
+      ? { kind: "project", ownerId: owner.id }
+      : {
+          kind: "pack",
+          ownerId: owner.id,
+          lifecycle: owner.lifecycle === "accepted"
+            ? "accepted"
+            : owner.lifecycle === "intake"
+              ? "intake"
+              : "draft",
+          ...(owner.packVersion ? { version: owner.packVersion } : {}),
+        };
+    switchWorkspaceFilesOwner(workspaceFilesState, ownerRef);
+    void refreshWorkspaceFiles();
+  }
+
+  async function refreshWorkspaceFiles(): Promise<void> {
+    const owner = workspaceFilesState.owner;
+    if (!owner) return;
+    const token = ++workspaceFilesState.loadToken;
+    const snapshotRef = workspaceFilesState.snapshotRef;
+    workspaceFilesState.loading = true;
+    renderContent();
+    try {
+      const list = await window.demoCreator.listWorkspaceFiles({
+        owner,
+        snapshotRef,
+        baseRef: workspaceFilesState.baseRef,
+      });
+      if (!shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef)) {
+        return;
+      }
+      workspaceFilesState.list = list;
+      workspaceFilesState.snapshotRef = list.snapshotRef;
+      workspaceFilesState.baseRef = list.baseRef;
+      workspaceFilesState.error = "";
+    } catch (error) {
+      if (!shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef)) {
+        return;
+      }
+      workspaceFilesState.error = error instanceof Error ? error.message : "Could not load workspace files.";
+    } finally {
+      if (workspaceFilesState.loadToken === token) {
+        workspaceFilesState.loading = false;
+        renderContent();
+      }
+    }
+  }
+
+  async function selectWorkspaceFile(fileId: string): Promise<void> {
+    const owner = workspaceFilesState.owner;
+    if (!owner) return;
+    const token = ++workspaceFilesState.loadToken;
+    const snapshotRef = workspaceFilesState.snapshotRef;
+    workspaceFilesState.selectedFileId = fileId;
+    workspaceFilesState.conflict = null;
+    workspaceFilesState.error = "";
+    renderContent();
+    try {
+      const read = await window.demoCreator.readWorkspaceFile({
+        owner,
+        snapshotRef,
+        baseRef: workspaceFilesState.baseRef,
+        fileId,
+      });
+      if (!shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef) ||
+          workspaceFilesState.selectedFileId !== fileId) {
+        return;
+      }
+      workspaceFilesState.read = read;
+    } catch (error) {
+      if (!shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef)) {
+        return;
+      }
+      workspaceFilesState.error = error instanceof Error ? error.message : "Could not read file.";
+    } finally {
+      if (workspaceFilesState.loadToken === token) {
+        renderContent();
+      }
+    }
+  }
+
+  async function saveWorkspaceFileEdit(): Promise<void> {
+    const owner = workspaceFilesState.owner;
+    const read = workspaceFilesState.read;
+    if (!owner || !read || workspaceFilesState.saving) return;
+    const key = workspaceFileDraftKey(owner, workspaceFilesState.snapshotRef, read.fileId);
+    const text = workspaceFilesState.drafts.get(key) ?? read.text ?? "";
+    const token = workspaceFilesState.loadToken;
+    const snapshotRef = workspaceFilesState.snapshotRef;
+    workspaceFilesState.saving = true;
+    workspaceFilesState.error = "";
+    renderContent();
+    try {
+      const result = await window.demoCreator.saveWorkspaceTextEdit({
+        owner,
+        snapshotRef,
+        baseRef: workspaceFilesState.baseRef,
+        fileId: read.fileId,
+        expectedFileRevision: read.fileRevision,
+        expectedWorkspaceRevision: read.workspaceRevision,
+        text,
+      });
+      if (!shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef)) {
+        return;
+      }
+      applyWorkspaceSaveResult(workspaceFilesState, result);
+    } catch (error) {
+      if (shouldAcceptWorkspaceFileResponse(workspaceFilesState, token, owner, snapshotRef)) {
+        workspaceFilesState.error = error instanceof Error ? error.message : "Could not save file.";
+      }
+    } finally {
+      workspaceFilesState.saving = false;
+      renderContent();
+    }
+  }
+
   function renderDirectorHierarchy(): HTMLElement {
     const hierarchy = document.createElement("div");
     hierarchy.className = "director-hierarchy";
@@ -16662,14 +17240,69 @@ function renderContent(): void {
       const list = document.createElement("ul");
       for (const owner of owners) {
         const item = document.createElement("li");
-        item.append(button(owner.label, () => { void openDirectorOwner(owner); }, {
-          className: "button button-quiet",
-        }), textElement("span", directorStateLabel(owner.state), "director-owner-state"));
+        item.append(
+          button(owner.label, () => { void openDirectorOwner(owner); }, {
+            className: "button button-quiet",
+          }),
+          button("Files", () => { openOwnerWorkspaceFiles(owner); }, {
+            className: "button button-quiet",
+          }),
+          textElement("span", directorStateLabel(owner.state), "director-owner-state"),
+        );
         list.append(item);
       }
       if (!owners.length) list.append(textElement("li", "No workspaces.", "director-empty"));
       section.append(list);
       hierarchy.append(section);
+    }
+    if (workspaceFilesState.owner) {
+      hierarchy.append(renderWorkspaceFilesView(workspaceFilesState, {
+        onTabChange: (tab) => {
+          workspaceFilesState.tab = tab;
+          renderContent();
+        },
+        onRefChange: (snapshotRef) => {
+          workspaceFilesState.snapshotRef = snapshotRef;
+          workspaceFilesState.selectedFileId = null;
+          workspaceFilesState.read = null;
+          workspaceFilesState.conflict = null;
+          void refreshWorkspaceFiles();
+        },
+        onSelectFile: (fileId) => {
+          void selectWorkspaceFile(fileId);
+        },
+        onDraftChange: (key, text) => {
+          workspaceFilesState.drafts.set(key, text);
+        },
+        onSave: () => {
+          void saveWorkspaceFileEdit();
+        },
+        onCancelEdit: () => {
+          if (workspaceFilesState.owner && workspaceFilesState.read) {
+            const key = workspaceFileDraftKey(
+              workspaceFilesState.owner,
+              workspaceFilesState.snapshotRef,
+              workspaceFilesState.read.fileId,
+            );
+            workspaceFilesState.drafts.delete(key);
+            workspaceFilesState.conflict = null;
+            workspaceFilesState.error = "";
+            renderContent();
+          }
+        },
+        onReloadConflict: () => {
+          if (workspaceFilesState.owner && workspaceFilesState.read) {
+            const key = workspaceFileDraftKey(
+              workspaceFilesState.owner,
+              workspaceFilesState.snapshotRef,
+              workspaceFilesState.read.fileId,
+            );
+            workspaceFilesState.drafts.delete(key);
+            workspaceFilesState.conflict = null;
+            void selectWorkspaceFile(workspaceFilesState.read.fileId);
+          }
+        },
+      }));
     }
     return hierarchy;
   }
@@ -21693,7 +22326,8 @@ function positionCopilotUsagePopover(): void {
   const control = copilotUsagePopover.parentElement;
   if (!control) return;
 
-  const panelBounds = chatPanel.getBoundingClientRect();
+  const panel = copilotUsagePopover.closest?.<HTMLElement>(".director-composer-inner, .chat-composer") ?? chatPanel;
+  const panelBounds = panel.getBoundingClientRect();
   const buttonBounds = copilotUsageButton.getBoundingClientRect();
   const controlBounds = control.getBoundingClientRect();
   const gutter = Number.parseFloat(getComputedStyle(copilotUsagePopover).getPropertyValue("--size80")) || 8;
@@ -21993,7 +22627,10 @@ localVoiceController = new LocalVoiceController(
     renderVoiceSettingsControlsUi();
   }),
   voiceComposerPort,
-  () => renderChatPanel()
+  () => {
+    renderChatPanel();
+    if (isDirectorChatComposer()) renderContent();
+  }
 );
 let voiceSetupAttemptPending = false;
 let pendingVoiceGestureSnapshot: VoiceComposerSnapshot | null = null;
@@ -22003,7 +22640,7 @@ async function startChatDictation(
 ): Promise<void> {
   if (!localVoiceController || voiceSetupAttemptPending) return;
   if (chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
-      welcomeRequestActive || welcomeStopping || welcomeChatLoading) {
+      welcomeRequestActive || welcomeStopping || welcomeChatLoading || directorSendPending) {
     if (allowDownload) {
       voiceModelInstallMessage = "Wait for the current chat operation to finish, then download the speech model.";
       renderChatPanel();
@@ -22371,7 +23008,9 @@ chatModelSelect.addEventListener("change", () => {
   selectedModelId = chatModelSelect.value;
   selectedReasoningEffort = "";
   chatModelSelectionExplicit = true;
+  directorPreparedSend = null;
   renderChatPanel();
+  if (isDirectorChatComposer()) renderContent();
   queueChatModelPreferenceSave();
 });
 chatModeSelect.addEventListener("change", () => {
@@ -22380,7 +23019,9 @@ chatModeSelect.addEventListener("change", () => {
 chatEffortSelect.addEventListener("change", () => {
   selectedReasoningEffort = chatEffortSelect.value;
   chatModelSelectionExplicit = true;
+  directorPreparedSend = null;
   renderChatPanel();
+  if (isDirectorChatComposer()) renderContent();
   queueChatModelPreferenceSave();
 });
 mustGet<HTMLButtonElement>("#chat-references-action").addEventListener("click", () => {
@@ -22517,11 +23158,14 @@ sidebar.addEventListener("click", (event) => {
 });
 window.demoCreator.onDirectorInvalidated(() => {
   void refreshDirectorProjection();
+  void refreshLibraryConversationItems();
   void refreshDirectorDecisions();
   if (directorDestination === "task-board") void refreshDirectorBoard();
 });
 window.demoCreator.onDirectorTimelineChanged?.((snapshot) => {
+  const terminalChanged = directorTimelineTerminalChanged(directorTimeline, snapshot);
   directorTimeline = snapshot;
+  if (terminalChanged) void refreshCopilotUsage(true);
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 void window.demoCreator.loadDirectorTimeline?.().then((snapshot) => {

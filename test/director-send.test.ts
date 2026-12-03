@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   DirectorSendService,
+  directorTimelineMaterialKey,
   type DirectorSendOwnerBinding,
 } from "../src/main/director-send.js";
 import {
@@ -39,6 +40,330 @@ function makeProjectOwner(overrides: Partial<DirectorSendOwnerBinding> = {}): Di
     activeCapacityUsed: 0,
     ...overrides,
   };
+}
+
+test("DirectorStop cancels the exact active owner request", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-stop-"));
+  try {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const stopped: string[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      dispatchOwnerRequest: async () => {
+        await gate;
+        return { accepted: false, reasonCode: "unavailable" as const, blockerMessage: "Stopped." };
+      },
+      stopOwnerRequest: async (requestId) => {
+        stopped.push(requestId);
+        finish();
+        return true;
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+        await coordinate.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "Make this change",
+      modelId: "gpt-6.2-sol",
+    });
+    const sending = service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const current = await service.load();
+      if (current.entries.at(-1)?.status === "running") break;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await service.recordOwnerEvent({
+      requestId: prepared.requestId,
+      ownerId: "proj-1",
+      ownerEpoch: "proj-1:v1",
+      eventRevision: 1,
+      state: "running",
+      statusLabel: "Reply",
+      message: "Hello ",
+    });
+    await service.recordOwnerEvent({
+      requestId: prepared.requestId,
+      ownerId: "proj-1",
+      ownerEpoch: "proj-1:v1",
+      eventRevision: 2,
+      state: "running",
+      statusLabel: "Reply",
+      message: "world",
+    });
+    const live = await service.load();
+    assert.equal(live.entries.at(-1)?.assistantUpdates.at(-1)?.message, "Hello world");
+    const stoppedSnapshot = await service.stopRequest({ requestId: prepared.requestId });
+    assert.deepEqual(stopped, [prepared.requestId]);
+    assert.equal(stoppedSnapshot.entries.at(-1)?.status, "interrupted");
+    await sending;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Director prepares project attachments in the exact owner disclosure", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-attachments-"));
+  try {
+    const seen: unknown[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => {
+        seen.push(request);
+        return {
+          instructions: "instructions",
+          payloadPreview: `references: ${request.referenceIds?.join(",")}`,
+          summary: "Checkout demo",
+          preparedHandle: { requestId: request.requestId },
+        };
+      },
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "Use these references",
+      modelId: "gpt-6.2-sol",
+      referenceIds: ["reference-a", "reference-b"],
+    });
+    assert.deepEqual((seen[0] as { referenceIds: string[] }).referenceIds, [
+      "reference-a",
+      "reference-b",
+    ]);
+    assert.equal(
+      prepared.ownerDisclosure.payloadPreview,
+      "references: reference-a,reference-b",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Director prepares exact accepted Pack references in the Pack owner disclosure", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-pack-references-"));
+  try {
+    const seen: unknown[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner({
+        ownerId: "component-workspace",
+        ownerKind: "pack",
+        lifecycle: "draft",
+        taskName: "pack-components-chat",
+        bindings: {
+          packId: "component-workspace",
+          workspaceId: "component-workspace",
+          draftRevision: 4,
+          workRevision: 4,
+          contentHash: "component-workspace:4:0",
+        },
+      }),
+      prepareOwnerRequest: async (_owner, request) => {
+        seen.push(request);
+        return {
+          instructions: "instructions",
+          payloadPreview: request.packReferenceVersions?.map((item) =>
+            `${item.packId}@${item.version}:${item.contentHash}`).join(",") ?? "",
+          summary: "Component Pack",
+          preparedHandle: { requestId: request.requestId },
+        };
+      },
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    const prepared = await service.prepareSend({
+      target: {
+        kind: "pack",
+        packId: "component-workspace",
+        lifecycle: "draft",
+        workspaceId: "component-workspace",
+      },
+      message: "Pin this icon Pack",
+      modelId: "gpt-6.2-sol",
+      packReferenceVersions: [{
+        packId: "icon-pack",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Icon Pack",
+        label: "Icon Pack 1.0.0",
+      }],
+    });
+    assert.equal(
+      prepared.ownerDisclosure.payloadPreview,
+      `icon-pack@1.0.0:${"a".repeat(64)}`,
+    );
+    assert.deepEqual(
+      (seen[0] as { packReferenceVersions: unknown[] }).packReferenceVersions,
+      [{
+        packId: "icon-pack",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Icon Pack",
+        label: "Icon Pack 1.0.0",
+      }],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Director terminal owner events cannot be overwritten by late stream events", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-terminal-order-"));
+  try {
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      dispatchOwnerRequest: async (_owner, entry) => {
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: "proj-1",
+          ownerEpoch: "proj-1:v1",
+          eventRevision: 1,
+          state: "running",
+          statusLabel: "Reply",
+          message: "working",
+        });
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: "proj-1",
+          ownerEpoch: "proj-1:v1",
+          eventRevision: 2,
+          state: "completed",
+          statusLabel: "Completed",
+        });
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: "proj-1",
+          ownerEpoch: "proj-1:v1",
+          eventRevision: 3,
+          state: "running",
+          message: "late",
+        });
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+        await coordinate.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "Run work",
+      modelId: "gpt-6.2-sol",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    const timeline = await service.load();
+    assert.equal(timeline.entries.at(-1)?.status, "completed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Director timeline material key ignores text-only stream revisions", () => {
+  const entry = {
+    requestId: "request-1",
+    status: "running",
+    canRetry: false,
+  } as any;
+  const first = { revision: 1, entries: [{ ...entry, assistantUpdates: [{ message: "a" }] }], queue: [] } as any;
+  const second = { revision: 2, entries: [{ ...entry, assistantUpdates: [{ message: "ab" }] }], queue: [] } as any;
+  assert.equal(directorTimelineMaterialKey(first), directorTimelineMaterialKey(second));
+  assert.notEqual(
+    directorTimelineMaterialKey(second),
+    directorTimelineMaterialKey({ ...second, entries: [{ ...entry, status: "completed" }] }),
+  );
+});
+
+for (const kind of ["single", "batch"] as const) {
+  test(`successful Director ${kind} dispatch stores its Project candidate`, async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), `director-${kind}-candidate-`));
+    try {
+      const candidate = kind === "single" ? {
+        message: "Single proposal",
+        candidateId: "candidate-single",
+        requestId: "owner-request",
+        projectId: "proj-1",
+        editionId: "ed-1",
+        projectVersion: "v1",
+        story: { cues: [] },
+        diff: [],
+      } : {
+        message: "Batch proposal",
+        candidateId: "candidate-batch",
+        requestId: "owner-request",
+        projectId: "proj-1",
+        projectVersion: "v1",
+        editions: [{ editionId: "ed-1", editionName: "Demo", story: { cues: [] }, diff: [] }],
+      };
+      const service = new DirectorSendService({
+        userDataDirectory: dir,
+        resolveOwner: async () => makeProjectOwner(),
+        prepareOwnerRequest: async (_owner, request) => ({
+          instructions: "instructions",
+          payloadPreview: request.message,
+          summary: "Checkout demo",
+          preparedHandle: { requestId: request.requestId },
+        }),
+        dispatchOwnerRequest: async () => ({ accepted: true, projectCandidate: candidate }),
+        runCoordinationTurn: async (turn) => {
+          const stateTool = turn.tools.find((item) => item.name === "director_get_work_state")!;
+          const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+          const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+          await coordinate.handler!({
+            snapshotRevision: state.snapshotRevision,
+            action: "start",
+            reasonCode: "eligible",
+          }, {} as never);
+        },
+      });
+      const prepared = await service.prepareSend({
+        target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+        message: `Create ${kind} proposal`,
+        modelId: "gpt-6.2-sol",
+      });
+      const result = await service.send({
+        prepareId: prepared.prepareId,
+        expectedRequestId: prepared.requestId,
+      });
+      assert.equal(result.timeline.entries.at(-1)?.projectCandidate?.candidateId, candidate.candidateId);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("DirectorSend rejects accepted Packs and stale owner/input changes after prepare", async () => {
@@ -136,8 +461,8 @@ test("DirectorSend coordinates start, queues competing claims, and releases when
         const getState = turn.tools.find((t) => t.name === "director_get_work_state")!;
         const coord = turn.tools.find((t) => t.name === "director_coordinate_request")!;
         const report = turn.tools.find((t) => t.name === "director_report_status")!;
-        const state = (await getState.handler({}, {} as never)) as { snapshotRevision: number };
-        const res = (await coord.handler(
+        const state = (await getState.handler!(undefined as never, {} as never)) as { snapshotRevision: number };
+        const res = (await coord.handler!(
           {
             snapshotRevision: state.snapshotRevision,
             action: "start",
@@ -146,7 +471,7 @@ test("DirectorSend coordinates start, queues competing claims, and releases when
           {} as never,
         )) as { disposition: string };
         // Repeat call returns same outcome without duplicate dispatch.
-        const res2 = (await coord.handler(
+        const res2 = (await coord.handler!(
           {
             snapshotRevision: state.snapshotRevision,
             action: "start",
@@ -155,12 +480,12 @@ test("DirectorSend coordinates start, queues competing claims, and releases when
           {} as never,
         )) as { disposition: string };
         assert.equal(res2.disposition, res.disposition);
-        await report.handler(
+        await report.handler!(
           { revision: 1, statusCode: res.disposition, message: "Coordinated." },
           {} as never,
         );
         // Duplicate revision is ignored.
-        await report.handler(
+        await report.handler!(
           { revision: 1, statusCode: res.disposition, message: "Duplicate." },
           {} as never,
         );
@@ -221,8 +546,8 @@ test("DirectorSend removal prevents dispatch, restart marks queued Not sent, and
         const getState = turn.tools.find((t) => t.name === "director_get_work_state")!;
         const coord = turn.tools.find((t) => t.name === "director_coordinate_request");
         if (coord) {
-          const state = (await getState.handler({}, {} as never)) as { snapshotRevision: number };
-          await coord.handler(
+          const state = (await getState.handler!(undefined as never, {} as never)) as { snapshotRevision: number };
+          await coord.handler!(
             {
               snapshotRevision: state.snapshotRevision,
               action: "queue",

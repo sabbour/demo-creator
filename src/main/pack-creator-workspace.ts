@@ -60,6 +60,7 @@ import {
   type PackChatWorkspaceChangeSetV1,
 } from "../shared/pack-chat.js";
 import {
+  sanitizePackChatActivityText,
   sanitizePackChatToolCallId,
   type PackChatActivityUpdate,
 } from "../shared/pack-chat-activity.js";
@@ -75,6 +76,7 @@ import {
   chatStreamChannel,
   chatStreamEventSchema,
   type ChatStreamPayload,
+  type ChatStreamEvent,
   type ChatTaskBinding,
   type ChatToolExecutionContext,
 } from "../shared/chat-stream.js";
@@ -1377,6 +1379,7 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     status: PackChatToolStatusV1,
   ): void;
+  onChatStream?(event: ChatStreamEvent): void;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
   onToolExecutionContext?(
     requestId: string,
@@ -2778,6 +2781,18 @@ export class PackCreatorWorkspaceService {
         workspaceId: pending.snapshot.workspaceId,
         revision: pending.revision,
       };
+      this.options.recordLifecycle?.("pack-intake-download-failed", {
+        intakeId: updated.intakeId,
+        intakeRevision: updated.revision,
+        workspaceId: pendingIdentity?.workspaceId ?? null,
+        errorName: error instanceof Error ? error.name : typeof error,
+        errorMessage: sanitizePackChatActivityText(copilotErrorMessage(error)) ?? null,
+        aborted: active.controller.signal.aborted,
+        abortReason: active.controller.signal.aborted
+          ? sanitizePackChatActivityText(String(active.controller.signal.reason ?? "")) ?? null
+          : null,
+        hasSharedBrowser: Boolean(this.options.getSharedBrowserId?.(window)),
+      });
       let cleanupFailures: Error[] = [];
       if (pending) {
         const failedIconSnapshot = pending.workspaceKind === "icons"
@@ -3141,12 +3156,22 @@ export class PackCreatorWorkspaceService {
       return [new Error("The Pack workspace owner changed during scope restoration. The new owner and workspace were preserved.")];
     }
     let ownerClearedByClose = false;
+    let ownerRestoredBeforeDelete = false;
     try {
       if (workspaceKind === "icons") {
         const icons = this.options.getIconCollections?.();
         if (!icons) throw new Error("The icon Pack workspace is unavailable.");
-        await icons.rollbackCreated(window, workspaceId, ownerIsCurrent);
-        ownerClearedByClose = true;
+        await icons.rollbackCreated(window, workspaceId, ownerIsCurrent, () => {
+          const currentIntake = this.packIntakes.get(window);
+          if (!currentIntake || currentIntake.intakeId !== state.intakeId ||
+              currentIntake.revision !== state.revision) {
+            throw new Error("The Pack intake changed during cleanup. The newer intake was preserved.");
+          }
+          // Restore intake ownership before deleting the workspace directory so owner checks never
+          // see a missing directory or publish an empty owner that closes the shared browser.
+          this.options.browserOwners.restoreIntake(window, sourceOwner, state.revision, initialOwner);
+          ownerRestoredBeforeDelete = true;
+        });
       } else {
         const workspace = this.openWorkspaces.get(window);
         if (!workspace || workspace.service.currentSnapshot().workspaceId !== workspaceId) {
@@ -3205,22 +3230,24 @@ export class PackCreatorWorkspaceService {
       }
       return failures;
     }
-    if (!ownerClearedByClose && !ownerIsCurrent()) {
-      return [new Error("The Pack workspace owner changed after cleanup. The current owner was preserved.")];
-    }
-    const currentIntake = this.packIntakes.get(window);
-    if (!currentIntake || currentIntake.intakeId !== state.intakeId ||
-        currentIntake.revision !== state.revision) {
-      return [new Error("The Pack intake changed during cleanup. The newer intake was preserved.")];
-    }
-    if (!ownerClearedByClose) this.options.browserOwners.clear(window);
-    if (this.options.browserOwners.getBrowserBinding(window)) {
-      return [new Error("A newer Pack owner appeared during cleanup and was preserved.")];
-    }
-    try {
-      this.options.browserOwners.restoreIntake(window, sourceOwner, state.revision);
-    } catch (error) {
-      return [new Error(`The Pack intake owner could not be restored: ${copilotErrorMessage(error)}`)];
+    if (!ownerRestoredBeforeDelete) {
+      if (!ownerClearedByClose && !ownerIsCurrent()) {
+        return [new Error("The Pack workspace owner changed after cleanup. The current owner was preserved.")];
+      }
+      const currentIntake = this.packIntakes.get(window);
+      if (!currentIntake || currentIntake.intakeId !== state.intakeId ||
+          currentIntake.revision !== state.revision) {
+        return [new Error("The Pack intake changed during cleanup. The newer intake was preserved.")];
+      }
+      if (!ownerClearedByClose) this.options.browserOwners.clear(window);
+      if (this.options.browserOwners.getBrowserBinding(window)) {
+        return [new Error("A newer Pack owner appeared during cleanup and was preserved.")];
+      }
+      try {
+        this.options.browserOwners.restoreIntake(window, sourceOwner, state.revision);
+      } catch (error) {
+        return [new Error(`The Pack intake owner could not be restored: ${copilotErrorMessage(error)}`)];
+      }
     }
     this.setPackIntake(window, structuredClone(state));
     const restoredOwner = this.options.browserOwners.getBrowserBinding(window);
@@ -7027,11 +7054,13 @@ export class PackCreatorWorkspaceService {
       request.message,
       request.packReferences ?? [],
     );
-    await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
-      ...current,
-      draft: request.preserveDraft ? current.draft : request.message,
-      packReferences,
-    }));
+    if (!request.preserveDraft) {
+      await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+        ...current,
+        draft: request.message,
+        packReferences,
+      }));
+    }
     const state = await this.options.store.loadChat(
       request.binding.workspaceId,
       this.packChatKind(workspace),
@@ -8882,6 +8911,7 @@ export class PackCreatorWorkspaceService {
         });
         sequence += 1;
         contents.send(chatStreamChannel, event);
+        this.options.onChatStream?.(event);
         if (terminal) settled = true;
       } catch (error) {
         if (terminal) settled = true;

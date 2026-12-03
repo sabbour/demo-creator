@@ -293,6 +293,64 @@ export class PackStore {
     return { snapshot, draftPackage: draft, evidence: supplementalEvidence };
   }
 
+  async saveDraftTextFile(
+    workspaceId: string,
+    relativePath: string,
+    text: string,
+    expectedRevision: string,
+  ): Promise<{ workspaceRevision: string }> {
+    packIdSchema.parse(workspaceId);
+    const directory = this.workspaceDirectory(workspaceId);
+    if (!await this.isRegularDirectory(directory)) {
+      throw new Error("The Pack workspace directory is missing.");
+    }
+    const workspacePath = path.join(directory, "workspace.json");
+    const currentBytes = await this.readRegularFile(workspacePath);
+    if (!currentBytes) {
+      throw new Error("The saved Pack workspace is missing.");
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(currentBytes.toString("utf8"));
+    } catch {
+      throw new Error("The saved Pack workspace is not valid JSON.");
+    }
+    const currentEnvelope = storedSnapshotSchema.parse(raw);
+    const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
+    if (current.workspaceId !== workspaceId) {
+      throw new Error("The saved Pack workspace identity changed.");
+    }
+    if (String(current.revision) !== expectedRevision) {
+      throw new Error("The saved Pack workspace changed. Reload before saving.");
+    }
+
+    const resolvedTarget = path.resolve(directory, relativePath);
+    const canonicalRoot = path.resolve(directory);
+    const rel = path.relative(canonicalRoot, resolvedTarget);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error("The Pack file path escapes the workspace root.");
+    }
+    await this.ensureDirectory(path.dirname(resolvedTarget));
+    await this.atomicWrite(resolvedTarget, Buffer.from(text, "utf8"), true);
+
+    const nextSnapshot: PackWorkspaceSnapshotV1 = {
+      ...current,
+      revision: current.revision + 1,
+      build: null,
+      creationTask: null,
+    };
+    const nextEnvelope = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        snapshot: nextSnapshot,
+        ...(currentEnvelope.evidence?.length ? { evidence: currentEnvelope.evidence } : {}),
+      }),
+      "utf8",
+    );
+    await this.atomicWrite(workspacePath, nextEnvelope, true);
+    return { workspaceRevision: String(nextSnapshot.revision) };
+  }
+
   async loadChat(workspaceId: string, kind: "components" | "icons" = "components"): Promise<PackChatStateV1> {
     packIdSchema.parse(workspaceId);
     const directory = this.chatDirectory(workspaceId, kind);

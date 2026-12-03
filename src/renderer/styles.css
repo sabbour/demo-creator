@@ -4362,7 +4362,7 @@ summary:focus-visible {
   width: 100%;
   min-height: 42px;
   max-height: 128px;
-  resize: vertical;
+  resize: none;
   padding: 4px 2px;
   border: 0;
   outline: 0;
@@ -4370,6 +4370,75 @@ summary:focus-visible {
   color: var(--colorNeutralForeground1);
   font-size: 14px;
   line-height: 1.5;
+}
+
+.director-progress-step {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--colorNeutralStroke2);
+}
+
+.director-progress-label {
+  color: var(--colorNeutralForeground2);
+  font-size: 12px;
+}
+
+.director-progress-step .chat-markdown {
+  color: var(--colorNeutralForeground1);
+}
+
+.director-progress-next {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.director-slash-picker {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  padding: 4px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--surface);
+}
+
+.director-slash-picker[hidden] {
+  display: none;
+}
+
+.director-slash-option {
+  justify-content: flex-start;
+  width: 100%;
+  font-size: 12px;
+}
+
+.director-attachment-menu {
+  position: relative;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.director-attachment-menu summary {
+  min-height: 26px;
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 6px;
+}
+
+.director-attachment-menu[open] {
+  z-index: 20;
+}
+
+.director-attachment-menu label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 220px;
+  padding: 6px 8px;
+  background: var(--surface);
 }
 
 .director-composer-controls {
@@ -4380,10 +4449,51 @@ summary:focus-visible {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding-right: 0;
+  padding-right: 34px;
   color: var(--colorNeutralForeground1);
   font-size: 13px;
   line-height: 19.5px;
+}
+
+.director-composer-agent {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.director-composer-controls > .composer-settings-host,
+.director-composer-controls .composer-settings-controls {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.director-composer-controls > .copilot-usage-control {
+  flex: 0 0 auto;
+}
+
+.director-composer .copilot-usage-trigger,
+.director-composer #chat-microphone {
+  width: var(--size280);
+  min-width: var(--size280);
+  height: var(--size280);
+  min-height: var(--size280);
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.director-composer .copilot-usage-trigger:focus-visible,
+.director-composer #chat-microphone:focus-visible {
+  outline: 2px solid var(--colorFocusRing);
+  outline-offset: 2px;
+}
+
+.director-composer .chat-voice-status-row {
+  margin: var(--size40) 0 0;
+}
+
+.director-composer .settings-results {
+  margin-top: var(--size80);
 }
 
 .director-composer-controls .director-send {
@@ -4965,6 +5075,124 @@ summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: var(--size80);
+}
+
+.file-system {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.file-system-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.file-system-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.file-pr-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--colorNeutralForeground3);
+}
+
+.file-system-error {
+  color: var(--colorPaletteRedForeground1);
+  font-size: 13px;
+}
+
+.file-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) minmax(0, 1fr);
+  gap: 12px;
+  min-height: 240px;
+}
+
+.file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-right: 1px solid var(--colorNeutralStroke2);
+  overflow: auto;
+  max-height: 460px;
+}
+
+.file-item {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.file-item.active {
+  background: var(--colorBrandBackground2);
+}
+
+.file-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.file-source,
+.file-diff {
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 6px;
+  background: var(--colorNeutralBackground2);
+  font-family: var(--fontFamilyMonospace);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 300px;
+}
+
+.file-media-preview {
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 6px;
+}
+
+.file-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file-edit textarea {
+  width: 100%;
+  font-family: var(--fontFamilyMonospace);
+  font-size: 12px;
+}
+
+.file-edit-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.file-conflict {
+  padding: 10px;
+  border: 1px solid var(--colorPaletteRedBorder1);
+  border-radius: 6px;
+  background: var(--colorNeutralBackground2);
 }
 
 .director-decisions-inbox {

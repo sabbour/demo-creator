@@ -260,6 +260,9 @@ test("Copilot usage shows only premium requests in the ring and popover", async 
   assert.equal(button.attributes.get("aria-label"), "Premium requests: not available. Open details.");
   assert.equal(ring.classList.contains("is-unknown"), true);
   assert.equal(buckets.children.length, 0);
+
+  assert.match(source, /controls\.append\(composerSettings\.host, copilotUsageControl, chatMicrophone\)/);
+  assert.match(source, /renderCopilotUsage\(\);\s*renderVoiceControllerUi\(\)/);
 });
 test("usage popover returns focus and refreshes stale data on open", async () => {
   const source = await readRendererSource();

@@ -48,3 +48,4 @@ cancellation state.
 - [ADR 0034: Proposed unified Tool permissions](./0034-persistent-all-sites-pack-browser-access.md)
 - [ADR 0035: Native child tasks](./0035-native-sdk-child-agent-tasks.md)
 - [ADR 0040: Chief Director coordination](./0040-chief-director-admission.md) adds scoped coordination and monitor turns while keeping execution with the owner.
+- [ADR 0041: Confirm creation in Director before routing to an owner](./0041-director-creation-before-owner-routing.md) proposes setup before a workspace owner exists.

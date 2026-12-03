@@ -1422,6 +1422,31 @@ test("Pack inventory failures keep healthy rows and retry only the failed source
   assert.equal(calls.accepted, 0);
 });
 
+test("Director-visible icon inventory is refreshed into the Packs sidebar mapping", async () => {
+  const harness = createHarness();
+  harness.context.directorDecisions = { decisions: [] };
+  harness.context.directorNavigation = [];
+  harness.context.directorProjection = null;
+  harness.context.window.demoCreator.listPackWorkspaces = async () => [];
+  harness.context.window.demoCreator.listPackIconCollectionDrafts = async () => [{
+    workspaceId: "icon-workspace-d4402c1d-4237-46f6-8b64-aa387a7591ae",
+    name: "Fluent UI Icons",
+    revision: 0,
+    candidateName: null,
+    status: "draft",
+  }];
+  harness.context.window.demoCreator.listAcceptedPacks = async () => [];
+
+  await harness.api.refreshLibraryConversationItems();
+
+  const row = harness.api.sidebarPackRows().find((item) =>
+    item.drafts.some((draft) =>
+      draft.item.workspaceId === "icon-workspace-d4402c1d-4237-46f6-8b64-aa387a7591ae"));
+  assert.ok(row);
+  assert.equal(row.name, "Fluent UI Icons");
+  assert.equal(row.key, "workspace:icon-workspace-d4402c1d-4237-46f6-8b64-aa387a7591ae");
+});
+
 test("the newest Pack inventory request wins after older responses finish", async () => {
   const harness = createHarness();
   const resolvers: Array<(items: Array<Record<string, any>>) => void> = [];

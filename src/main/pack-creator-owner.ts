@@ -133,9 +133,20 @@ export class PackCreatorBrowserOwnerRegistry {
     window: ReferenceBrowserWindow,
     source: PackIntakeBrowserOwnerBinding,
     revision: number,
+    expectedOwner?: PackWorkspaceBrowserOwnerBinding,
   ): PackIntakeBrowserOwnerBinding {
     this.assertIdentity(window, source.intakeId, revision, "intake");
-    if (this.getBrowserBinding(window)) throw new Error("The Pack workspace owner changed.");
+    if (expectedOwner) {
+      const current = this.getCurrentOwner(window);
+      if (!current ||
+          current.workspaceId !== expectedOwner.workspaceId ||
+          current.ownerRequestId !== expectedOwner.ownerRequestId ||
+          current.ownerGeneration !== expectedOwner.ownerGeneration) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+    } else if (this.getBrowserBinding(window)) {
+      throw new Error("The Pack workspace owner changed.");
+    }
     return this.publishBinding(window, {
       kind: "pack-intake",
       intakeId: source.intakeId,
