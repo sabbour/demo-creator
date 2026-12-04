@@ -349,7 +349,7 @@ export function renderPackTaskTranscript(
   host.setAttribute("aria-label", `${state.selected.label} transcript`);
   if (state.loading) {
     host.setAttribute("aria-busy", "true");
-    host.append(node("p", "Loading task transcriptâ€¦", "pack-muted"));
+    host.append(node("p", "Loading task transcript…", "pack-muted"));
     return host;
   }
   if (state.error) {
@@ -453,6 +453,7 @@ export interface PackCreatorOptions {
   getPackChatState?(): PackChatStateV1 | null;
   onPackChatStateChange?(state: PackChatStateV1): void;
   onPackLibraryChange?(source: "component" | "icons" | "accepted" | "all"): void;
+  onPackDeleted?(): void | Promise<void>;
   onAcceptedPackChange?(record: PackLibraryRecordV1 | null): void;
   onPackDestinationOpening?(): void;
   onBeforeCanvasEdit?(): Promise<void>;
@@ -727,6 +728,8 @@ export type PackCreatorDisposer = (() => void) & {
   openList(): Promise<boolean>;
   openAccepted(record: PackLibraryRecordV1 & { kind?: "components" | "icons" }): Promise<boolean>;
   activeAcceptedPack(): PackLibraryRecordV1 | null;
+  requestDelete(id: string, name: string, usedByProjectCount?: number): void;
+  requestDeleteCurrent(): void;
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
   openOverview(): void;
@@ -1184,7 +1187,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       for (const field of draft.fields) {
         Object.assign(scope, { [field]: draft.scope[field] });
       }
-      busy = "Saving Pack Canvas editsâ€¦";
+      busy = "Saving Pack Canvas edits…";
       draft.error = "";
       render();
       await options.onUpdatePackIntakeScope({
@@ -1311,7 +1314,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (!current || busy) return false;
       token = operation();
       const binding = packWorkspaceBinding(current);
-      busy = "Saving Pack brief editsâ€¦";
+      busy = "Saving Pack brief edits…";
       setNotice("");
       render();
       const updated = await options.api.sendPackCreatorCommand({
@@ -1340,7 +1343,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current?.candidate || busy) return false;
     const token = operation();
     const binding = packWorkspaceBinding(current);
-    busy = "Saving candidate editsâ€¦";
+    busy = "Saving candidate edits…";
     setNotice("");
     render();
     try {
@@ -1465,7 +1468,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current || busy) return;
     await beforeCanvasEdit();
     const token = operation();
-    busy = "Adding Pack referenceâ€¦";
+    busy = "Adding Pack reference…";
     setNotice("");
     render();
     try {
@@ -1764,7 +1767,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const snapshot = icon ? iconSnapshot : current;
     if (!snapshot || !options.api.updatePackChatFromCanvas) return false;
     const token = icon ? iconOperation() : operation();
-    busy = "Saving Pack Canvas valuesâ€¦";
+    busy = "Saving Pack Canvas values…";
     draft.error = "";
     setNotice("");
     render();
@@ -2065,7 +2068,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     const token = operation();
     const tokenGeneration = generation;
-    busy = iconMode ? "Saving icon Pack changesâ€¦" : "Saving Pack changesâ€¦";
+    busy = iconMode ? "Saving icon Pack changes…" : "Saving Pack changes…";
     setNotice("");
     render();
     if (iconMode && iconSnapshot) {
@@ -2256,7 +2259,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           candidateRevision: snapshot.candidate.revision,
           candidateHash: snapshot.candidate.contentHash,
           componentName: component.name,
-          profileName: `${profile.width} Ã— ${profile.height} Â· ${profile.theme} Â· ${profile.uiScale}%`,
+          profileName: `${profile.width} × ${profile.height} · ${profile.theme} · ${profile.uiScale}%`,
         };
       }
     } else if (snapshot.candidate && lastSuccessfulPreview &&
@@ -2327,7 +2330,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Capturing the selected referenceâ€¦";
+    busy = "Capturing the selected reference…";
     setNotice("");
     render();
     try {
@@ -2369,7 +2372,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     captureRedactions = [];
     captureRedactionMode = false;
     captureContentReviewed = false;
-    busy = "Discarding captureâ€¦";
+    busy = "Discarding capture…";
     setNotice("");
     render();
     try {
@@ -2402,7 +2405,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const setupChange = latestAcceptedCaptureChange("capture-setup");
     const setup = setupChange?.kind === "capture-setup" ? setupChange : null;
     if (busy || setup?.kind !== "capture-setup" || !options.openReference) return;
-    busy = "Opening the selected referenceâ€¦";
+    busy = "Opening the selected reference…";
     setNotice("");
     render();
     try {
@@ -2447,7 +2450,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Saving reviewed captureâ€¦";
+    busy = "Saving reviewed capture…";
     setNotice("");
     render();
     let redactedBytes: Uint8Array | undefined;
@@ -2527,7 +2530,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || iconSnapshot || busy) return;
     options.onPackDestinationOpening?.();
     const token = ++iconGeneration;
-    busy = "Opening the saved icon Pack draftâ€¦";
+    busy = "Opening the saved icon Pack draft…";
     setNotice("");
     render();
     try {
@@ -2556,7 +2559,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     const previous = iconSnapshot;
     const token = iconOperation();
-    busy = "Checking and saving the selected icon filesâ€¦";
+    busy = "Checking and saving the selected icon files…";
     setNotice("");
     render();
     try {
@@ -2589,7 +2592,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (selected) assetIds.add(assetId);
     else assetIds.delete(assetId);
     const token = iconOperation();
-    busy = "Saving icon selectionâ€¦";
+    busy = "Saving icon selection…";
     setNotice("");
     render();
     try {
@@ -2614,7 +2617,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function selectIconAssetIds(assetIds: string[], selected: boolean): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = selected ? "Saving icon selectionâ€¦" : "Clearing icon selectionâ€¦";
+    busy = selected ? "Saving icon selection…" : "Clearing icon selection…";
     setNotice("");
     render();
     try {
@@ -2644,7 +2647,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function updateIconInclusion(assetIds: string[], message: string): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Updating the Packâ€¦";
+    busy = "Updating the Pack…";
     setNotice("");
     render();
     try {
@@ -2729,7 +2732,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function startIconCreationTask(): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Starting icon Pack checksâ€¦";
+    busy = "Starting icon Pack checks…";
     setNotice("");
     render();
     try {
@@ -2752,7 +2755,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!iconSnapshot?.creationTask) return;
     const task = iconSnapshot.creationTask;
     const token = iconOperation();
-    busy = "Stopping icon Pack checksâ€¦";
+    busy = "Stopping icon Pack checks…";
     setNotice("");
     render();
     try {
@@ -2960,7 +2963,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const token = iconOperation();
     iconInspectedAssetId = assetId;
     iconPreviewVariant = variant;
-    busy = "Preparing the inert icon previewâ€¦";
+    busy = "Preparing the inert icon preview…";
     setNotice("");
     render();
     try {
@@ -3007,7 +3010,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!snapshot || !candidate || candidate.status !== "validated-candidate" ||
         !packageContentHash || busy) return;
     const token = iconOperation();
-    busy = "Accepting this exact icon Pack versionâ€¦";
+    busy = "Accepting this exact icon Pack version…";
     setNotice("");
     render();
     try {
@@ -3038,7 +3041,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const evidenceIds = new Set(current.selectedEvidence.map((item) => item.evidenceId));
     if (selected) evidenceIds.add(evidenceId);
     else evidenceIds.delete(evidenceId);
-    busy = "Updating Pack evidence selectionâ€¦";
+    busy = "Updating Pack evidence selection…";
     sendDisclosure = null;
     sendApprovalChecked = false;
     setNotice("");
@@ -3065,7 +3068,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId);
     if (!receipt) return;
     const token = operation();
-    busy = decision === "accept" ? "Accepting the captureâ€¦" : "Rejecting the captureâ€¦";
+    busy = decision === "accept" ? "Accepting the capture…" : "Rejecting the capture…";
     setNotice("");
     render();
     try {
@@ -3101,7 +3104,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current || busy || current.candidate || !selectedModelId) return;
     if (!await flushCanvasEdits() || !current || busy || current.candidate) return;
     const token = operation();
-    busy = "Preparing the Pack creation taskâ€¦";
+    busy = "Preparing the Pack creation task…";
     sendDisclosure = null;
     sendApprovalChecked = false;
     disclosureHasUnsupportedEvidence = false;
@@ -3148,7 +3151,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = sendReview ? "Sending the reviewed Pack requestâ€¦" : "Continuing Pack creationâ€¦";
+    busy = sendReview ? "Sending the reviewed Pack request…" : "Continuing Pack creation…";
     setNotice("");
     render();
     try {
@@ -3195,7 +3198,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         stoppingCreationTaskId === task.taskId) return;
     stoppingCreationTaskId = task.taskId;
     const token = operation();
-    busy = "Stopping Pack creationâ€¦";
+    busy = "Stopping Pack creation…";
     setNotice("");
     render();
     try {
@@ -3217,7 +3220,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function reviewLibraryAcceptance(): Promise<void> {
     if (!current?.candidate || busy) return;
     const token = operation();
-    busy = "Checking Pack acceptance requirementsâ€¦";
+    busy = "Checking Pack acceptance requirements…";
     acceptancePreview = null;
     setNotice("");
     render();
@@ -3249,7 +3252,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const expectedHash = acceptancePreview.packageContentHash;
     const expectedCandidate = acceptancePreview.candidate;
     const expectedName = current.candidate.output.identity.name;
-    busy = "Accepting the exact Pack versionâ€¦";
+    busy = "Accepting the exact Pack version…";
     setNotice("");
     render();
     try {
@@ -3329,7 +3332,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Saving the Pack reference to the Demoâ€¦";
+    busy = "Saving the Pack reference to the Demo…";
     setNotice("");
     render();
     try {
@@ -3360,11 +3363,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): HTMLElement {
     const control = node("button", undefined, "pack-library-delete");
     control.type = "button";
-    control.disabled = Boolean(busy);
+    const activeWork = (current?.workspaceId === id && current.request?.status === "generating") ||
+      (iconSnapshot?.workspaceId === id && iconSnapshot.creationTask?.status === "running");
+    control.disabled = Boolean(busy) || Boolean(activeWork);
     control.dataset.packFocus = `delete-pack-${id}`;
     const label = scope === "saved-versions" ? `Delete saved versions of ${name}` : `Delete ${name}`;
     control.setAttribute("aria-label", label);
-    control.title = label;
+    control.title = activeWork ? "Resolve or stop active work before deleting this Pack." : label;
     control.append(fluentIcon("delete", "pack-sheet-glyph"));
     control.addEventListener("click", () => {
       deletingPackId = { id, name, usedByProjectCount, scope };
@@ -3402,7 +3407,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function deletePack(target: { id: string; name: string; usedByProjectCount: number }): Promise<void> {
     if (busy) return;
-    busy = `Deleting ${target.name}â€¦`;
+    busy = `Deleting ${target.name}…`;
     setNotice("");
     render();
     try {
@@ -3410,6 +3415,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       deletingPackId = null;
       await Promise.all([refreshDrafts(), refreshIconDrafts(), refreshAcceptedLibrary()]);
       options.onPackLibraryChange?.("all");
+      if (current?.workspaceId === target.id || iconSnapshot?.workspaceId === target.id ||
+          acceptedPackDetails?.record.packId === target.id ||
+          acceptedIconPackDetails?.record.packId === target.id) {
+        current = null;
+        iconSnapshot = null;
+        acceptedPackDetails = null;
+        acceptedIconPackDetails = null;
+        void options.onPackDeleted?.();
+      }
       setNotice(`${target.name} was deleted.`);
     } catch (error) {
       setNotice(errorText(error), true);
@@ -3815,7 +3829,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const expectedCandidate = current.candidate;
     const componentId = selectedComponentId;
     const profileId = selectedProfileId;
-    busy = "Opening the Pack component previewâ€¦";
+    busy = "Opening the Pack component preview…";
     setNotice("");
     render();
     try {
@@ -3882,7 +3896,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): Promise<void> {
     if (!current?.candidate || busy) return;
     const token = operation();
-    busy = "Opening the Pack component previewâ€¦";
+    busy = "Opening the Pack component preview…";
     setNotice("");
     render();
     try {
@@ -3918,7 +3932,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function closeComponentPreview(): Promise<void> {
     if (!current || busy) return;
     const token = operation();
-    busy = "Closing the Pack component previewâ€¦";
+    busy = "Closing the Pack component preview…";
     setNotice("");
     render();
     try {
@@ -4051,6 +4065,27 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     pageHeader.append(titleBlock);
     const headerActions = node("div", undefined, "pack-creator-header-actions");
+    if (current) {
+      headerActions.append(deletePackControl(current.workspaceId, current.brief.product.name));
+    } else if (acceptedPackDetails) {
+      headerActions.append(deletePackControl(
+        acceptedPackDetails.record.packId,
+        acceptedPackDetails.name,
+        acceptedPackRecords.find((record) =>
+          record.packId === acceptedPackDetails?.record.packId &&
+          record.version === acceptedPackDetails?.record.version)?.usedByProjectCount ?? 0,
+        "saved-versions",
+      ));
+    } else if (acceptedIconPackDetails) {
+      headerActions.append(deletePackControl(
+        acceptedIconPackDetails.record.packId,
+        acceptedIconPackDetails.manifest.identity.name,
+        acceptedPackRecords.find((record) =>
+          record.packId === acceptedIconPackDetails?.record.packId &&
+          record.version === acceptedIconPackDetails?.record.version)?.usedByProjectCount ?? 0,
+        "saved-versions",
+      ));
+    }
     if (!current && !iconSnapshot && !createOpen) {
       headerActions.append(actionButton("New Pack", () => {
         if (!options.getCopilotState().ready) {
@@ -4065,7 +4100,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         render();
         void options.onStartPackIntake?.("components").then(() => {
           render();
-          options.onFocusPackChat?.("Describe the Pack, including a source URL when you have one.");
+          options.onFocusPackChat?.();
         }).catch((error: unknown) => {
           setNotice(errorText(error), true);
           render();
@@ -4082,11 +4117,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }));
     }
     pageHeader.append(headerActions);
+    if (current) appendPackDeleteConfirmation(pageHeader, current.workspaceId);
+    if (acceptedPackDetails) appendPackDeleteConfirmation(pageHeader, acceptedPackDetails.record.packId);
+    if (acceptedIconPackDetails) appendPackDeleteConfirmation(pageHeader, acceptedIconPackDetails.record.packId);
     root.append(pageHeader);
     if (sharedNotice && !options.setWorkspaceNotice) root.append(sharedNotice);
 
     if (loading && !current && !iconSnapshot) {
-      const loadingStatus = node("p", "Checking for an open Pack workspaceâ€¦");
+      const loadingStatus = node("p", "Checking for an open Pack workspace…");
       loadingStatus.setAttribute("role", "status");
       root.append(loadingStatus);
     } else if (current) {
@@ -4347,7 +4385,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } catch {
       sourceSite = sourceSiteValue;
     }
-    identity.append(node("p", `${snapshot.brief.version} Â· ${sourceSite} Â· ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
+    identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
     const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
       .reverse()
       .find((message) => message.role === "assistant" && message.status === "failed");
@@ -4366,6 +4404,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     status.setAttribute("role", "status");
     const actions = node("div", undefined, "pack-sheet-header-actions");
     actions.append(status);
+    actions.append(deletePackControl(snapshot.workspaceId, snapshot.brief.product.name));
+    appendPackDeleteConfirmation(header, snapshot.workspaceId);
     if (snapshot.candidate?.status === "validated-candidate" &&
         snapshot.candidate.packageContentHash) {
       actions.append(actionButton("Accept Pack", () => {
@@ -4623,7 +4663,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     undo.disabled = Boolean(busy);
     undo.dataset.packFocus = "undo-last-icon";
     undo.addEventListener("click", () => { void restoreIconAssets([removedAssets.at(-1)!.assetId]); });
-    pill.append(toggle, node("span", "Â·"), undo);
+    pill.append(toggle, node("span", "·"), undo);
     removed.append(pill);
     if (iconRemovedTrayExpanded) {
       const heading = node("h2", `Removed (${removedAssets.length})`, "pack-removed-heading");
@@ -4730,7 +4770,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       onSetDependencies: async (dependencies) => {
         const active = current;
         if (!active?.candidate) return;
-        busy = "Saving Pack dependenciesâ€¦";
+        busy = "Saving Pack dependencies…";
         render();
         try {
           const updated = await options.api.sendPackCreatorCommand({
@@ -5038,9 +5078,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ? candidateCanvasDraft
         : null;
       section.append(
-        node("p", `${candidate.output.identity.name} Â· v${candidate.output.identity.version}`,
+        node("p", `${candidate.output.identity.name} · v${candidate.output.identity.version}`,
           "pack-candidate-summary"),
-        node("p", `${candidate.output.components.length} components Â· ${candidate.output.files.length} source files`,
+        node("p", `${candidate.output.components.length} components · ${candidate.output.files.length} source files`,
           "pack-panel-hint"),
         actionButton("Refine candidate in Pack Chat", () =>
           options.onFocusPackChat?.("Describe the candidate change you want. Keep product identity and compatibility unchanged."),
@@ -5050,7 +5090,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       );
       const components = node("ul", undefined, "pack-candidate-components");
       for (const component of candidate.output.components) {
-        components.append(node("li", `${component.name} Â· ${component.sourceEntry}`));
+        components.append(node("li", `${component.name} · ${component.sourceEntry}`));
       }
       section.append(components);
       const localFiles = new Set(draft?.files ?? []);
@@ -5147,7 +5187,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       "checking-icons": "Checking icon assets",
       review: "Review",
     };
-    section.append(node("p", `${stageNames[task.stage]} Â· ${task.status}`, "pack-model-state"));
+    section.append(node("p", `${stageNames[task.stage]} · ${task.status}`, "pack-model-state"));
     section.append(node("p", task.message, "pack-panel-hint"));
 
     if (task.status === "running" || task.status === "paused") {
@@ -5188,7 +5228,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading(section, "pack-send-title", "Copilot and Send review");
     section.append(node("p", copilot.message, "pack-model-state"));
     const identity = copilot.account
-      ? [copilot.account.login, copilot.account.host].filter(Boolean).join(" Â· ")
+      ? [copilot.account.login, copilot.account.host].filter(Boolean).join(" · ")
       : "Account identity is not reported.";
     section.append(node("p", `Account: ${identity}`, "pack-model-state"));
 
@@ -5254,11 +5294,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       evidence.append(node("h4", `Selected evidence (${sendDisclosure.evidence.length})`));
       for (const [index, item] of sendDisclosure.evidence.entries()) {
         const details = node("details");
-        details.append(node("summary", `Item ${index + 1} Â· ${item.representation} Â· ${item.byteCount} bytes`));
+        details.append(node("summary", `Item ${index + 1} · ${item.representation} · ${item.byteCount} bytes`));
         details.append(node(
           "p",
-          `${item.mimeType} Â· ${item.sentAs}` +
-            (item.attachmentName ? ` Â· ${item.attachmentName}` : ""),
+          `${item.mimeType} · ${item.sentAs}` +
+            (item.attachmentName ? ` · ${item.attachmentName}` : ""),
           "pack-evidence-meta",
         ));
         details.append(node(
@@ -5328,7 +5368,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading.append(evidenceTitle);
     heading.append(node("span", String(snapshot.selectedEvidence.length), "pack-muted"));
     section.append(heading);
-    section.append(actionButton(evidenceLoading ? "Refreshing evidenceâ€¦" : "Refresh evidence", () => {
+    section.append(actionButton(evidenceLoading ? "Refreshing evidence…" : "Refresh evidence", () => {
       void refreshEvidence();
     }, { disabled: evidenceLoading || Boolean(busy), focusKey: "refresh-evidence" }));
     const references = (options.getPackReferences?.() ?? [])
@@ -5359,7 +5399,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     appendPackChatCanvasSelect(setupCanvas, setupKey, "profileId", "Render profile",
       "capture-profile-value", profileId, snapshot.brief.requestedCompatibility.renderProfiles.map((item) => ({
         value: item.profileId,
-        label: `${item.width} Ã— ${item.height} Â· ${item.theme} Â· ${item.uiScale}%`,
+        label: `${item.width} × ${item.height} · ${item.theme} · ${item.uiScale}%`,
       })));
     appendPackChatCanvasField(setupCanvas, setupKey, "stateDescription", "Page state",
       "capture-page-state", true, setup, emptySetup);
@@ -5377,7 +5417,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       capture.append(
         node("p", `Reference: ${reference.url}`, "pack-panel-hint"),
         node("p", `Surface: ${surface.description}`, "pack-panel-hint"),
-        node("p", `Profile: ${profile.width} Ã— ${profile.height} Â· ${profile.theme} Â· ${profile.uiScale}%`,
+        node("p", `Profile: ${profile.width} × ${profile.height} · ${profile.theme} · ${profile.uiScale}%`,
           "pack-panel-hint"),
         node("p", `Page state: ${setup.stateDescription}`, "pack-panel-hint"),
       );
@@ -5555,7 +5595,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         captureRedactions.forEach((mask, index) => {
           const item = node("div", undefined, "pack-redaction-fields");
           item.append(
-            node("span", `Private area ${index + 1}: ${mask.width} Ã— ${mask.height} pixels.`),
+            node("span", `Private area ${index + 1}: ${mask.width} × ${mask.height} pixels.`),
             actionButton(`Remove private area ${index + 1}`, () => {
               captureRedactions.splice(index, 1);
               invalidateContentReview("Private area removed. Review the capture again before saving.");
@@ -5587,7 +5627,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
         capture.append(node(
           "p",
-          `Captured ${new Date(capturePreview.capturedAt).toLocaleString()} Â· ${capturePreview.width} Ã— ${capturePreview.height}. The capture is bound to the selected reference, surface, profile, and page state.`,
+          `Captured ${new Date(capturePreview.capturedAt).toLocaleString()} · ${capturePreview.width} × ${capturePreview.height}. The capture is bound to the selected reference, surface, profile, and page state.`,
           "pack-evidence-meta",
         ));
         capture.append(node(
@@ -5680,7 +5720,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (snapshot.plan) {
       const steps = node("ol", undefined, "pack-plan-list");
       for (const step of snapshot.plan.steps) {
-        steps.append(node("li", `${step.description} Â· ${step.status}`));
+        steps.append(node("li", `${step.description} · ${step.status}`));
       }
       section.append(steps);
     } else {
@@ -5791,10 +5831,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           : "Evidence missing";
       const ratio = result.differingPixelRatio === null
         ? ""
-        : ` Â· ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+        : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
       const item = node(
         "li",
-        `${label} Â· ${result.componentId} Â· ${result.stateId} Â· ${result.profileId}${ratio}`,
+        `${label} · ${result.componentId} · ${result.stateId} · ${result.profileId}${ratio}`,
       );
       item.dataset.severity = result.status === "matched"
         ? "info"
@@ -5820,13 +5860,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ? "Matched"
         : result.status === "differences-found" ? "Differences found" : "Evidence missing";
       const ratio = result.differingPixelRatio === null
-        ? "" : ` Â· ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+        ? "" : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
       const structure = result.structureDifferences.length
-        ? ` Â· ${result.structureDifferences.length} structural differences`
-        : " Â· structure matched";
+        ? ` · ${result.structureDifferences.length} structural differences`
+        : " · structure matched";
       const item = node(
         "li",
-        `${label} Â· ${result.patternId} Â· ${result.stateId} Â· ${result.profileId}${ratio}${structure}`,
+        `${label} · ${result.patternId} · ${result.stateId} · ${result.profileId}${ratio}${structure}`,
       );
       item.dataset.severity = result.status === "matched"
         ? "info" : result.status === "differences-found" ? "error" : "warning";
@@ -5921,7 +5961,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
 
-    section.append(node("p", `${target.projectName} Â· ${target.editionName || "No edition selected"}`, "pack-panel-hint"));
+    section.append(node("p", `${target.projectName} · ${target.editionName || "No edition selected"}`, "pack-panel-hint"));
     if (!target.canSave && target.blockedReason) {
       section.append(node("p", target.blockedReason, "pack-notice-warning"));
     }
@@ -6050,7 +6090,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         node("h3", exchangeApproval.kind === "publish"
           ? "Review GitHub publish"
           : "Review GitHub import"),
-        node("p", `${plan.owner}/${plan.repository} Â· ${plan.folderPath}`, "pack-panel-hint"),
+        node("p", `${plan.owner}/${plan.repository} · ${plan.folderPath}`, "pack-panel-hint"),
       );
       if (exchangeApproval.kind === "import") {
         approval.append(node(
@@ -6075,7 +6115,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       section.append(approval);
     }
     if (loading && !hasItems) {
-      const status = node("p", "Loading Packsâ€¦", "pack-panel-hint");
+      const status = node("p", "Loading Packs…", "pack-panel-hint");
       status.setAttribute("role", "status");
       section.append(status);
     }
@@ -6136,10 +6176,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           const key = `${record.packId}@${record.version}:${record.contentHash}`;
           const summary = acceptedPackSummaries.get(key);
           version.append(
-            node("span", `${summary?.name ?? fallbackName} Â· Version ${record.version}`,
+            node("span", `${summary?.name ?? fallbackName} · Version ${record.version}`,
               "pack-library-version-name"),
             actionButton(
-              acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Openingâ€¦" : "Open",
+              acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
               () => { void openAcceptedPack(record); },
               {
                 disabled: acceptedPackLoadingId !== null || Boolean(busy),
@@ -6232,13 +6272,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         details.append(node("span", summary?.kind ?? "Pack", "pack-library-kind"));
         details.append(node(
           "span",
-          `Accepted Â· version ${record.version} Â· ${new Date(record.acceptance.acceptedAt).toLocaleDateString()}`,
+          `Accepted · version ${record.version} · ${new Date(record.acceptance.acceptedAt).toLocaleDateString()}`,
           "pack-library-status",
         ));
         const preview = renderPackListPreview(record.previewIcons);
         if (preview) row.classList.add("pack-library-item-has-preview");
         row.append(preview ?? details, ...(preview ? [details] : []), actionButton(
-          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Openingâ€¦" : "Open",
+          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
           () => { void openAcceptedPack(record); },
           {
             disabled: acceptedPackLoadingId !== null || Boolean(busy) ||
@@ -6262,7 +6302,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const pack = acceptedPackDetails;
     const iconPack = acceptedIconPackDetails;
     if (pack) {
-      section.append(node("h3", `${pack.name} Â· Version ${pack.record.version}`));
+      section.append(node("h3", `${pack.name} · Version ${pack.record.version}`));
       section.append(node(
         "p",
         pack.product.name,
@@ -6309,10 +6349,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     if (iconPack) {
       const manifest: PackManifestV2IconCollection = iconPack.manifest;
-      section.append(node("h3", `${manifest.identity.name} Â· version ${manifest.identity.version}`));
+      section.append(node("h3", `${manifest.identity.name} · version ${manifest.identity.version}`));
       section.append(node(
         "p",
-        `${manifest.identity.product.name} Â· ${manifest.assets.length} icons`,
+        `${manifest.identity.product.name} · ${manifest.assets.length} icons`,
         "pack-panel-hint",
       ));
       section.append(node(
@@ -6385,7 +6425,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const tokenGeneration = ++generation;
-    busy = intake.kind === "icons" ? "Creating the icon collectionâ€¦" : "Creating the Pack workspaceâ€¦";
+    busy = intake.kind === "icons" ? "Creating the icon collection…" : "Creating the Pack workspace…";
     setNotice("");
     render();
     try {
@@ -6420,7 +6460,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if ((!current && !iconSnapshot) || !intake || !options.onCreatePackIntake || busy) return;
     const token = operation();
     const tokenGeneration = generation;
-    busy = "Saving Pack Chat historyâ€¦";
+    busy = "Saving Pack Chat history…";
     setNotice("");
     render();
     try {
@@ -6454,7 +6494,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || iconSnapshot || busy || !options.onOpenPackIntake) return;
     options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
-    busy = "Opening the saved Pack setupâ€¦";
+    busy = "Opening the saved Pack setup…";
     setNotice("");
     render();
     try {
@@ -6477,7 +6517,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || busy) return;
     options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
-    busy = "Opening the saved Pack workspaceâ€¦";
+    busy = "Opening the saved Pack workspace…";
     setNotice("");
     render();
     try {
@@ -6502,7 +6542,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshCurrent(): Promise<void> {
     if (!current || busy) return;
     const token = operation();
-    busy = "Refreshing workspace stateâ€¦";
+    busy = "Refreshing workspace state…";
     setNotice("");
     render();
     try {
@@ -6527,7 +6567,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshIconWorkspace(): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Refreshing icon Pack stateâ€¦";
+    busy = "Refreshing icon Pack state…";
     setNotice("");
     render();
     try {
@@ -6554,7 +6594,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!skipExitDecision && !await requestExitWorkspace()) return;
     const snapshot = iconSnapshot;
     const token = ++iconGeneration;
-    busy = "Closing the saved icon Pack workspaceâ€¦";
+    busy = "Closing the saved icon Pack workspace…";
     setNotice("");
     render();
     try {
@@ -6591,7 +6631,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const workspaceId = current.workspaceId;
     const revision = current.revision;
     const tokenGeneration = ++generation;
-    busy = "Closing the Pack workspaceâ€¦";
+    busy = "Closing the Pack workspace…";
     setNotice("");
     render();
     try {
@@ -6641,7 +6681,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshCopilot(): Promise<void> {
     if (busy) return;
     const token = operation();
-    busy = "Checking account and model availabilityâ€¦";
+    busy = "Checking account and model availability…";
     setNotice("");
     render();
     try {
@@ -6736,6 +6776,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }).catch(() => undefined);
   };
   dispose.refresh = render;
+  dispose.requestDelete = (id: string, name: string, usedByProjectCount = 0) => {
+    deletingPackId = { id, name, usedByProjectCount, scope: "item" };
+    render();
+  };
+  dispose.requestDeleteCurrent = () => {
+    if (current) {
+      dispose.requestDelete(current.workspaceId, current.brief.product.name);
+    } else if (iconSnapshot) {
+      dispose.requestDelete(iconSnapshot.workspaceId, iconSnapshot.brief.product.name);
+    }
+  };
   dispose.openList = async () => {
     if (busy) return false;
     if (current) {
@@ -6778,7 +6829,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await options.onStartPackIntake?.(kind);
       if (mounted) {
         render();
-        options.onFocusPackChat?.("Describe the Pack, including a source URL when you have one.");
+        options.onFocusPackChat?.();
       }
       return true;
     } catch (error) {

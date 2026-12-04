@@ -859,9 +859,13 @@ Keep one browser instance while the author switches between the five views
 under the same owner. Keep its page, history, address draft, scroll position,
 and current sign-in state. Do not reload the page on a view change.
 Keep the native manual-control state and main-owned sharing generation.
-Revoke sharing before the author switches from the Browser tab to another
-canvas tab. Do not switch tabs if main cannot confirm revocation. Pack mode
-uses the same revocation boundary for Pack Chat.
+For Project sharing or a Pack session that needs a visible Browser, revoke
+sharing before the author leaves the Browser tab. Keep the Browser tab
+selected until Main confirms revocation. Under the
+[background Pack browsing proposal](./sandboxed-pack-agent-tools.md#background-pack-agent-browsing--proposed),
+leaving Browser does not revoke an eligible Pack agent share. Author sign-in,
+signed-in author sessions, manual input, **Take over**, and handoff back from
+manual control still need Browser on screen.
 
 **Close browser** revokes sharing before browser teardown. It cancels affected
 Chat work under CAP-25. It then closes the owned host under its cleanup
@@ -1001,7 +1005,8 @@ Do not expose the port number or a raw CDP connection action in the toolbar.
 2. **Keep one tab and control model.** Main owns tab lifetime, navigation
    and settle, native bounds and zoom, capture, and handoff. The canvas
    renders one typed state and emits typed actions. Same-owner view changes
-   preserve the tab and its history; leaving Browser revokes the share.
+   preserve the tab and its history. Apply the visibility and revocation
+   rules in [Layout and lifetime](#layout-and-lifetime).
    An owner change revokes access and completes old-owner cleanup before
    replacement, including inactive tabs. Main rejects stale actions and
    results after an owner, share, or page change.
@@ -2006,7 +2011,7 @@ The following cases belong to the wider Proposed M2 flow:
 | Capture consumers keep distinct authority (CAP-27). | Select a Project snapshot, stop sharing, and send the selected snapshot through normal Chat. Separately request a Pack viewport screenshot through an eligible active task. Revoke access while the screenshot runs and expect no image in the model request. | Planned |
 | The Browser tab is available for all five tasks (CAP-26). | In the real app, open the Browser tab during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that each task remains available from its Workspace tab. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify Pack Chat sharing and navigation under the Pack owner. Confirm Pack generation receives no browser tools. | Planned |
 | Address entry adds the required scheme (CAP-26). | Submit `google.com` and `www.example.com/path`; verify that the browser opens them with `https://`. Submit `localhost`, `127.0.0.1`, and `[::1]` with and without ports; verify that the browser opens them with `http://`. Verify that explicit unsupported schemes and credentials remain rejected by main-process validation. | Planned |
-| One browser survives same-owner tab and view changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Change views while Browser stays active and verify the same browser ID, history, page, address draft, and share. Switch to Workspace and verify sharing is revoked before the Browser tab is hidden. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
+| One browser survives same-owner tab and view changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Change views while Browser stays active and verify the same browser ID, history, page, address draft, and share. Switch to Workspace and verify Project sharing is revoked before the Browser tab is hidden. Repeat with an eligible Pack agent share and verify that the share and browsing continue. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
 | Reference-free opening uses a valid draft owner (CAP-26). | Start Pack creation with no workspace, saved reference, generated candidate, or Demo project. Verify no native host or navigation before the existing workspace action establishes ownership. Create the workspace from a valid brief. Open a blank host bound to its returned workspace ID, revision, and owner generation. Verify empty address, sharing off, no synthetic reference, and no generation request. Race startup with owner invalidation and pending cleanup. Verify that no stale host becomes available. Repeat reference-free opening under a Project owner. | Planned |
 | Opening and closing have distinct effects (CAP-26). | Submit a valid address with Enter. Reopen to focus without navigation. Open a saved reference in the same instance. Under a Project owner, close while shared. Verify cancellation, confirmed host cleanup, retained draft and snapshot, and sharing off after a new open. | Planned |
 | Owner changes do not transfer browser access (CAP-26). | Switch between Project and Pack owners while a tool is pending. Race owner replacement, revision invalidation, and late results. Verify old-share revocation, cleanup before replacement, rejected old-generation calls, and no cross-owner page or profile access. | Planned |
@@ -2175,8 +2180,10 @@ Controller unit tests alone cannot close this issue.
 
 The design assumes one browser per current owner and trusted window.
 Sharing survives view-only changes while the Browser tab stays active.
-Hiding the Browser tab revokes sharing. Pack Chat can use the shared Pack
-browser while the author keeps sharing enabled.
+Hiding the Browser tab revokes Project sharing and Pack sharing that needs
+a visible Browser. Under the
+[background Pack browsing proposal](./sandboxed-pack-agent-tools.md#background-pack-agent-browsing--proposed),
+an eligible Pack agent share continues when the author hides Browser.
 Owner changes still revoke access.
 [ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md)
 records the accepted placement decision. Reconcile the browser placement

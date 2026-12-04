@@ -606,6 +606,36 @@ export class ReferenceBrowserController {
     return Boolean(session && !session.closed && session.window === window && session.visible);
   }
 
+  private isPackBackgroundEligible(session: BrowserSessionRecord): boolean {
+    const state = session.host?.state();
+    return session.sourceKind === "pack" &&
+      Boolean(session.packOwnerBinding) &&
+      !session.projectReference &&
+      (!state?.popupStatus || state.popupStatus === "none");
+  }
+
+  isPackBackgroundEligibleById(window: ReferenceBrowserWindow, browserId: string): boolean {
+    const session = this.sessions.get(browserId);
+    return Boolean(session && !session.closed && session.window === window &&
+      this.isPackBackgroundEligible(session));
+  }
+
+  private ensureBackgroundLogicalViewport(session: BrowserSessionRecord): void {
+    if (!this.isPackBackgroundEligible(session) || !session.host) return;
+    if (session.captureBounds.width > 0 && session.captureBounds.height > 0) return;
+    const width = 1440;
+    const height = 900;
+    if (!session.host.setBounds(0, 0, width, height)) {
+      throw new Error("The native browser layout failed.");
+    }
+    if (session.host.setZoomFactor && !session.host.setZoomFactor(1)) {
+      throw new Error("The native browser scale failed.");
+    }
+    session.bounds = { x: 0, y: 0, width, height };
+    session.captureBounds = { x: 0, y: 0, width, height };
+    session.scaleFactor = session.scaleFactor ?? 1;
+  }
+
   ownedControlTargetNavigationPending(
     window: ReferenceBrowserWindow,
     selectedBrowserId = this.windows.get(window.id),
@@ -670,8 +700,9 @@ export class ReferenceBrowserController {
       if (session.controlState === "agent") return;
       if (session.controlState !== "manual" ||
           (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
-      if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
-          session.overlayHidden || session.overlayLatchHeld || session.overlayTransition) {
+      const allowBackground = this.isPackBackgroundEligible(session);
+      if (!allowBackground && (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
+          session.overlayHidden || session.overlayLatchHeld || session.overlayTransition)) {
         // The author can switch canvas tabs while a tab opens; wait for the browser to return on screen.
         try {
           await this.waitForAgentHandoff(window, browserId, deadline - performance.now(), isCurrent);
@@ -683,7 +714,8 @@ export class ReferenceBrowserController {
       }
       try {
         const state = session.projectReference || session.referenceFreePage
-          ? await this.returnProject(session, session.controlEpoch, true, deadline, approvedOrigin)
+          ? await this.returnProject(
+              session, session.controlEpoch, true, deadline, approvedOrigin, allowBackground)
           : await this.giveControlBack(window, browserId, session.controlEpoch);
         if (state.controlState === "agent") return;
         throw new Error("The browser could not return control to the app before sharing.");
@@ -723,13 +755,16 @@ export class ReferenceBrowserController {
       this.assertCurrent(initial);
       const state = initial.host?.state();
       if (initial.controlState === "agent") return;
+      const allowBackground = this.isPackBackgroundEligible(initial);
       if (initial.controlState === "manual" &&
-          initial.visible &&
-          initial.bounds.width > 0 &&
-          initial.bounds.height > 0 &&
-          !initial.overlayLatchHeld &&
-          !initial.overlayHidden &&
-          !initial.overlayTransition &&
+          (allowBackground || (
+            initial.visible &&
+            initial.bounds.width > 0 &&
+            initial.bounds.height > 0 &&
+            !initial.overlayLatchHeld &&
+            !initial.overlayHidden &&
+            !initial.overlayTransition
+          )) &&
           state?.ready && state.loaded && !state.processFailed &&
           !state.navigationPending &&
           (!state.popupStatus || state.popupStatus === "none")) {
@@ -1377,11 +1412,24 @@ export class ReferenceBrowserController {
   async viewportChanged(
     window: ReferenceBrowserWindow,
     browserId: string,
+    viewport?: { width: number; height: number },
   ): Promise<void> {
     const session = this.requireOwnedSessionById(window, browserId);
     await this.assertProjectBindingCurrent(session);
     const page = session.projectReference ?? session.referenceFreePage;
     if (!page) throw new Error("The browser page is unavailable.");
+    if (viewport && !session.visible && this.isPackBackgroundEligible(session) &&
+        session.host && viewport.width > 0 && viewport.height > 0) {
+      if (!session.host.setBounds(0, 0, viewport.width, viewport.height)) {
+        throw new Error("The native browser layout failed.");
+      }
+      if (session.host.setZoomFactor && !session.host.setZoomFactor(1)) {
+        throw new Error("The native browser scale failed.");
+      }
+      session.bounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      session.captureBounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      session.scaleFactor = 1;
+    }
     page.pageRevision++;
     this.invalidatePageEvidence(session);
     this.emitState(session);
@@ -2521,6 +2569,20 @@ export class ReferenceBrowserController {
     let shouldShow = this.windows.get(session.window.id) === session.browserId &&
       bounds.width > 0 && bounds.height > 0 && host.state().loaded &&
       !session.overlayLatchHeld && !session.overlayHidden;
+    const keepBackgroundViewport = !shouldShow &&
+      (bounds.width < 1 || bounds.height < 1) &&
+      this.isPackBackgroundEligible(session);
+    const effectiveBounds = keepBackgroundViewport
+      ? (session.captureBounds.width > 0 && session.captureBounds.height > 0
+          ? session.bounds
+          : { x: 0, y: 0, width: 1440, height: 900 })
+      : bounds;
+    const effectiveZoom = keepBackgroundViewport && (bounds.width < 1 || bounds.height < 1)
+      ? (session.lastLayout?.zoom && session.lastLayout.zoom > 0 ? session.lastLayout.zoom : 1)
+      : zoom;
+    const effectiveScaleFactor = keepBackgroundViewport
+      ? (session.scaleFactor ?? scaleFactor)
+      : scaleFactor;
     const isUnloaded = () => {
       const state = host.state();
       return state.ready && !state.loaded && !state.processFailed && state.inputGateReady;
@@ -2530,12 +2592,12 @@ export class ReferenceBrowserController {
       await this.closeSession(session, "operation-failed");
       throw new Error("The native browser input gate could not be closed.");
     }
-    if (!host.setBounds(bounds.x, bounds.y, bounds.width, bounds.height)) {
+    if (!host.setBounds(effectiveBounds.x, effectiveBounds.y, effectiveBounds.width, effectiveBounds.height)) {
       if (host.setVisible(false)) session.visible = false;
       void this.closeSession(session, "operation-failed");
       throw new Error("The native browser layout failed.");
     }
-    if (host.setZoomFactor && !host.setZoomFactor(zoom)) {
+    if (host.setZoomFactor && !host.setZoomFactor(effectiveZoom)) {
       await this.closeSession(session, "operation-failed");
       throw new Error("The native browser scale failed.");
     }
@@ -2566,10 +2628,10 @@ export class ReferenceBrowserController {
     }
     session.lastLayoutSequence = layout.sequence;
     session.lastLayout = { ...layout };
-    session.bounds = bounds;
+    session.bounds = effectiveBounds;
     // WebView2 captures the device-pixel surface, so ZoomFactor does not change the PNG size.
-    session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
-    session.scaleFactor = scaleFactor;
+    session.captureBounds = { x: 0, y: 0, width: effectiveBounds.width, height: effectiveBounds.height };
+    session.scaleFactor = effectiveScaleFactor;
     session.visible = shouldShow;
     this.options.onCursorOverlayLayoutChanged?.(session.window, session.browserId);
     if (shouldShow && session.driverPausedForOverlay && session.driver &&
@@ -2864,11 +2926,12 @@ export class ReferenceBrowserController {
     controlEpoch: number,
     overlayEpoch: number,
     fromDriver: boolean,
-    allowSingleAxisExcess = false
+    allowSingleAxisExcess = false,
+    allowBackground = false,
   ): Promise<ReferenceBrowserCapture> {
     const host = requireHost(session);
     pending.then((bytes) => {
-      if (!this.isCaptureCurrent(session, generation, controlEpoch, overlayEpoch)) {
+      if (!this.isCaptureCurrent(session, generation, controlEpoch, overlayEpoch, allowBackground)) {
         bytes.fill(0);
       }
     }, () => undefined);
@@ -2878,7 +2941,7 @@ export class ReferenceBrowserController {
     try {
       const png = await withDeadline(pending, operationDeadlineMs, "Browser capture timed out.");
       capturedBytes = png;
-      this.assertCaptureCurrent(session, generation, controlEpoch, overlayEpoch);
+      this.assertCaptureCurrent(session, generation, controlEpoch, overlayEpoch, allowBackground);
       if (png.byteLength > captureLimitBytes) {
         throw new Error("The browser capture exceeds the 8 MiB limit.");
       }
@@ -2923,7 +2986,7 @@ export class ReferenceBrowserController {
         );
         throw new Error("The captured image does not match the browser viewport.");
       }
-      this.assertCaptureCurrent(session, generation, controlEpoch, overlayEpoch);
+      this.assertCaptureCurrent(session, generation, controlEpoch, overlayEpoch, allowBackground);
       return {
         kind: "local-only",
         captureId: randomUUID(),
@@ -3223,14 +3286,17 @@ export class ReferenceBrowserController {
     retryOnNavigation = false,
     deadline = performance.now() + operationDeadlineMs,
     approvedOrigin?: string,
+    allowBackground = false,
   ): Promise<ReferenceBrowserState> {
     this.assertCurrent(session);
+    const background = allowBackground && this.isPackBackgroundEligible(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
         session.controlEpoch >= Number.MAX_SAFE_INTEGER ||
-        session.controlState !== "manual" || !session.visible ||
-        session.bounds.width < 1 || session.bounds.height < 1 ||
-        session.overlayLatchHeld || session.overlayHidden || session.overlayTransition ||
+        session.controlState !== "manual" ||
+        (!background && (!session.visible ||
+          session.bounds.width < 1 || session.bounds.height < 1 ||
+          session.overlayLatchHeld || session.overlayHidden || session.overlayTransition)) ||
         session.projectReference?.activePageReadRequestId) {
       throw new Error("The browser handoff request is stale or unavailable.");
     }
@@ -3269,9 +3335,12 @@ export class ReferenceBrowserController {
       if (!matchesApprovedHandoffOrigin(host, approvedOrigin)) {
         throw new NavigationChangedDuringHandoffError();
       }
+      if (background) {
+        this.ensureBackgroundLogicalViewport(session);
+      }
       capture = await handoffWait(deadline, () => {
         const pending = this.captureToResult(
-          session, host.captureLocal(), generation, epoch, overlayEpoch, false, true
+          session, host.captureLocal(), generation, epoch, overlayEpoch, false, true, background
         ).catch((error) => {
           if (error instanceof CaptureCancelledError) {
             this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
@@ -3437,15 +3506,16 @@ export class ReferenceBrowserController {
     session: BrowserSessionRecord,
     generation: number,
     controlEpoch: number,
-    overlayEpoch: number
+    overlayEpoch: number,
+    allowBackground = false,
   ): boolean {
+    const visibleOk = (allowBackground && this.isPackBackgroundEligible(session)) ||
+      (!session.overlayLatchHeld && !session.overlayHidden && session.visible);
     return !session.closed &&
       session.generation === generation &&
       session.controlEpoch === controlEpoch &&
       session.overlayEpoch === overlayEpoch &&
-      !session.overlayLatchHeld &&
-      !session.overlayHidden &&
-      session.visible &&
+      visibleOk &&
       this.isCurrent(session);
   }
 
@@ -3453,9 +3523,10 @@ export class ReferenceBrowserController {
     session: BrowserSessionRecord,
     generation: number,
     controlEpoch: number,
-    overlayEpoch: number
+    overlayEpoch: number,
+    allowBackground = false,
   ): void {
-    if (!this.isCaptureCurrent(session, generation, controlEpoch, overlayEpoch)) {
+    if (!this.isCaptureCurrent(session, generation, controlEpoch, overlayEpoch, allowBackground)) {
       const failure = this.bindingFailureReason(session);
       if (failure) void this.closeSession(session, failure);
       throw new CaptureCancelledError("The browser operation was cancelled.");
@@ -4761,19 +4832,32 @@ const browserNotOnScreenMessage =
   "The browser did not become visible and ready for agent control: the Browser tab is not on screen. " +
   "Do not call browser_open_tab again. Ask the author to select the Browser tab, then continue.";
 
+const backgroundHostFailureMessage =
+  "The browser host could not prepare the page for agent control in the background.";
+
 function agentHandoffDeadlineMessage(session: BrowserSessionRecord): string {
   const state = session.host?.state();
-  if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
-      session.overlayHidden || session.overlayLatchHeld) {
-    return browserNotOnScreenMessage;
-  }
-  if (state && (!state.loaded || state.navigationPending)) {
-    return "The browser did not become visible and ready for agent control: the page did not finish loading in time. " +
-      "Try browser_open_tab once more. If it fails again, tell the author.";
-  }
+  const backgroundEligible = session.sourceKind === "pack" &&
+    Boolean(session.packOwnerBinding) &&
+    !session.projectReference &&
+    (!state?.popupStatus || state.popupStatus === "none");
   if (state?.popupStatus && state.popupStatus !== "none") {
     return "The browser did not become visible and ready for agent control: a sign-in window is open. " +
       "Ask the author to finish or close it.";
+  }
+  if (state && (!state.loaded || state.navigationPending)) {
+    return backgroundEligible
+      ? "The browser did not become ready for agent control in the background: the page did not finish loading in time. " +
+        "Try browser_open_tab once more. If it fails again, tell the author."
+      : "The browser did not become visible and ready for agent control: the page did not finish loading in time. " +
+        "Try browser_open_tab once more. If it fails again, tell the author.";
+  }
+  if (backgroundEligible) {
+    return backgroundHostFailureMessage;
+  }
+  if (!session.visible || session.bounds.width < 1 || session.bounds.height < 1 ||
+      session.overlayHidden || session.overlayLatchHeld) {
+    return browserNotOnScreenMessage;
   }
   return "The browser did not become visible and ready for agent control.";
 }

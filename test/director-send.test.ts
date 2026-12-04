@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -737,6 +737,29 @@ test("Director stream adapter coalesces interleaved reply and tool updates", asy
   ]);
 });
 
+test("Director stream adapter maps an owner stream error to failed", () => {
+  const update = directorOwnerStreamEvent(
+    { ownerId: "pack-1", ownerEpoch: "pack-1:1" },
+    "director-request",
+    {
+      agent: "Pack",
+      requestId: "owner-request",
+      sequence: 1,
+      binding: {
+        kind: "pack-workspace",
+        workspaceKind: "icons",
+        binding: {
+          workspaceId: "pack-1",
+          expectedWorkspaceRevision: 1,
+        },
+      },
+      type: "error",
+      message: "Owner failed.",
+    } as any,
+  );
+  assert.equal(update?.state, "failed");
+});
+
 test("Director service accepts an empty terminal stream event", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-empty-terminal-"));
   try {
@@ -1367,6 +1390,49 @@ test("DirectorSend removal prevents dispatch, restart marks queued Not sent, and
     let monitorFail = true;
     const owner = makeProjectOwner({
       claimsKnown: false, // Forces unknown-state queue.
+    });
+
+    test("DirectorSend reclassifies stale completed Pack entries with no result", async () => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), "director-send-stale-result-"));
+      try {
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, "director-send-state.json"), JSON.stringify({
+          version: 1,
+          revision: 1,
+          entries: [{
+            id: "entry-1",
+            requestId: "request-1",
+            ownerId: "pack-1",
+            ownerKind: "pack",
+            ownerLabel: "Azure",
+            routeKey: "pack:pack-1",
+            target: { kind: "pack", packId: "pack-1", lifecycle: "draft" },
+            userMessage: "Import icons",
+            status: "completed",
+            assistantUpdates: [],
+            createdAt: "2026-12-01T10:00:00.000Z",
+            updatedAt: "2026-12-01T10:01:00.000Z",
+          }],
+          queue: [],
+        }));
+        const service = new DirectorSendService({
+          userDataDirectory: dir,
+          resolveOwner: async () => makeIconPackOwner("pack-1"),
+          prepareOwnerRequest: async () => ({
+            instructions: "",
+            payloadPreview: "",
+            summary: "",
+            preparedHandle: {},
+          }),
+          dispatchOwnerRequest: async () => ({ accepted: true }),
+          runCoordinationTurn: async () => {},
+        });
+        const loaded = await service.load();
+        assert.equal(loaded.entries[0]?.status, "failed");
+        assert.match(loaded.entries[0]?.blockerMessage ?? "", /without a result/u);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
     const service1 = new DirectorSendService({
       userDataDirectory: dir,

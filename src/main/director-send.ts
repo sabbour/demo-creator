@@ -1548,7 +1548,7 @@ export class DirectorSendService {
     this.persistedQueue = [...liveQueue, ...notSentRestored];
   }
 
-  private snapshot(): DirectorTimelineSnapshot {
+  snapshot(): DirectorTimelineSnapshot {
     return {
       revision: this.revision,
       entries: structuredClone(this.entries),
@@ -1624,6 +1624,19 @@ export class DirectorSendService {
         this.revision = typeof parsed.revision === "number" ? parsed.revision : 0;
         // On restart, retained checking/queued entries become not-sent; running becomes unknown.
         this.entries = parsed.entries.map((entry) => {
+          if (entry.ownerKind === "pack" &&
+              (entry.status === "failed" ||
+                (entry.status === "completed" &&
+                  (!packEntryHasResult(entry) || packEntryHasFailure(entry))))) {
+            return {
+              ...entry,
+              status: "failed" as const,
+              blockerMessage: entry.blockerMessage ??
+                "The Pack run ended without a result. Review the Pack and retry.",
+              canRemove: false,
+              canRetry: true,
+            };
+          }
           if (entry.status === "checking" || entry.status === "queued") {
             return {
               ...entry,
@@ -1678,6 +1691,18 @@ export class DirectorSendService {
   private nowIso(): string {
     return new Date(this.options.now?.() ?? Date.now()).toISOString();
   }
+}
+
+function packEntryHasResult(entry: DirectorTimelineEntry): boolean {
+  return entry.assistantUpdates.some((update) =>
+    update.message.trim().length > 0 &&
+    update.statusLabel === "Completed" &&
+    update.toolSuccess !== false);
+}
+
+function packEntryHasFailure(entry: DirectorTimelineEntry): boolean {
+  return entry.assistantUpdates.some((update) =>
+    update.statusLabel === "Failed" || update.toolSuccess === false);
 }
 
 function sha256Hex(text: string): string {

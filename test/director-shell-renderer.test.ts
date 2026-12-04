@@ -15,7 +15,6 @@ import {
   directorNextQuickStartIndex,
   directorQuickStartCategoriesComplete,
   directorQuickStartDraftDecision,
-  directorQuickStartFallbackExamples,
   directorQuickStartUiExamples,
   directorRecentOwners,
 } from "../src/renderer/director-home.js";
@@ -27,6 +26,7 @@ import {
   applyDirectorProjectCandidate,
   authorizeDirectorA2UIAction,
   directorTimelineTerminalChanged,
+  directorVisibleTimelineEntries,
   directorProjectActionBlocker,
   runDirectorCandidateAction,
   directorCandidateMutationActionVisible,
@@ -51,6 +51,24 @@ test("Director navigation keeps the agreed order and has no Home destination", (
     ["Chief Director", "Decision inbox", "Task board", "Active work", "Hierarchy"],
   );
   assert.equal(directorNavigation.some((item) => (item.label as string) === "Home"), false);
+});
+
+test("Director creation hides the matching persisted echo from its timeline", () => {
+  const entry = {
+    requestId: "request-1",
+    startKey: "attempt-1:1:icon-import",
+    userMessage: "Create an Azure icon Pack",
+  } as DirectorTimelineEntry;
+  const creation = {
+    attemptId: "attempt-1",
+    draft: "Create an Azure icon Pack",
+    result: undefined,
+  } as unknown as DirectorCreationState;
+  assert.deepEqual(directorVisibleTimelineEntries([entry], creation), []);
+  assert.deepEqual(directorVisibleTimelineEntries([{
+    ...entry,
+    startKey: "different-attempt:1:icon-import",
+  }], creation).length, 1);
 });
 
 test("Director Home capabilities preserve recent ordering and protected drafts", () => {
@@ -172,10 +190,6 @@ test("Director Home capabilities preserve recent ordering and protected drafts",
     "project",
   ]);
   assert.equal(directorQuickStartCategoriesComplete(examples.slice(0, 2)), false);
-  assert.equal(directorQuickStartCategoriesComplete(directorQuickStartFallbackExamples()), true);
-  const firstFallback = directorQuickStartFallbackExamples();
-  firstFallback[0]!.prompt = "Changed";
-  assert.notEqual(directorQuickStartFallbackExamples()[0]!.prompt, "Changed");
 });
 
 test("Director overview exposes accessible quick-start rotation controls", () => {
@@ -192,7 +206,7 @@ test("Director overview exposes accessible quick-start rotation controls", () =>
   assert.match(source, /Quick-start generation did not return every category/);
   assert.match(source, /button\("Retry"/);
   assert.match(source, /button\("Cancel"/);
-  assert.match(source, /directorQuickStartFallbackExamples/);
+  assert.doesNotMatch(source, /directorQuickStartFallbackExamples/);
   assert.match(source, /advanceDirectorQuickStart\(previewText, status, true\)/);
   assert.doesNotMatch(source, /Build a Pack from Fluent UI System Icons/);
 });
@@ -242,6 +256,7 @@ test("Director renderer discards late quick-start results and cancels its exact 
     welcomeSetupOpen: false,
     directorDestination: "chief-director",
     newId: () => "00000000-0000-4000-8000-000000000201",
+    setTimeout,
     clearTimeout,
     isHomeDestination: () => true,
     renderContent: () => {},
@@ -249,7 +264,6 @@ test("Director renderer discards late quick-start results and cancels its exact 
       error && typeof error === "object" && "message" in error
         ? String(error.message)
         : fallback,
-    directorQuickStartFallbackExamples,
     directorQuickStartCategoriesComplete,
     directorQuickStartUiExamples,
     window: {
@@ -294,14 +308,14 @@ test("Director renderer discards late quick-start results and cancels its exact 
   await running;
   assert.deepEqual(cancellations, requestIds);
   assert.equal(context.directorQuickStartState, "idle");
-  assert.deepEqual(context.directorQuickStarts, []);
+  assert.equal(context.directorQuickStarts.length, 0);
 
   returnMissingCategory = true;
   await api.generate();
   assert.equal(context.directorQuickStartState, "error");
   assert.match(context.directorQuickStartError,
     /did not return every category/u);
-  assert.equal(directorQuickStartCategoriesComplete(context.directorQuickStarts), true);
+  assert.equal(context.directorQuickStarts.length, 0);
 });
 
 test("Director renderer recovers when the overview hides during generation", async () => {
@@ -346,6 +360,7 @@ test("Director renderer recovers when the overview hides during generation", asy
     welcomeSetupOpen: false,
     directorDestination: "chief-director",
     newId: () => requestId,
+    setTimeout,
     clearTimeout,
     isHomeDestination: () => true,
     renderContent: () => {},
@@ -1061,6 +1076,86 @@ test("Director creation keeps Fluent roots reusable and uses A2UI controls", () 
     assert.doesNotMatch(director, /renderDirectorCreationForm/);
 });
 
+test("Director A2UI actions render once and use safe Markdown text", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    assert.match(source, /const buttonLabelIds = new Set/);
+    assert.match(source, /if \(buttonLabelIds\.has\(childId\)\) continue;/);
+    assert.match(source, /component\.component === "Text"[\s\S]*renderChatMarkdown\(\s*component\.text/);
+    assert.match(source, /children: directorCreation\.pending\s*\?\s*\["stop"\]\s*:\s*\["send", "cancel"\]/);
+    assert.match(source, /classList\.toggle\("a2ui-button-busy", busy\)/);
+});
+
+test("Director composer keeps its progress control beside the action buttons", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const css = readFileSync("src/renderer/styles.css", "utf8");
+    assert.match(source, /classList\.add\("director-composer-progress"\)[\s\S]*controls\.append\(progress\)[\s\S]*controls\.append\(chatMicrophone\)/);
+    assert.match(css, /\.director-composer-progress \{[^}]*margin-left: auto;/);
+    assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: 0;/);
+});
+
+test("Director creation clears accepted text and restores failed sends", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    assert.match(source, /directorDrafts\.clearSubmitted\(activeDraftKey, text\)/);
+    assert.match(source, /directorDrafts\.clearSubmitted\(recipientKey, text\)/);
+    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(activeDraftKey, text\)/);
+    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(recipientKey, text\)/);
+});
+
+test("Director creation details and hierarchy use the prototype layouts", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const css = readFileSync("src/renderer/styles.css", "utf8");
+    assert.match(source, /director-creation-more/);
+    assert.match(source, /className = "wide session-hierarchy"/);
+    assert.match(source, /directorProjection\?\.work\.filter\(\(work\) => work\.ownerId === owner\.id\)/);
+    assert.match(source, /No projects yet\./);
+    assert.match(css, /\.session-tree,/);
+    assert.match(css, /\.session-branches > li::before/);
+});
+
+test("Director creation terminology no longer uses Welcome in the renderer UI", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    assert.doesNotMatch(source, /Welcome Chat|Welcome chat|"Welcome"|Setup chat|Packs chat/);
+    assert.match(source, /"Project chat"/);
+    assert.match(source, /"Pack chat"/);
+    assert.match(source, /"Project agent"/);
+});
+
+test("Director exposes confirmed hierarchy, delete, and creation-screen actions", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const pack = readFileSync("src/renderer/pack-creator.ts", "utf8");
+    assert.match(source, /directorProjection\?\.work\.filter\(\(work\) => work\.ownerId === owner\.id\)/);
+    assert.match(source, /label: "Delete Project"/);
+    assert.match(source, /id="delete-project-action"/);
+    assert.match(source, /disposePackCreator\?\.requestDelete/);
+    assert.match(pack, /requestDeleteCurrent\(\): void/);
+    assert.match(pack, /appendPackDeleteConfirmation\(pageHeader, current\.workspaceId\)/);
+    assert.match(source, /Resolve or stop this Project's active work before deleting it/);
+    assert.match(source, /Resolve or stop this Pack's active work before deleting it/);
+});
+
+test("Project and Pack creation screens use matching labels and empty states", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const pack = readFileSync("src/renderer/pack-creator.ts", "utf8");
+    assert.match(source, /label: welcomeSetupOpen \? "Projects" : "Workspace"/);
+    assert.match(source, /"New project"/);
+    assert.match(source, /"Project chat"/);
+    assert.match(source, /"Project agent"/);
+    assert.doesNotMatch(source, /Welcome Chat|Welcome chat|Setup chat|Packs chat/);
+    assert.doesNotMatch(pack, /onFocusPackChat\?\.\("Describe the Pack, including a source URL/);
+    assert.match(source, /onStartPackIntake[\s\S]*closeM1dReferenceBrowser/);
+});
+
+test("Director overview uses compact prototype controls and failure-aware cards", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const css = readFileSync("src/renderer/styles.css", "utf8");
+    assert.match(source, /button\("Use prompt"/);
+    assert.doesNotMatch(source, /button\(directorQuickStartPaused \? "Resume"/);
+    assert.match(source, /activity\?\.status === "error" \? "Failed"/);
+    assert.match(source, /You’re caught up\. New decisions appear here/);
+    assert.match(css, /\.director-glance > \.director-section:nth-of-type\(2\) \{[^}]*padding-bottom: 0;/);
+    assert.match(css, /\.director-timeline-card \.director-message-content \{[^}]*width: 100%;/);
+});
+
 test("Director preparation voice assertions", () => {
   const drafts = new DirectorDraftStore();
   const events: string[] = [];
@@ -1189,13 +1284,23 @@ test("Director presents stream activity with the Pack Chat treatment", () => {
     label: tool.label,
     status: tool.status,
   })), [{ label: "Inspecting Canvas actions", status: "complete" }]);
+
+  const failed = directorTimelineActivityView({
+    ...entry,
+    assistantUpdates: [
+      ...entry.assistantUpdates.filter((update) => update.statusLabel !== "Completed"),
+      { id: "reply-failed", revision: 7, statusLabel: "completed",
+        message: "The Pack wasn't built because browser access was blocked.", createdAt: "" },
+    ],
+  });
+  assert.equal(failed?.status, "error");
   assert.deepEqual(
     directorTimelineMessageUpdates(entry).map((update) => update.statusLabel),
     ["Reply", "Completed"],
   );
 
   const source = readFileSync("src/renderer/index.ts", "utf8");
-  assert.match(source, /directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activityView\)/);
+  assert.match(source, /const activity = directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activity\)/);
   assert.match(source, /for \(const update of directorTimelineMessageUpdates\(entry\)\)/);
 });
 
@@ -1441,7 +1546,7 @@ test("Chief Director shell follows the mock thread and glance layout", () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const css = readFileSync("src/renderer/styles.css", "utf8");
 
-  assert.ok(source.includes('{ label: "Workspace", destination: () => selectDirectorDestination("chief-director") }'));
+  assert.match(source, /label: welcomeSetupOpen \? "Projects" : "Workspace"/);
   assert.ok(source.includes("selectDirectorDestination(previous.destination, false)"));
   assert.ok(source.includes('const previousDestination = isHomeDestination() ? directorDestination : null;'));
   assert.ok(source.includes('layout.className = "director-welcome director-mock-split"'));
@@ -1454,7 +1559,7 @@ test("Chief Director shell follows the mock thread and glance layout", () => {
   assert.ok(source.includes('fluentIcon("director", "director-title-icon")'));
   assert.ok(source.includes('className = "director-composer-controls chat-composer-toolbar"'));
   assert.match(css, /\.director-composer-controls \.director-send \{[^}]*position: static;[^}]*margin: 0;/s);
-   assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: auto;/s);
+   assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: 0;/s);
   assert.match(css, /\.director-welcome \{[^}]*grid-template-columns: minmax\(0, 1fr\) min\(48%, clamp\(315px, 35vw, 420px\)\)/);
   assert.match(css, /\.sidebar \.sidebar-director-link\.active \{[^}]*var\(--colorBrandBackground2\)/);
 });

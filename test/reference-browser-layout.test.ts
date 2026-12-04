@@ -1518,3 +1518,45 @@ test("openM1dReferenceBrowser closes new orphan on rejection, preserves reused b
   assert.equal(ctx3.m1dBrowserTabActive, true);
 });
 
+test("background-eligible Pack runs do not switch views in renderer", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const decl = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "showAgentBrowserCanvasWhenActive");
+  assert.ok(decl);
+  const code = ts.transpileModule(decl.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const context = {
+    m1dReferenceBrowserState: { kind: "ready", browserId: "browser-1" },
+    m1dBrowserAgentState: {
+      sharing: true,
+      error: null,
+      browserId: "browser-1",
+      backgroundEligible: true,
+      action: { label: "Agent is opening a browser tab", sequence: 1 },
+    },
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    canvasAutoFollowSuppressed: false,
+    canvasAutoFollowLastBrowserAction: "",
+    beginCanvasAutoFollowTurn: () => {},
+    render: () => { throw new Error("render must not be called for background-eligible Pack runs"); },
+  };
+  const show = runInNewContext(`${code}; showAgentBrowserCanvasWhenActive`, context) as () => void;
+  show();
+  assert.equal(context.m1dBrowserPaneOpen, false);
+  assert.equal(context.m1dBrowserTabActive, false);
+});
+
+test("Active work row renders live site, thumbnail when available, Open browser, and Stop", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /openDirectorWorkBrowser/);
+  assert.match(source, /stopDirectorWorkRow/);
+  assert.match(source, /director-row-thumbnail/);
+  assert.match(source, /button\("Open browser"/);
+  assert.match(source, /button\("Stop"/);
+  assert.match(source, /This browser session is no longer active\./);
+});
+
+

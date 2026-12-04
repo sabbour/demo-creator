@@ -2,9 +2,11 @@ import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import type { CopilotStatus } from "../shared/ipc.js";
 import {
   directorIpcChannels,
+  type DirectorBrowserActivity,
   type DirectorOwner,
   type DirectorProjection,
   type DirectorSourceCoverage,
+  type DirectorTimelineEntry,
   type DirectorWorkRow,
   type DirectorWorkState,
 } from "../shared/director.js";
@@ -13,6 +15,7 @@ import type { ChatMetadataStore } from "./chat-metadata-store.js";
 import type { OpenProjectContext } from "./project-store.js";
 import type { AgentTasksAdapter } from "./agent-tasks.js";
 import type { PackTaskOwnerContext } from "./pack-task-store.js";
+import type { DirectorDecisionRecord } from "../shared/director-decisions.js";
 
 export interface DirectorPackInventory {
   ownerId: string;
@@ -43,6 +46,10 @@ export interface DirectorIpcOptions {
   agentTasks: AgentTasksAdapter;
   listPackInventory(): Promise<DirectorPackInventory[]>;
   listPackOwners(): Promise<PackTaskOwnerContext[]>;
+  getPackBrowserActivity?(): DirectorBrowserActivity | null;
+  listDirectorTimeline?(): Promise<readonly DirectorTimelineEntry[]> | readonly DirectorTimelineEntry[];
+  listPendingDecisions?(): Promise<readonly DirectorDecisionRecord[]> |
+    readonly DirectorDecisionRecord[];
   copilotStatus(): CopilotStatus;
   onInvalidate(revision: number): void;
   now?: () => number;
@@ -69,10 +76,13 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
 
   const load = async (): Promise<DirectorProjection> => {
     const resultRevision = ++revision;
-    const [projects, packs] = await Promise.all([
-      loadProjects(options),
-      loadPacks(options),
+    const timeline = await Promise.resolve(options.listDirectorTimeline?.() ?? []).catch(() => []);
+    const [projects, packs, decisions] = await Promise.all([
+      loadProjects(options, timeline),
+      loadPacks(options, timeline),
+      Promise.resolve(options.listPendingDecisions?.() ?? []).catch(() => []),
     ]);
+    addPendingDecisions(projects, packs, decisions);
     const now = options.now?.() ?? Date.now();
     const coverage = [projects.coverage, packs.coverage].map((item) =>
       coverageWithExpiry(item, now, options.coverageTtlMs ?? 30_000));
@@ -91,7 +101,57 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
   return { invalidate, load };
 }
 
-async function loadProjects(options: DirectorIpcOptions): Promise<{
+function addPendingDecisions(
+  projects: { owners: DirectorOwner[]; work: DirectorWorkRow[] },
+  packs: { owners: DirectorOwner[]; work: DirectorWorkRow[] },
+  decisions: readonly DirectorDecisionRecord[],
+): void {
+  const pending = decisions.filter((decision) =>
+    decision.state === "pending" && decision.actionable && decision.actions.length > 0);
+  const allOwners = [...projects.owners, ...packs.owners];
+  for (const decision of pending) {
+    let owner = allOwners.find((item) => item.id === decision.owner.id);
+    if (!owner) {
+      owner = {
+        id: decision.owner.id,
+        kind: decision.owner.kind,
+        label: decision.owner.label,
+        routeKey: decision.owner.routeKey,
+        source: decision.owner.kind === "pack" ? "packs" : "projects",
+        lifecycle: decision.owner.kind === "pack" ? "draft" : "closed",
+        state: "needs-you",
+        availability: "current",
+        lastUpdatedAt: decision.updatedAt,
+        ...(decision.owner.kind === "project" ? { ownerEpoch: `${decision.owner.id}:decision` } : {}),
+      };
+      if (owner.kind === "pack") packs.owners.push(owner);
+      else projects.owners.push(owner);
+      allOwners.push(owner);
+    } else {
+      owner.state = "needs-you";
+      if (decision.updatedAt > owner.lastUpdatedAt) owner.lastUpdatedAt = decision.updatedAt;
+    }
+    const row: DirectorWorkRow = {
+      id: `decision:${decision.id}`,
+      ownerId: decision.owner.id,
+      source: decision.owner.kind === "pack" ? "packs" : "projects",
+      taskId: decision.owner.taskId ?? null,
+      parentLogicalConversationId: `${decision.owner.kind}:${decision.owner.id}`,
+      editionIds: [],
+      state: "needs-you",
+      lastUpdatedAt: decision.updatedAt,
+      routeKey: decision.owner.routeKey,
+      label: decision.question,
+    };
+    if (owner.kind === "pack") packs.work.push(row);
+    else projects.work.push(row);
+  }
+}
+
+async function loadProjects(
+  options: DirectorIpcOptions,
+  timeline: readonly DirectorTimelineEntry[],
+): Promise<{
   coverage: Omit<DirectorSourceCoverage, "expiresAt">;
   owners: DirectorOwner[];
   work: DirectorWorkRow[];
@@ -134,11 +194,13 @@ async function loadProjects(options: DirectorIpcOptions): Promise<{
       const records = await options.metadata.listConversations(context);
       const isOpen = Boolean(open && open.project.id === projectId);
       const unfinished = records.filter(isVerifiedUnfinishedProjectRecord);
-      if (!isOpen && unfinished.length === 0) continue;
+      const ownerTimeline = timeline.filter((entry) =>
+        entry.ownerKind === "project" && entry.ownerId === projectId);
+      if (!isOpen && unfinished.length === 0 && ownerTimeline.length === 0) continue;
       const visible = isOpen ? records : unfinished;
       const state = explicitOffline(options.copilotStatus())
         ? "offline"
-        : aggregateProjectState(visible);
+        : aggregateProjectState(visible, ownerTimeline.map(timelineWorkState));
       owners.push({
         id: projectId,
         kind: "project",
@@ -148,7 +210,7 @@ async function loadProjects(options: DirectorIpcOptions): Promise<{
         lifecycle: isOpen ? "open" : "closed",
         state,
         availability: copilotAvailability(options.copilotStatus(), state),
-        lastUpdatedAt: latestTimestamp(visible),
+        lastUpdatedAt: latestDirectorTimestamp(visible, ownerTimeline),
         ownerEpoch: `${projectId}:${context.version}`,
         editions: context.project.editions.map((edition) => ({
           id: edition.id,
@@ -156,6 +218,7 @@ async function loadProjects(options: DirectorIpcOptions): Promise<{
         })),
       });
       work.push(...visible.map((record) => projectWorkRow(projectId, record)));
+      work.push(...ownerTimeline.map(directorTimelineWorkRow));
     } catch (error) {
       reasons.push(safeReason(error));
     }
@@ -168,7 +231,10 @@ async function loadProjects(options: DirectorIpcOptions): Promise<{
   };
 }
 
-async function loadPacks(options: DirectorIpcOptions): Promise<{
+async function loadPacks(
+  options: DirectorIpcOptions,
+  timeline: readonly DirectorTimelineEntry[],
+): Promise<{
   coverage: Omit<DirectorSourceCoverage, "expiresAt">;
   owners: DirectorOwner[];
   work: DirectorWorkRow[];
@@ -219,28 +285,41 @@ async function loadPacks(options: DirectorIpcOptions): Promise<{
   }));
 
   const availability = explicitOffline(options.copilotStatus()) ? "offline" : "current";
-  const owners = [...inventory.values()].map((item): DirectorOwner => ({
-    id: item.ownerId,
-    kind: "pack",
-    label: item.label,
-    routeKey: `pack:${item.ownerId}`,
-    source: "packs",
-    lifecycle: item.lifecycle,
-    state: explicitOffline(options.copilotStatus())
-      ? "offline"
-      : aggregateState(recordsByOwner.get(item.ownerId) ?? [], item.state),
-    availability,
-    lastUpdatedAt: latestTimestamp(recordsByOwner.get(item.ownerId) ?? [], item.updatedAt),
-    ownerEpoch: `${item.ownerId}:${item.revision}`,
-    draftRevision: item.revision,
-    ...(item.version ? { packVersion: item.version } : {}),
-  }));
+  const liveActivity = options.getPackBrowserActivity?.() ?? null;
+  const owners = [...inventory.values()].map((item): DirectorOwner => {
+    const records = recordsByOwner.get(item.ownerId) ?? [];
+    const ownerTimeline = timeline.filter((entry) =>
+      entry.ownerKind === "pack" && entry.ownerId === item.ownerId);
+    return {
+      id: item.ownerId,
+      kind: "pack",
+      label: item.label,
+      routeKey: `pack:${item.ownerId}`,
+      source: "packs",
+      lifecycle: item.lifecycle,
+      state: explicitOffline(options.copilotStatus())
+        ? "offline"
+        : aggregateState(records, item.state, ownerTimeline.map(timelineWorkState)),
+      availability,
+      lastUpdatedAt: latestDirectorTimestamp(records, ownerTimeline, item.updatedAt),
+      ownerEpoch: `${item.ownerId}:${item.revision}`,
+      draftRevision: item.revision,
+      ...(item.version ? { packVersion: item.version } : {}),
+    };
+  });
   const work = owners.flatMap((owner) => {
     const item = inventory.get(owner.id)!;
     const records = recordsByOwner.get(owner.id) ?? [];
-    return records.length
-      ? records.map((record) => packWorkRow(item, record))
-      : [{
+    const ownerTimeline = timeline.filter((entry) =>
+      entry.ownerKind === "pack" && entry.ownerId === owner.id);
+    const rows: DirectorWorkRow[] = [
+      ...records.map((record) => packWorkRow(item, record)),
+      ...ownerTimeline.map((entry) => ({
+        ...directorTimelineWorkRow(entry),
+        packBinding: packBinding(item),
+      })),
+    ];
+    const resolvedRows: DirectorWorkRow[] = rows.length ? rows : [{
         id: `pack:${owner.id}:workspace`,
         ownerId: owner.id,
         source: "packs",
@@ -252,6 +331,14 @@ async function loadPacks(options: DirectorIpcOptions): Promise<{
         lastUpdatedAt: owner.lastUpdatedAt,
         routeKey: `pack:${owner.id}:workspace`,
       } satisfies DirectorWorkRow];
+    if (liveActivity && liveActivity.ownerId === owner.id) {
+      const targetRow = resolvedRows.find((row) => row.state === "running") ?? resolvedRows[0];
+      if (targetRow) {
+        targetRow.browserActivity = liveActivity;
+        if (targetRow.state === "idle") targetRow.state = "running";
+      }
+    }
+    return resolvedRows;
   });
   const healthyOwners = owners.filter((owner) => owner.id !== "pack-source:incomplete");
   const healthyWork = work.filter((row) => row.ownerId !== "pack-source:incomplete");
@@ -309,6 +396,43 @@ function directorRecordState(record: ConversationRecord): DirectorWorkState {
   return record.taskState === "idle" ? "idle" : record.status;
 }
 
+function directorTimelineWorkRow(entry: DirectorTimelineEntry): DirectorWorkRow {
+  return {
+    id: `director:${entry.requestId}`,
+    ownerId: entry.ownerId,
+    source: entry.ownerKind === "project" ? "projects" : "packs",
+    taskId: entry.requestId,
+    parentLogicalConversationId: `${entry.ownerKind}:${entry.ownerId}`,
+    editionIds: [],
+    state: timelineWorkState(entry),
+    lastUpdatedAt: entry.updatedAt,
+    routeKey: entry.routeKey,
+    label: entry.ownerLabel,
+  };
+}
+
+function timelineWorkState(entry: DirectorTimelineEntry): DirectorWorkState {
+  switch (entry.status as DirectorTimelineEntry["status"] | "rejected" | "cancelled" | "awaiting-author") {
+    case "checking":
+    case "queued":
+    case "running":
+      return "running";
+    case "awaiting-author":
+    case "needs-you":
+    case "needs-review":
+      return "needs-you";
+    case "completed":
+      return "completed";
+    case "failed":
+    case "rejected":
+    case "cancelled":
+    case "interrupted":
+      return "interrupted";
+    default:
+      return "idle";
+  }
+}
+
 function isVerifiedUnfinishedProjectRecord(record: ConversationRecord): boolean {
   return record.kind === "agent-task"
     ? record.taskState !== "completed" && record.taskState !== "cancelled" &&
@@ -319,16 +443,20 @@ function isVerifiedUnfinishedProjectRecord(record: ConversationRecord): boolean 
 function aggregateState(
   records: readonly ConversationRecord[],
   fallback: DirectorWorkState = "idle",
+  additional: readonly DirectorWorkState[] = [],
 ): DirectorWorkState {
-  const states = records.map(directorRecordState);
+  const states = [...records.map(directorRecordState), ...additional, fallback];
   for (const state of ["needs-you", "running", "interrupted", "completed", "idle"] as const) {
     if (states.includes(state)) return state;
   }
   return fallback;
 }
 
-function aggregateProjectState(records: readonly ConversationRecord[]): DirectorWorkState {
-  const states = records.map(directorRecordState);
+function aggregateProjectState(
+  records: readonly ConversationRecord[],
+  additional: readonly DirectorWorkState[] = [],
+): DirectorWorkState {
+  const states = [...records.map(directorRecordState), ...additional];
   if (states.includes("needs-you")) return "needs-you";
   if (states.includes("running")) return "running";
   if (states.includes("interrupted")) return "interrupted";
@@ -339,6 +467,15 @@ function aggregateProjectState(records: readonly ConversationRecord[]): Director
 function latestTimestamp(records: readonly ConversationRecord[], fallback = "1970-01-01T00:00:00.000Z"): string {
   return records.reduce((latest, record) =>
     record.updatedAt > latest ? record.updatedAt : latest, fallback);
+}
+
+function latestDirectorTimestamp(
+  records: readonly ConversationRecord[],
+  timeline: readonly DirectorTimelineEntry[],
+  fallback = "1970-01-01T00:00:00.000Z",
+): string {
+  return timeline.reduce((latest, entry) =>
+    entry.updatedAt > latest ? entry.updatedAt : latest, latestTimestamp(records, fallback));
 }
 
 function coverageWithExpiry(

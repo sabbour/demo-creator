@@ -1238,20 +1238,14 @@ test("Pack browser can hand control to the agent and remains navigable", async (
     assert.equal(waitingForLoad, "waiting");
     h.host.navigationPending = false;
     h.host.navigationCompleted?.();
-    const waitingForLayout = await Promise.race([
-      waiting.then(() => "ready"),
-      new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 20)),
-    ]);
-    assert.equal(waitingForLayout, "waiting");
-    await h.controller.layout(h.window, opened.browserId, {
-      x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0,
-    });
     await waiting;
     await h.controller.returnControlForAgent(h.window, opened.browserId);
     assert.deepEqual(h.controller.agentControlTarget(h.window, opened.browserId), {
       browserId: opened.browserId,
       port: 43210,
     });
+    assert.equal(h.host.visible, false);
+    assert.equal(h.host.manualInputEnabled, false);
 
     const next = await h.controller.openAdditionalOwned(h.window, {
       kind: "pack",
@@ -1608,7 +1602,7 @@ test("Pack target-tab open rejects and closes when a redirect does not settle be
         target: () => h.controller.agentControlTarget(h.window, opened.browserId),
       },
     ),
-    /could not return control to the app before sharing|did not become visible and ready/iu,
+    /could not return control to the app before sharing|did not become (?:visible and )?ready/iu,
   );
   assert.equal(h.host.closed, true);
 });
@@ -1675,7 +1669,7 @@ test("direct returnControlForAgent timeout or cancellation keeps a usable browse
     };
     await assert.rejects(
       h.controller.returnControlForAgent(h.window, opened.browserId, 40),
-      /could not return control to the app before sharing|did not become visible and ready/iu,
+      /could not return control to the app before sharing|did not become (?:visible and )?ready/iu,
     );
     assert.equal(h.host.closed, false);
     assert.equal(h.host.manualInputEnabled, true);
@@ -1704,7 +1698,7 @@ test("direct returnControlForAgent timeout or cancellation keeps a usable browse
     };
     await assert.rejects(
       h.controller.returnControlForAgent(h.window, opened.browserId, 40),
-      /could not return control to the app before sharing|did not become visible and ready/iu,
+      /could not return control to the app before sharing|did not become (?:visible and )?ready/iu,
     );
     assert.equal(h.host.closed, true);
   }
@@ -5971,7 +5965,7 @@ test("page source accepts a local HTTP server and rejects credentials and other 
   assert.throws(() => safePageSource("file:///C:/page.html"), /HTTP or HTTPS/);
 });
 
-test("agent tab handoff waits while the author views another canvas tab, then completes on screen", async (t) => {
+test("agent tab handoff completes while hidden for Pack, while Project/manual/signed-in still require screen visibility", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {
     kind: "pack",
@@ -5980,21 +5974,38 @@ test("agent tab handoff waits while the author views another canvas tab, then co
   });
   if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
   await h.controller.layout(h.window, opened.browserId, {
-    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    x: 0, y: 0, width: 0, height: 0, sequence: 1, overlayEpoch: 0,
   });
+  await h.controller.returnControlForAgent(h.window, opened.browserId, 2_000);
+  const state = await h.controller.stateV3(h.window, opened.browserId);
+  assert.equal(state.controlState, "app");
+  assert.equal(h.host.visible, false);
+  assert.equal(h.host.manualInputEnabled, false);
+  assert.deepEqual(
+    { width: h.host.bounds.width, height: h.host.bounds.height },
+    { width: 1440, height: 900 },
+  );
+
+  // Take over and giveControlBack (manual handoff) still require visible Browser.
+  await assert.rejects(
+    h.controller.takeOver(h.window, opened.browserId, state.controlEpoch),
+    /stale or unavailable/u,
+  );
   await h.controller.layout(h.window, opened.browserId, {
-    x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0,
+    x: 0, y: 0, width: 80, height: 50, sequence: 2, overlayEpoch: 0,
   });
-  const handoff = h.controller.returnControlForAgent(h.window, opened.browserId, 2_000);
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  const takenOver = await h.controller.takeOver(h.window, opened.browserId, state.controlEpoch);
+  assert.equal(takenOver.controlState, "manual");
   await h.controller.layout(h.window, opened.browserId, {
-    x: 0, y: 0, width: 80, height: 50, sequence: 3, overlayEpoch: 0,
+    x: 0, y: 0, width: 0, height: 0, sequence: 3, overlayEpoch: 0,
   });
-  await handoff;
-  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "app");
+  await assert.rejects(
+    h.controller.giveControlBack(h.window, opened.browserId, takenOver.controlEpoch),
+    /stale or unavailable/u,
+  );
 });
 
-test("agent tab handoff that never comes on screen tells the agent the next step", async (t) => {
+test("Pack background handoff failure never tells the agent to select the Browser tab, while Project still does", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {
     kind: "pack",
@@ -6002,9 +6013,22 @@ test("agent tab handoff that never comes on screen tells the agent the next step
     expectedOwnerGeneration: h.binding.ownerGeneration,
   });
   if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  h.host.navigationPending = true;
   await assert.rejects(
     h.controller.waitForAgentHandoff(h.window, opened.browserId, 40),
-    /the Browser tab is not on screen\. Do not call browser_open_tab again\. Ask the author to select the Browser tab/u,
+    (error: Error) => {
+      assert.doesNotMatch(error.message, /select the Browser tab/iu);
+      assert.match(error.message, /did not finish loading in time/iu);
+      return true;
+    },
+  );
+
+  // Sign-in popup keeps the session on the visible path.
+  h.host.navigationPending = false;
+  h.host.popupStatus = "open";
+  await assert.rejects(
+    h.controller.waitForAgentHandoff(h.window, opened.browserId, 40),
+    /sign-in window is open/iu,
   );
 });
 

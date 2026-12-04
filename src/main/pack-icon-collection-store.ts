@@ -386,6 +386,10 @@ export class PackIconCollectionStore {
           packId: snapshot.candidate?.output.identity.packId ?? null,
           candidateName: snapshot.candidate?.output.identity.name ?? null,
           status: "draft",
+          ...(snapshot.creationTask?.updatedAt ? {
+            creationTaskStatus: snapshot.creationTask.status,
+            creationTaskUpdatedAt: snapshot.creationTask.updatedAt,
+          } : {}),
           ...(previewIcons.length ? { previewIcons } : {}),
         });
       } catch (error) {

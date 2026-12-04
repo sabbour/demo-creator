@@ -351,12 +351,46 @@ names the last failed step and its reason instead of a generic failure.
 A failed host tool shows its short, sanitized reason under its activity row
 and on hover.
 
-Opening an agent tab needs the Browser tab on screen. An explicit
-`browser_open_tab` call shows the Browser tab once per call, even when the
-author chose another canvas tab during the turn. When the author switches
-away while the tab opens, the host waits until the Browser tab returns or the
-open deadline passes. The error then tells the agent not to call
-`browser_open_tab` again and to ask the author to select the Browser tab.
+### Background Pack agent browsing — Proposed
+
+[ADR 0044](../architecture/decisions/0044-background-pack-agent-browser.md)
+proposes changing the current visibility gate. Today, `browser_open_tab`
+requests the Browser pane and waits for it to be on screen during handoff.
+
+- **Run without switching views.** For an eligible Pack agent run, including
+  one started by Chief Director, Main opens and drives the app-owned Browser
+  session without selecting the Browser tab. Showing, hiding, or reopening
+  the pane leaves the same run, session, and tabs in place. A view change
+  does not revoke the eligible share. A real owner change, **Stop sharing**,
+  **Stop**, or browser close still follows the existing revocation and cleanup
+  rules.
+- **Keep the same access checks.** Main checks the active request, owner,
+  tab and share bindings before each action. Preserve **Share** where
+  required, site approval, credential-field blocks, and URL, redirect,
+  frame and download checks. Background browsing does not use personal
+  accounts or personal browser profiles. **Tool permissions → Allow all**
+  does not extend background eligibility to signed-in author sessions.
+- **Keep author control visible.** **Take over**, manual input, and handoff
+  back from manual control require the Browser pane on screen and the
+  existing input checks. Author sign-in and signed-in author sessions,
+  including authenticated reference capture, stay on the visible path under
+  [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md).
+  If a site needs author sign-in, block the affected action and show the
+  author what to do. Do not switch views automatically. If Main cannot
+  establish that a target is eligible for background use, do not act on it
+  in the background.
+- **Show live work.** During browsing, the owning **Active work** row
+  updates from Main's current, approved page state. Show the site and a
+  page label with sensitive data removed. Omit an unsafe label.
+  Show the latest safe snapshot thumbnail for that page when available.
+  Keep the thumbnail local to the live row and clear it on page change or
+  revocation. Do not reuse the model-only `browser_screenshot` result.
+  Do not expose content from another request, an unapproved page, or a
+  signed-in author session in the thumbnail. **Open browser**
+  reveals the same live tab without reloading it, restarting the run,
+  granting access, or transferring control. Reject the action if the bound
+  run or tab is no longer current. The author can stop the run from
+  **Active work** without opening Browser.
 
 ### Mode-aware tool guidance
 
@@ -418,8 +452,10 @@ the bounded asset handles. Make the saved Pack available in demos.
 Register `browser_screenshot` in Pack intake (`pack-intake`), Pack icons chat
 (`pack-icons-chat`), and Pack components chat (`pack-components-chat`). The
 tool takes no arguments. Main resolves the current shared target tab and
-captures its visible viewport. Return one JPEG image. Scale it down
-proportionally when its width exceeds 1280 pixels.
+captures its page viewport. Under the background browsing proposal, an
+eligible Pack run can capture the viewport with the Browser pane hidden.
+Return one JPEG image. Scale it down proportionally when its width exceeds
+1280 pixels.
 
 Apply the [same gate as other browser reads](#host-tools-and-browser-approval).
 After the page settles, require approval for that page in the current Pack
@@ -1042,6 +1078,9 @@ Windows tests cover OS enforcement.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| An authorized Pack run browses while Browser is hidden. | In the packaged Windows app, start a Pack run from Chief Director and stay in **Decision inbox**. Verify that `browser_open_tab` and a subsequent page action succeed without a view change. Use **Open browser** from **Active work**, hide the pane during another action, and reopen it. Verify the same run, session, page, and history, with no reload, repeated action, or lost share. | Planned |
+| Active work shows current, safe browser activity. | Navigate between approved fixture pages. Verify the owning row updates and the old thumbnail clears. Supply an eligible snapshot, then repeat with capture unavailable; verify the row still reports browsing without an image. Reject stale, foreign-owner, unapproved and signed-in image updates and a stale **Open browser** action. | Planned |
+| Background browsing preserves access and author controls. | While Browser is hidden, deny a new site and test blocked URLs, redirects, frames, downloads, and credential fields. Verify no protected action or data is returned. Test a signed-in author target with **Allow all** both off and on; verify no background action and no automatic view switch. Verify **Take over** requires a visible pane and drains agent input before manual input starts. Use **Stop** from **Active work** while hidden and verify that no further browser action is admitted. | Planned |
 | Component Pack Chat can create and build a template offline. | List, read, and write files, then build the component candidate. Verify each call uses a fresh sandbox process and the build uses the validated file changes. | Planned |
 | Icon Pack Chat can write task files and package staged icons offline. | Stage icons on the host. Use the bounded tools to write, list, and read a task file across fresh workers. Reject invalid paths, oversized files, and files outside the designated output area. Run `pack_build` and save the result as a ready Pack. | Planned |
 | The installed Windows app includes the worker artifacts for both paths. | Install the production package and run the component and icon workflows through their worker artifact and policy gates. | Planned |

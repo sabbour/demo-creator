@@ -268,6 +268,8 @@ export interface PackIconCollectionDraftListItemV2 {
   candidateName: string | null;
   status: "draft" | "invalid";
   diagnostic?: string;
+  creationTaskStatus?: "running" | "paused" | "completed" | "stopped" | "failed";
+  creationTaskUpdatedAt?: string;
   previewIcons?: PackIconListPreviewV1[];
 }
 

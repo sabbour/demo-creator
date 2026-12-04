@@ -6,6 +6,7 @@ export const browserAgentChannels = {
   stateChanged: "browser-agent:state-changed",
   originApprovalRequested: "browser-agent:origin-approval-requested",
   originApprovalCancelled: "browser-agent:origin-approval-cancelled",
+  pendingOriginApprovals: "browser-agent:pending-origin-approvals",
   resolveOriginApproval: "browser-agent:resolve-origin-approval",
   allowPackSite: "browser-agent:allow-pack-site"
 } as const;
@@ -33,6 +34,7 @@ export interface BrowserAgentState {
   browserId: string | null;
   sharing: boolean;
   error: string | null;
+  backgroundEligible?: boolean;
   viewport?: BrowserViewport;
   /** `requiresVisibleBrowser` is set while the agent needs the Browser tab on screen, for example to open a tab. */
   action?: { label: string; sequence: number; requiresVisibleBrowser?: true } | null;
@@ -100,6 +102,7 @@ export interface BrowserAgentApi {
   onStateChanged(listener: (state: BrowserAgentState) => void): () => void;
   onOriginApprovalRequested(listener: (request: BrowserOriginApprovalRequest) => void): () => void;
   onOriginApprovalCancelled(listener: (requestId: string) => void): () => void;
+  pendingOriginApprovals(packScopeKey?: string): Promise<BrowserOriginApprovalRequest[]>;
   resolveOriginApproval(requestId: string, resolution: BrowserOriginApprovalResolution): Promise<void>;
   allowPackSite(origin: string, packScopeKey: string): Promise<void>;
 }

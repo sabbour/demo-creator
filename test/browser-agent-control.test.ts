@@ -384,9 +384,8 @@ test("Pack viewport screenshots fail fast while the shared browser is hidden", a
   const screenshot = getPackTool(control, "browser_screenshot");
 
   const hidden = await screenshot({}) as { resultType: string; textResultForLlm: string };
-  assert.equal(hidden.resultType, "failure");
-  assert.match(hidden.textResultForLlm, /hidden.*browser_snapshot/su);
-  assert.equal(page.screenshots, 0);
+  assert.equal(hidden.resultType, "success");
+  assert.equal(page.screenshots, 1);
 
   visible = true;
   (page.page as unknown as { screenshot: () => Promise<Buffer> }).screenshot = async () => {
@@ -401,7 +400,7 @@ test("Pack viewport screenshots fail fast while the shared browser is hidden", a
     throw Object.assign(new Error("page.screenshot: Timeout 8000ms exceeded."), { name: "TimeoutError" });
   };
   const hiddenDuringCapture = await screenshot({}) as { resultType: string; textResultForLlm: string };
-  assert.match(hiddenDuringCapture.textResultForLlm, /hidden.*browser_snapshot/su);
+  assert.match(hiddenDuringCapture.textResultForLlm, /not ready within 8 seconds.*browser_snapshot/su);
 });
 
 test("cancelling a lazy tab open prevents late attach and sharing", async () => {
@@ -6344,3 +6343,39 @@ test("CAP-28 BrowserOriginApprovalManager and BrowserAgentControl enforce one-ac
     await browser.close();
   }
 });
+
+test("Pack browser_open_tab sets backgroundEligible without requiresVisibleBrowser and clears liveActivity on stop", async () => {
+  const { page } = makePage("https://example.test/");
+  const { browser } = makeBrowser([page]);
+  const owner = { kind: "pack" as const, id: "ws-bg-activity", generation: 1 };
+  const states: Array<ReturnType<BrowserAgentControl["state"]>> = [];
+  let activityChanges = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId: "b-bg", port: 43210 }),
+    getOwnerToken: () => owner,
+    isSessionBackgroundEligible: () => true,
+    onActivityChanged: () => { activityChanges += 1; },
+    onStateChanged: (state) => { states.push(state); },
+    connect: async () => browser,
+    openTarget: async () => ({ browserId: "b-bg", port: 43210 }),
+    requestOriginApproval: async () => true,
+    encodeViewportImage: () => new Uint8Array(Buffer.from("thumb")),
+  });
+  await control.approvePackOrigin("https://example.test");
+  const openTool = getPackTool(control, "browser_open_tab");
+  const opened = await openTool({ url: "https://example.test/icons" }) as { resultType?: string };
+  assert.notEqual(opened.resultType, "failure");
+  assert.equal(states.some((s) => s.action?.requiresVisibleBrowser), false);
+  assert.equal(control.state().backgroundEligible, true);
+
+  const snapshotTool = getPackTool(control, "browser_snapshot");
+  await snapshotTool({});
+  const activity = control.currentLiveActivity();
+  assert.equal(activity?.site, "example.test");
+  assert.equal(activity?.ownerId, "ws-bg-activity");
+  assert.ok(activityChanges >= 1);
+
+  await control.stop();
+  assert.equal(control.currentLiveActivity(), null);
+});
+

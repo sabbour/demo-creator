@@ -458,6 +458,31 @@ test("conversation Library and recent lists reconcile persisted running and idle
       agentTasks: adapter,
     });
 
+    test("saved completed Pack task without a result is shown as failed", async () => {
+      const scratchRoot = path.join(process.cwd(), `.test-conv-result-${Date.now()}`);
+      await mkdir(scratchRoot, { recursive: true });
+      try {
+        const owner = { packId: "pack-empty-result", packLabel: "Azure", packKind: "icons" as const };
+        const store = new PackTaskMetadataStore(scratchRoot);
+        await store.syncPackAgentTasks(owner, "parent-session", [{
+          task: {
+            id: "child-completed",
+            displayName: "Import icons",
+            description: "Import icons",
+            status: "completed",
+            startedAt: "2026-12-01T00:00:00.000Z",
+            completedAt: "2026-12-01T00:01:00.000Z",
+          },
+          progress: {},
+        }]);
+        const [record] = await store.listPackConversations(owner);
+        assert.equal(record?.taskState, "failed");
+        assert.equal(record?.status, "needs-you");
+      } finally {
+        await rm(scratchRoot, { recursive: true, force: true });
+      }
+    });
+
     const libraryResult = await handlers.get("conversation:list")!(
       {} as IpcMainInvokeEvent,
       { ownerType: "library" },

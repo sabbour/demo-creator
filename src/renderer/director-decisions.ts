@@ -11,11 +11,28 @@ export interface DirectorDecisionRendererActions {
   openOwner(decision: DirectorDecisionRecord): void;
   openInbox(): void;
   refresh(): void;
+  ownerLabel?(decision: DirectorDecisionRecord): string;
   confirm?(
     decision: DirectorDecisionRecord,
     action: DirectorDecisionAction,
     onConfirm: () => void,
   ): void;
+}
+
+export function directorDecisionOwnerLabel(
+  decision: DirectorDecisionRecord,
+  displayName?: string,
+): string {
+  const isRawId = (value: string): boolean =>
+    value === decision.owner.id ||
+    value.includes(decision.owner.id) ||
+    /^(?:Pack\s+)?(?:icon-)?workspace-[0-9a-f-]+$/iu.test(value) ||
+    /^Pack\s+icon-workspace-/iu.test(value);
+  const candidate = displayName?.trim();
+  if (candidate && !isRawId(candidate)) return candidate;
+  const stored = decision.owner.label.trim();
+  if (stored && !isRawId(stored)) return stored;
+  return decision.owner.kind === "pack" ? "Pack" : "Project";
 }
 
 function sourceLabel(sourceKind: DirectorDecisionRecord["sourceKind"]): string {
@@ -88,17 +105,10 @@ export function renderDirectorDecisionCard(
     for (const action of decision.actions) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "button choice";
-      if (action.tone === "positive") btn.classList.add("decision-success");
-      if (action.tone === "negative") btn.classList.add("decision-danger");
+      btn.className = `button choice${action.tone === "positive" ? " button-primary" : ""}`;
       btn.dataset.decisionAction = action.id;
 
-      const labelPrefix = action.tone === "positive"
-        ? "✓ "
-        : action.tone === "negative"
-          ? "✕ "
-          : "";
-      btn.append(textEl("strong", `${labelPrefix}${action.label}`));
+      btn.append(textEl("strong", action.label));
       if (action.description) {
         btn.append(textEl("small", action.description));
       }
@@ -123,8 +133,9 @@ export function renderDirectorDecisionCard(
 
   const foot = document.createElement("div");
   foot.className = "decision-foot";
+  const ownerLabel = directorDecisionOwnerLabel(decision, actions.ownerLabel?.(decision));
   foot.append(
-    textEl("small", `Owner: ${decision.owner.label} · ${formatTimestamp(decision.updatedAt)}`),
+    textEl("small", `Owner: ${ownerLabel} · ${formatTimestamp(decision.updatedAt)}`),
   );
   const linkBtn = document.createElement("button");
   linkBtn.type = "button";

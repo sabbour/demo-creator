@@ -13,6 +13,7 @@ import {
   type ProjectStoreQuestionChange,
 } from "../src/main/project-questions.js";
 import {
+  directorDecisionOwnerLabel,
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
 } from "../src/renderer/director-decisions.js";
@@ -502,6 +503,23 @@ test("renderer decision card cancels confirmation without resolving and renders 
     },
   }) as unknown as FakeEl;
 
+  assert.equal(directorDecisionOwnerLabel({
+    ...pendingDecision,
+    owner: {
+      ...pendingDecision.owner,
+      id: "icon-workspace-e3f15c30-1234-5678-90ab-cdef12345678",
+      label: "Pack icon-workspace-e3f15c30-1234-5678-90ab-cdef12345678",
+    },
+  }, "Azure Pack"), "Azure Pack");
+  assert.equal(directorDecisionOwnerLabel({
+    ...pendingDecision,
+    owner: {
+      ...pendingDecision.owner,
+      id: "icon-workspace-e3f15c30-1234-5678-90ab-cdef12345678",
+      label: "Pack icon-workspace-e3f15c30-1234-5678-90ab-cdef12345678",
+    },
+  }), "Pack");
+
   const findButtons = (node: FakeEl): FakeEl[] => {
     const out: FakeEl[] = [];
     if (node.tagName === "BUTTON") out.push(node);
@@ -510,6 +528,8 @@ test("renderer decision card cancels confirmation without resolving and renders 
   };
   const allowBtn = findButtons(card).find((b) => b.dataset.decisionAction === "allow-pack");
   assert.ok(allowBtn);
+  assert.match(allowBtn.className, /button-primary/u);
+  assert.doesNotMatch(allowBtn.children.map((child) => child.textContent).join(""), /[✓✕]/u);
   allowBtn.click();
   assert.equal(confirmShown, 1);
   assert.equal(resolvedCount, 0);
@@ -594,4 +614,67 @@ test("bindProjectQuestionsToProjectStore cancels pending questions on project sw
     reason: "Project closed",
   });
   assert.equal(questions.getDecision("q-close")?.state, "cancelled");
+});
+
+test("Pack-scoped browser approval with no renderer answer stays pending and resolves from Director", async (t) => {
+  const dir = await workspace(t);
+  const sent: Array<{ channel: string; payload: unknown }> = [];
+  const win = {
+    isDestroyed: () => false,
+    once: () => undefined,
+    removeListener: () => undefined,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => {
+        sent.push({ channel, payload });
+      },
+    },
+  } as unknown as BrowserWindow;
+
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const service = new DirectorDecisionService({
+    packChoices: { list: async () => [], resolve: async () => { throw new Error("unused"); } },
+    browserApprovals,
+    projectQuestions: new ProjectQuestionProducer(),
+    historyStore: new DirectorDecisionHistoryStore(dir),
+  });
+
+  // Renderer does not answer when Pack is not open; request stays pending.
+  const prompt = browserApprovals.requestApproval(
+    win,
+    "https://iconcloud.design/icons",
+    undefined,
+    "pack",
+    "pack:icon-workspace-x",
+  );
+
+  const pendingForPack = browserApprovals.listPendingRequests(win, "pack:icon-workspace-x");
+  assert.equal(pendingForPack.length, 1);
+  assert.equal(pendingForPack[0]?.origin, "https://iconcloud.design");
+  assert.equal(pendingForPack[0]?.packScopeKey, "pack:icon-workspace-x");
+  assert.equal(browserApprovals.listPendingRequests(win, "pack:other").length, 0);
+
+  const listed = await service.list(win);
+  const decision = listed.decisions.find((item) => item.sourceKind === "browser-approval");
+  assert.ok(decision);
+  assert.equal(decision.state, "pending");
+  assert.equal(decision.owner.id, "pack:icon-workspace-x");
+  assert.equal(decision.actions.some((action) => action.id === "allow-pack"), true);
+
+  const resolved = await service.resolve(win, {
+    decisionId: decision.id,
+    sourceKind: "browser-approval",
+    sourceId: decision.sourceId,
+    ownerId: "pack:icon-workspace-x",
+    expectedRevision: decision.revision,
+    actionId: "allow-pack",
+  });
+  assert.equal(resolved.accepted, true);
+  assert.equal(resolved.decision.state, "answered");
+  assert.deepEqual(await prompt, { approved: true });
+  assert.equal(browserApprovals.listPendingRequests(win, "pack:icon-workspace-x").length, 0);
+  assert.equal(
+    sent.some((entry) => entry.channel === "browser-agent:origin-approval-cancelled" && entry.payload === decision.sourceId),
+    true,
+  );
 });

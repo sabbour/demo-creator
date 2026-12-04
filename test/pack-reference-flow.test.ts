@@ -15,7 +15,7 @@ import { parsePackSlashCommand } from "../src/renderer/pack-browser-access.js";
 
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-const names = ["updatePackWorkspace", "openPackReference", "openPackCreatorReference", "closePackWorkspace",
+const names = ["bindPackConversationWorkspace", "updatePackWorkspace", "openPackReference", "openPackCreatorReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
@@ -435,6 +435,13 @@ function harness() {
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
     packChatWorkspaceSnapshot: null as typeof snapshot | null,
+    packConversation: {
+      state: { packId: null as string | null, selected: null, replyToTask: false, loading: false, error: null },
+      setPackId(packId: string | null) { this.state.packId = packId; },
+      refresh: async () => {},
+      inspect: async () => {},
+      send: async () => {},
+    },
     packIntakeState: null as IntakeState | null, packIntakeReview: null,
     packIntakeStartPromise: null,
     packIntakeContinuation: null,
@@ -1422,6 +1429,108 @@ test("Pack origin approvals are scoped to their intake and deduped by request id
     packScopeKey: "intake:intake-previous",
   }), "stale");
   assert.equal(approvals.size, 1);
+});
+
+test("background Pack origin approval stays pending when no Pack is open and syncs when opened", async () => {
+  const names = [
+    "currentPackOriginApprovalScope",
+    "clearInlineBrowserOriginApprovals",
+    "queueInlineBrowserOriginApproval",
+    "syncPendingInlineBrowserOriginApprovals",
+  ];
+  const selected = names.map((name) => {
+    const declaration = parsed.statements.find((item) =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration, `Missing ${name}`);
+    return declaration.getText();
+  }).join("\n");
+
+  const listenerStmt = parsed.statements.find((item) =>
+    ts.isExpressionStatement(item) &&
+    item.getText().includes("window.demoCreator.browserAgent.onOriginApprovalRequested"));
+  assert.ok(listenerStmt, "Missing onOriginApprovalRequested listener");
+
+  const code = ts.transpileModule(`${selected}\n${listenerStmt.getText()}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+
+  let originListener: ((req: {
+    requestId: string;
+    origin: string;
+    ownerKind: "pack";
+    packScopeKey: string;
+  }) => void) | null = null;
+  const resolveCalls: Array<{ requestId: string; resolution: unknown }> = [];
+  const pendingFromMain = [{
+    requestId: "approval-bg-1",
+    origin: "https://iconcloud.design",
+    ownerKind: "pack" as const,
+    packScopeKey: "pack:icon-workspace-x",
+  }];
+  const approvals = new Map<string, { request: { packScopeKey?: string }; status: string }>();
+  const pendingCallbacks = new Map<string, () => void>();
+  let renderCount = 0;
+
+  const context: Record<string, unknown> = {
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: null,
+    inlineBrowserOriginApprovals: approvals,
+    pendingBrowserOriginApprovals: pendingCallbacks,
+    lastSyncedPackOriginApprovalScope: null,
+    pendingOriginApprovalSyncToken: 0,
+    chatHistory: { querySelector: () => null },
+    CSS: { escape: (value: string) => value },
+    requestAnimationFrame: () => 0,
+    renderChatPanel: () => {
+      renderCount += 1;
+    },
+    window: {
+      demoCreator: {
+        browserAgent: {
+          onOriginApprovalRequested(listener: typeof originListener) {
+            originListener = listener;
+          },
+          resolveOriginApproval(requestId: string, resolution: unknown) {
+            resolveCalls.push({ requestId, resolution });
+            return Promise.resolve();
+          },
+          pendingOriginApprovals(scope?: string) {
+            return Promise.resolve(pendingFromMain.filter((item) => item.packScopeKey === scope));
+          },
+        },
+      },
+    },
+  };
+
+  runInNewContext(code, context);
+  const invokeOriginListener = originListener as ((req: {
+    requestId: string;
+    origin: string;
+    ownerKind: "pack";
+    packScopeKey: string;
+  }) => void) | null;
+  assert.ok(invokeOriginListener);
+
+  // When no Pack is open, a Pack-scoped request is NOT rejected with ui-unavailable.
+  invokeOriginListener(pendingFromMain[0]!);
+  assert.equal(resolveCalls.length, 0);
+  assert.equal(approvals.size, 0);
+
+  // Opening that Pack syncs still-pending requests for its scope.
+  context.packChatWorkspaceSnapshot = { workspaceId: "icon-workspace-x" };
+  const sync = context.syncPendingInlineBrowserOriginApprovals as (scope: string | null) => void;
+  sync("pack:icon-workspace-x");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(approvals.has("approval-bg-1"), true);
+  assert.equal(renderCount, 1);
+
+  // Switching intake must not cancel Pack-scoped approvals in main.
+  context.packChatWorkspaceSnapshot = null;
+  context.packIntakeState = { intakeId: "intake-other" };
+  const clear = context.clearInlineBrowserOriginApprovals as () => void;
+  clear();
+  assert.equal(approvals.size, 0);
+  assert.equal(resolveCalls.length, 0);
 });
 
 test("starting or opening an intake clears previous Pack origin approvals", () => {

@@ -440,6 +440,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0041](./decisions/0041-director-creation-before-owner-routing.md) | Confirm creation and disclosed work in Director. Commit through the owner service and track each confirmed start through Director admission. | Proposed; acceptance Planned |
 | [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Project and Pack workers in isolated Director sessions. Director handles Library functions directly. | Accepted; acceptance Planned |
 | [ADR 0043](./decisions/0043-prototype-workspace-owner.md) | Keep Prototypes in their Project and run the Prototype agent as a native Project child task. | Accepted; acceptance Planned |
+| [ADR 0044](./decisions/0044-background-pack-agent-browser.md) | Keep eligible Pack agent browsing active when the Browser pane is hidden. Show the live session in **Active work**. | Proposed; acceptance Planned |
 
 ## 10. Quality Requirements
 

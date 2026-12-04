@@ -101,7 +101,7 @@ export function PackChatActivity({ state }: { state: PackChatActivityViewState }
             role: "region",
             "aria-label": "Chat activity",
           },
-          state.intent
+          state.intent && state.intent !== summary
             ? h("div", { className: "pack-chat-activity-intent" }, state.intent)
             : null,
           state.nextStep

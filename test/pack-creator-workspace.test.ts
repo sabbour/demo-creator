@@ -377,6 +377,34 @@ test("accepted Pack listing adds trusted manifest metadata without loading a pac
   }]);
 });
 
+test("Director inventory reports an active icon collection as running", async () => {
+  const harness = createHarness(
+    async () => null,
+    false,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => ({
+      list: async () => [{
+        workspaceId: "azure-icons",
+        name: "Azure Icons",
+        revision: 3,
+        packId: null,
+        candidateName: null,
+        status: "draft",
+        creationTaskStatus: "running",
+        creationTaskUpdatedAt: "2026-12-01T11:59:00.000Z",
+      }],
+    }) as never,
+  );
+  const inventory = await harness.service.listDirectorInventory();
+  const item = inventory.find((entry) => entry.ownerId === "azure-icons");
+  assert.equal(item?.state, "running");
+  assert.equal(item?.updatedAt, "2026-12-01T11:59:00.000Z");
+});
+
 test("workspace routes candidate validation to the main service", async () => {
   const harness = createHarness(async () => null);
   const workspace = harness.service.create(harness.window, makeBrief());

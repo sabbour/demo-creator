@@ -28,6 +28,7 @@ const packTaskEntrySchema = z.object({
   parentSessionId: nonBlank,
   agentTaskId: nonBlank,
   agentStatus: z.enum(conversationTaskStates),
+  finalOutcome: z.enum(["completed", "failed"]).optional(),
   agentRevision: z.number().int().nonnegative(),
   label: nonBlank,
   description: nonBlank.optional(),
@@ -154,6 +155,9 @@ export class PackTaskMetadataStore {
         status: "running" | "idle" | "completed" | "failed" | "cancelled";
         startedAt: string;
         completedAt?: string;
+        error?: string;
+        result?: string;
+        latestResponse?: string;
       };
       progress: unknown;
     }>,
@@ -182,6 +186,7 @@ export class PackTaskMetadataStore {
         const unchanged = existing &&
           existing.parentSessionId === parentSessionId &&
           existing.agentStatus === task.status &&
+          existing.finalOutcome === taskFinalOutcome(task) &&
           existing.label === label;
         if (unchanged) continue;
         const nextEntry = {
@@ -190,6 +195,7 @@ export class PackTaskMetadataStore {
           parentSessionId,
           agentTaskId: task.id,
           agentStatus: task.status,
+          ...(taskFinalOutcome(task) ? { finalOutcome: taskFinalOutcome(task) } : {}),
           agentRevision: (existing?.agentRevision ?? 0) + 1,
           label,
           description: task.description.trim() || label,
@@ -445,7 +451,14 @@ export function packConversationRecords(
   const parentChatId = state.parentChatId;
   return state.tasks
     .filter((task) => !task.archived)
-    .map((task) => validateConversationRecord({
+    .map((task) => {
+      const failed = task.agentStatus === "completed" && task.finalOutcome !== "completed";
+      return {
+        task,
+        agentStatus: failed ? "failed" as const : task.agentStatus,
+      };
+    })
+    .map(({ task, agentStatus }) => validateConversationRecord({
       id: task.id,
       kind: "agent-task",
       ownerType: "pack",
@@ -455,9 +468,9 @@ export function packConversationRecords(
       sessionId: task.id,
       agentTaskId: task.agentTaskId,
       agentRevision: task.agentRevision,
-      taskState: task.agentStatus,
+      taskState: agentStatus,
       recipientId: state.recipientId === task.id ? task.id : parentChatId,
-      status: packConversationStatus(task.agentStatus),
+      status: packConversationStatus(agentStatus),
       label: task.label,
       ...(task.description ? { description: task.description } : {}),
       updatedAt: task.updatedAt,
@@ -468,4 +481,15 @@ export function packConversationRecords(
         packWorkspaceId: owner.packId,
       },
     }));
+}
+
+function taskFinalOutcome(task: {
+  status: "running" | "idle" | "completed" | "failed" | "cancelled";
+  error?: string;
+  result?: string;
+  latestResponse?: string;
+}): "completed" | "failed" | undefined {
+  if (task.status === "failed" || task.error?.trim()) return "failed";
+  if (task.status !== "completed") return undefined;
+  return task.result?.trim() || task.latestResponse?.trim() ? "completed" : "failed";
 }

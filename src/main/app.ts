@@ -157,6 +157,8 @@ import {
 import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
 import { directorCreationSetupDataSchema } from "../shared/director-creation.js";
 import {
+  directorPackNamesMatch,
+  findReusableDirectorPack,
   packSetupFromResponse,
   projectSetupFromResponse,
 } from "./director-creation-setup.js";
@@ -854,6 +856,10 @@ packWorkspaces = new PackCreatorWorkspaceService({
   model: copilot,
   isCopilotReady: () => copilot.isReady(),
   getIconCollections: () => packIconCollections,
+  isDirectorPackBusy: (workspaceId) => Boolean(directorSend?.snapshot().entries.some((entry) =>
+    entry.ownerKind === "pack" &&
+    entry.ownerId === workspaceId &&
+    entry.status === "running")),
   createEvidenceStore: () => new PackCreatorEvidenceStore(),
   browserOwners: packOwners,
   iconWorkspaceOwnerDirectory: (workspaceId) =>
@@ -950,11 +956,13 @@ packWorkspaces = new PackCreatorWorkspaceService({
   library: packLibrary,
   previewHost: packPreviewHost,
   onSnapshot: (window, snapshot, persisted) => {
+    invalidateDirector();
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.changed, snapshot, persisted === true);
     }
   },
   onPackChatToolStatus: (window, status) => {
+    invalidateDirector();
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.chatToolStatusChanged, status);
     }
@@ -1032,6 +1040,7 @@ packIconCollections = new PackIconCollectionWorkspaceService({
   },
   onSnapshot: (window, snapshot) => {
     packWorkspaces.handleIconCollectionSnapshot(window, snapshot);
+    invalidateDirector();
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packIconCollectionIpcChannels.changed, snapshot);
     }
@@ -1115,6 +1124,8 @@ registerBrowserAgentIpc({
   },
   prepareShare: (window, browserId) =>
     referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId),
+  pendingOriginApprovals: (window, packScopeKey) =>
+    browserOriginApprovals.listPendingRequests(window, packScopeKey),
   resolveOriginApproval: (window, requestId, resolution) => {
     browserOriginApprovals.resolve(window, requestId, resolution);
   }
@@ -1721,8 +1732,11 @@ function createWindow(): void {
       owner.id.startsWith("icon-workspace-")
         ? packIconCollectionStore.inventoryDirectory(owner.id)
         : packStore.inventoryDirectory(owner.id, owner.id.startsWith("intake-") ? "intake" : "workspace"),
-    onViewportChanged: (browserId) =>
-      referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
+    onViewportChanged: (browserId, viewport) =>
+      referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId, viewport),
+    isSessionBackgroundEligible: (browserId) =>
+      referenceBrowser.isPackBackgroundEligibleById(window as ReferenceBrowserWindow, browserId),
+    onActivityChanged: () => invalidateDirector(),
     compareComponentScreenshots: (args) =>
       packWorkspaces.compareComponentScreenshots(window as ReferenceBrowserWindow, args),
     comparePatternScreenshots: (args) =>
@@ -2247,6 +2261,75 @@ const directorCreation = new DirectorCreationService({
       beforeFirstWrite: attempt.beforeFirstWrite,
       isCurrent: attempt.isCurrent,
     }),
+  findReusablePack: async (proposal) => {
+    const [components, icons, accepted] = await Promise.all([
+      packStore.listWorkspaces(),
+      packIconCollectionStore.list(),
+      packWorkspaces.listAcceptedPacks(),
+    ]);
+    if (proposal.packKind === "icons") {
+      const candidates = await Promise.all(icons
+        .filter((item) => item.status === "draft")
+        .map(async (item) => {
+          const stored = await packIconCollectionStore.load(item.workspaceId);
+          return stored ? {
+            ownerId: item.workspaceId,
+            packId: stored.snapshot.candidate?.output.identity.packId ??
+              iconPackIdFromProductName(stored.snapshot.brief.product.name),
+            workspaceId: item.workspaceId,
+            revision: item.revision,
+            warnings: [],
+            name: item.name,
+            references: stored.snapshot.references.map((reference) => reference.url),
+          } : null;
+        }));
+      const match = findReusableDirectorPack(
+        proposal,
+        candidates.filter((item) => item !== null),
+      );
+      if (match) return match;
+      const nameExists = [...icons, ...components, ...accepted].some((item) =>
+        "name" in item && typeof item.name === "string" &&
+        directorPackNamesMatch(item.name, proposal.productName));
+      if (nameExists) {
+        throw new Error(
+          `A Pack named "${proposal.productName}" already exists. Choose a different name or use its existing source.`,
+        );
+      }
+      return null;
+    }
+    const candidates = await Promise.all(components
+      .filter((item) => item.kind === "draft")
+      .map(async (item) => {
+        const stored = await packStore.loadWorkspace(item.workspaceId);
+        return stored ? {
+          ownerId: item.workspaceId,
+          packId: item.candidate?.name
+            ? item.candidate.candidateId
+            : componentPackIdFromProductName(item.name),
+          workspaceId: item.workspaceId,
+          revision: item.revision,
+          warnings: [],
+          name: item.name,
+          references: (await packStore.listReferences(item.workspaceId))
+            .map((reference) => reference.url),
+        } : null;
+      }));
+    const match = findReusableDirectorPack(
+      proposal,
+      candidates.filter((item) => item !== null),
+    );
+    if (match) return match;
+    const nameExists = [...icons, ...components, ...accepted].some((item) =>
+      "name" in item && typeof item.name === "string" &&
+      directorPackNamesMatch(item.name, proposal.productName));
+    if (nameExists) {
+      throw new Error(
+        `A Pack named "${proposal.productName}" already exists. Choose a different name or use its existing source.`,
+      );
+    }
+    return null;
+  },
   createPack: async (proposal, attempt) => {
     if (!mainWindow || mainWindow.isDestroyed()) throw new Error("The Director window is unavailable.");
     const window = mainWindow as ReferenceBrowserWindow;
@@ -2497,6 +2580,16 @@ const directorIpc = registerDirectorIpc({
   agentTasks,
   listPackInventory: () => packWorkspaces.listDirectorInventory(),
   listPackOwners: () => packWorkspaces.listPackTaskOwners(),
+  getPackBrowserActivity: () => {
+    for (const control of browserAgentControls.values()) {
+      const activity = control.currentLiveActivity();
+      if (activity) return activity;
+    }
+    return null;
+  },
+  listDirectorTimeline: async () => directorSend ? (await directorSend.load()).entries : [],
+  listPendingDecisions: async () =>
+    (await directorDecisions.list(mainWindow ?? undefined)).decisions,
   copilotStatus: () => copilot.status(),
   onInvalidate: (revision) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
@@ -2775,6 +2868,11 @@ directorSend = new DirectorSendService({
     const inventory = await packWorkspaces.listDirectorInventory();
     const item = inventory.find((entry) => entry.ownerId === target.packId);
     if (!item) return null;
+    const directorBusy = Boolean(directorSend?.snapshot().entries.some((entry) =>
+      entry.ownerKind === "pack" &&
+      entry.ownerId === item.ownerId &&
+      entry.status === "running"));
+    const busy = item.state === "running" || directorBusy;
     return {
       ownerId: item.ownerId,
       ownerKind: "pack",
@@ -2784,12 +2882,12 @@ directorSend = new DirectorSendService({
       lifecycle: item.lifecycle,
       taskName: directorPackTaskName(item.packKind),
       supportedOperations: ["pack-chat"],
-      ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
+      ready: status.ready && item.lifecycle !== "accepted" && !busy,
       ...(item.lifecycle === "accepted"
         ? { readinessReason: "Accepted Pack versions are read-only. Select a writable draft." }
         : !status.ready
           ? { readinessReason: status.message }
-          : item.state === "running"
+          : busy
             ? { readinessReason: "This Pack is busy with an active operation." }
             : {}),
       bindings: {
@@ -2804,7 +2902,7 @@ directorSend = new DirectorSendService({
       claimsKnown: true,
       dependenciesReady: true,
       capacityLimit: 1,
-      activeCapacityUsed: item.state === "running" ? 1 : 0,
+      activeCapacityUsed: busy ? 1 : 0,
     };
   },
   prepareOwnerRequest: async (owner, req) => {
@@ -2981,6 +3079,18 @@ directorSend = new DirectorSendService({
         .reverse()
         .find((item) => item.requestId === handle.reviewId && item.role === "assistant");
       if (message && message.status !== "complete") {
+        if (!activeDirectorOwnerRequests.get(requestId)?.terminalStream) {
+          const failedRevision = (activeDirectorOwnerRequests.get(requestId)?.lastStreamRevision ?? 0) + 1;
+          await directorSend?.recordOwnerEvent({
+            requestId,
+            ownerId: owner.ownerId,
+            ownerEpoch: owner.ownerEpoch,
+            eventRevision: failedRevision,
+            state: message.status === "stopped" ? "interrupted" : "failed",
+            statusLabel: message.status === "stopped" ? "Stopped" : "Failed",
+            message: message.text,
+          });
+        }
         return {
           accepted: false,
           uncertain: message.status === "stopped",

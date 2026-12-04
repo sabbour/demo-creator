@@ -142,6 +142,7 @@ import {
   type DirectorOwner,
   type DirectorTimelineEntry,
   type DirectorTimelineSnapshot,
+  type DirectorWorkState,
   type DirectorWorkRow,
 } from "../shared/director.js";
 import type {
@@ -157,6 +158,7 @@ import {
   directorProjectCandidateCurrent,
   directorProjectActionBlocker,
   directorTimelineTerminalChanged,
+  directorVisibleTimelineEntries,
   applyDirectorProjectCandidate,
   authorizeDirectorA2UIAction,
   runDirectorCandidateAction,
@@ -200,7 +202,6 @@ import {
   directorNextQuickStartIndex,
   directorQuickStartCategoriesComplete,
   directorQuickStartDraftDecision,
-  directorQuickStartFallbackExamples,
   directorQuickStartUiExamples,
   directorRecentOwners,
   type DirectorQuickStartUiExample,
@@ -220,6 +221,7 @@ import type {
 import {
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
+  directorDecisionOwnerLabel,
   type DirectorDecisionRendererActions,
 } from "./director-decisions.js";
 import {
@@ -383,8 +385,8 @@ function renderChatRecipient(): void {
             packIntakeState?.scope.productName.trim();
           return name ? `${name} Pack chat` : "Pack chat";
         })()
-      : "Packs chat"
-    : isHomeDestination() ? "Setup chat"
+      : "Pack chat"
+    : isHomeDestination() ? "Project chat"
       : `${project?.name || "Project"} chat`;
   recipient.replaceChildren();
   recipient.append(
@@ -739,6 +741,7 @@ root.innerHTML = `
               <header id="canvas-header" class="canvas-header">
                 <h2 id="canvas-title">Project canvas</h2>
                 <div class="canvas-header-actions">
+                  <button id="delete-project-action" class="button button-quiet icon-button" type="button" aria-label="Delete Project" title="Delete Project" hidden></button>
                   <button id="collapse-canvas" class="text-button icon-button panel-collapse-button panel-toggle-button" type="button" aria-label="Collapse canvas panel" title="Collapse canvas panel" aria-controls="canvas-host" aria-expanded="true"></button>
                   <button id="maximize-canvas" class="button icon-button" type="button" aria-label="Maximize canvas panel" title="Maximize canvas panel" aria-controls="canvas-host" aria-pressed="false"></button>
                   <button id="close-canvas" class="text-button icon-button" type="button" aria-label="Close editor" title="Close editor"></button>
@@ -957,7 +960,7 @@ root.innerHTML = `
               <h3>Chat diagnostics</h3>
               <p class="settings-section-description">App-wide. This preference saves automatically.</p>
               <div id="settings-request-diagnostics-control"></div>
-              <p>Show model prompts, instructions, and response schemas in Welcome and Story chat.</p>
+              <p>Show model prompts, instructions, and response schemas in Project and Story chat.</p>
               <p id="settings-request-diagnostics-status" class="settings-status" role="status" aria-live="polite"></p>
             </section>
           </section>
@@ -1214,13 +1217,9 @@ async function leaveDirectorQuickStartPreview(): Promise<void> {
 
 async function cancelDirectorQuickStartGeneration(): Promise<void> {
   await leaveDirectorQuickStartPreview();
-  if (!directorQuickStarts.length) {
-    directorQuickStarts = directorQuickStartUiExamples(
-      directorQuickStartFallbackExamples(),
-    );
-  }
+  directorQuickStarts = [];
   directorQuickStartIndex = 0;
-  directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
+  directorQuickStartCharacterCount = 0;
   directorQuickStartState = "cancelled";
   directorQuickStartError = "Quick-start generation was cancelled.";
   renderContent();
@@ -1255,12 +1254,22 @@ async function generateDirectorQuickStarts(): Promise<void> {
   directorQuickStartModelId = selectedModelId;
   directorQuickStartState = "loading";
   directorQuickStartError = "";
+  directorQuickStarts = [];
   renderContent();
+  let timeout: ReturnType<typeof setTimeout> | null = null;
   try {
-    const response = await window.demoCreator.generateDirectorQuickStarts({
-      requestId,
-      modelId: selectedModelId,
-    });
+    const response = await Promise.race([
+      window.demoCreator.generateDirectorQuickStarts({
+        requestId,
+        modelId: selectedModelId,
+      }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          void window.demoCreator.cancelDirectorQuickStarts({ requestId });
+          reject(new Error("Quick-start generation took too long. Try again."));
+        }, 30_000);
+      }),
+    ]);
     if (generation !== directorQuickStartGeneration ||
         requestId !== directorQuickStartRequestId ||
         response.requestId !== requestId ||
@@ -1286,16 +1295,11 @@ async function generateDirectorQuickStarts(): Promise<void> {
     directorQuickStartState = "ready";
   } catch (error) {
     if (generation !== directorQuickStartGeneration || requestId !== directorQuickStartRequestId) return;
-    if (!directorQuickStartCategoriesComplete(directorQuickStarts)) {
-      directorQuickStarts = directorQuickStartUiExamples(
-        directorQuickStartFallbackExamples(),
-      );
-      directorQuickStartIndex = 0;
-      directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
-    }
+    directorQuickStarts = [];
     directorQuickStartState = "error";
     directorQuickStartError = rendererErrorText(error, "Quick starts could not be generated.");
   } finally {
+    if (timeout) clearTimeout(timeout);
     if (generation === directorQuickStartGeneration && requestId === directorQuickStartRequestId) {
       directorQuickStartRequestId = "";
       renderContent();
@@ -1658,7 +1662,11 @@ function confirmDirectorDecisionAction(
   title.textContent = `${action.label}?`;
   const desc = document.createElement("p");
   desc.id = descId;
-  desc.textContent = `${decision.question} Owner: ${decision.owner.label}.`;
+  desc.textContent = `${decision.question} Owner: ${directorDecisionOwnerLabel(
+    decision,
+    directorProjection?.owners.find((owner) =>
+      owner.kind === decision.owner.kind && owner.id === decision.owner.id)?.label,
+  )}.`;
   heading.append(title, desc);
 
   const actionsEl = document.createElement("div");
@@ -1743,6 +1751,11 @@ function safeDomId(value: string): string {
 
 function directorDecisionActions(): DirectorDecisionRendererActions {
   return {
+    ownerLabel: (decision) => directorDecisionOwnerLabel(
+      decision,
+      directorProjection?.owners.find((owner) =>
+        owner.kind === decision.owner.kind && owner.id === decision.owner.id)?.label,
+    ),
     resolve: (decision, action) => {
       void (async () => {
         try {
@@ -2156,7 +2169,7 @@ async function selectProjectDestination(): Promise<void> {
     try {
       await window.demoCreator.leaveWelcomeChat();
     } catch {
-      setNotice("Home Chat could not be closed. Select Home and retry.", true);
+      setNotice("Project Chat could not be closed. Return to Director and retry.", true);
       return;
     }
     welcomeChatContextId = "";
@@ -2305,6 +2318,7 @@ function sidebarPackRows(): SidebarPackRow[] {
       if (!existing.previewIcons && draft.kind === "icon") {
         existing.previewIcons = draft.item.previewIcons;
       }
+
       continue;
     }
     const row: SidebarPackRow = {
@@ -2343,6 +2357,26 @@ function sidebarPackRows(): SidebarPackRow[] {
       comparePackVersionPrecedence(right.version, left.version));
   }
   return rows;
+}
+
+async function deleteDirectorPack(row: SidebarPackRow): Promise<void> {
+  const owner = directorProjection?.owners.find((item) =>
+    item.kind === "pack" && (item.id === row.packId ||
+      row.drafts.some((draft) => item.id === draft.item.workspaceId)));
+  if (owner && (owner.state === "running" || owner.state === "needs-you")) {
+    setNotice("Resolve or stop this Pack's active work before deleting it.", true);
+    return;
+  }
+  if (!packScreen) await openPackWorkspace();
+  await disposePackCreator?.openList();
+  const draft = row.drafts[0];
+  const accepted = row.accepted.reduce((count, record) =>
+    Math.max(count, record.usedByProjectCount ?? 0), 0);
+  disposePackCreator?.requestDelete(
+    draft?.item.workspaceId ?? row.packId ?? row.key,
+    row.name,
+    accepted,
+  );
 }
 
 async function openLibraryChat(): Promise<void> {
@@ -2394,16 +2428,24 @@ async function openSidebarPack(
   preserveActive = true,
   workspaceId: string | null | undefined = undefined,
   packVersion: string | null = null,
+  preserveLiveBrowserId?: string,
 ): Promise<boolean> {
   if (preserveActive && row.key === activeSidebarPackKey()) return true;
   const previousDestination = isHomeDestination() ? directorDestination : null;
   packLibraryChatLoadGeneration += 1;
   const opened = await runPackOperation(async () => {
     if (!packScreen) {
-      await openPackWorkspaceAction();
+      await openPackWorkspaceAction(preserveLiveBrowserId);
       if (!packScreen) return false;
     }
-    if (!await leavePackForListAction()) return false;
+    const preservingLiveBrowser = Boolean(
+      preserveLiveBrowserId &&
+      m1dReferenceBrowserState?.kind === "ready" &&
+      m1dReferenceBrowserState.browserId === preserveLiveBrowserId &&
+      m1dBrowserAgentState.sharing &&
+      m1dBrowserAgentState.browserId === preserveLiveBrowserId
+    );
+    if (!preservingLiveBrowser && !await leavePackForListAction()) return false;
     try {
       const firstDraft = workspaceId === undefined
         ? row.drafts[0]
@@ -2590,7 +2632,7 @@ const diagnosticsDescription = diagnosticsMarkup?.querySelector(".settings-secti
 const diagnosticsSection = settingsSection("Chat diagnostics", diagnosticsDescription);
 const diagnosticsRow = settingsRow(
   "Request diagnostics",
-  "Show model prompts, instructions, and response schemas in Welcome and Story chat."
+  "Show model prompts, instructions, and response schemas in Project and Story chat."
 );
 diagnosticsRow.controls.append(mustGet<HTMLElement>("#settings-request-diagnostics-control"));
 diagnosticsRow.copy.append(mustGet<HTMLElement>("#settings-request-diagnostics-status"));
@@ -3246,6 +3288,7 @@ function suppressCanvasAutoFollow(): void {
 }
 
 function showAgentBrowserCanvasWhenActive(): void {
+  if (m1dBrowserAgentState.backgroundEligible) return;
   const browserId = m1dReferenceBrowserState?.browserId;
   const actionSequence = m1dBrowserAgentState.action
     ? String(m1dBrowserAgentState.action.sequence)
@@ -3353,6 +3396,8 @@ type InlineBrowserOriginApproval = {
 };
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
 const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
+let lastSyncedPackOriginApprovalScope: string | null = null;
+let pendingOriginApprovalSyncToken = 0;
 
 function currentPackOriginApprovalScope(): string | null {
   if (packChatWorkspaceSnapshot) return `pack:${packChatWorkspaceSnapshot.workspaceId}`;
@@ -3361,9 +3406,15 @@ function currentPackOriginApprovalScope(): string | null {
 }
 
 function clearInlineBrowserOriginApprovals(): void {
-  for (const requestId of inlineBrowserOriginApprovals.keys()) {
+  const currentScope = currentPackOriginApprovalScope();
+  lastSyncedPackOriginApprovalScope = null;
+  for (const [requestId, approval] of inlineBrowserOriginApprovals.entries()) {
     inlineBrowserOriginApprovals.delete(requestId);
     pendingBrowserOriginApprovals.delete(requestId);
+    if (approval.request.packScopeKey?.startsWith("pack:") ||
+        approval.request.packScopeKey !== currentScope) {
+      continue;
+    }
     void window.demoCreator.browserAgent.resolveOriginApproval(requestId, {
       approved: false,
       reason: "ui-unavailable",
@@ -3380,16 +3431,43 @@ function queueInlineBrowserOriginApproval(
   return "added";
 }
 
+function syncPendingInlineBrowserOriginApprovals(scope: string | null): void {
+  if (scope === lastSyncedPackOriginApprovalScope) return;
+  lastSyncedPackOriginApprovalScope = scope;
+  const syncToken = ++pendingOriginApprovalSyncToken;
+  if (!scope || typeof window.demoCreator.browserAgent.pendingOriginApprovals !== "function") {
+    return;
+  }
+  void window.demoCreator.browserAgent.pendingOriginApprovals(scope)
+    .then((requests) => {
+      if (syncToken !== pendingOriginApprovalSyncToken ||
+          currentPackOriginApprovalScope() !== scope) {
+        return;
+      }
+      let added = false;
+      for (const request of requests) {
+        if (queueInlineBrowserOriginApproval(request) === "added") {
+          pendingBrowserOriginApprovals.set(request.requestId, () => {
+            inlineBrowserOriginApprovals.delete(request.requestId);
+            renderChatPanel();
+          });
+          added = true;
+        }
+      }
+      if (added) renderChatPanel();
+    })
+    .catch(() => undefined);
+}
+
 window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const packOwned = "ownerKind" in request && request.ownerKind === "pack";
   if (packOwned) {
     const result = queueInlineBrowserOriginApproval(request);
     if (result === "duplicate") return;
     if (result === "stale") {
-      void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, {
-        approved: false,
-        reason: "ui-unavailable",
-      }).catch(() => undefined);
+      if (request.packScopeKey && lastSyncedPackOriginApprovalScope === request.packScopeKey) {
+        lastSyncedPackOriginApprovalScope = null;
+      }
       return;
     }
     pendingBrowserOriginApprovals.set(request.requestId, () => {
@@ -3525,9 +3603,11 @@ window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
 });
 
 function renderInlineBrowserOriginApprovals(): HTMLElement[] {
+  const activeScope = currentPackOriginApprovalScope();
+  syncPendingInlineBrowserOriginApprovals(activeScope);
   const cards: HTMLElement[] = [];
   for (const approval of inlineBrowserOriginApprovals.values()) {
-    if (approval.request.packScopeKey !== currentPackOriginApprovalScope()) continue;
+    if (approval.request.packScopeKey !== activeScope) continue;
     const card = document.createElement("section");
     card.className = "pack-chat-origin-approval chat-card";
     card.dataset.originApproval = approval.request.requestId;
@@ -3679,11 +3759,18 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
       clearM1dPageData();
     }
     m1dReferenceBrowserState = state;
-    m1dBrowserPaneOpen = true;
-    beginCanvasAutoFollowTurn();
-    if (!activeCanvasTurnId() || !canvasAutoFollowSuppressed ||
-        m1dBrowserAgentState.action?.requiresVisibleBrowser) {
-      m1dBrowserTabActive = true;
+    const backgroundEligible = Boolean(
+      m1dBrowserAgentState.backgroundEligible &&
+      !m1dBrowserAgentState.action?.requiresVisibleBrowser &&
+      state.controlState === "app"
+    );
+    if (!backgroundEligible) {
+      m1dBrowserPaneOpen = true;
+      beginCanvasAutoFollowTurn();
+      if (!activeCanvasTurnId() || !canvasAutoFollowSuppressed ||
+          m1dBrowserAgentState.action?.requiresVisibleBrowser) {
+        m1dBrowserTabActive = true;
+      }
     }
     m1dAddressValue = state.address ?? "";
     if (typeof m1dBrowserAgentState !== "undefined" &&
@@ -5387,6 +5474,17 @@ function renderCanvasHost(): void {
   const browserOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
   const canvasHeader = mustGet<HTMLElement>("#canvas-header");
   canvasHeader.classList.toggle("pack-mode", packScreen);
+  const deleteProjectAction = mustGet<HTMLButtonElement>("#delete-project-action");
+  const projectRunning = Boolean(project && directorProjection?.owners.some((owner) =>
+    owner.kind === "project" && owner.id === project?.id &&
+    (owner.state === "running" || owner.state === "needs-you")));
+  deleteProjectAction.hidden = packScreen || isHomeDestination() || !project;
+  updateFluentButton(deleteProjectAction, {
+    icon: "delete",
+    disabled: projectRunning || isWorkspaceBusy(),
+    ariaLabel: projectRunning ? "Delete Project unavailable while work is active" : "Delete Project",
+    tooltip: projectRunning ? "Resolve or stop active work before deleting this Project." : "Delete Project",
+  });
   canvasTitle.hidden = packScreen || (!welcomeSetupOpen && isHomeDestination());
   renderWorkspaceBreadcrumb();
   const ownsActiveCanvas = Boolean(
@@ -5395,7 +5493,8 @@ function renderCanvasHost(): void {
     active.editionId === selectedEdition.id
   );
   const showEditionTabs = Boolean(selectedEdition && ownsActiveCanvas && !packScreen);
-  if (packScreen) {
+  const newPackSetup = Boolean(packScreen && packIntakeState && !packChatWorkspaceSnapshot);
+  if (packScreen && !newPackSetup) {
     canvasTabs.setAttribute("aria-label", "Pack workspace views");
     const editorActive = !(browserOpen && m1dBrowserTabActive);
     const packEditorLabel = packChatWorkspaceSnapshot || packIntakeState || packSnapshot
@@ -5512,7 +5611,7 @@ function renderCanvasHost(): void {
   canvasTabs.classList.toggle("has-browser-tab", browserOpen);
   canvasWorkArea.hidden = browserVisible;
   browserHost.hidden = !browserVisible;
-  const title = packScreen ? "Pack workspace" : homeView ? (project ? "Home" : "Welcome") : selectedEdition
+  const title = packScreen ? "Pack workspace" : homeView ? (project ? "Home" : "Project") : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
@@ -5598,7 +5697,7 @@ function renderWorkspaceBreadcrumb(): void {
   }
   if (isHomeDestination() || !project) {
     renderBreadcrumb(breadcrumb, [
-      { label: "Workspace", destination: () => selectDirectorDestination("chief-director") },
+      { label: welcomeSetupOpen ? "Projects" : "Workspace", destination: () => selectDirectorDestination("chief-director") },
       { label: welcomeSetupOpen
         ? "New project"
         : directorNavigation.find((item) => item.id === directorDestination)?.label ??
@@ -6635,18 +6734,18 @@ function renderChatPanel(): void {
   }
   restoreChatComposerControls();
   mustGet<HTMLElement>(".chat-header h2").textContent = isWelcome
-    ? "Welcome chat"
+    ? "Project chat"
     : isPackChat
       ? (() => {
           const name = packChatWorkspaceSnapshot?.brief.product.name?.trim() ||
             packIntakeState?.scope.productName.trim();
-          return name ? `${name} Pack chat` : "Packs chat";
+          return name ? `${name} Pack chat` : "Pack chat";
         })()
       : selectedProjectConversation?.kind === "agent-task"
         ? selectedProjectConversation.label
         : `${project?.name || "Project"} chat`;
   updateM1dReferenceBrowserPanel();
-  mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
+  mustGet<HTMLElement>("#chat-agent-label").textContent = isWelcome ? "Project agent" : chatAgentLabel(isPackChat,
     Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)),
     selectedProjectConversation?.kind === "agent-task"
       ? directorWorkerChildContext(directorWorkers, selectedProjectConversation)?.proposal.agent
@@ -6827,9 +6926,9 @@ function renderChatPanel(): void {
       disabled: welcomeRequestActive ? false : !canSend,
       ariaLabel: welcomeRequestActive ? "Stop response" : "Send message",
       tooltip: welcomeRequestActive ? "Stop response"
-        : !welcomeChatContextId || welcomeChatLoading ? "Loading Welcome Chat"
-        : welcomeChatLoadError ? "Retry loading Home Chat"
-        : welcomeMetadataNeedsRetry ? "Retry saving Welcome Chat before sending"
+        : !welcomeChatContextId || welcomeChatLoading ? "Loading Project Chat"
+        : welcomeChatLoadError ? "Retry loading Project Chat"
+        : welcomeMetadataNeedsRetry ? "Retry saving Project Chat before sending"
         : welcomeChatState.creationAttempt ? "Retry or resolve the saved project creation first"
         : welcomeProposal ? "Review or discard the project proposal first"
         : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
@@ -6838,7 +6937,7 @@ function renderChatPanel(): void {
         : welcomeStopping ? "Wait for the stopped request to finish"
         : "Send message"
     });
-    retryChatStateButton.textContent = "Retry saving Welcome Chat";
+    retryChatStateButton.textContent = "Retry saving Project Chat";
     retryChatStateButton.classList.toggle("hidden", !welcomeMetadataNeedsRetry);
     renderVoiceControllerUi();
     return;
@@ -7257,7 +7356,7 @@ async function clearCurrentChat(): Promise<void> {
     return;
   }
   if (welcomeChatState.creationAttempt) {
-    setNotice("Retry or resolve the saved project creation before clearing Welcome Chat.", true);
+    setNotice("Retry or resolve the saved project creation before clearing Project Chat.", true);
     return;
   }
   if (welcomeChatLoading || welcomeSetupContinuationInFlight || !welcomeChatContextId) return;
@@ -9746,11 +9845,16 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   ));
   chatHistory.setAttribute("aria-live", streaming ? "off" : "polite");
   const nodes: HTMLElement[] = [];
-  const taskList = renderPackTaskList(packConversation.state, (record) => {
-    void packConversation.inspect(record);
-  });
-  if (taskList) nodes.push(taskList);
-  const taskTranscript = renderPackTaskTranscript(packConversation.state);
+  const taskConversation = typeof packConversation === "undefined" ? null : packConversation;
+  if (taskConversation && typeof renderPackTaskList === "function") {
+    const taskList = renderPackTaskList(taskConversation.state, (record) => {
+      void taskConversation.inspect(record);
+    });
+    if (taskList) nodes.push(taskList);
+  }
+  const taskTranscript = taskConversation && typeof renderPackTaskTranscript === "function"
+    ? renderPackTaskTranscript(taskConversation.state)
+    : null;
   if (taskTranscript) nodes.push(taskTranscript);
   const originApprovals = renderInlineBrowserOriginApprovals();
   const snapshot = packChatWorkspaceSnapshot;
@@ -10263,14 +10367,15 @@ function renderPackChatControls(): void {
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   const isSlashCommand = Boolean(parsePackSlashCommand(chatMessageInput.value));
+  const taskConversation = typeof packConversation === "undefined" ? null : packConversation;
   const replyingToPackTask = Boolean(
-    packConversation.state.selected && packConversation.state.replyToTask,
+    taskConversation?.state.selected && taskConversation.state.replyToTask,
   );
   const canReview = replyingToPackTask
     ? Boolean(
       chatMessageInput.value.trim() &&
-      !packConversation.state.loading &&
-      !packConversation.state.error &&
+      !taskConversation?.state.loading &&
+      !taskConversation?.state.error &&
       !packChatBusy &&
       !requestActive &&
       !localVoiceController?.sendBlocked
@@ -10759,7 +10864,7 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
   const nodes: HTMLElement[] = [];
   let proposalAttached = false;
   if (welcomeChatLoadError) {
-    const empty = emptyState("warning", "Home Chat could not be loaded", "Retry to load your setup conversation.");
+    const empty = emptyState("warning", "Project Chat could not be loaded", "Retry to load your setup conversation.");
     empty.classList.add("chat-empty");
     empty.setAttribute("role", "alert");
     empty.append(button("Retry", () => run(retryWelcomeChatLoad), { className: "button button-primary" }));
@@ -10773,7 +10878,7 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
     return;
   }
   if (welcomeChatLoading) {
-    const loading = emptyState("copilot", "Loading Home Chat", "Loading the saved setup conversation.");
+    const loading = emptyState("copilot", "Loading Project Chat", "Loading the saved setup conversation.");
     loading.classList.add("chat-empty");
     loading.setAttribute("role", "status");
     nodes.push(loading);
@@ -10783,8 +10888,8 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
   if (!welcomeChatState.messages.length && !welcomeRequestActive && !welcomeStopping) {
     const empty = emptyState(
       "copilot",
-      "Set up a project with Chat",
-      "Copilot receives only your message. This setup request has no tools or project history."
+      "Describe the Project",
+      "Describe the Project you want. Project Chat will ask for missing details."
     );
     empty.classList.add("chat-empty");
     nodes.push(empty);
@@ -11513,6 +11618,7 @@ function renderA2UISurface(
   options: {
     ariaLabel: string;
     isActionCurrent(action: RenderableA2UIAction, componentId: string): boolean;
+    isActionBusy?(action: RenderableA2UIAction, componentId: string): boolean;
     onAction(action: RenderableA2UIAction, componentId: string): void;
     isFieldCurrent?(): boolean;
     fieldValue?(component: Extract<RenderableA2UIComponent, { component: "TextField" }>): string;
@@ -11525,6 +11631,8 @@ function renderA2UISurface(
   }
 ): HTMLElement {
   const components = new Map(componentList.map((component) => [component.id, component]));
+  const buttonLabelIds = new Set(componentList.flatMap((component) =>
+    component.component === "Button" ? [component.child] : []));
   const host = document.createElement("section");
   host.className = "a2ui-surface";
   host.setAttribute("role", "group");
@@ -11536,11 +11644,13 @@ function renderA2UISurface(
       throw new Error("The interactive response contains an unknown component.");
     }
     if (component.component === "Text") {
-      return fluentText(
-        "p",
+      const text = renderChatMarkdown(
         component.text,
-        `a2ui-text a2ui-text-${component.variant ?? "body"}`
+        (url) => run(() => window.demoCreator.openExternalLink(url)),
       );
+      text.classList.add("a2ui-text", `a2ui-text-${component.variant ?? "body"}`);
+      text.dataset.a2uiComponentId = component.id;
+      return text;
     }
     if (component.component === "TextField") {
       const nameField = component.label === "Project name";
@@ -11561,6 +11671,7 @@ function renderA2UISurface(
       const field = document.createElement("label");
       field.className = "field";
       field.append(textElement("span", component.label), control);
+      field.dataset.a2uiComponentId = component.id;
       const errorText = options.fieldError?.(component);
       if (errorText) {
         const error = textElement("span", errorText, "a2ui-field-error chat-card-context");
@@ -11586,6 +11697,10 @@ function renderA2UISurface(
       const action = component.action.functionCall["@call"] as RenderableA2UIAction;
       const button = fluentButton(label.text, { appearance, type: "button" });
       button.disabled = !options.isActionCurrent(action, component.id);
+      const busy = Boolean(options.isActionBusy?.(action, component.id));
+      button.classList.toggle("a2ui-button-busy", busy);
+      if (busy) button.setAttribute("aria-busy", "true");
+      else button.removeAttribute("aria-busy");
       button.addEventListener("click", () => options.onAction(action, component.id));
       return button;
     }
@@ -11599,6 +11714,7 @@ function renderA2UISurface(
     container.dataset.align = component.align;
     }
     for (const childId of component.children) {
+      if (buttonLabelIds.has(childId)) continue;
       container.append(renderComponent(childId));
     }
     return container;
@@ -12600,9 +12716,9 @@ function renderChatPreview(): void {
     const prompt = mustGet<HTMLTextAreaElement>("#chat-prompt-preview");
     const label = prompt.closest("label")?.querySelector("span");
     const summary = mustGet<HTMLElement>("#chat-preview").querySelector("summary");
-    if (summary) summary.textContent = "Welcome request details";
+    if (summary) summary.textContent = "Project request details";
     mustGet<HTMLElement>("#chat-preview-context").textContent =
-      `Mode: Welcome setup · Message and earlier setup turns · Tools: Off · Model: ${welcomeRequestDetails.modelId} · ` +
+      `Mode: Project setup · Message and earlier setup turns · Tools: Off · Model: ${welcomeRequestDetails.modelId} · ` +
       `Reasoning: ${welcomeRequestDetails.reasoningEffort ?? "Default"}`;
     if (label) label.textContent = "Exact model input";
     prompt.value = welcomeRequestDetails.prompt;
@@ -12915,7 +13031,7 @@ async function loadWelcomeChatState(): Promise<void> {
     if (restored.notice) setNotice(restored.notice);
   } catch {
     if (generation === welcomeChatLoadGeneration && isHomeDestination()) {
-      welcomeChatLoadError = "Home Chat could not be loaded. Retry to load it again.";
+      welcomeChatLoadError = "Project Chat could not be loaded. Retry to load it again.";
     }
   } finally {
     if (generation === welcomeChatLoadGeneration) {
@@ -12933,7 +13049,7 @@ async function retryWelcomeChatLoad(): Promise<void> {
     try {
       await window.demoCreator.enterWelcomeChatHome();
     } catch {
-      welcomeChatLoadError = "Home Chat could not be loaded. Retry to resolve the destination.";
+      welcomeChatLoadError = "Project Chat could not be loaded. Retry to resolve the destination.";
       welcomeChatLoading = false;
       render();
       return;
@@ -12974,8 +13090,8 @@ async function persistWelcomeChatState(): Promise<boolean> {
       welcomeMetadataNeedsRetry = true;
       retryChatStateButton.classList.remove("hidden");
       setChatStateMessage(error instanceof Error
-        ? `Welcome Chat not saved. Retry saving. ${rendererErrorText(error)}`
-        : "Welcome Chat not saved. Retry saving.", true);
+        ? `Project Chat not saved. Retry saving. ${rendererErrorText(error)}`
+        : "Project Chat not saved. Retry saving.", true);
       updateFluentButton(mustGet<HTMLButtonElement>("#chat-send"), { disabled: true });
     }
     return false;
@@ -12992,7 +13108,7 @@ async function flushWelcomeChatBeforeProjectSwitch(): Promise<void> {
   }
   await welcomeSaveQueue;
   if (!(await persistWelcomeChatState())) {
-    throw new Error("Welcome Chat is not saved. Retry saving it before you switch projects.");
+    throw new Error("Project Chat is not saved. Retry saving it before you switch projects.");
   }
 }
 
@@ -13092,7 +13208,7 @@ async function sendWelcomeChatMessage(): Promise<void> {
     welcomeRequestActive = false;
     activeWelcomeRequest = null;
     renderChatPanel();
-    throw new Error("The message was not sent because Welcome Chat could not be saved. Retry saving it first.");
+    throw new Error("The message was not sent because Project Chat could not be saved. Retry saving it first.");
   }
 
   try {
@@ -13195,7 +13311,7 @@ async function discardWelcomeProposal(): Promise<void> {
     delete welcomeChatState.proposalMessageId;
     welcomeProjectFieldErrors = { name: "", description: "" };
     await persistWelcomeChatState();
-    setNotice("Project proposal discarded. Your Welcome chat remains saved.");
+    setNotice("Project proposal discarded. Your Project chat remains saved.");
     renderChatPanel();
   }
 }
@@ -14883,7 +14999,18 @@ function setDefaultEdition(editionId: string): void {
   setNotice("Default edition changed. Changes save automatically.");
 }
 
-async function requestProjectDelete(projectFilePath: string): Promise<void> {
+async function requestProjectDelete(projectFilePath: string, projectName = ""): Promise<void> {
+  const activeOwnerRunning = Boolean(project && isActiveProjectPath(projectFilePath) &&
+    directorProjection?.owners.some((owner) =>
+      owner.kind === "project" && owner.id === project?.id &&
+      (owner.state === "running" || owner.state === "needs-you")));
+  const namedOwnerRunning = Boolean(projectName && directorProjection?.owners.some((owner) =>
+    owner.kind === "project" && owner.label === projectName &&
+    (owner.state === "running" || owner.state === "needs-you")));
+  if (activeOwnerRunning || namedOwnerRunning) {
+    setNotice("Resolve or stop this Project's active work before deleting it.", true);
+    return;
+  }
   const isViewedSettingsProject = settingsProjectFilePath !== null &&
     projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(projectFilePath);
   if (isWorkspaceBusy() ||
@@ -15029,6 +15156,7 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
     clearDeletedProjectFromWorkspace();
   }
   const catalog = await refreshRecentProjects();
+  await refreshDirectorProjection();
   if (settingsProjectFilePath &&
       projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(projectFilePath)) {
     settingsProjectFilePath = null;
@@ -15038,6 +15166,7 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
     renderSettingsProjectList();
   }
   projectDeleteDialog.close();
+  if (wasActive) await selectDirectorDestination("chief-director");
   const warnings = [...result.warnings, ...(catalog.error ? [catalog.error] : [])];
   setNotice(warnings.length ? warnings.join(" ") : "Project moved to the Recycle Bin.");
 }
@@ -15445,6 +15574,10 @@ function recentProjectTreeRow(entry: RecentProject): HTMLElement {
     label: "Remove from list",
     iconName: "delete",
     onClick: () => removeRecentProject(entry.projectFilePath),
+  }, {
+    label: "Delete Project",
+    iconName: "delete",
+    onClick: () => requestProjectDelete(entry.projectFilePath, entry.name),
   }]);
   menu.classList.add("project-row-menu");
   bindFluentDocumentMenu(row, menu);
@@ -15574,6 +15707,19 @@ function renderSidebar(): void {
     const preview = renderPackListPreview(row.previewIcons);
     if (preview) rowControl.classList.add("pack-nav-heading-has-preview");
     rowControl.append(...(preview ? [preview] : []), open);
+    const packOwner = directorProjection?.owners.find((owner) =>
+      owner.kind === "pack" && (owner.id === row.packId ||
+        row.drafts.some((draft) => owner.id === draft.item.workspaceId)));
+    const packRunning = packOwner?.state === "running" || packOwner?.state === "needs-you";
+    const menu = fluentDocumentMenu(`Actions for ${row.name}`, [{
+      label: packRunning ? "Delete unavailable while work is active" : "Delete Pack",
+      iconName: "delete",
+      ...(packRunning ? { disabled: true } : {}),
+      onClick: () => { void deleteDirectorPack(row); },
+    }]);
+    menu.classList.add("project-row-menu");
+    bindFluentDocumentMenu(rowControl, menu);
+    rowControl.append(menu);
     const navigationError = packSidebarNavigationErrors.get(row.key);
     if (navigationError) {
       const error = document.createElement("div");
@@ -15948,11 +16094,18 @@ async function openPackWorkspace(): Promise<void> {
   await openPackWorkspaceAction();
 }
 
-async function openPackWorkspaceAction(): Promise<void> {
+async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<void> {
   if (isWorkspaceBusy() || packScreen) return;
   if (!(await flushBeforeProjectSwitch())) return;
   await m1dBrowserOpening;
-  if (m1dReferenceBrowserState) {
+  const preservingLiveBrowser = Boolean(
+    preserveLiveBrowserId &&
+    m1dReferenceBrowserState?.kind === "ready" &&
+    m1dReferenceBrowserState.browserId === preserveLiveBrowserId &&
+    m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.browserId === preserveLiveBrowserId
+  );
+  if (!preservingLiveBrowser && m1dReferenceBrowserState) {
     await closeM1dReferenceBrowser();
     if (m1dReferenceBrowserState) throw new Error("Close the browser before opening the Pack workspace.");
   }
@@ -16024,7 +16177,15 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
     await packIntakeStartPromise.catch(() => undefined);
   }
   if (packScreen && packExitGuard) {
+    const previousView = packView;
+    const previousBrowserTab = m1dBrowserTabActive;
+    packView = "editor";
+    m1dBrowserTabActive = false;
+    render();
     if (!await packExitGuard(appExit)) {
+      packView = previousView;
+      m1dBrowserTabActive = previousBrowserTab;
+      render();
       return false;
     }
     browserCloseHandled = appExit;
@@ -16658,6 +16819,12 @@ function renderContent(): void {
           if (source === "icons" || source === "all") void refreshPackIconInventory();
           if (source === "accepted" || source === "all") void refreshAcceptedPackInventory();
         },
+        onPackDeleted: async () => {
+          await refreshPackWorkspaceInventory();
+          await refreshPackIconInventory();
+          await refreshDirectorProjection();
+          await selectDirectorDestination("chief-director");
+        },
         onOpenPackReferences: () => {
           openPackReferences();
         },
@@ -16689,6 +16856,9 @@ function renderContent(): void {
           renderChatPanel();
         },
         onStartPackIntake: async (kind = "components") => {
+          if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
+          m1dBrowserPaneOpen = false;
+          m1dBrowserTabActive = false;
           if (packIntakeState && !packChatWorkspaceSnapshot) {
             if (packIntakeState.kind === kind) return packIntakeState;
             await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
@@ -16828,18 +16998,16 @@ function renderContent(): void {
   }
   if (isHomeDestination()) {
     if (welcomeSetupOpen) {
-      const welcome = document.createElement("div");
-      welcome.className = "welcome welcome-setup";
-      welcome.append(
-        fluentIcon("sparkle", "welcome-icon"),
-        textElement("h1", "Create a project"),
-        textElement("p", "Describe the demo in Setup Chat. The Canvas will show the project draft.", "welcome-copy"),
+      const setup = document.createElement("section");
+      setup.className = "creation-empty-pane";
+      const header = document.createElement("header");
+      header.className = "pack-creator-header";
+      header.append(
+        textElement("h1", "New project"),
+        textElement("p", "Describe the Project in Chat. Its details appear here as a live preview.", "pack-intro"),
       );
-      const actions = document.createElement("div");
-      actions.className = "welcome-actions";
-      actions.append(button("Back to Chief Director", selectHomeDestination, { className: "button button-quiet" }));
-      welcome.append(actions);
-      content.append(welcome);
+      setup.append(header);
+      content.append(setup);
       return;
     }
     renderHomeInbox(content);
@@ -16903,27 +17071,151 @@ function renderContent(): void {
     return section;
   }
 
+  async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
+    const activity = row.browserActivity;
+    if (!activity ||
+        !m1dBrowserAgentState.sharing ||
+        m1dBrowserAgentState.browserId !== activity.browserId ||
+        !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
+      setNotice("This browser session is no longer active.", true);
+      return;
+    }
+    const owner = directorOwnerForRow(directorProjection, row);
+    if (!owner || owner.kind !== "pack" || owner.id !== activity.ownerId) {
+      setNotice("This browser session is no longer active.", true);
+      return;
+    }
+    const samePackOpen = packScreen && (
+      packChatWorkspaceSnapshot?.workspaceId === owner.id ||
+      packIntakeState?.intakeId === owner.id ||
+      activeSidebarPackKey() === `pack:${owner.id}`
+    );
+    if (!samePackOpen) {
+      if (owner.lifecycle !== "accepted") {
+        const load = owner.id.startsWith("icon-workspace-")
+          ? window.demoCreator.loadPackIconCollection(owner.id)
+          : window.demoCreator.loadPackWorkspace(owner.id);
+        await load.catch(() => null);
+        await refreshLibraryConversationItems();
+      }
+      const rows = sidebarPackRows();
+      const targetRow = owner.lifecycle === "accepted"
+        ? rows.find((item) => item.packId === owner.id)
+        : rows.find((item) => item.drafts.some((draft) =>
+          draft.item.workspaceId === owner.id));
+      if (!targetRow) {
+        setNotice(`Pack ${owner.label} is not available.`, true);
+        return;
+      }
+      const opened = await openSidebarPack(
+        targetRow,
+        false,
+        owner.lifecycle === "accepted" ? null : owner.id,
+        owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
+        activity.browserId,
+      );
+      if (!opened) return;
+    }
+    if (!m1dBrowserAgentState.sharing ||
+        m1dBrowserAgentState.browserId !== activity.browserId ||
+        !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
+      setNotice("This browser session is no longer active.", true);
+      return;
+    }
+    if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+    const selectedTab = m1dBrowserAgentState.tabs.find((tab) => tab.tabId === activity.tabId);
+    if (selectedTab && !selectedTab.active) {
+      try {
+        const next = await window.demoCreator.browserAgent.selectTab(activity.tabId);
+        m1dBrowserAgentState = next;
+      } catch (error) {
+        setNotice(rendererErrorText(error, "This browser tab is no longer active."), true);
+        return;
+      }
+    }
+    suppressCanvasAutoFollow();
+    m1dBrowserPaneOpen = true;
+    m1dBrowserTabActive = true;
+    render();
+    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+  }
+
+  async function stopDirectorWorkRow(row: DirectorWorkRow): Promise<void> {
+    const activity = row.browserActivity;
+    if (activity && m1dBrowserAgentState.sharing &&
+        m1dBrowserAgentState.browserId === activity.browserId) {
+      try {
+        const next = await window.demoCreator.browserAgent.share(activity.browserId, false);
+        receiveBrowserAgentState(next);
+      } catch (error) {
+        setNotice(rendererErrorText(error, "Could not stop the browser session."), true);
+      }
+    }
+    if (row.id.startsWith("timeline:")) {
+      const requestId = row.id.slice("timeline:".length);
+      await window.demoCreator.stopDirectorRequest({ requestId }).catch(() => undefined);
+    }
+    void refreshDirectorBoard();
+  }
+
   function directorRows(rows: DirectorWorkRow[]): HTMLElement {
     const list = document.createElement("div");
     list.className = "director-row-list";
     if (!rows.length) {
       list.classList.add("director-empty-list");
-      list.append(textElement("p", "No work in this group.", "director-plain-empty"));
+      list.append(textElement("p", "You’re caught up. New decisions appear here.", "director-plain-empty"));
       return list;
     }
     for (const row of rows) {
       const owner = directorOwnerForRow(directorProjection, row);
-      const item = button("", () => { void openDirectorWork(row); }, {
-        className: "director-work-row",
-        ariaLabel: `${owner?.label ?? "Workspace"}: ${directorStateLabel(row.state)}`,
+      const activity = row.browserActivity;
+      if (!activity) {
+        const item = button("", () => { void openDirectorWork(row); }, {
+          className: "director-work-row",
+          ariaLabel: `${owner?.label ?? "Workspace"}: ${directorStateLabel(row.state)}`,
+        });
+        updateFluentButton(item, { children: [
+          fluentIconContainerElement(owner?.kind === "pack" ? "folder" : "document", "nav-icon"),
+          fluentTextElement("strong", owner?.label ?? "Workspace", "director-row-owner"),
+          fluentTextElement("span", directorStateLabel(row.state), "director-row-status"),
+          fluentIconContainerElement("arrow-right", "director-row-icon"),
+        ] });
+        list.append(item);
+        continue;
+      }
+      const container = document.createElement("div");
+      container.className = "director-work-row director-work-row-live";
+      const pageSummary = activity.pageLabel
+        ? `${activity.site} — ${activity.pageLabel}`
+        : activity.site;
+      const openItem = button("", () => { void openDirectorWork(row); }, {
+        className: "director-work-row-main",
+        ariaLabel: `${owner?.label ?? "Workspace"}: ${directorStateLabel(row.state)} · ${pageSummary}`,
       });
-      updateFluentButton(item, { children: [
-        fluentIconContainerElement(owner?.kind === "pack" ? "folder" : "document", "nav-icon"),
+      updateFluentButton(openItem, { children: [
+        fluentIconContainerElement("folder", "nav-icon"),
         fluentTextElement("strong", owner?.label ?? "Workspace", "director-row-owner"),
-        fluentTextElement("span", directorStateLabel(row.state), "director-row-status"),
-        fluentIconContainerElement("arrow-right", "director-row-icon"),
+        fluentTextElement("span", `${directorStateLabel(row.state)} · ${pageSummary}`, "director-row-status"),
       ] });
-      list.append(item);
+      if (activity.thumbnailDataUrl) {
+        const thumb = document.createElement("img");
+        thumb.className = "director-row-thumbnail";
+        thumb.src = activity.thumbnailDataUrl;
+        thumb.alt = "";
+        container.append(thumb);
+      }
+      const actions = document.createElement("div");
+      actions.className = "director-row-actions";
+      actions.append(
+        button("Open browser", () => { void openDirectorWorkBrowser(row); }, {
+          className: "button director-row-action",
+        }),
+        button("Stop", () => { void stopDirectorWorkRow(row); }, {
+          className: "button director-row-action",
+        }),
+      );
+      container.append(openItem, actions);
+      list.append(container);
     }
     return list;
   }
@@ -16959,17 +17251,25 @@ function renderContent(): void {
     const thread = document.createElement("div");
     thread.className = "director-thread";
     const entries = directorTimeline?.entries ?? [];
-    if (!entries.length) {
+    const visibleEntries = directorVisibleTimelineEntries(
+      entries,
+      directorCreation.state,
+    );
+    const resolvedCreation = directorCreation.state?.status === "created"
+      ? directorCreation.state
+      : null;
+    if (resolvedCreation) {
       thread.append(
-        directorMessage(
-          "Chief Director",
-          "",
-          directorSummaryText(),
-          false,
-        ),
+        directorMessage("You", "", resolvedCreation.draft, true),
+        renderDirectorCreationState(resolvedCreation),
       );
+    }
+    if (!visibleEntries.length) {
+      if (!directorCreation.state && !directorCreation.prepared) {
+        thread.append(directorMessage("Chief Director", "", directorSummaryText(), false));
+      }
     } else {
-      for (const entry of entries) {
+      for (const entry of visibleEntries) {
         thread.append(
           directorMessage(
             "You",
@@ -16981,18 +17281,26 @@ function renderContent(): void {
         thread.append(renderDirectorTimelineStatusCard(entry));
       }
     }
+    if (directorCreation.state && !resolvedCreation) {
+      thread.append(directorMessage(
+        "You",
+        new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        directorCreation.state.draft,
+        true,
+      ));
+    }
 
     if (directorPreparedSend) {
       thread.append(renderDirectorDisclosureCard(directorPreparedSend));
     }
-    const workerCards = renderDirectorWorkerCards();
-    if (workerCards) thread.append(workerCards);
     if (directorCreation.prepared) {
       thread.append(renderDirectorCreationDisclosure(directorCreation.prepared));
     }
-    if (directorCreation.state) {
+    if (directorCreation.state && !resolvedCreation) {
       thread.append(renderDirectorCreationState(directorCreation.state));
     }
+    const workerCards = renderDirectorWorkerCards();
+    if (workerCards) thread.append(workerCards);
     if (directorCreationRouteMessage) {
       thread.append(renderA2UISurface("root", [
         { id: "root", component: "Column", children: ["message", "actions"] },
@@ -17061,8 +17369,11 @@ function renderContent(): void {
           });
           directorCreationResultMessage = "";
           directorCreationRouteMessage = "";
+          directorDrafts.clearSubmitted(activeDraftKey, text);
+          textarea.value = "";
         } catch (error) {
           directorSendError = error instanceof Error ? error.message : "Could not prepare setup.";
+          directorDrafts.set(activeDraftKey, text);
         } finally {
           directorSendPending = false;
           renderContent();
@@ -17145,8 +17456,11 @@ function renderContent(): void {
           return;
         }
         directorPreparedSend = prepared;
+        directorDrafts.clearSubmitted(recipientKey, text);
+        textarea.value = "";
       } catch (error) {
         directorSendError = error instanceof Error ? error.message : "Could not prepare request.";
+        directorDrafts.set(recipientKey, text);
       } finally {
         directorSendPending = false;
         renderContent();
@@ -17324,6 +17638,14 @@ function renderContent(): void {
       }
       controls.append(attachmentMenu);
     }
+    const directorBusy = directorCreation.pending || directorSendPending;
+    controls.classList.toggle("director-composer-busy", directorBusy);
+    if (directorBusy) {
+      const progress = fluentChatProgress("Director is working");
+      progress.classList.add("director-composer-progress");
+      progress.setAttribute("role", "status");
+      controls.append(progress);
+    }
     controls.append(chatMicrophone);
     const send = button("", () => {
       void submitPrepare();
@@ -17421,9 +17743,12 @@ function renderContent(): void {
     if (!directorProjection?.owners.length) {
       return "Open or create a Project or Pack to start. Work and decisions will appear here with links to their owning workspaces.";
     }
-    return `${directorProjection.owners.length} workspaces are available. ${
+    const ownerCount = directorProjection.owners.length;
+    return `${ownerCount} workspace${ownerCount === 1 ? " is" : "s are"} available. ${
       running ? `${running} running. ` : "No work is running. "
-    }${needs ? `${needs} decision${needs === 1 ? "" : "s"} need you.` : "Nothing needs your decision."}`;
+    }${needs || directorCreation.state
+      ? `${needs || 1} decision${(needs || 1) === 1 ? "" : "s"} need${(needs || 1) === 1 ? "s" : ""} you.`
+      : "Nothing needs your decision."}`;
   }
 
   function directorMessage(
@@ -17561,6 +17886,7 @@ function renderContent(): void {
   }
 
   function renderDirectorTimelineStatusCard(entry: DirectorTimelineEntry): HTMLElement {
+    const activity = directorTimelineActivityView(entry);
     const card = document.createElement("article");
     card.className = "director-message director-timeline-card";
     const content = document.createElement("div");
@@ -17568,7 +17894,9 @@ function renderContent(): void {
     const head = document.createElement("div");
     head.className = "director-message-head";
     head.append(
-      textElement("strong", `${entry.ownerLabel} · ${directorTimelineStatusLabel(entry.status)}`),
+      textElement("strong", `${entry.ownerLabel} · ${
+        activity?.status === "error" ? "Failed" : directorTimelineStatusLabel(entry.status)
+      }`),
       textElement("time", new Date(entry.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })),
     );
     content.append(head);
@@ -17598,9 +17926,8 @@ function renderContent(): void {
       content.append(review);
     }
 
-    const activityView = directorTimelineActivityView(entry);
-    if (activityView) {
-      content.append(fluentPackChatActivity(activityView).host);
+    if (activity) {
+      content.append(fluentPackChatActivity(activity).host);
     }
     for (const update of directorTimelineMessageUpdates(entry)) {
       const updateRow = document.createElement("section");
@@ -17894,8 +18221,8 @@ function renderContent(): void {
         variant: "caption",
       },
       { id: "actions", component: "Row", children: directorCreation.pending
-        ? ["stop-label", "stop"]
-        : ["send-label", "send", "cancel-label", "cancel"] },
+        ? ["stop"]
+        : ["send", "cancel"] },
       { id: "send-label", component: "Text", text: "Send for setup" },
       { id: "send", component: "Button", child: "send-label", variant: "primary", action: {
         functionCall: { "@call": "directorSendSetup", args: {} },
@@ -18023,7 +18350,8 @@ function renderContent(): void {
       }
       addButton("review", "Review details", "directorReviewDetails", "primary");
       addButton("cancel", "Cancel", "directorCancelSetup");
-      root.children.push("review", "cancel");
+      components.push({ id: "actions", component: "Row", children: ["review", "cancel"] });
+      root.children.push("actions");
     } else if (state.status === "review" && state.proposal) {
       addText("title", "Confirm the creation", "caption");
       const proposal = state.proposal;
@@ -18044,19 +18372,18 @@ function renderContent(): void {
       addButton("confirm", "Confirm", "directorConfirmCreation", "primary");
       addButton("edit", "Edit", "directorEditCreation");
       addButton("cancel", "Cancel", "directorCancelSetup");
-      root.children.push("confirm", "edit", "cancel");
+      components.push({ id: "actions", component: "Row", children: ["confirm", "edit", "cancel"] });
+      root.children.push("actions");
     } else if (pending) {
       addText("title", state.status === "creating" ? "Creating workspace" : "Preparing proposal", "caption");
       addText("status", state.status === "creating" ? "Creating the workspace." : "Preparing the details.");
       addButton("stop", "Stop", "directorStopCreation");
       root.children.push("stop");
     } else if (state.status === "created" && state.result) {
-      addText("title", `${state.kind === "project" ? "Project" : "Pack"} created`, "caption");
-      addText("result", directorCreationResultMessage ||
-        `Opened ${state.result.kind === "project" ? "the new Project" : "the new Pack"}.`);
-      if (state.result.projectFilePath) {
-        addText("path", state.result.projectFilePath, "caption");
-      }
+      const proposalName = state.proposal?.kind === "pack"
+        ? `${state.proposal.productName} ${state.proposal.version}`
+        : state.proposal?.kind === "project" ? state.proposal.name : "";
+      addText("result", `Confirmed · ${proposalName || (state.kind === "pack" ? "Pack" : "Project")}`, "caption");
     } else {
       addText("title", state.status === "stopped" ? "Creation stopped" : "Creation paused", "caption");
       addText("message", state.message || state.error || "Review the proposal before continuing.");
@@ -18079,6 +18406,10 @@ function renderContent(): void {
         if (action === "directorReviewDetails") return !pending && state.status === "needs-details";
         return !pending || action === "directorStopCreation";
       },
+      isActionBusy: (action) =>
+        Boolean(directorCreation.pending && (
+          action === "directorReviewDetails" || action === "directorConfirmCreation"
+        )),
       isFieldCurrent: () => !pending && state.status === "needs-details",
       fieldValue: (component) =>
         directorCreationFieldDrafts.get(state.attemptId)?.[component.id] ?? "",
@@ -18107,8 +18438,13 @@ function renderContent(): void {
               ? state.proposal.approvedRequest
               : state.details?.approvedRequest || state.draft,
           };
+          directorCreation.pending = true;
+          renderContent();
           void directorCreation.edit(proposal).then(() => renderContent()).catch((error: unknown) => {
             directorCreation.error = rendererErrorText(error, "The details could not be saved.");
+            renderContent();
+          }).finally(() => {
+            directorCreation.pending = false;
             renderContent();
           });
           return;
@@ -18171,6 +18507,27 @@ function renderContent(): void {
     });
     card.classList.add("director-creation-state");
     card.tabIndex = -1;
+    if (state.status === "needs-details" && state.kind === "pack") {
+      const missing = new Set(state.details?.missing.map((item) => item.toLocaleLowerCase()) ?? []);
+      const requiredIds = new Set<string>([
+        ...(missing.has("pack type") ? ["packKind"] : []),
+        ...(missing.has("collection name") || missing.has("product name") ? ["productName"] : []),
+        ...(missing.has("version") ? ["version"] : []),
+        ...(missing.has("intended contents") ? ["intendedContents"] : []),
+        ...(missing.has("at least one intended surface") ? ["surfaces"] : []),
+        ...(missing.has("reference url") ? ["references"] : []),
+      ]);
+      const optional = Array.from(card.querySelectorAll<HTMLElement>("[data-a2ui-component-id]"))
+        .filter((field) => field.matches("label.field") &&
+          !requiredIds.has(field.dataset.a2uiComponentId ?? ""));
+      if (optional.length) {
+        const details = document.createElement("details");
+        details.className = "director-creation-more";
+        details.append(textElement("summary", "More details"), ...optional);
+        const actions = card.querySelector(".a2ui-row");
+        actions?.before(details);
+      }
+    }
     if (pending) {
       const status = Array.from(card.querySelectorAll<HTMLElement>("p")).find((item) =>
         item.textContent === "Preparing the details." ||
@@ -18308,25 +18665,13 @@ function renderContent(): void {
     status.setAttribute("aria-atomic", "true");
     const controls = document.createElement("div");
     controls.className = "director-prompt-preview-controls";
-    const pause = button(directorQuickStartPaused ? "Resume" : "Pause", () => {
-      directorQuickStartPaused = !directorQuickStartPaused;
-      if (directorQuickStartPaused) stopDirectorQuickStartTimer();
-      else directorQuickStartCharacterCount =
-        directorQuickStarts[directorQuickStartIndex]!.prompt.length;
-      updateFluentButton(pause, {
-        children: [fluentTextElement("span", directorQuickStartPaused ? "Resume" : "Pause")],
-      });
-      pause.setAttribute("aria-label",
-        directorQuickStartPaused ? "Resume prompt suggestions" : "Pause prompt suggestions");
-      if (!directorQuickStartPaused) {
-        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-        if (previewText) scheduleDirectorQuickStartStep(previewText, status, 1800);
-      }
+    const usePrompt = button("Use prompt", () => {
+      void useDirectorQuickStartExample(directorQuickStarts[directorQuickStartIndex]!);
     }, {
       className: "button button-quiet",
-      ariaLabel: directorQuickStartPaused ? "Resume prompt suggestions" : "Pause prompt suggestions",
+      ariaLabel: "Use prompt suggestion",
     });
-    controls.append(pause, button("Next example", () => {
+    controls.append(usePrompt, button("Next example", () => {
       const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
       if (previewText) advanceDirectorQuickStart(previewText, status, true);
     }, { className: "button button-quiet" }));
@@ -18374,8 +18719,6 @@ function renderContent(): void {
         directorQuickStartPaused = true;
         const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
         if (previewText) previewText.textContent = example.prompt;
-        updateFluentButton(pause, { children: [fluentTextElement("span", "Resume")] });
-        pause.setAttribute("aria-label", "Resume prompt suggestions");
         return;
       }
       const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
@@ -18699,30 +19042,87 @@ function renderContent(): void {
 
   function renderDirectorHierarchy(): HTMLElement {
     const hierarchy = document.createElement("div");
-    hierarchy.className = "director-hierarchy";
-    for (const kind of ["project", "pack"] as const) {
-      const owners = directorProjection?.owners.filter((owner) => owner.kind === kind) ?? [];
-      const section = document.createElement("section");
-      section.className = "director-hierarchy-group";
-      section.append(textElement("h2", kind === "project" ? "Projects" : "Packs"));
-      const list = document.createElement("ul");
-      for (const owner of owners) {
-        const item = document.createElement("li");
-        item.append(
-          button(owner.label, () => { void openDirectorOwner(owner); }, {
-            className: "button button-quiet",
-          }),
-          button("Files", () => { openOwnerWorkspaceFiles(owner); }, {
-            className: "button button-quiet",
-          }),
-          textElement("span", directorStateLabel(owner.state), "director-owner-state"),
-        );
-        list.append(item);
+    hierarchy.className = "wide session-hierarchy";
+    hierarchy.append(
+      textElement("h1", "Agent session hierarchy"),
+      textElement("p", "Browse Project and Pack sessions from Chief Director.", "director-hierarchy-description"),
+    );
+    const tree = document.createElement("ul");
+    tree.className = "session-tree";
+    tree.setAttribute("aria-label", "Agent sessions");
+    const node = (
+      name: string,
+      state: DirectorWorkState,
+      open: () => void,
+      children: HTMLElement[] = [],
+    ): HTMLElement => {
+      const item = document.createElement("li");
+      const row = document.createElement("div");
+      row.className = "session-row";
+      if (children.length) {
+        const disclosure = button("", () => {}, {
+          className: "session-disclosure",
+          appearance: "transparent",
+          ariaLabel: `Show or hide sessions under ${name}`,
+        });
+        disclosure.setAttribute("aria-expanded", "true");
+        updateFluentButton(disclosure, { icon: "chevron-right" });
+        const branch = document.createElement("ul");
+        branch.className = "session-branches";
+        branch.append(...children);
+        disclosure.addEventListener("click", () => {
+          branch.hidden = !branch.hidden;
+          disclosure.setAttribute("aria-expanded", String(!branch.hidden));
+        });
+        row.append(disclosure);
+        item.append(row, branch);
+      } else {
+        item.append(row);
       }
-      if (!owners.length) list.append(textElement("li", "No workspaces.", "director-empty"));
-      section.append(list);
-      hierarchy.append(section);
+      const marker = textElement(
+        "span",
+        state === "needs-you" ? "!" : state === "completed" ? "✓" : "",
+        `session-status ${state}`,
+      );
+      marker.setAttribute("aria-hidden", "true");
+      const link = document.createElement("a");
+      link.href = "#";
+      link.textContent = name;
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        open();
+      });
+      row.append(marker, link, textElement(
+        "span",
+        directorStateLabel(state),
+        `session-state ${state}`,
+      ));
+      return item;
+    };
+    const rootChildren: HTMLElement[] = [];
+    for (const kind of ["project", "pack"] as const) {
+      const ownerNodes = (directorProjection?.owners.filter((owner) => owner.kind === kind) ?? [])
+        .map((owner) => {
+          const children = (directorProjection?.work.filter((work) => work.ownerId === owner.id) ?? [])
+            .map((work) => node(
+              work.label || `${owner.label} request`,
+              work.state,
+              () => { void openDirectorWork(work); },
+            ));
+          return node(`${owner.label} chat`, owner.state, () => { void openDirectorOwner(owner); }, children);
+        });
+      if (!ownerNodes.length) {
+        ownerNodes.push(textElement("li", kind === "project" ? "No projects yet." : "No Packs yet.", "director-empty"));
+      }
+      rootChildren.push(node(
+        kind === "project" ? "Projects" : "Packs",
+        "idle",
+        () => {},
+        ownerNodes,
+      ));
     }
+    tree.append(node("Chief Director", directorCreation.state ? "needs-you" : "idle", () => {}, rootChildren));
+    hierarchy.append(tree);
     if (workspaceFilesState.owner) {
       hierarchy.append(renderWorkspaceFilesView(workspaceFilesState, {
         onTabChange: (tab) => {
@@ -23455,9 +23855,10 @@ async function sendCurrentChatRequest(
       renderChatPanel();
       return;
     }
-    if (packConversation.state.selected && packConversation.state.replyToTask) {
+    const taskConversation = typeof packConversation === "undefined" ? null : packConversation;
+    if (taskConversation?.state.selected && taskConversation.state.replyToTask) {
       try {
-        await packConversation.send(chatMessageInput.value);
+        await taskConversation.send(chatMessageInput.value);
         chatMessageInput.value = "";
         composerValueBeforeInput = "";
         packChatNotice = "Message sent to the task.";
@@ -23888,6 +24289,9 @@ mustGet<HTMLButtonElement>("#browser-safety-close").addEventListener("click", ()
   browserSafetyDialog.close();
 });
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
+mustGet<HTMLButtonElement>("#delete-project-action").addEventListener("click", () => {
+  if (activeProjectFilePath) void requestProjectDelete(activeProjectFilePath);
+});
 mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
 checkCopilotButton.addEventListener("click", () => run(retryCopilotCheck));
 copilotUsageButton.addEventListener("click", openCopilotUsage);
@@ -24783,8 +25187,8 @@ document.addEventListener("keydown", event => {
 retryChatStateButton.addEventListener("click", () => run(async () => {
   if (isHomeDestination()) {
     if (await persistWelcomeChatState()) {
-      setChatStateMessage("Welcome Chat saved.");
-      setNotice("Welcome Chat saved.");
+      setChatStateMessage("Project Chat saved.");
+      setNotice("Project Chat saved.");
       renderChatPanel();
     }
     return;

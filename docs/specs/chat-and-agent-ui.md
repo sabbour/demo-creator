@@ -102,7 +102,9 @@ Acceptance is Planned.
 
 **Status of CHAT-77:** Proposed on 2026-11-20. Separate Pack and Demo agent
 profiles, system instructions, task prompts, skills, and tools. Pack requests
-that name a URL or website open an author-visible Pack-owned browser target.
+that name a URL or website open a Pack-owned browser target. The
+[background browsing proposal](./sandboxed-pack-agent-tools.md#background-pack-agent-browsing--proposed)
+lets the agent open an eligible target without bringing it on screen.
 Implementation is in the current worktree; proposal approval and full acceptance
 remain Planned.
 
@@ -507,8 +509,9 @@ paths. Pack shows live activity; project chat streams reply text.
   Pack intake and Pack Chat inspect named website targets before asking for
   details shown by those targets. The agent opens the first tab through a
   Pack-only tool. The host binds every tab to the current Pack intake or
-  workspace. The author can see every tab
-  and take control for sign-in. The agent never enters credentials, codes, or
+  workspace. The author can open the same live session from **Active work**
+  under the background browsing proposal. The author takes control and
+  signs in with Browser on screen. The agent never enters credentials, codes, or
   payment details. The Pack browser supports at most four tabs, opens only HTTP
   or HTTPS targets, and closes only tabs the agent opened. Source proposals
   retain the inspected page URL. Main enforces site approval and runs
@@ -2839,7 +2842,12 @@ work and permissions.
   out-of-order and retired-owner events.
 - Group **Active work** by owner with **Needs you**, **Running**, **Done
   recently**, and **Interrupted**. Put idle work in **Needs you** when a
-  decision is pending. A finished task does not complete its Project. **Hierarchy** derives
+  decision is pending. For a live Pack browser run, show the current site and
+  page, the latest safe snapshot thumbnail when available, and
+  **Open browser** to reveal the same session. Keep **Stop** available on the
+  run. Follow the
+  [background browsing proposal](./sandboxed-pack-agent-tools.md#background-pack-agent-browsing--proposed).
+  A finished task does not complete its Project. **Hierarchy** derives
   relationships from owner and task bindings, not chronological SDK event
   `parentId`. Director is a navigation group, not the parent of sessions it
   did not create. Opening a task inspects it; an explicit reply action changes
@@ -4134,7 +4142,7 @@ view directly.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Agent actions show the pointer at the target (Agent cursor). | Exercise click, hover, fill, select, and scroll-to-element tools at different viewport zoom factors. Expect the pointer to finish at each target center and a ripple after click. | Planned |
-| Cursor lifetime follows browser control (Agent cursor). | Start and stop an agent turn, take control as the author, hide the Browser, and stop sharing. Expect the pointer to hide; leave it idle and expect it to fade after 2 seconds. | Planned |
+| Cursor lifetime follows browser control (Agent cursor). | Start and stop an agent turn, take control as the author, hide the Browser, and stop sharing. Expect the pointer to hide; leave it idle and expect it to fade after 2 seconds. During eligible background Pack browsing, verify that hiding the pointer leaves browsing active. | Planned |
 | Reduced motion removes cursor animation (Agent cursor). | Enable the operating-system reduced-motion preference and run click, hover, and fill. Expect a jump with no glide or ripple. | Planned |
 | Captures exclude the cursor (Agent cursor). | Capture a page screenshot, Pack evidence, demo image, and video while the overlay is visible. Expect none of the outputs to contain the cursor. | Planned |
 
@@ -5284,7 +5292,7 @@ Failure and recovery checks remain Planned.
 | Chat labels the running row after the worker acknowledges the operation (CHAT-82). | Hold the acknowledgment after lease acquisition. Expect no label. Deliver a valid acknowledgment and hold the operation open. Expect one accessible **Sandbox** label on the same row. Cancel, fail the pipe, or exit the worker after lease acquisition and before acknowledgment. Expect no label. Repeat with a mismatched acknowledgment, a host build or browser read, and spoofed tool arguments. Expect no label. | Planned |
 | Queued tool calls keep their original request binding (CHAT-82). | Hold a component call in the queue, stop its request, then start a request in the same workspace with the same tool call ID. Give the new row progress. Release the old handler and deliver its acknowledgment. Expect no label, duplicate row, or progress reset on the new request. Deliver the new call's acknowledgment and expect its label with progress intact. | Planned |
 | Chat retains confirmed sandbox context and leaves older rows unlabeled (CHAT-82). | Pass tool events through the stream parser and activity reducer. Verify success, failure, and Stop retain the label on redisplay. Replay a row without context and load an older saved transcript. Expect no inferred label and no loss of existing messages. | Planned |
-| Agents open independent live target browsers (CHAT-77). | Send Pack and Demo requests with and without URLs. Assert the same browser tool names are disclosed, each open creates a separate visible native host for the current owner, switching preserves each page's input and identity, owner and generation checks reject stale tools, and all hosts close with the workspace. Exercise agent tools and keyboard-accessible author controls. | Planned |
+| Agents open independent live target browsers (CHAT-77). | Send Pack and Demo requests with and without URLs. Assert the same browser tool names are disclosed and each open binds a native host to the current owner. Verify that a Demo target opens on screen and that an eligible Pack target opens without changing the view. Switch tabs and verify each page's input and identity. Verify owner and generation checks reject stale tools and all hosts close with the workspace. Exercise agent tools and keyboard-accessible author controls. | Planned |
 | Both agents use one Canvas tool contract (CHAT-77). | Inspect Demo single-edition and Pack intake, component, icon, and candidate sessions. Assert the same three Canvas tool names and outer schemas. List valid actions, read current state, invoke an immediate action, reject stale revisions and another owner, and assert approval-gated actions return pending without an effect. Check tool events in the existing activity stream. | Planned |
 
 ### Product-wide interaction contract — all checks Planned

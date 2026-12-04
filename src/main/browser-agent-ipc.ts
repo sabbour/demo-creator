@@ -5,6 +5,7 @@ import {
   browserAgentChannels,
   type BrowserComponentActionApprovalPayload,
   type BrowserComponentActionApprovalResult,
+  type BrowserOriginApprovalRequest,
   type BrowserOriginApprovalResolution,
   type BrowserOriginApprovalResult,
 } from "../shared/browser-agent.js";
@@ -25,6 +26,10 @@ export interface BrowserAgentIpcOptions {
   cancelChatWork(window: BrowserWindow): Promise<void>;
   /** Returns the browser from manual control to app control before a new share. */
   prepareShare?(window: BrowserWindow, browserId: string): Promise<void>;
+  pendingOriginApprovals?(
+    window: BrowserWindow,
+    packScopeKey?: string,
+  ): BrowserOriginApprovalRequest[];
   resolveOriginApproval?(
     window: BrowserWindow,
     requestId: string,
@@ -56,6 +61,8 @@ interface TrackedBrowserApproval {
   ownerLabel: string;
   routeKey: string;
   isPackScoped: boolean;
+  packScopeKey?: string;
+  requestOwnerKind?: "pack" | "resource" | "reference";
   componentAction?: BrowserComponentActionApprovalPayload;
   state: DirectorDecisionState;
   revision: number;
@@ -179,6 +186,8 @@ export class BrowserOriginApprovalManager {
         ? `pack:${normalizedPackOwner}`
         : "project:current",
       isPackScoped,
+      ...(ownerKind ? { requestOwnerKind: ownerKind } : {}),
+      ...(packScopeKey ? { packScopeKey } : {}),
       ...(componentAction ? { componentAction } : {}),
       state: "pending",
       revision: 1,
@@ -221,6 +230,29 @@ export class BrowserOriginApprovalManager {
     for (const tracked of this.records.values()) {
       if (window && tracked.window !== window) continue;
       out.push(toBrowserDecisionRecord(tracked));
+    }
+    return out;
+  }
+
+  listPendingRequests(
+    window: BrowserWindow,
+    packScopeKey?: string,
+  ): BrowserOriginApprovalRequest[] {
+    const out: BrowserOriginApprovalRequest[] = [];
+    for (const [requestId, entry] of this.pending.entries()) {
+      if (entry.window !== window) continue;
+      const tracked = this.records.get(requestId);
+      if (!tracked || tracked.state !== "pending") continue;
+      if (packScopeKey !== undefined && tracked.packScopeKey !== packScopeKey) continue;
+      out.push({
+        requestId: tracked.requestId,
+        origin: tracked.origin,
+        ...(tracked.requestOwnerKind ? { ownerKind: tracked.requestOwnerKind } : {}),
+        ...(tracked.packScopeKey ? { packScopeKey: tracked.packScopeKey } : {}),
+        ...(tracked.kind === "component-action" && tracked.componentAction
+          ? { kind: "component-action", componentAction: tracked.componentAction }
+          : {}),
+      });
     }
     return out;
   }
@@ -268,6 +300,9 @@ export class BrowserOriginApprovalManager {
     }
 
     this.resolve(window, requestId, resolution);
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(browserAgentChannels.originApprovalCancelled, requestId);
+    }
     return toBrowserDecisionRecord(tracked);
   }
 
@@ -523,6 +558,10 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
   handle(browserAgentChannels.selectViewport, 1, async (window, args) => {
     const presetId = z.string().min(1).max(64).parse(args[0]);
     return options.getControl(window).selectViewport(presetId);
+  });
+  handle(browserAgentChannels.pendingOriginApprovals, 1, (window, args) => {
+    const packScopeKey = z.string().min(1).max(160).optional().parse(args[0]);
+    return options.pendingOriginApprovals?.(window, packScopeKey) ?? [];
   });
   handle(browserAgentChannels.resolveOriginApproval, 2, (window, args) => {
     const requestId = browserIdSchema.parse(args[0]);

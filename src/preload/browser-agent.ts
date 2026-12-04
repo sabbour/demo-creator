@@ -33,6 +33,8 @@ export function createBrowserAgentApi(
       ipcRenderer.on(browserAgentChannels.originApprovalCancelled, handler);
       return () => ipcRenderer.removeListener(browserAgentChannels.originApprovalCancelled, handler);
     },
+    pendingOriginApprovals: (packScopeKey?: string) =>
+      ipcRenderer.invoke(browserAgentChannels.pendingOriginApprovals, packScopeKey) as Promise<BrowserOriginApprovalRequest[]>,
     resolveOriginApproval: (requestId: string, resolution: BrowserOriginApprovalResolution) =>
       ipcRenderer.invoke(browserAgentChannels.resolveOriginApproval, requestId, resolution) as Promise<void>,
     allowPackSite: (origin: string, packScopeKey: string) =>

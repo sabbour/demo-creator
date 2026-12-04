@@ -503,14 +503,14 @@ before(async () => {
               editor.append(activeDocument.createElement("h2"));
               editor.children.at(-1)!.textContent = "Component fidelity";
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${result.status === "differences-found" ? "Differences found" : "Matched"} Â· ${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ`;
+              editor.children.at(-1)!.textContent = `${result.status === "differences-found" ? "Differences found" : "Matched"} · ${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ`;
             }
             if (snapshot.patternFidelity?.length) {
               const result = snapshot.patternFidelity[0]!;
               editor.append(activeDocument.createElement("h2"));
               editor.children.at(-1)!.textContent = "Page and form patterns";
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ Â· ${result.structureDifferences.length} structural differences`;
+              editor.children.at(-1)!.textContent = `${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ · ${result.structureDifferences.length} structural differences`;
             }
             if (snapshot.coveragePlan) {
               editor.append(activeDocument.createElement("h2"));
@@ -519,7 +519,7 @@ before(async () => {
               editor.append(activeDocument.createElement("p"));
               editor.children.at(-1)!.textContent = `Settings pages: ${coverage.pages.find((page) => page.label === "Settings pages")?.count ?? 0} of 2 reviewed examples`;
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${coverage.design.filter((item) => item.count > 0).length} of 16 categories measured Â· Gaps that block completion:`;
+              editor.children.at(-1)!.textContent = `${coverage.design.filter((item) => item.count > 0).length} of 16 categories measured · Gaps that block completion:`;
             }
             if (snapshot.preview.status === "ready" || snapshot.preview.status === "initializing") {
               const close = activeDocument.createElement("button");
@@ -1941,7 +1941,7 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
     .filter((element) => element.getAttribute("role") === "checkbox").length, 2);
   assert.match(mounted.root.textContent, /Removed \(1\)/u);
   assert.match(mounted.root.textContent, /Ready/u);
-  assert.match(mounted.root.textContent, /1\.0\.0 Â· Local source Â· 2 icons/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 2 icons/u);
   assert.doesNotMatch(mounted.root.textContent, /Building the Pack from its source assets/u);
 
   findButton(mounted.root, "Undo").click();
@@ -1950,7 +1950,7 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
   assert.equal(mounted.root.descendants()
     .filter((element) => element.getAttribute("role") === "checkbox").length, 3);
   assert.match(mounted.root.textContent, /Ready/u);
-  assert.match(mounted.root.textContent, /1\.0\.0 Â· Local source Â· 3 icons/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 3 icons/u);
 
   const agentRemoved = snapshot.assets[1]!.assetId;
   snapshot = {
@@ -2900,7 +2900,7 @@ test("the library combines draft kinds and accepted Packs without showing intern
   assert.match(mounted.root.textContent, /Icon draft/u);
   assert.match(mounted.root.textContent, /Icon collection/u);
   assert.match(mounted.root.textContent, /Reusable components/u);
-  assert.match(mounted.root.textContent, /Accepted Â· version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /Accepted · version 0\.1\.0/u);
   assert.doesNotMatch(mounted.root.textContent, /component-workspace-internal|icon-workspace-internal|sample-pack|[a-f0-9]{64}/u);
   assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
   mounted.dispose();
@@ -4137,7 +4137,7 @@ test("redaction canvas supports keyboard drawing and rejects undersized masks", 
   frame.dispatch("keydown", { key: "ArrowDown", shiftKey: true, preventDefault() {} });
   frame.dispatch("keydown", { key: "ArrowDown", shiftKey: true, preventDefault() {} });
   frame.dispatch("keydown", { key: "Enter", preventDefault() {} });
-  assert.match(mounted.root.textContent, /Private area 1: 20 Ã— 20 pixels/u);
+  assert.match(mounted.root.textContent, /Private area 1: 20 × 20 pixels/u);
   assert.equal(findById(mounted.root, "pack-capture-license"), undefined);
 
   findButton(mounted.root, "Confirm capture review").click();
@@ -4490,7 +4490,7 @@ test("reopens an accepted Pack by exact version and saves its component referenc
   assert.match(mounted.root.textContent, /version 0\.1\.0/u);
   findButton(mounted.root, "Open").click();
   await flushPromises();
-  assert.match(mounted.root.textContent, /Reusable components Â· Version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
 
   findButton(mounted.root, "Add to selected Demo cue").click();
   await flushPromises();

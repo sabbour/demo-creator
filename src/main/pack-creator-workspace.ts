@@ -1391,6 +1391,7 @@ export interface PackCreatorWorkspaceOptions {
     executionContext: ChatToolExecutionContext,
   ): void;
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
+  isDirectorPackBusy?(workspaceId: string): boolean;
   forgetPackSiteApprovals?(scopeKey: string): Promise<void>;
   countPackProjectUses?(packId: string): number;
   downloadSources?: PackDownloadSourceService;
@@ -1409,7 +1410,7 @@ export class PackCreatorWorkspaceService {
   }>>();
   private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
-  private readonly activePackChatRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChatRequest>();
+  private readonly activePackChatRequests = new Map<ReferenceBrowserWindow, ActivePackChatRequest>();
   private readonly acceptingPackChatChangeSets = new WeakMap<
     ReferenceBrowserWindow,
     Promise<PackChatStateV1>
@@ -5943,6 +5944,10 @@ export class PackCreatorWorkspaceService {
     const icons = iconsResult.status === "fulfilled" ? iconsResult.value : [];
     const accepted = acceptedResult.status === "fulfilled" ? acceptedResult.value : [];
     const result = new Map<string, DirectorPackInventory>();
+    const activeChatOwnerIds = new Set(
+      [...this.activePackChatRequests.values()].map((active) =>
+        active.review.binding.workspaceId),
+    );
     const unavailable = [workspacesResult, iconsResult, acceptedResult]
       .filter((item): item is PromiseRejectedResult => item.status === "rejected")
       .map((item) => item.reason instanceof Error ? item.reason.message : String(item.reason));
@@ -5966,7 +5971,7 @@ export class PackCreatorWorkspaceService {
           label: item.name,
           lifecycle: "intake",
           revision: item.revision,
-          state: "idle",
+          state: activeChatOwnerIds.has(item.workspaceId) ? "running" : "idle",
           updatedAt: new Date(0).toISOString(),
         });
         continue;
@@ -5979,7 +5984,9 @@ export class PackCreatorWorkspaceService {
         lifecycle: "draft",
         packKind: "components",
         revision: item.revision,
-        state: snapshot?.request?.status === "generating" ||
+        state: activeChatOwnerIds.has(item.workspaceId) ||
+          this.options.isDirectorPackBusy?.(item.workspaceId) ||
+          snapshot?.request?.status === "generating" ||
           snapshot?.request?.status === "planning" ||
           snapshot?.creationTask?.status === "running"
           ? "running"
@@ -6021,8 +6028,12 @@ export class PackCreatorWorkspaceService {
         lifecycle: "draft",
         packKind: "icons",
         revision: item.revision,
-        state: "idle",
-        updatedAt: new Date(0).toISOString(),
+        state: activeChatOwnerIds.has(item.workspaceId) ||
+          this.options.isDirectorPackBusy?.(item.workspaceId) ||
+          item.creationTaskStatus === "running"
+          ? "running"
+          : "idle",
+        updatedAt: item.creationTaskUpdatedAt ?? new Date(0).toISOString(),
       });
     }
     for (const item of accepted) {
@@ -7427,6 +7438,7 @@ export class PackCreatorWorkspaceService {
       }
     } catch (error) {
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      this.clearPackChatToolStatus(window);
       throw error;
     }
     const saved = await this.options.store.loadChat(
@@ -7434,6 +7446,7 @@ export class PackCreatorWorkspaceService {
       this.packChatKind(workspace),
     ).catch((error) => {
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      this.clearPackChatToolStatus(window);
       throw error;
     });
     try {
@@ -7470,6 +7483,7 @@ export class PackCreatorWorkspaceService {
       }));
     } catch (error) {
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      this.clearPackChatToolStatus(window);
       throw error;
     }
     if (this.pendingPackChatReviews.get(window) === pending) this.pendingPackChatReviews.delete(window);
@@ -9002,6 +9016,7 @@ export class PackCreatorWorkspaceService {
       }
       if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
       this.clearPreparedPackChat(active);
+      this.clearPackChatToolStatus(window);
     }
   }
 

@@ -2,7 +2,7 @@ export function renderChatMarkdown(source: string, openLink: (url: string) => vo
   const root = document.createElement("div");
   root.className = "chat-markdown";
   const inline = (parent: HTMLElement, value: string): void => {
-    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^) \n]+\))/g;
+    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^) \n]+\))/g;
     let offset = 0;
     for (const match of value.matchAll(pattern)) {
       parent.append(document.createTextNode(value.slice(offset, match.index)));
@@ -15,6 +15,10 @@ export function renderChatMarkdown(source: string, openLink: (url: string) => vo
         const strong = document.createElement("strong");
         inline(strong, token.slice(2, -2));
         parent.append(strong);
+      } else if (token.startsWith("*")) {
+        const emphasis = document.createElement("em");
+        inline(emphasis, token.slice(1, -1));
+        parent.append(emphasis);
       } else {
         const split = token.indexOf("](");
         const label = token.slice(1, split);

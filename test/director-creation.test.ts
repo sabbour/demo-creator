@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { DirectorCreationService } from "../src/main/director-creation.js";
 import {
+  findReusableDirectorPack,
   packSetupFromResponse,
   projectSetupFromResponse,
 } from "../src/main/director-creation-setup.js";
@@ -27,6 +28,7 @@ async function harness(
     parse?: (value: unknown, kind: "project" | "pack") => any;
     createProject?: (...args: any[]) => Promise<any>;
     createPack?: (...args: any[]) => Promise<any>;
+    findReusablePack?: (...args: any[]) => Promise<any>;
     resolveRoute?: (request: any) => Promise<any>;
     setupBlock?: Promise<void>;
     runSetup?: (request: any, isCurrent: () => boolean) => Promise<unknown>;
@@ -92,6 +94,7 @@ async function harness(
             warnings: [],
           };
     },
+    ...(options.findReusablePack ? { findReusablePack: options.findReusablePack } : {}),
     ...(options.onPackCreated ? { onPackCreated: options.onPackCreated } : {}),
   });
   return {
@@ -131,6 +134,54 @@ test("Director routes a committed icon Pack start without sidebar data", async (
   let created: DirectorCreationState | undefined;
   const h = await harness({
     onPackCreated: async (state) => { created = structuredClone(state); },
+  });
+
+  test("Director Pack creation reuses an existing matching name and source", async () => {
+    const h = await harness({
+      createPack: async () => assert.fail("The duplicate Pack must not be created."),
+      findReusablePack: async () => ({
+        ownerId: "icon-workspace-existing",
+        packId: "product-azure",
+        workspaceId: "icon-workspace-existing",
+        revision: 4,
+        warnings: [],
+      }),
+    });
+    try {
+      const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
+      const result = await h.service.confirm({} as never, {
+        attemptId: sent.attemptId,
+        proposalRevision: sent.proposalRevision,
+        lifetimeId: sent.lifetimeId,
+      });
+      assert.equal(result.result?.ownerId, "icon-workspace-existing");
+      assert.equal(h.createPackCalls(), 0);
+    } finally {
+      await rm(h.directory, { recursive: true, force: true });
+    }
+  });
+
+  test("Director Pack reuse requires the same normalized name and source", () => {
+    const proposal = {
+      kind: "pack" as const,
+      packKind: "icons" as const,
+      productName: " Azure ",
+      surfaces: [],
+      references: ["https://iconcloud.design/icons"],
+      version: "1.0.0",
+      intendedContents: "All icons",
+      approvedRequest: "Create Azure",
+    };
+    const existing = {
+      id: "existing",
+      name: "azure",
+      references: ["https://iconcloud.design/"],
+    };
+    assert.equal(findReusableDirectorPack(proposal, [existing]), existing);
+    assert.equal(findReusableDirectorPack(proposal, [{
+      ...existing,
+      references: ["https://other.example/icons"],
+    }]), undefined);
   });
   try {
     const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
@@ -539,9 +590,11 @@ test("Production setup adapters retain current values and return missing Pack fi
     },
     a2uiMessages: [],
   }, { request: "Collect Azure icons" });
-  assert.equal(pack.complete, false);
-  if (!pack.complete) {
-    assert.deepEqual(pack.details.missing, ["version", "intended contents"]);
+  assert.equal(pack.complete, true);
+  if (pack.complete) {
+    assert.equal(pack.proposal.kind, "pack");
+    assert.equal(pack.proposal.version, "1.0.0");
+    assert.equal(pack.proposal.intendedContents, "");
   }
 });
 

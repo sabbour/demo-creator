@@ -41,7 +41,9 @@ export function packSetupFromResponse(
   const references = value.scope.references ??
     (Array.isArray(currentValues.referenceUrls) ? currentValues.referenceUrls : []);
   const version = value.scope.version ??
-    (typeof currentValues.version === "string" ? currentValues.version : "");
+    (typeof currentValues.version === "string" && currentValues.version.trim()
+      ? currentValues.version
+      : "1.0.0");
   const intendedContents = value.scope.intendedContents ??
     (typeof currentValues.intendedContents === "string" ? currentValues.intendedContents : "");
   const approvedRequest = typeof currentValues.request === "string" && currentValues.request.trim()
@@ -114,6 +116,26 @@ export function validateDirectorProposal(proposal: DirectorCreationProposal): vo
   if (missing.length) throw new Error(`The Pack proposal is missing ${missing.join(", ")}.`);
 }
 
+export interface DirectorPackReuseCandidate {
+  name: string;
+  references: readonly string[];
+}
+
+export function findReusableDirectorPack<T extends DirectorPackReuseCandidate>(
+  proposal: Extract<DirectorCreationProposal, { kind: "pack" }>,
+  candidates: readonly T[],
+): T | undefined {
+  const name = normalizePackName(proposal.productName);
+  const sources = new Set(proposal.references.map(normalizePackSource));
+  return candidates.find((candidate) =>
+    normalizePackName(candidate.name) === name &&
+    candidate.references.some((reference) => sources.has(normalizePackSource(reference))));
+}
+
+export function directorPackNamesMatch(left: string, right: string): boolean {
+  return normalizePackName(left) === normalizePackName(right);
+}
+
 function projectSetupData(
   value: unknown,
   message: string,
@@ -152,14 +174,9 @@ function missingPackFields(
   if (proposal.packKind === "icons") {
     return [
       ...(!proposal.productName.trim() ? ["collection name"] : []),
-      ...(!proposal.version.trim() ? ["version"] : []),
-      ...(!proposal.intendedContents.trim() ? ["intended contents"] : []),
     ];
   }
-  return [
-    ...(!proposal.productName.trim() ? ["product name"] : []),
-    ...(proposal.surfaces.length === 0 ? ["at least one intended surface"] : []),
-  ];
+  return [...(!proposal.productName.trim() ? ["product name"] : [])];
 }
 
 function requiredPackFields(
@@ -169,13 +186,10 @@ function requiredPackFields(
   if (kind === "icons") {
     return [
       ...(!(typeof proposal.productName === "string" && proposal.productName.trim()) ? ["collection name"] : []),
-      ...(!(typeof proposal.version === "string" && proposal.version.trim()) ? ["version"] : []),
-      ...(!(typeof proposal.intendedContents === "string" && proposal.intendedContents.trim()) ? ["intended contents"] : []),
     ];
   }
   return [
     ...(!(typeof proposal.productName === "string" && proposal.productName.trim()) ? ["product name"] : []),
-    ...(!Array.isArray(proposal.surfaces) || proposal.surfaces.length === 0 ? ["at least one intended surface"] : []),
   ];
 }
 
@@ -199,4 +213,17 @@ function missingPackData(
       message,
     }),
   };
+}
+
+function normalizePackName(value: string): string {
+  return value.normalize("NFKC").trim().toLocaleLowerCase("en-US");
+}
+
+function normalizePackSource(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.protocol.toLowerCase()}//${url.hostname.toLowerCase()}${url.port ? `:${url.port}` : ""}`;
+  } catch {
+    return value.trim().toLocaleLowerCase("en-US").replace(/\/+$/u, "");
+  }
 }

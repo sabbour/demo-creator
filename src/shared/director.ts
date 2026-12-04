@@ -133,6 +133,16 @@ export interface DirectorOwner {
   draftRevision?: number;
 }
 
+export interface DirectorBrowserActivity {
+  browserId: string;
+  tabId: string;
+  site: string;
+  pageLabel?: string;
+  thumbnailDataUrl?: string;
+  ownerId: string;
+  ownerGeneration: number;
+}
+
 export interface DirectorWorkRow {
   id: string;
   ownerId: string;
@@ -147,6 +157,7 @@ export interface DirectorWorkRow {
     candidateRevision?: number;
     version?: string;
   };
+  browserActivity?: DirectorBrowserActivity;
   state: DirectorWorkState;
   lastUpdatedAt: string;
   routeKey: string;

@@ -1507,6 +1507,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       browserArguments += L" --remote-debugging-port=" +
           std::to_wstring(fixtureDebuggingEnabled_ ? fixtureDebugPort_ : agentControlPort_) +
           L" --remote-debugging-address=127.0.0.1";
+      if (agentControlPort_ != 0) {
+        browserArguments +=
+            L" --disable-background-timer-throttling"
+            L" --disable-renderer-backgrounding"
+            L" --disable-backgrounding-occluded-windows";
+      }
     }
     const HRESULT argumentResult =
         options->put_AdditionalBrowserArguments(browserArguments.c_str());
@@ -2453,8 +2459,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return Napi::Boolean::New(env, false);
     }
     if (!visible) ShowWindow(hostWindow_, SW_HIDE);
+    const bool keepBackgroundCompositor =
+        !visible && agentControlPort_ != 0 && loaded_ && !closed_ && !processFailed_ &&
+        !popupController_ && !popupPending_;
     if (controller_ && FAILED(controller_->put_IsVisible(
-        visible && !popupController_ && !popupPending_ ? TRUE : FALSE))) {
+        ((visible || keepBackgroundCompositor) && !popupController_ && !popupPending_) ? TRUE : FALSE))) {
       return Napi::Boolean::New(env, false);
     }
     if (popupController_ &&

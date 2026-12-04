@@ -14,25 +14,6 @@ const labels: Record<DirectorQuickStartCategory, string> = {
   project: "Project",
 };
 
-const fallbackExamples: readonly DirectorQuickStartExample[] = [
-  {
-    category: "icons",
-    prompt: "Create an icon Pack from a website using Regular and Filled styles.",
-  },
-  {
-    category: "website",
-    prompt: "Build a Component Pack for a web app with navigation, tables, status cards, and dialogs.",
-  },
-  {
-    category: "project",
-    prompt: "Show a developer deploying a web app, checking its health, and responding to an alert with realistic metrics.",
-  },
-];
-
-export function directorQuickStartFallbackExamples(): DirectorQuickStartExample[] {
-  return fallbackExamples.map((example) => ({ ...example }));
-}
-
 export function directorQuickStartUiExamples(
   examples: readonly DirectorQuickStartExample[],
 ): DirectorQuickStartUiExample[] {

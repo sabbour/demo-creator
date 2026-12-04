@@ -139,6 +139,20 @@ export function directorTimelineTerminalChanged(
   });
 }
 
+export function directorVisibleTimelineEntries(
+  entries: readonly DirectorTimelineEntry[],
+  creation: DirectorCreationState | null,
+): DirectorTimelineEntry[] {
+  if (!creation) return [...entries];
+  const creationMessages = new Set([
+    creation.draft.trim(),
+    creation.result?.nextAction?.requestText.trim() ?? "",
+  ].filter(Boolean));
+  return entries.filter((entry) =>
+    !creationMessages.has(entry.userMessage.trim()) ||
+    !entry.startKey?.includes(creation.attemptId));
+}
+
 export interface DirectorCandidateRetirementState<TResult> {
   mutationComplete: boolean;
   result?: TResult;
@@ -629,8 +643,13 @@ export function directorTimelineActivityView(
         : ["stopped", "cancelled", "interrupted"].includes(reportStatus ?? "") ? "stopped"
           : reportStatus === "running" ? "running"
             : undefined;
+  const terminalFailure = entry.status === "completed" &&
+    entry.assistantUpdates.some((update) =>
+      update.statusLabel === "completed" &&
+      /\b(failed|blocked|could not|couldn[’']t|wasn[’']t|not built|stopped before)\b/iu.test(update.message));
   const status: PackChatActivityViewState["status"] =
-    reportedStatus ?? (running ? "running"
+    terminalFailure ? "error"
+      : reportedStatus ?? (running ? "running"
       : entry.status === "completed" ? "complete"
         : entry.status === "failed" ? "error"
           : "stopped");

@@ -91,6 +91,15 @@ export interface DirectorCreationServiceOptions {
     revision: number;
     warnings: string[];
   }>;
+  findReusablePack?(
+    proposal: Extract<DirectorCreationProposal, { kind: "pack" }>,
+  ): Promise<{
+    ownerId: string;
+    packId: string;
+    workspaceId: string;
+    revision: number;
+    warnings: string[];
+  } | null>;
   onPackCreated?(state: DirectorCreationState): Promise<void>;
   now?: () => Date;
 }
@@ -552,7 +561,8 @@ export class DirectorCreationService {
         this.states.set(state.attemptId, { state: bound });
         await this.persist(bound);
       });
-      const result = await this.options.createPack(state.proposal, {
+      const reusable = await this.options.findReusablePack?.(state.proposal);
+      const result = reusable ?? await this.options.createPack(state.proposal, {
         attemptId: state.attemptId,
         intakeId,
         expectedWorkspaceId,

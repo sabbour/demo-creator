@@ -169,6 +169,186 @@ test("Director projection includes a closed Project with verified unfinished wor
   assert.equal(result.work[0]?.taskId, task.agentTaskId);
 });
 
+for (const [status, expected] of [
+  ["running", "running"],
+  ["failed", "interrupted"],
+] as const) {
+  test(`Director projection maps a ${status} Pack timeline entry to ${expected}`, async () => {
+    const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+    registerDirectorIpc({
+      ipcMain: {
+        handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+          handlers.set(channel, handler),
+      } as never,
+      requireTrustedWindow: () => ({}),
+      listRecentProjects: async () => ({ entries: [], error: null }),
+      getOpenProject: () => null,
+      resolveProject: async () => null as never,
+      metadata: { listConversations: async () => [] } as never,
+      agentTasks: {
+        refresh: async () => {},
+        refreshPack: async () => {},
+        listPackConversations: async () => [],
+      } as never,
+      listPackInventory: async () => [{
+        ownerId: "icon-pack",
+        label: "Azure Icons",
+        lifecycle: "draft",
+        packKind: "icons",
+        revision: 2,
+        state: "idle",
+        updatedAt: "2026-12-01T11:00:00.000Z",
+      }],
+      listPackOwners: async () => [{ packId: "icon-pack", packLabel: "Azure Icons", packKind: "icons" }],
+      listDirectorTimeline: () => [{
+        id: `entry-${status}`,
+        requestId: `request-${status}`,
+        ownerId: "icon-pack",
+        ownerKind: "pack",
+        ownerLabel: "Azure Icons",
+        routeKey: "pack:icon-pack",
+        target: { kind: "pack", packId: "icon-pack", lifecycle: "draft" },
+        userMessage: "Build the Pack.",
+        status,
+        assistantUpdates: [],
+        createdAt: "2026-12-01T11:58:00.000Z",
+        updatedAt: "2026-12-01T11:59:00.000Z",
+      }],
+      copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+      onInvalidate: () => {},
+      now: () => now,
+    });
+
+    const result = await handlers.get(directorIpcChannels.load)!({} as IpcMainInvokeEvent) as DirectorProjection;
+    assert.equal(result.owners.find((owner) => owner.id === "icon-pack")?.state, expected);
+    const rows = result.work.filter((row) => row.ownerId === "icon-pack");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.state, expected);
+    assert.equal(rows[0]?.routeKey, "pack:icon-pack");
+    assert.notEqual(rows[0]?.id, "pack:icon-pack:workspace");
+  });
+}
+
+test("Director Pack owner keeps Needs you priority over a running timeline entry", async () => {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+  registerDirectorIpc({
+    ipcMain: {
+      handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+        handlers.set(channel, handler),
+    } as never,
+    requireTrustedWindow: () => ({}),
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    getOpenProject: () => null,
+    resolveProject: async () => null as never,
+    metadata: { listConversations: async () => [] } as never,
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => {},
+      listPackConversations: async () => [record({
+        id: "pack-needs-you",
+        ownerId: "icon-pack",
+        ownerType: "pack",
+        taskState: "failed",
+        status: "needs-you",
+      })],
+    } as never,
+    listPackInventory: async () => [{
+      ownerId: "icon-pack",
+      label: "Azure Icons",
+      lifecycle: "draft",
+      packKind: "icons",
+      revision: 2,
+      state: "idle",
+      updatedAt: "2026-12-01T11:00:00.000Z",
+    }],
+    listPackOwners: async () => [{
+      packId: "icon-pack",
+      packLabel: "Azure Icons",
+      packKind: "icons",
+    }],
+    listDirectorTimeline: () => [{
+      id: "entry-running",
+      requestId: "request-running",
+      ownerId: "icon-pack",
+      ownerKind: "pack",
+      ownerLabel: "Azure Icons",
+      routeKey: "pack:icon-pack",
+      target: { kind: "pack", packId: "icon-pack", lifecycle: "draft" },
+      userMessage: "Build the Pack.",
+      status: "running",
+      assistantUpdates: [],
+      createdAt: "2026-12-01T11:58:00.000Z",
+      updatedAt: "2026-12-01T11:59:00.000Z",
+    }],
+    copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+    onInvalidate: () => {},
+    now: () => now,
+  });
+
+  test("Director projection includes pending inbox decisions in Needs you", async () => {
+    const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+    registerDirectorIpc({
+      ipcMain: {
+        handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+          handlers.set(channel, handler),
+      } as never,
+      requireTrustedWindow: () => ({}),
+      listRecentProjects: async () => ({ entries: [], error: null }),
+      getOpenProject: () => null,
+      resolveProject: async () => null as never,
+      metadata: { listConversations: async () => [] } as never,
+      agentTasks: {
+        refresh: async () => {},
+        refreshPack: async () => {},
+        listPackConversations: async () => [],
+      } as never,
+      listPackInventory: async () => [{
+        ownerId: "icon-pack",
+        label: "Azure",
+        lifecycle: "draft",
+        packKind: "icons",
+        revision: 2,
+        state: "idle",
+        updatedAt: "2026-12-01T11:00:00.000Z",
+      }],
+      listPackOwners: async () => [],
+      listPendingDecisions: () => [{
+        id: "browser-approval:origin-1",
+        sourceKind: "browser-approval",
+        sourceId: "origin-1",
+        owner: {
+          id: "icon-pack",
+          kind: "pack",
+          label: "Azure",
+          routeKey: "pack:icon-pack",
+        },
+        question: "Allow access to iconcloud.design?",
+        reason: "The Pack needs site access.",
+        actions: [{ id: "allow", label: "Allow" }],
+        state: "pending",
+        revision: 1,
+        createdAt: "2026-12-01T11:58:00.000Z",
+        updatedAt: "2026-12-01T11:59:00.000Z",
+        actionable: true,
+      }],
+      copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+      onInvalidate: () => {},
+    });
+    const result = await handlers.get(directorIpcChannels.load)!(
+      {} as IpcMainInvokeEvent,
+    ) as DirectorProjection;
+    assert.equal(result.owners.find((owner) => owner.id === "icon-pack")?.state, "needs-you");
+    assert.ok(result.work.some((row) =>
+      row.ownerId === "icon-pack" && row.state === "needs-you" &&
+      row.id === "decision:browser-approval:origin-1"));
+  });
+
+  const result = await handlers.get(directorIpcChannels.load)!(
+    {} as IpcMainInvokeEvent,
+  ) as DirectorProjection;
+  assert.equal(result.owners.find((owner) => owner.id === "icon-pack")?.state, "needs-you");
+});
+
 test("Director shared helpers expire evidence and reject an older replacement revision", () => {
   const current: DirectorProjection = {
     revision: 4,
@@ -200,3 +380,65 @@ test("Director shared helpers expire evidence and reject an older replacement re
   const late = { ...current, revision: 3 };
   assert.strictEqual(acceptDirectorProjection(current, late), current);
 });
+
+test("Director projection attaches live Pack browser activity to the owning running Pack row only", async () => {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+  registerDirectorIpc({
+    ipcMain: {
+      handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+        handlers.set(channel, handler),
+    } as never,
+    requireTrustedWindow: () => ({}),
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    getOpenProject: () => null,
+    resolveProject: async () => null as never,
+    metadata: { listConversations: async () => [] } as never,
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => {},
+      listPackConversations: async () => [],
+    } as never,
+    listPackInventory: async () => [
+      {
+        ownerId: "icon-pack",
+        label: "Azure Icons",
+        lifecycle: "draft",
+        packKind: "icons",
+        revision: 2,
+        state: "running",
+        updatedAt: "2026-12-01T11:59:00.000Z",
+      },
+      {
+        ownerId: "other-pack",
+        label: "Other Pack",
+        lifecycle: "draft",
+        packKind: "icons",
+        revision: 1,
+        state: "idle",
+        updatedAt: "2026-12-01T11:50:00.000Z",
+      },
+    ],
+    listPackOwners: async () => [],
+    getPackBrowserActivity: () => ({
+      browserId: "b-1",
+      tabId: "tab-1",
+      site: "iconcloud.design",
+      pageLabel: "Fluent Icons",
+      thumbnailDataUrl: "data:image/jpeg;base64,abc",
+      ownerId: "icon-pack",
+      ownerGeneration: 1,
+    }),
+    copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+    onInvalidate: () => {},
+  });
+  const result = await handlers.get(directorIpcChannels.load)!(
+    {} as IpcMainInvokeEvent,
+  ) as DirectorProjection;
+  const iconRow = result.work.find((row) => row.ownerId === "icon-pack");
+  const otherRow = result.work.find((row) => row.ownerId === "other-pack");
+  assert.equal(iconRow?.browserActivity?.site, "iconcloud.design");
+  assert.equal(iconRow?.browserActivity?.pageLabel, "Fluent Icons");
+  assert.equal(iconRow?.browserActivity?.thumbnailDataUrl, "data:image/jpeg;base64,abc");
+  assert.equal(otherRow?.browserActivity, undefined);
+});
+
