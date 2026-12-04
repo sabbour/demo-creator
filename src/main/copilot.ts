@@ -31,6 +31,10 @@ import {
 } from "../shared/welcome-chat.js";
 import type { Story } from "../shared/model.js";
 import {
+  directorQuickStartExamplesSchema,
+  type DirectorQuickStartExample,
+} from "../shared/director.js";
+import {
   generatedChatResponseSchema,
   generatedStorySchema,
   normalizeGeneratedChatResponse,
@@ -1660,6 +1664,32 @@ export class CopilotService {
       throw new Error("Add a project description before you request a draft.");
     }
     return this.generateStory(description, modelId, draftInstructions);
+  }
+
+  async generateDirectorQuickStarts(
+    modelId: string,
+    signal: AbortSignal,
+    instructions?: string,
+  ): Promise<DirectorQuickStartExample[]> {
+    const resolvedInstructions = instructions ??
+      (await import("./director-quick-starts.js")).directorQuickStartInstructions;
+    if (typeof resolvedInstructions !== "string" || !resolvedInstructions.trim()) {
+      throw new Error("Quick-start instructions are required.");
+    }
+    return this.generateWithSchema(
+      JSON.stringify({ categories: ["icons", "website", "project"] }),
+      modelId,
+      resolvedInstructions,
+      directorQuickStartExamplesSchema,
+      (value) => directorQuickStartExamplesSchema.parse(value),
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      false,
+      signal,
+    );
   }
 
   async generateWelcomeProject(

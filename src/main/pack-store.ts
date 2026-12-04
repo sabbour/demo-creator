@@ -338,14 +338,8 @@ export class PackStore {
       throw new Error("The saved Pack workspace changed. Reload before saving.");
     }
 
-    const resolvedTarget = path.resolve(directory, relativePath);
-    const canonicalRoot = path.resolve(directory);
-    const rel = path.relative(canonicalRoot, resolvedTarget);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new Error("The Pack file path escapes the workspace root.");
-    }
-    await this.ensureDirectory(path.dirname(resolvedTarget));
-    await this.atomicWrite(resolvedTarget, Buffer.from(text, "utf8"), true);
+    const targetPath = await this.resolveSafeDraftTargetPath(directory, relativePath);
+    await this.atomicWrite(targetPath, Buffer.from(text, "utf8"), true);
 
     const nextSnapshot: PackWorkspaceSnapshotV1 = {
       ...current,
@@ -861,7 +855,7 @@ export class PackStore {
       ...manifest.files.filter((file) => file.role === "test-evidence").map((file) => file.path),
       ...manifest.bundledDependencyIcons.flatMap((icon) =>
         [icon.filePath, icon.originalFilePath]),
-      ...(manifest.consumerManifestPath ? [manifest.consumerManifestPath] : []),
+      ...manifest.files.filter((file) => file.path.startsWith("consumer/")).map((file) => file.path),
     ]);
     if (JSON.stringify(authorableComponents) !== JSON.stringify(candidate.output.components) ||
         expectedPaths.size !== manifest.files.length ||
@@ -1140,6 +1134,67 @@ export class PackStore {
   private legacyDraftFileName(candidateId: string, revision: number, candidateHash: string): string {
     const key = this.sha256(new TextEncoder().encode(`${candidateId}\0${revision}\0${candidateHash}`));
     return `candidate-${key}.json`;
+  }
+
+  private async resolveCanonicalPath(target: string): Promise<string> {
+    return this.fileSystem.realpath ? await this.fileSystem.realpath(target) : path.resolve(target);
+  }
+
+  private async lstatIfExists(target: string): Promise<Awaited<ReturnType<PackStoreFileSystem["lstat"]>> | null> {
+    try {
+      return await this.fileSystem.lstat(target);
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw error;
+    }
+  }
+
+  private isInsideRoot(canonicalRoot: string, canonicalTarget: string, allowRoot: boolean): boolean {
+    const relative = path.relative(canonicalRoot, canonicalTarget);
+    if (relative === "") return allowRoot;
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  }
+
+  private async resolveSafeDraftTargetPath(directory: string, relativePath: string): Promise<string> {
+    if (!relativePath || relativePath.includes("\0") || relativePath.includes(":") || path.isAbsolute(relativePath)) {
+      throw new Error("The Pack file path escapes the workspace root.");
+    }
+    const parts = relativePath.split(/[\\/]+/);
+    for (const part of parts) {
+      if (!part || part === "." || part === "..") {
+        throw new Error("The Pack file path escapes the workspace root.");
+      }
+    }
+
+    const canonicalRoot = await this.resolveCanonicalPath(directory);
+    let currentPath = canonicalRoot;
+    for (let i = 0; i < parts.length; i++) {
+      currentPath = path.join(currentPath, parts[i]!);
+      const isLast = i === parts.length - 1;
+      const info = await this.lstatIfExists(currentPath);
+      if (!info) continue;
+      if (info.isSymbolicLink()) {
+        throw new Error("Symbolic links and reparse points are not allowed.");
+      }
+      if (!isLast && !info.isDirectory()) {
+        throw new Error("The Pack workspace path is not a regular directory.");
+      }
+      if (isLast && !info.isFile()) {
+        throw new Error("A Pack workspace file is not a regular file.");
+      }
+      const canonicalEntry = await this.resolveCanonicalPath(currentPath);
+      if (!this.isInsideRoot(canonicalRoot, canonicalEntry, false)) {
+        throw new Error("The Pack file path escapes the workspace root.");
+      }
+    }
+
+    const parentDirectory = path.dirname(currentPath);
+    await this.ensureDirectory(parentDirectory);
+    const canonicalParent = await this.resolveCanonicalPath(parentDirectory);
+    if (!this.isInsideRoot(canonicalRoot, canonicalParent, true)) {
+      throw new Error("The Pack file path escapes the workspace root.");
+    }
+    return currentPath;
   }
 
   private async ensureDirectory(directory: string): Promise<void> {

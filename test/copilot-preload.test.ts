@@ -41,6 +41,14 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   });
   assert.equal(await api.generateDescriptionDraft("edition-1", "gpt-6.1-sol", "version", "session", "user"), response);
   assert.deepEqual(calls.pop(), ["copilot:generate-description-draft", "edition-1", "gpt-6.1-sol", "version", "session", "user"]);
+  const quickStartRequest = {
+    requestId: "00000000-0000-4000-8000-000000000101",
+    modelId: "gpt-6.1-sol",
+  };
+  await api.generateDirectorQuickStarts(quickStartRequest);
+  assert.deepEqual(calls.pop(), ["director:generate-quick-starts", quickStartRequest]);
+  await api.cancelDirectorQuickStarts({ requestId: quickStartRequest.requestId });
+  assert.deepEqual(calls.pop(), ["director:cancel-quick-starts", { requestId: quickStartRequest.requestId }]);
   const received: ChatStreamEvent[] = [];
   const unsubscribe = api.onChatStream((event) => received.push(event));
   const streamEvent: ChatStreamEvent = {

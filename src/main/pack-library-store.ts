@@ -7,6 +7,7 @@ import {
   packLimitsDependencyV1,
   packLimitsIconCollectionV2,
   packLibraryRecordSchemaV1,
+  packVersionSchema,
   type PackLibraryRecordV1,
   type PackManifestV1,
   packDependencyPinSchemaV1,
@@ -35,9 +36,12 @@ import {
 import type { PackIconCollectionDraftPackageV2 } from "../shared/pack-icon-collection.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
 import { transformSafeSvgIds } from "./safe-media.js";
-import { packDependencyConsumerManifestSchemaV2, type PackDependencyConsumerManifestV2 } from "../shared/pack-dependency.js";
+import { packConsumerManifestSchemaV2, type PackConsumerManifestV2 } from "../shared/pack-consumer.js";
 import type { ProjectPackDependencyInspection } from "../shared/project-ipc.js";
-import { z } from "zod";
+import {
+  portablePackLibraryRecordSchemaV1,
+  type PortablePackLibraryRecordV1,
+} from "../shared/pack-exchange.js";
 
 export interface PackLibraryFileSystem {
   mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>;
@@ -87,18 +91,16 @@ export interface PackDependencyUseV1 {
   version: string;
 }
 
-export const portablePackLibraryRecordSchemaV1 = z.strictObject({
-  schemaVersion: z.literal(1),
-  packId: z.string(),
-  version: z.string(),
-  contentHash: z.string(),
-  inspectedValidationHashes: z.array(z.strictObject({
-    validationId: z.string(),
-    sha256: z.string(),
-  })).min(1).max(128),
-});
+export { portablePackLibraryRecordSchemaV1, type PortablePackLibraryRecordV1 };
 
-export type PortablePackLibraryRecordV1 = z.infer<typeof portablePackLibraryRecordSchemaV1>;
+export interface PackExchangeLoadedPackage {
+  kind: "components" | "icons";
+  record: PackLibraryRecordV1;
+  manifest: PackManifest;
+  manifestYaml: string;
+  files: PackDraftPackageV1["files"];
+  portableRecord: PortablePackLibraryRecordV1;
+}
 
 export type PackImportOutcome =
   | { kind: "imported"; record: PackLibraryRecordV1 }
@@ -372,6 +374,7 @@ export class PackLibraryStore {
     draft: PackDraftPackageV1 | PackIconCollectionDraftPackageV2,
     signal?: AbortSignal,
   ): Promise<PackImportOutcome> {
+      if (signal?.aborted) throw new Error("Pack import was cancelled.");
       const portable = portablePackLibraryRecordSchemaV1.parse(portableValue);
       const manifestYaml = draft.manifestYaml;
       const parsedManifest = parsePackManifestYamlForFormat(manifestYaml, this.sha256);
@@ -383,6 +386,9 @@ export class PackLibraryStore {
           (draft as PackDraftPackageV1).files.map((file) => ({ ...file, kind: "file" as const })),
           this.sha256,
         );
+        if (JSON.stringify(inspected.manifest) !== JSON.stringify((draft as PackDraftPackageV1).manifest)) {
+          throw new Error("The Pack manifest changed during inspection.");
+        }
         contentHash = inspected.contentHash;
         inspectedValidationHashes = validationHashes(inspected.manifest, this.sha256);
         await this.verifyComponentPackDependencies(
@@ -623,6 +629,53 @@ export class PackLibraryStore {
     return { ...stored, record: validated };
   }
 
+  async loadForExchange(packId: string, version: string): Promise<PackExchangeLoadedPackage> {
+    const safePackId = packIdSchema.parse(packId);
+    const safeVersion = packVersionSchema.parse(version);
+    const key = packageKey(safePackId, safeVersion, this.sha256);
+    const recordPath = path.join(this.recordRoot, `${key}.json`);
+    const recordBytes = await this.readRegularFile(recordPath);
+    if (!recordBytes) {
+      throw new Error(`Accepted Pack "${safePackId}" version "${safeVersion}" was not found.`);
+    }
+    let rawRecord: unknown;
+    try {
+      rawRecord = JSON.parse(recordBytes.toString("utf8"));
+    } catch {
+      throw new Error("The accepted Pack record is not valid JSON.");
+    }
+    const record = packLibraryRecordSchemaV1.parse(rawRecord);
+    if (record.packId !== safePackId || record.version !== safeVersion ||
+        record.packageLocator !== `pack-${key.slice(0, 48)}`) {
+      throw new Error("The accepted Pack identity is invalid.");
+    }
+    const manifestHeader = await this.readLibraryManifest(record);
+    const kind = manifestHeader.schemaVersion === 2 && manifestHeader.kind === "icon-collection"
+      ? "icons" as const
+      : "components" as const;
+    const loaded = kind === "icons"
+      ? await this.loadIconCollection(safePackId, safeVersion)
+      : await this.load(safePackId, safeVersion);
+    if (!loaded) {
+      throw new Error(`Accepted Pack "${safePackId}" version "${safeVersion}" is missing.`);
+    }
+    const portableRecord = portablePackLibraryRecordSchemaV1.parse({
+      schemaVersion: 1,
+      packId: loaded.record.packId,
+      version: loaded.record.version,
+      contentHash: loaded.record.contentHash,
+      inspectedValidationHashes: loaded.record.inspectedValidationHashes,
+    });
+    return {
+      kind,
+      record: loaded.record,
+      manifest: loaded.manifest,
+      manifestYaml: loaded.manifestYaml,
+      files: loaded.files,
+      portableRecord,
+    };
+  }
+
   async resolveAcceptedPackageDirectory(packId: string, version: string): Promise<string | null> {
     packIdSchema.parse(packId);
     if (!version || version.includes("/") || version.includes("\\") || version.includes("..")) {
@@ -799,10 +852,10 @@ export class PackLibraryStore {
       }
       const dependency = await this.loadIconCollection(pin.packId, pin.version);
       if (!dependency) {
-        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" is missing.`);
+        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" (expected hash ${pin.contentHash}) is missing.`);
       }
       if (dependency.record.contentHash !== pin.contentHash) {
-        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" changed content.`);
+        throw new Error(`Dependency Pack "${pin.packId}" version "${pin.version}" changed content (expected hash ${pin.contentHash}).`);
       }
       const files = new Map(dependency.files.map((file) => [file.path, file.bytes]));
       const receipts = new Map(dependency.manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
@@ -1024,7 +1077,13 @@ export class PackLibraryStore {
           throw new Error(`Dependency icon "${usage.packId}/${usage.iconId}" is missing from the pinned inventory.`);
         }
       }
-      const consumer: PackDependencyConsumerManifestV2 = {
+      const existingConsumer = draft.files.find((file) => file.path === "consumer/manifest.json");
+      if (!existingConsumer) throw new Error("The Component Pack consumer manifest is missing.");
+      const parsedConsumer = packConsumerManifestSchemaV2.parse(
+        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(existingConsumer.bytes)),
+      );
+      const consumer: PackConsumerManifestV2 = {
+        ...parsedConsumer,
         schemaVersion: 2,
         packId: draft.manifest.identity.packId,
         packVersion: draft.manifest.identity.version,
@@ -1036,10 +1095,10 @@ export class PackLibraryStore {
           filePath: icon.filePath,
         })),
         componentIconUsage,
-        templateIconUsage: [],
+        templateIconUsage: parsedConsumer.templateIconUsage,
       };
       const consumerBytes = new TextEncoder().encode(JSON.stringify(
-        packDependencyConsumerManifestSchemaV2.parse(consumer), null, 2));
+        packConsumerManifestSchemaV2.parse(consumer), null, 2));
       files.push({ path: "consumer/manifest.json", bytes: consumerBytes });
       inventory.push({
         path: "consumer/manifest.json",

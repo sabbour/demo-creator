@@ -1,4 +1,5 @@
 import type { ConversationRecord } from "./conversation.js";
+import { z } from "zod";
 
 export const directorIpcChannels = {
   load: "director:load",
@@ -10,7 +11,75 @@ export const directorIpcChannels = {
   retireProjectCandidate: "director:retire-project-candidate",
   loadTimeline: "director:load-timeline",
   timelineChanged: "director:timeline-changed",
+  generateQuickStarts: "director:generate-quick-starts",
+  cancelQuickStarts: "director:cancel-quick-starts",
 } as const;
+
+export const directorQuickStartCategories = ["icons", "website", "project"] as const;
+
+export type DirectorQuickStartCategory = (typeof directorQuickStartCategories)[number];
+
+export interface DirectorQuickStartExample {
+  category: DirectorQuickStartCategory;
+  prompt: string;
+}
+
+export interface DirectorQuickStartGenerateRequest {
+  requestId: string;
+  modelId: string;
+}
+
+export interface DirectorQuickStartGenerateResponse {
+  requestId: string;
+  examples: DirectorQuickStartExample[];
+}
+
+export interface DirectorQuickStartCancelRequest {
+  requestId: string;
+}
+
+export const directorQuickStartGenerateRequestSchema = z.strictObject({
+  requestId: z.string().uuid(),
+  modelId: z.string().trim().min(1).max(200),
+});
+
+export const directorQuickStartCancelRequestSchema = z.strictObject({
+  requestId: z.string().uuid(),
+});
+
+export const directorQuickStartExampleSchema = z.strictObject({
+  category: z.enum(directorQuickStartCategories),
+  prompt: z.string()
+    .trim()
+    .min(10, "Each quick-start prompt must be at least 10 characters.")
+    .max(500, "Each quick-start prompt must be 500 characters or fewer.")
+    .refine(
+      (value) => !/[\u0000-\u001f\u007f]/u.test(value),
+      "Quick-start prompts must be plain text without control characters.",
+    ),
+});
+
+export const directorQuickStartExamplesSchema = z.array(directorQuickStartExampleSchema)
+  .length(3)
+  .superRefine((examples, context) => {
+    for (const category of directorQuickStartCategories) {
+      if (examples.filter((example) => example.category === category).length !== 1) {
+        context.addIssue({
+          code: "custom",
+          path: ["examples"],
+          message: `The response must contain exactly one ${category} example.`,
+        });
+      }
+    }
+    const normalized = new Set(examples.map((example) => example.prompt.trim().toLowerCase()));
+    if (normalized.size !== examples.length) {
+      context.addIssue({
+        code: "custom",
+        path: ["examples"],
+        message: "Quick-start examples must be distinct across categories.",
+      });
+    }
+  });
 
 export type DirectorOwnerKind = "project" | "pack";
 export type DirectorWorkState =

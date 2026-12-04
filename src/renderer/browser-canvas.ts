@@ -462,14 +462,17 @@ function createBrowserTabs(props: BrowserCanvasProps): HTMLElement {
   tabs.className = "browser-agent-tabs";
   tabs.setAttribute("role", "tablist");
   tabs.setAttribute("aria-label", "Workspace browser tabs");
-  for (const tab of props.agentState.tabs ?? []) {
+  const openTabs = props.agentState.tabs ?? [];
+  const labels = browserTabLabels(openTabs);
+  for (let index = 0; index < openTabs.length; index++) {
+    const tab = openTabs[index]!;
     const item = document.createElement("button");
     item.type = "button";
     item.className = `browser-agent-tab${tab.active ? " active" : ""}`;
     item.setAttribute("role", "tab");
     item.setAttribute("aria-selected", String(tab.active));
     item.tabIndex = tab.active ? 0 : -1;
-    item.textContent = safeHost(tab.address);
+    item.textContent = labels[index]!;
     item.title = tab.address;
     item.addEventListener("click", () => { void props.onSelectTab(tab.tabId); });
     item.addEventListener("keydown", (event) => {
@@ -602,4 +605,32 @@ function safeHost(address: string): string {
   } catch {
     return address;
   }
+}
+
+export function browserTabLabels(
+  tabs: readonly { address: string }[],
+): string[] {
+  const hosts = tabs.map((tab) => safeHost(tab.address));
+  const hostCounts = new Map<string, number>();
+  for (const host of hosts) hostCounts.set(host, (hostCounts.get(host) ?? 0) + 1);
+  const base = tabs.map((tab, index) => {
+    const host = hosts[index]!;
+    if ((hostCounts.get(host) ?? 0) < 2) return host;
+    try {
+      const url = new URL(tab.address);
+      return `${host} · ${url.pathname || "/"}${url.search}${url.hash}`;
+    } catch {
+      return tab.address;
+    }
+  });
+  const totals = new Map<string, number>();
+  const seen = new Map<string, number>();
+  for (const label of base) totals.set(label, (totals.get(label) ?? 0) + 1);
+  return base.map((label) => {
+    const total = totals.get(label) ?? 0;
+    if (total < 2) return label;
+    const occurrence = (seen.get(label) ?? 0) + 1;
+    seen.set(label, occurrence);
+    return `${label} · ${occurrence}`;
+  });
 }

@@ -4230,6 +4230,86 @@ summary:focus-visible {
   gap: 8px;
 }
 
+.director-examples {
+  display: grid;
+  width: 100%;
+  gap: 10px;
+}
+
+.director-quick-start-status,
+.director-quick-start-error {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.director-quick-start-status {
+  color: var(--muted);
+}
+
+.director-quick-start-error {
+  color: var(--colorPaletteRedForeground1);
+}
+
+.director-example-choices,
+.director-prompt-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.director-example-choice.fui-Button,
+.director-prompt-preview-controls .fui-Button {
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.director-prompt-preview {
+  display: grid;
+  overflow: hidden;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--surface);
+}
+
+.director-prompt-preview:focus-visible {
+  outline: 2px solid var(--colorBrandStroke1);
+  outline-offset: 2px;
+}
+
+.director-prompt-preview-select.fui-Button {
+  display: grid;
+  width: 100%;
+  min-height: 58px;
+  justify-content: stretch;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  white-space: normal;
+}
+
+.director-prompt-preview-category {
+  color: var(--colorBrandForeground1);
+  font-size: 12px;
+  font-weight: var(--fontWeightSemibold);
+}
+
+.director-prompt-preview-select > span:last-child {
+  min-height: 40px;
+  color: var(--colorNeutralForeground1);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.director-prompt-preview-controls {
+  justify-content: flex-end;
+}
+
 .director-quick-start.fui-Button {
   min-height: 32px;
   padding: 5px 12px;
@@ -4426,7 +4506,8 @@ summary:focus-visible {
 }
 
 .director-worker-card,
-.director-worker-approval {
+.director-worker-approval,
+.director-worker-child-controls {
   display: flex;
   flex-direction: column;
   gap: var(--size60);
@@ -4434,6 +4515,10 @@ summary:focus-visible {
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusMedium);
   background: var(--colorNeutralBackground2);
+}
+
+.director-worker-child-controls {
+  margin: 0 0 var(--size120);
 }
 
 .director-worker-actions {

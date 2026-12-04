@@ -79,11 +79,21 @@ export interface ArchiveTreeBudget {
   streamedBytesUsed: number;
 }
 
+export interface ArchiveReaderLimits {
+  readonly maxZipDownloadBytes: number;
+  readonly maxTreeEntries: number;
+  readonly maxTreeExpandedBytes: number;
+  readonly maxEntryExpandedBytes: number;
+  readonly maxExpansionRatio: number;
+  readonly maxArchiveLevels: number;
+}
+
 export interface IndexedZipArchive {
   readonly archiveId: string;
   readonly depth: number;
   readonly scratchFilePath: string;
   readonly treeBudget: ArchiveTreeBudget;
+  readonly limits?: ArchiveReaderLimits;
   readonly entries: readonly IndexedArchiveEntry[];
   readonly entriesById: ReadonlyMap<string, IndexedArchiveEntry>;
   readonly entriesByPath: ReadonlyMap<string, IndexedArchiveEntry>;
@@ -296,7 +306,11 @@ async function openYauzlZip(filePath: string, maxFileBytes: number): Promise<Zip
   });
 }
 
-function assertEntryMetadataAllowed(entry: Entry, validated: ValidatedEntryPath): void {
+function assertEntryMetadataAllowed(
+  entry: Entry,
+  validated: ValidatedEntryPath,
+  limits: ArchiveReaderLimits = ARCHIVE_LIMITS,
+): void {
   const safePath = validated.path;
   if (entry.isEncrypted() || (entry.generalPurposeBitFlag & 0x40) !== 0) {
     throw new ArchiveReaderError("ARCHIVE_ENCRYPTED", "Encrypted ZIP entries are not supported.", {
@@ -347,20 +361,20 @@ function assertEntryMetadataAllowed(entry: Entry, validated: ValidatedEntryPath)
       entryPath: safePath,
     });
   }
-  if (entry.uncompressedSize > ARCHIVE_LIMITS.maxEntryExpandedBytes) {
+  if (entry.uncompressedSize > limits.maxEntryExpandedBytes) {
     throw new ArchiveReaderError(
       "ARCHIVE_LIMIT",
-      "An archive entry exceeds the 32 MiB expanded size limit.",
-      { entryPath: safePath, limitBytes: ARCHIVE_LIMITS.maxEntryExpandedBytes },
+      `An archive entry exceeds the ${Math.round(limits.maxEntryExpandedBytes / (1024 * 1024))} MiB expanded size limit.`,
+      { entryPath: safePath, limitBytes: limits.maxEntryExpandedBytes },
     );
   }
   if (!validated.isDirectory && entry.uncompressedSize > 0) {
     if (entry.compressedSize === 0 ||
-        entry.uncompressedSize > entry.compressedSize * ARCHIVE_LIMITS.maxExpansionRatio) {
+        entry.uncompressedSize > entry.compressedSize * limits.maxExpansionRatio) {
       throw new ArchiveReaderError(
         "ARCHIVE_LIMIT",
-        "An archive entry exceeds the 200:1 expansion ratio limit.",
-        { entryPath: safePath, limit: ARCHIVE_LIMITS.maxExpansionRatio },
+        `An archive entry exceeds the ${limits.maxExpansionRatio}:1 expansion ratio limit.`,
+        { entryPath: safePath, limit: limits.maxExpansionRatio },
       );
     }
   }
@@ -372,14 +386,23 @@ export async function indexZipArchive(options: {
   depth: number;
   treeBudget: ArchiveTreeBudget;
   mintEntryId: () => string;
+  limits?: Partial<ArchiveReaderLimits>;
   signal?: AbortSignal;
   onProgress?: (entriesChecked: number) => void;
 }): Promise<IndexedZipArchive> {
-  if (options.depth > ARCHIVE_LIMITS.maxArchiveLevels) {
+  const limits: ArchiveReaderLimits = {
+    maxZipDownloadBytes: options.limits?.maxZipDownloadBytes ?? ARCHIVE_LIMITS.maxZipDownloadBytes,
+    maxTreeEntries: options.limits?.maxTreeEntries ?? ARCHIVE_LIMITS.maxTreeEntries,
+    maxTreeExpandedBytes: options.limits?.maxTreeExpandedBytes ?? ARCHIVE_LIMITS.maxTreeExpandedBytes,
+    maxEntryExpandedBytes: options.limits?.maxEntryExpandedBytes ?? ARCHIVE_LIMITS.maxEntryExpandedBytes,
+    maxExpansionRatio: options.limits?.maxExpansionRatio ?? ARCHIVE_LIMITS.maxExpansionRatio,
+    maxArchiveLevels: options.limits?.maxArchiveLevels ?? ARCHIVE_LIMITS.maxArchiveLevels,
+  };
+  if (options.depth > limits.maxArchiveLevels) {
     throw new ArchiveReaderError(
       "ARCHIVE_DEPTH_LIMIT",
       "Archives nested deeper than two levels cannot be opened.",
-      { limit: ARCHIVE_LIMITS.maxArchiveLevels },
+      { limit: limits.maxArchiveLevels },
     );
   }
   if (options.signal?.aborted) {
@@ -387,8 +410,8 @@ export async function indexZipArchive(options: {
   }
 
   const maxFileBytes = options.depth === 1
-    ? ARCHIVE_LIMITS.maxZipDownloadBytes
-    : ARCHIVE_LIMITS.maxEntryExpandedBytes;
+    ? limits.maxZipDownloadBytes
+    : limits.maxEntryExpandedBytes;
   const zip = await openYauzlZip(options.filePath, maxFileBytes);
 
   const pendingEntries: Array<{ validated: ValidatedEntryPath; entry: Entry }> = [];
@@ -400,11 +423,11 @@ export async function indexZipArchive(options: {
   let archiveDeclaredCompressed = 0;
 
   try {
-    if (zip.entryCount > ARCHIVE_LIMITS.maxTreeEntries - options.treeBudget.entriesUsed) {
+    if (zip.entryCount > limits.maxTreeEntries - options.treeBudget.entriesUsed) {
       throw new ArchiveReaderError(
         "ARCHIVE_LIMIT",
-        "The archive exceeds the 10,000-entry limit.",
-        { limit: ARCHIVE_LIMITS.maxTreeEntries },
+        `The archive exceeds the ${limits.maxTreeEntries.toLocaleString("en-US")}-entry limit.`,
+        { limit: limits.maxTreeEntries },
       );
     }
 
@@ -429,11 +452,11 @@ export async function indexZipArchive(options: {
           if (options.signal?.aborted) {
             throw new ArchiveReaderError("CANCELLED", "Archive inspection stopped.");
           }
-          if (options.treeBudget.entriesUsed + pendingEntries.length + 1 > ARCHIVE_LIMITS.maxTreeEntries) {
+          if (options.treeBudget.entriesUsed + pendingEntries.length + 1 > limits.maxTreeEntries) {
             throw new ArchiveReaderError(
               "ARCHIVE_LIMIT",
-              "The archive exceeds the 10,000-entry limit.",
-              { limit: ARCHIVE_LIMITS.maxTreeEntries },
+              `The archive exceeds the ${limits.maxTreeEntries.toLocaleString("en-US")}-entry limit.`,
+              { limit: limits.maxTreeEntries },
             );
           }
 
@@ -441,7 +464,7 @@ export async function indexZipArchive(options: {
             ? entry.fileName
             : Buffer.from(entry.fileName).toString("utf8");
           const validated = validateArchiveEntryPath(rawName);
-          assertEntryMetadataAllowed(entry, validated);
+          assertEntryMetadataAllowed(entry, validated, limits);
 
           if (seenKeys.has(validated.normalizedKey)) {
             throw new ArchiveReaderError(
@@ -487,11 +510,11 @@ export async function indexZipArchive(options: {
           archiveDeclaredExpanded += entry.uncompressedSize;
           archiveDeclaredCompressed += entry.compressedSize;
           if (options.treeBudget.declaredExpandedBytesUsed + archiveDeclaredExpanded >
-              ARCHIVE_LIMITS.maxTreeExpandedBytes) {
+              limits.maxTreeExpandedBytes) {
             throw new ArchiveReaderError(
               "ARCHIVE_LIMIT",
-              "The archive exceeds the 256 MiB expanded byte limit.",
-              { entryPath: validated.path, limitBytes: ARCHIVE_LIMITS.maxTreeExpandedBytes },
+              `The archive exceeds the ${Math.round(limits.maxTreeExpandedBytes / (1024 * 1024))} MiB expanded byte limit.`,
+              { entryPath: validated.path, limitBytes: limits.maxTreeExpandedBytes },
             );
           }
 
@@ -517,11 +540,11 @@ export async function indexZipArchive(options: {
   }
   if (archiveDeclaredExpanded > 0 &&
       (archiveDeclaredCompressed === 0 ||
-        archiveDeclaredExpanded > archiveDeclaredCompressed * ARCHIVE_LIMITS.maxExpansionRatio)) {
+        archiveDeclaredExpanded > archiveDeclaredCompressed * limits.maxExpansionRatio)) {
     throw new ArchiveReaderError(
       "ARCHIVE_LIMIT",
-      "The archive exceeds the 200:1 expansion ratio limit.",
-      { limit: ARCHIVE_LIMITS.maxExpansionRatio },
+      `The archive exceeds the ${limits.maxExpansionRatio}:1 expansion ratio limit.`,
+      { limit: limits.maxExpansionRatio },
     );
   }
   for (const fileKey of fileKeys) {
@@ -566,6 +589,7 @@ export async function indexZipArchive(options: {
     depth: options.depth,
     scratchFilePath: options.filePath,
     treeBudget: options.treeBudget,
+    limits,
     entries,
     entriesById,
     entriesByPath,
@@ -581,9 +605,10 @@ export async function readZipEntriesBytes(
   },
 ): Promise<void> {
   if (!targets.length) return;
+  const limits = archive.limits ?? ARCHIVE_LIMITS;
   const maxFileBytes = archive.depth === 1
-    ? ARCHIVE_LIMITS.maxZipDownloadBytes
-    : ARCHIVE_LIMITS.maxEntryExpandedBytes;
+    ? limits.maxZipDownloadBytes
+    : limits.maxEntryExpandedBytes;
   const targetsByPath = new Map(targets.map((target) => [target.path, target]));
   const remainingPaths = new Set(targetsByPath.keys());
   const zip = await openYauzlZip(archive.scratchFilePath, maxFileBytes);
@@ -622,7 +647,7 @@ export async function readZipEntriesBytes(
           const validated = validateArchiveEntryPath(rawName);
           const target = targetsByPath.get(validated.path);
           if (!target) return;
-          assertEntryMetadataAllowed(entry, validated);
+          assertEntryMetadataAllowed(entry, validated, limits);
           if (entry.uncompressedSize !== target.sizeBytes ||
               entry.compressedSize !== target.compressedSizeBytes ||
               (entry.crc32 >>> 0) !== target.crc32) {
@@ -633,7 +658,7 @@ export async function readZipEntriesBytes(
             );
           }
 
-          const bytes = await streamEntryToBuffer(zip, entry, target, archive.treeBudget, options.signal);
+          const bytes = await streamEntryToBuffer(zip, entry, target, archive.treeBudget, limits, options.signal);
           remainingPaths.delete(target.path);
           await options.onEntry(target, bytes);
         })();
@@ -673,9 +698,10 @@ export async function extractSingleZipMemberToScratch(
       entryPath: target.path,
     });
   }
+  const limits = archive.limits ?? ARCHIVE_LIMITS;
   const maxFileBytes = archive.depth === 1
-    ? ARCHIVE_LIMITS.maxZipDownloadBytes
-    : ARCHIVE_LIMITS.maxEntryExpandedBytes;
+    ? limits.maxZipDownloadBytes
+    : limits.maxEntryExpandedBytes;
   const zip = await openYauzlZip(archive.scratchFilePath, maxFileBytes);
   const temporaryPath = `${destinationFilePath}.part`;
   await mkdir(path.dirname(destinationFilePath), { recursive: true, mode: 0o700 });
@@ -716,7 +742,7 @@ export async function extractSingleZipMemberToScratch(
             : Buffer.from(entry.fileName).toString("utf8");
           const validated = validateArchiveEntryPath(rawName);
           if (validated.path !== target.path) return false;
-          assertEntryMetadataAllowed(entry, validated);
+          assertEntryMetadataAllowed(entry, validated, limits);
           if (entry.uncompressedSize !== target.sizeBytes ||
               entry.compressedSize !== target.compressedSizeBytes ||
               (entry.crc32 >>> 0) !== target.crc32) {
@@ -728,7 +754,7 @@ export async function extractSingleZipMemberToScratch(
           }
 
           found = true;
-          await streamEntryToFile(zip, entry, target, archive.treeBudget, temporaryPath, options.signal, options.onChunkBytes);
+          await streamEntryToFile(zip, entry, target, archive.treeBudget, limits, temporaryPath, options.signal, options.onChunkBytes);
           await rename(temporaryPath, destinationFilePath);
           return true;
         })();
@@ -777,6 +803,7 @@ async function openEntryStream(zip: ZipFile, entry: Entry, entryPath: string): P
 function createBoundedVerifierStream(
   target: IndexedArchiveEntry,
   treeBudget: ArchiveTreeBudget,
+  limits: ArchiveReaderLimits = ARCHIVE_LIMITS,
   onChunkBytes?: (deltaBytes: number) => void,
 ): {
   transform: Transform;
@@ -784,12 +811,12 @@ function createBoundedVerifierStream(
 } {
   let actualBytes = 0;
   let runningCrc = 0;
-  const maxForEntry = Math.min(target.sizeBytes, ARCHIVE_LIMITS.maxEntryExpandedBytes);
+  const maxForEntry = Math.min(target.sizeBytes, limits.maxEntryExpandedBytes);
 
   const transform = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       actualBytes += chunk.byteLength;
-      if (actualBytes > maxForEntry || actualBytes > ARCHIVE_LIMITS.maxEntryExpandedBytes) {
+      if (actualBytes > maxForEntry || actualBytes > limits.maxEntryExpandedBytes) {
         callback(new ArchiveReaderError(
           "ARCHIVE_LIMIT",
           "The expanded archive entry exceeds its declared or allowed byte limit.",
@@ -801,24 +828,24 @@ function createBoundedVerifierStream(
         callback(new ArchiveReaderError(
           "ARCHIVE_LIMIT",
           "A nonempty archive entry has zero compressed bytes.",
-          { entryPath: target.path, limit: ARCHIVE_LIMITS.maxExpansionRatio },
+          { entryPath: target.path, limit: limits.maxExpansionRatio },
         ));
         return;
       }
       if (target.compressedSizeBytes > 0 &&
-          actualBytes > target.compressedSizeBytes * ARCHIVE_LIMITS.maxExpansionRatio) {
+          actualBytes > target.compressedSizeBytes * limits.maxExpansionRatio) {
         callback(new ArchiveReaderError(
           "ARCHIVE_LIMIT",
-          "The archive entry exceeds the 200:1 expansion ratio limit.",
-          { entryPath: target.path, limit: ARCHIVE_LIMITS.maxExpansionRatio },
+          `The archive entry exceeds the ${limits.maxExpansionRatio}:1 expansion ratio limit.`,
+          { entryPath: target.path, limit: limits.maxExpansionRatio },
         ));
         return;
       }
-      if (treeBudget.streamedBytesUsed + chunk.byteLength > ARCHIVE_LIMITS.maxTreeExpandedBytes) {
+      if (treeBudget.streamedBytesUsed + chunk.byteLength > limits.maxTreeExpandedBytes) {
         callback(new ArchiveReaderError(
           "ARCHIVE_LIMIT",
-          "The archive exceeds the 256 MiB expanded byte limit.",
-          { entryPath: target.path, limitBytes: ARCHIVE_LIMITS.maxTreeExpandedBytes },
+          `The archive exceeds the ${Math.round(limits.maxTreeExpandedBytes / (1024 * 1024))} MiB expanded byte limit.`,
+          { entryPath: target.path, limitBytes: limits.maxTreeExpandedBytes },
         ));
         return;
       }
@@ -859,10 +886,11 @@ async function streamEntryToBuffer(
   entry: Entry,
   target: IndexedArchiveEntry,
   treeBudget: ArchiveTreeBudget,
+  limits: ArchiveReaderLimits,
   signal?: AbortSignal,
 ): Promise<Buffer> {
   const input = await openEntryStream(zip, entry, target.path);
-  const { transform, verifyFinished } = createBoundedVerifierStream(target, treeBudget);
+  const { transform, verifyFinished } = createBoundedVerifierStream(target, treeBudget, limits);
   const chunks: Buffer[] = [];
   const collect = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
@@ -893,12 +921,13 @@ async function streamEntryToFile(
   entry: Entry,
   target: IndexedArchiveEntry,
   treeBudget: ArchiveTreeBudget,
+  limits: ArchiveReaderLimits,
   destinationPath: string,
   signal?: AbortSignal,
   onChunkBytes?: (deltaBytes: number) => void,
 ): Promise<void> {
   const input = await openEntryStream(zip, entry, target.path);
-  const { transform, verifyFinished } = createBoundedVerifierStream(target, treeBudget, onChunkBytes);
+  const { transform, verifyFinished } = createBoundedVerifierStream(target, treeBudget, limits, onChunkBytes);
   const output = createWriteStream(destinationPath, { flags: "wx", mode: 0o600 });
   try {
     await pipeline(input, transform, output, signal ? { signal } : {});

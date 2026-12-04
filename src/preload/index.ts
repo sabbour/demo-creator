@@ -7,6 +7,10 @@ import {
 } from "../shared/ipc.js";
 import { projectIpcChannels } from "../shared/project-ipc.js";
 import { packWorkspaceImportChannel } from "../shared/pack-workspace-ipc.js";
+import {
+  packExchangeIpcChannels,
+  packExchangeProgressEventSchema,
+} from "../shared/pack-exchange.js";
 import { directorIpcChannels } from "../shared/director.js";
 import { directorWorkerIpcChannels } from "../shared/director-workers.js";
 import { directorCreationIpcChannels } from "../shared/director-creation.js";
@@ -93,6 +97,28 @@ const api: DesktopApi = {
   },
   createPackWorkspace: (brief) => ipcRenderer.invoke(packChannels.create, brief),
   importPack: () => ipcRenderer.invoke(packWorkspaceImportChannel),
+  packExchange: {
+    exportZip: (request) => ipcRenderer.invoke(packExchangeIpcChannels.exportZip, request),
+    importZip: (request) => ipcRenderer.invoke(packExchangeIpcChannels.importZip, request ?? {}),
+    listGitHubAccounts: () => ipcRenderer.invoke(packExchangeIpcChannels.listGitHubAccounts),
+    prepareGitHubPublish: (request) =>
+      ipcRenderer.invoke(packExchangeIpcChannels.prepareGitHubPublish, request),
+    executeGitHubPublish: (request) =>
+      ipcRenderer.invoke(packExchangeIpcChannels.executeGitHubPublish, request),
+    prepareGitHubImport: (request) =>
+      ipcRenderer.invoke(packExchangeIpcChannels.prepareGitHubImport, request),
+    executeGitHubImport: (request) =>
+      ipcRenderer.invoke(packExchangeIpcChannels.executeGitHubImport, request),
+    cancel: (operationId) => ipcRenderer.invoke(packExchangeIpcChannels.cancel, operationId),
+    onProgress: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+        const parsed = packExchangeProgressEventSchema.safeParse(value);
+        if (parsed.success) listener(parsed.data);
+      };
+      ipcRenderer.on(packExchangeIpcChannels.progress, handler);
+      return () => ipcRenderer.removeListener(packExchangeIpcChannels.progress, handler);
+    },
+  },
   createPackIconCollection: (intake) => ipcRenderer.invoke(iconPackChannels.create, intake),
   loadPackIconCollection: (id) => ipcRenderer.invoke(iconPackChannels.load, id),
   getPackIconCollection: () => ipcRenderer.invoke(iconPackChannels.current),
@@ -500,6 +526,10 @@ const api: DesktopApi = {
   checkCopilot: () => invokeCopilot("copilot:check"),
   retryCopilotCheck: () => invokeCopilot("copilot:check-retry"),
   getCopilotUsage: (refresh) => invokeCopilot("copilot:usage", refresh),
+  generateDirectorQuickStarts: (request) =>
+    invokeCopilot(directorIpcChannels.generateQuickStarts, request),
+  cancelDirectorQuickStarts: (request) =>
+    invokeCopilot(directorIpcChannels.cancelQuickStarts, request),
   generateDraft: (modelId) => invokeCopilot("copilot:generate", modelId),
   generateDescriptionDraft: (editionId, modelId, expectedVersion, sessionId, userMessageId) =>
     invokeCopilot("copilot:generate-description-draft", editionId, modelId, expectedVersion, sessionId, userMessageId),

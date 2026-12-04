@@ -12,6 +12,7 @@ import { ExternalProjectEditError, type OpenProjectContext } from "../src/main/p
 import {
   applyWorkspaceSaveResult,
   createWorkspaceFilesViewState,
+  finishWorkspaceFileSave,
   shouldAcceptWorkspaceFileResponse,
   switchWorkspaceFilesOwner,
   workspaceFileDraftKey,
@@ -287,6 +288,33 @@ test("Renderer WorkspaceFiles state discards stale reads and preserves drafts on
   });
   assert.equal(state.drafts.get(key), "my unsaved draft");
   assert.equal(state.conflict?.diskText, "new disk text");
+});
+
+test("Renderer WorkspaceFiles binds accepted Pack reads and drafts to lifecycle and version", () => {
+  const state = createWorkspaceFilesViewState();
+  const first = {
+    kind: "pack" as const,
+    ownerId: "pack-1",
+    lifecycle: "accepted" as const,
+    version: "1.0.0",
+  };
+  const second = { ...first, version: "2.0.0" };
+  state.owner = first;
+  state.snapshotRef = "accepted";
+  state.loadToken = 3;
+
+  assert.equal(
+    shouldAcceptWorkspaceFileResponse(state, 3, second, "accepted"),
+    false,
+  );
+  assert.equal(
+    shouldAcceptWorkspaceFileResponse(state, 3, { ...first, lifecycle: "draft" }, "accepted"),
+    false,
+  );
+  assert.notEqual(
+    workspaceFileDraftKey(first, "accepted", "demo.yaml"),
+    workspaceFileDraftKey(second, "accepted", "demo.yaml"),
+  );
 
   // Switching owner clears stale list, selection, read, and conflict immediately.
   state.list = {
@@ -306,6 +334,9 @@ test("Renderer WorkspaceFiles state discards stale reads and preserves drafts on
   assert.equal(state.selectedFileId, null);
   assert.equal(state.read, null);
   assert.equal(state.conflict, null);
+  state.saving = true;
+  assert.equal(finishWorkspaceFileSave(state, 3, second, "accepted"), false);
+  assert.equal(state.saving, true);
 });
 
 test("WorkspaceFiles scopes Git refs to nested Project subtree and rejects unsupported Project paths", async () => {
@@ -377,6 +408,275 @@ test("PackLibraryStore rejects version traversal and styles.css defines file-sys
     assert.ok(css.includes(".file-system"));
     assert.ok(css.includes(".file-layout"));
     assert.ok(css.includes(".file-source"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("WorkspaceFiles serializes Pack saves, surfaces concurrent revision conflicts, and blocks workspace.json or out/ edits", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ws-pack-conflict-"));
+  try {
+    const packDraftRoot = path.join(dir, "pack-draft");
+    await mkdir(path.join(packDraftRoot, "out"), { recursive: true });
+    await writeFile(path.join(packDraftRoot, "pack.json"), '{"v":1}\n', "utf8");
+    await writeFile(path.join(packDraftRoot, "workspace.json"), '{"schemaVersion":1}\n', "utf8");
+    await writeFile(path.join(packDraftRoot, "out", "bundle.js"), "console.log(1);\n", "utf8");
+
+    let packRev = "1";
+    const service = new WorkspaceFilesService({
+      projectStore: {
+        hasOpenProject: () => false,
+        getOpenProjectContext: () => {
+          throw new Error("no project");
+        },
+        save: async () => ({ version: "v1", warnings: [] }),
+        withProjectWriteLock: async (action) => action(),
+      },
+      resolvePackOwner: async (owner) => ({
+        ownerId: owner.ownerId,
+        lifecycle: "draft",
+        rootDirectory: packDraftRoot,
+        workspaceRevision: packRev,
+        ownerEpoch: `pack:draft:${packRev}`,
+        readOnly: false,
+        saveTextFile: async (relPath, text, expectedRev) => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          if (expectedRev !== packRev) {
+            throw new Error("The saved Pack workspace changed. Reload before saving.");
+          }
+          await writeFile(path.join(packDraftRoot, relPath), text, "utf8");
+          packRev = String(Number(packRev) + 1);
+          return { workspaceRevision: packRev };
+        },
+      }),
+    });
+
+    const list = await service.list({
+      owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+    });
+    const packJson = list.files.find((f) => f.displayPath === "pack.json")!;
+    const workspaceJson = list.files.find((f) => f.displayPath === "workspace.json")!;
+    const outFile = list.files.find((f) => f.displayPath === "out/bundle.js")!;
+    assert.equal(packJson.editable, true);
+    assert.equal(workspaceJson.editable, false);
+    assert.equal(outFile.editable, false);
+
+    const blockedWorkspaceSave = await service.saveTextEdit({
+      owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+      snapshotRef: "working",
+      fileId: workspaceJson.fileId,
+      expectedFileRevision: workspaceJson.fileRevision,
+      expectedWorkspaceRevision: list.workspaceRevision,
+      text: "{}",
+    });
+    assert.equal(blockedWorkspaceSave.kind, "error");
+
+    // Race two saves against the same revision: first wins, second gets conflict with diskText.
+    const [first, second] = await Promise.all([
+      service.saveTextEdit({
+        owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+        snapshotRef: "working",
+        fileId: packJson.fileId,
+        expectedFileRevision: packJson.fileRevision,
+        expectedWorkspaceRevision: list.workspaceRevision,
+        text: '{"v":2}\n',
+      }),
+      service.saveTextEdit({
+        owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+        snapshotRef: "working",
+        fileId: packJson.fileId,
+        expectedFileRevision: packJson.fileRevision,
+        expectedWorkspaceRevision: list.workspaceRevision,
+        text: '{"v":99}\n',
+      }),
+    ]);
+    assert.deepEqual([first.kind, second.kind].sort(), ["conflict", "saved"]);
+    const conflictResult = first.kind === "conflict" ? first : second;
+    const expectedDiskText = first.kind === "saved" ? '{"v":2}\n' : '{"v":99}\n';
+    if (conflictResult.kind === "conflict") {
+      assert.equal(conflictResult.diskText, expectedDiskText);
+      assert.equal(conflictResult.diskWorkspaceRevision, "2");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("WorkspaceFiles handles unborn Git HEAD and rejects unlisted baseRef in read", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ws-unborn-git-"));
+  try {
+    const projectRoot = path.join(dir, "project");
+    await mkdir(projectRoot, { recursive: true });
+    await writeFile(path.join(projectRoot, "demo.yaml"), "name: Unborn\n", "utf8");
+    await execFileAsync("git", ["init"], { cwd: projectRoot });
+
+    const context = makeProjectContext(projectRoot, "v1");
+    const service = new WorkspaceFilesService({
+      projectStore: {
+        hasOpenProject: () => true,
+        getOpenProjectContext: () => context,
+        save: async () => ({ version: "v2", warnings: [] }),
+        withProjectWriteLock: async (action) => action(),
+      },
+    });
+
+    const list = await service.list({ owner: { kind: "project", ownerId: "proj-files-1" } });
+    assert.ok(!list.availableRefs.some((r) => r.id === "HEAD"));
+    const demoEntry = list.files.find((f) => f.displayPath === "demo.yaml")!;
+    await assert.rejects(
+      () =>
+        service.read({
+          owner: { kind: "project", ownerId: "proj-files-1" },
+          snapshotRef: "working",
+          baseRef: "HEAD..main",
+          fileId: demoEntry.fileId,
+        }),
+      /not available/i,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("WorkspaceFiles blocks Project and Pack saves when root directory swaps under same owner ID and revision", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ws-root-swap-"));
+  try {
+    const projectRootA = path.join(dir, "proj-a");
+    const projectRootB = path.join(dir, "proj-b");
+    const packRootA = path.join(dir, "pack-a");
+    const packRootB = path.join(dir, "pack-b");
+    await mkdir(path.join(projectRootA, "references"), { recursive: true });
+    await mkdir(path.join(projectRootB, "references"), { recursive: true });
+    await mkdir(packRootA, { recursive: true });
+    await mkdir(packRootB, { recursive: true });
+
+    const sharedNotes = "identical content\n";
+    const sharedPack = '{"v":1}\n';
+    await writeFile(path.join(projectRootA, "demo.yaml"), "name: A\n", "utf8");
+    await writeFile(path.join(projectRootB, "demo.yaml"), "name: A\n", "utf8");
+    await writeFile(path.join(projectRootA, "references", "notes.md"), sharedNotes, "utf8");
+    await writeFile(path.join(projectRootB, "references", "notes.md"), sharedNotes, "utf8");
+    await writeFile(path.join(packRootA, "pack.json"), sharedPack, "utf8");
+    await writeFile(path.join(packRootB, "pack.json"), sharedPack, "utf8");
+
+    let activeProjectRoot = projectRootA;
+    let activePackRoot = packRootA;
+    let projectLockEntered!: () => void;
+    const projectLockEnteredPromise = new Promise<void>((resolve) => {
+      projectLockEntered = resolve;
+    });
+    let releaseProjectLock!: () => void;
+    const projectLockGate = new Promise<void>((resolve) => {
+      releaseProjectLock = resolve;
+    });
+    let lockChain = Promise.resolve();
+    const withProjectWriteLock = async <T>(action: () => Promise<T>): Promise<T> => {
+      const prev = lockChain;
+      let done!: () => void;
+      lockChain = new Promise<void>((resolve) => {
+        done = resolve;
+      });
+      await prev;
+      try {
+        return await action();
+      } finally {
+        done();
+      }
+    };
+
+    let packSaveEntered!: () => void;
+    const packSaveEnteredPromise = new Promise<void>((resolve) => {
+      packSaveEntered = resolve;
+    });
+    let releasePackSave!: () => void;
+    const packSaveGate = new Promise<void>((resolve) => {
+      releasePackSave = resolve;
+    });
+
+    const service = new WorkspaceFilesService({
+      projectStore: {
+        hasOpenProject: () => true,
+        getOpenProjectContext: () => makeProjectContext(activeProjectRoot, "v1"),
+        save: async () => ({ version: "v2", warnings: [] }),
+        withProjectWriteLock,
+      },
+      resolvePackOwner: async (owner) => ({
+        ownerId: owner.ownerId,
+        lifecycle: "draft",
+        rootDirectory: activePackRoot,
+        workspaceRevision: "1",
+        ownerEpoch: "pack:draft:1",
+        readOnly: false,
+        saveTextFile: async (relPath, text) => {
+          const targetRoot = activePackRoot;
+          packSaveEntered();
+          await packSaveGate;
+          await writeFile(path.join(targetRoot, relPath), text, "utf8");
+          return { workspaceRevision: "2" };
+        },
+      }),
+    });
+
+    // 1. Project: hold write lock, swap rootA -> rootB with identical ID, revision, and content.
+    const projList = await service.list({ owner: { kind: "project", ownerId: "proj-files-1" } });
+    const notesEntry = projList.files.find((f) => f.displayPath === "references/notes.md")!;
+    const holder = withProjectWriteLock(async () => {
+      projectLockEntered();
+      await projectLockGate;
+    });
+    await projectLockEnteredPromise;
+
+    const projSavePromise = service.saveTextEdit({
+      owner: { kind: "project", ownerId: "proj-files-1" },
+      snapshotRef: "working",
+      fileId: notesEntry.fileId,
+      expectedFileRevision: notesEntry.fileRevision,
+      expectedWorkspaceRevision: projList.workspaceRevision,
+      text: "should not write\n",
+    });
+    // Swap active root while save is waiting on the lock.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    activeProjectRoot = projectRootB;
+    releaseProjectLock();
+    await holder;
+
+    const projSaveResult = await projSavePromise;
+    assert.equal(projSaveResult.kind, "error");
+    assert.equal(readFileSync(path.join(projectRootA, "references", "notes.md"), "utf8"), sharedNotes);
+    assert.equal(readFileSync(path.join(projectRootB, "references", "notes.md"), "utf8"), sharedNotes);
+
+    // 2. Pack: hold Pack save lock via first save, swap rootA -> rootB, release first save.
+    const packList = await service.list({
+      owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+    });
+    const packEntry = packList.files.find((f) => f.displayPath === "pack.json")!;
+    const packFirstSave = service.saveTextEdit({
+      owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+      snapshotRef: "working",
+      fileId: packEntry.fileId,
+      expectedFileRevision: packEntry.fileRevision,
+      expectedWorkspaceRevision: packList.workspaceRevision,
+      text: '{"v":2}\n',
+    });
+    await packSaveEnteredPromise;
+
+    const packSecondSave = service.saveTextEdit({
+      owner: { kind: "pack", ownerId: "pack-1", lifecycle: "draft" },
+      snapshotRef: "working",
+      fileId: packEntry.fileId,
+      expectedFileRevision: packEntry.fileRevision,
+      expectedWorkspaceRevision: packList.workspaceRevision,
+      text: '{"v":3}\n',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    activePackRoot = packRootB;
+    releasePackSave();
+
+    await packFirstSave;
+    const packSecondResult = await packSecondSave;
+    assert.equal(packSecondResult.kind, "error");
+    assert.equal(readFileSync(path.join(packRootA, "pack.json"), "utf8"), '{"v":2}\n');
+    assert.equal(readFileSync(path.join(packRootB, "pack.json"), "utf8"), sharedPack);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

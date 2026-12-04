@@ -15,6 +15,7 @@ import {
   type PackPatternFidelityResultV1,
 } from "../shared/pack-creator.js";
 import { componentCoverageMessage, componentPackCoverage } from "../shared/pack-component-coverage.js";
+import { buildPackConsumerKit } from "../shared/pack-consumer.js";
 import {
   packFindingSchemaV1,
   packLimitsV1,
@@ -357,6 +358,19 @@ function buildDraftPackage(
     files.push({ path: source.path, bytes });
     inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
   }
+  if (output.components.length > 0) {
+    const consumer = buildPackConsumerKit(output);
+    for (const source of consumer.files) {
+      const bytes = new TextEncoder().encode(source.content);
+      files.push({ path: source.path, bytes });
+      inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
+    }
+    const consumerBytes = new TextEncoder().encode(JSON.stringify(consumer.manifest, null, 2));
+    files.push({ path: "consumer/manifest.json", bytes: consumerBytes });
+    inventory.push(fileRecord(
+      "consumer/manifest.json", "layout", "application/json", consumerBytes, sha256,
+    ));
+  }
 
   const references: PackEvidenceReceiptV1[] = [];
   const assets: PackManifestV1["assets"] = [];
@@ -468,6 +482,7 @@ function buildDraftPackage(
     assets,
     dependencies: output.dependencies,
     bundledDependencyIcons: [],
+    ...(output.components.length ? { consumerManifestPath: "consumer/manifest.json" } : {}),
     validation,
     build,
     blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),

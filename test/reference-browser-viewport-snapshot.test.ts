@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { BrowserCanvas, type BrowserCanvasDependencies } from "../src/renderer/browser-canvas.js";
+import {
+  BrowserCanvas,
+  browserTabLabels,
+  type BrowserCanvasDependencies,
+} from "../src/renderer/browser-canvas.js";
 import { ReferenceBrowserDialogs } from "../src/renderer/reference-browser-dialogs.js";
 import { browserViewportPresets } from "../src/shared/browser-agent.js";
 import type { ReferenceBrowserStateV3 } from "../src/shared/reference-browser.js";
@@ -207,6 +211,20 @@ function makeDependencies(): BrowserCanvasDependencies {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("browser tab labels use paths to distinguish same-host pages", () => {
+  assert.deepEqual(browserTabLabels([
+    { address: "https://cloud.google.com/products/compute" },
+    { address: "https://cloud.google.com/products/storage" },
+    { address: "https://cloud.google.com/products/compute" },
+    { address: "https://example.test/" },
+  ]), [
+    "cloud.google.com · /products/compute · 1",
+    "cloud.google.com · /products/storage",
+    "cloud.google.com · /products/compute · 2",
+    "example.test",
+  ]);
+});
 
 test("resolution menu captures before hiding, shows snapshot, and clears on close paths", async () => {
   const docListeners = new Map<string, Listener[]>();

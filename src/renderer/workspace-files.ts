@@ -58,6 +58,7 @@ export function switchWorkspaceFilesOwner(
   state.read = null;
   state.conflict = null;
   state.error = "";
+  state.saving = false;
 }
 
 export function workspaceFileDraftKey(
@@ -65,7 +66,10 @@ export function workspaceFileDraftKey(
   snapshotRef: string,
   fileId: string,
 ): string {
-  return `${owner.kind}:${owner.ownerId}:${snapshotRef}:${fileId}`;
+  const identity = owner.kind === "pack"
+    ? `${owner.kind}:${owner.ownerId}:${owner.lifecycle}:${owner.version ?? ""}`
+    : `${owner.kind}:${owner.ownerId}`;
+  return `${identity}:${snapshotRef}:${fileId}`;
 }
 
 export function shouldAcceptWorkspaceFileResponse(
@@ -77,7 +81,23 @@ export function shouldAcceptWorkspaceFileResponse(
   if (state.loadToken !== token) return false;
   if (!state.owner) return false;
   if (state.owner.kind !== owner.kind || state.owner.ownerId !== owner.ownerId) return false;
+  if (state.owner.kind === "pack" && owner.kind === "pack" &&
+      (state.owner.lifecycle !== owner.lifecycle ||
+        state.owner.version !== owner.version)) return false;
   if (state.snapshotRef !== snapshotRef) return false;
+  return true;
+}
+
+export function finishWorkspaceFileSave(
+  state: WorkspaceFilesViewState,
+  token: number,
+  owner: WorkspaceFileOwnerRef,
+  snapshotRef: string,
+): boolean {
+  if (!shouldAcceptWorkspaceFileResponse(state, token, owner, snapshotRef)) {
+    return false;
+  }
+  state.saving = false;
   return true;
 }
 

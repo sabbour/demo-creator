@@ -2,6 +2,7 @@ import { stringify } from "yaml";
 import { z } from "zod";
 import { parsePlainYaml } from "./validation.js";
 import { packDependencyConsumerManifestSchemaV2 } from "./pack-dependency.js";
+import { packConsumerManifestSchemaV2 } from "./pack-consumer.js";
 import {
   packCandidateOutputSchemaV1, packCandidateOutputSchemaV2IconCollection, packManifestSchemaV1,
   packManifestSchemaV2IconCollection, packLibraryRecordSchemaV1, packLocalSchemaV1,
@@ -543,7 +544,7 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
   const dependencies = unique(manifest.dependencies.map((pin) => pin.packId), "dependencies.packId");
   const bundledIcons = manifest.bundledDependencyIcons;
   const inventory = new Map(manifest.files.map((f) => [f.path, f]));
-  unique(bundledIcons.map((icon) => `${icon.packId}\0${icon.iconId}`), "bundledDependencyIcons");
+  const bundledIconKeys = unique(bundledIcons.map((icon) => `${icon.packId}\0${icon.iconId}`), "bundledDependencyIcons");
   unique(bundledIcons.map((icon) => icon.assetId), "bundledDependencyIcons.assetId");
   requireThat(!bundledIcons.length || manifest.consumerManifestPath !== undefined,
     "consumerManifestPath", "Bundled dependency icons need a consumer manifest.");
@@ -557,8 +558,7 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
   }
   for (const component of manifest.components) {
     for (const icon of component.dependencies.icons) {
-      requireThat(!bundledIcons.length || bundledIcons.some((entry) =>
-        entry.packId === icon.packId && entry.iconId === icon.iconId),
+      requireThat(!bundledIcons.length || bundledIconKeys.has(`${icon.packId}\0${icon.iconId}`),
       "components.dependencies.icons", "The dependency icon is not bundled.");
     }
   }
@@ -590,8 +590,10 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     const file = inventory.get(receipt.filePath);
     requireThat(file && file.sha256 === receipt.sha256 && file.byteCount === receipt.byteCount, "references.filePath", "Receipt file integrity mismatch.");
   }
+  const receiptByEvidenceId = new Map(manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
+  const assetById = new Map(manifest.assets.map((asset) => [asset.assetId, asset]));
   for (const asset of manifest.assets) {
-    const receipt = manifest.references.find((r) => r.evidenceId === asset.evidenceId);
+    const receipt = receiptByEvidenceId.get(asset.evidenceId);
     requireThat(receipt && receipt.assetId === asset.assetId && receipt.supplyPurposes.includes("pack-asset"), "assets.evidenceId", "An asset receipt is required.");
     requireThat(["font", "icon-original", "icon-transformed", "capture"].includes(inventory.get(asset.filePath)?.role ?? ""),
       "assets.filePath", "A declared packaged asset file is required.");
@@ -602,10 +604,10 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     requireThat(file && ["icon-original", "icon-transformed"].includes(file.role) &&
       original?.role === "icon-original", "bundledDependencyIcons.filePath",
     "A bundled dependency icon needs packaged and original files.");
-    requireThat(manifest.assets.some((asset) => asset.assetId === icon.assetId &&
-      asset.filePath === icon.filePath), "bundledDependencyIcons.assetId",
+    const asset = assetById.get(icon.assetId);
+    requireThat(asset !== undefined && asset.filePath === icon.filePath, "bundledDependencyIcons.assetId",
     "A bundled dependency icon needs one matching packaged asset.");
-    const receipt = manifest.references.find((entry) => entry.evidenceId === icon.sourceEvidenceId);
+    const receipt = receiptByEvidenceId.get(icon.sourceEvidenceId);
     requireThat(receipt !== undefined && receipt.filePath === icon.originalFilePath &&
       receipt.assetId === icon.assetId &&
       (!sha256 || icon.sourceReceiptHash === sha256(
@@ -1204,11 +1206,19 @@ export function validatePackPackageBytes(
       let content: string;
       try { content = new TextDecoder("utf-8", { fatal: true }).decode(file.bytes); }
       catch { throw new PackContractError(file.path, "Invalid UTF-8."); }
-      requireThat(file.bytes.byteLength <= packLimitsV1.textBytes, file.path, "Text byte limit reached.");
-      if (["tokens", "theme", "layout", "test-fixture"].includes(expected.role)) {
+      const isJsonRole = ["tokens", "theme", "layout", "test-fixture"].includes(expected.role);
+      const isConsumerManifest = isJsonRole && Boolean(manifest.consumerManifestPath) &&
+        file.path === manifest.consumerManifestPath;
+      const byteLimit = isConsumerManifest
+        ? packLimitsIconCollectionV2.manifestBytes
+        : packLimitsV1.textBytes;
+      requireThat(
+        file.bytes.byteLength <= byteLimit,
+        file.path,
+        isConsumerManifest ? "Manifest byte limit reached." : "Text byte limit reached.",
+      );
+      if (isJsonRole) {
         try {
-          const isConsumerManifest = Boolean(manifest.consumerManifestPath) &&
-            file.path === manifest.consumerManifestPath;
           if (isConsumerManifest) {
             assertBoundedJson(
               JSON.parse(content),
@@ -1228,7 +1238,7 @@ export function validatePackPackageBytes(
     if (!consumerFile) throw new PackContractError("consumerManifestPath", "The consumer manifest is missing.");
     let consumer: unknown;
     try {
-      consumer = packDependencyConsumerManifestSchemaV2.parse(
+      consumer = packConsumerManifestSchemaV2.parse(
         JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(consumerFile.bytes)));
     } catch {
       throw new PackContractError("consumerManifestPath", "The consumer manifest is invalid.");
@@ -1243,17 +1253,20 @@ export function validatePackPackageBytes(
       parsed.dependencyIcons.every((icon) => expectedIcons.has(
         `${icon.packId}\0${icon.iconId}\0${icon.assetId}\0${icon.filePath}`)),
     "consumerManifestPath", "The consumer dependency inventory does not match the package.");
+    const consumerIconKeys = new Set(parsed.dependencyIcons.map((icon) =>
+      `${icon.packId}\0${icon.iconId}`));
     const usage = [
       ...parsed.componentIconUsage.map((item) => ({ ...item, id: item.componentId, field: "component" })),
       ...parsed.templateIconUsage.map((item) => ({ ...item, id: item.templateId, field: "template" })),
     ];
     for (const item of usage) {
-      requireThat(parsed.dependencyIcons.some((icon) =>
-        icon.packId === item.packId && icon.iconId === item.iconId),
+      requireThat(consumerIconKeys.has(`${item.packId}\0${item.iconId}`),
       "consumerManifestPath", `${item.field} "${item.id}" references an icon outside the dependency inventory.`);
     }
   }
-  const source = manifest.files.filter((f) => f.role === "source" || f.role === "style");
+  const source = manifest.files.filter((f) =>
+    (f.role === "source" || f.role === "style") &&
+    !f.path.startsWith("consumer/"));
   requireThat(source.length <= packLimitsV1.sourceFiles && source.reduce((n, f) => n + f.byteCount, 0) <= packLimitsV1.sourceBytes,
     "files", "Source limit reached.");
   validatePackValidationArtifacts(manifest, suppliedFiles, sha256);

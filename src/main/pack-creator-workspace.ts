@@ -3151,9 +3151,6 @@ export class PackCreatorWorkspaceService {
       return await this.finishPackIntakeWorkspaceMigration(window, migration, !commitPromotion);
     } catch (error) {
       if (commitPromotion) {
-        if (this.pendingPackIntakeWorkspaces.get(window) === migration) {
-          this.pendingPackIntakeWorkspaces.delete(window);
-        }
         throw error;
       }
       const cleanupFailures = await this.rollbackCreatedIntakeWorkspace(
@@ -6477,9 +6474,18 @@ export class PackCreatorWorkspaceService {
     }
     const evidence = await workspace.evidenceStore.read(receipt);
     if (signal?.aborted) throw new Error("Pack Chat request stopped.");
+    if (this.requireWorkspace(window) !== workspace ||
+        !sameBinding(workspaceBinding(workspace.service.currentSnapshot()), binding)) {
+      throw new Error("The Pack workspace changed before dependency icon search completed.");
+    }
     if (evidence.mimeType !== "image/png") throw new Error("Visual icon matching needs PNG evidence.");
     if (request.region.width * request.region.height > packLimitsDependencyV1.visualPixels) {
       throw new Error("The dependency icon region exceeds the visual-match pixel limit.");
+    }
+    const evidenceImage = decodeRgbaPng(evidence.bytes);
+    if (request.region.x + request.region.width > evidenceImage.width ||
+        request.region.y + request.region.height > evidenceImage.height) {
+      throw new Error("The dependency icon region is outside the reviewed Pack evidence.");
     }
     const source = cropPng(evidence.bytes, request.region);
     const query = request.query?.toLocaleLowerCase();
@@ -6516,16 +6522,23 @@ export class PackCreatorWorkspaceService {
       const comparison = compareComponentPngs(source, rendered, { differingPixelRatio: 1 });
       if (comparison.differingPixelRatio === null) return [];
       return [{ icon, score: 1 - comparison.differingPixelRatio }];
-    }).sort((left, right) => right.score - left.score).slice(0, request.limit ?? 10);
+    }).sort((left, right) => right.score - left.score);
+    const complete = filtered.length === candidates.length && ranked.length === candidates.length;
     const tied = ranked.length > 1 &&
       Math.abs(ranked[0]!.score - ranked[1]!.score) <= 0.001;
+    const limited = ranked.slice(0, request.limit ?? 10);
     return JSON.stringify({
       mode: "visual-match",
-      result: !ranked.length ? "no-match" : tied || ranked[0]!.score < 0.98 ? "ambiguous" : "match",
+      result: !complete ? "ambiguous"
+        : !ranked.length ? "no-match"
+        : tied || ranked[0]!.score < 0.98 ? "ambiguous"
+        : "match",
       totalCandidates: icons.length,
-      comparedCandidates: candidates.length,
-      truncated: filtered.length > candidates.length,
-      results: ranked.map(({ icon, score }) => ({
+      comparedCandidates: ranked.length,
+      truncated: filtered.length > candidates.length ||
+        ranked.length > limited.length ||
+        ranked.length < candidates.length,
+      results: limited.map(({ icon, score }) => ({
         packId: icon.packId,
         iconId: icon.iconId,
         displayName: icon.name ?? icon.iconId,
@@ -7030,9 +7043,12 @@ export class PackCreatorWorkspaceService {
 
   async loadPackChat(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<PackChatStateV1> {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
-    const workspace = this.requirePackChatWorkspace(window, binding);
+    const workspace = this.requirePackChatWorkspace(window, binding, true);
     const state = await this.options.store.loadChat(binding.workspaceId, this.packChatKind(workspace));
-    this.assertPackChatWorkspaceCurrent(window, workspace, binding);
+    const current = this.requirePackChatWorkspace(window, binding, true);
+    if (!this.samePackChatWorkspace(current, workspace)) {
+      throw new Error("The Pack Chat request is stale.");
+    }
     const activeRequestId = this.activePackChatRequests.get(window)?.review.reviewId;
     const activeIntakeRequestId = this.activePackIntakeRequests.get(window)?.review.reviewId;
     const hasLiveOwner = (message: PackChatStateV1["messages"][number]) =>

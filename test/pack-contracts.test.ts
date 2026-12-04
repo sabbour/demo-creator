@@ -1018,3 +1018,200 @@ test("dependency-bearing v1 manifests above 32,768 nodes round-trip and preserve
   assert.throws(() => validatePackManifestForFormat(dependencyOverUpperLimit), /JSON limit reached/u);
   assert.throws(() => getPackValidationApplicability(dependencyOverUpperLimit), /JSON limit reached/u);
 });
+
+test("full-scale 18,685-icon three-library dependency manifest validates while preserving other text limits", () => {
+  const { manifest, fileBytes } = createPackDraftFixtureV1();
+  const libraries = [
+    { packId: "azure-icons", count: 1_466 },
+    { packId: "fluent-regular", count: 8_547 },
+    { packId: "fluent-filled", count: 8_672 },
+  ] as const;
+  const totalIcons = libraries.reduce((sum, library) => sum + library.count, 0);
+  assert.equal(totalIcons, 18_685);
+
+  const svgBytes = Buffer.from("<svg/>");
+  const svgHash = packSha256(svgBytes);
+  const dependencyPins = libraries.map((library, index) => ({
+    packId: library.packId,
+    version: "1.0.0",
+    contentHash: String(index + 1).repeat(64),
+  }));
+
+  const iconFiles: PackFileV1[] = [];
+  const suppliedIconFiles: PackSuppliedFileV1[] = [];
+  const references: PackEvidenceReceiptV1[] = [];
+  const assets: PackManifestV1["assets"] = [];
+  const bundledDependencyIcons: PackManifestV1["bundledDependencyIcons"] = [];
+
+  for (const library of libraries) {
+    for (let index = 0; index < library.count; index += 1) {
+      // Intentionally overlap iconId values across all three libraries.
+      const iconId = index === 0 ? "shared-home" : `icon-${index}`;
+      const assetId = `${library.packId}-asset-${index}`;
+      const evidenceId = `${library.packId}-ev-${index}`;
+      const originalFilePath = `dependencies/${library.packId}/original/${iconId}.svg`;
+      const filePath = `dependencies/${library.packId}/transformed/${iconId}.svg`;
+
+      iconFiles.push(
+        { path: originalFilePath, role: "icon-original", mime: "image/svg+xml", byteCount: svgBytes.byteLength, sha256: svgHash },
+        { path: filePath, role: "icon-transformed", mime: "image/svg+xml", byteCount: svgBytes.byteLength, sha256: svgHash },
+      );
+      suppliedIconFiles.push(
+        { path: originalFilePath, kind: "file", bytes: svgBytes },
+        { path: filePath, kind: "file", bytes: svgBytes },
+      );
+
+      const receipt: PackEvidenceReceiptV1 = {
+        schemaVersion: 1,
+        evidenceId,
+        sourceId: library.packId,
+        assetId,
+        representation: "icon",
+        filePath: originalFilePath,
+        byteCount: svgBytes.byteLength,
+        sha256: svgHash,
+        sourceRevision: 1,
+        captureRevision: 1,
+        locator: { kind: "opaque", value: `accepted-pack:${library.packId}@1.0.0` },
+        capturedAt: "2026-01-01T00:00:00.000Z",
+        productBuild: "dependency:1.0.0",
+        renderProfile: null,
+        redaction: "not-required",
+        review: "reviewed",
+        supplyPurposes: ["pack-asset"],
+      };
+      references.push(receipt);
+      assets.push({ assetId, evidenceId, filePath });
+      bundledDependencyIcons.push({
+        packId: library.packId,
+        iconId,
+        assetId,
+        filePath,
+        originalFilePath,
+        sourceEvidenceId: evidenceId,
+        sourceReceiptHash: packSha256(JSON.stringify(receipt)),
+      });
+    }
+  }
+
+  // Only reference the overlapping "shared-home" icon from two libraries; leave the remaining 18,683 icons unreferenced.
+  const referencedIcons = [
+    { packId: "azure-icons", iconId: "shared-home" },
+    { packId: "fluent-regular", iconId: "shared-home" },
+  ];
+  const consumerPayload = {
+    schemaVersion: 2,
+    packId: manifest.identity.packId,
+    packVersion: manifest.identity.version,
+    dependencies: dependencyPins,
+    dependencyIcons: bundledDependencyIcons.map((icon) => ({
+      packId: icon.packId,
+      iconId: icon.iconId,
+      assetId: icon.assetId,
+      filePath: icon.filePath,
+    })),
+    componentIconUsage: referencedIcons.map((icon) => ({
+      componentId: manifest.components[0]!.componentId,
+      ...icon,
+    })),
+    templateIconUsage: [],
+  };
+  const consumerBytes = Buffer.from(JSON.stringify(consumerPayload, null, 2));
+  assert.ok(consumerBytes.byteLength > 2.3 * 1024 * 1024,
+    `Expected consumer manifest to exceed 2.3 MB, got ${consumerBytes.byteLength} bytes`);
+
+  const fullManifest: PackManifestV1 = {
+    ...manifest,
+    dependencies: dependencyPins,
+    consumerManifestPath: "consumer/manifest.json",
+    components: [
+      {
+        ...manifest.components[0]!,
+        dependencies: {
+          ...manifest.components[0]!.dependencies,
+          icons: referencedIcons,
+        },
+        assetIds: ["azure-icons-asset-0", "fluent-regular-asset-0"],
+      },
+    ],
+    files: [
+      ...manifest.files,
+      {
+        path: "consumer/manifest.json",
+        role: "layout",
+        mime: "application/json",
+        byteCount: consumerBytes.byteLength,
+        sha256: packSha256(consumerBytes),
+      },
+      ...iconFiles,
+    ],
+    references,
+    assets,
+    bundledDependencyIcons,
+  };
+
+  const manifestBytes = Buffer.from(stringifyPackManifestYamlForFormat(fullManifest, packSha256));
+  const inspected = validatePackPackageBytes(manifestBytes, [
+    ...fileBytes,
+    { path: "consumer/manifest.json", kind: "file", bytes: consumerBytes },
+    ...suppliedIconFiles,
+  ]);
+  assert.equal(inspected.manifest.bundledDependencyIcons.length, totalIcons);
+
+  // Non-manifest text files remain capped at 1 MiB.
+  const oversizedTextBytes = Buffer.from("x".repeat(packLimitsV1.textBytes + 1));
+  const oversizedTextFileIndex = manifest.files.findIndex((file) => file.role === "source");
+  assert.ok(oversizedTextFileIndex >= 0);
+  const oversizedTextManifest: PackManifestV1 = {
+    ...manifest,
+    files: manifest.files.map((file, index) => index === oversizedTextFileIndex
+      ? { ...file, byteCount: oversizedTextBytes.byteLength, sha256: packSha256(oversizedTextBytes) }
+      : file),
+    components: manifest.components.map((component, index) => index === 0
+      ? { ...component, sourceHash: packSha256(oversizedTextBytes) }
+      : component),
+  };
+  const oversizedTextSupplied = fileBytes.map((file, index) => index === oversizedTextFileIndex
+    ? { ...file, bytes: oversizedTextBytes }
+    : file);
+  assert.throws(
+    () => validatePackPackageBytes(Buffer.from(stringifyPackManifestYaml(oversizedTextManifest)), oversizedTextSupplied),
+    /Text byte limit reached/u,
+  );
+
+  // Pointing consumerManifestPath at a non-JSON role does not bypass the 1 MiB text limit.
+  const disguisedConsumerManifest: PackManifestV1 = {
+    ...oversizedTextManifest,
+    dependencies: [dependencyPins[0]!],
+    consumerManifestPath: oversizedTextManifest.files[oversizedTextFileIndex]!.path,
+  };
+  assert.throws(
+    () => validatePackPackageBytes(Buffer.from(stringifyPackManifestYaml(disguisedConsumerManifest)), oversizedTextSupplied),
+    /Text byte limit reached/u,
+  );
+
+  // Consumer manifests exceeding the bounded manifest limit remain rejected.
+  const oversizedConsumerBytes = Buffer.alloc(packLimitsIconCollectionV2.manifestBytes + 1, 0x20);
+  const oversizedConsumerManifest: PackManifestV1 = {
+    ...manifest,
+    dependencies: [dependencyPins[0]!],
+    consumerManifestPath: "consumer/manifest.json",
+    files: [
+      ...manifest.files,
+      {
+        path: "consumer/manifest.json",
+        role: "layout",
+        mime: "application/json",
+        byteCount: oversizedConsumerBytes.byteLength,
+        sha256: packSha256(oversizedConsumerBytes),
+      },
+    ],
+  };
+  assert.throws(
+    () => validatePackPackageBytes(Buffer.from(stringifyPackManifestYaml(oversizedConsumerManifest)), [
+      ...fileBytes,
+      { path: "consumer/manifest.json", kind: "file", bytes: oversizedConsumerBytes },
+    ]),
+    /Too big: expected number to be <=33554432|Manifest byte limit reached/u,
+  );
+});

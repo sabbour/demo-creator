@@ -12,6 +12,13 @@ import {
   directorStateLabel,
 } from "../src/renderer/director-shell.js";
 import {
+  directorNextQuickStartIndex,
+  directorQuickStartCategoriesComplete,
+  directorQuickStartDraftDecision,
+  directorQuickStartUiExamples,
+  directorRecentOwners,
+} from "../src/renderer/director-home.js";
+import {
   DirectorDraftStore,
   buildDirectorTargetOptions,
   directorRetryDraft,
@@ -28,6 +35,8 @@ import {
   directorUsesCreationRoute,
   directorTimelineActivityView,
   directorTimelineMessageUpdates,
+  directorWorkerChildContext,
+  directorWorkerAttemptContext,
 } from "../src/renderer/director-composer.js";
 import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
 import type {
@@ -41,6 +50,382 @@ test("Director navigation keeps the agreed order and has no Home destination", (
     ["Chief Director", "Decision inbox", "Task board", "Active work", "Hierarchy"],
   );
   assert.equal(directorNavigation.some((item) => (item.label as string) === "Home"), false);
+});
+
+test("Director Home capabilities preserve recent ordering and protected drafts", () => {
+  const owners = [
+    { id: "old", lastUpdatedAt: "2026-01-01T00:00:00.000Z" },
+    { id: "new", lastUpdatedAt: "2026-02-01T00:00:00.000Z" },
+    { id: "middle", lastUpdatedAt: "2026-01-15T00:00:00.000Z" },
+  ] as DirectorProjection["owners"];
+  assert.deepEqual(directorRecentOwners(owners).map((owner) => owner.id), [
+    "new",
+    "middle",
+    "old",
+  ]);
+  assert.deepEqual(directorQuickStartDraftDecision(""), { insert: true });
+  assert.deepEqual(directorQuickStartDraftDecision("Existing draft"), {
+    insert: false,
+    message: "The setup draft already contains text. It was kept unchanged.",
+  });
+
+  test("Director renderer shows connection, loading, and retry states", () => {
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+    let declaration: ts.FunctionDeclaration | undefined;
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) &&
+          node.name?.text === "renderDirectorQuickStartExamples") {
+        declaration = node;
+        return;
+      }
+      node.forEachChild(visit);
+    };
+    parsed.forEachChild(visit);
+    assert.ok(declaration);
+    const code = ts.transpileModule(declaration.getText(), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    class Element {
+      className = "";
+      textContent = "";
+      children: Element[] = [];
+      attributes = new Map<string, string>();
+      constructor(readonly tagName: string) {}
+      append(...items: Element[]) { this.children.push(...items); }
+      setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+      findText(text: string): Element | undefined {
+        return [this, ...this.children.flatMap((child) => [child, ...child.children])]
+          .find((item) => item.textContent === text);
+      }
+    }
+    let generated = 0;
+    const context = {
+      copilotReady: false,
+      selectedModelId: "",
+      directorQuickStartState: "idle",
+      directorQuickStartError: "",
+      directorQuickStarts: [],
+      openSettings: () => {},
+      selectSettingsSection: () => {},
+      ensureDirectorQuickStarts: () => {},
+      generateDirectorQuickStarts: async () => { generated += 1; },
+      queueMicrotask: () => {},
+      document: { createElement: (tag: string) => new Element(tag) },
+      textElement: (tag: string, text: string, className = "") => {
+        const element = new Element(tag);
+        element.textContent = text;
+        element.className = className;
+        return element;
+      },
+      button: (label: string, action: () => void) => {
+        const element = new Element("button") as Element & { click(): void };
+        element.textContent = label;
+        element.click = action;
+        return element;
+      },
+      renderDirectorQuickStartPreview: () => new Element("section"),
+    };
+    const render = runInNewContext(
+      `${code}\nrenderDirectorQuickStartExamples`,
+      context,
+    ) as () => HTMLElement;
+    const disconnected = render() as unknown as Element;
+    assert.ok(disconnected.findText("Connect Copilot and choose a model to generate examples."));
+    assert.ok(disconnected.findText("Open Copilot settings"));
+
+    context.copilotReady = true;
+    context.selectedModelId = "model-live";
+    context.directorQuickStartState = "loading";
+    const loading = render() as unknown as Element;
+    assert.ok(loading.findText("Generating quick-start examples…"));
+
+    context.directorQuickStartState = "error";
+    context.directorQuickStartError = "Generation failed.";
+    const error = render() as unknown as Element;
+    assert.ok(error.findText("Generation failed."));
+    const retry = error.findText("Retry") as Element & { click(): void };
+    assert.ok(retry);
+    retry.click();
+    assert.equal(context.directorQuickStartState, "idle");
+    assert.equal(generated, 1);
+  });
+  assert.equal(directorNextQuickStartIndex(2, 3), 0);
+  const examples = [
+    { category: "icons" as const, prompt: "Create a reusable office icon collection." },
+    { category: "website" as const, prompt: "Create portal controls from a web application." },
+    { category: "project" as const, prompt: "Create a deployment health demonstration." },
+  ];
+  assert.equal(directorQuickStartCategoriesComplete(examples), true);
+  assert.deepEqual(directorQuickStartUiExamples(examples).map((example) => example.category), [
+    "icons",
+    "website",
+    "project",
+  ]);
+  assert.equal(directorQuickStartCategoriesComplete(examples.slice(0, 2)), false);
+});
+
+test("Director overview exposes accessible quick-start rotation controls", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /directorSection\("Quick starts",/);
+  assert.match(source, /Use \$\{example\.label\} quick-start example/);
+  assert.match(source, /button\("Next example"/);
+  assert.match(source, /prefers-reduced-motion: reduce/);
+  assert.match(source, /aria-live", "polite"/);
+  assert.match(source, /directorQuickStartDraftDecision\(welcomeChatState\.draft\)/);
+  assert.match(source, /generateDirectorQuickStarts\(\{/);
+  assert.match(source, /cancelDirectorQuickStarts\(\{ requestId \}\)/);
+  assert.match(source, /Generating quick-start examples…/);
+  assert.match(source, /Quick-start generation did not return every category/);
+  assert.match(source, /button\("Retry"/);
+  assert.doesNotMatch(source, /Build a Pack from Fluent UI System Icons/);
+});
+
+test("Director renderer discards late quick-start results and cancels its exact request", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "stopDirectorQuickStartTimer",
+    "stopDirectorQuickStartPreview",
+    "leaveDirectorQuickStartPreview",
+    "generateDirectorQuickStarts",
+  ]);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && names.has(statement.name?.text ?? ""));
+  assert.equal(declarations.length, names.size);
+  const code = ts.transpileModule(
+    declarations.map((item) => item.getText()).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  let finish!: (value: {
+    requestId: string;
+    examples: Array<{ category: "icons" | "website" | "project"; prompt: string }>;
+  }) => void;
+  const generation = new Promise<{
+    requestId: string;
+    examples: Array<{ category: "icons" | "website" | "project"; prompt: string }>;
+  }>((resolve) => { finish = resolve; });
+  const requestIds: string[] = [];
+  const cancellations: string[] = [];
+  let returnMissingCategory = false;
+  const context = {
+    directorQuickStartTimer: null,
+    directorQuickStartLifecycle: 0,
+    directorQuickStartHovered: false,
+    directorQuickStartFocused: false,
+    directorQuickStartGeneration: 0,
+    directorQuickStartRequestId: "",
+    directorQuickStartState: "idle",
+    directorQuickStartError: "",
+    directorQuickStarts: [],
+    directorQuickStartIndex: 4,
+    directorQuickStartCharacterCount: 0,
+    directorQuickStartModelId: "",
+    copilotReady: true,
+    selectedModelId: "model-selected",
+    welcomeSetupOpen: false,
+    directorDestination: "chief-director",
+    newId: () => "00000000-0000-4000-8000-000000000201",
+    clearTimeout,
+    isHomeDestination: () => true,
+    renderContent: () => {},
+    rendererErrorText: (error: unknown, fallback: string) =>
+      error && typeof error === "object" && "message" in error
+        ? String(error.message)
+        : fallback,
+    directorQuickStartCategoriesComplete,
+    directorQuickStartUiExamples,
+    window: {
+      demoCreator: {
+        generateDirectorQuickStarts: async (request: { requestId: string }) => {
+          requestIds.push(request.requestId);
+          if (returnMissingCategory) {
+            return {
+              requestId: request.requestId,
+              examples: [
+                { category: "icons" as const, prompt: "Create a reusable office icon collection." },
+                { category: "website" as const, prompt: "Create reusable portal controls and tables." },
+              ],
+            };
+          }
+          return generation;
+        },
+        cancelDirectorQuickStarts: async (request: { requestId: string }) => {
+          cancellations.push(request.requestId);
+        },
+      },
+    },
+  };
+  const api = runInNewContext(
+    `${code}\n({ generate: generateDirectorQuickStarts, leave: leaveDirectorQuickStartPreview })`,
+    context,
+  ) as {
+    generate(): Promise<void>;
+    leave(): Promise<void>;
+  };
+  const running = api.generate();
+  assert.equal(context.directorQuickStartState, "loading");
+  await api.leave();
+  finish({
+    requestId: requestIds[0]!,
+    examples: [
+      { category: "icons", prompt: "Create a reusable office icon collection." },
+      { category: "website", prompt: "Create reusable portal controls and tables." },
+      { category: "project", prompt: "Create a deployment health presentation." },
+    ],
+  });
+  await running;
+  assert.deepEqual(cancellations, requestIds);
+  assert.equal(context.directorQuickStartState, "idle");
+  assert.deepEqual(context.directorQuickStarts, []);
+
+  returnMissingCategory = true;
+  await api.generate();
+  assert.equal(context.directorQuickStartState, "error");
+  assert.match(context.directorQuickStartError,
+    /did not return every category/u);
+  assert.deepEqual(context.directorQuickStarts, []);
+});
+
+test("Director renderer recovers when the overview hides during generation", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "stopDirectorQuickStartTimer",
+    "stopDirectorQuickStartPreview",
+    "leaveDirectorQuickStartPreview",
+    "generateDirectorQuickStarts",
+  ]);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && names.has(statement.name?.text ?? ""));
+  const code = ts.transpileModule(
+    declarations.map((item) => item.getText()).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  let resolve!: (value: {
+    requestId: string;
+    examples: Array<{ category: "icons" | "website" | "project"; prompt: string }>;
+  }) => void;
+  const pending = new Promise<{
+    requestId: string;
+    examples: Array<{ category: "icons" | "website" | "project"; prompt: string }>;
+  }>((done) => { resolve = done; });
+  const requestId = "00000000-0000-4000-8000-000000000203";
+  const context = {
+    directorQuickStartTimer: null,
+    directorQuickStartLifecycle: 0,
+    directorQuickStartHovered: false,
+    directorQuickStartFocused: false,
+    directorQuickStartGeneration: 0,
+    directorQuickStartRequestId: "",
+    directorQuickStartState: "idle",
+    directorQuickStartError: "",
+    directorQuickStarts: [],
+    directorQuickStartIndex: 0,
+    directorQuickStartCharacterCount: 0,
+    directorQuickStartModelId: "",
+    copilotReady: true,
+    selectedModelId: "model-selected",
+    welcomeSetupOpen: false,
+    directorDestination: "chief-director",
+    newId: () => requestId,
+    clearTimeout,
+    isHomeDestination: () => true,
+    renderContent: () => {},
+    setNotice: () => {},
+    rendererErrorText: (error: unknown, fallback: string) =>
+      error && typeof error === "object" && "message" in error
+        ? String(error.message) : fallback,
+    directorQuickStartCategoriesComplete,
+    directorQuickStartUiExamples,
+    window: { demoCreator: {
+      generateDirectorQuickStarts: async () => pending,
+      cancelDirectorQuickStarts: async () => {},
+    } },
+  };
+  const generate = runInNewContext(`${code}\ngenerateDirectorQuickStarts`, context) as
+    () => Promise<void>;
+  const running = generate();
+  context.welcomeSetupOpen = true;
+  resolve({
+    requestId,
+    examples: [
+      { category: "icons", prompt: "Create a reusable office icon collection." },
+      { category: "website", prompt: "Create reusable portal controls and tables." },
+      { category: "project", prompt: "Create a deployment health presentation." },
+    ],
+  });
+  await running;
+  assert.equal(context.directorQuickStartState, "idle");
+  assert.equal(context.directorQuickStartRequestId, "");
+});
+
+test("Director renderer cancels quick starts after disconnection or model change", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "stopDirectorQuickStartTimer",
+    "stopDirectorQuickStartPreview",
+    "leaveDirectorQuickStartPreview",
+    "ensureDirectorQuickStarts",
+  ]);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && names.has(statement.name?.text ?? ""));
+  const code = ts.transpileModule(
+    declarations.map((item) => item.getText()).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const cancelled: string[] = [];
+  const notices: string[] = [];
+  const context = {
+    directorQuickStartTimer: null,
+    directorQuickStartLifecycle: 0,
+    directorQuickStartHovered: false,
+    directorQuickStartFocused: false,
+    directorQuickStartGeneration: 2,
+    directorQuickStartRequestId: "00000000-0000-4000-8000-000000000204",
+    directorQuickStartState: "loading",
+    directorQuickStartModelId: "model-old",
+    copilotReady: false,
+    selectedModelId: "model-old",
+    welcomeSetupOpen: false,
+    directorDestination: "chief-director",
+    clearTimeout,
+    isHomeDestination: () => true,
+    setNotice: (message: string) => { notices.push(message); },
+    rendererErrorText: (error: unknown, fallback: string) =>
+      error && typeof error === "object" && "message" in error
+        ? String(error.message) : fallback,
+    generateDirectorQuickStarts: () => Promise.resolve(),
+    window: { demoCreator: {
+      cancelDirectorQuickStarts: async (request: { requestId: string }) => {
+        cancelled.push(request.requestId);
+        if (cancelled.length === 2) throw new Error("Cancellation failed.");
+      },
+    } },
+  };
+  const ensure = runInNewContext(`${code}\nensureDirectorQuickStarts`, context) as () => void;
+  const disconnectedRequest = context.directorQuickStartRequestId;
+  ensure();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(cancelled, [disconnectedRequest]);
+  assert.equal(context.directorQuickStartState, "idle");
+  assert.equal(context.directorQuickStartGeneration, 3);
+
+  context.copilotReady = true;
+  context.selectedModelId = "model-new";
+  context.directorQuickStartRequestId = "00000000-0000-4000-8000-000000000205";
+  context.directorQuickStartState = "loading";
+  context.directorQuickStartModelId = "model-old";
+  ensure();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(cancelled.length, 2);
+  assert.deepEqual(notices, ["Cancellation failed."]);
+});
+
+test("Opening Welcome setup cancels quick-start generation", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /async function openWelcomeSetup[\s\S]*?await leaveDirectorQuickStartPreview\(\)/);
 });
 
 test("Director active work keeps Needs you separate from idle work", () => {
@@ -350,6 +735,188 @@ test("Director creation setup errors remain retryable", async () => {
     assert.equal(controller.pending, false);
 });
 
+test("Director creation shares a duplicate setup Send in the renderer controller", async () => {
+    let sends = 0;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const controller = new DirectorCreationController({
+      load: async () => [],
+      prepare: async () => ({
+        kind: "setup",
+        requestId: "33333333-3333-4333-8333-333333333333",
+        attemptId: "22222222-2222-4222-8222-222222222222",
+        proposalRevision: 0,
+        disclosure: {
+          summary: "Set up a Project",
+          message: "Create a Project",
+          currentValues: {},
+          modelId: "model",
+          mode: "interactive",
+        },
+      }),
+      send: async () => {
+        sends += 1;
+        await gate;
+        return {
+          schemaVersion: 1,
+          lifetimeId: "11111111-1111-4111-8111-111111111111",
+          attemptId: "22222222-2222-4222-8222-222222222222",
+          requestId: "33333333-3333-4333-8333-333333333333",
+          kind: "project",
+          proposalRevision: 0,
+          confirmationRevision: null,
+          mode: "interactive",
+          modelId: "model",
+          draft: "Create a Project",
+          proposal: null,
+          details: null,
+          message: "",
+          status: "needs-details",
+          stopped: false,
+        } satisfies DirectorCreationState;
+      },
+      edit: async () => { throw new Error("unused"); },
+      confirm: async () => { throw new Error("unused"); },
+      stop: async () => { throw new Error("unused"); },
+    }, async () => undefined);
+    await controller.prepare({ message: "Create a Project", modelId: "model", kind: "project" });
+    const first = controller.send();
+    const second = controller.send();
+    finish();
+    assert.equal(await first, await second);
+    assert.equal(sends, 1);
+});
+
+test("Director creation Stop ignores a late setup response", async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    const initial = {
+      schemaVersion: 1,
+      lifetimeId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      requestId: "33333333-3333-4333-8333-333333333333",
+      kind: "project",
+      proposalRevision: 0,
+      confirmationRevision: null,
+      mode: "interactive",
+      modelId: "model",
+      draft: "Create a Project",
+      proposal: null,
+      details: null,
+      message: "",
+      status: "needs-details",
+      stopped: false,
+    } satisfies DirectorCreationState;
+    const stopped = { ...initial, status: "stopped" as const, stopped: true };
+    const controller = new DirectorCreationController({
+      load: async () => [stopped],
+      prepare: async () => ({
+        kind: "setup",
+        requestId: initial.requestId,
+        attemptId: initial.attemptId,
+        proposalRevision: 0,
+        disclosure: {
+          summary: "Set up a Project",
+          message: initial.draft,
+          currentValues: {},
+          modelId: "model",
+          mode: "interactive",
+        },
+      }),
+      send: async () => {
+        await gate;
+        return { ...initial, status: "review" as const };
+      },
+      edit: async () => { throw new Error("unused"); },
+      confirm: async () => { throw new Error("unused"); },
+      stop: async () => stopped,
+    }, async () => undefined);
+    await controller.prepare({ message: initial.draft, modelId: "model", kind: "project" });
+    const send = controller.send();
+    await controller.stop();
+    finish();
+    await send;
+    assert.equal(controller.state?.status, "stopped");
+    assert.equal(controller.prepared, null);
+});
+
+test("Director child controls bind the exact selected agent and owner session", () => {
+  const planId = "plan-1";
+  const conversation = {
+    id: "conversation-1",
+    kind: "agent-task",
+    ownerType: "pack",
+    ownerId: "pack-1",
+    ownerLabel: "Pack",
+    parentChatId: "parent-1",
+    sessionId: "session-exact",
+    agentTaskId: "task-1",
+    recipientId: "session-exact",
+    status: "running",
+    label: "Import icons",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    canvas: { type: "pack", instanceId: "pack-1", packWorkspaceId: "pack-1" },
+  } as const;
+  const snapshot = {
+    plans: [{
+      id: planId,
+      revision: 2,
+      confirmedAt: "2026-01-01T00:00:00.000Z",
+      workers: [{
+        workerId: "worker-1",
+        ownerId: "pack-1",
+        ownerKind: "pack",
+        ownerLabel: "Pack",
+        operation: "Import icons",
+        agent: "pack-icons-chat",
+        input: "{}",
+        inputHash: "a".repeat(64),
+        expectedSlot: "icons",
+        dependencies: [],
+        claims: [],
+      }],
+    }],
+    attempts: [{
+      id: "attempt-1",
+      planId,
+      planRevision: 2,
+      workerId: "worker-1",
+      ownerId: "pack-1",
+      ownerEpoch: "pack-1:2",
+      attemptNumber: 1,
+      sdkSessionId: "session-exact",
+      dispatchIntent: true,
+      status: "running",
+      inputHash: "a".repeat(64),
+      claims: [],
+      dependencyBindings: [],
+      stopRequested: false,
+      cleanupSettled: false,
+      terminalJournaled: false,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:01.000Z",
+    }],
+    approvals: [],
+  } as const;
+  const context = directorWorkerChildContext(snapshot as never, conversation as never);
+  assert.equal(context?.proposal.agent, "pack-icons-chat");
+  assert.equal(directorWorkerChildContext(snapshot as never, {
+    ...conversation,
+    ownerId: "pack-other",
+  } as never), null);
+  assert.equal(directorWorkerChildContext(snapshot as never, {
+    ...conversation,
+    sessionId: "stale-session",
+    agentTaskId: "stale-task",
+    recipientId: "stale-session",
+  } as never), null);
+  assert.equal(
+    directorWorkerAttemptContext(snapshot as never, "attempt-1")?.proposal.agent,
+    "pack-icons-chat",
+  );
+  assert.equal(directorWorkerAttemptContext(snapshot as never, "other-attempt"), null);
+});
+
 test("Director creation keeps Fluent roots reusable and uses A2UI controls", () => {
     const fluent = readFileSync("src/renderer/fluent.ts", "utf8");
     const director = readFileSync("src/renderer/index.ts", "utf8");
@@ -358,6 +925,8 @@ test("Director creation keeps Fluent roots reusable and uses A2UI controls", () 
     assert.match(fluent, /mounted\.unmount\(\)/);
     assert.match(director, /renderDirectorCreationState[\s\S]*renderA2UISurface/);
     assert.match(director, /"directorConfirmCreation"/);
+    assert.match(director, /director-worker-child-session/);
+    assert.match(director, /renderDirectorWorkerChildControls/);
     assert.doesNotMatch(director, /renderDirectorCreationForm/);
 });
 

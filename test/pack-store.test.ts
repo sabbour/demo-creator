@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { BuildOptions, BuildResult } from "esbuild";
@@ -1281,4 +1283,89 @@ test("fidelity repair history counts attempts per turn and a match after a failu
   step = advanceFidelityRepair(step.entry, "turn-2", true);
   assert.equal(step.note.repaired, false, "a repeated match is not a second repair");
   assert.equal(step.entry.repaired, true);
+});
+
+test("saveDraftTextFile writes regular files, enforces revision checks, and blocks escaping links and junctions", async (t) => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pack-store-path-safety-"));
+  try {
+    const userDataDir = path.join(tempRoot, "user-data");
+    const outsideDir = path.join(tempRoot, "outside");
+    await mkdir(userDataDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    await writeFile(outsideFile, "untouched", "utf8");
+
+    const store = new PackStore(userDataDir);
+    const workspace = makeWorkspace([]);
+    await store.saveBrief(workspace, {
+      workspaceRevision: 0,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    });
+    const workspaceDir = store.workspaceDirectory(workspace.workspaceId);
+
+    const savedNested = await store.saveDraftTextFile(
+      workspace.workspaceId,
+      "src/components/Button.tsx",
+      "export const Button = () => null;\n",
+      "0",
+    );
+    assert.equal(savedNested.workspaceRevision, "1");
+    assert.equal(
+      await readFile(path.join(workspaceDir, "src", "components", "Button.tsx"), "utf8"),
+      "export const Button = () => null;\n",
+    );
+
+    await assert.rejects(
+      store.saveDraftTextFile(workspace.workspaceId, "src/components/Button.tsx", "stale", "0"),
+      /Reload before saving/i,
+    );
+
+    for (const unsafePath of ["", "../outside/escape.txt", "src/../outside/escape.txt", "C:\\escape.txt", "src/file.txt:ads", "src/"]) {
+      await assert.rejects(
+        store.saveDraftTextFile(workspace.workspaceId, unsafePath, "blocked", "1"),
+        /escapes the workspace root/i,
+      );
+    }
+
+    await t.test("blocks directory junction or directory symlink escape", async () => {
+      const linkDir = path.join(workspaceDir, "linked-dir");
+      await symlink(outsideDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+
+      await assert.rejects(
+        store.saveDraftTextFile(workspace.workspaceId, "linked-dir/escape.txt", "pwned", "1"),
+        /Symbolic links and reparse points are not allowed/i,
+      );
+      await assert.rejects(
+        store.saveDraftTextFile(workspace.workspaceId, "linked-dir/nested/escape.txt", "pwned", "1"),
+        /Symbolic links and reparse points are not allowed/i,
+      );
+      await assert.rejects(readFile(path.join(outsideDir, "escape.txt"), "utf8"), /ENOENT/);
+      await assert.rejects(readFile(path.join(outsideDir, "nested", "escape.txt"), "utf8"), /ENOENT/);
+    });
+
+    await t.test("blocks file symlink escape when supported", async (subtest) => {
+      const linkFile = path.join(workspaceDir, "linked-file.txt");
+      try {
+        await symlink(outsideFile, linkFile, "file");
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && (error.code === "EPERM" || error.code === "EACCES")) {
+          subtest.skip("File symlinks require elevated privileges or Developer Mode on this host.");
+          return;
+        }
+        throw error;
+      }
+
+      await assert.rejects(
+        store.saveDraftTextFile(workspace.workspaceId, "linked-file.txt", "pwned", "1"),
+        /Symbolic links and reparse points are not allowed/i,
+      );
+      assert.equal(await readFile(outsideFile, "utf8"), "untouched");
+    });
+
+    assert.equal((await store.loadWorkspace(workspace.workspaceId))?.snapshot.revision, 1);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });

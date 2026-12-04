@@ -420,6 +420,7 @@ before(async () => {
     },
     Image: MockImage,
     structuredClone,
+    crypto: globalThis.crypto,
     btoa: globalThis.btoa,
     require: (specifier: string) => {
       if (specifier === "../shared/pack-creator.js") return { packBriefSchemaV1 };
@@ -484,14 +485,14 @@ before(async () => {
               editor.append(activeDocument.createElement("h2"));
               editor.children.at(-1)!.textContent = "Component fidelity";
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${result.status === "differences-found" ? "Differences found" : "Matched"} · ${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ`;
+              editor.children.at(-1)!.textContent = `${result.status === "differences-found" ? "Differences found" : "Matched"} Â· ${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ`;
             }
             if (snapshot.patternFidelity?.length) {
               const result = snapshot.patternFidelity[0]!;
               editor.append(activeDocument.createElement("h2"));
               editor.children.at(-1)!.textContent = "Page and form patterns";
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ · ${result.structureDifferences.length} structural differences`;
+              editor.children.at(-1)!.textContent = `${(result.differingPixelRatio! * 100).toFixed(2)}% pixels differ Â· ${result.structureDifferences.length} structural differences`;
             }
             if (snapshot.coveragePlan) {
               editor.append(activeDocument.createElement("h2"));
@@ -500,7 +501,7 @@ before(async () => {
               editor.append(activeDocument.createElement("p"));
               editor.children.at(-1)!.textContent = `Settings pages: ${coverage.pages.find((page) => page.label === "Settings pages")?.count ?? 0} of 2 reviewed examples`;
               editor.append(activeDocument.createElement("p"));
-              editor.children.at(-1)!.textContent = `${coverage.design.filter((item) => item.count > 0).length} of 16 categories measured · Gaps that block completion:`;
+              editor.children.at(-1)!.textContent = `${coverage.design.filter((item) => item.count > 0).length} of 16 categories measured Â· Gaps that block completion:`;
             }
             if (snapshot.preview.status === "ready" || snapshot.preview.status === "initializing") {
               const close = activeDocument.createElement("button");
@@ -585,6 +586,7 @@ function createMounted(options: {
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
   onBeforeCanvasEdit?: PackCreatorOptions["onBeforeCanvasEdit"];
+  packExchange?: PackCreatorOptions["packExchange"];
 } = {}) {
   activeDocument = new MockDocument();
   rendererContext.document = activeDocument;
@@ -760,6 +762,7 @@ function createMounted(options: {
   }));
   const dispose = packCreatorUi.mountPackCreator(root as unknown as HTMLElement, {
     api,
+    ...(options.packExchange ? { packExchange: options.packExchange } : {}),
     ...(options.getPackIntakeState ? { getPackIntakeState: options.getPackIntakeState } : {}),
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
     ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
@@ -1833,7 +1836,7 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
     .filter((element) => element.getAttribute("role") === "checkbox").length, 2);
   assert.match(mounted.root.textContent, /Removed \(1\)/u);
   assert.match(mounted.root.textContent, /Ready/u);
-  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 2 icons/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 Â· Local source Â· 2 icons/u);
   assert.doesNotMatch(mounted.root.textContent, /Building the Pack from its source assets/u);
 
   findButton(mounted.root, "Undo").click();
@@ -1842,7 +1845,7 @@ test("icon contact sheet selection, removal, undo, and agent edits share one Pac
   assert.equal(mounted.root.descendants()
     .filter((element) => element.getAttribute("role") === "checkbox").length, 3);
   assert.match(mounted.root.textContent, /Ready/u);
-  assert.match(mounted.root.textContent, /1\.0\.0 · Local source · 3 icons/u);
+  assert.match(mounted.root.textContent, /1\.0\.0 Â· Local source Â· 3 icons/u);
 
   const agentRemoved = snapshot.assets[1]!.assetId;
   snapshot = {
@@ -2748,9 +2751,90 @@ test("the library combines draft kinds and accepted Packs without showing intern
   assert.match(mounted.root.textContent, /Icon draft/u);
   assert.match(mounted.root.textContent, /Icon collection/u);
   assert.match(mounted.root.textContent, /Reusable components/u);
-  assert.match(mounted.root.textContent, /Accepted · version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /Accepted Â· version 0\.1\.0/u);
   assert.doesNotMatch(mounted.root.textContent, /component-workspace-internal|icon-workspace-internal|sample-pack|[a-f0-9]{64}/u);
   assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
+  mounted.dispose();
+});
+
+test("accepted Pack library exposes ZIP export and guarded GitHub review controls", async () => {
+  const record = makeAcceptedPackRecord();
+  const calls: string[] = [];
+  const plan = {
+    planId: "11111111-1111-4111-8111-111111111111",
+    host: "github.com",
+    account: "octocat",
+    owner: "contoso",
+    repository: "packs",
+    visibility: "private",
+    createRepository: false,
+    branch: "main",
+    createBranch: false,
+    reviewedTipOid: null,
+    startingCommitOid: null,
+    folderPath: "packs/sample-pack/0.1.0",
+    packId: record.packId,
+    version: record.version,
+    contentHash: record.contentHash,
+    fileCount: 1,
+    totalBytes: 1,
+    files: [{ path: "pack.json", byteCount: 1 }],
+    requiresPublicConfirmation: false,
+  } satisfies import("../src/shared/pack-exchange.js").PackExchangeGitHubPublishPlan;
+  const mounted = createMounted({
+    listAcceptedPacks: async () => [record],
+    loadAcceptedPack: async () => makeAcceptedPackDetails(),
+    packExchange: {
+      exportZip: async () => {
+        calls.push("export");
+        return {
+          kind: "exported",
+          filePath: "C:\\packs\\sample.zip",
+          packId: record.packId,
+          version: record.version,
+          contentHash: record.contentHash,
+          fileCount: 1,
+          byteCount: 1,
+        };
+      },
+      importZip: async () => ({ kind: "cancelled" }),
+      listGitHubAccounts: async () => ({
+        tools: {
+          gitInstalled: true,
+          gitVersion: "2",
+          ghInstalled: true,
+          ghVersion: "2",
+          ghSupported: true,
+          ready: true,
+          guidance: null,
+        },
+        accounts: [{ host: "github.com", account: "octocat", active: true }],
+        lastSelectedByRepo: {},
+        loginCommandTemplate: "gh auth login",
+      }),
+      prepareGitHubPublish: async () => {
+        calls.push("prepare");
+        return { kind: "ready-for-approval", plan };
+      },
+      executeGitHubPublish: async () => ({ kind: "cancelled" }),
+      prepareGitHubImport: async () => ({ kind: "blocked", code: "repository-missing", reason: "Missing" }),
+      executeGitHubImport: async () => ({ kind: "cancelled" }),
+      cancel: async () => true,
+      onProgress: () => () => {},
+    },
+  });
+  (rendererContext.window as Record<string, unknown>).prompt = (message: string) =>
+    message.includes("account") ? "octocat" : "contoso/packs@main";
+  await flushPromises();
+  assert.ok(findButton(mounted.root, "Import ZIP"));
+  findButton(mounted.root, "Export ZIP").click();
+  await flushPromises();
+  assert.deepEqual(calls, ["export"]);
+  findButton(mounted.root, "Publish to GitHub").click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Review GitHub publish/u);
+  assert.match(mounted.root.textContent, /contoso.packs.+packs.sample-pack.0\.1\.0/u);
+  assert.deepEqual(calls, ["export", "prepare"]);
   mounted.dispose();
 });
 
@@ -3865,7 +3949,7 @@ test("redaction canvas supports keyboard drawing and rejects undersized masks", 
   frame.dispatch("keydown", { key: "ArrowDown", shiftKey: true, preventDefault() {} });
   frame.dispatch("keydown", { key: "ArrowDown", shiftKey: true, preventDefault() {} });
   frame.dispatch("keydown", { key: "Enter", preventDefault() {} });
-  assert.match(mounted.root.textContent, /Private area 1: 20 × 20 pixels/u);
+  assert.match(mounted.root.textContent, /Private area 1: 20 Ã— 20 pixels/u);
   assert.equal(findById(mounted.root, "pack-capture-license"), undefined);
 
   findButton(mounted.root, "Confirm capture review").click();
@@ -4218,7 +4302,7 @@ test("reopens an accepted Pack by exact version and saves its component referenc
   assert.match(mounted.root.textContent, /version 0\.1\.0/u);
   findButton(mounted.root, "Open").click();
   await flushPromises();
-  assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /Reusable components Â· Version 0\.1\.0/u);
 
   findButton(mounted.root, "Add to selected Demo cue").click();
   await flushPromises();

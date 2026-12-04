@@ -8,12 +8,18 @@ import type {
   DirectorTimelineEntry,
   DirectorTimelineSnapshot,
 } from "../shared/director.js";
+import type { ConversationRecord } from "../shared/conversation.js";
 import type {
   DirectorCreationKind,
   DirectorCreationPrepareResult,
   DirectorCreationProposal,
   DirectorCreationState,
 } from "../shared/director-creation.js";
+import type {
+  DirectorWorkerAttempt,
+  DirectorWorkerProposal,
+  DirectorWorkerSnapshot,
+} from "../shared/director-workers.js";
 import {
   sanitizePackChatActivityText,
   type PackChatActivityViewState,
@@ -287,6 +293,10 @@ export class DirectorCreationController {
     error = "";
     pending = false;
     private confirmation: Promise<DirectorCreationState> | null = null;
+    private sending: Promise<
+      DirectorCreationState | { kind: string; message?: string }
+    > | null = null;
+    private sendGeneration = 0;
 
     constructor(
       private readonly api: DirectorCreationControllerApi,
@@ -316,22 +326,26 @@ export class DirectorCreationController {
     }
 
     async send(): Promise<DirectorCreationState | { kind: string; message?: string }> {
+      if (this.sending) return this.sending;
       const prepared = this.prepared;
       if (!prepared || prepared.kind === "owner" ||
           prepared.kind === "clarification" || prepared.kind === "information") {
         throw new Error("Prepare the creation request before sending.");
       }
+      const generation = ++this.sendGeneration;
       this.error = "";
       this.pending = true;
-      try {
+      this.sending = Promise.resolve().then(async () => {
         const result = await this.api.send({
           requestId: prepared.requestId,
           ...(prepared.kind === "setup" ? { attemptId: prepared.attemptId } : {}),
         });
+        if (generation !== this.sendGeneration) return this.state ?? result;
         this.prepared = null;
         if ("attemptId" in result) this.state = result;
         return result;
-      } catch (error) {
+      }).catch(async (error) => {
+        if (generation !== this.sendGeneration) throw error;
         this.error = error instanceof Error ? error.message : "Setup failed.";
         const attemptId = prepared.kind === "setup" ? prepared.attemptId : null;
         if (attemptId) {
@@ -341,9 +355,13 @@ export class DirectorCreationController {
           } catch {}
         }
         throw error;
-      } finally {
-        this.pending = false;
-      }
+      }).finally(() => {
+        if (generation === this.sendGeneration) {
+          this.pending = false;
+          this.sending = null;
+        }
+      });
+      return this.sending;
     }
 
     async edit(proposal: DirectorCreationProposal): Promise<DirectorCreationState> {
@@ -374,7 +392,9 @@ export class DirectorCreationController {
         return result;
       }).catch((error) => {
         this.error = error instanceof Error ? error.message : "Creation failed.";
-        throw error;
+        return this.refreshState(state.attemptId).then(() => {
+          throw error;
+        });
       }).finally(() => {
         this.pending = false;
         this.confirmation = null;
@@ -383,14 +403,82 @@ export class DirectorCreationController {
     }
 
     async stop(): Promise<DirectorCreationState> {
+      this.sendGeneration += 1;
+      this.sending = null;
+      this.pending = false;
       const attemptId = this.state?.attemptId ??
         (this.prepared?.kind === "setup" ? this.prepared.attemptId : null);
       if (!attemptId) throw new Error("No creation attempt is available.");
       this.state = await this.api.stop({ attemptId });
       this.prepared = null;
+      this.error = "";
       return this.state;
     }
+
+    private async refreshState(attemptId: string): Promise<void> {
+      try {
+        const attempts = await this.api.load();
+        this.state = attempts.find((item) => item.attemptId === attemptId) ?? this.state;
+      } catch {}
+    }
   }
+
+export interface DirectorWorkerChildContext {
+  attempt: DirectorWorkerAttempt;
+  proposal: DirectorWorkerProposal;
+  approvals: DirectorWorkerSnapshot["approvals"];
+}
+
+export function directorWorkerChildContext(
+  snapshot: DirectorWorkerSnapshot,
+  conversation: ConversationRecord,
+): DirectorWorkerChildContext | null {
+  if (conversation.kind !== "agent-task" || !conversation.sessionId) return null;
+  const attempts = snapshot.attempts
+    .filter((attempt) =>
+      attempt.sdkSessionId === conversation.sessionId &&
+      attempt.ownerId === conversation.ownerId)
+    .sort((left, right) =>
+      right.attemptNumber - left.attemptNumber ||
+      right.updatedAt.localeCompare(left.updatedAt));
+  for (const attempt of attempts) {
+    const proposal = snapshot.plans
+      .find((plan) =>
+        plan.id === attempt.planId && plan.revision === attempt.planRevision)
+      ?.workers.find((worker) =>
+        worker.workerId === attempt.workerId &&
+        worker.ownerId === attempt.ownerId &&
+        worker.ownerKind === conversation.ownerType);
+    if (proposal) {
+      return {
+        attempt,
+        proposal,
+        approvals: snapshot.approvals.filter((approval) =>
+          approval.attemptId === attempt.id && approval.state === "pending"),
+      };
+    }
+  }
+  return null;
+}
+
+export function directorWorkerAttemptContext(
+  snapshot: DirectorWorkerSnapshot,
+  attemptId: string,
+): DirectorWorkerChildContext | null {
+  const attempt = snapshot.attempts.find((item) => item.id === attemptId);
+  if (!attempt) return null;
+  const proposal = snapshot.plans
+    .find((plan) =>
+      plan.id === attempt.planId && plan.revision === attempt.planRevision)
+    ?.workers.find((worker) =>
+      worker.workerId === attempt.workerId && worker.ownerId === attempt.ownerId);
+  return proposal ? {
+    attempt,
+    proposal,
+    approvals: snapshot.approvals.filter((approval) =>
+      approval.attemptId === attempt.id && approval.state === "pending"),
+  } : null;
+}
 
 export function buildDirectorTargetOptions(
   projection: DirectorProjection | null,

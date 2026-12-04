@@ -348,7 +348,7 @@ export function renderPackTaskTranscript(
   host.setAttribute("aria-label", `${state.selected.label} transcript`);
   if (state.loading) {
     host.setAttribute("aria-busy", "true");
-    host.append(node("p", "Loading task transcript…", "pack-muted"));
+    host.append(node("p", "Loading task transcriptâ€¦", "pack-muted"));
     return host;
   }
   if (state.error) {
@@ -446,6 +446,7 @@ export interface PackCreatorOptions {
     | "acceptPackLibrary"
     | "referenceBrowser"
   > & Partial<Pick<DesktopApi, "decidePackAgentEvidence">>;
+  packExchange?: DesktopApi["packExchange"];
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
   getPackChatState?(): PackChatStateV1 | null;
@@ -806,6 +807,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconDraftsError = "";
   let iconPreview: { assetId: string; variant: "original" | "packaged"; dataUrl: string } | null = null;
   let acceptedIconPackDetails: NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
+  let exchangeProgress: import("../shared/pack-exchange.js").PackExchangeProgressEvent | null = null;
+  let exchangeOperationId: string | null = null;
+  let exchangeBusy = false;
+  let exchangeNotice = "";
+  let exchangeError = false;
+  let exchangeApproval:
+    | { kind: "publish"; plan: import("../shared/pack-exchange.js").PackExchangeGitHubPublishPlan }
+    | { kind: "import"; plan: import("../shared/pack-exchange.js").PackExchangeGitHubImportPlan }
+    | null = null;
+  const packExchange = options.packExchange;
+  const exchangeProgressUnsubscribe = packExchange?.onProgress((event) => {
+    exchangeProgress = event;
+    exchangeOperationId = event.operationId;
+    render();
+  }) ?? (() => {});
   const previewSettingsControl = createPackPreviewSettingsControl(options.api);
   let previewLayoutTarget: HTMLElement | null = null;
   let previewLayoutEnabled = false;
@@ -1166,7 +1182,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       for (const field of draft.fields) {
         Object.assign(scope, { [field]: draft.scope[field] });
       }
-      busy = "Saving Pack Canvas edits…";
+      busy = "Saving Pack Canvas editsâ€¦";
       draft.error = "";
       render();
       await options.onUpdatePackIntakeScope({
@@ -1293,7 +1309,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (!current || busy) return false;
       token = operation();
       const binding = packWorkspaceBinding(current);
-      busy = "Saving Pack brief edits…";
+      busy = "Saving Pack brief editsâ€¦";
       setNotice("");
       render();
       const updated = await options.api.sendPackCreatorCommand({
@@ -1322,7 +1338,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current?.candidate || busy) return false;
     const token = operation();
     const binding = packWorkspaceBinding(current);
-    busy = "Saving candidate edits…";
+    busy = "Saving candidate editsâ€¦";
     setNotice("");
     render();
     try {
@@ -1447,7 +1463,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current || busy) return;
     await beforeCanvasEdit();
     const token = operation();
-    busy = "Adding Pack reference…";
+    busy = "Adding Pack referenceâ€¦";
     setNotice("");
     render();
     try {
@@ -1746,7 +1762,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const snapshot = icon ? iconSnapshot : current;
     if (!snapshot || !options.api.updatePackChatFromCanvas) return false;
     const token = icon ? iconOperation() : operation();
-    busy = "Saving Pack Canvas values…";
+    busy = "Saving Pack Canvas valuesâ€¦";
     draft.error = "";
     setNotice("");
     render();
@@ -2047,7 +2063,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     const token = operation();
     const tokenGeneration = generation;
-    busy = iconMode ? "Saving icon Pack changes…" : "Saving Pack changes…";
+    busy = iconMode ? "Saving icon Pack changesâ€¦" : "Saving Pack changesâ€¦";
     setNotice("");
     render();
     if (iconMode && iconSnapshot) {
@@ -2238,7 +2254,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           candidateRevision: snapshot.candidate.revision,
           candidateHash: snapshot.candidate.contentHash,
           componentName: component.name,
-          profileName: `${profile.width} × ${profile.height} · ${profile.theme} · ${profile.uiScale}%`,
+          profileName: `${profile.width} Ã— ${profile.height} Â· ${profile.theme} Â· ${profile.uiScale}%`,
         };
       }
     } else if (snapshot.candidate && lastSuccessfulPreview &&
@@ -2309,7 +2325,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Capturing the selected reference…";
+    busy = "Capturing the selected referenceâ€¦";
     setNotice("");
     render();
     try {
@@ -2351,7 +2367,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     captureRedactions = [];
     captureRedactionMode = false;
     captureContentReviewed = false;
-    busy = "Discarding capture…";
+    busy = "Discarding captureâ€¦";
     setNotice("");
     render();
     try {
@@ -2384,7 +2400,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const setupChange = latestAcceptedCaptureChange("capture-setup");
     const setup = setupChange?.kind === "capture-setup" ? setupChange : null;
     if (busy || setup?.kind !== "capture-setup" || !options.openReference) return;
-    busy = "Opening the selected reference…";
+    busy = "Opening the selected referenceâ€¦";
     setNotice("");
     render();
     try {
@@ -2429,7 +2445,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Saving reviewed capture…";
+    busy = "Saving reviewed captureâ€¦";
     setNotice("");
     render();
     let redactedBytes: Uint8Array | undefined;
@@ -2509,7 +2525,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || iconSnapshot || busy) return;
     options.onPackDestinationOpening?.();
     const token = ++iconGeneration;
-    busy = "Opening the saved icon Pack draft…";
+    busy = "Opening the saved icon Pack draftâ€¦";
     setNotice("");
     render();
     try {
@@ -2538,7 +2554,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     const previous = iconSnapshot;
     const token = iconOperation();
-    busy = "Checking and saving the selected icon files…";
+    busy = "Checking and saving the selected icon filesâ€¦";
     setNotice("");
     render();
     try {
@@ -2571,7 +2587,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (selected) assetIds.add(assetId);
     else assetIds.delete(assetId);
     const token = iconOperation();
-    busy = "Saving icon selection…";
+    busy = "Saving icon selectionâ€¦";
     setNotice("");
     render();
     try {
@@ -2596,7 +2612,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function selectIconAssetIds(assetIds: string[], selected: boolean): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = selected ? "Saving icon selection…" : "Clearing icon selection…";
+    busy = selected ? "Saving icon selectionâ€¦" : "Clearing icon selectionâ€¦";
     setNotice("");
     render();
     try {
@@ -2626,7 +2642,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function updateIconInclusion(assetIds: string[], message: string): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Updating the Pack…";
+    busy = "Updating the Packâ€¦";
     setNotice("");
     render();
     try {
@@ -2711,7 +2727,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function startIconCreationTask(): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Starting icon Pack checks…";
+    busy = "Starting icon Pack checksâ€¦";
     setNotice("");
     render();
     try {
@@ -2734,7 +2750,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!iconSnapshot?.creationTask) return;
     const task = iconSnapshot.creationTask;
     const token = iconOperation();
-    busy = "Stopping icon Pack checks…";
+    busy = "Stopping icon Pack checksâ€¦";
     setNotice("");
     render();
     try {
@@ -2940,7 +2956,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const token = iconOperation();
     iconInspectedAssetId = assetId;
     iconPreviewVariant = variant;
-    busy = "Preparing the inert icon preview…";
+    busy = "Preparing the inert icon previewâ€¦";
     setNotice("");
     render();
     try {
@@ -2983,7 +2999,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!snapshot || !candidate || candidate.status !== "validated-candidate" ||
         !packageContentHash || busy) return;
     const token = iconOperation();
-    busy = "Accepting this exact icon Pack version…";
+    busy = "Accepting this exact icon Pack versionâ€¦";
     setNotice("");
     render();
     try {
@@ -3014,7 +3030,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const evidenceIds = new Set(current.selectedEvidence.map((item) => item.evidenceId));
     if (selected) evidenceIds.add(evidenceId);
     else evidenceIds.delete(evidenceId);
-    busy = "Updating Pack evidence selection…";
+    busy = "Updating Pack evidence selectionâ€¦";
     sendDisclosure = null;
     sendApprovalChecked = false;
     setNotice("");
@@ -3041,7 +3057,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const receipt = current.selectedEvidence.find((item) => item.evidenceId === evidenceId);
     if (!receipt) return;
     const token = operation();
-    busy = decision === "accept" ? "Accepting the capture…" : "Rejecting the capture…";
+    busy = decision === "accept" ? "Accepting the captureâ€¦" : "Rejecting the captureâ€¦";
     setNotice("");
     render();
     try {
@@ -3077,7 +3093,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current || busy || current.candidate || !selectedModelId) return;
     if (!await flushCanvasEdits() || !current || busy || current.candidate) return;
     const token = operation();
-    busy = "Preparing the Pack creation task…";
+    busy = "Preparing the Pack creation taskâ€¦";
     sendDisclosure = null;
     sendApprovalChecked = false;
     disclosureHasUnsupportedEvidence = false;
@@ -3124,7 +3140,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = sendReview ? "Sending the reviewed Pack request…" : "Continuing Pack creation…";
+    busy = sendReview ? "Sending the reviewed Pack requestâ€¦" : "Continuing Pack creationâ€¦";
     setNotice("");
     render();
     try {
@@ -3171,7 +3187,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         stoppingCreationTaskId === task.taskId) return;
     stoppingCreationTaskId = task.taskId;
     const token = operation();
-    busy = "Stopping Pack creation…";
+    busy = "Stopping Pack creationâ€¦";
     setNotice("");
     render();
     try {
@@ -3193,7 +3209,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function reviewLibraryAcceptance(): Promise<void> {
     if (!current?.candidate || busy) return;
     const token = operation();
-    busy = "Checking Pack acceptance requirements…";
+    busy = "Checking Pack acceptance requirementsâ€¦";
     acceptancePreview = null;
     setNotice("");
     render();
@@ -3225,7 +3241,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const expectedHash = acceptancePreview.packageContentHash;
     const expectedCandidate = acceptancePreview.candidate;
     const expectedName = current.candidate.output.identity.name;
-    busy = "Accepting the exact Pack version…";
+    busy = "Accepting the exact Pack versionâ€¦";
     setNotice("");
     render();
     try {
@@ -3305,7 +3321,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = operation();
-    busy = "Saving the Pack reference to the Demo…";
+    busy = "Saving the Pack reference to the Demoâ€¦";
     setNotice("");
     render();
     try {
@@ -3378,7 +3394,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function deletePack(target: { id: string; name: string; usedByProjectCount: number }): Promise<void> {
     if (busy) return;
-    busy = `Deleting ${target.name}…`;
+    busy = `Deleting ${target.name}â€¦`;
     setNotice("");
     render();
     try {
@@ -3433,6 +3449,259 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
     }
   }
+
+  async function selectGitHubAccount(): Promise<
+      import("../shared/pack-exchange.js").PackExchangeGitHubAccount | null
+    > {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return null;
+      }
+      const result = await packExchange.listGitHubAccounts();
+      if (!result.tools.ready) {
+        setExchangeNotice(result.tools.guidance ?? "GitHub tools are not ready.", true);
+        return null;
+      }
+      if (!result.accounts.length) {
+        setExchangeNotice("Sign in to GitHub before using Pack Exchange.", true);
+        return null;
+      }
+      const choices = result.accounts.map((item) =>
+        `${item.account} at ${item.host}`).join("\n");
+      const selected = window.prompt(
+        `Choose a GitHub account:\n${choices}`,
+        result.accounts.find((item) => item.active)?.account ?? result.accounts[0]!.account,
+      )?.trim();
+      const account = result.accounts.find((item) =>
+        item.account.toLocaleLowerCase() === selected?.toLocaleLowerCase());
+      if (!account) setExchangeNotice("Choose a listed GitHub account.", true);
+      return account ?? null;
+    }
+
+    function setExchangeNotice(message: string, error = false): void {
+      exchangeNotice = message;
+      exchangeError = error;
+      render();
+    }
+
+    async function exportAcceptedPack(record: PackLibraryRecordV1): Promise<void> {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return;
+      }
+      if (exchangeBusy) return;
+      const operationId = crypto.randomUUID();
+      exchangeBusy = true;
+      exchangeOperationId = operationId;
+      exchangeNotice = "";
+      render();
+      try {
+        const result = await packExchange.exportZip({
+          packId: record.packId,
+          version: record.version,
+          operationId,
+        });
+        setExchangeNotice(result.kind === "exported"
+          ? `Exported Pack ZIP to ${result.filePath}.`
+          : result.kind === "cancelled"
+            ? "ZIP export stopped."
+            : result.reason,
+        result.kind === "failed");
+      } catch (error) {
+        setExchangeNotice(errorText(error), true);
+      } finally {
+        exchangeBusy = false;
+        exchangeProgress = null;
+        render();
+      }
+    }
+
+    async function importPackExchangeZip(): Promise<void> {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return;
+      }
+      if (exchangeBusy) return;
+      const operationId = crypto.randomUUID();
+      exchangeBusy = true;
+      exchangeOperationId = operationId;
+      exchangeNotice = "";
+      render();
+      try {
+        const result = await packExchange.importZip({ operationId });
+        if (result.kind === "imported" || result.kind === "already-installed") {
+          await refreshAcceptedLibrary();
+          options.onPackLibraryChange?.("accepted");
+          setExchangeNotice(`Pack ${result.record.packId} version ${result.record.version} is in the library.`);
+        } else if (result.kind === "cancelled") {
+          setExchangeNotice("ZIP import stopped.");
+        } else {
+          setExchangeNotice(result.reason, true);
+        }
+      } catch (error) {
+        setExchangeNotice(errorText(error), true);
+      } finally {
+        exchangeBusy = false;
+        exchangeProgress = null;
+        render();
+      }
+    }
+
+    async function preparePackGitHubPublish(record: PackLibraryRecordV1): Promise<void> {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return;
+      }
+      const account = await selectGitHubAccount();
+      if (!account || exchangeBusy) return;
+      const destination = window.prompt(
+        "GitHub destination (owner/repository@branch)",
+      )?.trim();
+      const match = /^([^/]+)\/([^@]+)@(.+)$/u.exec(destination ?? "");
+      if (!match) {
+        setExchangeNotice("Enter owner/repository@branch.", true);
+        return;
+      }
+      exchangeBusy = true;
+      const operationId = crypto.randomUUID();
+      exchangeOperationId = operationId;
+      render();
+      try {
+        const result = await packExchange.prepareGitHubPublish({
+          packId: record.packId,
+          version: record.version,
+          host: account.host,
+          account: account.account,
+          owner: match[1]!,
+          repository: match[2]!,
+          branch: match[3]!,
+          createRepository: false,
+          visibility: "private",
+          createBranch: false,
+          operationId,
+        });
+        if (result.kind === "ready-for-approval") {
+          exchangeApproval = { kind: "publish", plan: result.plan };
+          exchangeNotice = "";
+        } else if (result.kind === "already-published") {
+          setExchangeNotice(`Already published at ${result.folderPath}, commit ${result.commitId}.`);
+        } else if (result.kind === "conflict") {
+          setExchangeNotice(result.reason, true);
+        } else if (result.kind === "blocked") {
+          setExchangeNotice(result.guidance ?? result.reason, true);
+        } else {
+          setExchangeNotice("GitHub preparation stopped.");
+        }
+      } catch (error) {
+        setExchangeNotice(errorText(error), true);
+      } finally {
+        exchangeBusy = false;
+        exchangeProgress = null;
+        render();
+      }
+    }
+
+    async function preparePackGitHubImport(): Promise<void> {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return;
+      }
+      const account = await selectGitHubAccount();
+      if (!account || exchangeBusy) return;
+      const source = window.prompt(
+        "GitHub source (owner/repository@commit:packId/version)",
+      )?.trim();
+      const match = /^([^/]+)\/([^@]+)@([^:]+):(.+)\/([^/]+)$/u.exec(source ?? "");
+      if (!match) {
+        setExchangeNotice("Enter owner/repository@commit:packId/version.", true);
+        return;
+      }
+      exchangeBusy = true;
+      exchangeOperationId = null;
+      render();
+      try {
+        const result = await packExchange.prepareGitHubImport({
+          host: account.host,
+          account: account.account,
+          owner: match[1]!,
+          repository: match[2]!,
+          commitId: match[3]!,
+          packId: match[4]!,
+          version: match[5]!,
+        });
+        if (result.kind === "ready-for-approval") {
+          exchangeApproval = { kind: "import", plan: result.plan };
+          exchangeNotice = "";
+        } else {
+          setExchangeNotice(result.guidance ?? result.reason, true);
+        }
+      } catch (error) {
+        setExchangeNotice(errorText(error), true);
+      } finally {
+        exchangeBusy = false;
+        exchangeProgress = null;
+        render();
+      }
+    }
+
+    async function approvePackExchange(): Promise<void> {
+      if (!packExchange) {
+        setExchangeNotice("Pack Exchange is unavailable.", true);
+        return;
+      }
+      if (!exchangeApproval || exchangeBusy) return;
+      const approval = exchangeApproval;
+      let publicConfirmed = false;
+      if (approval.kind === "publish" && approval.plan.requiresPublicConfirmation) {
+        publicConfirmed = window.confirm(
+          "This action creates or updates a public GitHub repository. Publish this Pack?",
+        );
+        if (!publicConfirmed) return;
+      }
+      const operationId = crypto.randomUUID();
+      exchangeBusy = true;
+      exchangeOperationId = operationId;
+      render();
+      try {
+        if (approval.kind === "publish") {
+          const result = await packExchange.executeGitHubPublish({
+            planId: approval.plan.planId,
+            approved: true,
+            ...(approval.plan.requiresPublicConfirmation ? { publicConfirmed } : {}),
+            operationId,
+          });
+          setExchangeNotice(result.kind === "published"
+            ? `Published to ${approval.plan.owner}/${approval.plan.repository} at commit ${result.commitId}.`
+            : result.kind === "cancelled"
+              ? "GitHub publish stopped."
+              : "reason" in result ? result.reason : "GitHub publish did not complete.",
+          result.kind !== "published" && result.kind !== "cancelled");
+        } else {
+          const result = await packExchange.executeGitHubImport({
+            planId: approval.plan.planId,
+            approved: true,
+            operationId,
+          });
+          if (result.kind === "imported" || result.kind === "already-installed") {
+            await refreshAcceptedLibrary();
+            options.onPackLibraryChange?.("accepted");
+            setExchangeNotice(`Imported ${result.record.packId} version ${result.record.version}.`);
+          } else {
+            setExchangeNotice(result.kind === "cancelled"
+              ? "GitHub import stopped."
+              : result.reason,
+            result.kind !== "cancelled");
+          }
+        }
+        exchangeApproval = null;
+      } catch (error) {
+        setExchangeNotice(errorText(error), true);
+      } finally {
+        exchangeBusy = false;
+        exchangeProgress = null;
+        render();
+      }
+    }
 
   async function openAcceptedPack(
     record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
@@ -3538,7 +3807,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const expectedCandidate = current.candidate;
     const componentId = selectedComponentId;
     const profileId = selectedProfileId;
-    busy = "Opening the Pack component preview…";
+    busy = "Opening the Pack component previewâ€¦";
     setNotice("");
     render();
     try {
@@ -3605,7 +3874,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): Promise<void> {
     if (!current?.candidate || busy) return;
     const token = operation();
-    busy = "Opening the Pack component preview…";
+    busy = "Opening the Pack component previewâ€¦";
     setNotice("");
     render();
     try {
@@ -3641,7 +3910,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function closeComponentPreview(): Promise<void> {
     if (!current || busy) return;
     const token = operation();
-    busy = "Closing the Pack component preview…";
+    busy = "Closing the Pack component previewâ€¦";
     setNotice("");
     render();
     try {
@@ -3809,7 +4078,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (sharedNotice && !options.setWorkspaceNotice) root.append(sharedNotice);
 
     if (loading && !current && !iconSnapshot) {
-      const loadingStatus = node("p", "Checking for an open Pack workspace…");
+      const loadingStatus = node("p", "Checking for an open Pack workspaceâ€¦");
       loadingStatus.setAttribute("role", "status");
       root.append(loadingStatus);
     } else if (current) {
@@ -4070,7 +4339,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } catch {
       sourceSite = sourceSiteValue;
     }
-    identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
+    identity.append(node("p", `${snapshot.brief.version} Â· ${sourceSite} Â· ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
     const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
       .reverse()
       .find((message) => message.role === "assistant" && message.status === "failed");
@@ -4346,7 +4615,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     undo.disabled = Boolean(busy);
     undo.dataset.packFocus = "undo-last-icon";
     undo.addEventListener("click", () => { void restoreIconAssets([removedAssets.at(-1)!.assetId]); });
-    pill.append(toggle, node("span", "·"), undo);
+    pill.append(toggle, node("span", "Â·"), undo);
     removed.append(pill);
     if (iconRemovedTrayExpanded) {
       const heading = node("h2", `Removed (${removedAssets.length})`, "pack-removed-heading");
@@ -4453,7 +4722,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       onSetDependencies: async (dependencies) => {
         const active = current;
         if (!active?.candidate) return;
-        busy = "Saving Pack dependencies…";
+        busy = "Saving Pack dependenciesâ€¦";
         render();
         try {
           const updated = await options.api.sendPackCreatorCommand({
@@ -4761,9 +5030,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ? candidateCanvasDraft
         : null;
       section.append(
-        node("p", `${candidate.output.identity.name} · v${candidate.output.identity.version}`,
+        node("p", `${candidate.output.identity.name} Â· v${candidate.output.identity.version}`,
           "pack-candidate-summary"),
-        node("p", `${candidate.output.components.length} components · ${candidate.output.files.length} source files`,
+        node("p", `${candidate.output.components.length} components Â· ${candidate.output.files.length} source files`,
           "pack-panel-hint"),
         actionButton("Refine candidate in Pack Chat", () =>
           options.onFocusPackChat?.("Describe the candidate change you want. Keep product identity and compatibility unchanged."),
@@ -4773,7 +5042,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       );
       const components = node("ul", undefined, "pack-candidate-components");
       for (const component of candidate.output.components) {
-        components.append(node("li", `${component.name} · ${component.sourceEntry}`));
+        components.append(node("li", `${component.name} Â· ${component.sourceEntry}`));
       }
       section.append(components);
       const localFiles = new Set(draft?.files ?? []);
@@ -4870,7 +5139,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       "checking-icons": "Checking icon assets",
       review: "Review",
     };
-    section.append(node("p", `${stageNames[task.stage]} · ${task.status}`, "pack-model-state"));
+    section.append(node("p", `${stageNames[task.stage]} Â· ${task.status}`, "pack-model-state"));
     section.append(node("p", task.message, "pack-panel-hint"));
 
     if (task.status === "running" || task.status === "paused") {
@@ -4911,7 +5180,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading(section, "pack-send-title", "Copilot and Send review");
     section.append(node("p", copilot.message, "pack-model-state"));
     const identity = copilot.account
-      ? [copilot.account.login, copilot.account.host].filter(Boolean).join(" · ")
+      ? [copilot.account.login, copilot.account.host].filter(Boolean).join(" Â· ")
       : "Account identity is not reported.";
     section.append(node("p", `Account: ${identity}`, "pack-model-state"));
 
@@ -4977,11 +5246,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       evidence.append(node("h4", `Selected evidence (${sendDisclosure.evidence.length})`));
       for (const [index, item] of sendDisclosure.evidence.entries()) {
         const details = node("details");
-        details.append(node("summary", `Item ${index + 1} · ${item.representation} · ${item.byteCount} bytes`));
+        details.append(node("summary", `Item ${index + 1} Â· ${item.representation} Â· ${item.byteCount} bytes`));
         details.append(node(
           "p",
-          `${item.mimeType} · ${item.sentAs}` +
-            (item.attachmentName ? ` · ${item.attachmentName}` : ""),
+          `${item.mimeType} Â· ${item.sentAs}` +
+            (item.attachmentName ? ` Â· ${item.attachmentName}` : ""),
           "pack-evidence-meta",
         ));
         details.append(node(
@@ -5051,7 +5320,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading.append(evidenceTitle);
     heading.append(node("span", String(snapshot.selectedEvidence.length), "pack-muted"));
     section.append(heading);
-    section.append(actionButton(evidenceLoading ? "Refreshing evidence…" : "Refresh evidence", () => {
+    section.append(actionButton(evidenceLoading ? "Refreshing evidenceâ€¦" : "Refresh evidence", () => {
       void refreshEvidence();
     }, { disabled: evidenceLoading || Boolean(busy), focusKey: "refresh-evidence" }));
     const references = (options.getPackReferences?.() ?? [])
@@ -5082,7 +5351,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     appendPackChatCanvasSelect(setupCanvas, setupKey, "profileId", "Render profile",
       "capture-profile-value", profileId, snapshot.brief.requestedCompatibility.renderProfiles.map((item) => ({
         value: item.profileId,
-        label: `${item.width} × ${item.height} · ${item.theme} · ${item.uiScale}%`,
+        label: `${item.width} Ã— ${item.height} Â· ${item.theme} Â· ${item.uiScale}%`,
       })));
     appendPackChatCanvasField(setupCanvas, setupKey, "stateDescription", "Page state",
       "capture-page-state", true, setup, emptySetup);
@@ -5100,7 +5369,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       capture.append(
         node("p", `Reference: ${reference.url}`, "pack-panel-hint"),
         node("p", `Surface: ${surface.description}`, "pack-panel-hint"),
-        node("p", `Profile: ${profile.width} × ${profile.height} · ${profile.theme} · ${profile.uiScale}%`,
+        node("p", `Profile: ${profile.width} Ã— ${profile.height} Â· ${profile.theme} Â· ${profile.uiScale}%`,
           "pack-panel-hint"),
         node("p", `Page state: ${setup.stateDescription}`, "pack-panel-hint"),
       );
@@ -5278,7 +5547,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         captureRedactions.forEach((mask, index) => {
           const item = node("div", undefined, "pack-redaction-fields");
           item.append(
-            node("span", `Private area ${index + 1}: ${mask.width} × ${mask.height} pixels.`),
+            node("span", `Private area ${index + 1}: ${mask.width} Ã— ${mask.height} pixels.`),
             actionButton(`Remove private area ${index + 1}`, () => {
               captureRedactions.splice(index, 1);
               invalidateContentReview("Private area removed. Review the capture again before saving.");
@@ -5310,7 +5579,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
         capture.append(node(
           "p",
-          `Captured ${new Date(capturePreview.capturedAt).toLocaleString()} · ${capturePreview.width} × ${capturePreview.height}. The capture is bound to the selected reference, surface, profile, and page state.`,
+          `Captured ${new Date(capturePreview.capturedAt).toLocaleString()} Â· ${capturePreview.width} Ã— ${capturePreview.height}. The capture is bound to the selected reference, surface, profile, and page state.`,
           "pack-evidence-meta",
         ));
         capture.append(node(
@@ -5403,7 +5672,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (snapshot.plan) {
       const steps = node("ol", undefined, "pack-plan-list");
       for (const step of snapshot.plan.steps) {
-        steps.append(node("li", `${step.description} · ${step.status}`));
+        steps.append(node("li", `${step.description} Â· ${step.status}`));
       }
       section.append(steps);
     } else {
@@ -5514,10 +5783,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           : "Evidence missing";
       const ratio = result.differingPixelRatio === null
         ? ""
-        : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+        : ` Â· ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
       const item = node(
         "li",
-        `${label} · ${result.componentId} · ${result.stateId} · ${result.profileId}${ratio}`,
+        `${label} Â· ${result.componentId} Â· ${result.stateId} Â· ${result.profileId}${ratio}`,
       );
       item.dataset.severity = result.status === "matched"
         ? "info"
@@ -5543,13 +5812,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ? "Matched"
         : result.status === "differences-found" ? "Differences found" : "Evidence missing";
       const ratio = result.differingPixelRatio === null
-        ? "" : ` · ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
+        ? "" : ` Â· ${(result.differingPixelRatio * 100).toFixed(2)}% pixels differ`;
       const structure = result.structureDifferences.length
-        ? ` · ${result.structureDifferences.length} structural differences`
-        : " · structure matched";
+        ? ` Â· ${result.structureDifferences.length} structural differences`
+        : " Â· structure matched";
       const item = node(
         "li",
-        `${label} · ${result.patternId} · ${result.stateId} · ${result.profileId}${ratio}${structure}`,
+        `${label} Â· ${result.patternId} Â· ${result.stateId} Â· ${result.profileId}${ratio}${structure}`,
       );
       item.dataset.severity = result.status === "matched"
         ? "info" : result.status === "differences-found" ? "error" : "warning";
@@ -5644,7 +5913,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
 
-    section.append(node("p", `${target.projectName} · ${target.editionName || "No edition selected"}`, "pack-panel-hint"));
+    section.append(node("p", `${target.projectName} Â· ${target.editionName || "No edition selected"}`, "pack-panel-hint"));
     if (!target.canSave && target.blockedReason) {
       section.append(node("p", target.blockedReason, "pack-notice-warning"));
     }
@@ -5732,8 +6001,73 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const loading = draftsLoading || iconDraftsLoading || acceptedLibraryLoading;
     const hasItems = savedDrafts.length > 0 || iconDrafts.length > 0 || acceptedPackRecords.length > 0;
     const hasErrors = Boolean(draftsError || iconDraftsError || acceptedPackError);
+    const exchangeActions = node("div", undefined, "pack-library-exchange-actions");
+    exchangeActions.append(
+      actionButton("Import ZIP", () => { void importPackExchangeZip(); }, {
+        disabled: exchangeBusy || Boolean(busy),
+        focusKey: "import-pack-zip",
+      }),
+      actionButton("Import from GitHub", () => { void preparePackGitHubImport(); }, {
+        disabled: exchangeBusy || Boolean(busy),
+        focusKey: "import-pack-github",
+      }),
+    );
+    section.append(exchangeActions);
+    if (exchangeProgress) {
+      const progress = node("div", undefined, "pack-library-exchange-progress");
+      const status = node(
+        "p",
+        `${exchangeProgress.label} (${exchangeProgress.filesCompleted}/${exchangeProgress.filesTotal ?? "?"} files)`,
+        "pack-panel-hint",
+      );
+      status.setAttribute("role", "status");
+      progress.append(status);
+      if (exchangeOperationId && exchangeBusy) {
+        progress.append(actionButton("Stop", () => {
+          if (exchangeOperationId) void packExchange?.cancel(exchangeOperationId);
+        }, { focusKey: "stop-pack-exchange" }));
+      }
+      section.append(progress);
+    }
+    if (exchangeNotice) {
+      const notice = node("p", exchangeNotice, exchangeError ? "pack-notice-error" : "pack-panel-hint");
+      notice.setAttribute("role", exchangeError ? "alert" : "status");
+      section.append(notice);
+    }
+    if (exchangeApproval) {
+      const approval = node("section", undefined, "pack-library-exchange-approval");
+      approval.setAttribute("aria-label", "Review Pack Exchange action");
+      const plan = exchangeApproval.plan;
+      approval.append(
+        node("h3", exchangeApproval.kind === "publish"
+          ? "Review GitHub publish"
+          : "Review GitHub import"),
+        node("p", `${plan.owner}/${plan.repository} Â· ${plan.folderPath}`, "pack-panel-hint"),
+      );
+      if (exchangeApproval.kind === "import") {
+        approval.append(node(
+          "p",
+          `Exact commit: ${exchangeApproval.plan.commitId}`,
+          "pack-panel-hint",
+        ));
+      }
+      const actions = node("div", undefined, "pack-library-exchange-actions");
+      actions.append(
+        actionButton("Approve", () => { void approvePackExchange(); }, {
+          appearance: "primary",
+          disabled: exchangeBusy,
+          focusKey: "approve-pack-exchange",
+        }),
+        actionButton("Cancel", () => {
+          exchangeApproval = null;
+          render();
+        }, { disabled: exchangeBusy, focusKey: "cancel-pack-exchange" }),
+      );
+      approval.append(actions);
+      section.append(approval);
+    }
     if (loading && !hasItems) {
-      const status = node("p", "Loading Packs…", "pack-panel-hint");
+      const status = node("p", "Loading Packsâ€¦", "pack-panel-hint");
       status.setAttribute("role", "status");
       section.append(status);
     }
@@ -5794,16 +6128,24 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           const key = `${record.packId}@${record.version}:${record.contentHash}`;
           const summary = acceptedPackSummaries.get(key);
           version.append(
-            node("span", `${summary?.name ?? fallbackName} · Version ${record.version}`,
+            node("span", `${summary?.name ?? fallbackName} Â· Version ${record.version}`,
               "pack-library-version-name"),
             actionButton(
-              acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
+              acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Openingâ€¦" : "Open",
               () => { void openAcceptedPack(record); },
               {
                 disabled: acceptedPackLoadingId !== null || Boolean(busy),
                 focusKey: `open-library-pack-${record.packId}-${record.version}`,
               },
             ),
+            actionButton("Export ZIP", () => { void exportAcceptedPack(record); }, {
+              disabled: exchangeBusy || Boolean(busy),
+              focusKey: `export-pack-zip-${record.packId}-${record.version}`,
+            }),
+            actionButton("Publish to GitHub", () => { void preparePackGitHubPublish(record); }, {
+              disabled: exchangeBusy || Boolean(busy),
+              focusKey: `publish-pack-github-${record.packId}-${record.version}`,
+            }),
           );
           versionsList.append(version);
         }
@@ -5880,18 +6222,24 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         details.append(node("span", summary?.kind ?? "Pack", "pack-library-kind"));
         details.append(node(
           "span",
-          `Accepted · version ${record.version} · ${new Date(record.acceptance.acceptedAt).toLocaleDateString()}`,
+          `Accepted Â· version ${record.version} Â· ${new Date(record.acceptance.acceptedAt).toLocaleDateString()}`,
           "pack-library-status",
         ));
         row.append(details, actionButton(
-          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
+          acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Openingâ€¦" : "Open",
           () => { void openAcceptedPack(record); },
           {
             disabled: acceptedPackLoadingId !== null || Boolean(busy) ||
               !acceptedPackSummaries.has(`${record.packId}@${record.version}:${record.contentHash}`),
             focusKey: `open-library-pack-${record.packId}-${record.version}`,
           },
-        ), deletePackControl(record.packId, summary?.name ?? `Pack version ${record.version}`,
+        ), actionButton("Export ZIP", () => { void exportAcceptedPack(record); }, {
+          disabled: exchangeBusy || Boolean(busy),
+          focusKey: `export-pack-zip-${record.packId}-${record.version}`,
+        }), actionButton("Publish to GitHub", () => { void preparePackGitHubPublish(record); }, {
+          disabled: exchangeBusy || Boolean(busy),
+          focusKey: `publish-pack-github-${record.packId}-${record.version}`,
+        }), deletePackControl(record.packId, summary?.name ?? `Pack version ${record.version}`,
           record.usedByProjectCount ?? 0, "saved-versions"));
         appendPackDeleteConfirmation(row, record.packId);
         list.append(row);
@@ -5902,7 +6250,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const pack = acceptedPackDetails;
     const iconPack = acceptedIconPackDetails;
     if (pack) {
-      section.append(node("h3", `${pack.name} · Version ${pack.record.version}`));
+      section.append(node("h3", `${pack.name} Â· Version ${pack.record.version}`));
       section.append(node(
         "p",
         pack.product.name,
@@ -5949,10 +6297,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     if (iconPack) {
       const manifest: PackManifestV2IconCollection = iconPack.manifest;
-      section.append(node("h3", `${manifest.identity.name} · version ${manifest.identity.version}`));
+      section.append(node("h3", `${manifest.identity.name} Â· version ${manifest.identity.version}`));
       section.append(node(
         "p",
-        `${manifest.identity.product.name} · ${manifest.assets.length} icons`,
+        `${manifest.identity.product.name} Â· ${manifest.assets.length} icons`,
         "pack-panel-hint",
       ));
       section.append(node(
@@ -5984,7 +6332,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           return;
         }
         for (const dependent of dependents) {
-          dependentList.append(node("li", `${dependent.packId} · version ${dependent.version}`));
+          dependentList.append(node("li", `${dependent.packId} Â· version ${dependent.version}`));
         }
       }).catch(() => {
         dependentList.replaceChildren(node("li", "Dependents could not be loaded."));
@@ -6021,7 +6369,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const tokenGeneration = ++generation;
-    busy = intake.kind === "icons" ? "Creating the icon collection…" : "Creating the Pack workspace…";
+    busy = intake.kind === "icons" ? "Creating the icon collectionâ€¦" : "Creating the Pack workspaceâ€¦";
     setNotice("");
     render();
     try {
@@ -6056,7 +6404,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if ((!current && !iconSnapshot) || !intake || !options.onCreatePackIntake || busy) return;
     const token = operation();
     const tokenGeneration = generation;
-    busy = "Saving Pack Chat history…";
+    busy = "Saving Pack Chat historyâ€¦";
     setNotice("");
     render();
     try {
@@ -6090,7 +6438,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || iconSnapshot || busy || !options.onOpenPackIntake) return;
     options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
-    busy = "Opening the saved Pack setup…";
+    busy = "Opening the saved Pack setupâ€¦";
     setNotice("");
     render();
     try {
@@ -6113,7 +6461,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current || busy) return;
     options.onPackDestinationOpening?.();
     const tokenGeneration = ++generation;
-    busy = "Opening the saved Pack workspace…";
+    busy = "Opening the saved Pack workspaceâ€¦";
     setNotice("");
     render();
     try {
@@ -6138,7 +6486,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshCurrent(): Promise<void> {
     if (!current || busy) return;
     const token = operation();
-    busy = "Refreshing workspace state…";
+    busy = "Refreshing workspace stateâ€¦";
     setNotice("");
     render();
     try {
@@ -6163,7 +6511,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshIconWorkspace(): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = "Refreshing icon Pack state…";
+    busy = "Refreshing icon Pack stateâ€¦";
     setNotice("");
     render();
     try {
@@ -6190,7 +6538,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!skipExitDecision && !await requestExitWorkspace()) return;
     const snapshot = iconSnapshot;
     const token = ++iconGeneration;
-    busy = "Closing the saved icon Pack workspace…";
+    busy = "Closing the saved icon Pack workspaceâ€¦";
     setNotice("");
     render();
     try {
@@ -6227,7 +6575,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const workspaceId = current.workspaceId;
     const revision = current.revision;
     const tokenGeneration = ++generation;
-    busy = "Closing the Pack workspace…";
+    busy = "Closing the Pack workspaceâ€¦";
     setNotice("");
     render();
     try {
@@ -6277,7 +6625,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshCopilot(): Promise<void> {
     if (busy) return;
     const token = operation();
-    busy = "Checking account and model availability…";
+    busy = "Checking account and model availabilityâ€¦";
     setNotice("");
     render();
     try {
@@ -6356,6 +6704,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     exitDecision = null;
     unsubscribe();
     unsubscribeIcon();
+    exchangeProgressUnsubscribe();
     previewSettingsControl.dispose();
     previewLayoutObserver?.disconnect();
     previewLayoutTarget = null;

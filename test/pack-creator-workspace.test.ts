@@ -103,6 +103,20 @@ function createHarness(
   const dependencyLoadedHashes = new Map<string, string>();
   const dependencyLoadGates = new Map<string, Promise<void>>();
   const dependencyResolutions: Array<Array<{ packId: string; version: string; contentHash: string }>> = [];
+  const dependencyIcons: Array<{
+    packId: string;
+    version: string;
+    iconId: string;
+    assetId: string;
+    name?: string;
+    category?: string;
+    keywords?: string[];
+    mime: "image/png" | "image/svg+xml";
+    bytes: Uint8Array;
+    originalPath: string;
+    evidenceId: string;
+    originalBytes: Uint8Array;
+  }> = [];
   let copilotReady = true;
   let destroyed = false;
   const activityEvents: ChatStreamEvent[] = [];
@@ -247,7 +261,7 @@ function createHarness(
         `${choice.name} ${choice.packId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())),
       resolveDependencyPins: async (pins: Array<{ packId: string; version: string; contentHash: string }>) => {
         dependencyResolutions.push(structuredClone(pins));
-        return [{
+        return dependencyIcons.length ? structuredClone(dependencyIcons) : [{
         packId: "azure-icons",
         version: "1.0.0",
         iconId: "add",
@@ -281,6 +295,7 @@ function createHarness(
     dependencyLoadedHashes,
     dependencyLoadGates,
     dependencyResolutions,
+    dependencyIcons,
     activityEvents,
     setCopilotReady(value: boolean) { copilotReady = value; },
     destroy() { destroyed = true; },
@@ -391,6 +406,259 @@ test("dependency icon search is bounded to the current Pack pins", async () => {
     3,
   ));
   assert.deepEqual([fitted.width, fitted.height], [7, 3]);
+});
+
+async function dependencyIconToolHarness(
+  icons: ReturnType<typeof createHarness>["dependencyIcons"],
+) {
+  let workspace!: PackWorkspaceSnapshotV1;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      const candidate = makeCandidate(workspace);
+      candidate.selectedEvidenceIds = [];
+      candidate.components[0]!.evidenceIds = [];
+      candidate.findings = [{
+        code: "required-evidence",
+        severity: "warning",
+        message: "This draft has no selected evidence.",
+        componentId: "overview",
+        path: null,
+      }];
+      return {
+        message: "Created the visual candidate.",
+        changeSet: { summary: "Create the visual candidate.", candidate },
+      };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { operateWorkspace: async () => { throw new Error("No file operation expected."); } },
+    undefined,
+    undefined,
+    { builder: {} as never },
+  );
+  harness.dependencyIcons.push(...icons);
+  harness.dependencyChoices.push({
+    packId: "visual-icons",
+    version: "1.0.0",
+    contentHash: "1".repeat(64),
+    name: "Visual Icons",
+    iconCount: icons.length,
+  });
+  const png = encodeRgbaPng(1, 1, new Uint8Array([20, 40, 60, 255]));
+  const receipt = {
+    ...makeReceipt(),
+    representation: "screenshot" as const,
+    byteCount: png.byteLength,
+    sha256: sha256(png),
+  };
+  harness.evidenceStore.register(receipt, {
+    bytes: png,
+    mimeType: "image/png",
+  });
+  workspace = harness.service.create(harness.window, makeBrief());
+  const selected = harness.service.selectEvidence(
+    harness.window,
+    makeBinding(workspace),
+    [receipt.evidenceId],
+  );
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(selected),
+    message: "Create the candidate.",
+    modelId: "model-live",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(selected),
+    reviewId: review.reviewId,
+  });
+  assert.ok(proposed.changeSets[0], JSON.stringify(proposed));
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(selected),
+    changeSetId: proposed.changeSets[0]!.changeSetId,
+    contentHash: proposed.changeSets[0]!.contentHash,
+  });
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const candidate = makeCandidate(current);
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.findings = [{
+    code: "required-evidence",
+    severity: "warning",
+    message: "This draft has no selected evidence.",
+    componentId: "overview",
+    path: null,
+  }];
+  candidate.dependencies = [{
+    packId: "visual-icons",
+    version: "1.0.0",
+    contentHash: "1".repeat(64),
+  }];
+  await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "replace-source",
+    binding: makeBinding(current),
+    candidate,
+  });
+  const tool = harness.service.workspaceTools(harness.window)
+    .find((item) => item.name === "pack_search_dependency_icons")!;
+  assert.ok(tool, "the real Component Pack caller exposes dependency icon search");
+  return { harness, receipt, tool };
+}
+
+function fixtureDependencyIcon(
+  index: number,
+  rgba: readonly [number, number, number, number] = [20, 40, 60, 255],
+) {
+  return {
+    packId: "visual-icons",
+    version: "1.0.0",
+    iconId: `icon-${index}`,
+    assetId: `asset-${index}`,
+    name: `Visual ${index}`,
+    category: "visual",
+    keywords: ["fixture"],
+    mime: "image/png" as const,
+    bytes: encodeRgbaPng(1, 1, new Uint8Array(rgba)),
+    originalPath: `icons/icon-${index}.png`,
+    evidenceId: `evidence-${index}`,
+    originalBytes: new Uint8Array(),
+  };
+}
+
+test("visual dependency icon search classifies a tied complete comparison before applying the result limit", async () => {
+  const { tool, receipt, harness } = await dependencyIconToolHarness([
+    fixtureDependencyIcon(0),
+    fixtureDependencyIcon(1),
+  ]);
+  const output = JSON.parse(String(await tool.handler!({
+    mode: "visual-match",
+    query: "Visual",
+    evidenceId: receipt.evidenceId,
+    region: { x: 0, y: 0, width: 1, height: 1 },
+    limit: 1,
+  }, {} as never)));
+
+  assert.deepEqual(
+    {
+      mode: output.mode,
+      result: output.result,
+      totalCandidates: output.totalCandidates,
+      comparedCandidates: output.comparedCandidates,
+      truncated: output.truncated,
+      resultIds: output.results.map((item: { iconId: string }) => item.iconId),
+    },
+    {
+      mode: "visual-match",
+      result: "ambiguous",
+      totalCandidates: 2,
+      comparedCandidates: 2,
+      truncated: true,
+      resultIds: ["icon-0"],
+    },
+  );
+  harness.destroy();
+});
+
+test("visual dependency icon search returns a match only from a complete comparison", async () => {
+  const { tool, receipt, harness } = await dependencyIconToolHarness([
+    fixtureDependencyIcon(0),
+    fixtureDependencyIcon(1, [200, 40, 60, 255]),
+  ]);
+  const output = JSON.parse(String(await tool.handler!({
+    mode: "visual-match",
+    query: "Visual",
+    evidenceId: receipt.evidenceId,
+    region: { x: 0, y: 0, width: 1, height: 1 },
+  }, {} as never)));
+
+  assert.equal(output.result, "match");
+  assert.equal(output.comparedCandidates, 2);
+  assert.equal(output.truncated, false);
+  assert.deepEqual(output.results.map((item: { iconId: string; score: number }) =>
+    [item.iconId, item.score]), [
+    ["icon-0", 1],
+    ["icon-1", 0],
+  ]);
+  harness.destroy();
+});
+
+test("visual dependency icon search reports an incomplete bounded comparison as ambiguous", async () => {
+  const icons = Array.from({ length: 65 }, (_, index) => fixtureDependencyIcon(
+    index,
+    index === 0 ? [20, 40, 60, 255] : [200, index, 60, 255],
+  ));
+  const { tool, receipt, harness } = await dependencyIconToolHarness(icons);
+  const output = JSON.parse(String(await tool.handler!({
+    mode: "visual-match",
+    category: "visual",
+    evidenceId: receipt.evidenceId,
+    region: { x: 0, y: 0, width: 1, height: 1 },
+    limit: 64,
+  }, {} as never)));
+
+  assert.equal(output.result, "ambiguous");
+  assert.equal(output.totalCandidates, 65);
+  assert.equal(output.comparedCandidates, 64);
+  assert.equal(output.truncated, true);
+  assert.equal(output.results.length, 64);
+  assert.equal(output.results[0].iconId, "icon-0");
+  assert.equal(output.results[0].score, 1);
+  assert.ok(output.results[1].score < output.results[0].score);
+  harness.destroy();
+});
+
+test("visual dependency icon search rejects a revision change while evidence loads", async () => {
+  const { tool, receipt, harness } = await dependencyIconToolHarness([fixtureDependencyIcon(0)]);
+  const readStarted = deferred<void>();
+  const readResult = deferred<void>();
+  const read = harness.evidenceStore.read.bind(harness.evidenceStore);
+  harness.evidenceStore.read = async (value, signal) => {
+    const content = await read(value, signal);
+    readStarted.resolve();
+    return readResult.promise.then(() => content);
+  };
+  const searching = tool.handler!({
+    mode: "visual-match",
+    query: "Visual",
+    evidenceId: receipt.evidenceId,
+    region: { x: 0, y: 0, width: 1, height: 1 },
+  }, {} as never);
+  await readStarted.promise;
+
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const candidate = structuredClone(current.candidate!.output);
+  candidate.files[0]!.content = "export default function Overview() { return <main>Changed</main>; }";
+  await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "replace-source",
+    binding: makeBinding(current),
+    candidate,
+  });
+  readResult.resolve();
+
+  const result = await searching as { resultType?: string; textResultForLlm?: string };
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm!, /workspace changed before dependency icon search completed/u);
+  harness.destroy();
+});
+
+test("visual dependency icon search rejects a region outside reviewed evidence pixels", async () => {
+  const { tool, receipt, harness } = await dependencyIconToolHarness([fixtureDependencyIcon(0)]);
+  const result = await tool.handler!({
+    mode: "visual-match",
+    query: "Visual",
+    evidenceId: receipt.evidenceId,
+    region: { x: 1, y: 0, width: 1, height: 1 },
+  }, {} as never) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm!, /outside the reviewed Pack evidence/u);
+  harness.destroy();
 });
 
 test("exact Pack mentions persist, reach the model, and gate pin approval", async () => {
@@ -516,6 +784,48 @@ test("zero-length Director Pack references validate duplicate labels and preserv
   const after = await harness.service.loadPackChat(harness.window, binding);
   assert.equal(after.draft, "Keep this draft");
   assert.deepEqual(after.packReferences, [existing]);
+});
+
+test("Pack Chat reload tolerates a changed revision for the current owner and rejects a replaced owner", async () => {
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => ({ message: "Complete.", changeSet: null }));
+  const first = harness.service.create(harness.window, makeBrief());
+  const staleBinding = makeBinding(first);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: staleBinding,
+    message: "Finish this request.",
+    modelId: "model-live",
+  });
+  await harness.service.sendPackChat(harness.window, {
+    binding: staleBinding,
+    reviewId: review.reviewId,
+  });
+  const changed = await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "update-brief",
+    binding: staleBinding,
+    brief: { ...first.brief, request: "Revision changed after the request." },
+  });
+  assert.ok(changed.revision > first.revision);
+
+  const reloaded = await harness.service.loadPackChat(harness.window, staleBinding);
+  assert.equal(reloaded.messages.at(-1)?.status, "complete");
+  assert.equal(
+    harness.service.currentSnapshot(harness.window)?.workspaceId,
+    staleBinding.workspaceId,
+  );
+
+  assert.equal(harness.service.close(harness.window), true);
+  const replacement = harness.service.create(harness.window, {
+    ...makeBrief(),
+    product: { ...makeBrief().product, name: "Replacement Pack" },
+  });
+  assert.notEqual(replacement.workspaceId, staleBinding.workspaceId);
+  await assert.rejects(
+    harness.service.loadPackChat(harness.window, staleBinding),
+    /Pack Chat request is stale/u,
+  );
+  harness.destroy();
 });
 
 test("Director owner binding is accepted by real component and icon Pack chat preparation", async () => {
@@ -7416,6 +7726,20 @@ const completeIconScope = {
   intendedContents: "Official Google Cloud product icons from the ZIP downloads.",
 };
 
+function waitForRequestAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("The Copilot request was stopped."));
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => reject(new Error("The Copilot request was stopped.")),
+      { once: true },
+    );
+  });
+}
+
 test("a complete icon scope hands off to the Pack stage even when the setup agent never returns", async (t) => {
   const toolResults: string[] = [];
   const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, async (h, signal) => {
@@ -7428,10 +7752,7 @@ test("a complete icon scope hands off to the Pack stage even when the setup agen
       input: completeIconScope,
     }, {} as never) as string);
     // The setup agent keeps going and never returns a final answer.
-    await new Promise((_resolve, reject) => {
-      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
-    });
-    return null;
+    return waitForRequestAbort(signal);
   });
 
   const state = await send;
@@ -7512,9 +7833,7 @@ test("an initial component candidate continues once with the workspace tools, ev
         references: ["https://app.example.test/"],
       },
     }, {} as never);
-    await new Promise((_resolve, reject) => {
-      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
-    });
+    await waitForRequestAbort(signal);
   }, "components", async (_prompt, h) => {
     if (packStagePrompts.length > 1) {
       return { message: "Compared and repaired the components.", changeSet: null, a2uiMessages: [] };
@@ -7586,9 +7905,7 @@ async function saveComponentScope(h: ReturnType<typeof createHarness>, signal: A
       references: ["https://app.example.test/"],
     },
   }, {} as never);
-  return new Promise((_resolve, reject) => {
-    signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
-  });
+  return waitForRequestAbort(signal);
 }
 
 /** One agent turn that writes a new design note, which counts as measurable progress. */
@@ -7623,9 +7940,7 @@ test("a component scope opens an empty saved draft, so the agent writes files an
         references: ["https://app.example.test/"],
       },
     }, {} as never);
-    await new Promise((_resolve, reject) => {
-      signal.addEventListener("abort", () => reject(new Error("The Copilot request was stopped.")), { once: true });
-    });
+    await waitForRequestAbort(signal);
   }, "components", async (_prompt, h) => {
     if (toolNames.length) {
       return { message: "Nothing else changed.", changeSet: null, a2uiMessages: [] };

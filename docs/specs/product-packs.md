@@ -875,6 +875,21 @@ There is no pixel target for a screen that was never captured. A failed
 check blocks the consumer handoff, not the existing Pack **Ready** status
 or the fidelity results for captured screens.
 
+The host materializes this kit after a Component Pack candidate has at least
+one public component. `consumer/manifest.json` is generated from the
+candidate and remains bound to the same Pack ID, exact version, source
+inventory, dependency pins, and bundled icon inventory. It includes the
+public API records, templates, token mappings, examples, guide, README, and
+the selected pattern file. The Pack build compiles every linked consumer
+example with the pinned offline compiler.
+
+The host's consumer composition check accepts a pattern ID, profile ID,
+ordered regions, permitted component placements, resolved gaps, and optional
+form validation recovery. It returns consumer-handoff results. This result
+does not change Pack readiness or captured-screen fidelity evidence. It fails
+for changed region order, invalid placement, wrong token value, or missing
+validation recovery.
+
 #### PACK-55 — Pack-to-Pack dependencies
 
 **Status:** Accepted on 2026-11-27. **Acceptance criteria:** Planned. See
@@ -2728,8 +2743,8 @@ late result after Stop, owner replacement, or window close.
 | PACK-52 reuses and checks patterns offline. | Reopen a saved Pack and rebuild its patterns from `design/patterns.json`, linked components, and tokens. Match the **Page and form patterns** summary to the same records. Reject broken references. Verify a case at 1% passes when structure matches, and a case above 1% fails. Reorder a region or move a component and verify the structural check fails even below 1%. Mark uncaptured states as **Evidence missing**. | Pack store tests round-trip `design/patterns.json` and linked `DESIGN.md`, inventory, tokens, and fidelity results. Pixel-boundary and structural-order tests cover the 1% pass, above-limit failure, and structure failure below 1%. Live isolated preview cases remain Planned. |
 | PACK-53 blocks early completion and shows the gaps. | Exercise missing, duplicate, and reviewed coverage examples, missing design categories, and missing fidelity results. Verify an isolated preview is distinct from completion and the Canvas shows counts and blockers. | Unit and workspace fixture evidence records the gate and checklist. Live acceptance remains Planned. |
 | PACK-53 carries out a complete live capture. | Use the Azure portal on an approved controlled account. Follow the saved inventory without asking whether to continue, write measurements before image review, capture all applicable states, and run the two bounded verification passes. | Planned |
-| PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | Planned |
-| PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | Planned |
+| PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | `test/pack-consumer.test.ts` proves the generated artifact graph and builds every linked example with the real pinned offline compiler. |
+| PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | `test/pack-consumer.test.ts` proves the new resource-list composition, renders new fixture content in offline Chromium, and rejects reordered regions, wrong gaps, and invalid form-field/error records. |
 | PACK-55 pins dependencies from Chat and the editor. | Add accepted icon Packs through the editor and a controlled Pack Chat session. Deny network access during dependency resolution. Verify saved IDs, versions, and hashes. Exercise an ambiguous name, a suggestion, a missing Pack, a draft icon Pack, and an unsupported Pack kind. Verify no pin changes without the author's selection. | Planned |
 | PACK-55 identifies each pinned dependency. | Verify that an exact match shows the display name and version and that details show the ID and full hash. Remove the exact match, then supply a record with the same ID and version and a different hash. In both cases verify the missing-match message, retained pin, and no substitution. | Planned |
 | PACK-55 `@` references bind exact accepted icon Pack versions in Component Pack Chat. | Use local fixtures with duplicate names and multiple versions. Select by keyboard and pointer without entering a hash. Reopen the draft and verify the binding is unchanged. Check that selection does not send or pin, pasted labels stay plain text, and Send alone does not pin. Verify the review shows the Pack and version and the agent receives the exact reference. Test conflicting selections and a version removed or changed before Send or pin save. Verify the draft stays available, with no pin change or substitution. | Planned |

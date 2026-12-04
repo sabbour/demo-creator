@@ -69,6 +69,9 @@ import {
 import type { BrowserAgentState } from "../src/shared/browser-agent.js";
 import type { PackChatActivityUpdate } from "../src/shared/pack-chat-activity.js";
 import { evidenceBytes, makeBinding, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
+import {
+  directorQuickStartExamplesSchema,
+} from "../src/shared/director.js";
 
 const generatedStory = {
   cues: [{
@@ -386,6 +389,13 @@ class FakeClient implements DraftClient {
         if (schema === generatedChatBatchResponseSchema) {
           return this.chatResponse ?? { message: "No changes.", editions: [] };
         }
+        if (schema === directorQuickStartExamplesSchema) {
+          return this.chatResponse ?? [
+            { category: "icons", prompt: "Build an icon Pack from Fluent icons." },
+            { category: "website", prompt: "Build a Component Pack from a website." },
+            { category: "project", prompt: "Show a deployment health workflow." },
+          ];
+        }
         return generatedStory;
       },
       abort: async () => {
@@ -425,6 +435,53 @@ function bindProjectSessions(service: CopilotService, store: ProjectStore, direc
     }
   });
 }
+
+test("Chief Director quick starts use the selected model with generic tool-free instructions", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  const controller = new AbortController();
+  try {
+    await service.check();
+    const result = await service.generateDirectorQuickStarts("model-live", controller.signal);
+    assert.deepEqual(result.map(({ category }) => category), ["icons", "website", "project"]);
+    assert.equal(fake.sessionConfig?.model, "model-live");
+    assert.deepEqual(fake.sessionConfig?.allowedModels, ["model-live"]);
+    assert.deepEqual(fake.sessionConfig?.tools, []);
+    assert.deepEqual(fake.sessionConfig?.availableTools, []);
+    assert.deepEqual(fake.sessionConfig?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+    assert.equal(fake.schema, directorQuickStartExamplesSchema);
+    assert.match(fake.prompt ?? "", /categories.*icons.*website.*project/iu);
+    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Fluent UI System Icons/u);
+    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Azure portal navigation/u);
+    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Do not request or infer author drafts, files/u);
+    assert.doesNotMatch(fake.prompt ?? "", /draft|history|conversation|file path/iu);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Chief Director quick-start generation rejects missing categories", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.chatResponse = [
+    { category: "icons", prompt: "Build an icon Pack." },
+    { category: "website", prompt: "Build a Component Pack." },
+    { category: "icons", prompt: "Build another icon Pack." },
+  ];
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    await assert.rejects(
+      service.generateDirectorQuickStarts("model-live", new AbortController().signal),
+      /exactly one project example/u,
+    );
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
 
 class FakeAttachmentClient extends FakeClient {
   attachments: Parameters<NonNullable<DraftSession["sendWithAttachments"]>>[2] = [];

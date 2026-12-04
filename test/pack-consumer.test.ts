@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import * as esbuild from "esbuild";
+import { chromium } from "playwright-core";
+import { PackBuildService } from "../src/main/pack-build-service.js";
+import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
+import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import {
+  buildPackConsumerKit,
+  checkPackConsumerComposition,
+  packConsumerManifestSchemaV2,
+  validatePackConsumerManifest,
+} from "../src/shared/pack-consumer.js";
+import {
+  makeBinding,
+  makeCandidate,
+  makeEvidenceMap,
+  makeReview,
+  makeWorkspace,
+} from "./pack-creator-fixtures.js";
+
+function consumerCandidate() {
+  const snapshot = makeWorkspace();
+  const candidate = makeCandidate(snapshot,
+    "export default function Overview({ title }: { title: string }) { return <main>{title}</main>; }");
+  candidate.components[0]!.fixtureSchema = {
+    type: "object",
+    properties: { title: { type: "string", minLength: 1, maxLength: 100 } },
+    required: ["title"],
+    additionalProperties: false,
+  };
+  candidate.components[0]!.testFixtures = [{
+    fixtureId: "new-resource-list",
+    purpose: "test-data",
+    values: { title: "New resource list" },
+  }];
+  candidate.files.push(
+    {
+      path: "DESIGN.md",
+      role: "design",
+      content: "## Page and form patterns\n\n- Resource list.",
+    },
+    {
+      path: "design/spacing-gap.json",
+      role: "tokens",
+      content: JSON.stringify({ tokenId: "spacing-gap", value: "16px" }),
+    },
+    {
+      path: "design/values.json",
+      role: "tokens",
+      content: JSON.stringify({ schemaVersion: 1, categories: {
+        spacing: [{ role: "region gap", value: "16px", evidenceId: "evidence-primary" }],
+      } }),
+    },
+    {
+      path: "design/patterns.json",
+      role: "layout",
+      content: JSON.stringify({
+        schemaVersion: 1,
+        patterns: [{
+          patternId: "resource-list",
+          name: "Resource list",
+          type: "list-browse",
+          componentIds: ["overview"],
+          tokenIds: ["spacing-gap"],
+          evidence: [{
+            sourceUrl: "https://example.test/list",
+            evidenceId: "evidence-primary",
+            profileId: "desktop-light",
+            stateId: "default",
+          }],
+          layouts: [{
+            profileId: "desktop-light",
+            stateId: "default",
+            breakpoint: { minWidth: 1024, maxWidth: 1280 },
+            regions: [
+              {
+                regionId: "heading", role: "heading", parentRegionId: null, order: 0,
+                bounds: { x: 0, y: 0, width: 1280, height: 64 }, columns: 1,
+                alignment: "stretch", density: "comfortable", scroll: "none", sticky: false,
+                spacingTokenIds: ["spacing-gap"], componentPlacementIds: [],
+              },
+              {
+                regionId: "content", role: "content", parentRegionId: null, order: 1,
+                bounds: { x: 0, y: 64, width: 1280, height: 736 }, columns: 1,
+                alignment: "stretch", density: "comfortable", scroll: "vertical", sticky: false,
+                spacingTokenIds: ["spacing-gap"], componentPlacementIds: ["content-placement"],
+              },
+            ],
+            placements: [{
+              placementId: "content-placement", componentId: "overview", regionId: "content",
+              variantId: null, stateId: "default", order: 0,
+              bounds: { x: 16, y: 80, width: 1248, height: 704 },
+            }],
+            form: {
+              groups: [],
+              steps: [],
+              fields: [{
+                placementId: "content-placement",
+                labelPlacement: "top",
+                requiredMarkerPosition: "label-end",
+                width: 320,
+                column: 1,
+                helpPosition: "bottom",
+                validationPosition: "bottom",
+                spacingTokenIds: ["spacing-gap"],
+                states: ["empty", "filled", "invalid"],
+              }],
+              actions: [],
+            },
+          }],
+        }],
+      }),
+    },
+  );
+  candidate.components[0]!.dependencies.tokens = ["design/spacing-gap.json"];
+  return { snapshot, candidate };
+}
+
+test("generates and validates the exact public consumer artifact graph", () => {
+  const { candidate } = consumerCandidate();
+  const { files, manifest } = buildPackConsumerKit(candidate);
+  const parsed = packConsumerManifestSchemaV2.parse(manifest);
+  assert.equal(parsed.schemaVersion, 2);
+  assert.deepEqual(parsed.dependencies, []);
+  assert.equal(parsed.components![0]?.componentId, "overview");
+  assert.equal(parsed.templates![0]?.patternId, "resource-list");
+  assert.ok(parsed.tokens!.some((token) => token.tokenId === "spacing-gap"));
+  assert.ok(files.some((file) => file.path === "consumer/templates/resource-list-template.tsx"));
+  assert.ok(files.some((file) => file.path === "consumer/templates/resource-list-template.css"));
+  assert.ok(files.some((file) => file.path === "consumer/examples/overview.tsx"));
+  validatePackConsumerManifest(parsed, candidate, new Map([
+    ...candidate.files.map((file) => [file.path, file.content] as const),
+    ...files.map((file) => [file.path, file.content] as const),
+  ]));
+});
+
+test("checks new offline composition separately from capture fidelity", () => {
+  const { candidate } = consumerCandidate();
+  const { manifest } = buildPackConsumerKit(candidate);
+  const patterns = JSON.parse(candidate.files.find((file) =>
+    file.path === "design/patterns.json")!.content);
+  const composition = {
+    patternId: "resource-list",
+    profileId: "desktop-light",
+    regions: [
+      { regionId: "heading", componentIds: [] },
+      { regionId: "content", componentIds: ["overview"] },
+    ],
+    gaps: [{ tokenId: "spacing-gap", value: 16 }],
+    validation: {
+      invalid: true,
+      recovered: true,
+      fieldIds: ["content-placement"],
+      errorMessage: "Enter a resource name.",
+    },
+  };
+  assert.deepEqual(checkPackConsumerComposition(patterns, {
+    tokens: manifest.tokens!,
+  }, composition), { status: "passing", differences: [] });
+  assert.deepEqual(checkPackConsumerComposition(patterns, {
+    tokens: manifest.tokens!,
+  }, { ...composition, regions: [...composition.regions].reverse() }), {
+    status: "differences-found",
+    differences: ["regions:order"],
+  });
+  assert.deepEqual(checkPackConsumerComposition(patterns, {
+    tokens: manifest.tokens!,
+  }, { ...composition, gaps: [{ tokenId: "spacing-gap", value: 20 }] }), {
+    status: "differences-found",
+    differences: ["gap:spacing-gap:value"],
+  });
+  assert.deepEqual(checkPackConsumerComposition(patterns, {
+    tokens: manifest.tokens!,
+  }, { ...composition, validation: {
+    invalid: true,
+    recovered: true,
+    fieldIds: ["missing-field"],
+    errorMessage: "",
+  } }), {
+    status: "differences-found",
+    differences: ["form:field", "form:error-message"],
+  });
+});
+
+test("builds generated consumer examples with the pinned offline Pack compiler", async () => {
+  const { snapshot, candidate } = consumerCandidate();
+  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  let draft: PackDraftPackageV1 | undefined;
+  const creator = new PackCreatorService(snapshot, {
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => candidate,
+    },
+    evidenceReader: { read: async (receipt) => evidence.get(receipt.evidenceId)! },
+    store: {
+      async saveDraft(_snapshot: PackWorkspaceSnapshotV1, value: PackDraftPackageV1) { draft = value; },
+    } as unknown as PackStore,
+  });
+  creator.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+  for (let attempt = 0; attempt < 100 &&
+      creator.currentSnapshot().request?.status !== "completed"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const generated = creator.currentSnapshot();
+  assert.equal(generated.request?.status, "completed", JSON.stringify(generated.findings));
+  await creator.saveDraft(makeBinding(generated));
+  assert.ok(draft);
+  const service = new PackBuildService({
+    resolveDirectory: process.cwd(),
+    loadEsbuild: async () => esbuild,
+  });
+  const outcome = await service.build(generated, draft, new AbortController().signal);
+  assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
+  const overviewBuild = outcome.draftPackage.files.find((file) =>
+    file.path === "build/overview.js");
+  assert.ok(overviewBuild);
+  assert.match(Buffer.from(overviewBuild.bytes).toString("utf8"), /consumerExamples/u);
+  assert.ok(outcome.draftPackage.files.some((file) => file.path === "consumer/manifest.json"));
+
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const files = new Map(outcome.draftPackage.files.map((file) => [file.path, file.bytes]));
+    await page.route("http://offline.test/**", async (route) => {
+      const url = new URL(route.request().url());
+      const filePath = url.pathname.slice(1);
+      const bytes = files.get(filePath);
+      if (!bytes) return route.fulfill({ status: 404, body: "missing" });
+      await route.fulfill({
+        status: 200,
+        contentType: filePath.endsWith(".css") ? "text/css" : "text/javascript",
+        body: Buffer.from(bytes),
+      });
+    });
+    await page.setContent('<main id="offline-root"></main>');
+    const rendered = await page.evaluate(async () => {
+      const moduleUrl = "http://offline.test/build/overview.js";
+      const kit = await import(moduleUrl);
+      const stop = kit.renderConsumerExample(0, document.getElementById("offline-root"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const text = document.getElementById("offline-root")?.textContent ?? "";
+      stop();
+      return text;
+    });
+    assert.equal(rendered, "New resource list");
+  } finally {
+    await browser.close();
+  }
+});

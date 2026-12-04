@@ -9,6 +9,7 @@ import {
 } from "../shared/pack-workspace-ipc.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
 import { inspectPackImportZip } from "./pack-import.js";
+import { classifyPackImportError } from "./pack-exchange-service.js";
 
 export function parsePackWorkspaceOwner(value: unknown): PackWorkspaceOwner {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -94,17 +95,7 @@ export function registerPackWorkspaceIpc(options: {
         warnings: [],
       };
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "The Pack could not be imported.";
-      if (/different Pack version/i.test(reason)) {
-        return { kind: "conflict", reason };
-      }
-      if (/dependency|icon Pack.*missing|not.*installed|exact/i.test(reason)) {
-        return { kind: "dependency", reason };
-      }
-      if (/zip|archive|path|file|record|manifest|hash|changed|validation|inventory|schema|unsupported/i.test(reason)) {
-        return { kind: "invalid", reason };
-      }
-      return { kind: "retryable", reason };
+      return classifyPackImportError(error);
     }
   });
   return () => {

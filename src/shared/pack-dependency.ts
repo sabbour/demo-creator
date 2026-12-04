@@ -18,7 +18,7 @@ export const packDependencyIconResultSchemaV1 = z.strictObject({
   keywords: z.array(z.string().max(4096)).max(64).optional(),
   score: z.number().min(0).max(1).optional(),
 });
-export const packDependencyConsumerManifestSchemaV2 = z.strictObject({
+export const packDependencyConsumerManifestBaseSchemaV2 = z.strictObject({
   schemaVersion: z.literal(2),
   packId: packIdSchema,
   packVersion: packVersionSchema,
@@ -39,7 +39,8 @@ export const packDependencyConsumerManifestSchemaV2 = z.strictObject({
     packId: packIdSchema,
     iconId: packIdSchema,
   })).max(8192),
-}).superRefine((value, context) => {
+});
+export const packDependencyConsumerManifestSchemaV2 = packDependencyConsumerManifestBaseSchemaV2.superRefine((value, context) => {
   const inventory = new Set(value.dependencyIcons.map((icon) =>
     `${icon.packId}\0${icon.iconId}`));
   for (const [index, usage] of [

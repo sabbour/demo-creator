@@ -4,8 +4,8 @@
 See [Conversation ownership and Canvas routing](#conversation-ownership-and-canvas-routing--accepted).
 Acceptance checks are Planned.
 
-**Status of the Home quick-start amendment:** Proposed.
-See [Home quick-start examples](#home-quick-start-examples--proposed).
+**Status of the quick-start examples and rotating prompt suggestions amendment:** Accepted.
+See [Chief Director overview](#chief-director-overview).
 Acceptance checks are Planned.
 
 **Status of CHAT-69 through CHAT-73:** Accepted for the author's product-wide
@@ -418,59 +418,6 @@ chat and child tasks after they close the Project or the app. See
   session after the user confirms and the folder moves to the Recycle Bin.
   If session deletion fails, the session files stay and the app shows a
   warning.
-
-### Home quick-start examples — Proposed
-
-Give authors an editable starting prompt when they know what they want to
-create but do not know what to ask. Offer quick-start examples in both
-first-run and returning Home. Keep the existing onboarding, inbox groups,
-and actions. Home still has no conversation or composer of its own.
-
-- **Generate examples.** When Home opens and Copilot is ready, use the
-  existing model connection and generation infrastructure to request
-  examples for icon Packs, resource Packs, and Projects. Send generic
-  instructions for those categories, not the author's drafts, files, or
-  chat history. Treat the response as plain prompt text with a category;
-  Home decides the chat destination. The request generates text only; it
-  has no authoring tools, does not start a chat turn, and does not block
-  the inbox or its actions.
-- **Guide the model.** Ask for short, varied prompts with a concrete goal
-  and realistic details. For Projects, ask for believable demo data and a
-  polished, consistent visual style. Use these examples to guide the model,
-  not as a fixed list to show on Home:
-  - **Icon Pack:** Build a Pack from Fluent UI System Icons on
-    `iconcloud.design` with Regular and Filled styles.
-  - **Website Pack:** Build a Component Pack from Azure portal navigation,
-    tables, status cards, and dialogs.
-  - **Project:** Show a developer deploying a web app, checking its health,
-    and responding to an alert. Use realistic request counts and error rates,
-    with consistent typography, spacing, and status colors.
-- **Preview examples.** In a separate preview, type an example, hold the
-  full text, erase it, and repeat with the next example. Provide **Pause**
-  (or **Resume** when paused) and **Next example** controls. When keyboard
-  focus or the pointer enters the preview, show the full current example
-  and hold it steady. Manual advance shows the full next example. With
-  reduced motion enabled, skip typing, erasing, and automatic rotation.
-  Keep **Next example** available. Make the controls keyboard
-  operable with visible focus. Expose the full example and category to
-  screen readers, not the changing characters. Announce a new example
-  when the author requests it, not on each automatic rotation.
-- **Fill the draft.** Selecting an example opens the matching setup chat:
-  Icon Pack Chat for icons, the existing Component Pack creation chat for
-  resource Packs for websites and web apps, or Welcome Chat for a new
-  Project. Use the existing navigation and setup guards. After the
-  destination is ready, fill its empty draft with the full prompt and
-  focus the composer. If the destination already has draft content,
-  leave that draft intact and tell the author why the example was not
-  inserted. Check again before insertion if the destination loads
-  asynchronously. The preview never writes to a draft. The author edits
-  the inserted text or selects **Send** to start a turn.
-- **Recover or leave.** Show a readable loading status. If generation
-  fails or does not yield usable examples for all three categories, show
-  **Retry**. If Copilot is not connected, point to the existing connection
-  controls. Keep the regular Home actions available in both cases. End
-  pending example generation and stop the preview when leaving Home.
-  Drop late results from requests that are no longer current.
 
 ### Conversation visibility and safe Pack switching — Proposed
 
@@ -2844,10 +2791,10 @@ work and permissions.
 
 ##### Workspace navigation and coverage
 
-- Land on **Chief Director** at startup. Show quick starts, suggestions,
-  recent sessions, pending decisions, and links to work. Put **Workspace**
-  at the top of the sidebar, followed by **Chief Director**, **Decision
-  inbox**, **Task board**, **Active work**, and **Hierarchy**, in that order.
+- Land on the [Chief Director overview](#chief-director-overview) at startup.
+  Put **Workspace** at the top of the sidebar, followed by **Chief Director**,
+  **Decision inbox**, **Task board**, **Active work**, and **Hierarchy**, in
+  that order.
   There is no separate Home destination. Launch existing onboarding and
   creation from Chief Director without mixing their data with Director requests.
 - Under the **Packs** heading, list Pack rows directly. A row opens that Pack's
@@ -2887,6 +2834,64 @@ work and permissions.
   `parentId`. Director is a navigation group, not the parent of sessions it
   did not create. Opening a task inspects it; an explicit reply action changes
   the recipient.
+
+<a id="home-quick-start-examples--proposed"></a>
+
+##### Chief Director overview
+
+Keep the approved layout: the Director conversation and composer sit beside
+**Work at a glance**, which shows **Quick starts**, **Recent sessions**,
+**Needs you**, and **Follow the work**. Keep the existing onboarding and
+**Open project** and **Open Pack** actions. Show recent Project and Pack
+sessions as shortcuts to their owning workspaces. When the list is empty,
+show **No recent sessions.**
+
+**Quick-start examples and rotating prompt suggestions — Accepted.** Show
+generated examples under **Quick starts** on both first-run and returning
+visits. The rotating preview offers an editable starting prompt for a new
+Pack or Project.
+
+- **Generate examples.** When the overview opens and Copilot is ready, use
+  the existing model connection and generation infrastructure to request
+  examples for icon Packs, resource Packs, and Projects. Send generic
+  instructions for those categories, not the author's drafts, files, or
+  chat history. Treat the response as plain prompt text with a category.
+  The app maps each category to its setup chat. The request generates text
+  without authoring tools and keeps the overview and its actions available.
+- **Guide the model.** Ask for short, varied prompts with a concrete goal
+  and realistic details. For Projects, ask for believable demo data and a
+  polished, consistent visual style. Use these examples as model guidance:
+  - **Icon Pack:** Build a Pack from Fluent UI System Icons on
+    `iconcloud.design` with Regular and Filled styles.
+  - **Website Pack:** Build a Component Pack from Azure portal navigation,
+    tables, status cards, and dialogs.
+  - **Project:** Show a developer deploying a web app, checking its health,
+    and responding to an alert. Use realistic request counts and error rates,
+    with consistent typography, spacing, and status colors.
+- **Rotate suggestions.** In a preview separate from the composer, type an
+  example, hold the full text, erase it, and repeat with the next example.
+  Provide **Pause** (or **Resume** when paused) and **Next example**. When
+  keyboard focus or the pointer enters the preview, show the full current
+  example and hold it steady. Manual advance shows the full next example.
+  With reduced motion enabled, show the full text and advance on request.
+  Make the controls keyboard operable with visible focus. Expose the full
+  example and category to screen readers. Keep automatic rotation silent
+  and announce the next example on request.
+- **Fill the draft.** Selecting an example opens the matching setup chat:
+  Icon Pack Chat for icons, the existing Component Pack creation chat for
+  resource Packs for websites and web apps, or Welcome Chat for a new
+  Project. Use the existing navigation and setup guards. When the
+  destination is ready, check its current draft. If the draft is empty,
+  insert the full prompt and focus the composer. If it contains text, keep
+  the draft and tell the author why the example was not inserted. Generation
+  and rotation leave all drafts and conversations unchanged. The author
+  selects **Send** to start a turn.
+- **Recover or leave.** Show a readable loading status. If generation
+  fails or returns no usable example for a category, show **Retry**. If
+  Copilot is not connected, point to the existing connection controls.
+  Keep the other overview actions available. End pending generation and
+  stop the preview when the author leaves the overview. Discard late
+  results from requests that are no longer current.
 
 ##### Shared decision inbox
 
@@ -3504,6 +3509,11 @@ See [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.m
 | --- | --- | --- |
 | 1 — Work read view | Use two same-name Projects, a recent-only Project, a closed Project with verified unfinished work, and two Packs. Open the correct owner and child without fetching unrelated messages. Fail one source, expire another, disconnect a third, and deliver duplicate and late events. Healthy rows remain; expired evidence is Unknown, explicit disconnection is Offline, and coverage shows the missing source. Idle without a decision stays out of Needs you. | Planned |
 | 2 — Shell and navigation | Start on Chief Director with the agreed sidebar order and no Home. Open each Pack directly to its Canvas and Chat and preserve Project routes. With the compact rail, reach every main view and a task by keyboard; check Escape, Back, narrow layouts, focus and high contrast. Verify exact owner and recipient after each route change. A failed save during a switch retains the old owner, edits and focus with retry. Opening a pinned Pack while a newer build runs keeps the exact pin. Check 14 px and 1.5 line height in all chat contexts; zoom and verify wrapping and access to Send. | Planned |
+| Overview — Recent sessions | Open Chief Director with recent Projects and Packs. Find their shortcuts in **Work at a glance**, beside the Director conversation. Select each type and confirm that it opens the owning workspace. Open the overview with no recent sessions and look for **No recent sessions.** | Planned |
+| Overview — Generated quick-start examples | Supply a known model response and open the overview on first-run and returning visits. Find all three categories under **Quick starts** alongside the existing actions. Inspect the request for generic category instructions and confirm that author content stays out of the request. | Planned |
+| Overview — Rotating prompt suggestions | Observe the type, hold, erase, and next sequence with unchanged drafts and transcripts. Use Tab and Enter or Space to pause, resume, advance, and select. Check visible focus and steady text on focus or hover. With a screen reader, hear the full prompt and category; hear the next prompt on request. With reduced motion, observe full text that stays in place until manual advance. | Planned |
+| Overview — Example selection | Select each category with an empty destination draft. Check that the matching setup chat opens with the full, editable prompt and focus in the composer. The chat starts a turn on **Send**. Repeat with a nonempty draft and a draft edited while setup loads. The draft stays intact and the author sees why. When a navigation guard blocks setup, the overview stays open and no draft receives the example. | Planned |
+| Overview — Example loading and recovery | Delay generation, disconnect Copilot, fail a request, and return examples with a missing category. Find the loading status, connection controls or **Retry**, and the existing overview actions. Leave during generation, return, then deliver the old response after the new one. The preview keeps the current examples and the drafts stay unchanged. | Planned |
 | 2a — Open and Import | Open a Project, Pack draft and exact accepted Pack version. Import a real Project and PACKFMT-9 ZIP; restart and reopen both. Check unchanged source and pins. Cancel or reject malformed, escaping, or conflicting input, tampered Pack bytes, and missing exact Pack dependencies without partial installation or route change. A safely openable Project with a missing Pack keeps its unresolved pin and affected preview unavailable. Reimport an identical Pack ZIP and get one record. Simulate commit failure and Open failure after commit; the first leaves no usable partial owner, and the second opens the installed owner on retry. | Planned |
 | 3 — Decisions | Answer from inbox and origin at the same time: one source action, same outcome. Cancel confirmation, answer with a stale revision or wrong Pack, and try a closed or expired request; none takes effect. Deny a browser request and observe no authorized operation. Allow one Pack origin and verify another Pack and origin remain outside the grant. After restart, answered history is readable and no expired action or grant replays. | Planned |
 | 4 — Board: explicit tickets and order | List work for two same-name Projects, a native child, a pending question, and a Pack build before the board store exists. The list creates no ticket or store file. Enqueue a supported operation; reopen and find one runnable ticket under the exact Project. Keep legacy rows separate. Move a queued ticket and edit its kind while work runs. Reopen and check saved order and **Up next** per Project, including an older ineligible ticket. Neither edit starts or stops work. | Planned |
@@ -5289,15 +5299,6 @@ Failure and recovery checks remain Planned.
 | Resume keeps child task status from the runtime or the last known status (CHAT-85). | Start one running child task and one completed child task. Restart the app. Case 1: `tasks.list` returns both tasks. Verify each shows the status that the runtime reports. Case 2: `tasks.list` returns neither task. Verify the running task shows **Interrupted** and the completed task shows **Completed**. In both cases, verify each task keeps its transcript. | Planned |
 | A failed resume keeps the binding until the user chooses (CHAT-86). | Make resume fail with a missing session and a sandbox policy conflict. Verify the error, **Retry**, and **Start new session**, and that the binding is unchanged. Select **Start new session** and verify a new bound session. | Planned |
 | Close and archive keep sessions; delete removes them (CHAT-87). | Close and archive a Project and verify the session remains and resumes. Delete a Project, cancel, and verify no deletion. Confirm and verify the SDK session is deleted. | Planned |
-
-### Home quick-start examples — all checks Planned
-
-| Criterion | How to verify | State or evidence |
-| --- | --- | --- |
-| Home shows model-generated examples without sending author content. | Supply a known model response and open first-run and returning Home. Check all three categories, the generic request payload, and the unchanged onboarding or inbox actions. Observe the type, hold, erase, and next sequence without changes to any draft or transcript. | Planned |
-| Each example fills the right draft and waits for Send. | Activate each category with an empty destination draft. Check the matching setup chat, focused composer, and editable full prompt. Check that no message is sent. Repeat with a nonempty draft, a draft edited while setup loads, and navigation blocked by an existing guard. Verify no draft is overwritten or seeded in the wrong chat. | Planned |
-| Examples work by keyboard and without motion. | Use Tab and Enter or Space to pause, advance, and select. Verify focus stays visible, the choice stays stable on focus and hover, and a screen reader reads the full prompt and category without announcing animation steps. Enable reduced motion and check that the full text stays in place until manual advance. | Planned |
-| Loading, failure, and cancellation leave Home usable. | Delay the model response, then try a disconnected model, a failed request, and an incomplete response. Check the status, existing Home actions, and the connection or Retry path. Leave Home during a request, return, and deliver the old response after the new one. Check that the old result cannot restart the preview or alter either view or a draft. | Planned |
 
 ### Conversation visibility and Pack switching regressions — all checks Planned
 

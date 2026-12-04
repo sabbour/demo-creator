@@ -68,6 +68,10 @@ import { PackIconCollectionStore } from "./pack-icon-collection-store.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
 import { PackStore } from "./pack-store.js";
 import { registerPackWorkspaceIpc } from "./pack-workspace-ipc.js";
+import { PackExchangeGitHubService } from "./pack-exchange-github.js";
+import { PackExchangeService } from "./pack-exchange-service.js";
+import { registerPackExchangeIpc } from "./pack-exchange-ipc.js";
+import { packExchangeIpcChannels } from "../shared/pack-exchange.js";
 import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ipc.js";
@@ -123,6 +127,7 @@ import { readProjectLayout } from "./project-layout.js";
 import { registerConversationIpc, sameProjectPath } from "./conversation-ipc.js";
 import { registerDirectorIpc } from "./director-ipc.js";
 import { directorIpcChannels } from "../shared/director.js";
+import { registerDirectorQuickStartIpc } from "./director-quick-starts.js";
 import { DirectorBoardStore } from "./director-board-store.js";
 import { DirectorBoardQueue } from "./director-board.js";
 import { DirectorAdmissionGuard } from "./director-admission.js";
@@ -1132,21 +1137,51 @@ referenceBrowser.onStateChangedV3((window, state) => {
     );
   }
 });
+const pickPackImport = async (window: BrowserWindow) => {
+  const result = await dialog.showOpenDialog(window, {
+    title: "Import accepted Pack ZIP",
+    properties: ["openFile"],
+    filters: [{ name: "Pack ZIP", extensions: ["zip"] }],
+  });
+  return result.canceled ? null : result.filePaths[0] ?? null;
+};
+const pickPackExport = async (window: BrowserWindow, defaultFileName: string) => {
+  const result = await dialog.showSaveDialog(window, {
+    title: "Export accepted Pack ZIP",
+    defaultPath: defaultFileName,
+    filters: [{ name: "Pack ZIP", extensions: ["zip"] }],
+  });
+  return result.canceled ? null : result.filePath ?? null;
+};
+const packExchangeGitHub = new PackExchangeGitHubService({
+  userDataDirectory: app.getPath("userData"),
+  library: packLibrary,
+});
+const packExchange = new PackExchangeService({
+  library: packLibrary,
+  github: packExchangeGitHub,
+  pickPackImport,
+  pickPackExport,
+  onProgress: (event) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(packExchangeIpcChannels.progress, event);
+    }
+  },
+  onImported: () => invalidateDirector(),
+});
 registerPackWorkspaceIpc({
   ipcMain,
   requireTrustedWindow: requireTrustedAppWindow,
   workspaces: packWorkspaces,
   browser: referenceBrowser,
   library: packLibrary,
-  pickPackImport: async (window) => {
-    const result = await dialog.showOpenDialog(window, {
-      title: "Import accepted Pack ZIP",
-      properties: ["openFile"],
-      filters: [{ name: "Pack ZIP", extensions: ["zip"] }],
-    });
-    return result.canceled ? null : result.filePaths[0] ?? null;
-  },
+  pickPackImport,
   onImported: () => invalidateDirector(),
+});
+registerPackExchangeIpc({
+  ipcMain,
+  requireTrustedWindow: requireTrustedAppWindow,
+  exchange: packExchange,
 });
 registerPackCreatorIpc({
   ipcMain,
@@ -2470,6 +2505,11 @@ const directorIpc = registerDirectorIpc({
   },
 });
 invalidateDirector = directorIpc.invalidate;
+registerDirectorQuickStartIpc({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  copilot,
+});
 const directorBoardRuntime = new ProjectBoardRuntime({
   userDataDirectory: app.getPath("userData"),
   projectStore,

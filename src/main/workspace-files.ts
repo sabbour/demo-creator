@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
@@ -95,6 +95,7 @@ interface FileIdTarget {
 
 export class WorkspaceFilesService {
   private readonly fileIdIndex = new Map<string, FileIdTarget>();
+  private readonly packSaveLocks = new Map<string, Promise<void>>();
 
   constructor(private readonly options: WorkspaceFilesServiceOptions) {}
 
@@ -165,6 +166,10 @@ export class WorkspaceFilesService {
     const req = parseReadRequest(requestValue);
     const resolved = await this.resolveOwner(req.owner);
     const target = this.resolveFileId(req.fileId, resolved.ownerKey, req.snapshotRef);
+    const availableRefs = await this.buildAvailableRefs(resolved);
+    if (req.baseRef && req.baseRef !== "base" && !availableRefs.some((r) => r.id === req.baseRef)) {
+      throw new Error("The requested base ref is not available for this workspace.");
+    }
     const baseRef = req.baseRef ?? "base";
     const isImmutableRef = resolved.readOnly || req.snapshotRef !== "working";
 
@@ -359,7 +364,7 @@ export class WorkspaceFilesService {
     try {
       return await this.options.projectStore.withProjectWriteLock(async () => {
         const fresh = await this.resolveOwner(req.owner);
-        if (fresh.ownerEpoch !== resolved.ownerEpoch) {
+        if (fresh.ownerKey !== resolved.ownerKey || fresh.rootDirectory !== resolved.rootDirectory) {
           return { kind: "error" as const, reason: "The Project changed or closed during save." };
         }
         const safePath = await resolveSafeFilePath(fresh.rootDirectory, target.relativePath);
@@ -406,13 +411,21 @@ export class WorkspaceFilesService {
             };
           } catch (error) {
             if (error instanceof ExternalProjectEditError) {
+              const freshAfter = await this.resolveOwner(req.owner).catch(() => null);
+              if (
+                !freshAfter ||
+                freshAfter.ownerKey !== resolved.ownerKey ||
+                freshAfter.rootDirectory !== resolved.rootDirectory
+              ) {
+                return { kind: "error" as const, reason: "The Project changed or closed during save." };
+              }
               const latestBytes = await readFile(safePath);
               return {
                 kind: "conflict" as const,
                 reason: "The Project changed on disk before save.",
                 diskText: decodeUtf8Text(latestBytes) ?? "",
                 diskFileRevision: sha256Buffer(latestBytes),
-                diskWorkspaceRevision: this.options.projectStore.getOpenProjectContext().version,
+                diskWorkspaceRevision: freshAfter.workspaceRevision,
               };
             }
             throw error;
@@ -447,46 +460,99 @@ export class WorkspaceFilesService {
     req: ReturnType<typeof parseSaveRequest>,
   ): Promise<WorkspaceFileSaveResult> {
     try {
-      const fresh = await this.resolveOwner(req.owner);
-      if (fresh.readOnly || !fresh.packBinding?.saveTextFile) {
-        return { kind: "error", reason: "This Pack workspace is read-only." };
-      }
-      const safePath = await resolveSafeFilePath(fresh.rootDirectory, target.relativePath);
-      const currentBytes = await readFile(safePath);
-      const diskFileRevision = sha256Buffer(currentBytes);
-      if (
-        diskFileRevision !== req.expectedFileRevision ||
-        fresh.workspaceRevision !== req.expectedWorkspaceRevision
-      ) {
+      return await this.withPackSaveLock(resolved.ownerKey, async () => {
+        const fresh = await this.resolveOwner(req.owner);
+        if (fresh.ownerKey !== resolved.ownerKey || fresh.rootDirectory !== resolved.rootDirectory) {
+          return { kind: "error" as const, reason: "The Pack workspace changed or closed during save." };
+        }
+        if (fresh.readOnly || !fresh.packBinding?.saveTextFile) {
+          return { kind: "error" as const, reason: "This Pack workspace is read-only." };
+        }
+        const safePath = await resolveSafeFilePath(fresh.rootDirectory, target.relativePath);
+        const currentBytes = await readFile(safePath);
+        const diskFileRevision = sha256Buffer(currentBytes);
+        if (
+          diskFileRevision !== req.expectedFileRevision ||
+          fresh.workspaceRevision !== req.expectedWorkspaceRevision
+        ) {
+          return {
+            kind: "conflict" as const,
+            reason: "The Pack file changed on disk before save.",
+            diskText: decodeUtf8Text(currentBytes) ?? "",
+            diskFileRevision,
+            diskWorkspaceRevision: fresh.workspaceRevision,
+          };
+        }
+        let saved: { workspaceRevision: string };
+        try {
+          saved = await fresh.packBinding.saveTextFile(
+            target.relativePath,
+            req.text,
+            req.expectedWorkspaceRevision,
+          );
+        } catch (error) {
+          const freshAfter = await this.resolveOwner(req.owner).catch(() => null);
+          if (
+            !freshAfter ||
+            freshAfter.ownerKey !== resolved.ownerKey ||
+            freshAfter.rootDirectory !== resolved.rootDirectory
+          ) {
+            return { kind: "error" as const, reason: "The Pack workspace changed or closed during save." };
+          }
+          const latestBytes = await readFile(safePath).catch(() => null);
+          if (latestBytes) {
+            const latestFileRevision = sha256Buffer(latestBytes);
+            if (
+              freshAfter.workspaceRevision !== req.expectedWorkspaceRevision ||
+              latestFileRevision !== req.expectedFileRevision
+            ) {
+              return {
+                kind: "conflict" as const,
+                reason: "The Pack file changed on disk before save.",
+                diskText: decodeUtf8Text(latestBytes) ?? "",
+                diskFileRevision: latestFileRevision,
+                diskWorkspaceRevision: freshAfter.workspaceRevision,
+              };
+            }
+          }
+          throw error;
+        }
+        const readAfter = await this.read({
+          owner: req.owner,
+          snapshotRef: req.snapshotRef,
+          ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+          fileId: req.fileId,
+        });
         return {
-          kind: "conflict",
-          reason: "The Pack file changed on disk before save.",
-          diskText: decodeUtf8Text(currentBytes) ?? "",
-          diskFileRevision,
-          diskWorkspaceRevision: fresh.workspaceRevision,
+          kind: "saved" as const,
+          read: readAfter,
+          workspaceRevision: saved.workspaceRevision,
         };
-      }
-      const saved = await fresh.packBinding.saveTextFile(
-        target.relativePath,
-        req.text,
-        req.expectedWorkspaceRevision,
-      );
-      const readAfter = await this.read({
-        owner: req.owner,
-        snapshotRef: req.snapshotRef,
-        ...(req.baseRef ? { baseRef: req.baseRef } : {}),
-        fileId: req.fileId,
       });
-      return {
-        kind: "saved",
-        read: readAfter,
-        workspaceRevision: saved.workspaceRevision,
-      };
     } catch (error) {
       return {
         kind: "error",
         reason: error instanceof Error ? error.message : "Could not save Pack file.",
       };
+    }
+  }
+
+  private async withPackSaveLock<T>(ownerKey: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.packSaveLocks.get(ownerKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current, () => current);
+    this.packSaveLocks.set(ownerKey, tail);
+    await previous.catch(() => {});
+    try {
+      return await action();
+    } finally {
+      release();
+      if (this.packSaveLocks.get(ownerKey) === tail) {
+        this.packSaveLocks.delete(ownerKey);
+      }
     }
   }
 
@@ -654,7 +720,7 @@ export function registerWorkspaceFilesIpc(options: {
 }
 
 function assertSafeRelativePath(relPath: string): void {
-  if (!relPath || path.isAbsolute(relPath) || /^[a-zA-Z]:/.test(relPath)) {
+  if (!relPath || relPath.includes("\0") || relPath.includes(":") || path.isAbsolute(relPath)) {
     throw new Error("Unsafe file path.");
   }
   const parts = relPath.split(/[\\/]+/);
@@ -670,11 +736,14 @@ async function resolveSafeFilePath(rootDirectory: string, relPath: string): Prom
   const canonicalRoot = await realpath(rootDirectory);
   const parts = relPath.split(/[\\/]+/);
   let current = canonicalRoot;
-  for (const part of parts) {
-    current = path.join(current, part);
+  for (let i = 0; i < parts.length; i++) {
+    current = path.join(current, parts[i]!);
     const info = await lstat(current);
     if (info.isSymbolicLink()) {
       throw new Error("Symbolic links and reparse points are not allowed.");
+    }
+    if (i === parts.length - 1 && !info.isFile()) {
+      throw new Error("Target is not a regular file.");
     }
   }
   const resolved = await realpath(current);
@@ -733,6 +802,7 @@ async function resolveGitSubtree(
     if (rel.startsWith("..") || path.isAbsolute(rel)) {
       return { isGitBacked: false };
     }
+    await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], { cwd: rootDirectory });
     return {
       isGitBacked: true,
       gitPrefix: rel ? rel.split(path.sep).join("/") : "",
@@ -742,12 +812,22 @@ async function resolveGitSubtree(
   }
 }
 
+function isValidGitRef(ref: string): boolean {
+  if (!ref || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/")) {
+    return false;
+  }
+  if (ref.includes("..") || ref.includes("//")) {
+    return false;
+  }
+  return /^[a-zA-Z0-9._/-]+$/.test(ref);
+}
+
 async function collectGitTree(
   rootDirectory: string,
   ref: string,
   _gitPrefix: string,
 ): Promise<Map<string, { revision: string; sizeBytes: number }>> {
-  if (!/^[a-zA-Z0-9._/-]+$/.test(ref) || ref.startsWith("-")) {
+  if (!isValidGitRef(ref)) {
     throw new Error("Invalid Git ref.");
   }
   const { stdout } = await execFileAsync(
@@ -761,6 +841,7 @@ async function collectGitTree(
     const tabIdx = record.indexOf("\t");
     if (tabIdx === -1) continue;
     const meta = record.slice(0, tabIdx).trim().split(/\s+/);
+    if (meta[0] === "120000" || meta[1] !== "blob") continue;
     const relPath = record.slice(tabIdx + 1);
     if (!relPath || relPath.startsWith("..")) continue;
     const size = Number(meta[3] ?? 0);
@@ -782,7 +863,7 @@ async function readGitBlob(
   relPath: string,
 ): Promise<Buffer | null> {
   assertSafeRelativePath(relPath);
-  if (!/^[a-zA-Z0-9._/-]+$/.test(ref) || ref.startsWith("-")) {
+  if (!isValidGitRef(ref)) {
     return null;
   }
   const repoRelPath = gitPrefix ? `${gitPrefix}/${relPath}` : relPath;
@@ -801,8 +882,13 @@ async function readGitBlob(
 async function atomicWriteFile(filePath: string, text: string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   const temp = `${filePath}.${randomUUID()}.tmp`;
-  await writeFile(temp, text, "utf8");
-  await rename(temp, filePath);
+  try {
+    await writeFile(temp, text, "utf8");
+    await rename(temp, filePath);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
 }
 
 function sha256Buffer(buf: Buffer): string {

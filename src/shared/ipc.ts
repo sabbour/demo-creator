@@ -37,6 +37,11 @@ import type {
   WelcomeChatState,
   WelcomeProjectSetupContinuation
 } from "./welcome-chat.js";
+import type {
+  DirectorQuickStartCancelRequest,
+  DirectorQuickStartGenerateRequest,
+  DirectorQuickStartGenerateResponse,
+} from "./director.js";
 
 export const chatBatchIpcChannels = {
   send: "chat:batch-send-message",
@@ -171,6 +176,7 @@ export interface WindowState {
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
   importPack(): Promise<import("./pack-workspace-ipc.js").PackImportResult>;
+  packExchange: import("./pack-exchange.js").PackExchangeApi;
   m2ProjectPacks: ProjectPackApi;
   getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
   setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
@@ -551,6 +557,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   setChatModelPreference(modelId: string, reasoningEffort: string): Promise<void>;
   retryCopilotCheck(): Promise<CopilotStatus>;
   getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
+  generateDirectorQuickStarts(
+    request: DirectorQuickStartGenerateRequest,
+  ): Promise<DirectorQuickStartGenerateResponse>;
+  cancelDirectorQuickStarts(request: DirectorQuickStartCancelRequest): Promise<void>;
   generateDraft(modelId: string): Promise<Story>;
   generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string, sessionId: string, userMessageId: string): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
   loadChatState(): Promise<{

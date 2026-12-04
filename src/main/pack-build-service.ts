@@ -21,6 +21,7 @@ import {
   type PackSha256V1,
 } from "../shared/pack-validation.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
 import { readPackBuildRuntime } from "./pack-build-worker-artifacts.js";
 
@@ -127,13 +128,34 @@ function sourcePlugin(
   };
   const entryComponents = new Map(input.manifest.components.map((component) =>
     [`__pack_entry__/${component.componentId}.tsx`, component]));
+  const consumerManifestFile = input.files.find((file) =>
+    file.path === input.manifest.consumerManifestPath);
+  const consumerManifest = consumerManifestFile
+    ? packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(consumerManifestFile.bytes)))
+    : null;
+  const consumerEntries = new Set([
+    ...(consumerManifest?.components ?? []).map((component) => component.examplePath),
+    ...(consumerManifest?.templates ?? []).map((template) => template.examplePath),
+  ]);
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
+  const consumerExamples = [...consumerEntries];
   const entrySource = (component: PackManifestV1["components"][number]) => [
     'import React from "react";',
     'import { createRoot } from "react-dom/client";',
     `import Component from "../${component.sourceEntry}";`,
+    ...consumerExamples.map((entryPath, index) =>
+      `import ConsumerExample${index} from "../${entryPath}";`),
     ...component.stylePaths.map((stylePath) => `import "../${stylePath}";`),
     "export default Component;",
+    `export const consumerExamples = [${consumerExamples.map((_, index) =>
+      `ConsumerExample${index}`).join(", ")}];`,
+    `export function renderConsumerExample(index, element) {
+  const Example = consumerExamples[index];
+  if (!Example) throw new Error("The consumer example is missing.");
+  const root = createRoot(element);
+  root.render(React.createElement(Example));
+  return () => root.unmount();
+}`,
     `export function mountPackSurface(bridge, binding, initialSnapshot) {
   const element = document.getElementById("pack-preview-root");
   if (!element) throw new Error("The Pack preview root is missing.");
@@ -218,6 +240,7 @@ function sourcePlugin(
       build.onResolve({ filter: /.*/ }, (args) => {
         if (args.kind === "entry-point") {
           if (entryComponents.has(args.path)) return { path: args.path, namespace: "pack-source" };
+          if (consumerEntries.has(args.path)) return { path: args.path, namespace: "pack-source" };
           return { errors: [{ text: "Pack entry is outside the declared component." }] };
         }
         if (args.namespace === "pack-runtime") {
@@ -240,7 +263,8 @@ function sourcePlugin(
           return { errors: [{ text: "Only static Pack imports are allowed." }] };
         }
         if (!args.path.startsWith("./") && !args.path.startsWith("../")) {
-          const appRuntimeImport = entryComponents.has(args.importer) && args.path === "react-dom/client";
+          const appRuntimeImport = entryComponents.has(args.importer) &&
+            args.path === "react-dom/client";
           const allowed = appRuntimeImport || (packStaticImportsV1 as readonly string[]).includes(args.path);
           if (!allowed) return { errors: [{ text: `Pack import "${args.path}" is not allowed.` }] };
           const entry = runtimeEntries[args.path];
@@ -292,6 +316,15 @@ function buildOptions(
   input: PackDraftPackageV1,
   resolveDirectory: string,
 ): BuildOptions {
+  const consumerManifestFile = input.files.find((file) =>
+    file.path === input.manifest.consumerManifestPath);
+  const consumerManifest = consumerManifestFile
+    ? packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(consumerManifestFile.bytes)))
+    : null;
+  const consumerEntries = [
+    ...(consumerManifest?.components ?? []).map((component) => component.examplePath),
+    ...(consumerManifest?.templates ?? []).map((template) => template.examplePath),
+  ];
   return {
     absWorkingDir: resolveDirectory,
     entryPoints: Object.fromEntries(input.manifest.components.map((component) =>
@@ -489,7 +522,22 @@ export class PackBuildService {
         let bytes = output.contents;
         if (role === "source-map") {
           const map = JSON.parse(new TextDecoder().decode(bytes)) as { sources: string[]; sourcesContent?: Array<string | null> };
-          map.sourcesContent = map.sources.map((source) => {
+          const normalizedSources = map.sources.map((source) => {
+            const prefix = "pack-source:";
+            const raw = source.startsWith(prefix) ? source.slice(prefix.length) : source;
+            const matched = [...sourceFiles.keys()].find((candidate) =>
+              raw === candidate || raw.endsWith(`/${candidate}`));
+            return matched ? `${prefix}${matched}` : source;
+          });
+          const mapOwner = relative.replace(/\.js\.map$/u, ".js");
+          const ownerComponent = inspected.manifest.components.find((component) =>
+            component.builtEntry === mapOwner ||
+            mapOwner === `build/${component.componentId}.js`);
+          if (ownerComponent && !normalizedSources.includes(`pack-source:${ownerComponent.sourceEntry}`)) {
+            normalizedSources.push(`pack-source:${ownerComponent.sourceEntry}`);
+          }
+          map.sources = normalizedSources;
+          map.sourcesContent = normalizedSources.map((source) => {
             const prefix = "pack-source:";
             const file = source.startsWith(prefix) ? sourceFiles.get(source.slice(prefix.length)) : undefined;
             return file ? new TextDecoder().decode(file) : null;

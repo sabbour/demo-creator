@@ -171,11 +171,11 @@ function startRequest(
 }
 
 async function waitFor(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   message = "condition did not become true",
 ): Promise<void> {
   for (let index = 0; index < 100; index += 1) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.fail(message);
@@ -402,7 +402,8 @@ test("waits release only from the exact completed producer output", async (t) =>
   assert.equal(waiting.blocker?.code, "dependency");
 
   runtime.finish(unrelatedStart.runId!, { outcome: "completed", result: { cues: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((run) => run.id === unrelatedStart.runId)?.state === "completed");
   assert.equal(runtime.starts.length, 2);
 
   runtime.finish(producerStart.runId!, { outcome: "completed", result: { cues: [] } });
@@ -415,7 +416,8 @@ test("waits release only from the exact completed producer output", async (t) =>
   assert.equal(retry.outcome, "started");
   assert.equal(retry.runId, admitted?.run.id);
   runtime.finish(admitted!.run.id, { outcome: "completed", result: { captions: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((run) => run.id === admitted!.run.id)?.state === "completed");
 });
 
 test("foreign and revised dependency outputs are rejected", async (t) => {
@@ -556,7 +558,8 @@ test("failed Stop restores the active run and retains its claim", async (t) => {
   assert.equal(run.state, "running");
   assert.deepEqual(run.resourceClaims, ["read:project-file:C:\\demo.yaml"]);
   runtime.finish(started.runId!, { outcome: "completed", result: { cues: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((item) => item.id === started.runId)?.state === "completed");
 });
 
 test("Stop cleanup runs outside the admission guard", async (t) => {
@@ -581,7 +584,8 @@ test("Stop cleanup runs outside the admission guard", async (t) => {
   release();
   assert.equal((await stopping).outcome, "stopped");
   runtime.finish(parallel.runId!, { outcome: "completed", result: { captions: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((run) => run.id === parallel.runId)?.state === "completed");
 });
 
 test("terminal Start is rejected and restart retry returns its admitted attempt", async (t) => {
@@ -622,7 +626,8 @@ test("terminal Start is rejected and restart retry returns its admitted attempt"
   assert.equal(retry.outcome, "started");
   assert.equal(retry.runId, restarted.runId);
   runtime.finish(restarted.runId!, { outcome: "completed", result: { cues: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((run) => run.id === restarted.runId)?.state === "completed");
 });
 
 test("changed input expires a wait and restart creates a new attempt", async (t) => {
@@ -676,7 +681,8 @@ test("changed input expires a wait and restart creates a new attempt", async (t)
     .map((run) => run.attempt);
   assert.deepEqual(attempts, [1, 2]);
   runtime.finish(restarted.runId!, { outcome: "completed", result: { captions: [] } });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitFor(async () =>
+    (await queue.list()).runs.find((run) => run.id === restarted.runId)?.state === "completed");
 });
 
 test("kind and move reject stale and foreign owners without mutation", async (t) => {

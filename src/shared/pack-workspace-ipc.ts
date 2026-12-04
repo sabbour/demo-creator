@@ -26,7 +26,11 @@ export type PackImportResult =
       binding: PackImportBinding;
       warnings: string[];
     }
-  | { kind: "invalid" | "conflict" | "dependency" | "retryable"; reason: string };
+  | {
+      kind: "invalid" | "conflict" | "dependency" | "retryable" | "blocked";
+      reason: string;
+      guidance?: string;
+    };
 
 export interface PackWorkspaceApi {
   importZip(): Promise<PackImportResult>;

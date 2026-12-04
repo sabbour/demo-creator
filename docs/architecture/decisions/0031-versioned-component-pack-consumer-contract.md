@@ -37,6 +37,14 @@ the existing shared build, type-only runtime imports, and isolated preview.
 [PACK-54](../../specs/product-packs.md#pack-54--pack-consumer-contract)
 defines the public contract and its new screen check.
 
+Materialize consumer schema 2 only after the candidate has a public
+component. Preserve dependency schema 2 fields in the same manifest and add
+public component APIs, pattern templates, token maps, examples, and guide
+paths. Compile all linked examples in the normal offline Pack build. Keep the
+consumer composition result outside Pack readiness and captured-screen
+fidelity: a consumer failure blocks handoff for that composition, not the
+existing Pack **Ready** state.
+
 ## Consequences
 
 - The prototype-building agent can compose new screens from one pinned

@@ -164,6 +164,8 @@ import {
   directorExplicitCreationKind,
   directorCreationIsInformation,
   directorUsesCreationRoute,
+  directorWorkerChildContext,
+  directorWorkerAttemptContext,
   prepareDirectorComposerMessage,
   shouldSendOnComposerKeydown,
 } from "./director-composer.js";
@@ -175,6 +177,7 @@ import type {
 import {
   applyWorkspaceSaveResult,
   createWorkspaceFilesViewState,
+  finishWorkspaceFileSave,
   renderWorkspaceFilesView,
   shouldAcceptWorkspaceFileResponse,
   switchWorkspaceFilesOwner,
@@ -188,6 +191,14 @@ import {
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
+import {
+  directorNextQuickStartIndex,
+  directorQuickStartCategoriesComplete,
+  directorQuickStartDraftDecision,
+  directorQuickStartUiExamples,
+  directorRecentOwners,
+  type DirectorQuickStartUiExample,
+} from "./director-home.js";
 import {
   acceptDirectorBoardSnapshot,
   directorBoardActionKey,
@@ -425,6 +436,180 @@ function renderChatRecipient(): void {
       }),
     );
   }
+}
+
+function renderDirectorWorkerChildControls(
+  conversation: import("../shared/conversation.js").ConversationRecord,
+): HTMLElement | null {
+  const context = directorWorkerChildContext(directorWorkers, conversation);
+  if (!context) return null;
+  const labels: Record<DirectorWorkerAttempt["status"], string> = {
+    queued: "Queued",
+    starting: "Starting",
+    running: "Running",
+    "needs-input": "Needs input",
+    stopping: "Stopping",
+    done: "Done",
+    failed: "Failed",
+    interrupted: "Interrupted",
+    "recovery-required": "Recovery required",
+    "not-sent": "Not sent",
+  };
+  const section = document.createElement("section");
+  section.className = "director-worker-child-controls";
+  section.setAttribute("aria-label", `Worker controls for ${conversation.label}`);
+  section.append(
+    textElement(
+      "strong",
+      `${context.proposal.ownerLabel} · ${labels[context.attempt.status]}`,
+    ),
+    textElement(
+      "p",
+      `${context.proposal.agent} · ${context.proposal.operation}`,
+      "director-worker-detail",
+    ),
+  );
+  if (context.proposal.dependencies.length) {
+    section.append(textElement(
+      "p",
+      `Depends on ${context.proposal.dependencies.map((item) =>
+        `${item.workerId}:${item.slot}`).join(", ")}`,
+      "director-worker-detail",
+    ));
+  }
+  if (context.attempt.error) {
+    const error = textElement("p", context.attempt.error, "director-worker-error");
+    error.setAttribute("role", "alert");
+    section.append(error);
+  }
+  const actions = document.createElement("div");
+  actions.className = "director-worker-actions";
+  if (["queued", "starting", "running", "needs-input"].includes(context.attempt.status)) {
+    actions.append(button("Stop", () => {
+      void window.demoCreator.stopDirectorWorker({ attemptId: context.attempt.id })
+        .then((snapshot) => {
+          directorWorkers = snapshot;
+          renderContent();
+        })
+        .catch((error: unknown) => {
+          setNotice(rendererErrorText(error, "The worker could not be stopped."), true);
+        });
+    }, { className: "button" }));
+  }
+  if (["interrupted", "failed"].includes(context.attempt.status) &&
+      context.attempt.cleanupSettled) {
+    actions.append(button("Resume", () => {
+      void window.demoCreator.resumeDirectorWorker({ attemptId: context.attempt.id })
+        .then((snapshot) => {
+          directorWorkers = snapshot;
+          renderContent();
+        })
+        .catch((error: unknown) => {
+          setNotice(rendererErrorText(error, "The worker could not be resumed."), true);
+        });
+    }, { className: "button" }));
+  }
+  for (const approval of context.approvals) {
+    section.append(textElement("p", approval.action, "director-worker-detail"));
+    actions.append(
+      button("Approve", () => {
+        void window.demoCreator.approveDirectorWorkerEffect({
+          approvalId: approval.id,
+          decision: "approved",
+        }).then((snapshot) => {
+          directorWorkers = snapshot;
+          renderContent();
+        }).catch((error: unknown) => {
+          setNotice(rendererErrorText(
+            error,
+            "The worker action could not be approved.",
+          ), true);
+        });
+      }, { className: "button button-primary" }),
+      button("Deny", () => {
+        void window.demoCreator.approveDirectorWorkerEffect({
+          approvalId: approval.id,
+          decision: "denied",
+        }).then((snapshot) => {
+          directorWorkers = snapshot;
+          renderContent();
+        }).catch((error: unknown) => {
+          setNotice(rendererErrorText(
+            error,
+            "The worker action could not be denied.",
+          ), true);
+        });
+      }, { className: "button" }),
+    );
+  }
+  section.append(actions);
+  return section;
+}
+
+function openDirectorWorkerChild(
+  attempt: DirectorWorkerAttempt,
+  proposal: DirectorWorkerSnapshot["plans"][number]["workers"][number],
+): Promise<void> {
+  const context = directorWorkerAttemptContext(directorWorkers, attempt.id);
+  if (!context || context.proposal !== proposal) return Promise.resolve();
+  directorSelectedWorkerAttemptId = attempt.id;
+  renderContent();
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(
+    ".director-worker-child-session",
+  )?.focus());
+  return Promise.resolve();
+}
+
+function renderDirectorWorkerChildSession(
+  context: NonNullable<ReturnType<typeof directorWorkerAttemptContext>>,
+): HTMLElement {
+  const layout = document.createElement("div");
+  layout.className = "director-welcome director-mock-split director-worker-child-session";
+  layout.tabIndex = -1;
+  const pane = document.createElement("section");
+  pane.className = "director-pane director-thread-pane";
+  const head = document.createElement("header");
+  head.className = "director-pane-head";
+  const title = document.createElement("div");
+  title.className = "director-pane-title";
+  title.append(
+    fluentIcon("chat", "director-title-icon"),
+    textElement("h1", context.proposal.operation),
+  );
+  head.append(
+    title,
+    textElement(
+      "p",
+      `${context.proposal.ownerLabel} · ${context.proposal.agent}`,
+    ),
+  );
+  const thread = document.createElement("div");
+  thread.className = "director-thread";
+  const controls = renderDirectorWorkerChildControls({
+    id: context.attempt.sdkSessionId,
+    kind: "agent-task",
+    ownerType: context.proposal.ownerKind,
+    ownerId: context.proposal.ownerId,
+    ownerLabel: context.proposal.ownerLabel,
+    parentChatId: "",
+    sessionId: context.attempt.sdkSessionId,
+    agentTaskId: context.proposal.workerId,
+    recipientId: context.attempt.sdkSessionId,
+    status: "running",
+    label: context.proposal.operation,
+    updatedAt: context.attempt.updatedAt,
+    canvas: context.proposal.ownerKind === "pack"
+      ? { type: "pack", instanceId: context.proposal.ownerId, packWorkspaceId: context.proposal.ownerId }
+      : { type: "project", instanceId: context.proposal.ownerId },
+  });
+  if (controls) thread.append(controls);
+  const back = button("Back to Chief Director", () => {
+    directorSelectedWorkerAttemptId = null;
+    renderContent();
+  }, { className: "button button-quiet" });
+  pane.append(head, thread, back);
+  layout.append(pane);
+  return layout;
 }
 
 root.innerHTML = `
@@ -893,6 +1078,9 @@ async function selectDirectorDestination(
     await runPackOperation(async () => { await closePackWorkspace(); });
     if (packScreen) return;
   }
+  if (directorDestination === "chief-director" && destination !== "chief-director") {
+    void leaveDirectorQuickStartPreview();
+  }
   void refreshLibraryConversationItems();
   if (isHomeDestination()) {
     welcomeSetupOpen = false;
@@ -948,6 +1136,257 @@ async function selectDirectorDestination(
 
 async function selectHomeDestination(): Promise<void> {
   await selectDirectorDestination("chief-director");
+}
+
+function stopDirectorQuickStartTimer(): void {
+  if (!directorQuickStartTimer) return;
+  clearTimeout(directorQuickStartTimer);
+  directorQuickStartTimer = null;
+}
+
+function stopDirectorQuickStartPreview(): void {
+  directorQuickStartLifecycle += 1;
+  stopDirectorQuickStartTimer();
+  directorQuickStartHovered = false;
+  directorQuickStartFocused = false;
+}
+
+async function leaveDirectorQuickStartPreview(): Promise<void> {
+  stopDirectorQuickStartPreview();
+  directorQuickStartGeneration += 1;
+  directorQuickStartState = "idle";
+  directorQuickStartModelId = "";
+  const requestId = directorQuickStartRequestId;
+  directorQuickStartRequestId = "";
+  if (requestId) {
+    try {
+      await window.demoCreator.cancelDirectorQuickStarts({ requestId });
+    } catch (error) {
+      setNotice(rendererErrorText(
+        error,
+        "The quick-start request could not be cancelled.",
+      ), true);
+    }
+  }
+}
+
+function ensureDirectorQuickStarts(): void {
+  if (!isHomeDestination() || welcomeSetupOpen ||
+      directorDestination !== "chief-director") return;
+  if (!copilotReady || !selectedModelId) {
+    if (directorQuickStartRequestId) void leaveDirectorQuickStartPreview();
+    else directorQuickStartState = "idle";
+    return;
+  }
+  if (directorQuickStartModelId &&
+      directorQuickStartModelId !== selectedModelId) {
+    void leaveDirectorQuickStartPreview().then(ensureDirectorQuickStarts);
+    return;
+  }
+  if (directorQuickStartState !== "idle") return;
+  void generateDirectorQuickStarts();
+}
+
+async function generateDirectorQuickStarts(): Promise<void> {
+  if (!copilotReady || !selectedModelId) {
+    directorQuickStartState = "idle";
+    renderContent();
+    return;
+  }
+  const generation = ++directorQuickStartGeneration;
+  const requestId = newId();
+  directorQuickStartRequestId = requestId;
+  directorQuickStartModelId = selectedModelId;
+  directorQuickStartState = "loading";
+  directorQuickStartError = "";
+  renderContent();
+  try {
+    const response = await window.demoCreator.generateDirectorQuickStarts({
+      requestId,
+      modelId: selectedModelId,
+    });
+    if (generation !== directorQuickStartGeneration ||
+        requestId !== directorQuickStartRequestId ||
+        response.requestId !== requestId ||
+        !copilotReady ||
+        selectedModelId !== directorQuickStartModelId ||
+        !isHomeDestination() ||
+        welcomeSetupOpen ||
+        directorDestination !== "chief-director") {
+      if (generation === directorQuickStartGeneration &&
+          requestId === directorQuickStartRequestId) {
+        directorQuickStartState = "idle";
+      }
+      return;
+    }
+    if (!directorQuickStartCategoriesComplete(response.examples)) {
+      throw new Error("Quick-start generation did not return every category.");
+    }
+    directorQuickStarts = directorQuickStartUiExamples(response.examples);
+    directorQuickStartIndex = 0;
+    directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
+    directorQuickStartState = "ready";
+  } catch (error) {
+    if (generation !== directorQuickStartGeneration || requestId !== directorQuickStartRequestId) return;
+    directorQuickStartState = "error";
+    directorQuickStartError = rendererErrorText(error, "Quick starts could not be generated.");
+  } finally {
+    if (generation === directorQuickStartGeneration && requestId === directorQuickStartRequestId) {
+      directorQuickStartRequestId = "";
+      renderContent();
+    }
+  }
+}
+
+function scheduleDirectorQuickStartStep(
+  visual: HTMLElement,
+  status: HTMLElement,
+  delay: number,
+): void {
+  stopDirectorQuickStartTimer();
+  if (!visual.isConnected ||
+      !isHomeDestination() ||
+      welcomeSetupOpen ||
+      directorDestination !== "chief-director" ||
+      directorQuickStartPaused ||
+      directorQuickStartHovered ||
+      directorQuickStartFocused) return;
+  const lifecycle = directorQuickStartLifecycle;
+  const previewButton = visual.closest<HTMLButtonElement>("button");
+  directorQuickStartTimer = setTimeout(() => {
+    directorQuickStartTimer = null;
+    if (lifecycle !== directorQuickStartLifecycle || !visual.isConnected) return;
+    const example = directorQuickStarts[
+      directorQuickStartIndex % directorQuickStarts.length
+    ]!;
+    if (directorQuickStartCharacterCount < example.prompt.length) {
+      directorQuickStartCharacterCount += 2;
+      visual.textContent = example.prompt.slice(0, directorQuickStartCharacterCount);
+      scheduleDirectorQuickStartStep(visual, status, 24);
+      return;
+    }
+    if (delay < 1000) {
+      scheduleDirectorQuickStartStep(visual, status, 2200);
+      return;
+    }
+    visual.textContent = "";
+    scheduleDirectorQuickStartStep(visual, status, 420);
+    directorQuickStartIndex = directorNextQuickStartIndex(
+      directorQuickStartIndex,
+      directorQuickStarts.length,
+    );
+    directorQuickStartCharacterCount = 0;
+    const next = directorQuickStarts[directorQuickStartIndex]!;
+    previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
+    const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
+    if (labels?.[0]) labels[0].textContent = next.label;
+    scheduleDirectorQuickStartStep(visual, status, 120);
+  }, delay);
+}
+
+function advanceDirectorQuickStart(
+  visual: HTMLElement,
+  status: HTMLElement,
+  announce: boolean,
+): void {
+  stopDirectorQuickStartTimer();
+  directorQuickStartIndex = directorNextQuickStartIndex(
+    directorQuickStartIndex,
+    directorQuickStarts.length,
+  );
+  directorQuickStartCharacterCount = directorQuickStarts[
+    directorQuickStartIndex
+  ]!.prompt.length;
+  if (announce) {
+    status.textContent = "";
+    requestAnimationFrame(() => {
+      const next = directorQuickStarts[directorQuickStartIndex]!;
+      status.textContent = `${next.label}. ${next.prompt}`;
+    });
+  }
+  const next = directorQuickStarts[directorQuickStartIndex]!;
+  visual.textContent = next.prompt;
+  const previewButton = visual.closest<HTMLButtonElement>("button");
+  previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
+  const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
+  if (labels?.[0]) labels[0].textContent = next.label;
+}
+
+async function useDirectorQuickStartExample(
+  example: DirectorQuickStartUiExample,
+): Promise<void> {
+  stopDirectorQuickStartPreview();
+  if (example.category === "project") {
+    await openWelcomeSetup();
+    await welcomeChatLoadPromise;
+    const decision = directorQuickStartDraftDecision(welcomeChatState.draft);
+    if (!decision.insert) {
+      setNotice(decision.message, true);
+      chatMessageInput.focus();
+      return;
+    }
+    welcomeChatState.draft = example.prompt;
+    chatMessageInput.value = example.prompt;
+    composerValueBeforeInput = example.prompt;
+    scheduleWelcomeChatSave();
+    await persistWelcomeChatState();
+    renderChatPanel();
+    chatMessageInput.focus();
+    chatMessageInput.setSelectionRange(example.prompt.length, example.prompt.length);
+    return;
+  }
+
+  await openPackWorkspaceAction();
+  if (!packScreen) return;
+  const kind = example.category === "icons" ? "icons" : "components";
+  if (packIntakeState) {
+    if (packIntakeState.kind !== kind) {
+      setNotice(
+        `The current Pack setup is ${packIntakeState.kind === "icons" ? "an Icon Pack" : "a Component Pack"}. Its draft was kept unchanged.`,
+        true,
+      );
+      chatMessageInput.focus();
+      return;
+    }
+    const decision = directorQuickStartDraftDecision(packIntakeState.draft);
+    if (!decision.insert) {
+      setNotice(decision.message, true);
+      chatMessageInput.focus();
+      return;
+    }
+    const state = await window.demoCreator.savePackIntakeDraft(
+      packIntakeState.intakeId,
+      example.prompt,
+    );
+    packIntakeState = state;
+  } else {
+    const libraryState = await window.demoCreator.getPackLibraryChat();
+    const decision = directorQuickStartDraftDecision(libraryState.draft);
+    if (!decision.insert) {
+      setNotice(decision.message, true);
+      chatMessageInput.value = libraryState.draft;
+      composerValueBeforeInput = libraryState.draft;
+      chatMessageInput.focus();
+      return;
+    }
+    await runPackOperation(async () => {
+      const started = await (disposePackCreator?.startNew(kind) ?? Promise.resolve(false));
+      if (!started || !packIntakeState) return false;
+      const state = await window.demoCreator.savePackIntakeDraft(
+        packIntakeState.intakeId,
+        example.prompt,
+      );
+      packIntakeState = state;
+      return true;
+    });
+  }
+  if (!packScreen || !packIntakeState) return;
+  chatMessageInput.value = example.prompt;
+  composerValueBeforeInput = example.prompt;
+  resizeChatComposer();
+  render();
+  chatMessageInput.focus();
+  chatMessageInput.setSelectionRange(example.prompt.length, example.prompt.length);
 }
 
 async function refreshDirectorProjection(): Promise<void> {
@@ -1959,6 +2398,7 @@ async function openWelcomeSetup(): Promise<void> {
     if (packScreen) return;
   }
   if (!homeSelected) await selectHomeDestination();
+  await leaveDirectorQuickStartPreview();
   welcomeSetupOpen = true;
   homeSelected = true;
   render();
@@ -2275,12 +2715,26 @@ let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
 let directorTimeline: DirectorTimelineSnapshot | null = null;
 let directorWorkers: DirectorWorkerSnapshot = { plans: [], attempts: [], approvals: [] };
+let directorSelectedWorkerAttemptId: string | null = null;
 const directorDrafts = new DirectorDraftStore();
 let directorSelectedTargetKey: string | null = null;
 let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
+let directorQuickStartIndex = 0;
+let directorQuickStartCharacterCount = 0;
+let directorQuickStartPaused = false;
+let directorQuickStartHovered = false;
+let directorQuickStartFocused = false;
+let directorQuickStartTimer: ReturnType<typeof setTimeout> | null = null;
+let directorQuickStartLifecycle = 0;
+let directorQuickStartGeneration = 0;
+let directorQuickStartRequestId = "";
+let directorQuickStartState: "idle" | "loading" | "ready" | "error" = "idle";
+let directorQuickStartError = "";
+let directorQuickStarts: DirectorQuickStartUiExample[] = [];
+let directorQuickStartModelId = "";
 let directorCreationResultMessage = "";
 let directorCreationRouteMessage = "";
 const directorCreation = new DirectorCreationController({
@@ -6009,7 +6463,9 @@ function renderVoiceControllerUi(): void {
 function chatAgentLabel(
   isPackWorkspace: boolean,
   isComponentPack = false,
-): "Component Pack agent" | "Pack agent" | "Demo agent" {
+  selectedAgent?: string,
+): string {
+  if (selectedAgent) return selectedAgent;
   if (!isPackWorkspace) return "Demo agent";
   return isComponentPack ? "Component Pack agent" : "Pack agent";
 }
@@ -6070,7 +6526,10 @@ function renderChatPanel(): void {
         : `${project?.name || "Project"} chat`;
   updateM1dReferenceBrowserPanel();
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat,
-    Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)));
+    Boolean(packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)),
+    selectedProjectConversation?.kind === "agent-task"
+      ? directorWorkerChildContext(directorWorkers, selectedProjectConversation)?.proposal.agent
+      : undefined);
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
   renderPackChatToolStatus();
@@ -9758,6 +10217,11 @@ function renderChatHistory(): void {
   function renderSelectedProjectTranscript(): void {
     const previousScrollTop = chatHistory.scrollTop;
     chatHistory.replaceChildren();
+    const task = selectedProjectConversation;
+    if (task) {
+      const workerControls = renderDirectorWorkerChildControls(task);
+      if (workerControls) chatHistory.append(workerControls);
+    }
     if (selectedProjectTranscriptLoading) {
       chatHistory.append(fluentChatProgress("Loading task transcript…"));
       return;
@@ -9772,7 +10236,6 @@ function renderChatHistory(): void {
       chatHistory.append(error);
       return;
     }
-    const task = selectedProjectConversation;
     if (task) {
       const header = document.createElement("header");
       header.className = "project-task-inspection-header";
@@ -16024,6 +16487,7 @@ function renderContent(): void {
       packCreatorHost.append(host, packReferencePanel);
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
+        packExchange: window.demoCreator.packExchange,
         getPackIntakeState: () => packIntakeState,
         getPackChatState: () => packChatState,
         onPackChatStateChange: (state) => {
@@ -16313,6 +16777,10 @@ function renderContent(): void {
   }
 
   function renderDirectorWelcome(): HTMLElement {
+    const child = directorSelectedWorkerAttemptId
+      ? directorWorkerAttemptContext(directorWorkers, directorSelectedWorkerAttemptId)
+      : null;
+    if (child) return renderDirectorWorkerChildSession(child);
     const layout = document.createElement("div");
     layout.className = "director-welcome director-mock-split";
 
@@ -16760,12 +17228,21 @@ function renderContent(): void {
       return control;
     };
     actions.append(
-      quickStart("Open project", "document", openProject),
-      quickStart("Open Pack", "folder", openPackWorkspace),
+      quickStart("Open project", "document", async () => {
+        await openProject();
+        if (!isHomeDestination()) await leaveDirectorQuickStartPreview();
+      }),
+      quickStart("Open Pack", "folder", async () => {
+        await openPackWorkspace();
+        if (packScreen) await leaveDirectorQuickStartPreview();
+      }),
     );
     glance.append(
       glanceHead,
-      directorSection("Quick starts", actions),
+      directorSection("Quick starts", (() => {
+        actions.append(renderDirectorQuickStartExamples());
+        return actions;
+      })()),
       directorSection("Recent sessions", renderDirectorRecentSessions()),
       directorSection("Needs you", directorRows(
         directorProjection?.work.filter((row) => row.state === "needs-you") ?? [],
@@ -16868,6 +17345,11 @@ function renderContent(): void {
         if (attempt.error) article.append(textElement("p", attempt.error, "director-worker-error"));
         const controls = document.createElement("div");
         controls.className = "director-worker-actions";
+        if (proposal) {
+          controls.append(button("Open", () => {
+            void openDirectorWorkerChild(attempt, proposal);
+          }, { className: "button button-quiet" }));
+        }
         if (["queued", "starting", "running", "needs-input"].includes(attempt.status)) {
           controls.append(button("Stop", () => {
             void window.demoCreator.stopDirectorWorker({ attemptId: attempt.id })
@@ -17426,8 +17908,12 @@ function renderContent(): void {
     } else {
       addText("title", state.status === "stopped" ? "Creation stopped" : "Creation paused", "caption");
       addText("message", state.message || state.error || "Review the proposal before continuing.");
+      if (state.status === "stopped" && state.proposal) {
+        addButton("retry", "Review again", "directorRetryCreation", "primary");
+        root.children.push("retry");
+      }
     }
-    if (directorCreation.error || state.error) {
+    if ((directorCreation.error || state.error) && state.status !== "stopped") {
       addText("error", directorCreation.error || state.error || "Creation failed.");
       addButton("retry", "Retry", "directorRetryCreation", "primary");
       root.children.push("retry");
@@ -17502,7 +17988,17 @@ function renderContent(): void {
           return;
         }
         if (action === "directorRetryCreation") {
-          if (state.proposal) {
+          if (state.status === "stopped" && state.proposal) {
+            void directorCreation.edit(state.proposal)
+              .then(() => renderContent())
+              .catch((error: unknown) => {
+                directorCreation.error = rendererErrorText(
+                  error,
+                  "The creation could not be reopened.",
+                );
+                renderContent();
+              });
+          } else if (state.proposal) {
             const operation = directorCreation.confirm();
             renderContent();
             void operation.catch(() => undefined).finally(() => renderContent());
@@ -17541,14 +18037,19 @@ function renderContent(): void {
   function renderDirectorRecentSessions(): HTMLElement {
     const list = document.createElement("div");
     list.className = "director-session-list";
-    const owners = directorProjection?.owners.slice(0, 6) ?? [];
+    const owners = directorRecentOwners(directorProjection?.owners ?? []);
     if (!owners.length) {
       list.classList.add("director-session-empty");
       list.append(textElement("p", "No recent sessions.", "director-plain-empty"));
       return list;
     }
+
     for (const owner of owners) {
-      const row = button("", () => { void openDirectorOwner(owner); }, {
+      const row = button("", () => {
+        void openDirectorOwner(owner).then(() => {
+          if (!isHomeDestination() || packScreen) return leaveDirectorQuickStartPreview();
+        });
+      }, {
         className: "director-session-row button-quiet",
         ariaLabel: `Open ${owner.label}`,
       });
@@ -17566,6 +18067,159 @@ function renderContent(): void {
       list.append(row);
     }
     return list;
+  }
+
+  function renderDirectorQuickStartExamples(): HTMLElement {
+    const wrapper = document.createElement("div");
+    wrapper.className = "director-examples";
+    if (!copilotReady || !selectedModelId) {
+      wrapper.append(textElement("p", "Connect Copilot and choose a model to generate examples.",
+        "director-quick-start-status"));
+      wrapper.append(button("Open Copilot settings", () => {
+        openSettings();
+        selectSettingsSection("copilot");
+      }, { className: "button button-quiet" }));
+      return wrapper;
+    }
+    if (directorQuickStartState === "idle") {
+      queueMicrotask(ensureDirectorQuickStarts);
+    }
+    if (directorQuickStartState === "idle" || directorQuickStartState === "loading") {
+      const loading = textElement("p", "Generating quick-start examples…",
+        "director-quick-start-status");
+      loading.setAttribute("role", "status");
+      loading.setAttribute("aria-live", "polite");
+      wrapper.append(loading);
+      return wrapper;
+    }
+    if (directorQuickStartState === "error") {
+      const error = textElement("p", directorQuickStartError, "director-quick-start-error");
+      error.setAttribute("role", "alert");
+      wrapper.append(error, button("Retry", () => {
+        directorQuickStartState = "idle";
+        void generateDirectorQuickStarts();
+      }, { className: "button button-quiet" }));
+      return wrapper;
+    }
+    const choices = document.createElement("div");
+    choices.className = "director-example-choices";
+    for (const example of directorQuickStarts) {
+      choices.append(button(example.label, () => {
+        void useDirectorQuickStartExample(example);
+      }, {
+        className: "button button-quiet director-example-choice",
+        ariaLabel: `Use ${example.label} quick-start example`,
+      }));
+    }
+    wrapper.append(choices, renderDirectorQuickStartPreview());
+    return wrapper;
+  }
+
+  function renderDirectorQuickStartPreview(): HTMLElement {
+    const example = directorQuickStarts[
+      directorQuickStartIndex % directorQuickStarts.length
+    ]!;
+    const preview = document.createElement("section");
+    preview.className = "director-prompt-preview";
+    preview.setAttribute("aria-label", `${example.label} prompt suggestion`);
+    preview.tabIndex = 0;
+
+    const visibleText = button("", () => {
+      void useDirectorQuickStartExample(
+        directorQuickStarts[directorQuickStartIndex]!,
+      );
+    }, {
+      className: "button button-quiet director-prompt-preview-select",
+      ariaLabel: `Use ${example.label}: ${example.prompt}`,
+    });
+    const visual = textElement("span", example.prompt.slice(0, directorQuickStartCharacterCount));
+    visual.setAttribute("aria-hidden", "true");
+    updateFluentButton(visibleText, { children: [
+      fluentTextElement("span", example.label, "director-prompt-preview-category"),
+      fluentTextElement("span", visual.textContent ?? ""),
+    ] });
+
+    const status = textElement(
+      "span",
+      "",
+      "visually-hidden director-prompt-preview-status",
+    );
+    status.setAttribute("aria-live", "polite");
+    status.setAttribute("aria-atomic", "true");
+    const controls = document.createElement("div");
+    controls.className = "director-prompt-preview-controls";
+    const pause = button(directorQuickStartPaused ? "Resume" : "Pause", () => {
+      directorQuickStartPaused = !directorQuickStartPaused;
+      if (directorQuickStartPaused) stopDirectorQuickStartTimer();
+      else directorQuickStartCharacterCount =
+        directorQuickStarts[directorQuickStartIndex]!.prompt.length;
+      updateFluentButton(pause, {
+        children: [fluentTextElement("span", directorQuickStartPaused ? "Resume" : "Pause")],
+      });
+      pause.setAttribute("aria-label",
+        directorQuickStartPaused ? "Resume prompt suggestions" : "Pause prompt suggestions");
+      if (!directorQuickStartPaused) {
+        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+        if (previewText) scheduleDirectorQuickStartStep(previewText, status, 1800);
+      }
+    }, {
+      className: "button button-quiet",
+      ariaLabel: directorQuickStartPaused ? "Resume prompt suggestions" : "Pause prompt suggestions",
+    });
+    controls.append(pause, button("Next example", () => {
+      advanceDirectorQuickStart(visibleText, status, true);
+    }, { className: "button button-quiet" }));
+    preview.append(visibleText, controls, status);
+    const holdPointer = () => {
+      directorQuickStartHovered = true;
+      stopDirectorQuickStartTimer();
+      const current = directorQuickStarts[directorQuickStartIndex]!;
+      directorQuickStartCharacterCount = current.prompt.length;
+      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+      if (previewText) previewText.textContent = current.prompt;
+    };
+    const holdFocus = () => {
+      directorQuickStartFocused = preview.contains(document.activeElement);
+      stopDirectorQuickStartTimer();
+      const current = directorQuickStarts[directorQuickStartIndex]!;
+      directorQuickStartCharacterCount = current.prompt.length;
+      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+      if (previewText) previewText.textContent = current.prompt;
+    };
+    preview.addEventListener("pointerenter", holdPointer);
+    preview.addEventListener("pointerleave", () => {
+      directorQuickStartHovered = false;
+      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+      if (!directorQuickStartPaused && !directorQuickStartFocused && previewText) {
+        scheduleDirectorQuickStartStep(previewText, status, 900);
+      }
+    });
+    preview.addEventListener("focusin", holdFocus);
+    preview.addEventListener("focusout", () => {
+      queueMicrotask(() => {
+        directorQuickStartFocused = preview.contains(document.activeElement);
+        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+        if (!directorQuickStartPaused && !directorQuickStartFocused &&
+            !directorQuickStartHovered && previewText) {
+          scheduleDirectorQuickStartStep(previewText, status, 900);
+        }
+      });
+    });
+    requestAnimationFrame(() => {
+      if (!preview.isConnected) return;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        directorQuickStartCharacterCount = example.prompt.length;
+        directorQuickStartPaused = true;
+        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+        if (previewText) previewText.textContent = example.prompt;
+        updateFluentButton(pause, { children: [fluentTextElement("span", "Resume")] });
+        pause.setAttribute("aria-label", "Resume prompt suggestions");
+        return;
+      }
+      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+      if (previewText) scheduleDirectorQuickStartStep(previewText, status, 120);
+    });
+    return preview;
   }
 
   function renderDirectorFollowWork(): HTMLElement {
@@ -17875,8 +18529,9 @@ function renderContent(): void {
         workspaceFilesState.error = error instanceof Error ? error.message : "Could not save file.";
       }
     } finally {
-      workspaceFilesState.saving = false;
-      renderContent();
+      if (finishWorkspaceFileSave(workspaceFilesState, token, owner, snapshotRef)) {
+        renderContent();
+      }
     }
   }
 
@@ -22527,7 +23182,7 @@ function applyImportedProject(result: Extract<ProjectImportResult, { kind: "open
 
 async function importPack(): Promise<void> {
   if (isWorkspaceBusy()) return;
-  const result = await window.demoCreator.importPack();
+  const result = await window.demoCreator.packExchange.importZip();
   if (result.kind === "cancelled") return;
   if (result.kind !== "imported" && result.kind !== "already-installed") {
     setNotice(result.reason, true);
@@ -22907,6 +23562,7 @@ async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boo
     renderContent();
     renderChatPanel();
     updateHeader();
+    ensureDirectorQuickStarts();
   }
   if (copilotUsage.state === "unknown") {
     void refreshCopilotUsage(true);
@@ -23661,7 +24317,14 @@ chatModelSelect.addEventListener("change", () => {
   chatModelSelectionExplicit = true;
   directorPreparedSend = null;
   renderChatPanel();
-  if (isDirectorChatComposer()) renderContent();
+  if (isDirectorChatComposer()) {
+    if (directorQuickStartRequestId) {
+      void leaveDirectorQuickStartPreview().then(ensureDirectorQuickStarts);
+    } else {
+      ensureDirectorQuickStarts();
+    }
+    renderContent();
+  }
   queueChatModelPreferenceSave();
 });
 chatModeSelect.addEventListener("change", () => {
