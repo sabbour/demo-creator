@@ -38,6 +38,8 @@ type RendererApi = {
   receiveWelcomeChatRequestStarted: (request: { contextId: string; requestId: string }) => void;
   updateWelcomeChatStreamNode: () => void;
   updatePackChatStreamNode: () => void;
+  isScrollHostAtBottom: (host: { scrollHeight: number; scrollTop: number; clientHeight: number }, threshold?: number) => boolean;
+  followScrollHostBottom: (host: { scrollHeight: number; scrollTop: number }, follow: boolean) => void;
   reconcileChatNodes: (nodes: unknown[]) => void;
   attachWelcomeCompletedActivity: (messageId: string, node: unknown) => void;
   updateWelcomeMessageOutcome: (...args: unknown[]) => void;
@@ -1160,6 +1162,8 @@ test("Pack and Welcome delta updates follow the bottom without moving a scrolled
       name,
       "isChatAtBottom",
       "followChatBottom",
+      "isScrollHostAtBottom",
+      "followScrollHostBottom",
     ], context);
     if (welcome) update.updateWelcomeChatStreamNode();
     else update.updatePackChatStreamNode();
@@ -1170,6 +1174,22 @@ test("Pack and Welcome delta updates follow the bottom without moving a scrolled
     else update.updatePackChatStreamNode();
     assert.equal(history.scrollTop, 10);
   }
+});
+
+test("Chat scroll helpers pin an opened or near-bottom transcript but preserve a reader above it", () => {
+  const api = loadFunctions(rendererSource, [
+    "isScrollHostAtBottom",
+    "followScrollHostBottom",
+  ], {});
+  const history = { scrollTop: 0, scrollHeight: 300, clientHeight: 100 };
+  assert.equal(api.isScrollHostAtBottom(history, 40), false);
+  history.scrollTop = 165;
+  assert.equal(api.isScrollHostAtBottom(history, 40), true);
+  api.followScrollHostBottom(history, true);
+  assert.equal(history.scrollTop, 300);
+  history.scrollTop = 20;
+  api.followScrollHostBottom(history, false);
+  assert.equal(history.scrollTop, 20);
 });
 
 test("A failed Welcome save keeps local metadata and enables retry", async () => {

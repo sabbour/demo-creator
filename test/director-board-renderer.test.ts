@@ -263,3 +263,57 @@ test("routes exact owner and preserves actionable errors", (t) => {
   assert.ok(root.findText("The saved Project changed after review."));
   assert.ok(root.findText("The Task board refresh failed."));
 });
+
+test("renders Project work from Director when the explicit queue is empty", (t) => {
+  installDocument(t);
+  const opened: string[] = [];
+  const root = fixture(renderDirectorBoardQueue(board([], []), actions(), {
+    projectedWork: [
+      {
+        id: "project:project-a:task-1",
+        ownerId: "project-a",
+        ownerLabel: "Checkout demo",
+        title: "Collect release assets",
+        detail: "Agent task",
+        state: "running",
+        open: () => opened.push("running"),
+      },
+      {
+        id: "project:project-a:task-2",
+        ownerId: "project-a",
+        ownerLabel: "Checkout demo",
+        title: "Draft captions",
+        state: "needs-you",
+        open: () => opened.push("queued"),
+      },
+    ],
+  }));
+  assert.equal(
+    root.walk().filter((item) => item.textContent === "No work in this lane.").length,
+    1,
+  );
+  assert.ok(root.findText("Collect release assets"));
+  assert.ok(root.findText("Draft captions"));
+  root.findText("Open task →")?.click();
+  assert.deepEqual(opened, ["running"]);
+});
+
+test("renders Pack work from Director when no Project work exists", (t) => {
+  installDocument(t);
+  const opened: string[] = [];
+  const root = fixture(renderDirectorBoardQueue(board([], []), actions(), {
+    projectedWork: [{
+      id: "pack:icon-workspace-azure:task-1",
+      ownerId: "icon-workspace-azure",
+      ownerLabel: "Microsoft Azure",
+      title: "Generate icon collection",
+      detail: "Pack agent task",
+      state: "running",
+      open: () => opened.push("pack"),
+    }],
+  }));
+  assert.ok(root.findText("Microsoft Azure"));
+  assert.ok(root.findText("Generate icon collection"));
+  root.findText("Open task →")?.click();
+  assert.deepEqual(opened, ["pack"]);
+});

@@ -194,7 +194,10 @@ import type { WorkspaceFileOwnerRef } from "../shared/workspace-files.js";
 import {
   directorActiveWork,
   directorNavigation,
+  directorOwnerDisplayLabel,
   directorOwnerForRow,
+  directorRowCanPreserveBrowser,
+  directorOwnerMatches,
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
@@ -877,8 +880,10 @@ root.innerHTML = `
                       <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
                     </section>
                   </div>
-                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
-                  <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
+                  <div class="chat-composer-trailing-controls">
+                    <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
+                    <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
+                  </div>
                 </div>
               </div>
               <div class="chat-voice-status-row" hidden>
@@ -1664,8 +1669,7 @@ function confirmDirectorDecisionAction(
   desc.id = descId;
   desc.textContent = `${decision.question} Owner: ${directorDecisionOwnerLabel(
     decision,
-    directorProjection?.owners.find((owner) =>
-      owner.kind === decision.owner.kind && owner.id === decision.owner.id)?.label,
+    directorDecisionDisplayOwnerLabel(decision),
   )}.`;
   heading.append(title, desc);
 
@@ -1751,11 +1755,7 @@ function safeDomId(value: string): string {
 
 function directorDecisionActions(): DirectorDecisionRendererActions {
   return {
-    ownerLabel: (decision) => directorDecisionOwnerLabel(
-      decision,
-      directorProjection?.owners.find((owner) =>
-        owner.kind === decision.owner.kind && owner.id === decision.owner.id)?.label,
-    ),
+    ownerLabel: (decision) => directorDecisionDisplayOwnerLabel(decision),
     resolve: (decision, action) => {
       void (async () => {
         try {
@@ -1839,9 +1839,115 @@ async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
   await openRecentProject(record.projectFilePath);
 }
 
+function directorDisplayOwnerLabel(owner: DirectorOwner): string {
+  const knownPackName = owner.kind === "pack"
+    ? directorKnownPackName(owner.id)
+    : undefined;
+  return directorOwnerDisplayLabel(owner, knownPackName);
+}
+
+function directorKnownPackName(ownerId: string): string | undefined {
+  const normalizedId = ownerId.replace(/^(?:pack|intake):/iu, "");
+  return sidebarPackRows().find((row) =>
+    row.packId === normalizedId ||
+    row.drafts.some((draft) => draft.item.workspaceId === normalizedId))?.name;
+}
+
+function directorDecisionDisplayOwnerLabel(decision: DirectorDecisionRecord): string {
+  const owner = directorProjection?.owners.find((item) =>
+    directorOwnerMatches(item, {
+      id: decision.owner.id,
+      kind: decision.owner.kind,
+    }));
+  return owner
+    ? directorDisplayOwnerLabel(owner)
+    : directorDecisionOwnerLabel(
+      decision,
+      decision.owner.kind === "pack" ? directorKnownPackName(decision.owner.id) : undefined,
+    );
+}
+
+async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
+  const activity = row.browserActivity;
+  if (!activity ||
+      !m1dBrowserAgentState.sharing ||
+      m1dBrowserAgentState.browserId !== activity.browserId ||
+      !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
+    setNotice("This browser session is no longer active.", true);
+    return;
+  }
+  const owner = directorOwnerForRow(directorProjection, row);
+  if (!owner || owner.kind !== "pack" || owner.id !== activity.ownerId) {
+    setNotice("This browser session is no longer active.", true);
+    return;
+  }
+  const samePackOpen = packScreen && (
+    packChatWorkspaceSnapshot?.workspaceId === owner.id ||
+    packIntakeState?.intakeId === owner.id ||
+    activeSidebarPackKey() === `pack:${owner.id}`
+  );
+  if (!samePackOpen) {
+    if (owner.lifecycle !== "accepted") {
+      const load = owner.id.startsWith("icon-workspace-")
+        ? window.demoCreator.loadPackIconCollection(owner.id)
+        : window.demoCreator.loadPackWorkspace(owner.id);
+      await load.catch(() => null);
+      await refreshLibraryConversationItems();
+    }
+    const rows = sidebarPackRows();
+    const targetRow = owner.lifecycle === "accepted"
+      ? rows.find((item) => item.packId === owner.id)
+      : rows.find((item) => item.drafts.some((draft) =>
+        draft.item.workspaceId === owner.id));
+    if (!targetRow) {
+      setNotice(`Pack ${directorDisplayOwnerLabel(owner)} is not available.`, true);
+      return;
+    }
+    const opened = await openSidebarPack(
+      targetRow,
+      false,
+      owner.lifecycle === "accepted" ? null : owner.id,
+      owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
+      activity.browserId,
+    );
+    if (!opened) return;
+  }
+  if (!m1dBrowserAgentState.sharing ||
+      m1dBrowserAgentState.browserId !== activity.browserId ||
+      !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
+    setNotice("This browser session is no longer active.", true);
+    return;
+  }
+  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+  const selectedTab = m1dBrowserAgentState.tabs.find((tab) => tab.tabId === activity.tabId);
+  if (selectedTab && !selectedTab.active) {
+    try {
+      const next = await window.demoCreator.browserAgent.selectTab(activity.tabId);
+      m1dBrowserAgentState = next;
+    } catch (error) {
+      setNotice(rendererErrorText(error, "This browser tab is no longer active."), true);
+      return;
+    }
+  }
+  suppressCanvasAutoFollow();
+  m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
+  render();
+  requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+}
+
 async function openDirectorWork(row: DirectorWorkRow): Promise<void> {
   const owner = directorOwnerForRow(directorProjection, row);
   if (!owner) return;
+  if (directorRowCanPreserveBrowser(
+    row,
+    owner,
+    m1dBrowserAgentState.sharing,
+    m1dBrowserAgentState.browserId,
+  )) {
+    await openDirectorWorkBrowser(row);
+    return;
+  }
   await openDirectorOwner(owner);
   if (owner.kind === "project" && row.parentLogicalConversationId) {
     const record = conversationRecords.find((item) =>
@@ -2810,6 +2916,7 @@ const copilotUsageRefreshButton = mustGet<HTMLButtonElement>("#copilot-usage-ref
 const copilotUsageCloseButton = mustGet<HTMLButtonElement>("#copilot-usage-close");
 const copilotUsageControlElement = copilotUsageButton.closest<HTMLElement>(".copilot-usage-control");
 const chatComposerToolbar = mustGet<HTMLElement>(".chat-composer-toolbar");
+const chatComposerTrailingControls = mustGet<HTMLElement>(".chat-composer-trailing-controls");
 const chatSendButton = mustGet<HTMLButtonElement>("#chat-send");
 if (!copilotUsageControlElement) throw new Error("The Copilot usage control is missing.");
 const copilotUsageControl = copilotUsageControlElement;
@@ -4275,7 +4382,9 @@ function upgradeStaticControls(container: HTMLElement): void {
       hidden: original.hidden,
       appearance,
       ...(iconById[original.id] ? { size: "small" } : {}),
-      ...(original.id === "chat-send" ? { shape: "circular" } : {}),
+      ...((original.id === "chat-microphone" || original.id === "chat-send")
+        ? { shape: "circular" }
+        : {}),
       ...(className.includes("window-control") || className.includes("settings-close")
         ? { size: "small" }
         : {})
@@ -6752,6 +6861,9 @@ function renderChatPanel(): void {
       : undefined);
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
+  if (!isDirectorChatComposer()) {
+    chatComposerTrailingControls.append(chatMicrophone, chatSendButton);
+  }
   renderPackChatToolStatus();
   chatContextButton.hidden = isPackChat;
   chatMentionTokensContainer.hidden = !isPackChat && chatMentions.length === 0;
@@ -9111,8 +9223,16 @@ function updatePackChatStreamNode(): void {
   followChatBottom(followBottom);
 }
 
+function isScrollHostAtBottom(host: HTMLElement, threshold = 40): boolean {
+  return host.scrollHeight - host.scrollTop <= host.clientHeight + threshold;
+}
+
+function followScrollHostBottom(host: HTMLElement, follow: boolean): void {
+  if (follow) host.scrollTop = host.scrollHeight;
+}
+
 function isChatAtBottom(): boolean {
-  return chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 20;
+  return chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 40;
 }
 
 function followChatBottom(follow: boolean): void {
@@ -10416,7 +10536,20 @@ function renderChatHistory(): void {
     ? activeControl as HTMLElement
     : undefined;
   const previousScrollTop = chatHistory.scrollTop;
-  const scrollToEnd = chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 20;
+  const scrollContext = typeof packScreen !== "undefined" && packScreen
+    ? `pack:${typeof packChatWorkspaceSnapshot !== "undefined"
+        ? packChatWorkspaceSnapshot?.workspaceId ?? "intake"
+        : "workspace"}`
+    : typeof isHomeDestination === "function" && isHomeDestination()
+      ? "home"
+      : `project:${typeof displayedProjectSessionId === "function"
+          ? displayedProjectSessionId() ?? "none"
+          : "none"}:${typeof selectedProjectConversation !== "undefined"
+            ? selectedProjectConversation?.id ?? "parent"
+            : "parent"}`;
+  const openedChat = chatHistory.dataset?.chatScrollContext !== scrollContext;
+  if (chatHistory.dataset) chatHistory.dataset.chatScrollContext = scrollContext;
+  const scrollToEnd = openedChat || isChatAtBottom();
   if (packScreen) {
     renderPackChatHistory(previousScrollTop, scrollToEnd);
     restoreActivityFocus(activityFocus);
@@ -10473,6 +10606,8 @@ function renderChatHistory(): void {
     }
     if (selectedProjectTranscriptLoading) {
       chatHistory.append(fluentChatProgress("Loading task transcript…"));
+      followScrollHostBottom(chatHistory, scrollToEnd);
+      if (!scrollToEnd) chatHistory.scrollTop = previousScrollTop;
       return;
     }
     if (selectedProjectTranscriptError) {
@@ -10483,6 +10618,8 @@ function renderChatHistory(): void {
       );
       error.setAttribute("role", "alert");
       chatHistory.append(error);
+      followScrollHostBottom(chatHistory, scrollToEnd);
+      if (!scrollToEnd) chatHistory.scrollTop = previousScrollTop;
       return;
     }
     if (task) {
@@ -10509,6 +10646,8 @@ function renderChatHistory(): void {
         selectedProjectConversation?.label ?? "Project task",
         "This task has no transcript messages yet.",
       ));
+      followScrollHostBottom(chatHistory, scrollToEnd);
+      if (!scrollToEnd) chatHistory.scrollTop = previousScrollTop;
       return;
     }
     for (const message of messages) {
@@ -10530,7 +10669,8 @@ function renderChatHistory(): void {
       article.append(meta, body);
       chatHistory.append(article);
     }
-    chatHistory.scrollTop = previousScrollTop || chatHistory.scrollHeight;
+    followScrollHostBottom(chatHistory, scrollToEnd);
+    if (!scrollToEnd) chatHistory.scrollTop = previousScrollTop;
   }
   for (const entry of entries) {
     let cached = chatRenderedMessageNodes.get(entry.id);
@@ -16788,6 +16928,9 @@ function renderPackReferencePanel(page: HTMLElement): void {
 }
 
 function renderContent(): void {
+  const previousDirectorThread = content.querySelector<HTMLElement>(".director-thread");
+  const followDirectorThread = !previousDirectorThread ||
+    isScrollHostAtBottom(previousDirectorThread);
   content.classList.remove("browser-focused");
   if (packScreen) {
     if (!packCreatorHost) {
@@ -17011,6 +17154,10 @@ function renderContent(): void {
       return;
     }
     renderHomeInbox(content);
+    const directorThread = content.querySelector<HTMLElement>(".director-thread");
+    if (directorThread) {
+      requestAnimationFrame(() => followScrollHostBottom(directorThread, followDirectorThread));
+    }
     return;
   }
 
@@ -17071,75 +17218,6 @@ function renderContent(): void {
     return section;
   }
 
-  async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
-    const activity = row.browserActivity;
-    if (!activity ||
-        !m1dBrowserAgentState.sharing ||
-        m1dBrowserAgentState.browserId !== activity.browserId ||
-        !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
-      setNotice("This browser session is no longer active.", true);
-      return;
-    }
-    const owner = directorOwnerForRow(directorProjection, row);
-    if (!owner || owner.kind !== "pack" || owner.id !== activity.ownerId) {
-      setNotice("This browser session is no longer active.", true);
-      return;
-    }
-    const samePackOpen = packScreen && (
-      packChatWorkspaceSnapshot?.workspaceId === owner.id ||
-      packIntakeState?.intakeId === owner.id ||
-      activeSidebarPackKey() === `pack:${owner.id}`
-    );
-    if (!samePackOpen) {
-      if (owner.lifecycle !== "accepted") {
-        const load = owner.id.startsWith("icon-workspace-")
-          ? window.demoCreator.loadPackIconCollection(owner.id)
-          : window.demoCreator.loadPackWorkspace(owner.id);
-        await load.catch(() => null);
-        await refreshLibraryConversationItems();
-      }
-      const rows = sidebarPackRows();
-      const targetRow = owner.lifecycle === "accepted"
-        ? rows.find((item) => item.packId === owner.id)
-        : rows.find((item) => item.drafts.some((draft) =>
-          draft.item.workspaceId === owner.id));
-      if (!targetRow) {
-        setNotice(`Pack ${owner.label} is not available.`, true);
-        return;
-      }
-      const opened = await openSidebarPack(
-        targetRow,
-        false,
-        owner.lifecycle === "accepted" ? null : owner.id,
-        owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
-        activity.browserId,
-      );
-      if (!opened) return;
-    }
-    if (!m1dBrowserAgentState.sharing ||
-        m1dBrowserAgentState.browserId !== activity.browserId ||
-        !m1dBrowserAgentState.tabs?.some((tab) => tab.tabId === activity.tabId)) {
-      setNotice("This browser session is no longer active.", true);
-      return;
-    }
-    if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
-    const selectedTab = m1dBrowserAgentState.tabs.find((tab) => tab.tabId === activity.tabId);
-    if (selectedTab && !selectedTab.active) {
-      try {
-        const next = await window.demoCreator.browserAgent.selectTab(activity.tabId);
-        m1dBrowserAgentState = next;
-      } catch (error) {
-        setNotice(rendererErrorText(error, "This browser tab is no longer active."), true);
-        return;
-      }
-    }
-    suppressCanvasAutoFollow();
-    m1dBrowserPaneOpen = true;
-    m1dBrowserTabActive = true;
-    render();
-    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
-  }
-
   async function stopDirectorWorkRow(row: DirectorWorkRow): Promise<void> {
     const activity = row.browserActivity;
     if (activity && m1dBrowserAgentState.sharing &&
@@ -17168,15 +17246,16 @@ function renderContent(): void {
     }
     for (const row of rows) {
       const owner = directorOwnerForRow(directorProjection, row);
+      const ownerLabel = owner ? directorDisplayOwnerLabel(owner) : "Workspace";
       const activity = row.browserActivity;
       if (!activity) {
         const item = button("", () => { void openDirectorWork(row); }, {
           className: "director-work-row",
-          ariaLabel: `${owner?.label ?? "Workspace"}: ${directorStateLabel(row.state)}`,
+          ariaLabel: `${ownerLabel}: ${directorStateLabel(row.state)}`,
         });
         updateFluentButton(item, { children: [
           fluentIconContainerElement(owner?.kind === "pack" ? "folder" : "document", "nav-icon"),
-          fluentTextElement("strong", owner?.label ?? "Workspace", "director-row-owner"),
+          fluentTextElement("strong", ownerLabel, "director-row-owner"),
           fluentTextElement("span", directorStateLabel(row.state), "director-row-status"),
           fluentIconContainerElement("arrow-right", "director-row-icon"),
         ] });
@@ -17190,11 +17269,11 @@ function renderContent(): void {
         : activity.site;
       const openItem = button("", () => { void openDirectorWork(row); }, {
         className: "director-work-row-main",
-        ariaLabel: `${owner?.label ?? "Workspace"}: ${directorStateLabel(row.state)} · ${pageSummary}`,
+        ariaLabel: `${ownerLabel}: ${directorStateLabel(row.state)} · ${pageSummary}`,
       });
       updateFluentButton(openItem, { children: [
         fluentIconContainerElement("folder", "nav-icon"),
-        fluentTextElement("strong", owner?.label ?? "Workspace", "director-row-owner"),
+        fluentTextElement("strong", ownerLabel, "director-row-owner"),
         fluentTextElement("span", `${directorStateLabel(row.state)} · ${pageSummary}`, "director-row-status"),
       ] });
       if (activity.thumbnailDataUrl) {
@@ -17573,6 +17652,7 @@ function renderContent(): void {
       effort: selectedReasoningEffort,
       disabled: directorSendPending || checkingCopilot || !copilotReady ||
         !modelChoices.length || Boolean(localVoiceController?.sendBlocked),
+      busy: directorQuickStartState === "loading",
       onModel: selectComposerModel,
       onEffort: selectComposerEffort,
       packControls: {
@@ -17640,13 +17720,15 @@ function renderContent(): void {
     }
     const directorBusy = directorCreation.pending || directorSendPending;
     controls.classList.toggle("director-composer-busy", directorBusy);
+    const trailingControls = document.createElement("div");
+    trailingControls.className = "chat-composer-trailing-controls";
     if (directorBusy) {
       const progress = fluentChatProgress("Director is working");
       progress.classList.add("director-composer-progress");
       progress.setAttribute("role", "status");
-      controls.append(progress);
+      trailingControls.append(progress);
     }
-    controls.append(chatMicrophone);
+    trailingControls.append(chatMicrophone);
     const send = button("", () => {
       void submitPrepare();
     }, {
@@ -17658,7 +17740,8 @@ function renderContent(): void {
         Boolean(localVoiceController?.sendBlocked),
     });
     send.type = "submit";
-    controls.append(send);
+    trailingControls.append(send);
+    controls.append(trailingControls);
     composerInner.append(textarea, controls);
     renderSlashPicker();
     renderMentionPicker();
@@ -17933,7 +18016,13 @@ function renderContent(): void {
       const updateRow = document.createElement("section");
       updateRow.className = "director-progress-step";
       updateRow.append(
-        textElement("strong", update.statusLabel, "director-progress-label"),
+        textElement(
+          "strong",
+          entry.status === "failed" && update.statusLabel.toLocaleLowerCase() === "completed"
+            ? "Failed"
+            : update.statusLabel,
+          "director-progress-label",
+        ),
         renderChatMarkdown(update.message, (url) =>
           run(() => window.demoCreator.openExternalLink(url))),
       );
@@ -18355,6 +18444,9 @@ function renderContent(): void {
     } else if (state.status === "review" && state.proposal) {
       addText("title", "Confirm the creation", "caption");
       const proposal = state.proposal;
+      if (state.existingPack) {
+        addText("existing-pack", `Use the existing Pack "${state.existingPack.name}".`);
+      }
       if (proposal.kind === "project") {
         addText("proposal-name", `Name: ${proposal.name}`);
         addText("proposal-description", `Description: ${proposal.description}`);
@@ -18554,17 +18646,18 @@ function renderContent(): void {
     }
 
     for (const owner of owners) {
+      const ownerLabel = directorDisplayOwnerLabel(owner);
       const row = button("", () => {
         void openDirectorOwner(owner).then(() => {
           if (!isHomeDestination() || packScreen) return leaveDirectorQuickStartPreview();
         });
       }, {
         className: "director-session-row button-quiet",
-        ariaLabel: `Open ${owner.label}`,
+        ariaLabel: `Open ${ownerLabel}`,
       });
       updateFluentButton(row, { children: [
         fluentIconContainerElement(owner.kind === "pack" ? "folder" : "document", "nav-icon"),
-        fluentTextElement("strong", owner.label, "director-session-name"),
+        fluentTextElement("strong", ownerLabel, "director-session-name"),
         fluentTextElement(
           "span",
           `${owner.kind === "pack" ? "Pack" : "Project"} chat`,
@@ -18821,6 +18914,22 @@ function renderContent(): void {
     if (directorBoardLoading && !directorBoard) {
       return textElement("p", "Loading Task board…", "director-empty");
     }
+    const projectedWork = (directorProjection?.work ?? [])
+      .filter((row) => row.label?.trim())
+      .map((row) => {
+        const owner = directorOwnerForRow(directorProjection, row);
+        return {
+          id: row.id,
+          ownerId: row.ownerId,
+          ownerLabel: owner
+            ? directorDisplayOwnerLabel(owner)
+            : row.source === "packs" ? "Pack" : "Project",
+          title: row.label!,
+          ...(row.description ? { detail: row.description } : {}),
+          state: row.state,
+          open: () => { void openDirectorWork(row); },
+        };
+      });
     return renderDirectorBoardQueue(directorBoard, {
       open: (ticket) => { void openDirectorBoardTicket(ticket); },
       start: (ticket) => {
@@ -18918,7 +19027,10 @@ function renderContent(): void {
         directorBoardActionKey(ticket, "move"));
       },
       retry: () => { void refreshDirectorBoard(true); },
-    }, { pendingActions: directorBoardPendingActions });
+    }, {
+      pendingActions: directorBoardPendingActions,
+      projectedWork,
+    });
   }
 
   function openOwnerWorkspaceFiles(owner: DirectorOwner): void {
@@ -19092,24 +19204,33 @@ function renderContent(): void {
         event.preventDefault();
         open();
       });
-      row.append(marker, link, textElement(
+      const copy = document.createElement("div");
+      copy.className = "session-row-copy";
+      copy.append(link, textElement(
         "span",
         directorStateLabel(state),
         `session-state ${state}`,
       ));
+      row.append(marker, copy);
       return item;
     };
     const rootChildren: HTMLElement[] = [];
     for (const kind of ["project", "pack"] as const) {
       const ownerNodes = (directorProjection?.owners.filter((owner) => owner.kind === kind) ?? [])
         .map((owner) => {
-          const children = (directorProjection?.work.filter((work) => work.ownerId === owner.id) ?? [])
+          const children = (directorProjection?.work.filter((work) =>
+            directorOwnerMatches(owner, { id: work.ownerId, kind: owner.kind })) ?? [])
             .map((work) => node(
               work.label || `${owner.label} request`,
               work.state,
               () => { void openDirectorWork(work); },
             ));
-          return node(`${owner.label} chat`, owner.state, () => { void openDirectorOwner(owner); }, children);
+          return node(
+            `${directorDisplayOwnerLabel(owner)} chat`,
+            owner.state,
+            () => { void openDirectorOwner(owner); },
+            children,
+          );
         });
       if (!ownerNodes.length) {
         ownerNodes.push(textElement("li", kind === "project" ? "No projects yet." : "No Packs yet.", "director-empty"));
@@ -25060,7 +25181,10 @@ window.demoCreator.onDirectorInvalidated(() => {
 window.demoCreator.onDirectorTimelineChanged?.((snapshot) => {
   const terminalChanged = directorTimelineTerminalChanged(directorTimeline, snapshot);
   directorTimeline = snapshot;
-  if (terminalChanged) void refreshCopilotUsage(true);
+  if (terminalChanged) {
+    directorSendPending = false;
+    void refreshCopilotUsage(true);
+  }
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 window.demoCreator.onDirectorWorkersChanged?.((snapshot) => {

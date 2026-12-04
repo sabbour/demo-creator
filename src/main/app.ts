@@ -2281,11 +2281,17 @@ const directorCreation = new DirectorCreationService({
             warnings: [],
             name: item.name,
             references: stored.snapshot.references.map((reference) => reference.url),
+            ...(item.creationTaskUpdatedAt ?? stored.snapshot.creationTask?.updatedAt
+              ? { lastUsedAt: item.creationTaskUpdatedAt ?? stored.snapshot.creationTask!.updatedAt }
+              : {}),
           } : null;
         }));
-      const match = findReusableDirectorPack(
+      const reusableIcons = candidates.filter((
+        item,
+      ): item is NonNullable<(typeof candidates)[number]> => item !== null);
+      const match = findReusableDirectorPack<(typeof reusableIcons)[number]>(
         proposal,
-        candidates.filter((item) => item !== null),
+        reusableIcons,
       );
       if (match) return match;
       const nameExists = [...icons, ...components, ...accepted].some((item) =>
@@ -2313,11 +2319,17 @@ const directorCreation = new DirectorCreationService({
           name: item.name,
           references: (await packStore.listReferences(item.workspaceId))
             .map((reference) => reference.url),
+          ...(stored.snapshot.creationTask?.updatedAt
+            ? { lastUsedAt: stored.snapshot.creationTask.updatedAt }
+            : {}),
         } : null;
       }));
-    const match = findReusableDirectorPack(
+    const reusableComponents = candidates.filter((
+      item,
+    ): item is NonNullable<(typeof candidates)[number]> => item !== null);
+    const match = findReusableDirectorPack<(typeof reusableComponents)[number]>(
       proposal,
-      candidates.filter((item) => item !== null),
+      reusableComponents,
     );
     if (match) return match;
     const nameExists = [...icons, ...components, ...accepted].some((item) =>

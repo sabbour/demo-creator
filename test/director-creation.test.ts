@@ -137,18 +137,25 @@ test("Director routes a committed icon Pack start without sidebar data", async (
   });
 
   test("Director Pack creation reuses an existing matching name and source", async () => {
+    let reusablePackCalls = 0;
     const h = await harness({
       createPack: async () => assert.fail("The duplicate Pack must not be created."),
-      findReusablePack: async () => ({
-        ownerId: "icon-workspace-existing",
-        packId: "product-azure",
-        workspaceId: "icon-workspace-existing",
-        revision: 4,
-        warnings: [],
-      }),
+      findReusablePack: async () => {
+        reusablePackCalls += 1;
+        return {
+          ownerId: "icon-workspace-existing",
+          packId: "product-azure",
+          workspaceId: "icon-workspace-existing",
+          revision: 4,
+          warnings: [],
+          name: "Azure",
+        };
+      },
     });
     try {
       const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
+      assert.equal(sent.message, 'The existing Pack "Azure" will be used.');
+      assert.equal(sent.existingPack?.workspaceId, "icon-workspace-existing");
       const result = await h.service.confirm({} as never, {
         attemptId: sent.attemptId,
         proposalRevision: sent.proposalRevision,
@@ -156,30 +163,73 @@ test("Director routes a committed icon Pack start without sidebar data", async (
       });
       assert.equal(result.result?.ownerId, "icon-workspace-existing");
       assert.equal(h.createPackCalls(), 0);
+      assert.equal(reusablePackCalls, 2);
     } finally {
       await rm(h.directory, { recursive: true, force: true });
     }
   });
 
-  test("Director Pack reuse requires the same normalized name and source", () => {
+  test("Director Pack confirmation rejects a selected Pack removed after review", async () => {
+    let reuseCalls = 0;
+    const h = await harness({
+      createPack: async () => assert.fail("The removed Pack must not be replaced."),
+      findReusablePack: async () => {
+        reuseCalls += 1;
+        if (reuseCalls > 1) return null;
+        return {
+          ownerId: "icon-workspace-existing",
+          packId: "product-azure",
+          workspaceId: "icon-workspace-existing",
+          revision: 4,
+          warnings: [],
+          name: "Azure",
+        };
+      },
+    });
+    try {
+      const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
+      await assert.rejects(
+        h.service.confirm({} as never, {
+          attemptId: sent.attemptId,
+          proposalRevision: sent.proposalRevision,
+          lifetimeId: sent.lifetimeId,
+        }),
+        /Pack "Azure" changed or is no longer available/u,
+      );
+      assert.equal(h.createPackCalls(), 0);
+      const [saved] = await h.service.load();
+      assert.equal(saved?.status, "recovery");
+    } finally {
+      await rm(h.directory, { recursive: true, force: true });
+    }
+  });
+
+  test("Director Pack reuse normalizes vendor prefixes and prefers the most recently used", () => {
     const proposal = {
       kind: "pack" as const,
       packKind: "icons" as const,
-      productName: " Azure ",
+      productName: " Microsoft Azure ",
       surfaces: [],
       references: ["https://iconcloud.design/icons"],
       version: "1.0.0",
       intendedContents: "All icons",
       approvedRequest: "Create Azure",
     };
-    const existing = {
-      id: "existing",
+    const older = {
+      id: "older",
       name: "azure",
       references: ["https://iconcloud.design/"],
+      lastUsedAt: "2026-12-01T12:00:00.000Z",
     };
-    assert.equal(findReusableDirectorPack(proposal, [existing]), existing);
+    const newer = {
+      id: "newer",
+      name: "Azure icons",
+      references: ["https://www.iconcloud.design/icons"],
+      lastUsedAt: "2026-12-03T12:00:00.000Z",
+    };
+    assert.equal(findReusableDirectorPack(proposal, [older, newer]), newer);
     assert.equal(findReusableDirectorPack(proposal, [{
-      ...existing,
+      ...older,
       references: ["https://other.example/icons"],
     }]), undefined);
   });

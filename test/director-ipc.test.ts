@@ -317,9 +317,9 @@ test("Director Pack owner keeps Needs you priority over a running timeline entry
         sourceKind: "browser-approval",
         sourceId: "origin-1",
         owner: {
-          id: "icon-pack",
+          id: "pack:icon-pack",
           kind: "pack",
-          label: "Azure",
+          label: "Pack icon-pack",
           routeKey: "pack:icon-pack",
         },
         question: "Allow access to iconcloud.design?",

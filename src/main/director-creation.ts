@@ -99,6 +99,7 @@ export interface DirectorCreationServiceOptions {
     workspaceId: string;
     revision: number;
     warnings: string[];
+    name?: string;
   } | null>;
   onPackCreated?(state: DirectorCreationState): Promise<void>;
   now?: () => Date;
@@ -231,7 +232,7 @@ export class DirectorCreationService {
       attemptId,
       proposalRevision: state.proposalRevision,
       disclosure: {
-        summary: `Set up a new ${route === "project" ? "Project" : "Pack"}`,
+        summary: route === "project" ? "Set up a new Project" : "Set up a Pack",
         message: request.message,
         currentValues: directorCreationCurrentValues(state.proposal, state.details),
         modelId: request.modelId,
@@ -298,7 +299,7 @@ export class DirectorCreationService {
             result = structuredClone(live);
             return;
           }
-          const next = this.nextState(live, parsed);
+          const next = await this.nextState(live, parsed);
           this.states.set(state.attemptId, { state: next });
           await this.persist(next);
           result = structuredClone(next);
@@ -381,6 +382,20 @@ export class DirectorCreationService {
       stopped: false,
       message: "",
     };
+    delete next.existingPack;
+    if (proposal.kind === "pack") {
+      const reusable = await this.options.findReusablePack?.(proposal);
+      if (reusable) {
+        next.existingPack = {
+          ownerId: reusable.ownerId,
+          packId: reusable.packId,
+          workspaceId: reusable.workspaceId,
+          revision: reusable.revision,
+          name: reusable.name ?? proposal.productName,
+        };
+        next.message = `The existing Pack "${next.existingPack.name}" will be used.`;
+      }
+    }
       this.states.set(state.attemptId, { state: next });
       await this.persist(next);
     });
@@ -562,6 +577,15 @@ export class DirectorCreationService {
         await this.persist(bound);
       });
       const reusable = await this.options.findReusablePack?.(state.proposal);
+      if (state.existingPack && (!reusable ||
+          reusable.ownerId !== state.existingPack.ownerId ||
+          reusable.packId !== state.existingPack.packId ||
+          reusable.workspaceId !== state.existingPack.workspaceId ||
+          reusable.revision !== state.existingPack.revision)) {
+        throw new Error(
+          `The Pack "${state.existingPack.name}" changed or is no longer available. Review the proposal again.`,
+        );
+      }
       const result = reusable ?? await this.options.createPack(state.proposal, {
         attemptId: state.attemptId,
         intakeId,
@@ -576,7 +600,7 @@ export class DirectorCreationService {
         ownerId: result.ownerId,
         packId: result.packId,
         workspaceId: result.workspaceId,
-        warnings: result.warnings,
+        warnings: "warnings" in result ? result.warnings : [],
         nextAction: {
           target: {
             kind: "pack",
@@ -630,10 +654,10 @@ export class DirectorCreationService {
     return structuredClone(next);
   }
 
-  private nextState(
+  private async nextState(
     state: DirectorCreationState,
     parsed: DirectorCreationSetupData,
-  ): DirectorCreationState {
+  ): Promise<DirectorCreationState> {
     if (!parsed.complete) {
       const details = directorCreationNeedsDetailsSchema.parse(parsed.details);
       if (details.kind !== state.kind) throw new Error("Setup returned the wrong workspace type.");
@@ -653,7 +677,7 @@ export class DirectorCreationService {
       proposal = { ...proposal, approvedRequest: state.draft };
     }
     validateDirectorProposal(proposal);
-    return {
+    const next: DirectorCreationState = {
       ...state,
       proposal,
       details: null,
@@ -662,6 +686,21 @@ export class DirectorCreationService {
       status: "review",
       message: "",
     };
+    delete next.existingPack;
+    if (proposal.kind === "pack") {
+      const reusable = await this.options.findReusablePack?.(proposal);
+      if (reusable) {
+        next.existingPack = {
+          ownerId: reusable.ownerId,
+          packId: reusable.packId,
+          workspaceId: reusable.workspaceId,
+          revision: reusable.revision,
+          name: reusable.name ?? proposal.productName,
+        };
+        next.message = `The existing Pack "${next.existingPack.name}" will be used.`;
+      }
+    }
+    return next;
   }
 
   private informationResult(): DirectorCreationRouteResult {

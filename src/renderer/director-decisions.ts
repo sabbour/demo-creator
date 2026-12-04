@@ -5,6 +5,7 @@ import {
   type DirectorDecisionListResult,
   type DirectorDecisionRecord,
 } from "../shared/director-decisions.js";
+import { directorOwnerDisplayLabel } from "./director-shell.js";
 
 export interface DirectorDecisionRendererActions {
   resolve(decision: DirectorDecisionRecord, action: DirectorDecisionAction): void;
@@ -23,16 +24,7 @@ export function directorDecisionOwnerLabel(
   decision: DirectorDecisionRecord,
   displayName?: string,
 ): string {
-  const isRawId = (value: string): boolean =>
-    value === decision.owner.id ||
-    value.includes(decision.owner.id) ||
-    /^(?:Pack\s+)?(?:icon-)?workspace-[0-9a-f-]+$/iu.test(value) ||
-    /^Pack\s+icon-workspace-/iu.test(value);
-  const candidate = displayName?.trim();
-  if (candidate && !isRawId(candidate)) return candidate;
-  const stored = decision.owner.label.trim();
-  if (stored && !isRawId(stored)) return stored;
-  return decision.owner.kind === "pack" ? "Pack" : "Project";
+  return directorOwnerDisplayLabel(decision.owner, displayName);
 }
 
 function sourceLabel(sourceKind: DirectorDecisionRecord["sourceKind"]): string {

@@ -3,6 +3,7 @@ import type {
   DirectorBoardSnapshot,
   DirectorBoardTicket,
 } from "../shared/director-board.js";
+import type { DirectorWorkState } from "../shared/director.js";
 
 export interface DirectorBoardRendererActions {
   open(ticket: DirectorBoardTicket): void;
@@ -18,6 +19,15 @@ export interface DirectorBoardRendererActions {
 
 export interface DirectorBoardRendererOptions {
   pendingActions?: ReadonlySet<string>;
+  projectedWork?: ReadonlyArray<{
+    id: string;
+    ownerId: string;
+    ownerLabel: string;
+    title: string;
+    detail?: string;
+    state: DirectorWorkState;
+    open(): void;
+  }>;
 }
 
 export function requestDirectorBoardStart(
@@ -86,6 +96,7 @@ export function renderDirectorBoardQueue(
       "In progress",
       "Starting, running, and stopping work",
       inProgressTickets(board),
+      inProgressProjectedWork(board, options.projectedWork),
       board,
       actions,
       options,
@@ -94,11 +105,20 @@ export function renderDirectorBoardQueue(
       "Queue",
       "Tasks start in order. Up next starts first.",
       queuedTickets(board),
+      queuedProjectedWork(board, options.projectedWork),
       board,
       actions,
       options,
     ),
-    lane("Done", "Completed work", completedTickets(board), board, actions, options),
+    lane(
+      "Done",
+      "Completed work",
+      completedTickets(board),
+      completedProjectedWork(board, options.projectedWork),
+      board,
+      actions,
+      options,
+    ),
   );
   root.append(lanes);
   return root;
@@ -108,6 +128,7 @@ function lane(
   title: string,
   subtitle: string,
   laneTickets: DirectorBoardTicket[],
+  projectedWork: NonNullable<DirectorBoardRendererOptions["projectedWork"]>,
   board: DirectorBoardSnapshot | null,
   actions: DirectorBoardRendererActions,
   options: DirectorBoardRendererOptions,
@@ -115,11 +136,46 @@ function lane(
   const section = document.createElement("section");
   section.className = "lane";
   section.append(text("h2", title), text("p", subtitle));
-  if (!laneTickets.length) section.append(text("p", "No work in this lane.", "director-plain-empty"));
+  if (!laneTickets.length && !projectedWork.length) {
+    section.append(text("p", "No work in this lane.", "director-plain-empty"));
+  }
   for (const item of laneTickets) {
     section.append(ticket(item, board?.runs ?? [], actions, options));
   }
+  for (const item of projectedWork) section.append(projectedTicket(item));
   return section;
+}
+
+function projectedTicket(
+  item: NonNullable<DirectorBoardRendererOptions["projectedWork"]>[number],
+): HTMLElement {
+  const article = document.createElement("article");
+  article.className = "ticket director-board-work-item";
+  article.dataset.workId = item.id;
+  const top = document.createElement("div");
+  top.className = "ticket-top";
+  top.append(badge(projectedStateLabel(item.state)));
+  const title = document.createElement("h3");
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "director-ticket-title";
+  open.textContent = item.title;
+  open.setAttribute("aria-label", `Open ${item.title} in ${item.ownerLabel}`);
+  open.addEventListener("click", item.open);
+  title.append(open);
+  article.append(
+    top,
+    title,
+    text("p", item.detail || "Active workspace task"),
+    text("small", item.ownerLabel),
+  );
+  const foot = document.createElement("div");
+  foot.className = "ticket-foot";
+  foot.append(actionButton("Open task →", item.open, {
+    className: "director-ticket-open",
+  }));
+  article.append(foot);
+  return article;
 }
 
 function ticket(
@@ -252,6 +308,49 @@ function completedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTic
   return (board?.tickets ?? [])
     .filter((ticket) => ticket.runState === "completed")
     .sort(sortTickets);
+}
+
+function projectedWorkNotOnBoard(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  const boardTitles = new Set((board?.tickets ?? []).map((ticket) =>
+    `${ticket.owner.id}\0${ticket.title.trim().toLocaleLowerCase()}`));
+  return (items ?? []).filter((item) =>
+    item.state !== "idle" &&
+    item.state !== "offline" &&
+    item.state !== "unknown" &&
+    !boardTitles.has(`${item.ownerId}\0${item.title.trim().toLocaleLowerCase()}`));
+}
+
+function inProgressProjectedWork(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  return projectedWorkNotOnBoard(board, items).filter((item) => item.state === "running");
+}
+
+function queuedProjectedWork(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  return projectedWorkNotOnBoard(board, items).filter((item) =>
+    item.state !== "running" && item.state !== "completed");
+}
+
+function completedProjectedWork(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  return projectedWorkNotOnBoard(board, items).filter((item) => item.state === "completed");
+}
+
+function projectedStateLabel(state: DirectorWorkState): string {
+  if (state === "needs-you") return "Needs you";
+  if (state === "running") return "Running";
+  if (state === "completed") return "Done";
+  if (state === "interrupted") return "Interrupted";
+  return "Queued";
 }
 
 function sortTickets(left: DirectorBoardTicket, right: DirectorBoardTicket): number {

@@ -144,6 +144,13 @@ export interface DirectorCreationState {
   proposal: DirectorCreationProposal | null;
   details: DirectorCreationNeedsDetails | null;
   message: string;
+  existingPack?: {
+    ownerId: string;
+    packId: string;
+    workspaceId: string;
+    revision: number;
+    name: string;
+  };
   status: "review" | "needs-details" | "setup-running" | "creating" | "stopped" | "created" | "recovery";
   stopped: boolean;
   intakeId?: string;
@@ -249,6 +256,13 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
     proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]).nullable(),
     details: directorCreationNeedsDetailsSchema.nullable(),
     message: z.string().max(16_384),
+    existingPack: z.strictObject({
+      ownerId: z.string().min(1).max(255),
+      packId: z.string().min(1).max(255),
+      workspaceId: z.string().min(1).max(255),
+      revision: z.number().int().nonnegative(),
+      name: z.string().min(1).max(120),
+    }).optional(),
     status: z.enum(["review", "needs-details", "setup-running", "creating", "stopped", "created", "recovery"]),
     stopped: z.boolean(),
     intakeId: z.string().min(1).max(255).optional(),

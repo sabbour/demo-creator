@@ -35,6 +35,7 @@ function deferred<T>() {
 }
 
 function makePage(initialUrl = "https://example.test/") {
+  const emitter = new EventEmitter();
   let address = initialUrl;
   let closed = false;
   let clicks = 0;
@@ -50,7 +51,7 @@ function makePage(initialUrl = "https://example.test/") {
   let autocomplete: string | null = null;
   let inputValue = "";
   let box = { x: 100, y: 80, width: 40, height: 20 };
-  const page = {
+  const page = Object.assign(emitter, {
     url: () => address,
     isClosed: () => closed,
     close: () => { closed = true; },
@@ -76,11 +77,15 @@ function makePage(initialUrl = "https://example.test/") {
     setViewportSize: async (value: { width: number; height: number }) => {
       viewport = value;
     },
-  } as unknown as Page;
+  }) as unknown as Page;
   return {
     page,
     get address() { return address; },
     set address(value: string) { address = value; },
+    emitNavigation(value: string) {
+      address = value;
+      emitter.emit("framenavigated", {});
+    },
     setField(type: string | null, autocompleteValue: string | null = null) {
       inputType = type;
       autocomplete = autocompleteValue;
@@ -6376,6 +6381,37 @@ test("Pack browser_open_tab sets backgroundEligible without requiresVisibleBrows
   assert.ok(activityChanges >= 1);
 
   await control.stop();
+  assert.equal(control.currentLiveActivity(), null);
+});
+
+test("Pack live activity tracks allowed same-site navigation and clears on a disallowed origin", async () => {
+  const fixture = makePage("https://portal.contoso.com/");
+  const { browser } = makeBrowser([fixture.page]);
+  const owner = { kind: "pack" as const, id: "ws-navigation-activity", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId: "b-navigation", port: 43210 }),
+    getOwnerToken: () => owner,
+    isSessionBackgroundEligible: () => true,
+    onStateChanged: () => {},
+    connect: async () => browser,
+    openTarget: async () => ({ browserId: "b-navigation", port: 43210 }),
+    requestOriginApproval: async () => true,
+    encodeViewportImage: () => new Uint8Array(Buffer.from("thumb")),
+  });
+  await control.approvePackOrigin("https://portal.contoso.com");
+  await control.share("b-navigation", true);
+  await getPackTool(control, "browser_snapshot")({});
+  assert.ok(control.currentLiveActivity());
+
+  fixture.emitNavigation("https://ms.portal.contoso.com/icons");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const sameSiteActivity = control.currentLiveActivity();
+  assert.ok(sameSiteActivity);
+  assert.equal(sameSiteActivity.site, "ms.portal.contoso.com");
+  assert.ok(sameSiteActivity.thumbnailDataUrl);
+
+  fixture.emitNavigation("https://unapproved.test/private");
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(control.currentLiveActivity(), null);
 });
 

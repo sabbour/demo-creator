@@ -6449,10 +6449,8 @@ export class BrowserAgentControl {
         const tabId = this.tabIds.get(page) ?? this.tabId(page);
         const logical = this.logicalTabs.get(tabId);
         if (logical) logical.address = nextUrl;
-        if (this.liveActivity && this.liveActivity.tabId === tabId &&
-            this.liveActivity.address !== nextUrl) {
-          this.clearLiveActivity();
-        }
+        void this.updateLiveActivity(page, owner, { captureThumbnail: true })
+          .catch(() => this.clearLiveActivity());
         this.options.onPackTabNavigated?.(owner.id, tabId, nextUrl);
       }
     });

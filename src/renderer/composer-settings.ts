@@ -1,6 +1,7 @@
 import React, { type ReactElement } from "react";
 import {
   Button, Input, Menu, MenuTrigger, MenuPopover, MenuList, MenuItem,
+  Spinner,
   MenuItemRadio, MenuGroup, MenuGroupHeader, MenuDivider
 } from "@fluentui/react-components";
 import type { ModelChoice } from "../shared/ipc.js";
@@ -24,6 +25,7 @@ export interface ComposerSettingsState {
   modelId: string;
   effort: string;
   disabled: boolean;
+  busy?: boolean;
   onModel(value: string): void;
   onEffort(value: string): void;
   packControls?: ComposerPackControlsState;
@@ -177,7 +179,11 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
   const trigger = (id: string, label: string) => h(MenuTrigger, { disableButtonEnhancement: true },
     h(Button, { id, appearance: "transparent", size: "small", className: "composer-text-trigger",
       disabled: state.disabled, title: id === "chat-model-trigger" ? label : undefined,
-      "aria-label": id === "chat-mode-trigger" ? "Choose mode" : "Model settings" },
+      "aria-label": id === "chat-mode-trigger" ? "Choose mode" : "Model settings",
+      "aria-busy": id === "chat-model-trigger" && state.busy ? "true" : undefined },
+      id === "chat-model-trigger" && state.busy
+        ? h(Spinner, { size: "extra-tiny", "aria-hidden": true })
+        : null,
       h("span", { className: "composer-trigger-label" }, label)));
   const packControls = state.packControls;
   const toolPermissions = state.toolPermissions;

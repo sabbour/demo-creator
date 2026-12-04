@@ -36,6 +36,35 @@ export function directorStateLabel(state: DirectorWorkState): string {
   }
 }
 
+export function directorOwnerId(ownerId: string): string {
+  return ownerId.replace(/^(?:pack|intake):/iu, "");
+}
+
+export function directorOwnerDisplayLabel(
+  owner: Pick<DirectorOwner, "id" | "kind" | "label">,
+  knownPackName?: string,
+): string {
+  const ownerId = directorOwnerId(owner.id);
+  const rawLabel = (value: string): boolean => {
+    const normalized = directorOwnerId(value).replace(/^Pack\s+/iu, "");
+    return normalized === ownerId ||
+      normalized.endsWith(ownerId) ||
+      /^(?:icon-)?workspace-[0-9a-z-]+$/iu.test(normalized);
+  };
+  for (const candidate of [knownPackName?.trim(), owner.label.trim()]) {
+    if (candidate && !rawLabel(candidate)) return candidate;
+  }
+  return owner.kind === "pack" ? "Pack" : "Project";
+}
+
+export function directorOwnerMatches(
+  owner: Pick<DirectorOwner, "id" | "kind">,
+  reference: Pick<DirectorOwner, "id" | "kind">,
+): boolean {
+  return owner.kind === reference.kind &&
+    directorOwnerId(owner.id) === directorOwnerId(reference.id);
+}
+
 export function directorActiveWork(
   projection: DirectorProjection | null,
 ): Array<{
@@ -54,4 +83,19 @@ export function directorOwnerForRow(
   row: DirectorWorkRow,
 ): DirectorOwner | undefined {
   return projection?.owners.find((owner) => owner.id === row.ownerId);
+}
+
+export function directorRowCanPreserveBrowser(
+  row: DirectorWorkRow,
+  owner: DirectorOwner | undefined,
+  sharing: boolean,
+  browserId: string | null | undefined,
+): boolean {
+  return Boolean(
+    sharing &&
+    owner?.kind === "pack" &&
+    row.browserActivity &&
+    row.browserActivity.ownerId === owner.id &&
+    row.browserActivity.browserId === browserId,
+  );
 }

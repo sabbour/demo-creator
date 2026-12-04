@@ -119,6 +119,7 @@ export function validateDirectorProposal(proposal: DirectorCreationProposal): vo
 export interface DirectorPackReuseCandidate {
   name: string;
   references: readonly string[];
+  lastUsedAt?: string | undefined;
 }
 
 export function findReusableDirectorPack<T extends DirectorPackReuseCandidate>(
@@ -127,9 +128,11 @@ export function findReusableDirectorPack<T extends DirectorPackReuseCandidate>(
 ): T | undefined {
   const name = normalizePackName(proposal.productName);
   const sources = new Set(proposal.references.map(normalizePackSource));
-  return candidates.find((candidate) =>
-    normalizePackName(candidate.name) === name &&
-    candidate.references.some((reference) => sources.has(normalizePackSource(reference))));
+  return candidates
+    .filter((candidate) =>
+      normalizePackName(candidate.name) === name &&
+      candidate.references.some((reference) => sources.has(normalizePackSource(reference))))
+    .sort((left, right) => reuseRecency(right) - reuseRecency(left))[0];
 }
 
 export function directorPackNamesMatch(left: string, right: string): boolean {
@@ -216,14 +219,30 @@ function missingPackData(
 }
 
 function normalizePackName(value: string): string {
-  return value.normalize("NFKC").trim().toLocaleLowerCase("en-US");
+  return value
+    .normalize("NFKC")
+    .trim()
+    .toLocaleLowerCase("en-US")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/^microsoft\s+/u, "")
+    .replace(/\s+(?:icons?|icon collection|pack)$/u, "")
+    .trim();
 }
 
 function normalizePackSource(value: string): string {
   try {
     const url = new URL(value);
-    return `${url.protocol.toLowerCase()}//${url.hostname.toLowerCase()}${url.port ? `:${url.port}` : ""}`;
+    return `${url.hostname.toLowerCase().replace(/^www\./u, "")}${url.port ? `:${url.port}` : ""}`;
   } catch {
-    return value.trim().toLocaleLowerCase("en-US").replace(/\/+$/u, "");
+    return value.trim().toLocaleLowerCase("en-US")
+      .replace(/^https?:\/\/(?:www\.)?/u, "")
+      .replace(/[/?#].*$/u, "")
+      .replace(/\/+$/u, "");
   }
+}
+
+function reuseRecency(candidate: DirectorPackReuseCandidate): number {
+  if (!candidate.lastUsedAt) return 0;
+  const timestamp = Date.parse(candidate.lastUsedAt);
+  return Number.isFinite(timestamp) ? timestamp : 0;
 }

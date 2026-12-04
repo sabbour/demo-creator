@@ -9,6 +9,9 @@ import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
 import {
   directorActiveWork,
   directorNavigation,
+  directorOwnerDisplayLabel,
+  directorOwnerMatches,
+  directorRowCanPreserveBrowser,
   directorStateLabel,
 } from "../src/renderer/director-shell.js";
 import {
@@ -51,6 +54,48 @@ test("Director navigation keeps the agreed order and has no Home destination", (
     ["Chief Director", "Decision inbox", "Task board", "Active work", "Hierarchy"],
   );
   assert.equal(directorNavigation.some((item) => (item.label as string) === "Home"), false);
+});
+
+test("Director owner labels replace Pack scope keys and raw workspace IDs", () => {
+  const owner = {
+    id: "pack:icon-workspace-b6e85741-bd31-4e19-bce4-7723907bda30",
+    kind: "pack" as const,
+    label: "Pack icon-workspace-b6e85741-bd31-4e19-bce4-7723907bda30",
+  };
+  assert.equal(directorOwnerDisplayLabel(owner, "Microsoft Azure"), "Microsoft Azure");
+  assert.equal(directorOwnerDisplayLabel(owner), "Pack");
+  assert.equal(directorOwnerDisplayLabel({ ...owner, label: "Microsoft Azure" }), "Microsoft Azure");
+  assert.equal(directorOwnerMatches(owner, {
+    id: "icon-workspace-b6e85741-bd31-4e19-bce4-7723907bda30",
+    kind: "pack",
+  }), true);
+});
+
+test("Director Pack work preserves only its active shared browser", () => {
+  const owner = {
+    id: "icon-workspace-azure",
+    kind: "pack",
+  } as const;
+  const row = {
+    id: "work-1",
+    ownerId: owner.id,
+    browserActivity: {
+      browserId: "browser-azure",
+      tabId: "tab-1",
+      site: "iconcloud.design",
+      ownerId: owner.id,
+      ownerGeneration: 1,
+    },
+  } as never;
+  assert.equal(directorRowCanPreserveBrowser(row, owner as never, true, "browser-azure"), true);
+  assert.equal(directorRowCanPreserveBrowser(row, owner as never, false, "browser-azure"), false);
+  assert.equal(directorRowCanPreserveBrowser(row, owner as never, true, "browser-other"), false);
+  assert.equal(directorRowCanPreserveBrowser(
+    row,
+    { ...owner, id: "icon-workspace-other" } as never,
+    true,
+    "browser-azure",
+  ), false);
 });
 
 test("Director creation hides the matching persisted echo from its timeline", () => {
@@ -1085,12 +1130,12 @@ test("Director A2UI actions render once and use safe Markdown text", () => {
     assert.match(source, /classList\.toggle\("a2ui-button-busy", busy\)/);
 });
 
-test("Director composer keeps its progress control beside the action buttons", () => {
+test("Director composer groups progress and action buttons at the right edge", () => {
     const source = readFileSync("src/renderer/index.ts", "utf8");
     const css = readFileSync("src/renderer/styles.css", "utf8");
-    assert.match(source, /classList\.add\("director-composer-progress"\)[\s\S]*controls\.append\(progress\)[\s\S]*controls\.append\(chatMicrophone\)/);
-    assert.match(css, /\.director-composer-progress \{[^}]*margin-left: auto;/);
-    assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: 0;/);
+    assert.match(source, /classList\.add\("director-composer-progress"\)[\s\S]*trailingControls\.append\(progress\)[\s\S]*trailingControls\.append\(chatMicrophone\)[\s\S]*trailingControls\.append\(send\)[\s\S]*controls\.append\(trailingControls\)/);
+    assert.match(css, /\.chat-composer-trailing-controls \{[^}]*margin-left: auto;/s);
+    assert.match(css, /\.chat-composer-trailing-controls \{[^}]*gap: var\(--size40\);/s);
 });
 
 test("Director creation clears accepted text and restores failed sends", () => {
@@ -1106,9 +1151,11 @@ test("Director creation details and hierarchy use the prototype layouts", () => 
     const css = readFileSync("src/renderer/styles.css", "utf8");
     assert.match(source, /director-creation-more/);
     assert.match(source, /className = "wide session-hierarchy"/);
-    assert.match(source, /directorProjection\?\.work\.filter\(\(work\) => work\.ownerId === owner\.id\)/);
+    assert.match(source, /directorOwnerMatches\(owner, \{ id: work\.ownerId, kind: owner\.kind \}\)/);
     assert.match(source, /No projects yet\./);
     assert.match(css, /\.session-tree,/);
+    assert.match(css, /\.session-row-copy \{[^}]*gap: var\(--size80\);/s);
+    assert.match(css, /\.session-disclosure\.fui-Button svg \{[^}]*width: var\(--size120\);/s);
     assert.match(css, /\.session-branches > li::before/);
 });
 
@@ -1123,7 +1170,7 @@ test("Director creation terminology no longer uses Welcome in the renderer UI", 
 test("Director exposes confirmed hierarchy, delete, and creation-screen actions", () => {
     const source = readFileSync("src/renderer/index.ts", "utf8");
     const pack = readFileSync("src/renderer/pack-creator.ts", "utf8");
-    assert.match(source, /directorProjection\?\.work\.filter\(\(work\) => work\.ownerId === owner\.id\)/);
+    assert.match(source, /directorOwnerMatches\(owner, \{ id: work\.ownerId, kind: owner\.kind \}\)/);
     assert.match(source, /label: "Delete Project"/);
     assert.match(source, /id="delete-project-action"/);
     assert.match(source, /disposePackCreator\?\.requestDelete/);
@@ -1196,7 +1243,7 @@ test("Director preparation voice assertions", () => {
   assert.match(source, /onDirectorInvalidated\(\(\) => \{\s*void refreshDirectorProjection\(\);\s*void refreshLibraryConversationItems\(\)/);
   const settingsIndex = source.indexOf("controls.append(composerSettings.host, copilotUsageControl)");
   const attachmentsIndex = source.indexOf("controls.append(attachmentMenu)", settingsIndex);
-  const usageIndex = source.indexOf("controls.append(chatMicrophone)", attachmentsIndex);
+  const usageIndex = source.indexOf("trailingControls.append(chatMicrophone)", attachmentsIndex);
   assert.ok(settingsIndex >= 0 && attachmentsIndex > settingsIndex && usageIndex > attachmentsIndex);
   assert.match(readFileSync("src/renderer/composer-settings.ts", "utf8"), /icon: h\(ProviderIcon, \{ modelId: item\.id \}\)/);
 });
@@ -1294,6 +1341,16 @@ test("Director presents stream activity with the Pack Chat treatment", () => {
     ],
   });
   assert.equal(failed?.status, "error");
+  const failedEntry = directorTimelineActivityView({
+    ...entry,
+    status: "failed",
+    assistantUpdates: [
+      ...entry.assistantUpdates,
+      { id: "report-failed", revision: 8, statusLabel: "completed",
+        message: "The operation completed with an error.", createdAt: "" },
+    ],
+  });
+  assert.equal(failedEntry?.status, "error");
   assert.deepEqual(
     directorTimelineMessageUpdates(entry).map((update) => update.statusLabel),
     ["Reply", "Completed"],
@@ -1302,6 +1359,24 @@ test("Director presents stream activity with the Pack Chat treatment", () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   assert.match(source, /const activity = directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activity\)/);
   assert.match(source, /for \(const update of directorTimelineMessageUpdates\(entry\)\)/);
+});
+
+test("Director composer spinner follows quick-start terminal states", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const settings = readFileSync("src/renderer/composer-settings.ts", "utf8");
+  assert.match(source, /busy: directorQuickStartState === "loading"/);
+  assert.match(source, /directorQuickStartState = "ready"/);
+  assert.match(source, /directorQuickStartState = "error"/);
+  assert.match(source, /directorQuickStartState = "cancelled"/);
+  assert.match(settings, /state\.busy\s+\?\s+h\(Spinner/);
+  assert.match(settings, /aria-busy.*state\.busy/);
+  assert.match(source, /if \(terminalChanged\) \{\s+directorSendPending = false;/);
+});
+
+test("Director running rows use explicit Fluent spacing", () => {
+  const css = readFileSync("src/renderer/styles.css", "utf8");
+  assert.match(css, /\.director-work-row-main \{[^}]*display: flex;[^}]*gap: var\(--size80\);/s);
+  assert.match(css, /\.director-work-row-main \.director-row-status \{[^}]*margin-left: var\(--size40\);/s);
 });
 
 test("Director presents lowercase running reports and next steps as Pack Chat activity", () => {
@@ -1559,7 +1634,7 @@ test("Chief Director shell follows the mock thread and glance layout", () => {
   assert.ok(source.includes('fluentIcon("director", "director-title-icon")'));
   assert.ok(source.includes('className = "director-composer-controls chat-composer-toolbar"'));
   assert.match(css, /\.director-composer-controls \.director-send \{[^}]*position: static;[^}]*margin: 0;/s);
-   assert.match(css, /\.director-composer-controls > #chat-microphone \{[^}]*margin-left: 0;/s);
+  assert.match(css, /\.director-composer-controls > \.chat-composer-trailing-controls \{[^}]*margin-left: auto;/s);
   assert.match(css, /\.director-welcome \{[^}]*grid-template-columns: minmax\(0, 1fr\) min\(48%, clamp\(315px, 35vw, 420px\)\)/);
   assert.match(css, /\.sidebar \.sidebar-director-link\.active \{[^}]*var\(--colorBrandBackground2\)/);
 });
@@ -1576,4 +1651,32 @@ test("Task board keeps the approved lane and ticket scale", () => {
   assert.match(css, /\.director-board-queue \.director-ticket-title \{[^}]*font: 600 16px\/1\.375/);
   assert.match(css, /\.director-board-queue \.director-ticket-select select \{[^}]*font-size: 12px;/);
   assert.match(css, /\.director-board-queue \.ticket-foot button \{[^}]*font-size: 12px;/);
+});
+
+test("Director decision cards use compact answered spacing", () => {
+  const css = readFileSync("src/renderer/styles.css", "utf8");
+  assert.match(css, /\.director-decisions-inbox \{[^}]*gap: var\(--size80\);/s);
+  assert.match(css, /\.decision-body \{[^}]*padding: var\(--size80\) var\(--size100\);/s);
+  assert.match(css, /\.decision:not\(\[data-decision-state="pending"\]\) \.decision-head/);
+  assert.match(css, /\.decision-foot \.button/);
+});
+
+test("Project, Pack, and Director composer controls share aligned hit areas", () => {
+  const css = readFileSync("src/renderer/styles.css", "utf8");
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(css, /\.chat-composer-toolbar \{[^}]*flex-wrap: nowrap;/s);
+  assert.match(css, /#chat-microphone,[\s\S]*width: var\(--size320\);[\s\S]*flex: 0 0 var\(--size320\);/);
+  assert.match(css, /\.chat-composer-toolbar #chat-send \{[^}]*width: var\(--size320\);[\s\S]*height: var\(--size320\);/s);
+  assert.match(css, /\.director-composer-controls \{[^}]*flex-wrap: nowrap;/s);
+  assert.match(css, /\.director-composer-controls \.director-send \{[^}]*width: var\(--size320\);[\s\S]*height: var\(--size320\);/s);
+  assert.match(source, /id="chat-microphone"/);
+  assert.match(source, /id="chat-send"/);
+  assert.match(source, /<div class="chat-composer-trailing-controls">[\s\S]*id="chat-microphone"[\s\S]*id="chat-send"/);
+  assert.match(source, /trailingControls\.append\(chatMicrophone\)[\s\S]*trailingControls\.append\(send\)/);
+  assert.match(css, /#chat-microphone\[data-voice-action\] \{[^}]*border-radius: var\(--borderRadiusCircular\)/s);
+  assert.match(source, /chatComposerTrailingControls\.append\(chatMicrophone, chatSendButton\)/);
+  assert.match(css, /\.chat-composer-trailing-controls > \.fluent-react-root > \.fui-FluentProvider,[\s\S]*width: var\(--size320\);[\s\S]*height: var\(--size320\);/);
+  assert.match(source, /const followDirectorThread = !previousDirectorThread \|\|\s*isScrollHostAtBottom\(previousDirectorThread\)/);
+  assert.match(source, /requestAnimationFrame\(\(\) => followScrollHostBottom\(directorThread, followDirectorThread\)\)/);
+  assert.match(source, /className: "button button-primary icon-button director-send"/);
 });

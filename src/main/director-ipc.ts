@@ -110,7 +110,10 @@ function addPendingDecisions(
     decision.state === "pending" && decision.actionable && decision.actions.length > 0);
   const allOwners = [...projects.owners, ...packs.owners];
   for (const decision of pending) {
-    let owner = allOwners.find((item) => item.id === decision.owner.id);
+    const normalizedOwnerId = decision.owner.id.replace(/^(?:pack|intake):/iu, "");
+    let owner = allOwners.find((item) =>
+      item.id === decision.owner.id ||
+      item.id.replace(/^(?:pack|intake):/iu, "") === normalizedOwnerId);
     if (!owner) {
       owner = {
         id: decision.owner.id,
@@ -133,7 +136,7 @@ function addPendingDecisions(
     }
     const row: DirectorWorkRow = {
       id: `decision:${decision.id}`,
-      ownerId: decision.owner.id,
+      ownerId: owner.id,
       source: decision.owner.kind === "pack" ? "packs" : "projects",
       taskId: decision.owner.taskId ?? null,
       parentLogicalConversationId: `${decision.owner.kind}:${decision.owner.id}`,
@@ -263,6 +266,12 @@ async function loadPacks(
           state: "idle",
           updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
         });
+      } else {
+        const item = inventory.get(owner.packId)!;
+        if (!directorPackLabelUsable(item.label, owner.packId) &&
+            directorPackLabelUsable(owner.packLabel, owner.packId)) {
+          item.label = owner.packLabel;
+        }
       }
     }
   } catch (error) {
@@ -467,6 +476,15 @@ function aggregateProjectState(
 function latestTimestamp(records: readonly ConversationRecord[], fallback = "1970-01-01T00:00:00.000Z"): string {
   return records.reduce((latest, record) =>
     record.updatedAt > latest ? record.updatedAt : latest, fallback);
+}
+
+function directorPackLabelUsable(label: string, ownerId: string): boolean {
+  const normalized = label.trim();
+  const normalizedId = ownerId.replace(/^(?:pack|intake):/iu, "");
+  return Boolean(normalized) &&
+    normalized !== normalizedId &&
+    normalized.replace(/^Pack\s+/iu, "") !== normalizedId &&
+    !/^(?:Pack\s+)?(?:icon-)?workspace-[0-9a-z-]+$/iu.test(normalized);
 }
 
 function latestDirectorTimestamp(

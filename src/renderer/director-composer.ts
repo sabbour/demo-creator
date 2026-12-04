@@ -648,10 +648,11 @@ export function directorTimelineActivityView(
       update.statusLabel === "completed" &&
       /\b(failed|blocked|could not|couldn[’']t|wasn[’']t|not built|stopped before)\b/iu.test(update.message));
   const status: PackChatActivityViewState["status"] =
-    terminalFailure ? "error"
+    entry.status === "failed" ? "error"
+      : entry.status === "interrupted" ? "stopped"
+        : terminalFailure ? "error"
       : reportedStatus ?? (running ? "running"
       : entry.status === "completed" ? "complete"
-        : entry.status === "failed" ? "error"
           : "stopped");
   const terminalToolStatus: PackChatActivityToolItem["status"] =
     status === "complete" ? "unknown"
