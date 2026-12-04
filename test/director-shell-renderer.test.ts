@@ -445,6 +445,119 @@ test("Opening Welcome setup cancels quick-start generation", () => {
   assert.match(source, /async function openWelcomeSetup[\s\S]*?await leaveDirectorQuickStartPreview\(\)/);
 });
 
+test("Director prompt animation is bounded and stops while the window is inactive", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "stopDirectorQuickStartTimer",
+    "scheduleDirectorQuickStartStep",
+    "resumeDirectorQuickStartAnimation",
+  ]);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && names.has(statement.name?.text ?? ""));
+  assert.equal(declarations.length, names.size);
+  const code = ts.transpileModule(
+    declarations.map((item) => item.getText()).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const timers: Array<{ callback: () => void; delay: number }> = [];
+  const label = { textContent: "" };
+  const preview = {
+    setAttribute: () => {},
+  };
+  const button = {
+    setAttribute: () => {},
+    closest: (selector: string) => selector === ".director-prompt-preview" ? preview : null,
+    querySelectorAll: () => [label],
+  };
+  const visual = {
+    isConnected: true,
+    textContent: "",
+    closest: () => button,
+  };
+  const examples = [
+    { label: "Icon Pack", prompt: "A" },
+    { label: "Website Pack", prompt: "B" },
+    { label: "Project", prompt: "C" },
+  ];
+  let hidden = false;
+  let focused = true;
+  let reducedMotion = false;
+  const context = {
+    directorQuickStartTimer: null as unknown,
+    directorQuickStartLifecycle: 1,
+    directorQuickStartState: "ready",
+    directorQuickStartAnimationComplete: false,
+    directorQuickStartAnimatedExamples: new Set<number>(),
+    directorQuickStartPaused: false,
+    directorQuickStartHovered: false,
+    directorQuickStartFocused: false,
+    directorQuickStartIndex: 0,
+    directorQuickStartCharacterCount: 0,
+    directorQuickStarts: examples,
+    isHomeDestination: () => true,
+    welcomeSetupOpen: false,
+    directorDestination: "chief-director",
+    document: {
+      get hidden() { return hidden; },
+      hasFocus: () => focused,
+      querySelector: () => visual,
+    },
+    window: {
+      matchMedia: () => ({ matches: reducedMotion }),
+    },
+    setTimeout: (callback: () => void, delay: number) => {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+    clearTimeout: (id: unknown) => {
+      if (typeof id === "number") timers[id - 1] = { callback: () => {}, delay: 0 };
+    },
+    directorNextQuickStartIndex,
+  };
+  const api = runInNewContext(
+    `${code}\n({ schedule: scheduleDirectorQuickStartStep, resume: resumeDirectorQuickStartAnimation })`,
+    context,
+  ) as {
+    schedule(visual: unknown, status: unknown, delay: number): void;
+    resume(): void;
+  };
+  const status = {};
+
+  hidden = true;
+  api.schedule(visual, status, 120);
+  assert.equal(timers.length, 0);
+  hidden = false;
+  focused = false;
+  api.schedule(visual, status, 120);
+  assert.equal(timers.length, 0);
+  focused = true;
+  context.directorQuickStartState = "error";
+  api.schedule(visual, status, 120);
+  assert.equal(timers.length, 0);
+  context.directorQuickStartState = "ready";
+  reducedMotion = true;
+  api.schedule(visual, status, 120);
+  assert.equal(timers.length, 0);
+
+  reducedMotion = false;
+  api.resume();
+  let ticks = 0;
+  while (timers.length && ticks++ < 1000) {
+    const timer = timers.shift()!;
+    timer.callback();
+  }
+  assert.ok(ticks < 1000);
+  assert.equal(context.directorQuickStartAnimationComplete, true);
+  assert.equal(context.directorQuickStartAnimatedExamples.size, examples.length);
+  assert.equal(context.directorQuickStartIndex, examples.length - 1);
+  assert.equal(visual.textContent, "C");
+  assert.equal(timers.length, 0);
+  assert.match(source, /visibilitychange", resumeDirectorQuickStartAnimation/);
+  assert.match(source, /\"blur\", stopDirectorQuickStartTimer/);
+  assert.match(source, /\"focus\", resumeDirectorQuickStartAnimation/);
+});
+
 test("Director active work keeps Needs you separate from idle work", () => {
   const projection = {
     revision: 1,
@@ -516,6 +629,7 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
         loadPackIconCollection: async (workspaceId: string) => ({ workspaceId }),
       },
     },
+    bindPackConversationWorkspace: () => {},
     updatePackWorkspace: async () => {},
     updateIconPackChat: async () => {},
     render: () => {},

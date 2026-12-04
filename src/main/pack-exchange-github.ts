@@ -37,8 +37,42 @@ import { scanPackFilesForSecrets, scrubSecretsFromText } from "./pack-exchange-s
 import type { PackLibraryStore } from "./pack-library-store.js";
 
 const MAX_TOOL_OUTPUT_BYTES = 64 * 1024 * 1024;
-const BLOB_READ_BATCH_SIZE = 64;
+export const BLOB_READ_BATCH_SIZE = 64;
+export const BLOB_READ_BATCH_MAX_BYTES = 48 * 1024 * 1024;
 const UPDATE_INDEX_BATCH_SIZE = 50;
+
+export function batchBlobReads<T extends { oid: string; size: number }>(
+  items: readonly T[],
+  maxCount = BLOB_READ_BATCH_SIZE,
+  maxBytes = BLOB_READ_BATCH_MAX_BYTES,
+): T[][] {
+  const batches: T[][] = [];
+  let current: T[] = [];
+  const seenOids = new Set<string>();
+  let currentUniqueBytes = 0;
+
+  for (const item of items) {
+    const isNewOid = !seenOids.has(item.oid);
+    const addedBytes = isNewOid ? item.size : 0;
+    const wouldExceedCount = current.length >= maxCount;
+    const wouldExceedBytes = current.length > 0 && isNewOid && currentUniqueBytes + addedBytes > maxBytes;
+    if (wouldExceedCount || wouldExceedBytes) {
+      batches.push(current);
+      current = [];
+      seenOids.clear();
+      currentUniqueBytes = 0;
+    }
+    current.push(item);
+    if (isNewOid) {
+      seenOids.add(item.oid);
+      currentUniqueBytes += item.size;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
 
 export interface CommandRunnerResult {
   stdout: Buffer;
@@ -1304,14 +1338,22 @@ export class PackExchangeGitHubService {
           }
         }
 
-        const headerBlobs = await this.readBlobsSparse(
-          gitEnv,
-          pending.remoteUrl,
-          pending.plan.host,
-          token!,
-          [recordEntry.oid, manifestEntry.oid],
-          signal,
-        );
+        const headerBatches = batchBlobReads([
+          { oid: recordEntry.oid, size: recordEntry.size },
+          { oid: manifestEntry.oid, size: manifestEntry.size },
+        ]);
+        const headerBlobs = new Map<string, Buffer>();
+        for (const batch of headerBatches) {
+          const blobs = await this.readBlobsSparse(
+            gitEnv,
+            pending.remoteUrl,
+            pending.plan.host,
+            token!,
+            [...new Set(batch.map((entry) => entry.oid))],
+            signal,
+          );
+          for (const [oid, buf] of blobs) headerBlobs.set(oid, buf);
+        }
         const recordBuffer = headerBlobs.get(recordEntry.oid)!;
         const manifestBuffer = headerBlobs.get(manifestEntry.oid)!;
         if (recordBuffer.byteLength !== recordEntry.size ||
@@ -1353,10 +1395,16 @@ export class PackExchangeGitHubService {
         const totalBytes = payloadTargets.reduce((sum, target) => sum + target.item.byteCount, 0);
         let bytesCompleted = 0;
         let filesCompleted = 0;
-        for (let offset = 0; offset < payloadTargets.length; offset += BLOB_READ_BATCH_SIZE) {
+        const payloadBatches = batchBlobReads(
+          payloadTargets.map((target) => ({
+            target,
+            oid: target.entry.oid,
+            size: target.entry.size,
+          })),
+        );
+        for (const batch of payloadBatches) {
           if (signal?.aborted) throw new Error("Pack import was cancelled.");
-          const batch = payloadTargets.slice(offset, offset + BLOB_READ_BATCH_SIZE);
-          const uniqueOids = [...new Set(batch.map((target) => target.entry.oid))];
+          const uniqueOids = [...new Set(batch.map((entry) => entry.oid))];
           const blobs = await this.readBlobsSparse(
             gitEnv,
             pending.remoteUrl,
@@ -1365,7 +1413,7 @@ export class PackExchangeGitHubService {
             uniqueOids,
             signal,
           );
-          for (const target of batch) {
+          for (const { target } of batch) {
             const bytes = blobs.get(target.entry.oid);
             if (!bytes || bytes.byteLength !== target.item.byteCount ||
                 sha256(bytes) !== target.item.sha256) {
@@ -1722,15 +1770,20 @@ export class PackExchangeGitHubService {
         }
       }
 
-      const oids = [...new Set(existingEntries.map((entry) => entry.oid))];
-      for (let offset = 0; offset < oids.length; offset += BLOB_READ_BATCH_SIZE) {
-        const batch = oids.slice(offset, offset + BLOB_READ_BATCH_SIZE);
+      const uniqueExistingEntries: Array<{ oid: string; size: number }> = [];
+      const seenExistingOids = new Set<string>();
+      for (const entry of existingEntries) {
+        if (seenExistingOids.has(entry.oid)) continue;
+        seenExistingOids.add(entry.oid);
+        uniqueExistingEntries.push({ oid: entry.oid, size: entry.size });
+      }
+      for (const batch of batchBlobReads(uniqueExistingEntries)) {
         const blobs = await this.readBlobsSparse(
           gitEnv,
           input.remoteUrl,
           input.host,
           input.token,
-          batch,
+          batch.map((entry) => entry.oid),
           input.signal,
         );
         for (const entry of existingEntries) {
@@ -1792,18 +1845,24 @@ export class PackExchangeGitHubService {
       if (entries.length === 0) return "not-published";
       const outgoingMap = new Map(input.outgoingFiles.map((file) => [file.path, file.bytes]));
       if (entries.length !== outgoingMap.size) return "not-published";
-      const oids = [...new Set(entries.map((entry) => entry.oid))];
+      const uniqueEntries: Array<{ oid: string; size: number }> = [];
+      const seenOids = new Set<string>();
+      for (const entry of entries) {
+        if (seenOids.has(entry.oid)) continue;
+        seenOids.add(entry.oid);
+        uniqueEntries.push({ oid: entry.oid, size: entry.size });
+      }
       const blobs = new Map<string, Buffer>();
-      for (let offset = 0; offset < oids.length; offset += BLOB_READ_BATCH_SIZE) {
-        const batch = await this.readBlobsSparse(
+      for (const batch of batchBlobReads(uniqueEntries)) {
+        const batchBlobs = await this.readBlobsSparse(
           input.gitEnv,
           input.remoteUrl,
           input.host,
           input.token,
-          oids.slice(offset, offset + BLOB_READ_BATCH_SIZE),
+          batch.map((entry) => entry.oid),
           input.signal,
         );
-        for (const [key, value] of batch) blobs.set(key, value);
+        for (const [key, value] of batchBlobs) blobs.set(key, value);
       }
       for (const entry of entries) {
         const expected = outgoingMap.get(entry.envelopePath);

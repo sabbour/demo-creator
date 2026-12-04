@@ -1,4 +1,4 @@
-# ADR 0043: Give Prototypes their own workspace owner
+# ADR 0043: Keep Prototypes within their Project
 
 **Status:** Accepted.
 **Acceptance:** Planned.
@@ -6,48 +6,53 @@
 ## Context
 
 The [Prototype agent](../../specs/prototype-agent.md) builds editable
-simulations from exact versions of one or more Packs. Pack owners maintain the
-input kits. Project owners author demos. A Prototype needs its own writable
-draft and review workflow without permission to change either input Packs or
-Project files.
+simulations from exact versions of one or more Packs. A Project can contain
+multiple Prototypes and their versions. Its Editions use those versions
+in demos. This decision replaces the previous standalone Prototype owner
+design with Project ownership.
 
 ## Options considered
 
 | Option | Trade-off |
 | --- | --- |
-| Store the Prototype under a Pack. | Reuses the Pack workspace. A flow that uses several Packs has no natural home, and Prototype edits share a boundary with Pack authoring. |
-| Store the Prototype under a Project. | Reuses Project ownership and navigation. Every Prototype needs a destination Project before authoring, even when the author only wants to explore a flow. |
-| Give each Prototype a workspace owner. | Gives the draft, exact inputs, and review their own boundary. Requires a new owner service and worker adapter. |
+| Store Prototypes under a Project. | Keeps Prototypes and the Editions that use them in the same Project. Reuses Project Chat, task controls, and permissions. Authors choose a Project before creating a Prototype. |
+| Give each Prototype a workspace owner. | Lets authors work outside a Project. Requires a separate owner and Director adapter, plus an ownership transfer or cross-owner link when an Edition uses the Prototype. |
 
 ## Decision
 
-Use a Prototype owner with an app-owned local workspace. **New Prototype**
-creates and registers that workspace before Director admits any work. The owner
-stores the draft, Pack pins, checkpoints, and decisions. For each attempt,
-Main records the exact owner lifetime, draft revision, and reviewed input.
-An attempt writes to private staging, with read-only access to the selected
-public Pack kits. Main applies an approved candidate to the bound draft.
+Keep Prototypes and their version histories in the owning Project. **New
+Prototype** creates a draft within that Project. The Project agent starts the
+Prototype agent as a native SDK child task in the Project's persistent
+parent session, following ADR 0035. Main binds the task to the Project
+lifetime, Prototype ID, draft revision, and reviewed inputs. The task writes
+to private staging and reads the selected public Pack kits. Main applies
+the approved candidate to the bound draft and records an immutable version.
 
-Use the named session, admission, and recovery model from ADR 0042, with a
-Prototype adapter in `DirectorAgentAdapterRegistry`. Keep native SDK child
-tasks inside the exact worker session, using the task model in ADR 0035.
-Child results return to their parent. The Prototype owner publishes approved
-outputs through the existing Director dependency rules. Project and Pack
-owners retain their accepted routing and write permissions. Director retains
-Library functions.
+[ADR 0042](./0042-director-worker-sessions.md) continues to apply to
+Project and Pack workers. Director routes Prototype work through the
+Project. It does not start Prototype workers or native Prototype tasks.
+Director retains its Library functions.
+
+The Project worker reports native Prototype child task status and results
+through the
+[shared Director reporting contract](../../specs/chat-and-agent-ui.md#chief-director-multi-worker-coordination--accepted).
+Director displays Project status and per-Prototype status, bounded progress
+and result summaries, and links to Project Chat and the exact Prototype.
+Project Chat retains the full child task transcript and controls. The
+monitor receives no transcript or raw child task output. This reporting
+adds no Prototype owner or session.
 
 An Edition pairs one exact Prototype version with its specific Demo. The
 Edition stays Project-owned and keeps its Story under the
 [Edition and Story models](../../specs/demo-authoring-pipeline.md#data-model).
-The Prototype owner supplies the version; it does not own the Edition.
+The exact version comes from a Prototype in the same Project.
 
 ## Consequences
 
-Authors can build and review a Prototype without changing a Pack or choosing
-a destination Project. Prototype workers share Director admission and
-per-attempt controls, but the Prototype owner must supply its own disclosures,
-effects, and cleanup evidence. The
-[Prototype specification](../../specs/prototype-agent.md#compose-a-screen-from-several-packs)
+Authors can build multiple Prototypes without changing the source Packs.
+Project Chat owns task status, review, Stop, and recovery. Main checks the
+exact Prototype on each action so work on one draft cannot change another.
+The [Prototype specification](../../specs/prototype-agent.md#compose-a-screen-from-several-packs)
 defines how exact Pack kits share a screen. Edition integration needs an
 explicit version and screen reference; the current model uses Pack component
 references and has no Prototype version field.

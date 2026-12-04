@@ -1280,7 +1280,9 @@ async function generateDirectorQuickStarts(): Promise<void> {
     }
     directorQuickStarts = directorQuickStartUiExamples(response.examples);
     directorQuickStartIndex = 0;
-    directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
+    directorQuickStartCharacterCount = 0;
+    directorQuickStartAnimationComplete = false;
+    directorQuickStartAnimatedExamples.clear();
     directorQuickStartState = "ready";
   } catch (error) {
     if (generation !== directorQuickStartGeneration || requestId !== directorQuickStartRequestId) return;
@@ -1308,6 +1310,11 @@ function scheduleDirectorQuickStartStep(
 ): void {
   stopDirectorQuickStartTimer();
   if (!visual.isConnected ||
+      directorQuickStartState !== "ready" ||
+      directorQuickStartAnimationComplete ||
+      document.hidden ||
+      !document.hasFocus() ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
       !isHomeDestination() ||
       welcomeSetupOpen ||
       directorDestination !== "chief-director" ||
@@ -1318,7 +1325,13 @@ function scheduleDirectorQuickStartStep(
   const previewButton = visual.closest<HTMLButtonElement>("button");
   directorQuickStartTimer = setTimeout(() => {
     directorQuickStartTimer = null;
-    if (lifecycle !== directorQuickStartLifecycle || !visual.isConnected) return;
+    if (lifecycle !== directorQuickStartLifecycle ||
+        !visual.isConnected ||
+        directorQuickStartState !== "ready" ||
+        directorQuickStartAnimationComplete ||
+        document.hidden ||
+        !document.hasFocus() ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const example = directorQuickStarts[
       directorQuickStartIndex % directorQuickStarts.length
     ]!;
@@ -1332,8 +1345,14 @@ function scheduleDirectorQuickStartStep(
       scheduleDirectorQuickStartStep(visual, status, 2200);
       return;
     }
+    directorQuickStartAnimatedExamples.add(directorQuickStartIndex);
+    if (directorQuickStartAnimatedExamples.size >= directorQuickStarts.length) {
+      directorQuickStartCharacterCount = example.prompt.length;
+      directorQuickStartAnimationComplete = true;
+      visual.textContent = example.prompt;
+      return;
+    }
     visual.textContent = "";
-    scheduleDirectorQuickStartStep(visual, status, 420);
     directorQuickStartIndex = directorNextQuickStartIndex(
       directorQuickStartIndex,
       directorQuickStarts.length,
@@ -1347,6 +1366,23 @@ function scheduleDirectorQuickStartStep(
     if (labels?.[0]) labels[0].textContent = next.label;
     scheduleDirectorQuickStartStep(visual, status, 120);
   }, delay);
+}
+
+function resumeDirectorQuickStartAnimation(): void {
+  if (document.hidden || !document.hasFocus() ||
+      directorQuickStartState !== "ready" ||
+      directorQuickStartAnimationComplete ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    stopDirectorQuickStartTimer();
+    return;
+  }
+  const visual = document.querySelector<HTMLElement>(
+    ".director-prompt-preview-select .fui-Text:last-child",
+  );
+  const status = document.querySelector<HTMLElement>(
+    ".director-prompt-preview-status",
+  );
+  if (visual && status) scheduleDirectorQuickStartStep(visual, status, 120);
 }
 
 function advanceDirectorQuickStart(
@@ -2807,6 +2843,8 @@ let directorQuickStartHovered = false;
 let directorQuickStartFocused = false;
 let directorQuickStartTimer: ReturnType<typeof setTimeout> | null = null;
 let directorQuickStartLifecycle = 0;
+let directorQuickStartAnimationComplete = false;
+const directorQuickStartAnimatedExamples = new Set<number>();
 let directorQuickStartGeneration = 0;
 let directorQuickStartRequestId = "";
 let directorQuickStartState: "idle" | "loading" | "ready" | "error" | "cancelled" = "idle";
@@ -18332,6 +18370,7 @@ function renderContent(): void {
       if (!preview.isConnected) return;
       if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
         directorQuickStartCharacterCount = example.prompt.length;
+        directorQuickStartAnimationComplete = true;
         directorQuickStartPaused = true;
         const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
         if (previewText) previewText.textContent = example.prompt;
@@ -23860,6 +23899,9 @@ copilotUsagePopover.addEventListener("keydown", handleCopilotUsageKeydown);
 const copilotUsagePositionObserver = new ResizeObserver(repositionCopilotUsageIfOpen);
 copilotUsagePositionObserver.observe(chatPanel);
 window.addEventListener("resize", repositionCopilotUsageIfOpen);
+document.addEventListener("visibilitychange", resumeDirectorQuickStartAnimation);
+window.addEventListener("focus", resumeDirectorQuickStartAnimation);
+window.addEventListener("blur", stopDirectorQuickStartTimer);
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
 });

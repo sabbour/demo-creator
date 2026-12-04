@@ -31,7 +31,7 @@ import {
 } from "../shared/welcome-chat.js";
 import type { Story } from "../shared/model.js";
 import {
-  directorQuickStartExamplesSchema,
+  directorQuickStartCopilotResponseSchema,
   type DirectorQuickStartExample,
 } from "../shared/director.js";
 import {
@@ -1680,8 +1680,8 @@ export class CopilotService {
       JSON.stringify({ categories: ["icons", "website", "project"] }),
       modelId,
       resolvedInstructions,
-      directorQuickStartExamplesSchema,
-      (value) => directorQuickStartExamplesSchema.parse(value),
+      directorQuickStartCopilotResponseSchema,
+      (value) => directorQuickStartCopilotResponseSchema.parse(value).examples,
       undefined,
       [],
       undefined,

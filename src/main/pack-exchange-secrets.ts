@@ -1,4 +1,5 @@
 import path from "node:path";
+import { PACK_EXCHANGE_LIMITS } from "../shared/pack-exchange.js";
 
 const TEXT_EXTENSIONS = new Set([
   ".yaml",
@@ -12,7 +13,44 @@ const TEXT_EXTENSIONS = new Set([
   ".js",
   ".map",
   ".svg",
+  ".env",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".toml",
+  ".properties",
+  ".xml",
+  ".pem",
+  ".key",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".mts",
+  ".cts",
+  ".sh",
+  ".ps1",
+  ".bat",
+  ".cmd",
+  ".htm",
+  ".html",
 ]);
+
+const TEXT_FILENAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".yarnrc",
+  ".pypirc",
+  ".netrc",
+]);
+
+function isEligibleTextFile(filePath: string): boolean {
+  const baseName = path.posix.basename(filePath.replace(/\\/gu, "/")).toLowerCase();
+  if (TEXT_FILENAMES.has(baseName) || baseName.startsWith(".env.")) {
+    return true;
+  }
+  const ext = path.posix.extname(baseName);
+  return TEXT_EXTENSIONS.has(ext);
+}
 
 const SYNTHETIC_SAFE_VALUES = new Set([
   "[redacted]",
@@ -83,8 +121,11 @@ export function scanPackFilesForSecrets(
   const decoder = new TextDecoder("utf-8", { fatal: false });
 
   for (const file of files) {
-    const ext = path.extname(file.path).toLowerCase();
-    if (!TEXT_EXTENSIONS.has(ext)) continue;
+    if (!isEligibleTextFile(file.path)) continue;
+    if (file.bytes.byteLength === 0 || file.bytes.byteLength > PACK_EXCHANGE_LIMITS.maxFileBytes) {
+      continue;
+    }
+    if (file.bytes.indexOf(0) !== -1) continue;
     const text = decoder.decode(file.bytes);
     for (const rule of SECRET_RULES) {
       const match = rule.pattern.exec(text);

@@ -3,7 +3,10 @@ import { mock, test } from "node:test";
 import type { SessionConfig } from "@github/copilot-sdk";
 import type { DraftClient, DraftSession } from "../src/main/copilot.js";
 import { directorQuickStartInstructions } from "../src/main/director-quick-starts.js";
-import type { DirectorQuickStartExample } from "../src/shared/director.js";
+import {
+  directorQuickStartExamplesSchema,
+  type DirectorQuickStartExample,
+} from "../src/shared/director.js";
 
 const moduleMock = mock as unknown as {
   module(specifier: string, options: { exports: Record<string, unknown> }): unknown;
@@ -62,12 +65,14 @@ async function createHarness(options: {
   let aborts = 0;
   let createdConfig: SessionConfig | undefined;
   let sentPrompt: string | undefined;
+  let sentSchema: { toJSONSchema(): Record<string, unknown>; parse(value: unknown): unknown } | undefined;
 
   const session: DraftSession = {
-    async sendAndWait(prompt) {
+    async sendAndWait(prompt, schema) {
       sentPrompt = prompt;
+      if (typeof schema !== "number") sentSchema = schema;
       if (options.sendError) throw options.sendError;
-      return validExamples();
+      return { examples: validExamples() };
     },
     async disconnect() { disconnects++; },
     async abort() { aborts++; },
@@ -98,6 +103,7 @@ async function createHarness(options: {
     service,
     createdConfig: () => createdConfig,
     sentPrompt: () => sentPrompt,
+    sentSchema: () => sentSchema,
     disconnects: () => disconnects,
     aborts: () => aborts,
   };
@@ -136,8 +142,43 @@ test("generateDirectorQuickStarts disables SDK built-in tools, sends generic gui
   assert.equal(prompt, JSON.stringify({ categories: ["icons", "website", "project"] }));
   assert.doesNotMatch(prompt, /draft|history|author|projectFilePath/iu);
 
+  const schema = harness.sentSchema();
+  assert.ok(schema);
+  const wire = schema.toJSONSchema();
+  assert.equal(wire.type, "object");
+  assert.deepEqual(Object.keys(wire.properties as object), ["examples"]);
+  assert.equal((wire.properties as Record<string, Record<string, unknown>>).examples?.type, "array");
+  assert.throws(() => schema.parse(validExamples()), /expected object|Invalid input/u);
+  const generated = schema.parse({ examples: validExamples() }) as {
+    examples: DirectorQuickStartExample[];
+  };
+  assert.deepEqual(directorQuickStartExamplesSchema.parse(generated.examples), validExamples());
+
   assert.equal(harness.disconnects(), 1);
   assert.equal(rmCalls.length, 1);
+});
+
+test("generateDirectorQuickStarts sends the provider-compatible object response format", async () => {
+  rmCalls.length = 0;
+  const harness = await createHarness({
+    customSession: {
+      sendAndWait(_prompt, schema) {
+        if (typeof schema === "number" || schema.toJSONSchema().type !== "object") {
+          throw new Error("Invalid schema for response_format 'response': schema must be an object.");
+        }
+        return Promise.resolve({ examples: validExamples() });
+      },
+    },
+  });
+
+  await assert.doesNotReject(
+    harness.service.generateDirectorQuickStarts(
+      "model-live",
+      new AbortController().signal,
+      directorQuickStartInstructions,
+    ),
+  );
+  assert.equal(harness.disconnects(), 1);
 });
 
 test("generateDirectorQuickStarts cleans up on error and rejects router model", async () => {

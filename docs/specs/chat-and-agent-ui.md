@@ -419,6 +419,16 @@ chat and child tasks after they close the Project or the app. See
   If session deletion fails, the session files stay and the app shows a
   warning.
 
+### Project Prototype tasks — Accepted
+
+The [Prototype agent workflow](./prototype-agent.md#prepare-and-start) uses
+the Project's parent chat. **New Prototype** creates a draft in that
+Project. When the author sends work for a Prototype, the Project agent starts
+a native child task bound to the exact draft. Show the Prototype and task
+status in Project Chat. Use the existing task transcript, reply, and Stop
+controls. Chief Director routes Prototype work to the Project; it does not
+start a Prototype worker or child task.
+
 ### Conversation visibility and safe Pack switching — Proposed
 
 These repairs keep the [accepted ownership and routing rules](#conversation-ownership-and-canvas-routing--accepted)

@@ -20,6 +20,7 @@ import {
   type MxcRequestedPolicyV1,
 } from "../src/main/mxc-pack-preview-isolation.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
+import { buildPackConsumerKit } from "../src/shared/pack-consumer.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import { makeBinding, makeCandidate, makeEvidenceMap, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
 
@@ -103,6 +104,30 @@ function addComponentSources(
   ]);
   manifest.build.binding.sourceHash = createHash("sha256")
     .update(JSON.stringify(sourceHashes)).digest("hex");
+  const consumer = buildPackConsumerKit(output);
+  const consumerFileSources = [
+    ...consumer.files.map((file) => ({
+      path: file.path,
+      bytes: new TextEncoder().encode(file.content),
+      role: file.role,
+    })),
+    {
+      path: "consumer/manifest.json",
+      bytes: new TextEncoder().encode(JSON.stringify(consumer.manifest, null, 2)),
+      role: "layout" as const,
+    },
+  ];
+  manifest.files = manifest.files.filter((file) => !file.path.startsWith("consumer/"));
+  manifest.files.push(...consumerFileSources.map((file) => ({
+    path: file.path,
+    role: file.role,
+    mime: file.path.endsWith(".json") ? "application/json" as const
+      : file.role === "style" ? "text/css" as const
+        : file.path.endsWith(".md") ? "text/plain" as const
+          : "text/typescript" as const,
+    byteCount: file.bytes.byteLength,
+    sha256: createHash("sha256").update(file.bytes).digest("hex"),
+  })));
   const inputHashes = computePackValidationInputHashesV1(manifest, (bytes) =>
     createHash("sha256").update(bytes).digest("hex"));
   manifest.validation = manifest.validation.map((record) => ({ ...record, inputHashes: structuredClone(inputHashes) }));
@@ -112,7 +137,11 @@ function addComponentSources(
     ...draft,
     manifest: validatedManifest,
     manifestYaml: stringifyPackManifestYaml(validatedManifest),
-    files: [...draft.files, ...newFiles.map((item) => item.file)],
+    files: [
+      ...draft.files.filter((file) => !file.path.startsWith("consumer/")),
+      ...newFiles.map((item) => item.file),
+      ...consumerFileSources.map((file) => ({ path: file.path, bytes: file.bytes })),
+    ],
   };
   return { snapshot: nextSnapshot, draft: nextDraft };
 }

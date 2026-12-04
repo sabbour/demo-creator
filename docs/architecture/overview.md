@@ -34,7 +34,7 @@ wider system remains proposed, it tailors them for a target system:
 | [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | M1 Demo schema and authoring; later pipeline stages, capture slot, and authoring interface |
 | [AI decision layer](../specs/ai-decision-layer.md) | Model roles, confidence-based autonomy, decision catalog, preference memory, and citations |
 | [Product packs](../specs/product-packs.md) | Pack contents, agent-led authoring, build, drift watch, starter packs, and licensing |
-| [Prototype agent](../specs/prototype-agent.md) | Offline prototype authoring from exact Pack versions |
+| [Prototype agent](../specs/prototype-agent.md) | Project-owned Prototype authoring from exact Pack versions |
 | [Sandboxed Pack agent tools](../specs/sandboxed-pack-agent-tools.md) | Host site approval, browser intake, and offline workspace tools |
 | [Live capture browser](../specs/live-capture-browser.md) | App-owned profile, captures, agent loop, and safety |
 | [Playback and stage mode](../specs/playback-and-stage-mode.md) | Narrated, record, and stage modes, and motion rules |
@@ -439,7 +439,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0040](./decisions/0040-chief-director-admission.md) | Let the Chief Director coordinate requests and report owner progress. Main enforces start, queue, and permission rules. | Accepted; acceptance Planned |
 | [ADR 0041](./decisions/0041-director-creation-before-owner-routing.md) | Confirm creation and disclosed work in Director. Commit through the owner service and track each confirmed start through Director admission. | Proposed; acceptance Planned |
 | [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Project and Pack workers in isolated Director sessions. Director handles Library functions directly. | Accepted; acceptance Planned |
-| [ADR 0043](./decisions/0043-prototype-workspace-owner.md) | Give each Prototype its own workspace owner and run its Director workers within that boundary. | Accepted; acceptance Planned |
+| [ADR 0043](./decisions/0043-prototype-workspace-owner.md) | Keep Prototypes in their Project and run the Prototype agent as a native Project child task. | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

@@ -69,9 +69,7 @@ import {
 import type { BrowserAgentState } from "../src/shared/browser-agent.js";
 import type { PackChatActivityUpdate } from "../src/shared/pack-chat-activity.js";
 import { evidenceBytes, makeBinding, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
-import {
-  directorQuickStartExamplesSchema,
-} from "../src/shared/director.js";
+import { directorQuickStartCopilotResponseSchema } from "../src/shared/director.js";
 
 const generatedStory = {
   cues: [{
@@ -389,12 +387,14 @@ class FakeClient implements DraftClient {
         if (schema === generatedChatBatchResponseSchema) {
           return this.chatResponse ?? { message: "No changes.", editions: [] };
         }
-        if (schema === directorQuickStartExamplesSchema) {
-          return this.chatResponse ?? [
-            { category: "icons", prompt: "Build an icon Pack from Fluent icons." },
-            { category: "website", prompt: "Build a Component Pack from a website." },
-            { category: "project", prompt: "Show a deployment health workflow." },
-          ];
+        if (schema === directorQuickStartCopilotResponseSchema) {
+          return this.chatResponse ?? {
+            examples: [
+              { category: "icons", prompt: "Build an icon Pack from Fluent icons." },
+              { category: "website", prompt: "Build a Component Pack from a website." },
+              { category: "project", prompt: "Show a deployment health workflow." },
+            ],
+          };
         }
         return generatedStory;
       },
@@ -450,7 +450,7 @@ test("Chief Director quick starts use the selected model with generic tool-free 
     assert.deepEqual(fake.sessionConfig?.tools, []);
     assert.deepEqual(fake.sessionConfig?.availableTools, []);
     assert.deepEqual(fake.sessionConfig?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
-    assert.equal(fake.schema, directorQuickStartExamplesSchema);
+    assert.equal(fake.schema, directorQuickStartCopilotResponseSchema);
     assert.match(fake.prompt ?? "", /categories.*icons.*website.*project/iu);
     assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Fluent UI System Icons/u);
     assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Azure portal navigation/u);
@@ -465,11 +465,13 @@ test("Chief Director quick starts use the selected model with generic tool-free 
 test("Chief Director quick-start generation rejects missing categories", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
-  fake.chatResponse = [
-    { category: "icons", prompt: "Build an icon Pack." },
-    { category: "website", prompt: "Build a Component Pack." },
-    { category: "icons", prompt: "Build another icon Pack." },
-  ];
+  fake.chatResponse = {
+    examples: [
+      { category: "icons", prompt: "Build an icon Pack." },
+      { category: "website", prompt: "Build a Component Pack." },
+      { category: "icons", prompt: "Build another icon Pack." },
+    ],
+  };
   const service = new CopilotService(directory.path, () => fake);
   try {
     await service.check();

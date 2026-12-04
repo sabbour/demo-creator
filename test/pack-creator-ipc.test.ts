@@ -12,7 +12,7 @@ import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 
 type TestHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 
-function harness() {
+function harness(onChanged?: () => void) {
   const handlers = new Map<string, TestHandler>();
   const removed: string[] = [];
   const calls: Array<{ name: string; args: unknown[] }> = [];
@@ -76,6 +76,7 @@ function harness() {
       if ((event as unknown) !== "trusted") throw new Error("Untrusted window.");
       return window as never;
     },
+    ...(onChanged ? { onChanged } : {}),
   };
   const unregister = registerPackCreatorIpc(options);
   return { handlers, removed, calls, window, unregister };
@@ -288,6 +289,21 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
       channel !== packCreatorIpcChannels.chatToolStatusChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
+});
+
+test("notifies changes only after mutating Pack IPC calls", async () => {
+  let changes = 0;
+  const { handlers } = harness(() => { changes += 1; });
+
+  await handlers.get(packCreatorIpcChannels.listWorkspaces)!("trusted");
+  assert.equal(changes, 0);
+  await handlers.get(packIconCollectionIpcChannels.listDrafts)!("trusted");
+  assert.equal(changes, 0);
+  await handlers.get(packCreatorIpcChannels.listAcceptedPacks)!("trusted");
+  assert.equal(changes, 0);
+
+  await handlers.get(packCreatorIpcChannels.load)!("trusted", "workspace-1");
+  assert.equal(changes, 1);
 });
 
 test("rejects untrusted callers, extra arguments, and invalid workspace IDs", async () => {

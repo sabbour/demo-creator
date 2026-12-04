@@ -81,6 +81,10 @@ export const directorQuickStartExamplesSchema = z.array(directorQuickStartExampl
     }
   });
 
+export const directorQuickStartCopilotResponseSchema = z.strictObject({
+  examples: directorQuickStartExamplesSchema,
+});
+
 export type DirectorOwnerKind = "project" | "pack";
 export type DirectorWorkState =
   | "idle"

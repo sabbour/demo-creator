@@ -12,6 +12,25 @@ type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
 const generatedZodMessage = /^(Invalid|Too (small|big)|Expected|Unrecognized|Required)\b/u;
 
+const readOnlyPackIpcChannels = new Set<string>([
+  packCreatorIpcChannels.current,
+  packCreatorIpcChannels.listWorkspaces,
+  packCreatorIpcChannels.listAcceptedPacks,
+  packCreatorIpcChannels.loadAcceptedPack,
+  packCreatorIpcChannels.listPackDependencies,
+  packCreatorIpcChannels.listPackDependents,
+  packCreatorIpcChannels.listEvidence,
+  packCreatorIpcChannels.readEvidence,
+  packCreatorIpcChannels.readArtifact,
+  packCreatorIpcChannels.sendDisclosure,
+  packCreatorIpcChannels.acceptanceData,
+  packCreatorIpcChannels.chatToolStatus,
+  packCreatorIpcChannels.intakeCurrent,
+  iconChannels.current,
+  iconChannels.listDrafts,
+  iconChannels.loadAccepted,
+]);
+
 /** Turns a schema error into one plain field message, so raw patterns never reach the UI. */
 export function plainPackFieldError(error: unknown): unknown {
   if (!(error instanceof ZodError)) return error;
@@ -199,9 +218,7 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
   }
 
   function isPackRead(channel: string): boolean {
-    return /:(?:current|list|load|owner|references|evidence|read|status|disclosure|acceptance|dependencies|dependents)$/.test(
-      channel,
-    );
+    return readOnlyPackIpcChannels.has(channel);
   }
 
   return () => {

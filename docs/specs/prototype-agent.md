@@ -3,7 +3,7 @@
 **Status:** Accepted. **Acceptance:** Planned.
 
 This specification defines the first Prototype agent workflow for demo authors
-and the workspace it needs.
+within a Project.
 
 ## Problem and goals
 
@@ -24,53 +24,68 @@ Demo authoring pipeline remains responsible for Projects and their delivery.
 
 ### Prepare and start
 
-1. The author selects **New Prototype** to create a saved draft in a separate
-   workspace. Main registers the Prototype owner before any worker plan.
-   Creating the workspace, creating an Edition, and starting a worker are
-   separate actions.
-2. The author asks the Chief Director to build or revise a Prototype. Director
-   proposes a Prototype worker in a plan for a registered Prototype workspace.
-   The plan shows the workspace and saved revision, scenario and selected
-   inputs, exact Pack versions, first request, expected output, and any worker
-   dependencies. If the workspace does not exist, Director offers
-   **New Prototype** instead of starting a worker.
-3. The Chief Director handles Library functions directly. It answers
-   inventory and version questions through the host's scoped Library services.
-   Library remains a data and permission boundary, not a separate agent or a
-   managed worker. A request to author a Pack goes to its Pack owner after the
-   applicable confirmation.
-4. The author confirms the plan in Chief Director chat. Main, the app's main
-   process, rechecks the owner, inputs, and permissions before it reserves
-   resources and starts the worker. Use
-   the [Director worker model](./chat-and-agent-ui.md#chief-director-multi-worker-coordination--accepted)
-   as extended for Prototype in
-   [ADR 0043](../architecture/decisions/0043-prototype-workspace-owner.md):
-   a named Copilot SDK (software development kit) session per attempt, with
-   status, approvals, Stop, and Resume in both Chief Director chat and the
-   worker's session chat.
-5. If a reviewed plan lists a Pack worker as an input producer, keep the
-   Prototype worker queued until the named attempt settles successfully and
-   exposes the reviewed output slot. Main verifies that the output identifies
-   an accepted Pack version with a compatible consumer contract. Show the
-   exact resolved version in the Prototype worker's request details before
-   dispatch. A different producer attempt or result requires a new review.
+1. In a Project, the author selects **New Prototype** to create a saved
+   Prototype draft under that Project. A Project can contain multiple
+   Prototypes and can exist before its first Prototype. Creating a draft,
+   creating an Edition, and starting a task are separate actions.
+2. The author asks the Project agent to build or revise an exact Prototype.
+   Project Chat shows the target Prototype and saved revision, scenario,
+   selected inputs, exact Pack pins, and expected output before the author
+   sends the request. If the target is missing or ambiguous, ask the author
+   to create or select it before starting.
+3. Main, the app's main process, rechecks the target, inputs, and permissions.
+   The Project agent starts the Prototype agent as a native Copilot SDK
+   (software development kit) child task in the Project's parent session.
+   Show the task's status and transcript in Project Chat. Use **Reply to
+   task** to address that task and **Stop** to cancel it. See
+   [ADR 0035](../architecture/decisions/0035-native-sdk-child-agent-tasks.md)
+   and [ADR 0043](../architecture/decisions/0043-prototype-workspace-owner.md).
+4. Chief Director worker owner types remain Project and Pack. Route a request
+   for Prototype work to its Project under the existing routing rules.
+   Director cannot select a Prototype as a worker owner or start a Prototype
+   child task. If a Pack is still in production, wait for an accepted local
+   version and review its exact pin in Project Chat before starting.
+
+### Follow Prototype work in Chief Director
+
+The Director work list shows Project status and groups Prototype work
+under its owning Project. Each Prototype row shows **Queued**, **Running**,
+**Needs input**, **Done**, **Failed**, or **Interrupted** as reported by
+the Project. Finishing a Prototype does not complete the Project.
+
+The Project worker reports child task status and results through the
+[shared Director status contract](./chat-and-agent-ui.md#chief-director-multi-worker-coordination--accepted)
+and [ADR 0042](../architecture/decisions/0042-director-worker-sessions.md).
+The Project reports work started in Project Chat through the same status
+path. It binds each report to the exact Project, Prototype, and task.
+The Project reports **Needs input** while a required decision is pending,
+including candidate review. **Done** means the Project has recorded the
+applied version and settled the work.
+
+Director summarizes material progress and results from bounded metadata,
+such as the current stage, a blocker, or the applied version reference.
+Main updates status and links even when the Director model is offline.
+Provide links to Project Chat and to the exact Prototype. Opening a link
+sends no request. The Project keeps the full child task transcript,
+candidate review, and task controls in Project Chat. Director receives
+neither the transcript nor raw child task output.
 
 ### Prototype versions and Editions
 
 For Prototype-backed authoring, an **Edition** pairs one exact version of a
 Prototype with the specific Demo for that version. The Prototype provides
-the interactive screens and flows. The Edition stays in its Project and
-keeps its own Story, an ordered list of cues. The Project still owns its
-references. A Prototype version identifies an immutable applied result by
-Prototype ID, saved revision, and content hash. Editing the draft leaves
-earlier versions unchanged. See the
+the interactive screens and flows. Both records belong to the same Project.
+The Edition keeps its own Story, an ordered list of cues. The Project still
+owns its references. A Prototype version identifies an immutable applied
+result by Project ID, Prototype ID, saved revision, and content hash.
+Editing the draft leaves earlier versions unchanged. See the
 [Edition and Story models](./demo-authoring-pipeline.md#data-model).
 
 ### Compose a screen from several Packs
 
 - Each screen records one pinned Component Pack as its **base Pack**. If the
   screen uses one Component Pack, that Pack is the base. If the screen uses
-  several, the worker proposes the base and shows it in candidate review.
+  several, the Prototype agent proposes the base and shows it in review.
   The base Pack's pattern, layout, and resolved theme tokens govern the
   screen root and shared regions. A secondary kit can fill a region when the
   base pattern permits that placement. Check each secondary kit's own rules
@@ -87,8 +102,8 @@ earlier versions unchanged. See the
   each other. When a screen mounts an item more than once, scope rendered
   IDs and their references to the item instance. Report a duplicate ID within
   one Pack's declared inventory as invalid input.
-- Use one exact pin per Pack ID across the Prototype, including declared
-  dependencies. If inputs require conflicting versions or hashes for the same
+- Use one exact pin per Pack ID within a Prototype version or draft, including
+  declared dependencies. If inputs require conflicting versions or hashes for the same
   Pack ID, Main reports all conflicting pins and which inputs require them.
   Block dispatch or Apply, whichever would use the conflict. Keep the saved
   draft and pins. Ask the author to select compatible inputs and review again.
@@ -101,38 +116,34 @@ earlier versions unchanged. See the
   for interactions. Report a missing export or unsupported pattern by Pack
   version and identifier. Do not copy captured pages or substitute private
   components.
-- The Prototype worker can delegate bounded work, such as drafting a
-  synthetic fixture or checking a layout, to native SDK child tasks. Reuse
-  the task model in [ADR 0035](../architecture/decisions/0035-native-sdk-child-agent-tasks.md):
-  the task belongs to the exact Prototype worker session and is identified by
-  that session and its returned task ID. Show each task's status and transcript
-  in the parent session. Route **Reply to task** and child cancellation to
-  that task. The parent reviews child results and is the only worker that
-  submits the combined candidate.
+- The Prototype agent returns a staged candidate to the Project agent.
+  Identify the task by the Project's parent session and the task ID
+  returned by the runtime. Main accepts results for that task and its bound
+  Prototype revision. The candidate goes to Project review.
 - Main builds and previews the candidate offline in isolation. Run the
   applicable consumer composition checks, including region order, permitted
   placement, spacing tokens, and validation recovery for forms. Present the
   preview, changed files, Pack pins, and check results for review. A failed
   check blocks Apply for that candidate and leaves Pack readiness unchanged.
-- Plan confirmation authorizes the listed start and its disclosed staging
+- The Project request authorizes the disclosed task and staging
   work subject to owner policy. It does not authorize **Apply**. The author
   reviews and applies the exact candidate to the saved Prototype draft.
-  Show the worker as **Needs input** while Apply is pending.
-  Bind approval to the owner lifetime, attempt, request, candidate hash, and
-  input revision. Recheck the binding and policy at the write. A denial, Stop,
-  or edit that invalidates approval before the write leaves the saved draft
-  unchanged. Stop does not undo a write that already committed. A declined
-  candidate cannot complete the worker successfully or release an output.
+  Project Chat shows the candidate awaiting review separately from the child
+  task's status. Bind approval to the Project lifetime, Prototype ID, task,
+  request, candidate hash, and input revision. Recheck the binding and policy
+  at the write. A denial, Stop, or edit that invalidates approval before
+  the write leaves the saved draft unchanged. Stop does not undo a committed
+  write. A declined candidate creates no applied version.
 
 ## Contracts and boundaries
 
 | Area | Contract |
 | --- | --- |
-| Owner | Register **Prototype** as an owner type. Bind work to an app-owned local workspace by Prototype ID, owner lifetime, and saved draft revision. Main resolves the workspace; a model or chat cannot supply its write root. Each attempt writes to private staging. Main applies reviewed results to the bound draft. |
+| Owner | The Project owns its Prototypes. Main resolves the Project, its lifetime, the Project-local Prototype ID, and the saved draft revision. Each task writes to private staging. Main applies reviewed results to the bound draft. |
 | Inputs | Freeze the scenario, selected fixtures, profiles, draft revision, and Pack references at admission. A Pack pin identifies a Pack ID, exact accepted version, and package content hash. Require at least one Component Pack with a supported consumer manifest. Validate the package and its manifest before exposing the linked kit files read-only. |
 | Pack dependencies | Validate each Component Pack's declared dependency pins through the local Library under [PACK-55](./product-packs.md#pack-55--pack-to-pack-dependencies) and [ADR 0032](../architecture/decisions/0032-pin-local-pack-dependencies.md). Use its verified bundled icons. Keep each kit's imports and assets scoped to its pin. Do not resolve new dependencies, use a version range, or fall back to another version. |
-| Authority | The Prototype adapter prepares the allowed tools and claims for the exact workspace and inputs. Children inherit the parent attempt's limits. The worker and its children get no access to other owners' drafts, captured pages, credentials, or live sites. Cross-owner input or output uses a verified artifact reference and permission from both owners. |
-| Outputs | Stage editable React source, local fixtures and flow state, the offline preview build, input pins, and validation results. Keep the candidate separate from the saved draft. For an approved downstream worker, the Prototype owner exposes a named, immutable artifact reference with a schema version and content hash after Apply and successful settlement. Pass the artifact, not the transcript or staging path. |
+| Authority | The Project grants tools for the exact Prototype and reviewed inputs. The child cannot access sibling Prototypes, other Projects, captured pages, credentials, or live sites. The child can read the selected public Pack kits, but cannot edit Pack files or Project records. |
+| Outputs | Stage editable React source, local fixtures and flow state, the offline preview build, input pins, and validation results. Keep the candidate separate from the saved draft. After Apply, the Project records an immutable Prototype version. Share reviewed output by version reference, not by transcript or staging path. |
 
 ## Failure and recovery
 
@@ -141,45 +152,44 @@ earlier versions unchanged. See the
   and reason. Keep the pin and draft unchanged. Ask the author to restore the
   exact input or review a new selection.
 - **Build or task failure:** Show the failed task or check and what to fix.
-  Keep the last applied draft available. A failed child does not publish an
-  output. The parent can complete the work within its scope or report failure
-  if a required result is missing.
-- **Stop:** Stop targets one worker attempt. Block new effects and settle its
-  native children, tools, and staging before releasing its resource claims.
-  Other workers keep running. Discard unapplied changes except for a safe
-  checkpoint recorded by the owner. If success committed before Stop, keep
-  the recorded result and release it after cleanup. Otherwise, an interrupted
-  worker does not release a dependency.
-- **Resume:** After an attempt settles, show its safe checkpoint and current
-  inputs for review. Start a fresh named session after confirmation, or offer
-  **Start again** if there is no checkpoint. Revalidate Pack pins and the
-  owner binding. Restore history on restart without replaying work, child
-  tasks, or approvals. If an effect or cleanup is uncertain, show
-  **Recovery required** and keep claims until reconciliation settles it.
+  Keep the last applied draft available. A failed task creates no applied
+  version.
+- **Stop:** Cancel the exact task and block further effects from it. Leave
+  other tasks running. Settle the stopped task's tools and staging before
+  releasing claims. Discard unapplied changes apart from a safe checkpoint
+  the Project records. Keep any result that committed before Stop.
+- **Reopen and continue:** Restore the Project session under ADR 0035
+  without replaying tasks or approvals. Show the last known task status
+  and mark a missing running task **Interrupted**. Resolve uncertain
+  effects or cleanup before starting conflicting work. After settlement,
+  show current inputs and the safe checkpoint, if one exists. A new
+  explicit Project request starts a new native child task in the Project
+  session, with fresh checks for the target and pins.
 
 ## Acceptance and validation
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Workspace creation precedes worker start. | Select **New Prototype**. Verify that Main registers a saved draft without creating an Edition or starting an agent. Confirm a Director plan for that draft and verify that the worker binds to its saved revision. | Planned |
+| A Project can own multiple Prototypes. | Create two with **New Prototype** in one Project. Verify distinct records and that creation neither starts a task nor creates an Edition. Send a request for one draft and verify that the Project starts a native child for the exact draft revision. | Planned |
 | An applied Prototype version stays stable. | Apply a candidate, record its version reference, then edit and apply the draft again. Verify that the first reference still identifies the original result and Pack pins. | Planned |
 | A Prototype uses exact kits to make a new flow. | Disconnect network access. Build a list and a form absent from the source captures, with new synthetic content. Test a validation error and recovery. Verify that the source Packs remain unchanged. | Planned |
 | Mixed kits retain their own styles and identities. | On one screen use two Packs with the same token, CSS selectors, and local icon or component IDs. Check that the selected base controls the screen root and that each kit resolves its own tokens and assets, including an overlay. Mount two instances and verify that their IDs and references do not collide. | Planned |
-| Conflicting Pack pins block work. | Select two kits whose dependencies require different versions of the same Pack. Verify that Main reports both pins and the kits that require them, starts no worker, and keeps the saved draft and pins. | Planned |
-| Invalid pins block dispatch without substitution. | Supply a missing dependency, an incompatible consumer manifest, and an exact version with a different hash in separate runs. Verify that Main reports the failing input, starts no session, and keeps the saved selection. | Planned |
-| A dependency releases the reviewed result. | Pair a Pack producer with a Prototype consumer. Verify that the consumer receives the resolved output slot after validated producer settlement. Repeat with a failed producer and a replacement attempt; verify the consumer stays blocked until the author confirms changed input. | Planned |
-| Native tasks stay in the Prototype attempt. | Run children in two Prototype sessions. Reply to and cancel one child and check that the target receives both actions while the other child remains active and receives neither. Ask a child to read a foreign workspace and write to the saved draft. Verify that both operations fail and disclose no foreign data. | Planned |
+| Conflicting Pack pins block work. | Select two kits whose dependencies require different versions of the same Pack. Verify that Main reports both pins and the kits that require them, starts no task, and keeps the saved draft and pins. | Planned |
+| Invalid pins block dispatch without substitution. | Supply a missing dependency, an incompatible consumer manifest, and an exact version with a different hash in separate runs. Verify that Main reports the failing input, starts no task, and keeps the saved selection. | Planned |
+| Chief Director routes Prototype work to the Project. | Request Prototype work through Chief Director. Verify that the route identifies the Project. Submit a plan with a Prototype owner and verify that Main rejects it without creating a Director worker session. | Planned |
+| Chief Director follows each Prototype. | Run work for two Prototypes in one Project, including work started in Project Chat. Exercise queued, running, review, success, failure, and interruption. Check the separate rows, progress summaries, and applied version reference. Finish one task and check that the Project stays active. With the Director model offline, check that status and exact links still update. Open both links and verify no request starts. | Planned |
+| Project Chat keeps the child transcript and controls. | Put distinct markers in the child transcript and raw output. Verify that neither marker reaches the Director monitor and that Project Chat still shows the transcript and task controls. | Planned |
+| Native tasks stay bound to the exact Prototype. | Run tasks for two Prototypes in a Project session. Reply to and cancel one and check that the other receives neither action. Ask a task to read a sibling Prototype and write to its own saved draft. Verify that both operations fail and disclose no sibling data. | Planned |
 | Apply changes only the reviewed draft. | Build a valid candidate and compare the saved draft before and after Apply. Repeat with a denial, changed draft, and Stop before commit. Verify that the prior draft remains and no downstream result is released. | Planned |
 | Failed checks protect the saved draft. | Build a candidate with a region out of order. Verify that Main reports the failing check, blocks Apply and output release, and leaves the saved draft and Pack readiness unchanged. | Planned |
-| Stop and Resume preserve isolation. | Stop one of two workers with an active child and pending decision. Verify the child stops, the sibling worker proceeds, and a late approval cannot write. Restart during unsettled cleanup; verify claims remain until reconciliation. Resume after settlement and verify a new session starts with the reviewed checkpoint and no replayed actions. | Planned |
+| Stop and reopen preserve isolation. | Stop a task with a pending decision. Verify a late approval cannot write. Restart during unsettled cleanup and verify conflicting work stays blocked. After settlement, send a new request and verify a fresh child task under the same Project session receives the reviewed checkpoint without replaying actions. | Planned |
 
 ## Rollout and compatibility
 
-Enable the Prototype operation after its owner and adapter pass the
-[Director lifecycle checks](./chat-and-agent-ui.md#director-multi-worker-acceptance)
-and the checks above. Existing Projects and Packs keep their owners and file
-formats. A Pack without a compatible consumer manifest keeps its existing
-uses but cannot supply the kit for this workflow.
+Enable Prototype authoring after the Project child task path passes the
+checks above. Keep existing Project and Pack data readable. Keep the M1
+Edition format unchanged. A Pack without a compatible consumer manifest
+keeps its existing uses but cannot supply the kit for this workflow.
 
 ## Open questions and decisions
 

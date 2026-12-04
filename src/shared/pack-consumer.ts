@@ -294,7 +294,7 @@ export function buildPackConsumerKit(
     const layout = pattern.layouts[0];
     const componentIds = [...new Set(layout?.placements.map((item) => item.componentId) ?? pattern.componentIds)];
     const slots = layout?.regions.map((region) => ({
-      slotName: safeId(region.regionId, "content"),
+      slotName: region.regionId,
       regionId: region.regionId,
     })) ?? [];
     return {
@@ -322,6 +322,11 @@ export function buildPackConsumerKit(
   });
 
   const files: PackConsumerGeneratedFileV1[] = [
+    ...(!patternsFile ? [{
+      path: "consumer/patterns.json",
+      role: "layout" as const,
+      content: JSON.stringify(patterns, null, 2),
+    }] : []),
     { path: "consumer/api.json", role: "layout", content: JSON.stringify({ schemaVersion: 1, components, templates: patternTemplates.map(({ componentIds: _componentIds, ...template }) => template) }, null, 2) },
     { path: "consumer/API.md", role: "design", content: [
       apiMarkdown,
@@ -495,7 +500,7 @@ export function buildPackConsumerKit(
     templates: patternTemplates.map(({ componentIds: _componentIds, ...template }) => template),
     tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
     tokens: tokenRecords,
-    patterns: "design/patterns.json",
+    patterns: patternsFile ? "design/patterns.json" : "consumer/patterns.json",
     api: "consumer/api.json",
     apiDocs: "consumer/API.md",
     guide: "consumer/guide.md",

@@ -145,6 +145,33 @@ test("generates and validates the exact public consumer artifact graph", () => {
   ]));
 });
 
+test("materializes a referenced empty pattern file when the candidate has none", () => {
+  const snapshot = makeWorkspace();
+  const candidate = makeCandidate(snapshot);
+  const { files, manifest } = buildPackConsumerKit(candidate);
+  assert.equal(manifest.patterns, "consumer/patterns.json");
+  assert.ok(files.some((file) => file.path === manifest.patterns));
+  validatePackConsumerManifest(manifest, candidate, new Map([
+    ...candidate.files.map((file) => [file.path, file.content] as const),
+    ...files.map((file) => [file.path, file.content] as const),
+  ]));
+});
+
+test("uses raw region IDs as the public template slot keys", () => {
+  const { candidate } = consumerCandidate();
+  const { files, manifest } = buildPackConsumerKit(candidate);
+  const template = manifest.templates![0]!;
+  const contentSlot = template.slots.find((slot) => slot.regionId === "content");
+  assert.equal(contentSlot?.slotName, "content");
+  assert.equal(template.api.slots.find((slot) => slot.name === "content")?.name, "content");
+
+  const source = files.find((file) => file.path === template.sourcePath)!.content;
+  const example = files.find((file) => file.path === template.examplePath)!.content;
+  assert.match(source, /"content": React\.ReactNode/u);
+  assert.match(source, /slots\?\.\["content"\]/u);
+  assert.match(example, /"content": <div>New scenario content<\/div>/u);
+});
+
 test("checks new offline composition separately from capture fidelity", () => {
   const { candidate } = consumerCandidate();
   const { manifest } = buildPackConsumerKit(candidate);
