@@ -1098,6 +1098,10 @@ const referenceBrowser = new ReferenceBrowserController({
   onCursorOverlayLayoutChanged: (window, browserId) => {
     agentCursorOverlays.get(window.id)?.sync(browserId);
   },
+  isSharedWithLiveAgentRequest: (window, browserId) => {
+    const state = browserAgentControls.get(window.id)?.state();
+    return Boolean(state?.sharing && state.browserId === browserId);
+  },
   onSessionClosed: (details) => {
     void copilot.recordLifecycle("reference-browser-closed", details).catch(() => undefined);
   },
@@ -1878,6 +1882,7 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    packWorkspaces.closeForWindow(window as ReferenceBrowserWindow);
     agentCursorOverlays.get(window.id)?.dispose();
     agentCursorOverlays.delete(window.id);
     void packPreviewHost.close("closed").catch((error: unknown) =>
@@ -2086,6 +2091,7 @@ ipcMain.handle("window:close-response", async (event, allowClose: unknown) => {
       quitRequested = false;
       return;
     }
+    packWorkspaces.closeForWindow(window as ReferenceBrowserWindow);
     await projectStore.withProjectWriteLock(
       () => withCurrentProjectSettingsLock(async () => {
         closeRequested = false;
@@ -2819,6 +2825,14 @@ directorSend = new DirectorSendService({
   ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
   admission: directorAdmission,
   externalClaims: () => [],
+  pendingBrowserApproval: (owner) => {
+    if (owner.ownerKind !== "pack" || !mainWindow) return null;
+    const record = browserOriginApprovals.listDecisions(mainWindow).find((item) =>
+      item.state === "pending" &&
+      item.owner.kind === "pack" &&
+      item.owner.id.replace(/^(pack|intake):/u, "") === owner.ownerId);
+    return record?.originScopeKey ? { origin: record.originScopeKey } : null;
+  },
   listTargetCandidates: async () => {
     const status = copilot.status();
     const candidates: DirectorTargetCandidate[] = [];

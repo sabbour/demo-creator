@@ -1628,9 +1628,17 @@ export class PackCreatorWorkspaceService {
 
     bindPackLibrary(window: ReferenceBrowserWindow): PackLibraryChatStateV1 {
       if (window.isDestroyed()) throw new Error("The Pack library is unavailable.");
-      if (this.packIntakes.has(window) || this.openWorkspaces.has(window)) {
-        throw new Error("Close the current Pack workspace before using library Chat.");
+      if (this.activePackChatRequests.has(window)) {
+        throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
       }
+      if (this.activePackIntakeRequests.has(window)) {
+        throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+      }
+      if (this.openWorkspaces.has(window)) this.close(window);
+      const icons = this.options.getIconCollections?.();
+      icons?.releaseWindow?.(window);
+      this.packIntakes.delete(window);
+      this.options.browserOwners.clear(window);
       this.options.browserOwners.bindLibrary(window);
       const state = this.packLibraryChatStates.get(window) ??
         packLibraryChatStateSchemaV1.parse({
@@ -1917,12 +1925,19 @@ export class PackCreatorWorkspaceService {
   ): PackIntakeStateV1 {
     const intakeId = packIdSchema.parse(intakeIdValue);
     if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
-    if (window.isDestroyed() || this.openWorkspaces.has(window) ||
-        this.activePackIntakeRequests.has(window) || this.creatingPackIntakes.has(window) ||
-        this.pendingPackIntakeWorkspaces.has(window)) {
+    if (window.isDestroyed()) {
       throw new Error("Close the current Pack workspace before starting a new Pack.");
     }
-
+    if (this.activePackChatRequests.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (this.activePackIntakeRequests.has(window) || this.creatingPackIntakes.has(window) ||
+        this.pendingPackIntakeWorkspaces.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (this.openWorkspaces.has(window)) this.close(window);
+    this.options.getIconCollections?.()?.releaseWindow?.(window);
+    this.options.browserOwners.clear(window);
     this.clearPackIntake(window);
     this.options.browserOwners.clear(window);
     const state = createPackIntakeState(intakeId, kind);
@@ -1932,9 +1947,22 @@ export class PackCreatorWorkspaceService {
 
   async openPackIntake(window: ReferenceBrowserWindow, intakeIdValue: unknown): Promise<PackIntakeStateV1> {
     const intakeId = packIdSchema.parse(intakeIdValue);
-    if (window.isDestroyed() || this.openWorkspaces.has(window) ||
-        this.activePackIntakeRequests.has(window) || this.creatingPackIntakes.has(window) ||
+    if (window.isDestroyed()) {
+      throw new Error("Close the current Pack workspace before opening a Pack intake.");
+    }
+    const current = this.packIntakes.get(window);
+    if (current?.intakeId === intakeId) return structuredClone(current);
+    if (this.activePackChatRequests.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (this.activePackIntakeRequests.has(window) || this.creatingPackIntakes.has(window) ||
         this.pendingPackIntakeWorkspaces.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (this.openWorkspaces.has(window)) this.close(window);
+    this.options.getIconCollections?.()?.releaseWindow?.(window);
+    this.options.browserOwners.clear(window);
+    if (this.openWorkspaces.has(window)) {
       throw new Error("Close the current Pack workspace before opening a Pack intake.");
     }
     const state = await this.options.store.loadPackIntake(intakeId);
@@ -3530,6 +3558,18 @@ export class PackCreatorWorkspaceService {
   }
 
   async load(window: ReferenceBrowserWindow, workspaceId: string): Promise<PackWorkspaceSnapshotV1 | null> {
+    const current = this.currentSnapshot(window);
+    if (current?.workspaceId === workspaceId) return current;
+    if (this.activePackChatRequests.has(window) || this.activePackIntakeRequests.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (current) this.close(window);
+    const icons = this.options.getIconCollections?.();
+    const openIcon = icons?.currentSnapshot(window);
+    if (openIcon && openIcon.workspaceId !== workspaceId) {
+      await icons?.close(window);
+      this.options.browserOwners.clear(window);
+    }
     const operation = this.reserveOpen(window);
     try {
       const loaded = await this.options.store.loadWorkspace(workspaceId);
@@ -7566,9 +7606,7 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackChatRequests.get(window);
     if (!active || !samePackChatBinding(active.review.binding, binding)) return;
-    this.options.downloadSources?.cancelActiveForPack(binding.workspaceId);
-    active.controller.abort();
-    if (active.completion) await active.completion;
+    throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
   }
 
   async acceptPackChatChangeSet(
@@ -9805,6 +9843,7 @@ export class PackCreatorWorkspaceService {
 
   releaseIconCollectionOwner(window: ReferenceBrowserWindow, bindingValue: unknown): void {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    if (this.activePackChatRequests.has(window)) return;
     const owner = this.options.browserOwners.getBinding(window);
     if (owner?.workspaceId === binding.workspaceId &&
         owner.revision === binding.expectedWorkspaceRevision) {
@@ -9824,7 +9863,11 @@ export class PackCreatorWorkspaceService {
     owner.workspace.service.handlePreviewClosed(binding, reason);
   }
 
-  close(window: ReferenceBrowserWindow, expectedOwner?: PackWorkspaceOwner | null): boolean {
+  close(
+    window: ReferenceBrowserWindow,
+    expectedOwner?: PackWorkspaceOwner | null,
+    force = false,
+  ): boolean {
     const owner = this.options.browserOwners.getBinding(window);
     if (expectedOwner === null && (owner || this.openWorkspaces.has(window))) return false;
     if (expectedOwner && (!owner ||
@@ -9833,7 +9876,11 @@ export class PackCreatorWorkspaceService {
         owner.ownerGeneration !== expectedOwner.ownerGeneration)) return false;
     const workspace = this.openWorkspaces.get(window);
     if (expectedOwner && owner !== workspace?.owner) return false;
+    if (!force && this.activePackChatRequests.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
     this.activePackChatRequests.get(window)?.controller.abort();
+    if (force) this.activePackChatRequests.delete(window);
     this.clearPackChatToolStatus(window);
     this.clearPendingPackChatReview(window);
     this.pendingOpens.get(window)?.unsubscribe();
@@ -9856,6 +9903,30 @@ export class PackCreatorWorkspaceService {
     });
     workspace.evidenceStore.clear();
     return true;
+  }
+
+  closeForWindow(window: ReferenceBrowserWindow): void {
+    const active = this.activePackChatRequests.get(window);
+    active?.controller.abort();
+    if (active?.completion) void active.completion.catch(() => undefined);
+    this.activePackChatRequests.delete(window);
+    const intake = this.activePackIntakeRequests.get(window);
+    intake?.controller.abort("window-closed");
+    if (intake?.completion) void intake.completion.catch(() => undefined);
+    this.activePackIntakeRequests.delete(window);
+    const library = this.activePackLibraryChatRequests.get(window);
+    library?.controller.abort("window-closed");
+    if (library?.completion) void library.completion.catch(() => undefined);
+    this.activePackLibraryChatRequests.delete(window);
+    const continuation = this.componentContinuations.get(window);
+    if (continuation) continuation.stopped = true;
+    this.componentContinuations.delete(window);
+    this.clearPackChatToolStatus(window);
+    this.close(window, undefined, true);
+    const icons = this.options.getIconCollections?.();
+    icons?.releaseWindow?.(window);
+    this.packIntakes.delete(window);
+    this.options.browserOwners.clear(window);
   }
 
   private attach(
@@ -10357,6 +10428,9 @@ export class PackCreatorWorkspaceService {
 
   private assertNoOpenWorkspace(window: ReferenceBrowserWindow): void {
     if (window.isDestroyed()) throw new Error("A destroyed window cannot open a Pack workspace.");
+    if (this.activePackChatRequests.has(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
     if (this.openWorkspaces.has(window)) {
       throw new Error("Close the current Pack workspace before opening another.");
     }

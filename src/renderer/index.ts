@@ -2502,8 +2502,13 @@ async function openLibraryConversation(item: PackWorkspaceListItemV1): Promise<v
     )
   ) return;
   await runPackOperation(async () => {
+    const preserveLiveBrowserId = item.kind === "draft"
+      ? await liveBrowserIdForPackWorkspace(item.workspaceId)
+      : item.kind === "intake"
+        ? await liveBrowserIdForPackIntake(item.intakeId)
+        : null;
     if (!packScreen) {
-      await openPackWorkspaceAction();
+      await openPackWorkspaceAction(preserveLiveBrowserId ?? undefined);
       if (!packScreen) return false;
     }
     packLibraryChatLoadGeneration += 1;
@@ -2537,6 +2542,19 @@ async function openSidebarPack(
   preserveLiveBrowserId?: string,
 ): Promise<boolean> {
   if (preserveActive && row.key === activeSidebarPackKey()) return true;
+  const requestedWorkspaceId = workspaceId === undefined
+    ? row.drafts[0]?.item.workspaceId
+    : workspaceId;
+  const requestedIntakeId = requestedWorkspaceId
+    ? null
+    : row.drafts[0]?.kind === "setup"
+      ? row.drafts[0].item.intakeId
+      : null;
+  preserveLiveBrowserId ??= requestedWorkspaceId
+    ? await liveBrowserIdForPackWorkspace(requestedWorkspaceId) ?? undefined
+    : requestedIntakeId
+      ? await liveBrowserIdForPackIntake(requestedIntakeId) ?? undefined
+      : undefined;
   const previousDestination = isHomeDestination() ? directorDestination : null;
   packLibraryChatLoadGeneration += 1;
   const opened = await runPackOperation(async () => {
@@ -5696,7 +5714,7 @@ function renderCanvasHost(): void {
     const close = browserIconButton(
       "Close browser",
       "dismiss",
-      () => { void closeM1dReferenceBrowser(); },
+      () => { void closeM1dReferenceBrowser(true); },
       m1dBrowserOperationPending,
       "close-browser-tab"
     );
@@ -5839,6 +5857,12 @@ function renderWorkspaceBreadcrumb(): void {
 }
 
 async function leavePackForListAction(): Promise<boolean> {
+  if (liveAgentBrowserId()) {
+    const message = "A Pack run is still using the browser. Stop the run or wait for it to finish.";
+    packNotice = message;
+    disposePackCreator?.showNotice(message, true);
+    return false;
+  }
   const trigger = document.activeElement as HTMLElement | null;
   const left = disposePackCreator?.openList
     ? await disposePackCreator.openList()
@@ -16234,6 +16258,32 @@ async function openPackWorkspace(): Promise<void> {
   await openPackWorkspaceAction();
 }
 
+function liveAgentBrowserId(): string | null {
+  const browserId = m1dReferenceBrowserState?.browserId;
+  return browserId && m1dBrowserAgentState.sharing &&
+      m1dBrowserAgentState.browserId === browserId
+    ? browserId
+    : null;
+}
+
+async function liveBrowserIdForPackWorkspace(workspaceId: string): Promise<string | null> {
+  const browserId = liveAgentBrowserId();
+  if (!browserId) return null;
+  const owner = await window.demoCreator.referenceBrowser.packOwner();
+  return owner.kind === "pack-workspace" && owner.workspaceId === workspaceId
+    ? browserId
+    : null;
+}
+
+async function liveBrowserIdForPackIntake(intakeId: string): Promise<string | null> {
+  const browserId = liveAgentBrowserId();
+  if (!browserId) return null;
+  const owner = await window.demoCreator.referenceBrowser.packOwner();
+  return owner.kind === "pack-intake" && owner.intakeId === intakeId
+    ? browserId
+    : null;
+}
+
 async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<void> {
   if (isWorkspaceBusy() || packScreen) return;
   if (!(await flushBeforeProjectSwitch())) return;
@@ -16249,6 +16299,7 @@ async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<
     await closeM1dReferenceBrowser();
     if (m1dReferenceBrowserState) throw new Error("Close the browser before opening the Pack workspace.");
   }
+
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
   packReturnComposer = {
     value: chatMessageInput.value,
@@ -16312,6 +16363,7 @@ async function runPackOperation(action: () => Promise<boolean | void>): Promise<
 
 async function closePackWorkspace(appExit = false): Promise<boolean> {
   packLibraryChatLoadGeneration += 1;
+  const liveBrowserId = appExit ? null : liveAgentBrowserId();
   let browserCloseHandled = false;
   if (packIntakeStartPromise) {
     await packIntakeStartPromise.catch(() => undefined);
@@ -16330,22 +16382,34 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
     }
     browserCloseHandled = appExit;
   }
-  if (packChatBusy && !packIntakeRequestActive) {
+  if (packChatBusy && !packIntakeRequestActive && !liveBrowserId) {
     throw new Error("Wait for Pack Chat to finish this action before leaving.");
   }
-  if (packIntakeRequestActive) await stopPackIntakeRequest();
-  if (packChatRequestActive) await stopPackChatRequest();
+  if (packIntakeRequestActive && !liveBrowserId) await stopPackIntakeRequest();
+  if (packChatRequestActive && !liveBrowserId) await stopPackChatRequest();
   if (!cancelVoiceBeforeComposerSwitch()) return false;
-  if (!browserCloseHandled) {
+  if (appExit) {
     await flushPackChatDraft();
     await m1dBrowserOpening;
     if (m1dReferenceBrowserState) {
-      await closeM1dReferenceBrowser();
+      await closeM1dReferenceBrowser(true);
+      if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
+    }
+  } else if (liveBrowserId) {
+    m1dBrowserPaneOpen = false;
+    m1dBrowserTabActive = false;
+  } else if (!browserCloseHandled) {
+    await flushPackChatDraft();
+    await m1dBrowserOpening;
+    if (m1dReferenceBrowserState) {
+      await closeM1dReferenceBrowser(appExit);
       if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
     }
   }
   const workspaceSnapshot = packChatWorkspaceSnapshot;
-  if (workspaceSnapshot && "kind" in workspaceSnapshot) {
+  if (liveBrowserId) {
+    // Keep the main-process workspace owner bound while its background run uses the browser.
+  } else if (workspaceSnapshot && "kind" in workspaceSnapshot) {
     const owner = await window.demoCreator.packWorkspace.owner();
     if (owner.workspaceId !== workspaceSnapshot.workspaceId ||
         owner.revision !== workspaceSnapshot.revision) {
@@ -16366,12 +16430,16 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
       if (!closed) throw new Error("The Pack workspace owner changed.");
     }
   }
-  if (packIntakeState) {
+  if (packIntakeState && !liveBrowserId) {
     await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
     packIntakeState = null;
     packIntakeReview = null;
     packIntakeRequestActive = false;
     packIntakeRequestId = null;
+  }
+  if (liveBrowserId) {
+    m1dBrowserPaneOpen = false;
+    m1dBrowserTabActive = false;
   }
   disposePackCreator?.();
   disposePackCreator = null;
@@ -16999,6 +17067,9 @@ function renderContent(): void {
           renderChatPanel();
         },
         onStartPackIntake: async (kind = "components") => {
+          if (liveAgentBrowserId()) {
+            throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+          }
           if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
           m1dBrowserPaneOpen = false;
           m1dBrowserTabActive = false;
@@ -17106,8 +17177,13 @@ function renderContent(): void {
         beforeCloseWorkspace: async (appExit = false) => {
           await flushPackChatDraft();
           await m1dBrowserOpening;
-          if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
-          if (!appExit && m1dReferenceBrowserState) {
+          if ((appExit || !liveAgentBrowserId()) && m1dReferenceBrowserState) {
+            await closeM1dReferenceBrowser(appExit);
+          } else {
+            m1dBrowserPaneOpen = false;
+            m1dBrowserTabActive = false;
+          }
+          if (!liveAgentBrowserId() && !appExit && m1dReferenceBrowserState) {
             throw new Error("Close the shared browser before closing the Pack workspace.");
           }
         },
@@ -19427,8 +19503,10 @@ function renderContent(): void {
         packChatWorkspaceSnapshot?.workspaceId === record.canvas.packWorkspaceId
       ) return;
       await runPackOperation(async () => {
+        const preserveLiveBrowserId =
+          await liveBrowserIdForPackWorkspace(record.canvas.packWorkspaceId!);
         if (!packScreen) {
-          await openPackWorkspaceAction();
+          await openPackWorkspaceAction(preserveLiveBrowserId ?? undefined);
           if (!packScreen) return false;
         }
         if (
@@ -21431,7 +21509,7 @@ async function sendM1dReviewedPage(): Promise<void> {
   });
 }
 
-async function closeM1dReferenceBrowser(): Promise<void> {
+async function closeM1dReferenceBrowser(explicit = false): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
     if (!state) {
@@ -21442,7 +21520,7 @@ async function closeM1dReferenceBrowser(): Promise<void> {
     }
     m1dBrowserCleanup.remember(state.browserId);
     updateM1dCleanupButton();
-    const result = await window.demoCreator.referenceBrowser.close(state.browserId);
+    const result = await window.demoCreator.referenceBrowser.close(state.browserId, explicit);
     m1dBrowserCleanup.complete(state.browserId, result);
     updateM1dCleanupButton();
     const closedCurrentBrowser =

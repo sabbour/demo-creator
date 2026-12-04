@@ -484,7 +484,7 @@ export interface ReferenceBrowserApi {
   focus(browserId: string): Promise<void>;
   captureLocal(browserId: string): Promise<ReferenceBrowserCapture>;
   cancel(browserId: string): Promise<ReferenceBrowserCloseResult>;
-  close(browserId: string): Promise<ReferenceBrowserCloseResult>;
+  close(browserId: string, explicit?: boolean): Promise<ReferenceBrowserCloseResult>;
   pendingCleanup(): Promise<string[]>;
   canShowOverlay(browserId: string | null): Promise<boolean>;
   retryCleanup(browserId: string): Promise<ReferenceBrowserCloseResult>;

@@ -677,6 +677,8 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
     leavePackForListAction: async () => true,
     packIntakeState: null,
     packChatWorkspaceSnapshot: null,
+    liveBrowserIdForPackWorkspace: async () => null,
+    liveBrowserIdForPackIntake: async () => null,
     disposePackCreator: {
       openIntake: () => { opened.push("intake:fluent-intake"); },
       openWorkspace: (snapshot: Record<string, any>) => { opened.push(`workspace:${snapshot.workspaceId}`); },
@@ -1189,7 +1191,19 @@ test("Project and Pack creation screens use matching labels and empty states", (
     assert.match(source, /"Project agent"/);
     assert.doesNotMatch(source, /Welcome Chat|Welcome chat|Setup chat|Packs chat/);
     assert.doesNotMatch(pack, /onFocusPackChat\?\.\("Describe the Pack, including a source URL/);
-    assert.match(source, /onStartPackIntake[\s\S]*closeM1dReferenceBrowser/);
+    assert.match(source, /onStartPackIntake[\s\S]*liveAgentBrowserId[\s\S]*closeM1dReferenceBrowser/);
+});
+
+test("Pack navigation preserves a live shared browser and reserves close for the explicit button", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /function liveAgentBrowserId\(\): string \| null[\s\S]*m1dBrowserAgentState\.sharing/);
+  assert.match(source, /async function closePackWorkspace[\s\S]*if \(liveBrowserId\)[\s\S]*m1dBrowserPaneOpen = false;[\s\S]*m1dBrowserTabActive = false;/);
+  assert.match(source, /async function closePackWorkspace[\s\S]*if \(liveBrowserId\) \{[\s\S]*\} else if \(workspaceSnapshot/);
+  assert.match(source, /Close browser"[\s\S]*closeM1dReferenceBrowser\(true\)/);
+  assert.match(source, /async function closePackWorkspace[\s\S]*if \(appExit\)[\s\S]*closeM1dReferenceBrowser\(true\)/);
+  assert.match(source, /beforeCloseWorkspace[\s\S]*appExit \|\| !liveAgentBrowserId\(\)[\s\S]*closeM1dReferenceBrowser\(appExit\)/);
+  assert.match(source, /openSidebarPack[\s\S]*liveBrowserIdForPackWorkspace[\s\S]*openPackWorkspaceAction\(preserveLiveBrowserId\)/);
+  assert.match(source, /openConversationRecord[\s\S]*liveBrowserIdForPackWorkspace[\s\S]*openPackWorkspaceAction\(preserveLiveBrowserId/);
 });
 
 test("Director overview uses compact prototype controls and failure-aware cards", () => {

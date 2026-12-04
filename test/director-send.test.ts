@@ -22,6 +22,57 @@ test("Director resolves icon inventory to the icon Pack agent", () => {
   assert.equal(directorPackTaskName("components"), "pack-components-chat");
 });
 
+test("Director Pack entries show a pending browser approval blocker", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-approval-"));
+  const service = new DirectorSendService({
+    userDataDirectory: dir,
+    resolveOwner: async () => makeIconPackOwner(),
+    prepareOwnerRequest: async (_owner, request) => ({
+      instructions: "instructions",
+      payloadPreview: request.message,
+      summary: "Azure Icons",
+      preparedHandle: {},
+    }),
+    dispatchOwnerRequest: async () => ({ accepted: true }),
+    pendingBrowserApproval: () => ({ origin: "https://icons.example.test" }),
+    runCoordinationTurn: async (turn) => {
+      const state = turn.tools.find((tool) => tool.name === "director_get_work_state")!;
+      const coordinate = turn.tools.find((tool) => tool.name === "director_coordinate_request")!;
+      const snapshot = await state.handler!(undefined as never, {} as never) as {
+        snapshotRevision: number;
+      };
+      await coordinate.handler!({
+        snapshotRevision: snapshot.snapshotRevision,
+        action: "start",
+        reasonCode: "eligible",
+      }, {} as never);
+    },
+  });
+  try {
+    const prepared = await service.prepareSend({
+      target: {
+        kind: "pack",
+        packId: "icon-workspace-1",
+        lifecycle: "draft",
+        workspaceId: "icon-workspace-1",
+      },
+      message: "Import icons.",
+      modelId: "model",
+    });
+    const result = await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    const entry = (await service.load()).entries[0];
+    assert.equal(
+      result.status === "running" ? entry?.blockerMessage : result.blockerMessage,
+      "Waiting for your approval to open https://icons.example.test. Open the Decision inbox.",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("Director coordination records a typed worker plan without starting it", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-worker-plan-"));
   const proposed = {

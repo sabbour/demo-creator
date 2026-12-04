@@ -55,8 +55,12 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.captureLocal(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.cancel, 1, (window, args) =>
     options.controller.cancel(window, requireBrowserId(args[0])));
-  handle(referenceBrowserChannels.close, 1, (window, args) =>
-    options.controller.close(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.close, 2, (window, args) => {
+    if (args[1] !== undefined && typeof args[1] !== "boolean") {
+      throw new Error("The browser close request is invalid.");
+    }
+    return options.controller.close(window, requireBrowserId(args[0]), args[1] === true);
+  });
   handle(referenceBrowserChannels.pendingCleanup, 0, (window) =>
     options.controller.listPendingCleanup(window));
   handle(referenceBrowserChannels.canShowOverlay, 1, (window, args) =>

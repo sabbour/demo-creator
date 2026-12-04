@@ -182,6 +182,9 @@ export interface DirectorSendServiceOptions {
   stopOwnerRequest?(requestId: string): Promise<boolean>;
   authorizeStart?(owner: DirectorSendOwnerBinding): Promise<void>;
   externalClaims?(): readonly DirectorBoardResourceClaim[];
+  pendingBrowserApproval?(
+    owner: Pick<DirectorSendOwnerBinding, "ownerId" | "ownerKind">,
+  ): { origin: string } | null;
   admission?: DirectorAdmissionGuard;
   runCoordinationTurn(
     turn: DirectorCoordinationTurnRequest,
@@ -1355,6 +1358,15 @@ export class DirectorSendService {
     blockerMessage: string;
     blockerIds: string[];
   } {
+    const approval = this.options.pendingBrowserApproval?.(owner);
+    if (approval) {
+      return {
+        eligible: false,
+        reasonCode: "dependency",
+        blockerMessage: `Waiting for your approval to open ${approval.origin}. Open the Decision inbox.`,
+        blockerIds: [`browser-approval:${owner.ownerId}`],
+      };
+    }
     if (!owner.claimsKnown) {
       return {
         eligible: false,
@@ -1549,9 +1561,22 @@ export class DirectorSendService {
   }
 
   snapshot(): DirectorTimelineSnapshot {
+    const entries = structuredClone(this.entries).map((entry) => {
+      if (entry.ownerKind !== "pack") return entry;
+      const approval = this.options.pendingBrowserApproval?.({
+        ownerId: entry.ownerId,
+        ownerKind: entry.ownerKind,
+      });
+      return approval
+        ? {
+            ...entry,
+            blockerMessage: `Waiting for your approval to open ${approval.origin}. Open the Decision inbox.`,
+          }
+        : entry;
+    });
     return {
       revision: this.revision,
-      entries: structuredClone(this.entries),
+      entries,
       queue: structuredClone(this.persistedQueue),
     };
   }

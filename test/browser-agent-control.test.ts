@@ -391,6 +391,7 @@ test("Pack viewport screenshots fail fast while the shared browser is hidden", a
   const hidden = await screenshot({}) as { resultType: string; textResultForLlm: string };
   assert.equal(hidden.resultType, "success");
   assert.equal(page.screenshots, 1);
+  assert.equal(control.state().sharing, true);
 
   visible = true;
   (page.page as unknown as { screenshot: () => Promise<Buffer> }).screenshot = async () => {

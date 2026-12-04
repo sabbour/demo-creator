@@ -4194,6 +4194,7 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
 test("simultaneous Pack Chat sends reserve the review before admission", async () => {
   let modelCalls = 0;
   const modelStarted = deferred<void>();
+  const modelResult = deferred<{ message: string; changeSet: null }>();
   const modelResponse = deferred<unknown>();
   const harness = createHarness(
     async () => null,
@@ -4557,6 +4558,12 @@ test("stopping icon Pack Chat through IPC preserves the unsent draft", async () 
     candidateHash: null,
     browserEpoch: null,
   };
+  harness.browserOwners.bind(
+    harness.window,
+    iconSnapshot.workspaceId,
+    iconSnapshot.revision,
+    realpathSync("."),
+  );
   try {
     const review = await invoke(packCreatorIpcChannels.chatPrepare, {
       binding,
@@ -4578,18 +4585,16 @@ test("stopping icon Pack Chat through IPC preserves the unsent draft", async () 
   }
 });
 
-test("closing an icon workspace stops its active Pack Chat request", async () => {
+test("closing an icon workspace keeps its active Pack Chat request", async () => {
   const modelStarted = deferred<void>();
+  const modelResult = deferred<{ message: string; changeSet: null }>();
   const iconSnapshot = makeIconChatSnapshot();
   let closed = false;
   let iconService: PackIconCollectionWorkspaceService | null = null;
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined, undefined,
-    async (_prompt, _modelId, signal) => new Promise((resolve) => {
+    async (_prompt, _modelId, _signal) => new Promise((resolve) => {
       modelStarted.resolve();
-      signal.addEventListener("abort", () => resolve({
-        message: "A late response.",
-        changeSet: null,
-      }), { once: true });
+      void modelResult.promise.then(resolve);
     }),
     () => iconService);
   iconService = {
@@ -4623,6 +4628,12 @@ test("closing an icon workspace stops its active Pack Chat request", async () =>
     candidateHash: null,
     browserEpoch: null,
   };
+  harness.browserOwners.bind(
+    harness.window,
+    iconSnapshot.workspaceId,
+    iconSnapshot.revision,
+    realpathSync("."),
+  );
   try {
     const review = await invoke(packCreatorIpcChannels.chatPrepare, {
       binding,
@@ -4631,15 +4642,135 @@ test("closing an icon workspace stops its active Pack Chat request", async () =>
     }) as { reviewId: string };
     const sending = invoke(packCreatorIpcChannels.chatSend, { binding, reviewId: review.reviewId });
     await modelStarted.promise;
-    await invoke(packIconCollectionIpcChannels.close, binding);
+    await assert.rejects(
+      invoke(packIconCollectionIpcChannels.close, binding),
+      /still using the browser/u,
+    );
     const state = harness.chatStates.get(iconSnapshot.workspaceId);
-    assert.equal(closed, true);
-    assert.equal(state?.draft, "");
-    assert.deepEqual(state?.messages.map((message) => message.status), ["stopped", "stopped"]);
+    assert.equal(closed, false);
+    assert.equal(state?.messages[0]?.status, "sending");
+    assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, iconSnapshot.workspaceId);
+    assert.throws(
+      () => harness.service.startPackIntake(harness.window, "other-intake"),
+      /still using the browser/u,
+    );
+    await assert.rejects(
+      harness.service.load(harness.window, "other-workspace"),
+      /still using the browser/u,
+    );
+    modelResult.resolve({ message: "A completed response.", changeSet: null });
     await sending;
-    assert.equal(state?.messages.some((message) => message.text === "A late response."), false);
   } finally {
     unregister();
+    harness.destroy();
+  }
+});
+
+test("loading the active Pack reattaches while another Pack stays blocked", async () => {
+  const modelStarted = deferred<void>();
+  const modelResult = deferred<{ message: string; changeSet: null }>();
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      modelStarted.resolve();
+      return modelResult.promise;
+    },
+  );
+  try {
+    const snapshot = harness.service.create(harness.window, makeBrief());
+    const binding = makeBinding(snapshot);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Keep this workspace running.",
+      modelId: "model-live",
+    });
+    const sending = harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+    await modelStarted.promise;
+
+    assert.equal(
+      (await harness.service.load(harness.window, snapshot.workspaceId))?.workspaceId,
+      snapshot.workspaceId,
+    );
+    await assert.rejects(
+      harness.service.load(harness.window, "other-workspace"),
+      /still using the browser/u,
+    );
+    modelResult.resolve({ message: "Completed.", changeSet: null });
+    await sending;
+  } finally {
+    harness.destroy();
+  }
+});
+
+test("window close releases a live Pack without waiting for its model", async () => {
+  const modelStarted = deferred<void>();
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      modelStarted.resolve();
+      return new Promise(() => {});
+    },
+  );
+  const snapshot = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(snapshot);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Run until the window closes.",
+    modelId: "model-live",
+  });
+  void harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+
+  harness.service.closeForWindow(harness.window);
+  assert.equal(harness.service.currentSnapshot(harness.window), null);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window), null);
+  harness.destroy();
+});
+
+test("a completed background Pack releases its stale workspace when another Pack opens", async () => {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => ({ message: "Completed.", changeSet: null }),
+  );
+  try {
+    const current = harness.service.create(harness.window, makeBrief());
+    const second = { ...current, workspaceId: "workspace-second" };
+    harness.store.loadWorkspace = async (workspaceId) => workspaceId === second.workspaceId
+      ? { snapshot: second, draftPackage: null, evidence: [] }
+      : null;
+    const binding = makeBinding(current);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Finish in the background.",
+      modelId: "model-live",
+    });
+    await harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+
+    const reopened = await harness.service.load(harness.window, second.workspaceId);
+    assert.equal(reopened?.workspaceId, second.workspaceId);
+    assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, second.workspaceId);
+  } finally {
     harness.destroy();
   }
 });

@@ -398,6 +398,7 @@ export interface ReferenceBrowserControllerOptions {
   /** Receives the reason and call path of each closed browser session, for diagnostics. */
   onSessionClosed?(details: { sourceKind: string; reason: string; callPath: string }): void;
   onCursorOverlayLayoutChanged?(window: ReferenceBrowserWindow, browserId: string): void;
+  isSharedWithLiveAgentRequest?(window: ReferenceBrowserWindow, browserId: string): boolean;
 }
 
 export class ReferenceBrowserController {
@@ -3020,7 +3021,15 @@ export class ReferenceBrowserController {
     }
   }
 
-  async cancel(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {
+  async cancel(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+  ): Promise<ReferenceBrowserCloseResult> {
+    const activeSession = this.sessions.get(browserId);
+    if (activeSession?.window === window &&
+        this.options.isSharedWithLiveAgentRequest?.(window, browserId)) {
+      throw new Error("The shared browser is still in use by a Pack run.");
+    }
     const session = this.sessions.get(browserId);
     if (!session) {
       const pending = this.pendingProfileCleanup.get(browserId);
@@ -3036,8 +3045,28 @@ export class ReferenceBrowserController {
     return this.closeSession(session);
   }
 
-  async close(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {
-    return this.cancel(window, browserId);
+  async close(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+    explicit = false,
+  ): Promise<ReferenceBrowserCloseResult> {
+    const session = this.sessions.get(browserId);
+    if (!explicit && session?.window === window &&
+        this.options.isSharedWithLiveAgentRequest?.(window, browserId)) {
+      throw new Error("The shared browser is still in use by a Pack run.");
+    }
+    if (!session) {
+      const pending = this.pendingProfileCleanup.get(browserId);
+      if (pending) {
+        if (pending.window !== window) throw new Error("This browser belongs to another window.");
+        return this.closeSession(pending);
+      }
+      return this.closeResults.get(browserId)
+        ? await this.closeResults.get(browserId)!
+        : { kind: "closed" };
+    }
+    if (session.window !== window) throw new Error("This browser belongs to another window.");
+    return this.closeSession(session);
   }
 
   listPendingCleanup(window: ReferenceBrowserWindow): string[] {

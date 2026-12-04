@@ -96,8 +96,8 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.captureLocal, browserId) as Promise<ReferenceBrowserCapture>,
     cancel: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.cancel, browserId) as Promise<ReferenceBrowserCloseResult>,
-    close: (browserId: string) =>
-      ipcRenderer.invoke(referenceBrowserChannels.close, browserId) as Promise<ReferenceBrowserCloseResult>,
+    close: (browserId: string, explicit = false) =>
+      ipcRenderer.invoke(referenceBrowserChannels.close, browserId, explicit) as Promise<ReferenceBrowserCloseResult>,
     pendingCleanup: () =>
       ipcRenderer.invoke(referenceBrowserChannels.pendingCleanup) as Promise<string[]>,
     canShowOverlay: (browserId: string | null) =>

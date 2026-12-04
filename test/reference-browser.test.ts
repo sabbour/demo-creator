@@ -738,11 +738,13 @@ test("the workspace service retains its browser across same-workspace revisions"
   const initialHost = new FakeHost();
   const hosts: FakeHost[] = [initialHost];
   let hostConstructed = false;
+  let sharedWithLiveAgent = false;
   let profile = "";
   const controller = new ReferenceBrowserController({
     tempDirectory: root,
     fixtures: new Map([["synthetic-reference", fixture]]),
     packOwners: owners,
+    isSharedWithLiveAgentRequest: () => sharedWithLiveAgent,
     openPackReference: async (actual) => {
       assert.equal(actual, binding);
       return "http://127.0.0.1:4242/local";
@@ -1094,6 +1096,7 @@ async function makePackBrowserHarness(
   const initialHost = new FakeHost();
   const hosts: FakeHost[] = [initialHost];
   let hostConstructed = false;
+  let sharedWithLiveAgent = false;
   const host = new FakeHost();
   let profile = "";
   let nativeOptions: unknown;
@@ -1101,6 +1104,7 @@ async function makePackBrowserHarness(
     tempDirectory: root,
     fixtures: new Map([["synthetic-reference", fixture]]),
     packOwners: owners,
+    isSharedWithLiveAgentRequest: () => sharedWithLiveAgent,
     openPackReference: async (actual, referenceId) => {
       assert.equal(actual, binding);
       assert.equal(referenceId, "source-1");
@@ -1137,12 +1141,31 @@ async function makePackBrowserHarness(
   };
   return {
     root, workspace, window, owners, binding, hosts, get host() { return hosts[0]!; }, controller, action,
+    setSharedWithLiveAgent(value: boolean) { sharedWithLiveAgent = value; },
     get profile() { return profile; },
     get nativeOptions() { return nativeOptions; }
   };
 }
 
 test("Pack startup selects native author sign-in with and without agent control", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(opened.kind, "ready");
+  h.setSharedWithLiveAgent(true);
+  await assert.rejects(
+    h.controller.close(h.window, opened.browserId),
+    /still in use by a Pack run/u,
+  );
+  await assert.rejects(
+    h.controller.cancel(h.window, opened.browserId),
+    /still in use by a Pack run/u,
+  );
+  assert.equal(h.host.closed, false);
+  assert.deepEqual(await h.controller.close(h.window, opened.browserId, true), { kind: "closed" });
+  assert.equal(h.host.closed, true);
+});
+
+test("Pack startup records native author sign-in options with and without agent control", async (t) => {
   for (const agentControlPort of [undefined, 43210]) {
     const h = await makePackBrowserHarness(t, undefined, false, agentControlPort);
     const opened = await h.controller.openPackReference(h.window, h.action);

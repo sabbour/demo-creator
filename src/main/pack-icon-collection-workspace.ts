@@ -551,7 +551,9 @@ export class PackIconCollectionWorkspaceService {
       this.options.onSnapshot(window, alreadyOpen.snapshot);
       return alreadyOpen.snapshot;
     }
-    this.assertNoOpenWorkspace(window);
+    if (alreadyOpen && !window.isDestroyed()) {
+      if (!await this.close(window)) throw new Error("The current Pack workspace could not be closed.");
+    }
     const loaded = await this.options.store.load(workspaceId);
     if (!loaded) return null;
     const workspace: OpenIconWorkspace = loaded;
@@ -601,6 +603,16 @@ export class PackIconCollectionWorkspaceService {
 
   currentSnapshot(window: ReferenceBrowserWindow): PackIconCollectionWorkspaceSnapshotV2 | null {
     return this.open.get(window)?.snapshot ?? null;
+  }
+
+  releaseWindow(window: ReferenceBrowserWindow): void {
+    const task = this.tasks.get(window);
+    task?.controller.abort();
+    this.tasks.delete(window);
+    const workspace = this.open.get(window);
+    if (workspace) this.byId.delete(workspace.snapshot.workspaceId);
+    this.open.delete(window);
+    this.invalidatePreviewHandles(window);
   }
 
   currentDirectorCreationBinding(
