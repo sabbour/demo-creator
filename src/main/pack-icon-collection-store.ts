@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import {
   packIconCollectionWorkspaceSnapshotSchemaV2,
+  selectPackIconPreviewAssets,
   type PackIconCollectionDraftListItemV2,
   type PackIconCollectionDraftPackageV2,
   type PackIconCollectionWorkspaceSnapshotV2,
@@ -364,7 +365,20 @@ export class PackIconCollectionStore {
         if (entry.name !== path.basename(this.workspaceDirectory(snapshot.workspaceId))) {
           throw new Error("The saved icon Pack folder does not match its record.");
         }
-        if (!await this.load(snapshot.workspaceId)) throw new Error("The saved icon Pack could not be loaded.");
+        const loaded = await this.load(snapshot.workspaceId);
+        if (!loaded) throw new Error("The saved icon Pack could not be loaded.");
+        const sourceById = new Map(loaded.assets.map((asset) => [asset.assetId, asset.original]));
+        const previewIcons = selectPackIconPreviewAssets(
+          snapshot.assets.filter((asset) => asset.selected),
+        ).flatMap((asset) => {
+          const bytes = sourceById.get(asset.assetId);
+          return bytes ? [{
+            assetId: asset.assetId,
+            name: asset.name,
+            mime: asset.mime,
+            dataBase64: Buffer.from(bytes).toString("base64"),
+          }] : [];
+        });
         items.push({
           workspaceId: snapshot.workspaceId,
           name: snapshot.brief.product.name,
@@ -372,6 +386,7 @@ export class PackIconCollectionStore {
           packId: snapshot.candidate?.output.identity.packId ?? null,
           candidateName: snapshot.candidate?.output.identity.name ?? null,
           status: "draft",
+          ...(previewIcons.length ? { previewIcons } : {}),
         });
       } catch (error) {
         items.push({

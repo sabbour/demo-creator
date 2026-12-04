@@ -275,6 +275,7 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
         return {
           canvasWidth: host.getBoundingClientRect().width,
           contentPaddingLeft: Number.parseFloat(getComputedStyle(content).paddingLeft),
+          contentPaddingTop: Number.parseFloat(getComputedStyle(content).paddingTop),
           titleOffset,
           libraryOffset,
           overflow: Math.max(0, host.scrollWidth - host.clientWidth),
@@ -294,6 +295,7 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
       assert.equal(geometry.bodySize, "14px");
       assert.equal(geometry.inset, width <= 520 ? 12 : 24);
       assert.equal(geometry.contentPaddingLeft, 0);
+      assert.equal(geometry.contentPaddingTop, 0);
       assert.equal(geometry.titleOffset, width <= 520 ? 12 : 24);
       assert.equal(geometry.libraryOffset, width <= 520 ? 12 : 24);
       assert.equal(geometry.browseVisible, width <= 720);

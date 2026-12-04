@@ -38,6 +38,12 @@ The Pack has three states: **Building** (including discovery and download),
 Keep the last ready version usable if an edit fails. Edit through Pack Chat,
 remove icons, rename the Pack, or delete it. Edits save and rebuild automatically.
 
+Each Icon Pack row in the Pack list shows a small square preview with up to
+four icons in a 2-by-2 grid. Select the first icon from up to four different
+categories. If the Pack has fewer categories, fill the remaining cells with
+the next icons. Build the preview from icons saved in the Pack. Component
+Packs keep their current row appearance and show no icon preview.
+
 **Site approval scope:** Accepted on 2026-11-26. **Acceptance:** Planned.
 Ahmed Sabbour approved one approval per registrable domain per Pack. See
 the [ADR 0024 amendment](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md#amendment-site-approval-by-registrable-domain)
@@ -895,8 +901,8 @@ validation recovery.
 **Status:** Accepted on 2026-11-27. **Acceptance criteria:** Planned. See
 [ADR 0032](../architecture/decisions/0032-pin-local-pack-dependencies.md).
 
-**Amendment — 2026-11-27:** A finished Component Pack bundles every icon
-from each pinned icon Pack, including icons that no component uses.
+**Amendment — 2026-12-03:** A finished Component Pack bundles only the
+icons that its components or templates use.
 
 Today a project can pin a Pack under PACK-30, but a Pack cannot pin
 another Pack. PACK-43's proposed direct icon reuse is for demos.
@@ -907,7 +913,7 @@ library, and **Fluent Regular** and **Fluent Filled** for the two variants
 of Fluent UI System Icons. See the
 [Fluent library split](#full-library-intake-from-a-shared-browser-page).
 Start the Azure portal dependency build after all three Packs are accepted
-in the local library. Bundle every icon from all three pins. Reuse keeps
+in the local library. Bundle the used icons from all three pins. Reuse keeps
 the original icon geometry and appearance instead of substituting a
 look-alike.
 
@@ -985,13 +991,13 @@ Return IDs and metadata, not asset bytes, paths, or capture pixels. Keep
 capture and model Send permissions unchanged.
 
 **Build and hand off.** Components reference icons by `{packId, iconId}`.
-The host resolves every icon in each pinned Pack and bundles it once by
+The host resolves the used icons in each pinned Pack and bundles each once by
 that pair. Use the existing validated icon byte path for all bundled
 icons: preserve original bytes and provenance, apply the same SVG
 sanitizer and deterministic ID transform, and check byte identity under
 PACK-4–6. Keep transformed SVG IDs distinct across Packs, even when two
 icons share an `iconId`. Preview loads icons from the finished Component
-Pack, not from its dependencies at runtime. If the full inventory fails validation or exceeds a
+Pack, not from its dependencies at runtime. If a used icon fails validation or the bundle exceeds a
 [Component Pack limit](./product-pack-format.md#pack-exchange-accepted),
 report the reason and refuse the build rather than omit icons.
 
@@ -1002,7 +1008,7 @@ prototype-building agent can select any icon in that inventory through
 the Pack runtime. Separately, list the dependency icons each public
 component and template uses, including those used by nested components or
 supported variants. The host checks that the pins match the package
-manifest, the inventory covers every icon in the pinned Packs, each
+manifest, the inventory covers every used icon in the pinned Packs, each
 bundled file matches its record, and each usage reference resolves to the
 inventory. Packs without dependencies keep their existing contracts.
 
@@ -2749,9 +2755,9 @@ late result after Stop, owner replacement, or window close.
 | PACK-55 identifies each pinned dependency. | Verify that an exact match shows the display name and version and that details show the ID and full hash. Remove the exact match, then supply a record with the same ID and version and a different hash. In both cases verify the missing-match message, retained pin, and no substitution. | Planned |
 | PACK-55 `@` references bind exact accepted icon Pack versions in Component Pack Chat. | Use local fixtures with duplicate names and multiple versions. Select by keyboard and pointer without entering a hash. Reopen the draft and verify the binding is unchanged. Check that selection does not send or pin, pasted labels stay plain text, and Send alone does not pin. Verify the review shows the Pack and version and the agent receives the exact reference. Test conflicting selections and a version removed or changed before Send or pin save. Verify the draft stays available, with no pin change or substitution. | Planned |
 | PACK-55 `@` pin edits and searches follow existing mode and cancellation rules. | Request a replacement for a pinned version. Check Interactive review where required, no writes in Plan, and the existing validated save and acceptance path in Autopilot. While the replacement is pending, verify search does not return old-version results for it. After its exact pin is saved, find an icon unique to the new version. Delay pin save and search completion; exercise Stop, an owner or draft binding change, revocation of a permission the action requires, and rejection in the existing review. Verify no late pin write, search, or result from the invalidated request. | Planned |
-| PACK-55 finds and bundles every icon from each pinned icon Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG, including one that no component uses. Compare the bundle and consumer inventory with the pinned icon inventories. Verify original bytes, provenance, and unique transformed IDs. Reject missing icons, conflicting pins, and usage references outside the inventory. Build a prototype offline that uses a bundled icon absent from all component and template usage records. | Planned |
+| PACK-55 finds and bundles icons used by each Component Pack. | Search a local fixture by name, category, and keyword. Match a captured icon at its captured size. Include a tie, a no-match case, and the same icon ID in two Packs. Reject an out-of-scope capture and an unsafe SVG. Compare the bundle and consumer inventory with component and template usage. Verify original bytes, provenance, and unique transformed IDs. Reject missing or unused bundled icons, conflicting pins, and usage references outside the inventory. Build a prototype offline with a used bundled icon. | Planned |
 | PACK-55 protects pinned versions and refuses invalid dependencies. | Verify that the library lists saved draft and accepted dependents and blocks deletion. Test a missing Pack and the right ID/version with changed content. Verify the error, gate refusal, and no fallback. Upgrade deliberately, rerun the build and comparisons, and verify that earlier accepted pins stay unchanged. Repeat with a version that removes a used icon; verify that no replacement is chosen silently. | Planned |
-| PACK-55 bundles Azure Icons, Fluent Regular, and Fluent Filled in the finished Azure portal Pack. | Reconcile each accepted inventory and its named safety exclusions with the corresponding IconCloud source. Verify the finished Component Pack bundles every icon from all three pinned versions, including unreferenced icons. Record package size. Verify that exceeding a limit or missing any of the three exact accepted versions blocks the build rather than truncating or substituting an inventory. | Planned |
+| PACK-55 bundles used icons from Azure Icons, Fluent Regular, and Fluent Filled in the finished Azure portal Pack. | Reconcile each accepted inventory and its named safety exclusions with the corresponding IconCloud source. Verify the finished Component Pack bundles exactly the icons used by components and templates from all three pinned versions. Record package size. Verify that exceeding a limit or missing any required used icon blocks the build rather than truncating or substituting an inventory. | Planned |
 | PACK-55 improves icon fidelity across the Azure portal Pack's captured page patterns. | Compare the same icon regions before and after reuse for every captured page pattern, at the same profile and pixel size. Report differing and compared pixels per icon and per pattern, then report the aggregate. Record captured patterns with no icon regions. Require verified use of Azure and Fluent icons and a lower aggregate differing-pixel ratio. Keep PACK-51's full comparison gate unchanged. | Planned |
 | The Component Pack editor opens in Overview and links to review work. | Open a saved fixture Pack. Verify the breadcrumb, Editor and Browser tabs, and all Browse Pack sections. Verify counts, review queue actions, linked page thumbnails, and design swatches. Use **View comparison** and verify it opens the affected case. | Planned |
 | The Component Pack editor shows measured design values and rendered component states. | Inspect every design category and play a motion sample with and without reduced motion. Use the full state grid, change variants and profiles, and check that the selected state opens its comparison below the grid. Inspect named parts and sample-value markers. | Planned |
@@ -2900,7 +2906,7 @@ pipeline.
 13. **Resolved — 2026-11-27 (PACK-55):** Measure the Azure portal Pack's
     icon fidelity across every captured page pattern. Start the dependency
     build after Azure Icons, Fluent Regular, and Fluent Filled are accepted
-    as local icon Packs. Bundle every icon from all three pins.
+    as local icon Packs. Bundle the used icons from all three pins.
 
 The [2026-11-19 local design decision](#pack-43--standalone-icon-only-collections)
 settles the Pack representation and intake design. Questions 10 and 11 remain

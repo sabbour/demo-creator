@@ -308,6 +308,10 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
     assert.match(packComponents.taskInstructions,
       /`canvas_get_state` once when this request starts[\s\S]*only after a Canvas or workspace write/u);
+    assert.match(packComponents.taskInstructions,
+      /handoff for the next-stage prototype-building\s+agent/u);
+    assert.match(packComponents.profile.prompt,
+      /Mixed screens must isolate each Pack's tokens, CSS, and IDs/u);
     assert.equal(packComponents.agentName, "pack-component");
     assert.equal(packComponents.profile.displayName, "Component Pack");
     assert.deepEqual(packComponents.skillNames, [

@@ -46,6 +46,7 @@ import type {
 } from "../shared/pack-creator-api.js";
 import { fluentButton, fluentIcon, fluentStaticIcon } from "./fluent.js";
 import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-preview.js";
+import { renderPackListPreview } from "./pack-list-preview.js";
 import { rendererErrorText as errorText } from "./renderer-error-text.js";
 
 export interface PackCreatorCopilotState extends CopilotStatus {
@@ -856,6 +857,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     usedByProjectCount?: number;
     name?: string;
     kind?: "components" | "icons";
+    previewIcons?: import("../shared/pack-icon-collection.js").PackIconListPreviewV1[];
   }> = [];
   let deletingPackId: {
     id: string;
@@ -2944,11 +2946,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!iconSnapshot || busy) return;
     const asset = iconSnapshot.assets.find((item) => item.assetId === assetId);
     if (!asset || !asset.selected || asset.safety.status !== "passing") {
+      if (pendingPackagedPreview?.assetId === assetId) pendingPackagedPreview = null;
       setNotice("Select a safe icon before opening its preview.", true);
       render();
       return;
     }
     if (variant === "packaged" && !iconSnapshot.candidate?.packageContentHash) {
+      if (pendingPackagedPreview?.assetId === assetId) pendingPackagedPreview = null;
       setNotice("Build the icon Pack before opening a packaged preview.", true);
       render();
       return;
@@ -2983,7 +2987,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         pendingPackagedPreview = null;
       }
     } catch (error) {
-      if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
+      if (iconOperationIsCurrent(token)) {
+        setNotice(errorText(error), true);
+        // render() retries a pending packaged preview; a failed attempt must not loop.
+        if (pendingPackagedPreview?.assetId === assetId) pendingPackagedPreview = null;
+      }
     } finally {
       if (iconOperationIsCurrent(token)) {
         busy = "";
@@ -6189,19 +6197,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
       for (const draft of iconDrafts) {
         const row = node("li", undefined, "pack-library-item");
+        const preview = renderPackListPreview(draft.previewIcons);
+        if (preview) row.classList.add("pack-library-item-has-preview");
         const details = node("div", undefined, "pack-library-item-details");
         details.append(node("strong", draft.name || "Unreadable icon collection"));
         details.append(node("span", "Icon collection", "pack-library-kind"));
         if (draft.status === "invalid") {
           details.append(node("span", "Needs attention", "pack-library-status"));
-          row.append(details, node(
+          row.append(preview ?? details, ...(preview ? [details] : []), node(
             "p",
             draft.diagnostic ?? "This draft cannot be opened.",
             "pack-notice-warning",
           ), deletePackControl(draft.workspaceId, draft.name || "Unreadable icon collection"));
           appendPackDeleteConfirmation(row, draft.workspaceId);
         } else {
-          row.append(details, actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
+          row.append(preview ?? details, ...(preview ? [details] : []), actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-icon-draft-${draft.workspaceId}`,
           }));
@@ -6225,7 +6235,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           `Accepted Â· version ${record.version} Â· ${new Date(record.acceptance.acceptedAt).toLocaleDateString()}`,
           "pack-library-status",
         ));
-        row.append(details, actionButton(
+        const preview = renderPackListPreview(record.previewIcons);
+        if (preview) row.classList.add("pack-library-item-has-preview");
+        row.append(preview ?? details, ...(preview ? [details] : []), actionButton(
           acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Openingâ€¦" : "Open",
           () => { void openAcceptedPack(record); },
           {
@@ -6332,7 +6344,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           return;
         }
         for (const dependent of dependents) {
-          dependentList.append(node("li", `${dependent.packId} Â· version ${dependent.version}`));
+          dependentList.append(node(
+            "li",
+            `${dependent.kind === "draft" ? "Draft: " : ""}${dependent.packId} @ ${dependent.version} ` +
+              `uses ${iconPack.record.packId} @ ${dependent.dependencyVersion}`,
+          ));
         }
       }).catch(() => {
         dependentList.replaceChildren(node("li", "Dependents could not be loaded."));

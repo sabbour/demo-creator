@@ -34,6 +34,7 @@ wider system remains proposed, it tailors them for a target system:
 | [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | M1 Demo schema and authoring; later pipeline stages, capture slot, and authoring interface |
 | [AI decision layer](../specs/ai-decision-layer.md) | Model roles, confidence-based autonomy, decision catalog, preference memory, and citations |
 | [Product packs](../specs/product-packs.md) | Pack contents, agent-led authoring, build, drift watch, starter packs, and licensing |
+| [Prototype agent](../specs/prototype-agent.md) | Offline prototype authoring from exact Pack versions |
 | [Sandboxed Pack agent tools](../specs/sandboxed-pack-agent-tools.md) | Host site approval, browser intake, and offline workspace tools |
 | [Live capture browser](../specs/live-capture-browser.md) | App-owned profile, captures, agent loop, and safety |
 | [Playback and stage mode](../specs/playback-and-stage-mode.md) | Narrated, record, and stage modes, and motion rules |
@@ -431,13 +432,14 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0033](./decisions/0033-exchange-immutable-pack-versions.md) | Exchange exact accepted Pack versions as ZIP files and GitHub commits. | Accepted on 2026-11-27; acceptance Planned |
 | [ADR 0034](./decisions/0034-persistent-all-sites-pack-browser-access.md) | Store one shared [Tool permissions → Allow all](../specs/scoped-permissions.md#perm-11--shared-tool-permissions-allow-all-proposed) host preference covering browser access and tool approvals, separate from **Interactive / Plan / Autopilot** modes and controlled by in-chat menu and slash commands. | Proposed on 2026-11-29; acceptance Planned |
 | [ADR 0035](./decisions/0035-native-sdk-child-agent-tasks.md) | Run [Project child agent tasks](../specs/chat-and-agent-ui.md#conversation-ownership-and-canvas-routing--accepted) through the Copilot SDK session task API behind one main-process adapter, not A2A. Use [one persistent, resumable SDK session per Project](./decisions/0035-native-sdk-child-agent-tasks.md#amendment-persistent-and-resumable-sessions). | Decision and session resume amendment accepted on 2026-11-30; acceptance Planned |
-| [ADR 0036](./decisions/0036-chief-director-owner-routing.md) | Route fresh Chief Director requests through existing Project and Pack owners. Keep the display timeline out of model input. | Proposed; acceptance Planned |
+| [ADR 0036](./decisions/0036-chief-director-owner-routing.md) | Route fresh Chief Director requests through existing Project and Pack owners. Keep the display timeline out of model input. | Accepted; acceptance Planned |
 | [ADR 0037](./decisions/0037-project-board-queues.md) | Keep one [Task board queue](../specs/chat-and-agent-ui.md#board-managed-project-queue) per Project. Run eligible tickets in separate Project-owned sessions, including in parallel within one Project. Share admission with Director Send and keep Stop with the owning Project. | Accepted; acceptance Planned |
 | [ADR 0038](./decisions/0038-app-owned-working-file-snapshots.md) | Edit app-owned Project and Pack working snapshots, not immutable bases or Git worktrees. | Proposed; acceptance Planned |
 | [ADR 0039](./decisions/0039-managed-project-import.md) | Import supported Projects and declared local assets into a managed destination without changing identity. | Proposed; acceptance Planned |
 | [ADR 0040](./decisions/0040-chief-director-admission.md) | Let the Chief Director coordinate requests and report owner progress. Main enforces start, queue, and permission rules. | Accepted; acceptance Planned |
 | [ADR 0041](./decisions/0041-director-creation-before-owner-routing.md) | Confirm creation and disclosed work in Director. Commit through the owner service and track each confirmed start through Director admission. | Proposed; acceptance Planned |
-| [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Director workers in isolated owner sessions. Reuse SDK execution and recovery with shared admission and per-worker controls. | Proposed; acceptance Planned |
+| [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Project and Pack workers in isolated Director sessions. Director handles Library functions directly. | Accepted; acceptance Planned |
+| [ADR 0043](./decisions/0043-prototype-workspace-owner.md) | Give each Prototype its own workspace owner and run its Director workers within that boundary. | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

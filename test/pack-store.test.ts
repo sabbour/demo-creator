@@ -1142,11 +1142,13 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.ok(gaps.some((gap) => gap.includes("Motion durations and easing")));
   assert.ok(gaps.some((gap) => gap.includes("Settings pages: the absence needs reviewed evidence")));
 
-  await assert.rejects(service.buildForComponentAgent(makeBinding(planned), false), /compare a separate reviewed screenshot/u);
+  await assert.rejects(service.buildForComponentAgent(makeBinding(planned), false),
+    /Overview: add a current comparison for the default state\./u);
   const buildsBefore = builds;
   const built = await service.buildForComponentAgent(makeBinding(planned), true);
   assert.equal(built.build?.status, "succeeded");
-  await assert.rejects(service.buildForComponentAgent(makeBinding(built), false), /Pattern overview-1/u);
+  await assert.rejects(service.buildForComponentAgent(makeBinding(built), false),
+    /Overview 1: add a current comparison for this page state\./u);
   const comparison = {
     status: "matched" as const, threshold: 0.01, colorThreshold: 0.1,
     width: 1, height: 1, comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0,
@@ -1193,7 +1195,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   assert.deepEqual(complete.patternFidelity?.map((item) => [item.patternId, item.evidenceId]), [
     ["overview-0", "evidence-primary"], ["overview-0", "evidence-second"], ["overview-1", "evidence-second"],
   ]);
-  assert.match(componentPackCoverage(complete).residualGaps[0] ?? "", /overview-1.*structure differs/u);
+  assert.match(componentPackCoverage(complete).residualGaps[0] ?? "", /^Overview 1: The page or form structure differs/u);
   assert.equal(service.libraryAcceptanceData(makeBinding(complete)).canAccept, false);
   await service.saveDraft(makeBinding(complete));
   const stored = await store.loadWorkspace(workspace.workspaceId);

@@ -229,10 +229,13 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     usedByProjectCount?: number;
     name?: string;
     kind?: "components" | "icons";
+    previewIcons?: import("./pack-icon-collection.js").PackIconListPreviewV1[];
   }>>;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
   listPackDependencies(query: string): Promise<import("./pack-creator-api.js").PackDependencyChoiceV1[]>;
-  listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>>;
+  listPackDependents(packId: string): Promise<Array<{
+    packId: string; version: string; dependencyVersion: string; kind?: "draft" | "accepted";
+  }>>;
   savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
   savePackCandidate(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
   startPackCreationTask(

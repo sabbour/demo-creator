@@ -359,7 +359,11 @@ function buildDraftPackage(
     inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
   }
   if (output.components.length > 0) {
-    const consumer = buildPackConsumerKit(output);
+    const consumer = buildPackConsumerKit(output, {
+      dependencies: output.dependencies,
+      ...(output.dependencies.length ? { componentIconUsage: [] } : {}),
+      templateIconUsage: [],
+    });
     for (const source of consumer.files) {
       const bytes = new TextEncoder().encode(source.content);
       files.push({ path: source.path, bytes });
@@ -2032,7 +2036,7 @@ export class PackCreatorService {
         blockers.push("A successful Pack build is required.");
       }
       if (this.draftPackage.manifest.dependencies.length &&
-          this.draftPackage.manifest.bundledDependencyIcons.length === 0) {
+          !this.draftPackage.manifest.consumerManifestPath) {
         blockers.push("Resolve and bundle every pinned Pack dependency before library acceptance.");
       }
       if (this.draftPackage.manifest.status !== "executable-candidate") {

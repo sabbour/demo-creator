@@ -6413,9 +6413,31 @@ export class PackCreatorWorkspaceService {
     }
   }
 
-  async listPackDependents(packId: string): Promise<Array<{ packId: string; version: string }>> {
+  async listPackDependents(packId: string): Promise<Array<{
+    packId: string; version: string; dependencyVersion: string; kind?: "draft" | "accepted";
+  }>> {
     if (!this.options.library) throw new Error("The local Pack library is unavailable.");
-    return this.options.library.listDependents(packId);
+    const accepted = (await this.options.library.listDependents(packId)).map((item) => ({
+      ...item,
+      kind: "accepted" as const,
+    }));
+    const drafts = await this.options.store.listWorkspaces();
+    const savedDrafts = [];
+    for (const item of drafts) {
+      if (item.kind !== "draft" || !item.candidate) continue;
+      const stored = await this.options.store.loadWorkspace(item.workspaceId);
+      const pin = stored?.snapshot.candidate?.output.dependencies.find((dependency) =>
+        dependency.packId === packId);
+      if (stored && pin) {
+        savedDrafts.push({
+          packId: stored.snapshot.candidate!.output.identity.packId,
+          version: stored.snapshot.candidate!.output.identity.version,
+          dependencyVersion: pin.version,
+          kind: "draft" as const,
+        });
+      }
+    }
+    return [...savedDrafts, ...accepted];
   }
 
   async searchPackDependencyIcons(
@@ -6552,6 +6574,7 @@ export class PackCreatorWorkspaceService {
     usedByProjectCount?: number;
     name?: string;
     kind?: "components" | "icons";
+    previewIcons?: import("../shared/pack-icon-collection.js").PackIconListPreviewV1[];
   }>> {
     if (!this.options.library) throw new Error("The accepted Pack library is unavailable.");
     const [records, metadata] = await Promise.all([
@@ -6568,6 +6591,9 @@ export class PackCreatorWorkspaceService {
         ? {
             name: metadataByVersion.get(`${record.packId}@${record.version}`)!.name,
             kind: metadataByVersion.get(`${record.packId}@${record.version}`)!.kind,
+            ...(metadataByVersion.get(`${record.packId}@${record.version}`)!.previewIcons
+              ? { previewIcons: metadataByVersion.get(`${record.packId}@${record.version}`)!.previewIcons }
+              : {}),
           }
         : {}),
       usedByProjectCount: this.options.countPackProjectUses?.(record.packId) ?? 0,
@@ -6577,19 +6603,25 @@ export class PackCreatorWorkspaceService {
   async deletePack(window: ReferenceBrowserWindow, idValue: unknown): Promise<boolean> {
     const id = packIdSchema.parse(idValue);
     const drafts = await this.options.store.listWorkspaces();
-    const savedDependents: Array<{ packId: string; version: string }> = [];
+    const savedDependents: Array<{
+      packId: string;
+      version: string;
+      dependencyVersion: string;
+    }> = [];
     for (const draft of drafts) {
       if (draft.kind !== "draft") continue;
       const stored = await this.options.store.loadWorkspace(draft.workspaceId);
       const pin = stored?.snapshot.candidate?.output.dependencies.find((item) => item.packId === id);
       if (pin) savedDependents.push({
         packId: stored!.snapshot.candidate!.output.identity.packId,
-        version: pin.version,
+        version: stored!.snapshot.candidate!.output.identity.version,
+        dependencyVersion: pin.version,
       });
     }
     if (savedDependents.length) {
       throw new Error(`Cannot delete ${id}. These saved drafts depend on its exact versions: ` +
-        savedDependents.map((item) => `${item.packId}@${item.version}`).join(", ") + ".");
+        savedDependents.map((item) =>
+          `${item.packId}@${item.version} pins ${id}@${item.dependencyVersion}`).join(", ") + ".");
     }
     const componentOpen = this.workspacesById.get(id);
     if (componentOpen) this.close(componentOpen.window);

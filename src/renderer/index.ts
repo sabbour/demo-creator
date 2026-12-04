@@ -72,10 +72,15 @@ import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
 import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
 import {
+  createPackConversationController,
   mountPackCreator,
+  renderPackTaskList,
+  renderPackTaskTranscript,
+  type PackConversationController,
   type PackCreatorDisposer,
   type PackDemoTarget,
 } from "./pack-creator.js";
+import { renderPackListPreview } from "./pack-list-preview.js";
 import { createPackPreviewSettingsControl } from "./pack-preview.js";
 import type { PackComponentRef } from "../shared/model.js";
 import type {
@@ -195,6 +200,7 @@ import {
   directorNextQuickStartIndex,
   directorQuickStartCategoriesComplete,
   directorQuickStartDraftDecision,
+  directorQuickStartFallbackExamples,
   directorQuickStartUiExamples,
   directorRecentOwners,
   type DirectorQuickStartUiExample,
@@ -369,6 +375,7 @@ function renderChatRecipient(): void {
   const recipient = document.getElementById("chat-recipient");
   if (!recipient) return;
   const isPackChild = Boolean(packChatWorkspaceSnapshot || packIntakeState);
+  const packTask = packConversation.state.selected;
   const recipientLabel = packScreen
     ? isPackChild
       ? (() => {
@@ -384,12 +391,41 @@ function renderChatRecipient(): void {
     textElement("span", "To", "chat-recipient-label"),
     textElement(
       "strong",
-      replyToSelectedTask && selectedProjectConversation
+      packScreen && packTask && packConversation.state.replyToTask
+        ? packTask.label
+        : replyToSelectedTask && selectedProjectConversation
         ? selectedProjectConversation.label
         : recipientLabel,
       "chat-recipient-name",
     ),
   );
+  if (packScreen && packTask) {
+    recipient.append(
+      button(
+        packConversation.state.replyToTask ? "Replying to task" : "Reply to task",
+        () => {
+          void packConversation.setReplyToTask(!packConversation.state.replyToTask)
+            .catch((error: unknown) => {
+              packChatNotice = rendererErrorText(
+                error,
+                "The Pack Chat recipient could not be changed.",
+              );
+              renderChatPanel();
+            });
+        },
+        { className: "button button-quiet chat-recipient-action" },
+      ),
+      button("Back to Pack chat", () => {
+        void packConversation.backToPackChat().catch((error: unknown) => {
+          packChatNotice = rendererErrorText(
+            error,
+            "The Pack Chat recipient could not be restored.",
+          );
+          renderChatPanel();
+        });
+      }, { className: "button button-quiet chat-recipient-action" }),
+    );
+  }
   if (!packScreen && !isHomeDestination() && selectedProjectConversation?.kind === "agent-task") {
     recipient.append(
       button(
@@ -436,6 +472,12 @@ function renderChatRecipient(): void {
       }),
     );
   }
+}
+
+function bindPackConversationWorkspace(workspaceId: string | null): void {
+  const changed = packConversation.state.packId !== workspaceId;
+  packConversation.setPackId(workspaceId);
+  if (changed && workspaceId) void packConversation.refresh();
 }
 
 function renderDirectorWorkerChildControls(
@@ -1170,6 +1212,20 @@ async function leaveDirectorQuickStartPreview(): Promise<void> {
   }
 }
 
+async function cancelDirectorQuickStartGeneration(): Promise<void> {
+  await leaveDirectorQuickStartPreview();
+  if (!directorQuickStarts.length) {
+    directorQuickStarts = directorQuickStartUiExamples(
+      directorQuickStartFallbackExamples(),
+    );
+  }
+  directorQuickStartIndex = 0;
+  directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
+  directorQuickStartState = "cancelled";
+  directorQuickStartError = "Quick-start generation was cancelled.";
+  renderContent();
+}
+
 function ensureDirectorQuickStarts(): void {
   if (!isHomeDestination() || welcomeSetupOpen ||
       directorDestination !== "chief-director") return;
@@ -1228,6 +1284,13 @@ async function generateDirectorQuickStarts(): Promise<void> {
     directorQuickStartState = "ready";
   } catch (error) {
     if (generation !== directorQuickStartGeneration || requestId !== directorQuickStartRequestId) return;
+    if (!directorQuickStartCategoriesComplete(directorQuickStarts)) {
+      directorQuickStarts = directorQuickStartUiExamples(
+        directorQuickStartFallbackExamples(),
+      );
+      directorQuickStartIndex = 0;
+      directorQuickStartCharacterCount = directorQuickStarts[0]?.prompt.length ?? 0;
+    }
     directorQuickStartState = "error";
     directorQuickStartError = rendererErrorText(error, "Quick starts could not be generated.");
   } finally {
@@ -1278,6 +1341,8 @@ function scheduleDirectorQuickStartStep(
     directorQuickStartCharacterCount = 0;
     const next = directorQuickStarts[directorQuickStartIndex]!;
     previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
+    previewButton?.closest(".director-prompt-preview")
+      ?.setAttribute("aria-label", `${next.label} prompt suggestion`);
     const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
     if (labels?.[0]) labels[0].textContent = next.label;
     scheduleDirectorQuickStartStep(visual, status, 120);
@@ -1308,6 +1373,8 @@ function advanceDirectorQuickStart(
   visual.textContent = next.prompt;
   const previewButton = visual.closest<HTMLButtonElement>("button");
   previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
+  previewButton?.closest(".director-prompt-preview")
+    ?.setAttribute("aria-label", `${next.label} prompt suggestion`);
   const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
   if (labels?.[0]) labels[0].textContent = next.label;
 }
@@ -2174,6 +2241,7 @@ type SidebarPackRow = {
   name: string;
   drafts: SidebarPackDraft[];
   accepted: typeof libraryAcceptedItems;
+  previewIcons?: PackIconCollectionDraftListItemV2["previewIcons"];
 };
 
 function sidebarPackRows(): SidebarPackRow[] {
@@ -2198,6 +2266,9 @@ function sidebarPackRows(): SidebarPackRow[] {
     const existing = packId ? rowsByPackId.get(packId) : undefined;
     if (existing) {
       existing.drafts.push(draft);
+      if (!existing.previewIcons && draft.kind === "icon") {
+        existing.previewIcons = draft.item.previewIcons;
+      }
       continue;
     }
     const row: SidebarPackRow = {
@@ -2206,6 +2277,9 @@ function sidebarPackRows(): SidebarPackRow[] {
       name: name || "Pack",
       drafts: [draft],
       accepted: [],
+      ...(draft.kind === "icon" && draft.item.previewIcons
+        ? { previewIcons: draft.item.previewIcons }
+        : {}),
     };
     rows.push(row);
     if (packId) rowsByPackId.set(packId, row);
@@ -2214,6 +2288,7 @@ function sidebarPackRows(): SidebarPackRow[] {
     const existing = rowsByPackId.get(record.packId);
     if (existing) {
       existing.accepted.push(record);
+      if (!existing.previewIcons) existing.previewIcons = record.previewIcons;
       continue;
     }
     const row: SidebarPackRow = {
@@ -2222,6 +2297,7 @@ function sidebarPackRows(): SidebarPackRow[] {
       name: record.name || `Pack version ${record.version}`,
       drafts: [],
       accepted: [record],
+      ...(record.previewIcons ? { previewIcons: record.previewIcons } : {}),
     };
     rows.push(row);
     rowsByPackId.set(record.packId, row);
@@ -2260,6 +2336,7 @@ async function openLibraryConversation(item: PackWorkspaceListItemV1): Promise<v
       if (item.kind === "intake") {
         packIntakeState = await window.demoCreator.openPackIntake(item.intakeId);
         packChatWorkspaceSnapshot = null;
+        bindPackConversationWorkspace(null);
         disposePackCreator?.openIntake();
       } else {
         const snapshot = await window.demoCreator.loadPackWorkspace(item.workspaceId);
@@ -2300,6 +2377,7 @@ async function openSidebarPack(
       if (firstDraft?.kind === "setup") {
         packIntakeState = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
         packChatWorkspaceSnapshot = null;
+        bindPackConversationWorkspace(null);
         disposePackCreator?.openIntake();
       } else if (firstDraft?.kind === "component") {
         if (firstDraft.item.kind !== "draft") throw new Error("This Pack draft is unreadable.");
@@ -2731,7 +2809,7 @@ let directorQuickStartTimer: ReturnType<typeof setTimeout> | null = null;
 let directorQuickStartLifecycle = 0;
 let directorQuickStartGeneration = 0;
 let directorQuickStartRequestId = "";
-let directorQuickStartState: "idle" | "loading" | "ready" | "error" = "idle";
+let directorQuickStartState: "idle" | "loading" | "ready" | "error" | "cancelled" = "idle";
 let directorQuickStartError = "";
 let directorQuickStarts: DirectorQuickStartUiExample[] = [];
 let directorQuickStartModelId = "";
@@ -2843,6 +2921,7 @@ let libraryAcceptedItems: Array<PackLibraryRecordV1 & {
   usedByProjectCount?: number;
   name?: string;
   kind?: "components" | "icons";
+  previewIcons?: PackIconCollectionDraftListItemV2["previewIcons"];
 }> = [];
 let libraryAcceptedLoading = false;
 let libraryAcceptedError = "";
@@ -2869,6 +2948,10 @@ let packChatReview: PackChatReviewV1 | null = null;
 let packChatRequestId: string | null = null;
 let packChatRequestBinding: PackWorkspaceBindingV1 | null = null;
 let packChatWorkspaceSnapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null = null;
+const packConversation: PackConversationController = createPackConversationController({
+  api: window.demoCreator,
+  onChange: () => renderChatPanel(),
+});
 let packChatRequestActive = false;
 /** The Pack Chat request that main started and the renderer adopted from a tool status update. */
 let packChatAdoptedRequestId: string | null = null;
@@ -9362,6 +9445,7 @@ function synchronizePackChoiceWorkspaceHandoff(
   packIntakeRequestActive = false;
   packIntakeRequestId = null;
   packChatWorkspaceSnapshot = snapshot;
+  bindPackConversationWorkspace(snapshot.workspaceId);
   if (workspaceChanged || !packChatState) packChatWorkspaceId = snapshot.workspaceId;
   packChatRequestActive = true;
   packChatRequestId = packChoiceActiveRequestId;
@@ -9387,6 +9471,7 @@ function applyPackChoiceResult(
     packIntakeState = result.state;
     packIntakeReview = null;
     packChatWorkspaceSnapshot = null;
+    bindPackConversationWorkspace(null);
     markPackChoiceResultActive({
       kind: "pack-intake",
       intakeId: result.state.intakeId,
@@ -9402,6 +9487,7 @@ function applyPackChoiceResult(
   packIntakeState = null;
   packIntakeReview = null;
   packChatWorkspaceSnapshot = result.snapshot;
+  bindPackConversationWorkspace(result.snapshot.workspaceId);
   packChatWorkspaceId = result.chat.workspaceId;
   packChatState = result.chat;
   packSnapshot = "kind" in result.snapshot ? null : result.snapshot;
@@ -9622,6 +9708,12 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   ));
   chatHistory.setAttribute("aria-live", streaming ? "off" : "polite");
   const nodes: HTMLElement[] = [];
+  const taskList = renderPackTaskList(packConversation.state, (record) => {
+    void packConversation.inspect(record);
+  });
+  if (taskList) nodes.push(taskList);
+  const taskTranscript = renderPackTaskTranscript(packConversation.state);
+  if (taskTranscript) nodes.push(taskTranscript);
   const originApprovals = renderInlineBrowserOriginApprovals();
   const snapshot = packChatWorkspaceSnapshot;
   const intake = !snapshot ? packIntakeState : null;
@@ -9659,7 +9751,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     : iconSnapshot && failedAssistant
       ? failedAssistant.text
       : "";
-  if (!snapshot && !intake && !messages.length) {
+  if (taskTranscript) {
+    // The selected task replaces the parent transcript.
+  } else if (!snapshot && !intake && !messages.length) {
     const empty = emptyState("copilot", "Ask about Packs",
       "Ask about the library, or explicitly ask Pack Chat to create a Pack.");
     empty.classList.add("chat-empty");
@@ -9696,7 +9790,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     }
     nodes.push(empty);
   }
-  if (activityState && (activeActivity || completedActivity)) {
+  if (activityState && (activeActivity || completedActivity) && !taskTranscript) {
     if (packChatStreamNode?.requestId === activityState.requestId &&
         packChatStreamNode.widget) {
       if (!(packChatStreamNode.widget.isMounted?.() ??
@@ -9721,7 +9815,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     packChatActivityWidget = null;
   }
   let originApprovalsAdded = false;
-  for (const entry of messages) {
+  for (const entry of taskTranscript ? [] : messages) {
     if (failedBuildCause && entry === failedAssistant) continue;
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
@@ -9853,10 +9947,10 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       originApprovalsAdded = true;
     }
   }
-  if (!originApprovalsAdded) {
+  if (!originApprovalsAdded && !taskTranscript) {
     nodes.push(...originApprovals);
   }
-  if (failedBuildCause) {
+  if (failedBuildCause && !taskTranscript) {
     const failure = document.createElement("section");
     failure.className = "pack-chat-failure-card";
     failure.setAttribute("role", "alert");
@@ -9872,7 +9966,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     );
     nodes.push(failure);
   }
-  if (packChatRequestActive || packIntakeRequestActive) {
+  if ((packChatRequestActive || packIntakeRequestActive) && !taskTranscript) {
     if (packChatStreamNode?.requestId === activeRequestId) {
       updatePackChatStreamNode();
       nodes.push(packChatStreamNode.node);
@@ -10131,7 +10225,19 @@ function renderPackChatControls(): void {
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   const isSlashCommand = Boolean(parsePackSlashCommand(chatMessageInput.value));
-  const canReview = isSlashCommand
+  const replyingToPackTask = Boolean(
+    packConversation.state.selected && packConversation.state.replyToTask,
+  );
+  const canReview = replyingToPackTask
+    ? Boolean(
+      chatMessageInput.value.trim() &&
+      !packConversation.state.loading &&
+      !packConversation.state.error &&
+      !packChatBusy &&
+      !requestActive &&
+      !localVoiceController?.sendBlocked
+    )
+    : isSlashCommand
     ? Boolean(!packChatBusy && !requestActive && !localVoiceController?.sendBlocked)
     : Boolean(
       chatReady && !migrationPending && chatMessageInput.value.trim() &&
@@ -15427,7 +15533,9 @@ function renderSidebar(): void {
       fluentTextElement("span", row.name, "project-nav-title"),
     ] });
     if (activeSidebarPackKey() === row.key) open.setAttribute("aria-current", "page");
-    rowControl.append(open);
+    const preview = renderPackListPreview(row.previewIcons);
+    if (preview) rowControl.classList.add("pack-nav-heading-has-preview");
+    rowControl.append(...(preview ? [preview] : []), open);
     const navigationError = packSidebarNavigationErrors.get(row.key);
     if (navigationError) {
       const error = document.createElement("div");
@@ -15820,6 +15928,7 @@ async function openPackWorkspaceAction(): Promise<void> {
   chatMentions.splice(0);
   packChatWorkspaceSnapshot = null;
   packChatState = null;
+  bindPackConversationWorkspace(null);
   packChatReview = null;
   packChatNotice = "";
   packScreen = true;
@@ -15953,6 +16062,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
   }
   packChatState = null;
   packChatWorkspaceSnapshot = null;
+  bindPackConversationWorkspace(null);
   packChatWorkspaceId = "";
   packMentionChoices = [];
   packChatReview = null;
@@ -16223,6 +16333,7 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   if (!snapshot) {
     packView = "editor";
     packChatWorkspaceSnapshot = null;
+    bindPackConversationWorkspace(null);
     packChatState = null;
     packChatWorkspaceId = "";
     packChatReview = null;
@@ -16231,6 +16342,7 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     if (packScreen) render();
     return;
   }
+  bindPackConversationWorkspace(snapshot.workspaceId);
   if (packIntakeState) {
     packIntakeState = null;
     packIntakeReview = null;
@@ -16299,6 +16411,7 @@ async function updateIconPackChat(
   if (!snapshot) {
     if (packChatWorkspaceSnapshot && "kind" in packChatWorkspaceSnapshot) {
       packChatWorkspaceSnapshot = null;
+      bindPackConversationWorkspace(null);
       packChatState = null;
       packChatWorkspaceId = "";
       packChatReview = null;
@@ -16308,6 +16421,7 @@ async function updateIconPackChat(
     if (packScreen) render();
     return;
   }
+  bindPackConversationWorkspace(snapshot.workspaceId);
   if (packIntakeState) {
     packIntakeState = null;
     packIntakeReview = null;
@@ -18089,18 +18203,26 @@ function renderContent(): void {
         "director-quick-start-status");
       loading.setAttribute("role", "status");
       loading.setAttribute("aria-live", "polite");
-      wrapper.append(loading);
+      const controls = document.createElement("div");
+      controls.className = "director-example-choices";
+      controls.append(loading);
+      if (directorQuickStartState === "loading") {
+        controls.append(button("Cancel", () => {
+          void cancelDirectorQuickStartGeneration();
+        }, { className: "button button-quiet" }));
+      }
+      wrapper.append(controls);
       return wrapper;
     }
-    if (directorQuickStartState === "error") {
+    if (directorQuickStartState === "error" || directorQuickStartState === "cancelled") {
       const error = textElement("p", directorQuickStartError, "director-quick-start-error");
-      error.setAttribute("role", "alert");
+      error.setAttribute("role", directorQuickStartState === "error" ? "alert" : "status");
       wrapper.append(error, button("Retry", () => {
         directorQuickStartState = "idle";
         void generateDirectorQuickStarts();
       }, { className: "button button-quiet" }));
-      return wrapper;
     }
+    if (!directorQuickStarts.length) return wrapper;
     const choices = document.createElement("div");
     choices.className = "director-example-choices";
     for (const example of directorQuickStarts) {
@@ -18167,7 +18289,8 @@ function renderContent(): void {
       ariaLabel: directorQuickStartPaused ? "Resume prompt suggestions" : "Pause prompt suggestions",
     });
     controls.append(pause, button("Next example", () => {
-      advanceDirectorQuickStart(visibleText, status, true);
+      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
+      if (previewText) advanceDirectorQuickStart(previewText, status, true);
     }, { className: "button button-quiet" }));
     preview.append(visibleText, controls, status);
     const holdPointer = () => {
@@ -23293,6 +23416,18 @@ async function sendCurrentChatRequest(
       renderChatPanel();
       return;
     }
+    if (packConversation.state.selected && packConversation.state.replyToTask) {
+      try {
+        await packConversation.send(chatMessageInput.value);
+        chatMessageInput.value = "";
+        composerValueBeforeInput = "";
+        packChatNotice = "Message sent to the task.";
+      } catch (error) {
+        packChatNotice = rendererErrorText(error, "The message was not sent to the task.");
+      }
+      renderChatPanel();
+      return;
+    }
     if (slashCommand) {
       await runSlashToolOrModeCommand(slashCommand);
       return;
@@ -24520,6 +24655,7 @@ window.demoCreator.onSdkCanvasStatus(receiveSdkCanvasStatus);
 window.demoCreator.onSdkSessionEvent(receiveSdkSessionEvent);
 window.demoCreator.onConversationRecordsChanged(() => {
   void refreshConversationRecords();
+  if (packScreen && packConversation.state.packId) void packConversation.refresh();
 });
 window.demoCreator.onWelcomeChatRequestStarted(receiveWelcomeChatRequestStarted);
 

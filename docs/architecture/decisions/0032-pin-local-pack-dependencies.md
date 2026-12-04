@@ -4,8 +4,8 @@
 **Acceptance:** Planned.
 **Date:** 2026-11-27.
 
-**Amendment — 2026-11-27:** The finished Component Pack bundles the full
-icon inventory of each pinned dependency.
+**Amendment — 2026-12-03:** The finished Component Pack bundles only icons
+used by its components or templates.
 
 **Fluent library split amendment — 2026-11-27:** Split the 17,219 Fluent
 UI System Icons from [IconCloud](https://iconcloud.design) into **Fluent
@@ -26,7 +26,7 @@ components and templates use.
 | Option | Trade-off |
 | --- | --- |
 | Copy icons into each Component Pack without dependency records. | Keeps the library simple. Loses the link between the copied icons and the accepted version, so authors cannot see who depends on that version or upgrade it as a unit. |
-| Pin accepted local versions and bundle every icon from each pinned Pack. | Preserves exact inputs and makes the full libraries available offline. Increases package size and requires pin checks, a list of dependents, and rebuilds on upgrade. |
+| Pin accepted local versions and bundle used icons from each pinned Pack. | Preserves exact inputs and makes used icons available offline. It requires pin checks, a list of dependents, and rebuilds on upgrade. |
 | Resolve a range or the latest version at build or preview time. | Picks up changes without author action. The same saved Pack can then render differently or fail to build offline. |
 
 ## Decision
@@ -40,10 +40,10 @@ an exact pin means. This decision does not add recursive resolution or
 permission to load another Pack's code.
 
 The host gives the Component Pack agent a bounded, read-only view of its
-pinned icons. Bundle every icon from each pinned icon Pack through the
+pinned icons. Bundle used icons from each pinned icon Pack through the
 existing validated asset path and the same SVG sanitizer. The package
 manifest owns dependency integrity. The versioned consumer manifest lists
-the pins, the full bundled icon inventory, and separate icon usage records
+the pins, the bundled used-icon inventory, and separate icon usage records
 for public components and templates. This extends
 [ADR 0031](./0031-versioned-component-pack-consumer-contract.md).
 See [PACK-55](../../specs/product-packs.md#pack-55--pack-to-pack-dependencies)
@@ -53,7 +53,7 @@ for the author workflow, tool contract, and acceptance criteria.
 
 - Builds depend on the exact local inputs. Preview uses the verified
   bundled icons without a runtime library lookup or network access.
-- Bundling full icon libraries increases Component Pack size. A build
+- Bundling used icons keeps Component Pack size bounded by actual use. A build
   that exceeds a package limit fails instead of dropping icons.
 - The library protects pinned versions from deletion. An upgrade requires
   an author action, a new build, and fresh comparison results. It does not
@@ -62,7 +62,7 @@ for the author workflow, tool contract, and acceptance criteria.
   when the dependent Pack already contains a copy of the icon.
 - The Azure portal dependency build waits until **Azure Icons**,
   **Fluent Regular**, and **Fluent Filled** are accepted as local icon
-  Packs. The finished Pack bundles every icon from all three pins.
+  Packs. The finished Pack bundles used icons from all three pins.
   Measure the fidelity change across every captured page pattern.
 
 ## Related decisions

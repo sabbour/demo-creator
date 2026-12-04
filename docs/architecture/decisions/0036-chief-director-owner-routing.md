@@ -1,6 +1,6 @@
 # ADR 0036: Route fresh Chief Director requests through workspace owners
 
-**Status:** Proposed.
+**Status:** Accepted.
 **Acceptance:** Planned.
 
 ## Context
@@ -30,7 +30,7 @@ Pack starts with an author-selected or newly created writable draft and
 fresh disclosure. Show decisions in both their origin and the inbox.
 The origin alone resolves its decision and owns any permission effect.
 
-See the [Chief Director contract](../../specs/chat-and-agent-ui.md#chief-director-across-projects-and-packs-accepted)
+See the [scoped Send contract](../../specs/chat-and-agent-ui.md#director-timeline-and-scoped-send)
 and [scoped permissions](../../specs/scoped-permissions.md#chief-director-decision-access-proposed).
 
 ## Consequences

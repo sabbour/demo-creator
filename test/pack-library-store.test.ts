@@ -416,10 +416,23 @@ test("new isolation evidence requires split sandboxing and reads legacy sandboxe
 function withPackVersion(draft: PackDraftPackageV1, version: string): PackDraftPackageV1 {
   const manifest = structuredClone(draft.manifest);
   manifest.identity.version = version;
+  const consumerPath = manifest.consumerManifestPath;
+  const files = draft.files.map((file) => ({ ...file, bytes: new Uint8Array(file.bytes) }));
+  if (consumerPath) {
+    const file = files.find((item) => item.path === consumerPath);
+    const record = manifest.files.find((item) => item.path === consumerPath);
+    if (!file || !record) throw new Error("Consumer manifest fixture is missing.");
+    const consumer = JSON.parse(new TextDecoder().decode(file.bytes));
+    consumer.packVersion = version;
+    file.bytes = new TextEncoder().encode(JSON.stringify(consumer, null, 2));
+    record.byteCount = file.bytes.byteLength;
+    record.sha256 = sha256(file.bytes);
+  }
   return {
     ...draft,
     manifest,
     manifestYaml: stringifyPackManifestYaml(manifest, sha256),
+    files,
   };
 }
 
@@ -605,7 +618,7 @@ test("deletes an accepted Pack package and record and rejects paths outside stor
   /outside its root/u);
 });
 
-test("resolves exact icon dependency pins and bundles the full inventory", async (t) => {
+test("resolves exact icon dependency pins and bundles only used icons", async (t) => {
   const root = path.join(process.cwd(), `.pack-dependencies-${randomUUID()}`);
   await fs.mkdir(root);
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -716,7 +729,11 @@ test("resolves exact icon dependency pins and bundles the full inventory", async
     bundled.manifestYaml,
   );
   assert.deepEqual(await library.listDependents(iconRecord.packId),
-    [{ packId: dependentRecord.packId, version: dependentRecord.version }]);
+    [{
+      packId: dependentRecord.packId,
+      version: dependentRecord.version,
+      dependencyVersion: iconRecord.version,
+    }]);
   await assert.rejects(library.delete(iconRecord.packId), /depend on it/u);
   const originalLoader = library.loadIconCollection.bind(library);
   await library.resolveDependencyPins(bundled.manifest.dependencies);
@@ -1319,6 +1336,15 @@ test("keeps accepted Pack bytes immutable and checks version order", async () =>
     /minor version bump/i,
   );
   additiveVersion.manifest.identity.version = "0.2.0";
+  const additiveConsumer = additiveVersion.files.find((file) =>
+    file.path === additiveVersion.manifest.consumerManifestPath)!;
+  const additiveConsumerJson = JSON.parse(new TextDecoder().decode(additiveConsumer.bytes));
+  additiveConsumerJson.packVersion = "0.2.0";
+  additiveConsumer.bytes = new TextEncoder().encode(JSON.stringify(additiveConsumerJson, null, 2));
+  const additiveConsumerRecord = additiveVersion.manifest.files.find((file) =>
+    file.path === additiveVersion.manifest.consumerManifestPath)!;
+  additiveConsumerRecord.byteCount = additiveConsumer.bytes.byteLength;
+  additiveConsumerRecord.sha256 = sha256(additiveConsumer.bytes);
   additiveVersion.manifestYaml = stringifyPackManifestYaml(additiveVersion.manifest, sha256);
   const minor = await library.accept(additiveVersion, packageHash(additiveVersion), "local-author", "2026-01-06T00:00:00.000Z");
   assert.equal(minor.version, "0.2.0");

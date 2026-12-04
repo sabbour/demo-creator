@@ -1,17 +1,17 @@
 # ADR 0042: Run Director workers in isolated owner sessions
 
-**Status:** Proposed.
+**Status:** Accepted.
 **Acceptance:** Planned.
 
 ## Context
 
-[Director multi-worker coordination](../../specs/chat-and-agent-ui.md#chief-director-multi-worker-coordination--proposed)
+[Director multi-worker coordination](../../specs/chat-and-agent-ui.md#chief-director-multi-worker-coordination--accepted)
 needs parallel work, per-worker Stop, and exact recovery. The
 [Project board runtime](../../../src/main/director-board-runtime.ts) already
 isolates Project drafts and records their results. Director currently routes
 ordinary Project work through the foreground chat, whose Stop targets the
-current request. Managed workers need controls for each attempt, across
-both Project and Pack owners. The Chief Director chat uses the Director
+current request. Managed workers need controls for each attempt across
+Project and Pack owners. The Chief Director chat uses the Director
 agent. A child session chat uses its selected agent. The owner type sets
 the workspace boundary, not the chat control. Director and the board need
 one atomic check and reservation.
@@ -44,6 +44,11 @@ Resume from the same records. Use the same chat controls for all managed
 workers. Pack Chat activity cards and ordinary Project Chat do not control
 Director workers. The Project board retains its own tickets and wait policy.
 
+Project and Pack owners host managed workers for supported operations.
+The Chief Director performs Library functions directly through scoped
+Library services. Library remains a data and permission boundary, without
+a Library agent or worker session.
+
 Main owns the plan, attempt bindings, shared admission, and status. The
 SDK runs sessions and reports events. Main uses
 [`DirectorAgentAdapterRegistry`](../../../src/main/director-agent-adapters.ts)
@@ -72,7 +77,7 @@ of retained history.
 Use `deleteSession` for disposal under that policy, not for Stop. A shared
 client's `stop()` is never a per-worker control.
 
-This proposal adds persistent worker records and SDK history for recovery;
+This design adds persistent worker records and SDK history for recovery;
 it keeps the fresh-turn behavior in [ADR 0036](./0036-chief-director-owner-routing.md).
 **Resume** after interruption starts a new session with the reviewed
 checkpoint and current input. The prior transcript and approvals stay with

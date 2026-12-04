@@ -37,8 +37,8 @@ confirm new Packs and Projects in Director. The requirements below propose
 how to deliver that interaction. Acceptance is Planned.
 See [Director chat and creation](#director-chat-and-creation--proposed).
 
-**Status of the Chief Director multi-worker amendment:** Proposed.
-See [Chief Director multi-worker coordination](#chief-director-multi-worker-coordination--proposed).
+**Status of the Chief Director multi-worker amendment for Projects and Packs:** Accepted.
+See [Chief Director multi-worker coordination](#chief-director-multi-worker-coordination--accepted).
 Acceptance checks are Planned.
 
 **Status of the CHAT-55 Welcome form amendment:** Accepted on 2026-11-12.
@@ -2981,6 +2981,8 @@ isolated Project runner and durable run records.
 
 ##### Director timeline and scoped Send
 
+**Status:** Accepted. **Acceptance checks:** Planned.
+
 Chief Director keeps an app-owned timeline for display. The agent coordinates
 each eligible Send. Main routes each dispatched request as a fresh turn to
 the exact Project or Pack agent. Neither agent receives a prior transcript. A
@@ -3204,21 +3206,22 @@ accepted Pack version stays read-only and existing Project pins stay intact.
   recorded result, or show the interruption and require fresh disclosure
   and confirmation before retrying.
 
-##### Chief Director multi-worker coordination — Proposed
+##### Chief Director multi-worker coordination — Accepted
 
 The author gives Director an outcome that needs several pieces of work.
 Director acts as chief of staff: it proposes the workers and their order,
 starts independent work in parallel after review, and shows what each worker
 needs or produced. The author can open, stop, or resume one worker without
 changing the others. A worker is one named operation in a reviewed plan. An
-attempt is one execution of that operation in its owning Project or Pack.
+attempt is one execution of that operation in its owning workspace.
 See [ADR 0042](../architecture/decisions/0042-director-worker-sessions.md).
 
 **Chat and agent selection.** The Chief Director chat uses the Director
-agent. Each child session chat uses its selected agent, regardless of
-whether a Project or a Pack owns the work. Use the same child session
-controls for both owner types. Pack Chat activity cards show Pack activity,
-not Director worker controls.
+agent. Each child session chat uses its selected agent. Use the same child
+session controls for Project and Pack workers. Pack Chat activity cards show
+Pack activity, not Director worker controls. The Chief Director handles Library
+functions directly through scoped Library services. Library has no agent
+or managed worker session.
 
 **Review and start.** In the Chief Director chat, the Director agent
 proposes supported operations and explicit dependencies. Main resolves exact
@@ -3239,7 +3242,7 @@ creation confirmations keep their release rules.
 
 **Admit each worker.** Main uses the shared admission rules in
 [ADR 0040](../architecture/decisions/0040-chief-director-admission.md).
-The Project or Pack supplies the exact binding and permissions. The selected
+The workspace owner supplies the exact binding and permissions. The selected
 agent's adapter supplies the resource claims for admission.
 Compare canonical file and root claims across owners and editions. Shared
 reads of stable data can overlap. A write conflicts with a read or write
@@ -3275,7 +3278,7 @@ never dependency outputs.
 child session chat for that worker, show **Queued** with its reason,
 **Starting**, **Running**, **Needs input**, **Stopping**, **Done**,
 **Failed**, **Interrupted**, **Recovery required**, or **Not sent**, as
-defined in [the worker lifecycle contract](#director-worker-lifecycle--proposed).
+defined in [the worker lifecycle contract](#director-worker-lifecycle--accepted).
 Show an exact owner and session link as soon as the session exists. Let the
 author stop that worker from its row in the Chief Director chat or from its
 child session chat. **Stop** removes queued work from execution or stops
@@ -4257,7 +4260,7 @@ new orchestration runtime.
 
 ## Contracts and boundaries
 
-### Director worker lifecycle — Proposed
+### Director worker lifecycle — Accepted
 
 - **Identity.** Main keeps the plan ID and revision, worker ID, start
   action ID, attempt ID, owner request ID and reservation. Bind each attempt
@@ -5227,6 +5230,7 @@ Failure and recovery checks remain Planned.
 | --- | --- | --- |
 | Real workers run in parallel and Stop targets one worker. | Confirm two independent drafts in the same edition from the Chief Director chat on the pinned runtime. Hold both active with distinct SDK session IDs. Stop one from the Chief Director chat and delay cleanup. Its reservation stays held; the other worker keeps reporting progress and commits its own result. Repeat with independent Project and Pack operations and stop one from its child session chat. Open either child session without sending a message. | Planned |
 | The selected agent prepares the worker without owner-specific chat controls. | Review Project and Pack work with different registered agents. Verify that each child session uses its selected agent's model, instructions, tools, and claims. Verify that the Chief Director chat uses the Director agent. Check that the Chief Director chat and child session chats show worker controls and dependency details, and that Pack Chat activity cards and ordinary Project Chat do not expose these controls. Try an unregistered agent and verify that no worker starts. | Planned |
+| Library questions stay with Director. | Ask for Pack versions from Chief Director chat. Verify that Director uses the visible local inventory and starts no Library worker or Pack creation. | Planned |
 | Stop or a binding change can win during session creation. | Pause SDK session creation. Stop the worker or change its bound input, then let creation return. Expect zero sends, cleanup of that exact session and reservation release after cleanup. Repeat after dispatch intent is committed: settle the exact attempt without another send. | Planned |
 | Admission uses real limits across Director and the board. | Race board **Start now** against a Director worker for the last slot. With free slots, race them for a write to the same file across editions. Expect one start and the correct capacity or file blocker. Repeat with a shared capture slot and an unknown claim. Add independent later work and observe it pass a blocked worker. | Planned |
 | The exact output releases its consumer. | Queue captions behind a narration attempt. Supply a result from another attempt, a changed hash, and a denied cross-owner transfer. Observe zero consumer starts. Publish the exact authorized output and settle its producer; observe one consumer start with the correct reference and bytes. Deliver duplicate notifications and reject a cyclic graph before any dispatch. | Planned |

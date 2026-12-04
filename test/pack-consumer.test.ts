@@ -130,6 +130,15 @@ test("generates and validates the exact public consumer artifact graph", () => {
   assert.ok(files.some((file) => file.path === "consumer/templates/resource-list-template.tsx"));
   assert.ok(files.some((file) => file.path === "consumer/templates/resource-list-template.css"));
   assert.ok(files.some((file) => file.path === "consumer/examples/overview.tsx"));
+  assert.equal(parsed.api, "consumer/api.json");
+  assert.equal(parsed.apiDocs, "consumer/API.md");
+  assert.match(parsed.scopeId!, /sample-pack/u);
+  assert.match(files.find((file) => file.path === "consumer/tokens.css")!.content,
+    new RegExp(`\\[data-demo-pack="${parsed.scopeId}"\\]`, "u"));
+  assert.match(files.find((file) => file.path === "consumer/templates/resource-list-template.css")!.content,
+    new RegExp(`\\[data-demo-pack="${parsed.scopeId}"\\]`, "u"));
+  assert.match(files.find((file) => file.path === "consumer/README.md")!.content,
+    /next-stage prototype-building agent/u);
   validatePackConsumerManifest(parsed, candidate, new Map([
     ...candidate.files.map((file) => [file.path, file.content] as const),
     ...files.map((file) => [file.path, file.content] as const),
@@ -181,6 +190,12 @@ test("checks new offline composition separately from capture fidelity", () => {
   } }), {
     status: "differences-found",
     differences: ["form:field", "form:error-message"],
+  });
+  assert.deepEqual(checkPackConsumerComposition(patterns, {
+    tokens: manifest.tokens!,
+  }, { ...composition, gaps: [], validation: null }), {
+    status: "differences-found",
+    differences: ["gap:spacing-gap:missing", "form:validation-recovery"],
   });
 });
 
@@ -248,4 +263,25 @@ test("builds generated consumer examples with the pinned offline Pack compiler",
   } finally {
     await browser.close();
   }
+});
+
+test("consumer kit rejects references from another scope and preserves dependencies", () => {
+  const { candidate } = consumerCandidate();
+  candidate.dependencies = [{
+    packId: "icon-pack",
+    version: "1.2.3",
+    contentHash: "a".repeat(64),
+  }];
+  const { files, manifest } = buildPackConsumerKit(candidate, {
+    dependencies: candidate.dependencies,
+    dependencyIcons: [],
+    componentIconUsage: [],
+    templateIconUsage: [],
+  });
+  assert.deepEqual(manifest.dependencies, candidate.dependencies);
+  assert.throws(() => validatePackConsumerManifest(
+    { ...manifest, packVersion: "9.9.9" },
+    candidate,
+    new Map([...candidate.files, ...files].map((file) => [file.path, file.content])),
+  ), /identity changed/u);
 });

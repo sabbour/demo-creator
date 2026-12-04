@@ -117,6 +117,15 @@ Fidelity audit skills as one workflow.
    Wait for each comparison result before starting the next case. A change
    to the draft clears the earlier results; the next preview build
    compares them again.
+   Build the output as the handoff for the next-stage prototype-building
+   agent. The host uses the public components, templates, tokens, API
+   records, examples, dependency inventory, and guide in `consumer/` to build
+   new screens with synthetic content. Keep capture labels, rows, and field
+   values out of reusable code; expose them through props, slots, or typed
+   fixtures. Scope Pack CSS, CSS variables, and rendered IDs under the Pack's
+   consumer `scopeId` so two Packs can appear on one screen without changing
+   each other. Keep imports package-relative to the exact Pack. Record gaps
+   in observed patterns instead of inventing product layouts.
 5. Run `pack_build` without `previewOnly` to complete. Read the tool result
    before reporting completion. If blocked after the confirmation pass,
    name the gaps and leave a draft. Report recorded differences even when

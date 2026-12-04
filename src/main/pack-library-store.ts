@@ -7,6 +7,7 @@ import {
   packLimitsDependencyV1,
   packLimitsIconCollectionV2,
   packLibraryRecordSchemaV1,
+  packPatternsSchemaV1,
   packVersionSchema,
   type PackLibraryRecordV1,
   type PackManifestV1,
@@ -34,7 +35,9 @@ import {
   type PackManifestV2IconCollection,
 } from "../shared/packs.js";
 import type { PackIconCollectionDraftPackageV2 } from "../shared/pack-icon-collection.js";
+import { selectPackIconPreviewAssets, type PackIconListPreviewV1 } from "../shared/pack-icon-collection.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
+import { packDependencyIconKey } from "../shared/pack-dependency.js";
 import { transformSafeSvgIds } from "./safe-media.js";
 import { packConsumerManifestSchemaV2, type PackConsumerManifestV2 } from "../shared/pack-consumer.js";
 import type { ProjectPackDependencyInspection } from "../shared/project-ipc.js";
@@ -799,7 +802,13 @@ export class PackLibraryStore {
     files: readonly { path: string; bytes: Uint8Array }[],
   ): Promise<void> {
     if (!manifest.dependencies.length) return;
-    const resolved = await this.resolveDependencyPins(manifest.dependencies);
+    const used = new Set(manifest.components.flatMap((component) =>
+      component.dependencies.icons.map((icon) => packDependencyIconKey(icon))));
+    const resolved = (await this.resolveDependencyPins(manifest.dependencies))
+      .filter((icon) => used.has(packDependencyIconKey(icon)));
+    if (used.size !== resolved.length) {
+      throw new Error("The Component Pack dependency inventory is incomplete.");
+    }
     const expected = new Map(resolved.map((icon) => [
       `${icon.packId}\0${icon.iconId}`,
       icon,
@@ -934,13 +943,20 @@ export class PackLibraryStore {
     return result;
   }
 
-  async listDependents(packId: string): Promise<Array<{ packId: string; version: string }>> {
+  async listDependents(packId: string): Promise<Array<{
+    packId: string; version: string; dependencyVersion: string;
+  }>> {
     const dependents = [];
     for (const record of await this.listRecords()) {
       const manifest = await this.readLibraryManifest(record);
       if (manifest.schemaVersion === 1 &&
           manifest.dependencies.some((pin) => pin.packId === packId)) {
-        dependents.push({ packId: record.packId, version: record.version });
+        const pin = manifest.dependencies.find((item) => item.packId === packId)!;
+        dependents.push({
+          packId: record.packId,
+          version: record.version,
+          dependencyVersion: pin.version,
+        });
       }
     }
     return dependents;
@@ -964,7 +980,48 @@ export class PackLibraryStore {
   async materializeComponentPackDependencies(
     draft: PackDraftPackageV1,
   ): Promise<PackDraftPackageV1> {
-    const icons = await this.resolveDependencyPins(draft.manifest.dependencies);
+    const componentsById = new Map(draft.manifest.components.map((component) =>
+      [component.componentId, component]));
+    const componentIconUsage = draft.manifest.components.flatMap((component) =>
+      component.dependencies.icons.map((icon) => ({
+        componentId: component.componentId,
+        packId: icon.packId,
+        iconId: icon.iconId,
+      })));
+    const patternsFile = draft.files.find((file) => file.path === "design/patterns.json");
+    const patterns = patternsFile
+      ? packPatternsSchemaV1.parse(JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(patternsFile.bytes)))
+      : { patterns: [] };
+    const consumerFile = draft.files.find((file) => file.path === "consumer/manifest.json");
+    if (!consumerFile) throw new Error("The Component Pack consumer manifest is missing.");
+    const parsedConsumer = packConsumerManifestSchemaV2.parse(
+      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(consumerFile.bytes)));
+    const templateIconUsage = (parsedConsumer.templates ?? []).flatMap((template) => {
+      const pattern = patterns.patterns.find((item) => item.patternId === template.patternId);
+      if (!pattern) throw new Error(`The template pattern "${template.patternId}" is missing.`);
+      const componentIds = new Set([
+        ...pattern.componentIds,
+        ...pattern.layouts.flatMap((layout) =>
+          layout.placements.map((placement) => placement.componentId)),
+      ]);
+      return [...componentIds].flatMap((componentId) => {
+        const component = componentsById.get(componentId);
+        if (!component) throw new Error(`Template "${template.templateId}" references an unknown component.`);
+        return component.dependencies.icons.map((icon) => ({
+          templateId: template.templateId,
+          packId: icon.packId,
+          iconId: icon.iconId,
+        }));
+      });
+    });
+    const usedIconKeys = new Set([
+      ...componentIconUsage,
+      ...templateIconUsage,
+    ].map((icon) => `${icon.packId}\0${icon.iconId}`));
+    const resolved = await this.resolveDependencyPins(draft.manifest.dependencies);
+    const icons = resolved.filter((icon) =>
+      usedIconKeys.has(`${icon.packId}\0${icon.iconId}`));
       if (icons.length > packLimitsDependencyV1.icons) {
         throw new Error("The Component Pack dependency icon limit was reached.");
       }
@@ -1065,23 +1122,12 @@ export class PackLibraryStore {
           ...(icon.keywords ? { keywords: icon.keywords } : {}),
         });
       }
-      const componentIconUsage = draft.manifest.components.flatMap((component) =>
-        component.dependencies.icons.map((icon) => ({
-          componentId: component.componentId,
-          packId: icon.packId,
-          iconId: icon.iconId,
-        })));
       const inventoryKeys = new Set(bundled.map((icon) => `${icon.packId}\0${icon.iconId}`));
-      for (const usage of componentIconUsage) {
+      for (const usage of [...componentIconUsage, ...templateIconUsage]) {
         if (!inventoryKeys.has(`${usage.packId}\0${usage.iconId}`)) {
           throw new Error(`Dependency icon "${usage.packId}/${usage.iconId}" is missing from the pinned inventory.`);
         }
       }
-      const existingConsumer = draft.files.find((file) => file.path === "consumer/manifest.json");
-      if (!existingConsumer) throw new Error("The Component Pack consumer manifest is missing.");
-      const parsedConsumer = packConsumerManifestSchemaV2.parse(
-        JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(existingConsumer.bytes)),
-      );
       const consumer: PackConsumerManifestV2 = {
         ...parsedConsumer,
         schemaVersion: 2,
@@ -1095,7 +1141,7 @@ export class PackLibraryStore {
           filePath: icon.filePath,
         })),
         componentIconUsage,
-        templateIconUsage: parsedConsumer.templateIconUsage,
+        templateIconUsage,
       };
       const consumerBytes = new TextEncoder().encode(JSON.stringify(
         packConsumerManifestSchemaV2.parse(consumer), null, 2));
@@ -1193,11 +1239,15 @@ export class PackLibraryStore {
     name: string;
     kind: "components" | "icons";
     acceptedAt: string;
+    previewIcons?: PackIconListPreviewV1[];
   }>> {
     const records = await this.listRecords();
     const metadata = [];
     for (const record of records) {
       const manifest = await this.readLibraryManifest(record);
+      const previewIcons = manifest.schemaVersion === 2 && manifest.kind === "icon-collection"
+        ? await this.listIconPreviews(record, manifest)
+        : [];
       metadata.push({
         packId: record.packId,
         version: record.version,
@@ -1206,6 +1256,7 @@ export class PackLibraryStore {
           ? "icons" as const
           : "components" as const,
         acceptedAt: record.acceptance.acceptedAt,
+        ...(previewIcons.length ? { previewIcons } : {}),
       });
     }
     return metadata;
@@ -1221,7 +1272,8 @@ export class PackLibraryStore {
       const dependents = await this.listDependents(packId);
       if (dependents.length) {
         throw new Error(`Cannot delete ${packId}. These exact Pack versions depend on it: ` +
-          dependents.map((item) => `${item.packId}@${item.version}`).join(", ") + ".");
+          dependents.map((item) =>
+            `${item.packId}@${item.version} pins ${packId}@${item.dependencyVersion}`).join(", ") + ".");
       }
       for (const record of records) {
         const key = packageKey(record.packId, record.version, this.sha256);
@@ -1253,6 +1305,31 @@ export class PackLibraryStore {
       }
     }
     await this.fileSystem.rm(target, { recursive: true, force: true });
+  }
+
+  private async listIconPreviews(
+    record: PackLibraryRecordV1,
+    manifest: PackManifestV2IconCollection,
+  ): Promise<PackIconListPreviewV1[]> {
+    const key = packageKey(record.packId, record.version, this.sha256);
+    const packageDirectory = path.join(this.packageRoot, key);
+    const metadataByPath = new Map(manifest.files.map((file) => [file.path, file]));
+    const previews: PackIconListPreviewV1[] = [];
+    for (const asset of selectPackIconPreviewAssets(manifest.assets)) {
+      const metadata = metadataByPath.get(asset.filePath);
+      if (!metadata) continue;
+      const bytes = await this.readRegularFile(path.join(packageDirectory, ...asset.filePath.split("/")));
+      if (!bytes || bytes.byteLength !== metadata.byteCount || this.sha256(bytes) !== metadata.sha256) {
+        throw new Error(`The accepted icon Pack file "${asset.filePath}" changed.`);
+      }
+      previews.push({
+        assetId: asset.assetId,
+        name: asset.name ?? asset.assetId,
+        mime: metadata.mime as PackIconListPreviewV1["mime"],
+        dataBase64: Buffer.from(bytes).toString("base64"),
+      });
+    }
+    return previews;
   }
 
   private async validateNewVersion(manifest: PackManifestV1): Promise<void> {

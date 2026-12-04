@@ -460,6 +460,24 @@ before(async () => {
           renderPackPreview: () => activeDocument.createElement("section"),
         };
       }
+      if (specifier === "./pack-list-preview.js") {
+        return {
+          renderPackListPreview: (icons: Array<{
+            mime: string;
+            dataBase64: string;
+          }> | undefined) => {
+            if (!icons?.length) return null;
+            const preview = activeDocument.createElement("div");
+            preview.className = "pack-list-thumbnail";
+            for (const icon of icons.slice(0, 4)) {
+              const image = activeDocument.createElement("img");
+              image.setAttribute("src", `data:${icon.mime};base64,${icon.dataBase64}`);
+              preview.append(image);
+            }
+            return preview;
+          },
+        };
+      }
       if (specifier === "./component-pack-editor/editor.js") {
         return {
           coverageReadyStatus: (
@@ -1048,6 +1066,93 @@ test("Pack task controller rejects foreign and stale transcript results", async 
   assert.equal(controller.state.selected, null);
   assert.equal(controller.state.transcript, null);
   assert.equal(routeCalls, 0);
+});
+
+async function packRendererFunction(
+  name: string,
+  context: Record<string, unknown>,
+): Promise<(...args: unknown[]) => unknown> {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === name);
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(file), {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.None,
+    },
+  }).outputText;
+  runInNewContext(`${code}; globalThis.result = ${name};`, context);
+  return context.result as (...args: unknown[]) => unknown;
+}
+
+test("Pack renderer refreshes and resets child conversations with the Pack workspace", async () => {
+  let refreshes = 0;
+  const controller = {
+    state: { packId: "pack-a" as string | null },
+    setPackId(packId: string | null) {
+      this.state.packId = packId;
+    },
+    refresh: async () => { refreshes += 1; },
+  };
+  const bind = await packRendererFunction("bindPackConversationWorkspace", {
+    packConversation: controller,
+  });
+
+  bind("pack-b");
+  assert.equal(controller.state.packId, "pack-b");
+  assert.equal(refreshes, 1);
+  bind(null);
+  assert.equal(controller.state.packId, null);
+  assert.equal(refreshes, 1);
+});
+
+test("Pack renderer sends the composer message to an explicitly selected child", async () => {
+  const sent: string[] = [];
+  const input = { value: "Review the icon names" };
+  let renders = 0;
+  const context: Record<string, unknown> = {
+    localVoiceController: null,
+    packScreen: true,
+    packIntakeRequestActive: false,
+    packChatRequestActive: false,
+    packLibraryChatRequestActive: false,
+    packConversation: {
+      state: { selected: { id: "task-a" }, replyToTask: true },
+      send: async (message: string) => { sent.push(message); },
+    },
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    parsePackSlashCommand: () => null,
+    isClearChatCommand: () => false,
+    packChatNotice: "",
+    rendererErrorText: (error: unknown) => String(error),
+    renderChatPanel: () => { renders += 1; },
+    mustGet: () => ({ id: "chat-send" }),
+    window: { demoCreator: {} },
+  };
+  const send = await packRendererFunction("sendCurrentChatRequest", context);
+
+  await send("submit");
+
+  assert.deepEqual(sent, ["Review the icon names"]);
+  assert.equal(input.value, "");
+  assert.equal(context.packChatNotice, "Message sent to the task.");
+  assert.equal(renders, 1);
+});
+
+test("Pack renderer mounts child task list and selected transcript in Pack history", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const render = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    statement.name?.text === "renderPackChatHistory");
+  assert.ok(render);
+  const code = render.getText(file);
+  assert.match(code, /renderPackTaskList\(packConversation\.state/u);
+  assert.match(code, /renderPackTaskTranscript\(packConversation\.state/u);
+  assert.match(code, /taskTranscript \? \[\] : messages/u);
 });
 
 function makePackIntake(
@@ -1940,6 +2045,50 @@ test("validated icon candidate can be accepted from the contact sheet", async (t
 
   assert.equal(acceptedHash, "b".repeat(64));
   assert.match(mounted.root.textContent, /Icon Pack version accepted into the library/u);
+});
+
+test("a failed automatic packaged icon preview shows its error once and does not retry", async (t) => {
+  const snapshot = makeIconSnapshot("icon-packaged-preview-failure");
+  addIconAssets(snapshot, 1);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-preview-failure",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash: "b".repeat(64),
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-preview-failure",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-preview-failure", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-preview-failure"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+  let packagedAttempts = 0;
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    previewPackIcon: async (request) => {
+      if (request.variant !== "packaged") throw new Error("Thumbnail unavailable.");
+      packagedAttempts++;
+      // Stop a retry loop here so a regression fails instead of hanging the test run.
+      if (packagedAttempts > 3) return new Promise<never>(() => {});
+      throw new Error("Packaged preview failed.");
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(packagedAttempts, 1);
+  assert.match(mounted.root.textContent, /Packaged preview failed\./u);
 });
 
 test("a 1,435-icon contact sheet does not mount a Fluent root per rendered tile", async (t) => {
@@ -2883,6 +3032,11 @@ test("accepted component and icon rows route clicks from trusted metadata", asyn
   );
   assert.ok(componentOpen);
   assert.ok(iconOpen);
+  const iconRow = mounted.root.descendants().find((element) =>
+    element.className.includes("pack-library-item") &&
+    element.textContent.includes("Fixture icons"));
+  assert.equal(iconRow?.descendants().some((element) =>
+    element.className === "pack-list-thumbnail"), false);
   assert.equal(componentOpen.disabled, false);
   assert.equal(iconOpen.disabled, false);
   componentOpen.click();
@@ -2904,6 +3058,40 @@ test("accepted component and icon rows route clicks from trusted metadata", asyn
   assert.deepEqual(acceptedChanges, [componentRecord.packId, iconRecord.packId, null]);
   mounted.dispose();
   dependencies.resolve([]);
+});
+
+test("Icon Pack library rows render local preview tiles without changing component rows", async () => {
+  const iconRecord = {
+    ...makeAcceptedPackRecord(),
+    packId: "fixture-icons",
+    name: "Fixture icons",
+    kind: "icons" as const,
+    previewIcons: [
+      { assetId: "one", name: "One", mime: "image/png" as const, dataBase64: "AA==" },
+      { assetId: "two", name: "Two", mime: "image/svg+xml" as const, dataBase64: "PHN2Zz4=" },
+    ],
+  };
+  const componentRecord = {
+    ...makeAcceptedPackRecord(),
+    packId: "fixture-components",
+    name: "Fixture components",
+    kind: "components" as const,
+  };
+  const mounted = createMounted({
+    listAcceptedPacks: async () => [componentRecord, iconRecord],
+  });
+  await flushPromises();
+  const rows = mounted.root.descendants().filter((element) =>
+    element.className.includes("pack-library-item"));
+  const iconRow = rows.find((row) => row.textContent.includes("Fixture icons"));
+  const componentRow = rows.find((row) => row.textContent.includes("Fixture components"));
+  assert.ok(iconRow);
+  assert.ok(componentRow);
+  assert.equal(iconRow.descendants().filter((element) =>
+    element.className === "pack-list-thumbnail").length, 1);
+  assert.equal(componentRow.descendants().filter((element) =>
+    element.className === "pack-list-thumbnail").length, 0);
+  mounted.dispose();
 });
 
 test("accepted Pack open surfaces the selected loader error", async () => {

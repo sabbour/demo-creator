@@ -268,6 +268,42 @@ export interface PackIconCollectionDraftListItemV2 {
   candidateName: string | null;
   status: "draft" | "invalid";
   diagnostic?: string;
+  previewIcons?: PackIconListPreviewV1[];
+}
+
+export interface PackIconListPreviewV1 {
+  assetId: string;
+  name: string;
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
+  dataBase64: string;
+}
+
+export function selectPackIconPreviewAssets<T extends {
+  assetId: string;
+  category?: string | undefined;
+}>(
+  assets: readonly T[],
+  limit = 4,
+): T[] {
+  if (limit <= 0) return [];
+  const selected: T[] = [];
+  const selectedIds = new Set<string>();
+  const categories = new Set<string>();
+  for (const asset of assets) {
+    const category = asset.category?.trim() || "";
+    if (categories.has(category)) continue;
+    selected.push(asset);
+    selectedIds.add(asset.assetId);
+    categories.add(category);
+    if (selected.length === limit) return selected;
+  }
+  for (const asset of assets) {
+    if (selectedIds.has(asset.assetId)) continue;
+    selected.push(asset);
+    selectedIds.add(asset.assetId);
+    if (selected.length === limit) break;
+  }
+  return selected;
 }
 
 export interface PackIconCollectionDraftPackageV2 {

@@ -50,6 +50,10 @@ to restate it in Pack Chat:
   is below 1%, or the host identifies a missing-input or safety blocker.
 - Report every state and profile result as a percentage. Do not collapse the
   matrix into one unqualified result.
+- Treat every Component Pack as input for the next-stage prototype-building
+  agent. Produce reusable public APIs, templates, scoped tokens, runnable
+  examples, dependency inventory, and offline composition guidance in the
+  consumer kit. Mixed screens must isolate each Pack's tokens, CSS, and IDs.
 - Treat the exact selected or referenced Icon Pack as the requested icon
   source. Use it automatically for matching icons through the host dependency
   tools. Do not ask the author to repeat a host-validated selection.

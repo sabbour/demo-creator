@@ -72,6 +72,7 @@ export const packConsumerTokenSchemaV2 = z.strictObject({
 });
 
 export const packConsumerManifestSchemaV2 = packDependencyConsumerManifestBaseSchemaV2.extend({
+  scopeId: z.string().regex(/^[a-z0-9-]+$/u).min(1).max(160).optional(),
   components: z.array(packConsumerComponentSchemaV2).max(64).optional(),
   templates: z.array(packConsumerTemplateSchemaV2).max(64).optional(),
   tokenFiles: z.strictObject({
@@ -80,6 +81,8 @@ export const packConsumerManifestSchemaV2 = packDependencyConsumerManifestBaseSc
   }).optional(),
   tokens: z.array(packConsumerTokenSchemaV2).max(256).optional(),
   patterns: packPathSchema.optional(),
+  api: packPathSchema.optional(),
+  apiDocs: packPathSchema.optional(),
   guide: packPathSchema.optional(),
   readme: packPathSchema.optional(),
 }).superRefine((value, context) => {
@@ -217,6 +220,7 @@ export function buildPackConsumerKit(
     ? packPatternsSchemaV1.parse(readJson(patternsFile.content))
     : { schemaVersion: 1 as const, patterns: [] };
   const profiles = candidate.compatibility.renderProfiles.map((profile) => profile.profileId);
+  const scopeId = safeId(`${candidate.identity.packId}-${candidate.identity.version}`, "consumer");
   const valueFile = candidate.files.find((file) => file.path === "design/values.json");
   const categories = valueFile
     ? (readJson(valueFile.content) as { categories?: Record<string, Array<{ role: string; value: string }>> }).categories ?? {}
@@ -226,7 +230,7 @@ export function buildPackConsumerKit(
       const tokenId = safeId(item.role, `${category}-${index}`);
       return {
         tokenId,
-        cssProperty: `--pack-${tokenId}`,
+        cssProperty: `--pack-${scopeId}-${tokenId}`,
         jsonRecordId: tokenId,
         ...tokenValueType(item.value),
         values: Object.fromEntries(profiles.map((profile) => [profile, item.value])),
@@ -243,7 +247,7 @@ export function buildPackConsumerKit(
     if (tokenRecords.some((item) => item.tokenId === tokenId)) continue;
     tokenRecords.push({
       tokenId,
-      cssProperty: `--pack-${tokenId}`,
+      cssProperty: `--pack-${scopeId}-${tokenId}`,
       jsonRecordId: tokenId,
       ...tokenValueType(record.value),
       values: Object.fromEntries(profiles.map((profile) => [profile, String(record.value)])),
@@ -258,6 +262,14 @@ export function buildPackConsumerKit(
   };
   const tokenCss = tokenRecords.map((token) =>
     `  ${token.cssProperty}: ${token.values[profiles[0]!]};`).join("\n");
+  const apiMarkdown = [
+    "# Public component API",
+    "",
+    `Pack: \`${candidate.identity.packId}@${candidate.identity.version}\``,
+    "",
+    `Consumer scope: \`${scopeId}\`. Set \`data-demo-pack="${scopeId}"\` on the root of every mounted example or screen.`,
+    "",
+  ].join("\n");
 
   const components = candidate.components.map((component) => {
     const api = apiFor(component, profiles);
@@ -311,14 +323,48 @@ export function buildPackConsumerKit(
 
   const files: PackConsumerGeneratedFileV1[] = [
     { path: "consumer/api.json", role: "layout", content: JSON.stringify({ schemaVersion: 1, components, templates: patternTemplates.map(({ componentIds: _componentIds, ...template }) => template) }, null, 2) },
+    { path: "consumer/API.md", role: "design", content: [
+      apiMarkdown,
+      "## Components",
+      "",
+      ...components.flatMap((component) => [
+        `### ${component.componentId}`,
+        "",
+        `Import: \`${component.sourcePath}\` (export \`${component.exportName}\`).`,
+        "",
+        component.usage,
+        "",
+        ...component.api.props.flatMap((prop) => [
+          `- \`${prop.name}\`: \`${prop.type}\`${prop.required ? " (required)" : " (optional)"}. ${prop.description}`,
+        ]),
+        ...component.api.events.flatMap((event) => [
+          `- Event \`${event.name}\`: \`${event.payloadType}\`. ${event.description}`,
+        ]),
+        "",
+      ]),
+      "## Templates",
+      "",
+      ...patternTemplates.flatMap((template) => [
+        `### ${template.templateId}`,
+        "",
+        `Import: \`${template.sourcePath}\` (export \`${template.exportName}\`).`,
+        "",
+        template.usage,
+        "",
+        ...template.api.props.flatMap((prop) => [
+          `- \`${prop.name}\`: \`${prop.type}\`${prop.required ? " (required)" : " (optional)"}. ${prop.description}`,
+        ]),
+        "",
+      ]),
+    ].join("\n") },
     { path: "consumer/tokens.json", role: "tokens", content: JSON.stringify(tokenJson, null, 2) },
-    { path: "consumer/tokens.css", role: "style", content: `:root {\n${tokenCss}\n}\n` },
+    { path: "consumer/tokens.css", role: "style", content: `[data-demo-pack="${scopeId}"] {\n${tokenCss}\n}\n` },
     { path: "consumer/guide.md", role: "design", content: [
       "# Pack consumer guide",
       "",
-      "Use the consumer manifest as the entry point. Select a template from the observed patterns, then replace every slot with new synthetic content.",
+      "This kit is the handoff for the next-stage prototype-building agent. Use the consumer manifest as the entry point. Select a template from the observed patterns, then replace every slot with new synthetic content.",
       "",
-      "Keep region nesting and order. Use only components and tokens declared by the manifest. Give every field a visible label, a stable accessible name, and a local validation message when it is invalid.",
+      `Scope every mounted Pack root with data-demo-pack="${scopeId}". Keep region nesting and order. Use only components and tokens declared by this exact manifest. Give every field a visible label, a stable accessible name, and a local validation message when it is invalid.`,
       "",
       "Do not copy labels, rows, or form values from captured pages. Do not substitute components from another Pack or another version.",
     ].join("\n") },
@@ -327,9 +373,11 @@ export function buildPackConsumerKit(
       "",
       `Pin \`${candidate.identity.packId}@${candidate.identity.version}\` and read \`consumer/manifest.json\`.`,
       "",
-      "Choose a public component or template. Pass your scenario, copy, and synthetic data. Build and render the result with the Demo Creator Pack runtime while offline.",
+      "This kit is consumed by the next-stage prototype-building agent to build new screens and flows. Choose a public component or template. Pass your scenario, copy, and synthetic data. Build and render the result with the Demo Creator Pack runtime while offline.",
       "",
-      "If the manifest lacks a component or pattern, report that gap. Do not source a replacement from outside this pinned Pack.",
+      `Scope the mounted root with \`data-demo-pack="${scopeId}"\`. Imports, CSS variables, IDs, and styles belong to this exact Pack pin; do not let them affect another Pack on the same screen.`,
+      "",
+      "If the manifest lacks a component or pattern, report that gap by Pack version and ID. Do not source a replacement from outside this pinned Pack.",
     ].join("\n") },
   ];
 
@@ -342,10 +390,11 @@ export function buildPackConsumerKit(
       role: "source",
       content: [
         'import React from "react";',
+        `import ${JSON.stringify(relativeToConsumer(component.examplePath, "consumer/tokens.css"))};`,
         `import ${exportId(component.componentId)} from ${JSON.stringify(source)};`,
         "",
         `export default function ${exportId(component.componentId, "example")}() {`,
-        `  return <${exportId(component.componentId)} {...${JSON.stringify(fixture)}} />;`,
+        `  return <div data-demo-pack=${JSON.stringify(scopeId)}><${exportId(component.componentId)} {...${JSON.stringify(fixture)}} /></div>;`,
         "}",
       ].join("\n"),
     });
@@ -390,7 +439,7 @@ export function buildPackConsumerKit(
         "",
         `export function ${template.exportName}({ slots = {} }: ${template.exportName}Props) {`,
         "  return (",
-        `    <main data-pattern=${JSON.stringify(pattern.patternId)}>`,
+        `    <main data-demo-pack=${JSON.stringify(scopeId)} data-pattern=${JSON.stringify(pattern.patternId)}>`,
         ...renderedRegions,
         "    </main>",
         "  );",
@@ -401,12 +450,12 @@ export function buildPackConsumerKit(
       path: `consumer/templates/${template.templateId}.css`,
       role: "style",
       content: [
-        `main[data-pattern="${pattern.patternId}"] { display: flex; flex-direction: column; }`,
+        `[data-demo-pack="${scopeId}"][data-pattern="${pattern.patternId}"] { display: flex; flex-direction: column; }`,
         ...layout.regions.map((region) => {
           const gaps = region.spacingTokenIds
             .map((tokenId) => tokenRecords.find((token) => token.tokenId === tokenId))
             .filter((token): token is NonNullable<typeof token> => token !== undefined);
-          return `.pack-region-${safeId(region.regionId)} { ${gaps.length
+          return `[data-demo-pack="${scopeId}"] .pack-region-${safeId(region.regionId)} { ${gaps.length
             ? `gap: var(${gaps[0]!.cssProperty});`
             : ""} }`;
         }),
@@ -432,6 +481,7 @@ export function buildPackConsumerKit(
     schemaVersion: 2,
     packId: candidate.identity.packId,
     packVersion: candidate.identity.version,
+    scopeId,
     dependencies: dependency.dependencies ?? candidate.dependencies,
     dependencyIcons: iconInventory,
     componentIconUsage: dependency.componentIconUsage ?? candidate.components.flatMap((component) =>
@@ -446,6 +496,8 @@ export function buildPackConsumerKit(
     tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
     tokens: tokenRecords,
     patterns: "design/patterns.json",
+    api: "consumer/api.json",
+    apiDocs: "consumer/API.md",
     guide: "consumer/guide.md",
     readme: "consumer/README.md",
   });
@@ -506,12 +558,21 @@ export function checkPackConsumerComposition(
     const expected = value ? Number.parseFloat(value) : Number.NaN;
     if (!Number.isFinite(expected) || expected !== gap.value) differences.push(`gap:${gap.tokenId}:value`);
   }
-  if (composition.validation) {
+  const expectedGapTokens = new Set(expectedRegions.flatMap((region) => region.spacingTokenIds));
+  for (const tokenId of expectedGapTokens) {
+    if (!composition.gaps.some((gap) => gap.tokenId === tokenId)) {
+      differences.push(`gap:${tokenId}:missing`);
+    }
+  }
+  if (layout.form?.fields.length && !composition.validation) {
+    differences.push("form:validation-recovery");
+  } else if (composition.validation) {
     if (!composition.validation.invalid || !composition.validation.recovered) {
       differences.push("form:validation-recovery");
     }
-    if (layout.form && composition.validation.fieldIds?.some((fieldId) =>
-      !layout.form!.fields.some((field) => field.placementId === fieldId))) {
+    if (layout.form && (!composition.validation.fieldIds?.length ||
+        composition.validation.fieldIds.some((fieldId) =>
+          !layout.form!.fields.some((field) => field.placementId === fieldId)))) {
       differences.push("form:field");
     }
     if (layout.form && !composition.validation.errorMessage?.trim()) {
@@ -545,7 +606,8 @@ export function validatePackConsumerManifest(
   }
   const requiredPaths = [
     manifest.tokenFiles.css, manifest.tokenFiles.json, manifest.patterns,
-    manifest.guide, manifest.readme, "consumer/api.json",
+    manifest.guide, manifest.readme, manifest.api ?? "consumer/api.json",
+    ...(manifest.apiDocs ? [manifest.apiDocs] : []),
   ];
   if (requiredPaths.some((filePath) => !files.has(filePath))) {
     throw new Error("A consumer kit reference is missing.");

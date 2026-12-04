@@ -563,7 +563,7 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
     }
   }
   if (manifest.status === "executable-candidate" && manifest.dependencies.length) {
-    requireThat(bundledIcons.length > 0 && manifest.consumerManifestPath !== undefined,
+    requireThat(manifest.consumerManifestPath !== undefined,
       "bundledDependencyIcons", "Resolve every Pack dependency before completing the Pack.");
   }
   validateComponents(manifest.components, manifest.files, refs, assets);
@@ -1255,6 +1255,26 @@ export function validatePackPackageBytes(
     "consumerManifestPath", "The consumer dependency inventory does not match the package.");
     const consumerIconKeys = new Set(parsed.dependencyIcons.map((icon) =>
       `${icon.packId}\0${icon.iconId}`));
+    const expectedComponentUsage = manifest.components.flatMap((component) =>
+      component.dependencies.icons.map((icon) =>
+        `${component.componentId}\0${icon.packId}\0${icon.iconId}`));
+    requireThat(parsed.componentIconUsage.length === expectedComponentUsage.length &&
+      parsed.componentIconUsage.every((item) =>
+        expectedComponentUsage.includes(
+          `${item.componentId}\0${item.packId}\0${item.iconId}`)),
+      "consumerManifestPath",
+      "The consumer component icon usage does not match the package components.");
+    const usedIconKeys = new Set([
+      ...parsed.componentIconUsage,
+      ...parsed.templateIconUsage,
+    ].map((item) => `${item.packId}\0${item.iconId}`));
+    requireThat(
+      parsed.dependencyIcons.length === usedIconKeys.size &&
+        parsed.dependencyIcons.every((item) =>
+          usedIconKeys.has(`${item.packId}\0${item.iconId}`)),
+      "consumerManifestPath",
+      "The consumer dependency inventory must contain only used icons.",
+    );
     const usage = [
       ...parsed.componentIconUsage.map((item) => ({ ...item, id: item.componentId, field: "component" })),
       ...parsed.templateIconUsage.map((item) => ({ ...item, id: item.templateId, field: "template" })),
@@ -1262,6 +1282,42 @@ export function validatePackPackageBytes(
     for (const item of usage) {
       requireThat(consumerIconKeys.has(`${item.packId}\0${item.iconId}`),
       "consumerManifestPath", `${item.field} "${item.id}" references an icon outside the dependency inventory.`);
+    }
+    const publicConsumer = parsed as z.infer<typeof packConsumerManifestSchemaV2>;
+    if (publicConsumer.components !== undefined) {
+      const filePaths = new Set(manifest.files.map((file) => file.path));
+      const componentIds = new Set(manifest.components.map((component) => component.componentId));
+      requireThat(
+        publicConsumer.components.length === componentIds.size &&
+          publicConsumer.components.every((component) =>
+            componentIds.has(component.componentId) &&
+            filePaths.has(component.sourcePath) &&
+            filePaths.has(component.examplePath)),
+        "consumerManifestPath",
+        "The consumer public component inventory does not match the package.",
+      );
+      requireThat(publicConsumer.scopeId !== undefined &&
+        publicConsumer.api !== undefined && publicConsumer.apiDocs !== undefined &&
+        publicConsumer.templates !== undefined && publicConsumer.tokenFiles !== undefined &&
+        publicConsumer.tokens !== undefined && publicConsumer.patterns !== undefined &&
+        publicConsumer.guide !== undefined && publicConsumer.readme !== undefined,
+      "consumerManifestPath", "The public consumer kit is incomplete.");
+      requireThat(
+        publicConsumer.templates.every((template) =>
+          filePaths.has(template.sourcePath) && filePaths.has(template.examplePath)) &&
+        [publicConsumer.api, publicConsumer.apiDocs, publicConsumer.tokenFiles.css,
+          publicConsumer.tokenFiles.json, publicConsumer.patterns,
+          publicConsumer.guide, publicConsumer.readme].every((pathValue) =>
+          filePaths.has(pathValue)),
+        "consumerManifestPath",
+        "A public consumer kit reference is missing from the package.",
+      );
+      const templateIds = new Set(publicConsumer.templates.map((template) => template.templateId));
+      requireThat(
+        publicConsumer.templateIconUsage.every((usage) => templateIds.has(usage.templateId)),
+        "consumerManifestPath",
+        "A template icon usage record references an unknown template.",
+      );
     }
   }
   const source = manifest.files.filter((f) =>

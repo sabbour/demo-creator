@@ -15,6 +15,7 @@ import {
   directorNextQuickStartIndex,
   directorQuickStartCategoriesComplete,
   directorQuickStartDraftDecision,
+  directorQuickStartFallbackExamples,
   directorQuickStartUiExamples,
   directorRecentOwners,
 } from "../src/renderer/director-home.js";
@@ -110,6 +111,9 @@ test("Director Home capabilities preserve recent ordering and protected drafts",
       selectSettingsSection: () => {},
       ensureDirectorQuickStarts: () => {},
       generateDirectorQuickStarts: async () => { generated += 1; },
+      cancelDirectorQuickStartGeneration: async () => {
+        context.directorQuickStartState = "cancelled";
+      },
       queueMicrotask: () => {},
       document: { createElement: (tag: string) => new Element(tag) },
       textElement: (tag: string, text: string, className = "") => {
@@ -139,7 +143,12 @@ test("Director Home capabilities preserve recent ordering and protected drafts",
     context.directorQuickStartState = "loading";
     const loading = render() as unknown as Element;
     assert.ok(loading.findText("Generating quick-start examples…"));
+    const cancel = loading.findText("Cancel") as Element & { click(): void };
+    assert.ok(cancel);
+    cancel.click();
+    assert.equal(context.directorQuickStartState, "cancelled");
 
+    generated = 0;
     context.directorQuickStartState = "error";
     context.directorQuickStartError = "Generation failed.";
     const error = render() as unknown as Element;
@@ -163,6 +172,10 @@ test("Director Home capabilities preserve recent ordering and protected drafts",
     "project",
   ]);
   assert.equal(directorQuickStartCategoriesComplete(examples.slice(0, 2)), false);
+  assert.equal(directorQuickStartCategoriesComplete(directorQuickStartFallbackExamples()), true);
+  const firstFallback = directorQuickStartFallbackExamples();
+  firstFallback[0]!.prompt = "Changed";
+  assert.notEqual(directorQuickStartFallbackExamples()[0]!.prompt, "Changed");
 });
 
 test("Director overview exposes accessible quick-start rotation controls", () => {
@@ -178,6 +191,9 @@ test("Director overview exposes accessible quick-start rotation controls", () =>
   assert.match(source, /Generating quick-start examples…/);
   assert.match(source, /Quick-start generation did not return every category/);
   assert.match(source, /button\("Retry"/);
+  assert.match(source, /button\("Cancel"/);
+  assert.match(source, /directorQuickStartFallbackExamples/);
+  assert.match(source, /advanceDirectorQuickStart\(previewText, status, true\)/);
   assert.doesNotMatch(source, /Build a Pack from Fluent UI System Icons/);
 });
 
@@ -233,6 +249,7 @@ test("Director renderer discards late quick-start results and cancels its exact 
       error && typeof error === "object" && "message" in error
         ? String(error.message)
         : fallback,
+    directorQuickStartFallbackExamples,
     directorQuickStartCategoriesComplete,
     directorQuickStartUiExamples,
     window: {
@@ -284,7 +301,7 @@ test("Director renderer discards late quick-start results and cancels its exact 
   assert.equal(context.directorQuickStartState, "error");
   assert.match(context.directorQuickStartError,
     /did not return every category/u);
-  assert.deepEqual(context.directorQuickStarts, []);
+  assert.equal(directorQuickStartCategoriesComplete(context.directorQuickStarts), true);
 });
 
 test("Director renderer recovers when the overview hides during generation", async () => {
