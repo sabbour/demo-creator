@@ -479,6 +479,8 @@ export class CopilotService {
   >();
   private browserToolsProvider: ((taskName?: AgentTaskName) => Tool[]) | undefined;
   private browserRequestLifecycleListener: ((active: boolean) => void) | undefined;
+  private packToolTimeoutListener: (() => void) | undefined;
+  private rejectActiveForPendingOriginApproval: ((message: string) => void) | undefined;
   private projectSessionPersistence: ProjectSessionPersistence | undefined;
 
   constructor(
@@ -843,6 +845,17 @@ export class CopilotService {
     if (this.activeRequestUsesBrowserTools && !this.abortRequested) {
       await this.abortCurrentRequest(cause ? agentStopMessage(cause) : undefined);
     }
+  }
+
+  setPackToolTimeoutListener(listener: () => void): void {
+    this.packToolTimeoutListener = listener;
+  }
+
+  /** Stops an active Pack request waiting on site approval without treating the run as complete. */
+  abortForPendingOriginApproval(message: string): void {
+    if (!this.requestInFlight || this.abortRequested) return;
+    this.abortRequested = true;
+    this.rejectActiveForPendingOriginApproval?.(message);
   }
 
   setSdkCanvasListeners(listeners: {
@@ -2564,6 +2577,12 @@ export class CopilotService {
             ? new DiagnosticLoggingError(message, "pending")
             : new Error(message));
         };
+        this.rejectActiveForPendingOriginApproval = (message: string) => {
+          acceptingDeltas = false;
+          reject(new PendingOriginApprovalError(message));
+          requestController.abort();
+          void Promise.resolve().then(() => session?.abort?.()).catch(() => undefined);
+        };
         stopForToolLoop = (message) => {
           acceptingDeltas = false;
           reject(new ToolLoopStopError(message));
@@ -2827,6 +2846,14 @@ export class CopilotService {
         void this.diagnostics.recordToolCall(runId, call, { taskName, modelId }).catch(() =>
           console.error(diagnosticLoggingNotices.failed)
         );
+        if (!call.success && this.activeRequestUsesBrowserTools &&
+            typeof call.error === "string" &&
+            /External tool request received no response within \d+ seconds/i.test(call.error)) {
+          this.packToolTimeoutListener?.();
+          this.abortForPendingOriginApproval(
+            "The browser tool timed out waiting for site access. Allow access and retry.",
+          );
+        }
       });
       if (agentMismatchError) {
         throw agentMismatchError;
@@ -2961,6 +2988,7 @@ export class CopilotService {
       signal?.removeEventListener("abort", abort);
       if (deadline) clearTimeout(deadline);
       this.rejectActiveRequest = undefined;
+      this.rejectActiveForPendingOriginApproval = undefined;
       try { unsubscribe?.(); } catch (error) { cleanupErrors.push(error); }
       try { unsubscribeActivity?.(); } catch (error) { cleanupErrors.push(error); }
       try { unsubscribeToolCalls?.(); } catch (error) { cleanupErrors.push(error); }
@@ -3385,6 +3413,21 @@ function assertReviewedPagePayload(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export class PendingOriginApprovalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PendingOriginApprovalError";
+  }
+}
+
+export function isPendingOriginApprovalError(error: unknown): boolean {
+  if (error instanceof PendingOriginApprovalError) return true;
+  if (!(error instanceof Error)) return false;
+  return /^Waiting for you to allow .+Allow access and retry\.$/iu.test(error.message) ||
+    /External tool request received no response within \d+ seconds/iu.test(error.message) ||
+    error.message === "The browser tool timed out waiting for site access. Allow access and retry.";
 }
 
 /**

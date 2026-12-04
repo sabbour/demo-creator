@@ -4585,7 +4585,7 @@ test("stopping icon Pack Chat through IPC preserves the unsent draft", async () 
   }
 });
 
-test("closing an icon workspace keeps its active Pack Chat request", async () => {
+test("closing an icon workspace stops its active Pack Chat request", async () => {
   const modelStarted = deferred<void>();
   const modelResult = deferred<{ message: string; changeSet: null }>();
   const iconSnapshot = makeIconChatSnapshot();
@@ -4642,22 +4642,11 @@ test("closing an icon workspace keeps its active Pack Chat request", async () =>
     }) as { reviewId: string };
     const sending = invoke(packCreatorIpcChannels.chatSend, { binding, reviewId: review.reviewId });
     await modelStarted.promise;
-    await assert.rejects(
-      invoke(packIconCollectionIpcChannels.close, binding),
-      /still using the browser/u,
-    );
+    await invoke(packIconCollectionIpcChannels.close, binding);
     const state = harness.chatStates.get(iconSnapshot.workspaceId);
-    assert.equal(closed, false);
-    assert.equal(state?.messages[0]?.status, "sending");
-    assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, iconSnapshot.workspaceId);
-    assert.throws(
-      () => harness.service.startPackIntake(harness.window, "other-intake"),
-      /still using the browser/u,
-    );
-    await assert.rejects(
-      harness.service.load(harness.window, "other-workspace"),
-      /still using the browser/u,
-    );
+    assert.equal(closed, true);
+    assert.equal(state?.messages[0]?.status, "stopped");
+    assert.equal(harness.browserOwners.getBinding(harness.window), null);
     modelResult.resolve({ message: "A completed response.", changeSet: null });
     await sending;
   } finally {

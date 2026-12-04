@@ -386,6 +386,7 @@ export class PackIconCollectionStore {
           packId: snapshot.candidate?.output.identity.packId ?? null,
           candidateName: snapshot.candidate?.output.identity.name ?? null,
           status: "draft",
+          iconCount: snapshot.assets.length,
           ...(snapshot.creationTask?.updatedAt ? {
             creationTaskStatus: snapshot.creationTask.status,
             creationTaskUpdatedAt: snapshot.creationTask.updatedAt,
@@ -399,6 +400,7 @@ export class PackIconCollectionStore {
           revision: 0,
           packId: null,
           candidateName: null,
+          iconCount: 0,
           status: "invalid",
           diagnostic: (error instanceof Error ? error.message : "The icon Pack is invalid.").slice(0, 4096),
         });

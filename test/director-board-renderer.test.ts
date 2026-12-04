@@ -290,11 +290,13 @@ test("renders Project work from Director when the explicit queue is empty", (t) 
   }));
   assert.equal(
     root.walk().filter((item) => item.textContent === "No work in this lane.").length,
-    1,
+    2,
   );
   assert.ok(root.findText("Collect release assets"));
   assert.ok(root.findText("Draft captions"));
-  root.findText("Open task →")?.click();
+  root.walk().find((item) =>
+    item.className === "ticket director-board-work-item" &&
+    item.findText("Collect release assets"))?.findText("Open task →")?.click();
   assert.deepEqual(opened, ["running"]);
 });
 
@@ -316,4 +318,35 @@ test("renders Pack work from Director when no Project work exists", (t) => {
   assert.ok(root.findText("Generate icon collection"));
   root.findText("Open task →")?.click();
   assert.deepEqual(opened, ["pack"]);
+});
+
+test("puts Needs you work in its own lane and keeps failed work out of Done", (t) => {
+  installDocument(t);
+  const root = fixture(renderDirectorBoardQueue(board([], []), actions(), {
+    projectedWork: [
+      {
+        id: "pack:azure:approval",
+        ownerId: "azure",
+        ownerLabel: "Azure 1.0.0",
+        title: "Allow access to iconcloud.design?",
+        state: "needs-you",
+        open() {},
+      },
+      {
+        id: "pack:azure:failed",
+        ownerId: "azure",
+        ownerLabel: "Azure 1.0.0",
+        title: "Build the icon Pack",
+        state: "failed",
+        open() {},
+      },
+    ],
+  }));
+  const needsYou = root.walk().find((node) =>
+    node.className === "lane" && node.findText("Needs you") !== undefined);
+  assert.ok(needsYou?.findText("Allow access to iconcloud.design?"));
+  const done = root.walk().find((node) =>
+    node.className === "lane" && node.findText("Done") !== undefined);
+  assert.equal(done?.findText("Build the icon Pack"), undefined);
+  assert.ok(root.findText("Build the icon Pack"));
 });

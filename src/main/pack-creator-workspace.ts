@@ -1,3 +1,4 @@
+import { isPendingOriginApprovalError } from "./copilot.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
@@ -1298,6 +1299,10 @@ export interface PackCreatorWorkspaceOptions {
     targetUrl: string,
     packScopeKey?: string,
   ): Promise<void>;
+  cancelPendingOriginApprovals?(
+    window: ReferenceBrowserWindow,
+    packScopeKey?: string,
+  ): void;
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
   /** Reads mask regions from the shared Pack page. Without it, agent captures stay pending. */
   scanCaptureMasks?(window: ReferenceBrowserWindow): Promise<CaptureMaskScan>;
@@ -2620,6 +2625,7 @@ export class PackCreatorWorkspaceService {
       this.setPackIntake(window, updated);
       return structuredClone(updated);
     } finally {
+      this.options.cancelPendingOriginApprovals?.(window, `intake:${review.intakeId}`);
       if (this.activePackIntakeRequests.get(window) === active) this.activePackIntakeRequests.delete(window);
     }
   }
@@ -6072,8 +6078,18 @@ export class PackCreatorWorkspaceService {
           this.options.isDirectorPackBusy?.(item.workspaceId) ||
           item.creationTaskStatus === "running"
           ? "running"
-          : "idle",
+          : item.creationTaskStatus === "paused"
+            ? "needs-you"
+            : item.creationTaskStatus === "failed"
+              ? "failed"
+              : item.creationTaskStatus === "stopped"
+                ? "interrupted"
+                : item.creationTaskStatus === "completed" && (item.iconCount ?? 0) > 0
+                  ? "completed"
+                  : "idle",
         updatedAt: item.creationTaskUpdatedAt ?? new Date(0).toISOString(),
+        iconCount: item.iconCount ?? 0,
+        built: item.creationTaskStatus === "completed" && (item.iconCount ?? 0) > 0,
       });
     }
     for (const item of accepted) {
@@ -7606,7 +7622,14 @@ export class PackCreatorWorkspaceService {
     }
     const active = this.activePackChatRequests.get(window);
     if (!active || !samePackChatBinding(active.review.binding, binding)) return;
-    throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    active.controller.abort("window-closed");
+    if (this.activePackChatRequests.get(window) === active) {
+      this.activePackChatRequests.delete(window);
+    }
+    this.clearPreparedPackChat(active);
+    this.clearPackChatToolStatus(window);
+    await this.markPackChatRequestStopped(window, active);
+    if (active.completion) void active.completion.catch(() => undefined);
   }
 
   async acceptPackChatChangeSet(
@@ -9018,11 +9041,14 @@ export class PackCreatorWorkspaceService {
       }
       return committed;
     } catch (error) {
-      const stopped = active.controller.signal.aborted;
+      const stopped = active.controller.signal.aborted && !isPendingOriginApprovalError(error);
       const message = stopped ? "Pack Chat request stopped."
         : copilotErrorMessage(error);
       if (!stopped && workspace.kind === "component" && isToolLoopStopError(error)) {
         this.loopGuardStops.set(review.reviewId, message);
+      }
+      if (!stopped && workspace.kind === "icons" && isPendingOriginApprovalError(error)) {
+        await this.options.getIconCollections?.()?.pauseForAuthorInput(window, message);
       }
       activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       if (stopped) return this.markPackChatRequestStopped(window, active);
@@ -9046,6 +9072,7 @@ export class PackCreatorWorkspaceService {
         ].slice(-200),
       }));
     } finally {
+      this.options.cancelPendingOriginApprovals?.(window, `pack:${review.binding.workspaceId}`);
       if (workspace.kind === "icons") {
         await this.options.downloadSources?.endRequest(
           review.binding.workspaceId,

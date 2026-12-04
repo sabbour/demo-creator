@@ -489,14 +489,14 @@ test("Pack Open source site failure shows the editor and its error in the render
 
 test("shared breadcrumb lives in the workspace command header", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
-  const commandbarEnd = source.indexOf("</div>\n        <div class=\"workspace-body\">");
+  const commandbar = source.indexOf('<div class="workspace-commandbar">');
   const workspaceBody = source.indexOf('<div class="workspace-body">');
   const breadcrumb = source.indexOf('id="canvas-breadcrumb"');
   const notice = source.indexOf('id="pack-workspace-notice"');
 
-  assert.ok(commandbarEnd >= 0 && workspaceBody > commandbarEnd);
-  assert.ok(breadcrumb > source.indexOf('<div class="workspace-commandbar">'));
-  assert.ok(breadcrumb < commandbarEnd);
+  assert.ok(commandbar >= 0 && workspaceBody > commandbar);
+  assert.ok(breadcrumb > commandbar);
+  assert.ok(breadcrumb < workspaceBody);
   assert.ok(notice > workspaceBody);
 });
 

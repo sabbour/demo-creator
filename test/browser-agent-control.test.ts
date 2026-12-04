@@ -6416,3 +6416,97 @@ test("Pack live activity tracks allowed same-site navigation and clears on a dis
   assert.equal(control.currentLiveActivity(), null);
 });
 
+test("Pack origin approval timeout withdraws pending approval and remembers late approval", async () => {
+  const owner = {
+    kind: "pack" as const,
+    id: "icon-workspace-timeout",
+    generation: 1,
+    packScopeKey: "pack:icon-workspace-timeout",
+  };
+  let cancelledScope: string | undefined;
+  let timedOutHost: string | undefined;
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    originApprovalTimeoutMs: 25,
+    cancelPendingOriginApprovals: (scope) => {
+      cancelledScope = scope;
+    },
+    onOriginApprovalWaitTimedOut: ({ host }) => {
+      timedOutHost = host;
+    },
+    requestOriginApproval: () => new Promise(() => {}),
+    openTarget: async () => assert.fail("Timed-out origin approval must not open target."),
+  });
+
+  const openTab = getPackTool(control, "browser_open_tab");
+  const timedOutResult = (await openTab({ url: "https://iconcloud.design/" })) as {
+    textResultForLlm: string;
+    resultType: string;
+  };
+
+  assert.equal(timedOutResult.resultType, "failure");
+  assert.match(timedOutResult.textResultForLlm, /Waiting for you to allow iconcloud\.design\. Allow access and retry\./u);
+  assert.equal(cancelledScope, "pack:icon-workspace-timeout");
+  assert.equal(timedOutHost, "iconcloud.design");
+
+  // If the user approves right as the run aborts, the approval is still remembered for the next run.
+  const requestController = new AbortController();
+  const lateApproval = deferred<boolean>();
+  const lateControl = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    getRequestSignal: () => requestController.signal,
+    requestOriginApproval: async () => lateApproval.promise,
+    openTarget: async () => assert.fail("Aborted request must not open target."),
+  });
+  const lateOpenTab = getPackTool(lateControl, "browser_open_tab");
+  const latePending = lateOpenTab({ url: "https://iconcloud.design/" }) as Promise<{
+    textResultForLlm: string;
+    resultType: string;
+  }>;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  requestController.abort();
+  lateApproval.resolve(true);
+  const lateResult = await latePending;
+  assert.equal(lateResult.resultType, "failure");
+  assert.equal(
+    lateControl.isOriginApprovedForPack("https://iconcloud.design", "pack:icon-workspace-timeout"),
+    true,
+  );
+});
+
+test("BrowserOriginApprovalManager.cancelPendingForWindow withdraws pending Pack approvals", async () => {
+  const manager = new BrowserOriginApprovalManager();
+  const sent: Array<{ channel: string; payload: unknown }> = [];
+  const fakeWindow = {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => {
+        sent.push({ channel, payload });
+      },
+    },
+    once: () => {},
+    removeListener: () => {},
+  } as unknown as import("electron").BrowserWindow;
+
+  const pending = manager.requestApproval(
+    fakeWindow,
+    "https://iconcloud.design",
+    undefined,
+    "pack",
+    "pack:icon-ws-cancel",
+  );
+  assert.equal(manager.listPendingRequests(fakeWindow, "pack:icon-ws-cancel").length, 1);
+
+  const cancelled = manager.cancelPendingForWindow(fakeWindow, "pack:icon-ws-cancel");
+  assert.equal(cancelled, 1);
+  assert.deepEqual(await pending, { approved: false, reason: "request-ended" });
+  assert.equal(manager.listPendingRequests(fakeWindow, "pack:icon-ws-cancel").length, 0);
+  assert.equal(manager.listDecisions(fakeWindow).every((d) => d.state === "cancelled"), true);
+  assert.ok(sent.some((item) => item.channel === browserAgentChannels.originApprovalCancelled));
+});
+

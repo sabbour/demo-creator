@@ -93,6 +93,15 @@ export function renderDirectorBoardQueue(
   lanes.setAttribute("aria-label", "Task board");
   lanes.append(
     lane(
+      "Needs you",
+      "Tasks waiting for your decision",
+      waitingTickets(board),
+      needsYouProjectedWork(board, options.projectedWork),
+      board,
+      actions,
+      options,
+    ),
+    lane(
       "In progress",
       "Starting, running, and stopping work",
       inProgressTickets(board),
@@ -304,6 +313,10 @@ function queuedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTicket
     .sort(sortTickets);
 }
 
+function waitingTickets(_board: DirectorBoardSnapshot | null): DirectorBoardTicket[] {
+  return [];
+}
+
 function completedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTicket[] {
   return (board?.tickets ?? [])
     .filter((ticket) => ticket.runState === "completed")
@@ -335,7 +348,14 @@ function queuedProjectedWork(
   items: DirectorBoardRendererOptions["projectedWork"],
 ): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
   return projectedWorkNotOnBoard(board, items).filter((item) =>
-    item.state !== "running" && item.state !== "completed");
+    item.state !== "running" && item.state !== "completed" && item.state !== "needs-you");
+}
+
+function needsYouProjectedWork(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  return projectedWorkNotOnBoard(board, items).filter((item) => item.state === "needs-you");
 }
 
 function completedProjectedWork(
@@ -347,6 +367,7 @@ function completedProjectedWork(
 
 function projectedStateLabel(state: DirectorWorkState): string {
   if (state === "needs-you") return "Needs you";
+  if (state === "failed") return "Failed";
   if (state === "running") return "Running";
   if (state === "completed") return "Done";
   if (state === "interrupted") return "Interrupted";

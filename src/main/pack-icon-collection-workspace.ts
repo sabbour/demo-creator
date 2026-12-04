@@ -1239,6 +1239,34 @@ export class PackIconCollectionWorkspaceService {
     this.options.onSnapshot(window, nextSnapshot);
   }
 
+  async pauseForAuthorInput(
+    window: ReferenceBrowserWindow,
+    message: string,
+  ): Promise<void> {
+    const current = this.open.get(window);
+    if (!current || window.isDestroyed()) return;
+    const previous = current.snapshot.creationTask;
+    const nextTask = {
+      schemaVersion: 1 as const,
+      taskId: previous?.taskId ?? `task-${randomUUID()}`,
+      sequence: previous ? previous.sequence + 1 : 0,
+      binding: workspaceBinding(current.snapshot),
+      status: "paused" as const,
+      stage: previous?.stage ?? ("preparing-icons" as const),
+      pauseReason: "author-input" as const,
+      message,
+      updatedAt: new Date().toISOString(),
+      lastSaved: previous?.lastSaved ?? null,
+    };
+    const nextSnapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...current.snapshot,
+      creationTask: nextTask,
+    });
+    current.snapshot = nextSnapshot;
+    await this.options.store.save(current).catch(() => undefined);
+    this.options.onSnapshot(window, nextSnapshot);
+  }
+
   async addDownloadedAssets(
     window: ReferenceBrowserWindow,
     request: {

@@ -1673,3 +1673,87 @@ test("Renderer composer drafts, target options, and Enter/IME rules stay isolate
   assert.equal(opts[1]?.ready, false);
   assert.match(opts[1]?.reason ?? "", /read-only/i);
 });
+
+test("DirectorSend marks Pack run as needs-you and retryable when dispatch ends on pending site approval", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-send-approval-"));
+  try {
+    const owner: DirectorSendOwnerBinding = {
+      ownerId: "icon-workspace-1",
+      ownerKind: "pack",
+      ownerLabel: "Azure Pack",
+      ownerEpoch: "icon-workspace-1:1",
+      routeKey: "pack:icon-workspace-1",
+      lifecycle: "draft",
+      taskName: "pack-icons-chat",
+      supportedOperations: ["send"],
+      ready: true,
+      bindings: { workspaceId: "icon-workspace-1", draftRevision: 1, workRevision: 1, contentHash: "hash-1" },
+      claims: [],
+      claimsKnown: true,
+      dependenciesReady: true,
+      capacityLimit: 1,
+      activeCapacityUsed: 0,
+    };
+    let dispatchDone!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      dispatchDone = resolve;
+    });
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async (target) =>
+        target.kind === "pack" && target.packId === owner.ownerId ? owner : null,
+      prepareOwnerRequest: async (resolved, req) => ({
+        instructions: "inst",
+        payloadPreview: req.message,
+        summary: resolved.ownerLabel,
+        preparedHandle: { requestId: req.requestId },
+      }),
+      dispatchOwnerRequest: async () => {
+        setImmediate(dispatchDone);
+        return {
+          accepted: false,
+          needsAuthorAction: true,
+          reasonCode: "dependency",
+          blockerMessage: "Waiting for you to allow iconcloud.design. Allow access and retry.",
+        };
+      },
+      runCoordinationTurn: async (turn) => {
+        if (turn.taskName !== "director-coordinate") return;
+        const getState = turn.tools.find((item) => item.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((item) => item.name === "director_coordinate_request")!;
+        const state = (await getState.handler!(undefined as never, {} as never)) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!(
+          {
+            snapshotRevision: state.snapshotRevision,
+            action: "start",
+            reasonCode: "eligible",
+          },
+          {} as never,
+        );
+      },
+    });
+
+    const prepared = await service.prepareSend({
+      target: { kind: "pack", packId: owner.ownerId, lifecycle: "draft", workspaceId: owner.ownerId, draftRevision: 1 },
+      message: "Collect Azure icons",
+      modelId: "gpt-6.2-sol",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    await dispatched;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const snapshot = service.snapshot();
+    assert.equal(snapshot.entries[0]?.status, "needs-you");
+    assert.equal(snapshot.entries[0]?.canRetry, true);
+    assert.match(
+      snapshot.entries[0]?.blockerMessage ?? "",
+      /Waiting for you to allow iconcloud\.design/u,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

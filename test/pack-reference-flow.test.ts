@@ -496,6 +496,7 @@ function harness() {
     packReferencePanel: null, packTabs: [],
     packAddress: "https://example.test/", packBusy: false, packOperation: null,
     flushPackChatDraft: async () => {},
+    liveAgentBrowserId: () => null,
     cancelVoiceBeforeComposerSwitch: () => true,
     document: {
       createElement: () => new FakeElement(),

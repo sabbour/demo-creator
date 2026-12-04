@@ -91,6 +91,7 @@ export type DirectorWorkState =
   | "needs-you"
   | "running"
   | "completed"
+  | "failed"
   | "interrupted"
   | "unknown"
   | "offline";
@@ -130,6 +131,8 @@ export interface DirectorOwner {
   agentBinding?: DirectorAgentBinding;
   editions?: Array<{ id: string; name: string }>;
   packVersion?: string;
+  packIconCount?: number;
+  packBuilt?: boolean;
   draftRevision?: number;
 }
 

@@ -201,14 +201,7 @@ import {
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
-import {
-  directorNextQuickStartIndex,
-  directorQuickStartCategoriesComplete,
-  directorQuickStartDraftDecision,
-  directorQuickStartUiExamples,
-  directorRecentOwners,
-  type DirectorQuickStartUiExample,
-} from "./director-home.js";
+import { directorRecentOwners } from "./director-home.js";
 import {
   acceptDirectorBoardSnapshot,
   directorBoardActionKey,
@@ -1128,9 +1121,6 @@ async function selectDirectorDestination(
     await runPackOperation(async () => { await closePackWorkspace(); });
     if (packScreen) return;
   }
-  if (directorDestination === "chief-director" && destination !== "chief-director") {
-    void leaveDirectorQuickStartPreview();
-  }
   void refreshLibraryConversationItems();
   if (isHomeDestination()) {
     welcomeSetupOpen = false;
@@ -1186,319 +1176,6 @@ async function selectDirectorDestination(
 
 async function selectHomeDestination(): Promise<void> {
   await selectDirectorDestination("chief-director");
-}
-
-function stopDirectorQuickStartTimer(): void {
-  if (!directorQuickStartTimer) return;
-  clearTimeout(directorQuickStartTimer);
-  directorQuickStartTimer = null;
-}
-
-function stopDirectorQuickStartPreview(): void {
-  directorQuickStartLifecycle += 1;
-  stopDirectorQuickStartTimer();
-  directorQuickStartHovered = false;
-  directorQuickStartFocused = false;
-}
-
-async function leaveDirectorQuickStartPreview(): Promise<void> {
-  stopDirectorQuickStartPreview();
-  directorQuickStartGeneration += 1;
-  directorQuickStartState = "idle";
-  directorQuickStartModelId = "";
-  const requestId = directorQuickStartRequestId;
-  directorQuickStartRequestId = "";
-  if (requestId) {
-    try {
-      await window.demoCreator.cancelDirectorQuickStarts({ requestId });
-    } catch (error) {
-      setNotice(rendererErrorText(
-        error,
-        "The quick-start request could not be cancelled.",
-      ), true);
-    }
-  }
-}
-
-async function cancelDirectorQuickStartGeneration(): Promise<void> {
-  await leaveDirectorQuickStartPreview();
-  directorQuickStarts = [];
-  directorQuickStartIndex = 0;
-  directorQuickStartCharacterCount = 0;
-  directorQuickStartState = "cancelled";
-  directorQuickStartError = "Quick-start generation was cancelled.";
-  renderContent();
-}
-
-function ensureDirectorQuickStarts(): void {
-  if (!isHomeDestination() || welcomeSetupOpen ||
-      directorDestination !== "chief-director") return;
-  if (!copilotReady || !selectedModelId) {
-    if (directorQuickStartRequestId) void leaveDirectorQuickStartPreview();
-    else directorQuickStartState = "idle";
-    return;
-  }
-  if (directorQuickStartModelId &&
-      directorQuickStartModelId !== selectedModelId) {
-    void leaveDirectorQuickStartPreview().then(ensureDirectorQuickStarts);
-    return;
-  }
-  if (directorQuickStartState !== "idle") return;
-  void generateDirectorQuickStarts();
-}
-
-async function generateDirectorQuickStarts(): Promise<void> {
-  if (!copilotReady || !selectedModelId) {
-    directorQuickStartState = "idle";
-    renderContent();
-    return;
-  }
-  const generation = ++directorQuickStartGeneration;
-  const requestId = newId();
-  directorQuickStartRequestId = requestId;
-  directorQuickStartModelId = selectedModelId;
-  directorQuickStartState = "loading";
-  directorQuickStartError = "";
-  directorQuickStarts = [];
-  renderContent();
-  let timeout: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const response = await Promise.race([
-      window.demoCreator.generateDirectorQuickStarts({
-        requestId,
-        modelId: selectedModelId,
-      }),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => {
-          void window.demoCreator.cancelDirectorQuickStarts({ requestId });
-          reject(new Error("Quick-start generation took too long. Try again."));
-        }, 30_000);
-      }),
-    ]);
-    if (generation !== directorQuickStartGeneration ||
-        requestId !== directorQuickStartRequestId ||
-        response.requestId !== requestId ||
-        !copilotReady ||
-        selectedModelId !== directorQuickStartModelId ||
-        !isHomeDestination() ||
-        welcomeSetupOpen ||
-        directorDestination !== "chief-director") {
-      if (generation === directorQuickStartGeneration &&
-          requestId === directorQuickStartRequestId) {
-        directorQuickStartState = "idle";
-      }
-      return;
-    }
-    if (!directorQuickStartCategoriesComplete(response.examples)) {
-      throw new Error("Quick-start generation did not return every category.");
-    }
-    directorQuickStarts = directorQuickStartUiExamples(response.examples);
-    directorQuickStartIndex = 0;
-    directorQuickStartCharacterCount = 0;
-    directorQuickStartAnimationComplete = false;
-    directorQuickStartAnimatedExamples.clear();
-    directorQuickStartState = "ready";
-  } catch (error) {
-    if (generation !== directorQuickStartGeneration || requestId !== directorQuickStartRequestId) return;
-    directorQuickStarts = [];
-    directorQuickStartState = "error";
-    directorQuickStartError = rendererErrorText(error, "Quick starts could not be generated.");
-  } finally {
-    if (timeout) clearTimeout(timeout);
-    if (generation === directorQuickStartGeneration && requestId === directorQuickStartRequestId) {
-      directorQuickStartRequestId = "";
-      renderContent();
-    }
-  }
-}
-
-function scheduleDirectorQuickStartStep(
-  visual: HTMLElement,
-  status: HTMLElement,
-  delay: number,
-): void {
-  stopDirectorQuickStartTimer();
-  if (!visual.isConnected ||
-      directorQuickStartState !== "ready" ||
-      directorQuickStartAnimationComplete ||
-      document.hidden ||
-      !document.hasFocus() ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
-      !isHomeDestination() ||
-      welcomeSetupOpen ||
-      directorDestination !== "chief-director" ||
-      directorQuickStartPaused ||
-      directorQuickStartHovered ||
-      directorQuickStartFocused) return;
-  const lifecycle = directorQuickStartLifecycle;
-  const previewButton = visual.closest<HTMLButtonElement>("button");
-  directorQuickStartTimer = setTimeout(() => {
-    directorQuickStartTimer = null;
-    if (lifecycle !== directorQuickStartLifecycle ||
-        !visual.isConnected ||
-        directorQuickStartState !== "ready" ||
-        directorQuickStartAnimationComplete ||
-        document.hidden ||
-        !document.hasFocus() ||
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const example = directorQuickStarts[
-      directorQuickStartIndex % directorQuickStarts.length
-    ]!;
-    if (directorQuickStartCharacterCount < example.prompt.length) {
-      directorQuickStartCharacterCount += 2;
-      visual.textContent = example.prompt.slice(0, directorQuickStartCharacterCount);
-      scheduleDirectorQuickStartStep(visual, status, 24);
-      return;
-    }
-    if (delay < 1000) {
-      scheduleDirectorQuickStartStep(visual, status, 2200);
-      return;
-    }
-    directorQuickStartAnimatedExamples.add(directorQuickStartIndex);
-    if (directorQuickStartAnimatedExamples.size >= directorQuickStarts.length) {
-      directorQuickStartCharacterCount = example.prompt.length;
-      directorQuickStartAnimationComplete = true;
-      visual.textContent = example.prompt;
-      return;
-    }
-    visual.textContent = "";
-    directorQuickStartIndex = directorNextQuickStartIndex(
-      directorQuickStartIndex,
-      directorQuickStarts.length,
-    );
-    directorQuickStartCharacterCount = 0;
-    const next = directorQuickStarts[directorQuickStartIndex]!;
-    previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
-    previewButton?.closest(".director-prompt-preview")
-      ?.setAttribute("aria-label", `${next.label} prompt suggestion`);
-    const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
-    if (labels?.[0]) labels[0].textContent = next.label;
-    scheduleDirectorQuickStartStep(visual, status, 120);
-  }, delay);
-}
-
-function resumeDirectorQuickStartAnimation(): void {
-  if (document.hidden || !document.hasFocus() ||
-      directorQuickStartState !== "ready" ||
-      directorQuickStartAnimationComplete ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    stopDirectorQuickStartTimer();
-    return;
-  }
-  const visual = document.querySelector<HTMLElement>(
-    ".director-prompt-preview-select .fui-Text:last-child",
-  );
-  const status = document.querySelector<HTMLElement>(
-    ".director-prompt-preview-status",
-  );
-  if (visual && status) scheduleDirectorQuickStartStep(visual, status, 120);
-}
-
-function advanceDirectorQuickStart(
-  visual: HTMLElement,
-  status: HTMLElement,
-  announce: boolean,
-): void {
-  stopDirectorQuickStartTimer();
-  directorQuickStartIndex = directorNextQuickStartIndex(
-    directorQuickStartIndex,
-    directorQuickStarts.length,
-  );
-  directorQuickStartCharacterCount = directorQuickStarts[
-    directorQuickStartIndex
-  ]!.prompt.length;
-  if (announce) {
-    status.textContent = "";
-    requestAnimationFrame(() => {
-      const next = directorQuickStarts[directorQuickStartIndex]!;
-      status.textContent = `${next.label}. ${next.prompt}`;
-    });
-  }
-  const next = directorQuickStarts[directorQuickStartIndex]!;
-  visual.textContent = next.prompt;
-  const previewButton = visual.closest<HTMLButtonElement>("button");
-  previewButton?.setAttribute("aria-label", `Use ${next.label}: ${next.prompt}`);
-  previewButton?.closest(".director-prompt-preview")
-    ?.setAttribute("aria-label", `${next.label} prompt suggestion`);
-  const labels = previewButton?.querySelectorAll<HTMLElement>(".fui-Text");
-  if (labels?.[0]) labels[0].textContent = next.label;
-}
-
-async function useDirectorQuickStartExample(
-  example: DirectorQuickStartUiExample,
-): Promise<void> {
-  stopDirectorQuickStartPreview();
-  if (example.category === "project") {
-    await openWelcomeSetup();
-    await welcomeChatLoadPromise;
-    const decision = directorQuickStartDraftDecision(welcomeChatState.draft);
-    if (!decision.insert) {
-      setNotice(decision.message, true);
-      chatMessageInput.focus();
-      return;
-    }
-    welcomeChatState.draft = example.prompt;
-    chatMessageInput.value = example.prompt;
-    composerValueBeforeInput = example.prompt;
-    scheduleWelcomeChatSave();
-    await persistWelcomeChatState();
-    renderChatPanel();
-    chatMessageInput.focus();
-    chatMessageInput.setSelectionRange(example.prompt.length, example.prompt.length);
-    return;
-  }
-
-  await openPackWorkspaceAction();
-  if (!packScreen) return;
-  const kind = example.category === "icons" ? "icons" : "components";
-  if (packIntakeState) {
-    if (packIntakeState.kind !== kind) {
-      setNotice(
-        `The current Pack setup is ${packIntakeState.kind === "icons" ? "an Icon Pack" : "a Component Pack"}. Its draft was kept unchanged.`,
-        true,
-      );
-      chatMessageInput.focus();
-      return;
-    }
-    const decision = directorQuickStartDraftDecision(packIntakeState.draft);
-    if (!decision.insert) {
-      setNotice(decision.message, true);
-      chatMessageInput.focus();
-      return;
-    }
-    const state = await window.demoCreator.savePackIntakeDraft(
-      packIntakeState.intakeId,
-      example.prompt,
-    );
-    packIntakeState = state;
-  } else {
-    const libraryState = await window.demoCreator.getPackLibraryChat();
-    const decision = directorQuickStartDraftDecision(libraryState.draft);
-    if (!decision.insert) {
-      setNotice(decision.message, true);
-      chatMessageInput.value = libraryState.draft;
-      composerValueBeforeInput = libraryState.draft;
-      chatMessageInput.focus();
-      return;
-    }
-    await runPackOperation(async () => {
-      const started = await (disposePackCreator?.startNew(kind) ?? Promise.resolve(false));
-      if (!started || !packIntakeState) return false;
-      const state = await window.demoCreator.savePackIntakeDraft(
-        packIntakeState.intakeId,
-        example.prompt,
-      );
-      packIntakeState = state;
-      return true;
-    });
-  }
-  if (!packScreen || !packIntakeState) return;
-  chatMessageInput.value = example.prompt;
-  composerValueBeforeInput = example.prompt;
-  resizeChatComposer();
-  render();
-  chatMessageInput.focus();
-  chatMessageInput.setSelectionRange(example.prompt.length, example.prompt.length);
 }
 
 async function refreshDirectorProjection(): Promise<void> {
@@ -1780,8 +1457,9 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
       })();
     },
     openOwner: (decision) => {
-      const owner = directorProjection?.owners.find((item) => item.id === decision.owner.id) ?? {
-        id: decision.owner.id,
+      const owner = directorProjection?.owners.find((item) =>
+        directorOwnerMatches(item, decision.owner)) ?? {
+        id: decision.owner.id.replace(/^(?:pack|intake):/iu, ""),
         kind: decision.owner.kind,
         label: decision.owner.label,
         routeKey: decision.owner.routeKey,
@@ -1823,7 +1501,7 @@ async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
       owner.lifecycle === "accepted" ? null : owner.id,
       owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
     );
-    else setNotice(`Pack ${owner.label} is not available.`, true);
+    else setNotice(`${directorDisplayOwnerLabel(owner)} is not available.`, true);
     return;
   }
   if (project?.id === owner.id) {
@@ -2678,7 +2356,6 @@ async function openWelcomeSetup(): Promise<void> {
     if (packScreen) return;
   }
   if (!homeSelected) await selectHomeDestination();
-  await leaveDirectorQuickStartPreview();
   welcomeSetupOpen = true;
   homeSelected = true;
   render();
@@ -3003,21 +2680,6 @@ let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
-let directorQuickStartIndex = 0;
-let directorQuickStartCharacterCount = 0;
-let directorQuickStartPaused = false;
-let directorQuickStartHovered = false;
-let directorQuickStartFocused = false;
-let directorQuickStartTimer: ReturnType<typeof setTimeout> | null = null;
-let directorQuickStartLifecycle = 0;
-let directorQuickStartAnimationComplete = false;
-const directorQuickStartAnimatedExamples = new Set<number>();
-let directorQuickStartGeneration = 0;
-let directorQuickStartRequestId = "";
-let directorQuickStartState: "idle" | "loading" | "ready" | "error" | "cancelled" = "idle";
-let directorQuickStartError = "";
-let directorQuickStarts: DirectorQuickStartUiExample[] = [];
-let directorQuickStartModelId = "";
 let directorCreationResultMessage = "";
 let directorCreationRouteMessage = "";
 const directorCreation = new DirectorCreationController({
@@ -9430,9 +9092,9 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
   }
 }
 
-async function stopPackIntakeRequest(): Promise<void> {
+async function stopPackIntakeRequest(force = false): Promise<void> {
   const intake = packIntakeState;
-  if (!intake || !packIntakeRequestId || packChatBusy) return;
+  if (!intake || !packIntakeRequestId || (packChatBusy && !force)) return;
   packChatBusy = true;
   renderChatPanel();
   try {
@@ -9596,8 +9258,8 @@ async function sendReviewedPackChat(
   }
 }
 
-async function stopPackChatRequest(): Promise<void> {
-  if (!packChatRequestId || !packChatRequestBinding || packChatBusy) return;
+async function stopPackChatRequest(force = false): Promise<void> {
+  if (!packChatRequestId || !packChatRequestBinding || (packChatBusy && !force)) return;
   packChatBusy = true;
   renderChatPanel();
   try {
@@ -16382,11 +16044,11 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
     }
     browserCloseHandled = appExit;
   }
-  if (packChatBusy && !packIntakeRequestActive && !liveBrowserId) {
+  if (packChatBusy && !packIntakeRequestActive && !liveBrowserId && !appExit) {
     throw new Error("Wait for Pack Chat to finish this action before leaving.");
   }
-  if (packIntakeRequestActive && !liveBrowserId) await stopPackIntakeRequest();
-  if (packChatRequestActive && !liveBrowserId) await stopPackChatRequest();
+  if (packIntakeRequestActive && !liveBrowserId) await stopPackIntakeRequest(appExit);
+  if (packChatRequestActive && !liveBrowserId) await stopPackChatRequest(appExit);
   if (!cancelVoiceBeforeComposerSwitch()) return false;
   if (appExit) {
     await flushPackChatDraft();
@@ -17728,7 +17390,6 @@ function renderContent(): void {
       effort: selectedReasoningEffort,
       disabled: directorSendPending || checkingCopilot || !copilotReady ||
         !modelChoices.length || Boolean(localVoiceController?.sendBlocked),
-      busy: directorQuickStartState === "loading",
       onModel: selectComposerModel,
       onEffort: selectComposerEffort,
       packControls: {
@@ -17846,36 +17507,8 @@ function renderContent(): void {
       textElement("h2", "Work at a glance"),
       textElement("p", "Projects and Library Packs"),
     );
-    const actions = document.createElement("div");
-    actions.className = "director-quick-starts";
-    const quickStart = (
-      label: string,
-      icon: FluentIconName,
-      action: () => void | Promise<void>,
-    ): HTMLButtonElement => {
-      const control = button(label, action, { className: "button director-quick-start" });
-      updateFluentButton(control, { children: [
-        fluentIconContainerElement(icon, "director-quick-start-icon"),
-        fluentTextElement("span", label),
-      ] });
-      return control;
-    };
-    actions.append(
-      quickStart("Open project", "document", async () => {
-        await openProject();
-        if (!isHomeDestination()) await leaveDirectorQuickStartPreview();
-      }),
-      quickStart("Open Pack", "folder", async () => {
-        await openPackWorkspace();
-        if (packScreen) await leaveDirectorQuickStartPreview();
-      }),
-    );
     glance.append(
       glanceHead,
-      directorSection("Quick starts", (() => {
-        actions.append(renderDirectorQuickStartExamples());
-        return actions;
-      })()),
       directorSection("Recent sessions", renderDirectorRecentSessions()),
       directorSection("Needs you", directorRows(
         directorProjection?.work.filter((row) => row.state === "needs-you") ?? [],
@@ -18551,7 +18184,23 @@ function renderContent(): void {
       const proposalName = state.proposal?.kind === "pack"
         ? `${state.proposal.productName} ${state.proposal.version}`
         : state.proposal?.kind === "project" ? state.proposal.name : "";
-      addText("result", `Confirmed · ${proposalName || (state.kind === "pack" ? "Pack" : "Project")}`, "caption");
+      const packOwner = state.result.kind === "pack"
+        ? directorProjection?.owners.find((owner) =>
+          owner.kind === "pack" && directorOwnerMatches(owner, {
+            id: state.result!.ownerId,
+            kind: "pack",
+          }))
+        : undefined;
+      const resultLabel = state.result.kind === "pack"
+        ? packOwner?.state === "failed"
+          ? "Failed"
+          : packOwner?.state === "needs-you"
+            ? "Needs you"
+            : packOwner?.packBuilt
+              ? "Pack built"
+              : "Pack created · not built"
+        : "Confirmed";
+      addText("result", `${resultLabel} · ${proposalName || (state.kind === "pack" ? "Pack" : "Project")}`, "caption");
     } else {
       addText("title", state.status === "stopped" ? "Creation stopped" : "Creation paused", "caption");
       addText("message", state.message || state.error || "Review the proposal before continuing.");
@@ -18724,9 +18373,7 @@ function renderContent(): void {
     for (const owner of owners) {
       const ownerLabel = directorDisplayOwnerLabel(owner);
       const row = button("", () => {
-        void openDirectorOwner(owner).then(() => {
-          if (!isHomeDestination() || packScreen) return leaveDirectorQuickStartPreview();
-        });
+        void openDirectorOwner(owner);
       }, {
         className: "director-session-row button-quiet",
         ariaLabel: `Open ${ownerLabel}`,
@@ -18745,155 +18392,6 @@ function renderContent(): void {
       list.append(row);
     }
     return list;
-  }
-
-  function renderDirectorQuickStartExamples(): HTMLElement {
-    const wrapper = document.createElement("div");
-    wrapper.className = "director-examples";
-    if (!copilotReady || !selectedModelId) {
-      wrapper.append(textElement("p", "Connect Copilot and choose a model to generate examples.",
-        "director-quick-start-status"));
-      wrapper.append(button("Open Copilot settings", () => {
-        openSettings();
-        selectSettingsSection("copilot");
-      }, { className: "button button-quiet" }));
-      return wrapper;
-    }
-    if (directorQuickStartState === "idle") {
-      queueMicrotask(ensureDirectorQuickStarts);
-    }
-    if (directorQuickStartState === "idle" || directorQuickStartState === "loading") {
-      const loading = textElement("p", "Generating quick-start examples…",
-        "director-quick-start-status");
-      loading.setAttribute("role", "status");
-      loading.setAttribute("aria-live", "polite");
-      const controls = document.createElement("div");
-      controls.className = "director-example-choices";
-      controls.append(loading);
-      if (directorQuickStartState === "loading") {
-        controls.append(button("Cancel", () => {
-          void cancelDirectorQuickStartGeneration();
-        }, { className: "button button-quiet" }));
-      }
-      wrapper.append(controls);
-      return wrapper;
-    }
-    if (directorQuickStartState === "error" || directorQuickStartState === "cancelled") {
-      const error = textElement("p", directorQuickStartError, "director-quick-start-error");
-      error.setAttribute("role", directorQuickStartState === "error" ? "alert" : "status");
-      wrapper.append(error, button("Retry", () => {
-        directorQuickStartState = "idle";
-        void generateDirectorQuickStarts();
-      }, { className: "button button-quiet" }));
-    }
-    if (!directorQuickStarts.length) return wrapper;
-    const choices = document.createElement("div");
-    choices.className = "director-example-choices";
-    for (const example of directorQuickStarts) {
-      choices.append(button(example.label, () => {
-        void useDirectorQuickStartExample(example);
-      }, {
-        className: "button button-quiet director-example-choice",
-        ariaLabel: `Use ${example.label} quick-start example`,
-      }));
-    }
-    wrapper.append(choices, renderDirectorQuickStartPreview());
-    return wrapper;
-  }
-
-  function renderDirectorQuickStartPreview(): HTMLElement {
-    const example = directorQuickStarts[
-      directorQuickStartIndex % directorQuickStarts.length
-    ]!;
-    const preview = document.createElement("section");
-    preview.className = "director-prompt-preview";
-    preview.setAttribute("aria-label", `${example.label} prompt suggestion`);
-    preview.tabIndex = 0;
-
-    const visibleText = button("", () => {
-      void useDirectorQuickStartExample(
-        directorQuickStarts[directorQuickStartIndex]!,
-      );
-    }, {
-      className: "button button-quiet director-prompt-preview-select",
-      ariaLabel: `Use ${example.label}: ${example.prompt}`,
-    });
-    const visual = textElement("span", example.prompt.slice(0, directorQuickStartCharacterCount));
-    visual.setAttribute("aria-hidden", "true");
-    updateFluentButton(visibleText, { children: [
-      fluentTextElement("span", example.label, "director-prompt-preview-category"),
-      fluentTextElement("span", visual.textContent ?? ""),
-    ] });
-
-    const status = textElement(
-      "span",
-      "",
-      "visually-hidden director-prompt-preview-status",
-    );
-    status.setAttribute("aria-live", "polite");
-    status.setAttribute("aria-atomic", "true");
-    const controls = document.createElement("div");
-    controls.className = "director-prompt-preview-controls";
-    const usePrompt = button("Use prompt", () => {
-      void useDirectorQuickStartExample(directorQuickStarts[directorQuickStartIndex]!);
-    }, {
-      className: "button button-quiet",
-      ariaLabel: "Use prompt suggestion",
-    });
-    controls.append(usePrompt, button("Next example", () => {
-      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-      if (previewText) advanceDirectorQuickStart(previewText, status, true);
-    }, { className: "button button-quiet" }));
-    preview.append(visibleText, controls, status);
-    const holdPointer = () => {
-      directorQuickStartHovered = true;
-      stopDirectorQuickStartTimer();
-      const current = directorQuickStarts[directorQuickStartIndex]!;
-      directorQuickStartCharacterCount = current.prompt.length;
-      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-      if (previewText) previewText.textContent = current.prompt;
-    };
-    const holdFocus = () => {
-      directorQuickStartFocused = preview.contains(document.activeElement);
-      stopDirectorQuickStartTimer();
-      const current = directorQuickStarts[directorQuickStartIndex]!;
-      directorQuickStartCharacterCount = current.prompt.length;
-      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-      if (previewText) previewText.textContent = current.prompt;
-    };
-    preview.addEventListener("pointerenter", holdPointer);
-    preview.addEventListener("pointerleave", () => {
-      directorQuickStartHovered = false;
-      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-      if (!directorQuickStartPaused && !directorQuickStartFocused && previewText) {
-        scheduleDirectorQuickStartStep(previewText, status, 900);
-      }
-    });
-    preview.addEventListener("focusin", holdFocus);
-    preview.addEventListener("focusout", () => {
-      queueMicrotask(() => {
-        directorQuickStartFocused = preview.contains(document.activeElement);
-        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-        if (!directorQuickStartPaused && !directorQuickStartFocused &&
-            !directorQuickStartHovered && previewText) {
-          scheduleDirectorQuickStartStep(previewText, status, 900);
-        }
-      });
-    });
-    requestAnimationFrame(() => {
-      if (!preview.isConnected) return;
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        directorQuickStartCharacterCount = example.prompt.length;
-        directorQuickStartAnimationComplete = true;
-        directorQuickStartPaused = true;
-        const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-        if (previewText) previewText.textContent = example.prompt;
-        return;
-      }
-      const previewText = visibleText.querySelector<HTMLElement>(".fui-Text:last-child");
-      if (previewText) scheduleDirectorQuickStartStep(previewText, status, 120);
-    });
-    return preview;
   }
 
   function renderDirectorFollowWork(): HTMLElement {
@@ -19276,6 +18774,7 @@ function renderContent(): void {
       const link = document.createElement("a");
       link.href = "#";
       link.textContent = name;
+      link.title = name;
       link.addEventListener("click", (event) => {
         event.preventDefault();
         open();
@@ -24336,7 +23835,6 @@ async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boo
     renderContent();
     renderChatPanel();
     updateHeader();
-    ensureDirectorQuickStarts();
   }
   if (copilotUsage.state === "unknown") {
     void refreshCopilotUsage(true);
@@ -24502,9 +24000,6 @@ copilotUsagePopover.addEventListener("keydown", handleCopilotUsageKeydown);
 const copilotUsagePositionObserver = new ResizeObserver(repositionCopilotUsageIfOpen);
 copilotUsagePositionObserver.observe(chatPanel);
 window.addEventListener("resize", repositionCopilotUsageIfOpen);
-document.addEventListener("visibilitychange", resumeDirectorQuickStartAnimation);
-window.addEventListener("focus", resumeDirectorQuickStartAnimation);
-window.addEventListener("blur", stopDirectorQuickStartTimer);
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
 });
@@ -25097,14 +24592,7 @@ chatModelSelect.addEventListener("change", () => {
   chatModelSelectionExplicit = true;
   directorPreparedSend = null;
   renderChatPanel();
-  if (isDirectorChatComposer()) {
-    if (directorQuickStartRequestId) {
-      void leaveDirectorQuickStartPreview().then(ensureDirectorQuickStarts);
-    } else {
-      ensureDirectorQuickStarts();
-    }
-    renderContent();
-  }
+  if (isDirectorChatComposer()) renderContent();
   queueChatModelPreferenceSave();
 });
 chatModeSelect.addEventListener("change", () => {

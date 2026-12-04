@@ -83,6 +83,7 @@ export interface DirectorSendDispatchOutcome {
   reasonCode?: DirectorReasonCode;
   blockerMessage?: string;
   uncertain?: boolean;
+  needsAuthorAction?: boolean;
 }
 
 export function directorOwnerStreamEvent(
@@ -1174,7 +1175,9 @@ export class DirectorSendService {
             await this.options.admission?.release(requestId);
           }
           this.updateEntry(requestId, {
-            status: outcome.uncertain ? "unknown" : "failed",
+            status: outcome.uncertain
+              ? "unknown"
+              : outcome.needsAuthorAction ? "needs-you" : "failed",
             ...(outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}),
             blockerMessage: outcome.blockerMessage ?? "The owning workspace rejected the request.",
             canRemove: false,

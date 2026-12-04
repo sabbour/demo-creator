@@ -20,7 +20,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
-import { CopilotService } from "./copilot.js";
+import { CopilotService, isPendingOriginApprovalError } from "./copilot.js";
 import { CopilotClient } from "@github/copilot-sdk";
 import { reportDiagnosticLoggingFailure } from "./copilot-diagnostics.js";
 import { z } from "zod";
@@ -647,6 +647,11 @@ copilot.setBrowserRequestLifecycleListener((active) => {
     for (const overlay of agentCursorOverlays.values()) overlay.hide();
   }
 });
+copilot.setPackToolTimeoutListener(() => {
+  if (mainWindow) {
+    browserOriginApprovals.cancelPendingForWindow(mainWindow);
+  }
+});
 
 function getBrowserAgentControl(window: BrowserWindow): BrowserAgentControl {
   const control = browserAgentControls.get(window.id);
@@ -910,6 +915,9 @@ packWorkspaces = new PackCreatorWorkspaceService({
     getBrowserAgentControl(window as BrowserWindow).isOriginApprovedForPack(targetUrl, packScopeKey),
   promotePackScope: async (window, fromScopeKey, toScopeKey) => {
     await getBrowserAgentControl(window as BrowserWindow).promotePackScope(fromScopeKey, toScopeKey);
+  },
+  cancelPendingOriginApprovals: (window, packScopeKey) => {
+    browserOriginApprovals.cancelPendingForWindow(window as BrowserWindow, packScopeKey);
   },
   forgetPackSiteApprovals: async (scopeKey) => {
     await permissions.forgetPackSiteApprovals(scopeKey);
@@ -1766,6 +1774,14 @@ function createWindow(): void {
       void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
         console.error("Browser origin approval diagnostic logging failed:", error);
       });
+    },
+    cancelPendingOriginApprovals: (packScopeKey) => {
+      browserOriginApprovals.cancelPendingForWindow(window, packScopeKey);
+    },
+    onOriginApprovalWaitTimedOut: ({ host }) => {
+      copilot.abortForPendingOriginApproval(
+        `Waiting for you to allow ${host}. Allow access and retry.`,
+      );
     },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
@@ -3105,6 +3121,7 @@ directorSend = new DirectorSendService({
         .reverse()
         .find((item) => item.requestId === handle.reviewId && item.role === "assistant");
       if (message && message.status !== "complete") {
+        const needsApproval = isPendingOriginApprovalError(new Error(message.text));
         if (!activeDirectorOwnerRequests.get(requestId)?.terminalStream) {
           const failedRevision = (activeDirectorOwnerRequests.get(requestId)?.lastStreamRevision ?? 0) + 1;
           await directorSend?.recordOwnerEvent({
@@ -3112,15 +3129,19 @@ directorSend = new DirectorSendService({
             ownerId: owner.ownerId,
             ownerEpoch: owner.ownerEpoch,
             eventRevision: failedRevision,
-            state: message.status === "stopped" ? "interrupted" : "failed",
-            statusLabel: message.status === "stopped" ? "Stopped" : "Failed",
+            state: needsApproval ? "needs-you" : message.status === "stopped" ? "interrupted" : "failed",
+            statusLabel: needsApproval ? "Needs you" : message.status === "stopped" ? "Stopped" : "Failed",
             message: message.text,
+            ...(needsApproval
+              ? { requiresAuthorAction: true, blockerMessage: message.text }
+              : {}),
           });
         }
         return {
           accepted: false,
           uncertain: message.status === "stopped",
-          reasonCode: "unavailable",
+          needsAuthorAction: needsApproval,
+          reasonCode: needsApproval ? "dependency" : "unavailable",
           blockerMessage: message.text,
         };
       }

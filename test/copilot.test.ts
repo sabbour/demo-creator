@@ -3885,6 +3885,125 @@ test("Pack Chat origin approval is cancelled by request abort after the old dead
   }
 });
 
+test("Icon Pack Chat origin approval waits past 120s without racing openTarget and handles deny", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const approvalStarted = deferred();
+  const approval = deferred<boolean>();
+  fake.toolDispatch = {
+    name: "browser_open_tab",
+    arguments: { url: "https://iconcloud.design/" },
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "icon-workspace-test", generation: 14 };
+  const page = {
+    url: () => "https://iconcloud.design/",
+    isClosed: () => false,
+    setViewportSize: async () => {},
+  } as unknown as Page;
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [{ pages: () => [page] }],
+    close: async () => {},
+  }) as unknown as Browser;
+  let openedCount = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => openedCount > 0 ? { browserId: "icon-browser", port: 43211 } : null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    connect: async () => browser,
+    requestOriginApproval: async () => {
+      approvalStarted.resolve();
+      return approval.promise;
+    },
+    openTarget: async () => {
+      openedCount += 1;
+      return { browserId: "icon-browser", port: 43211 };
+    },
+  });
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  try {
+    await copilot.check();
+    const request = copilot.generateIconPackChatResponse(
+      "Collect Azure icons from https://iconcloud.design/.",
+      "model-live",
+      new AbortController().signal,
+    );
+    await approvalStarted.promise;
+    t.mock.timers.tick(120_001);
+    assert.equal(openedCount, 0);
+    approval.resolve(true);
+    await request;
+    assert.equal(openedCount, 1);
+    assert.equal(fake.abortCount, 0);
+
+    const denyControl = new BrowserAgentControl({
+      getTarget: () => null,
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      getRequestSignal: () => copilot.currentRequestSignal(),
+      requestOriginApproval: async () => false,
+      openTarget: async () => assert.fail("Denied site access must not open the target."),
+    });
+    const openTab = denyControl.packTools(owner).find((tool) => tool.name === "browser_open_tab")!;
+    const deniedResult = await (openTab.handler as (args: unknown) => Promise<{
+      textResultForLlm: string;
+      resultType: string;
+    }>)({ url: "https://iconcloud.design/" });
+    assert.equal(deniedResult.resultType, "failure");
+    assert.match(deniedResult.textResultForLlm, /did not approve access to https:\/\/iconcloud\.design/u);
+  } finally {
+    approval.resolve(false);
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Icon Pack Chat aborts with PendingOriginApprovalError on approval timeout and SDK 1800s tool timeout", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "icon-workspace-timeout-abort", generation: 15 };
+  let toolTimeoutEvents = 0;
+  copilot.setPackToolTimeoutListener(() => {
+    toolTimeoutEvents += 1;
+  });
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    originApprovalTimeoutMs: 20,
+    onOriginApprovalWaitTimedOut: ({ host }) => {
+      copilot.abortForPendingOriginApproval(`Waiting for you to allow ${host}. Allow access and retry.`);
+    },
+    requestOriginApproval: () => new Promise(() => {}),
+    openTarget: async () => assert.fail("Must not open target on approval timeout."),
+  });
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  fake.toolDispatch = {
+    name: "browser_open_tab",
+    arguments: { url: "https://iconcloud.design/" },
+  };
+  try {
+    await copilot.check();
+    await assert.rejects(
+      copilot.generateIconPackChatResponse(
+        "Collect Azure icons from https://iconcloud.design/.",
+        "model-live",
+        new AbortController().signal,
+      ),
+      /Waiting for you to allow iconcloud\.design\. Allow access and retry\./u,
+    );
+    assert.equal(toolTimeoutEvents, 0);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Demo and Pack expose the same Canvas tool names and outer action schema", () => {
   const directory = resolveAgentRuntimeDirectory();
   const canvasNames = ["canvas_list_capabilities", "canvas_get_state", "canvas_invoke_action"];

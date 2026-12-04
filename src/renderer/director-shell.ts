@@ -29,6 +29,7 @@ export function directorStateLabel(state: DirectorWorkState): string {
     case "needs-you": return "Needs you";
     case "running": return "Running";
     case "completed": return "Done";
+    case "failed": return "Failed";
     case "interrupted": return "Interrupted";
     case "offline": return "Offline";
     case "unknown": return "Unknown";
@@ -68,14 +69,14 @@ export function directorOwnerMatches(
 export function directorActiveWork(
   projection: DirectorProjection | null,
 ): Array<{
-  state: "needs-you" | "running" | "completed" | "interrupted";
+  state: "needs-you" | "running" | "failed" | "completed" | "interrupted";
   rows: DirectorWorkRow[];
 }> {
-  const groups = ["needs-you", "running", "completed", "interrupted"] as const;
-  return groups.map((state) => ({
-    state,
-    rows: (projection?.work ?? []).filter((row) => row.state === state),
-  }));
+  const groups = ["needs-you", "running", "failed", "completed", "interrupted"] as const;
+  return groups.flatMap((state) => {
+    const rows = (projection?.work ?? []).filter((row) => row.state === state);
+    return state === "failed" && rows.length === 0 ? [] : [{ state, rows }];
+  });
 }
 
 export function directorOwnerForRow(

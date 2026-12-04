@@ -270,6 +270,7 @@ export interface PackIconCollectionDraftListItemV2 {
   diagnostic?: string;
   creationTaskStatus?: "running" | "paused" | "completed" | "stopped" | "failed";
   creationTaskUpdatedAt?: string;
+  iconCount?: number;
   previewIcons?: PackIconListPreviewV1[];
 }
 

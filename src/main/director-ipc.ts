@@ -29,6 +29,8 @@ export interface DirectorPackInventory {
   candidateId?: string;
   candidateRevision?: number;
   version?: string;
+  iconCount?: number;
+  built?: boolean;
 }
 
 interface RecentEntry {
@@ -314,6 +316,8 @@ async function loadPacks(
       ownerEpoch: `${item.ownerId}:${item.revision}`,
       draftRevision: item.revision,
       ...(item.version ? { packVersion: item.version } : {}),
+      ...(item.iconCount !== undefined ? { packIconCount: item.iconCount } : {}),
+      ...(item.built !== undefined ? { packBuilt: item.built } : {}),
     };
   });
   const work = owners.flatMap((owner) => {
@@ -402,6 +406,10 @@ function packBinding(item: DirectorPackInventory): NonNullable<DirectorWorkRow["
 }
 
 function directorRecordState(record: ConversationRecord): DirectorWorkState {
+  if (record.taskState === "idle" && record.status === "needs-you") return "idle";
+  if (record.ownerType === "pack" && record.status === "needs-you") return "needs-you";
+  if (record.taskState === "failed") return "failed";
+  if (record.taskState === "cancelled") return "interrupted";
   return record.taskState === "idle" ? "idle" : record.status;
 }
 
@@ -433,6 +441,7 @@ function timelineWorkState(entry: DirectorTimelineEntry): DirectorWorkState {
     case "completed":
       return "completed";
     case "failed":
+      return "failed";
     case "rejected":
     case "cancelled":
     case "interrupted":
@@ -455,7 +464,7 @@ function aggregateState(
   additional: readonly DirectorWorkState[] = [],
 ): DirectorWorkState {
   const states = [...records.map(directorRecordState), ...additional, fallback];
-  for (const state of ["needs-you", "running", "interrupted", "completed", "idle"] as const) {
+  for (const state of ["needs-you", "running", "failed", "interrupted", "completed", "idle"] as const) {
     if (states.includes(state)) return state;
   }
   return fallback;

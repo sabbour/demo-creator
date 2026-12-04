@@ -105,6 +105,13 @@ export interface BrowserAgentControlOptions {
     origin: string;
     outcome: "approved" | BrowserOriginApprovalFailureReason;
   }): void | Promise<void>;
+  originApprovalTimeoutMs?: number;
+  cancelPendingOriginApprovals?(packScopeKey?: string): void;
+  onOriginApprovalWaitTimedOut?(details: {
+    origin: string;
+    host: string;
+    packScopeKey?: string;
+  }): void;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
   onPackTabNavigated?(ownerId: string, tabId: string, newUrl: string): void;
   inventoryDirectory?(owner: BrowserOwnerToken): string | null;
@@ -387,6 +394,25 @@ const iconTargetNavigationRestartLimit = 2;
 // A hidden WebView2 stops painting, so a capture never completes. A 30-second capture
 // wait ended a live Pack run; a short limit returns a tool error the agent can recover from.
 const viewportCaptureTimeoutMs = 8_000;
+const defaultPackOriginApprovalTimeoutMs = 15 * 60_000;
+
+export class BrowserOriginApprovalTimeoutError extends Error {
+  readonly origin: string;
+  readonly host: string;
+
+  constructor(origin: string) {
+    let host = origin;
+    try {
+      host = new URL(origin).host || origin;
+    } catch {
+      host = origin;
+    }
+    super(`Waiting for you to allow ${host}. Allow access and retry.`);
+    this.name = "BrowserOriginApprovalTimeoutError";
+    this.origin = origin;
+    this.host = host;
+  }
+}
 const hiddenViewportMessage = "The shared browser is hidden, so it cannot draw a viewport image. " +
   "Use browser_snapshot to read the page instead.";
 const settledQuietPeriodMs = 1500;
@@ -576,6 +602,7 @@ export class BrowserAgentControl {
   private readonly activeActions = new Map<number, string>();
   private readonly visibleBrowserActions = new Set<number>();
   private liveActivity: (DirectorBrowserActivity & { address: string; generation: number }) | null = null;
+  private activeToolInvocationSignal: AbortSignal | undefined;
 
   constructor(private readonly options: BrowserAgentControlOptions) {
     const approvalsPath = options.packApprovalsFilePath ??
@@ -5615,11 +5642,14 @@ export class BrowserAgentControl {
               this.observePageSubresources(page, expectedOwner);
             }
             const actionId = this.setAgentAction(name);
+            const previousToolSignal = this.activeToolInvocationSignal;
+            this.activeToolInvocationSignal = invocation?.signal;
             let result: BrowserToolResult;
             try {
               const operation = run(page, args, invocation);
               result = await operation;
             } finally {
+              this.activeToolInvocationSignal = previousToolSignal;
               this.clearAgentAction(actionId);
             }
             assertOwner?.();
@@ -5659,18 +5689,21 @@ export class BrowserAgentControl {
         additionalProperties: false
       },
       skipPermission: true,
-      handler: async (rawArgs) => {
+      handler: async (rawArgs, invocation) => {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
         try {
           try {
             const args = this.validateArguments(rawArgs, properties, requiredKeys);
             assertOwner();
             const actionId = this.setAgentAction(name);
+            const previousToolSignal = this.activeToolInvocationSignal;
+            this.activeToolInvocationSignal = invocation?.signal;
             try {
               const result = await run(args);
               assertOwner();
               return result;
             } finally {
+              this.activeToolInvocationSignal = previousToolSignal;
               this.clearAgentAction(actionId);
             }
           } catch (error) {
@@ -7184,11 +7217,26 @@ export class BrowserAgentControl {
     const key = `${initialScopeKey}\0${origin}`;
     const existing = this.pendingOriginApprovals.get(key);
     if (existing) return existing;
-    const isSignalAborted = () => Boolean(this.options.getRequestSignal?.()?.aborted);
+    const requestSignal = this.options.getRequestSignal?.();
+    const toolSignal = this.activeToolInvocationSignal;
+    const effectiveSignal = requestSignal && toolSignal
+      ? AbortSignal.any([requestSignal, toolSignal])
+      : requestSignal ?? toolSignal;
+    const isSignalAborted = () => Boolean(effectiveSignal?.aborted);
     const isOwnerChanged = () => Boolean(
       this.options.getOwnerToken &&
       !this.isSameLogicalOwner(owner, this.options.getOwnerToken() ?? null),
     );
+    const persistApprovedOrigin = async () => {
+      const currentOwner = this.options.getOwnerToken?.() ?? owner;
+      const effectiveOwner = this.isSameLogicalOwner(owner, currentOwner) ? currentOwner : owner;
+      this.approvedSetForSession(effectiveOwner).add(origin);
+      const effectiveScope = this.packScopeKeyForOwner(effectiveOwner);
+      if (effectiveScope) {
+        this.deniedOriginsByScope.get(effectiveScope)?.delete(origin);
+        await this.persistPackOrigin(effectiveScope, origin, "origin").catch(() => undefined);
+      }
+    };
     const recordDenialIfExplicit = async () => {
       const currentOwner = this.options.getOwnerToken?.() ?? owner;
       const effectiveOwner = this.isSameLogicalOwner(owner, currentOwner) ? currentOwner : owner;
@@ -7211,25 +7259,56 @@ export class BrowserAgentControl {
       if (isOwnerChanged()) {
         return reportOutcome({ approved: false, reason: "owner-changed" });
       }
+      let approvalTimer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
       try {
         const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
-        const raw = await this.options.requestOriginApproval!({
+        const timeoutMs = owner.kind === "pack"
+          ? (this.options.originApprovalTimeoutMs ?? defaultPackOriginApprovalTimeoutMs)
+          : 0;
+        const approvalPromise = this.options.requestOriginApproval!({
           origin,
           owner,
           ownerKind: owner.kind === "pack" ? "pack" : "reference",
           ...(packScopeKey ? { packScopeKey } : {}),
-          signal: this.options.getRequestSignal?.(),
+          signal: effectiveSignal,
         });
+        const raw = timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? await Promise.race([
+              approvalPromise,
+              new Promise<never>((_resolve, reject) => {
+                approvalTimer = setTimeout(() => {
+                  timedOut = true;
+                  this.options.cancelPendingOriginApprovals?.(packScopeKey);
+                  const sanitizedOrigin = safeOrigin(origin) ?? origin;
+                  const timeoutError = new BrowserOriginApprovalTimeoutError(sanitizedOrigin);
+                  this.options.onOriginApprovalWaitTimedOut?.({
+                    origin: sanitizedOrigin,
+                    host: timeoutError.host,
+                    ...(packScopeKey ? { packScopeKey } : {}),
+                  });
+                  reject(timeoutError);
+                }, timeoutMs);
+              }),
+            ])
+          : await approvalPromise;
         if (typeof raw === "boolean") {
+          if (!raw) {
+            if (isSignalAborted()) {
+              return reportOutcome({ approved: false, reason: "request-ended" });
+            }
+            if (isOwnerChanged()) {
+              return reportOutcome({ approved: false, reason: "owner-changed" });
+            }
+            await recordDenialIfExplicit();
+            return reportOutcome({ approved: false, reason: "denied" });
+          }
+          await persistApprovedOrigin();
           if (isSignalAborted()) {
             return reportOutcome({ approved: false, reason: "request-ended" });
           }
           if (isOwnerChanged()) {
             return reportOutcome({ approved: false, reason: "owner-changed" });
-          }
-          if (!raw) {
-            await recordDenialIfExplicit();
-            return reportOutcome({ approved: false, reason: "denied" });
           }
         } else {
           if (!raw.approved) {
@@ -7246,6 +7325,7 @@ export class BrowserAgentControl {
             await recordDenialIfExplicit();
             return reportOutcome({ approved: false, reason: "denied" });
           }
+          await persistApprovedOrigin();
           if (isSignalAborted()) {
             return reportOutcome({ approved: false, reason: "request-ended" });
           }
@@ -7253,16 +7333,12 @@ export class BrowserAgentControl {
             return reportOutcome({ approved: false, reason: "owner-changed" });
           }
         }
-        const currentOwner = this.options.getOwnerToken?.() ?? owner;
-        const effectiveOwner = this.isSameLogicalOwner(owner, currentOwner) ? currentOwner : owner;
-        this.approvedSetForSession(effectiveOwner).add(origin);
-        const effectiveScope = this.packScopeKeyForOwner(effectiveOwner);
-        if (effectiveScope) {
-          this.deniedOriginsByScope.get(effectiveScope)?.delete(origin);
-          await this.persistPackOrigin(effectiveScope, origin, "origin").catch(() => undefined);
-        }
         return reportOutcome({ approved: true });
-      } catch {
+      } catch (error) {
+        if (timedOut && error instanceof BrowserOriginApprovalTimeoutError) {
+          reportOutcome({ approved: false, reason: "request-ended" });
+          throw error;
+        }
         if (isSignalAborted()) {
           return reportOutcome({ approved: false, reason: "request-ended" });
         }
@@ -7270,6 +7346,8 @@ export class BrowserAgentControl {
           return reportOutcome({ approved: false, reason: "owner-changed" });
         }
         return reportOutcome({ approved: false, reason: "ui-unavailable" });
+      } finally {
+        if (approvalTimer) clearTimeout(approvalTimer);
       }
     })();
     this.pendingOriginApprovals.set(key, promise);

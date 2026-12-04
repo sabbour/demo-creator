@@ -171,7 +171,7 @@ test("Director projection includes a closed Project with verified unfinished wor
 
 for (const [status, expected] of [
   ["running", "running"],
-  ["failed", "interrupted"],
+  ["failed", "failed"],
 ] as const) {
   test(`Director projection maps a ${status} Pack timeline entry to ${expected}`, async () => {
     const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();

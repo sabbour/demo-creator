@@ -257,6 +257,22 @@ export class BrowserOriginApprovalManager {
     return out;
   }
 
+  cancelPendingForWindow(
+    window: BrowserWindow,
+    packScopeKey?: string,
+  ): number {
+    let cancelled = 0;
+    for (const [requestId, entry] of [...this.pending.entries()]) {
+      if (entry.window !== window) continue;
+      const tracked = this.records.get(requestId);
+      if (!tracked || tracked.state !== "pending") continue;
+      if (packScopeKey !== undefined && tracked.packScopeKey !== packScopeKey) continue;
+      entry.cancel("request-ended");
+      cancelled += 1;
+    }
+    return cancelled;
+  }
+
   resolveFromDecision(
     window: BrowserWindow,
     requestId: string,
