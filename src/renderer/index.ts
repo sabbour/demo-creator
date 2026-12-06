@@ -3304,6 +3304,7 @@ void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catc
 type InlineBrowserOriginApproval = {
   request: BrowserOriginApprovalRequest;
   status: "pending" | "approved" | "blocked" | "open-myself" | "skipped";
+  requestedAt: number;
 };
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
 const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
@@ -3338,7 +3339,11 @@ function queueInlineBrowserOriginApproval(
 ): "added" | "duplicate" | "stale" {
   if (inlineBrowserOriginApprovals.has(request.requestId)) return "duplicate";
   if (request.packScopeKey !== currentPackOriginApprovalScope()) return "stale";
-  inlineBrowserOriginApprovals.set(request.requestId, { request, status: "pending" });
+  inlineBrowserOriginApprovals.set(request.requestId, {
+    request,
+    status: "pending",
+    requestedAt: Date.now(),
+  });
   return "added";
 }
 
@@ -3513,10 +3518,10 @@ window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
   cancel?.();
 });
 
-function renderInlineBrowserOriginApprovals(): HTMLElement[] {
+function renderInlineBrowserOriginApprovals(): Array<{ node: HTMLElement; requestedAt: number }> {
   const activeScope = currentPackOriginApprovalScope();
   syncPendingInlineBrowserOriginApprovals(activeScope);
-  const cards: HTMLElement[] = [];
+  const cards: Array<{ node: HTMLElement; requestedAt: number }> = [];
   const ownerId = activeScope?.replace(/^(pack|intake):/u, "") ?? null;
   const decisionApprovals = directorDecisions?.decisions.filter((decision) =>
     ["browser-approval", "worker-approval"].includes(decision.sourceKind) &&
@@ -3525,7 +3530,10 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
     .filter((decision) => decision.sourceKind === "browser-approval")
     .map((decision) => decision.sourceId));
   for (const decision of decisionApprovals) {
-    cards.push(renderDirectorDecisionCard(decision, directorDecisionActions(), true));
+    cards.push({
+      node: renderDirectorDecisionCard(decision, directorDecisionActions(), true),
+      requestedAt: Date.parse(decision.createdAt),
+    });
   }
   for (const approval of inlineBrowserOriginApprovals.values()) {
     if (approval.request.packScopeKey !== activeScope) continue;
@@ -3583,7 +3591,7 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
       body.append(textElement("p", contextText, "chat-card-context"));
       details.append(summary, body);
       card.append(details);
-      cards.push(card);
+      cards.push({ node: card, requestedAt: approval.requestedAt });
       continue;
     }
 
@@ -3658,7 +3666,7 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
       );
     }
     card.append(actions);
-    cards.push(card);
+    cards.push({ node: card, requestedAt: approval.requestedAt });
   }
   return cards;
 }
@@ -10074,7 +10082,19 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   } else {
     packChatActivityWidget = null;
   }
-  let originApprovalsAdded = false;
+  const originApprovalAnchors = new Map<number, HTMLElement[]>();
+  const unanchoredOriginApprovals: HTMLElement[] = [];
+  for (const approval of originApprovals) {
+    // Show each card after the newest user message sent before the request.
+    let anchor = -1;
+    messages.forEach((message, index) => {
+      if (message.role === "user" && !(Date.parse(message.createdAt) > approval.requestedAt)) {
+        anchor = index;
+      }
+    });
+    if (anchor < 0) unanchoredOriginApprovals.push(approval.node);
+    else originApprovalAnchors.set(anchor, [...(originApprovalAnchors.get(anchor) ?? []), approval.node]);
+  }
   const failureCard = (): HTMLDetailsElement => {
     const failure = document.createElement("details");
     failure.className = "pack-chat-failure-card";
@@ -10258,14 +10278,10 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     }
     item.append(body);
     nodes.push(item);
-    if (entry.role === "user" && !originApprovalsAdded) {
-      nodes.push(...originApprovals);
-      originApprovalsAdded = true;
-    }
+    const anchoredApprovals = originApprovalAnchors.get(messages.indexOf(entry));
+    if (anchoredApprovals) nodes.push(...anchoredApprovals);
   }
-  if (!originApprovalsAdded && !taskTranscript) {
-    nodes.push(...originApprovals);
-  }
+  if (!taskTranscript) nodes.push(...unanchoredOriginApprovals);
   if (failedBuildCause && !taskTranscript && !buildFailureAdded) {
     nodes.push(failureCard());
   }
@@ -15946,26 +15962,11 @@ function renderSidebar(): void {
     renderSidebar();
     void refreshAcceptedPackInventory();
   });
-  if (libraryConversationLoading) {
-    packsList.append(startupWaitStatus(
-      "Loading saved Pack drafts…",
-      libraryConversationLoadStartedAt,
-      "sidebar-empty",
-    ));
-  }
-  if (libraryIconLoading) {
-    packsList.append(startupWaitStatus(
-      "Loading saved icon Pack drafts…",
-      libraryIconLoadStartedAt,
-      "sidebar-empty",
-    ));
-  }
-  if (libraryAcceptedLoading) {
-    packsList.append(startupWaitStatus(
-      "Loading accepted Packs…",
-      libraryAcceptedLoadStartedAt,
-      "sidebar-empty",
-    ));
+  const packInventoryLoading = libraryConversationLoading || libraryIconLoading ||
+    libraryAcceptedLoading;
+  // A reload of rows that are already shown stays silent.
+  if (packInventoryLoading && !packRows.length) {
+    packsList.append(textElement("p", "Loading Packs…", "sidebar-empty"));
   } else if (!packRows.length && !libraryConversationLoading && !libraryIconLoading &&
       !libraryAcceptedLoading && !libraryConversationError && !libraryIconError &&
       !libraryAcceptedError && libraryConversationLoadSucceeded &&

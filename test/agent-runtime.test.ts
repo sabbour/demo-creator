@@ -269,6 +269,15 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.match(iconSkill, /download_queued/u);
     assert.doesNotMatch(iconSkill, /acquire-browser-assets/u);
     assert.doesNotMatch(iconSkill, /`pack_download_icons` downloads the icons and builds the Pack/u);
+    assert.doesNotMatch(iconSkill, /Do not request approval for a redirect target\./u);
+    assert.match(iconSkill, /original download link on the approved page/u);
+    assert.match(iconSkill, /Do not pass an unlinked final redirect URL/u);
+    assert.match(iconSkill, /Leave `requestLinkedSiteApproval` unset for a same-site link/u);
+    assert.match(iconSkill, /Pack-scoped approval card for that exact redirect site before contacting it and resumes the same call/u);
+    assert.match(iconSkill, /Decide from the current `pack_fetch_source_file` tool result, not from earlier chat replies/u);
+    assert.match(iconSkill, /SITE_DENIED.*report the denied site and stop instead of retrying/u);
+    assert.match(packIcons.taskInstructions, /call `pack_fetch_source_file` and decide from its current tool result, not from earlier chat replies/u);
+    assert.match(packIcons.taskInstructions, /earlier "blocked" answer is not a `SITE_DENIED` result/u);
     assert.match(canvasSkill, /set the initial Pack version to `0\.1\.0`/u);
     assert.match(canvasSkill, /do not present it as a source release/u);
 

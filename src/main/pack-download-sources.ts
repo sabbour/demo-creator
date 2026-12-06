@@ -3236,12 +3236,12 @@ export class PackDownloadSourceService {
     return [
       wrap(
         "pack_fetch_source_file",
-        "Download one archive or standalone icon file linked from the approved page on tabId into private Pack scratch. Returns fileId and downloadedFiles handles.",
+        "Download one archive or standalone icon file using the original download link on the approved page on tabId. Do not pass an unlinked redirect destination. Leave requestLinkedSiteApproval unset for a same-site link; the host prompts for an unapproved redirect site before contacting it and resumes this call after the author grants access. On SITE_DENIED, report the denied site and stop instead of retrying. Returns fileId and downloadedFiles handles.",
         {
           tabId: { type: "string", description: "Shared browser tab ID showing the approved page." },
-          url: { type: "string", description: "HTTP or HTTPS download link URL found on that page." },
+          url: { type: "string", description: "Original HTTP or HTTPS download link URL on that page, not an unlinked redirect destination." },
           format: { type: "string", enum: ["zip", "svg", "png", "webp", "jpeg"] },
-          requestLinkedSiteApproval: { type: "boolean", description: "Set true only when the approved page links directly to a separate publishing site." },
+          requestLinkedSiteApproval: { type: "boolean", description: "Leave unset for a same-site link or redirect. Set true only when the approved page links directly to a separate publishing site." },
         },
         ["tabId", "url", "format"],
         (rawArgs, toolCallId) => this.fetchSourceFile(window, rawArgs, toolCallId),

@@ -741,14 +741,25 @@ grant for this source, Main shows the existing **Allow for this Pack** card.
 After approval, Main uses the linked site as the byte source for that
 exact link without opening the file in the Browser. Keep the referring
 page binding and both site decisions current. A saved denial stops the
-fetch. Redirect approval does not depend on this flag. When a download
-redirects to an undecided public origin, Main requests Pack-scoped approval
-for that exact origin and resumes the same download after approval.
+fetch.
+
+**Redirect guidance (Proposed).** The `pack-icon-target` skill and the
+`pack_fetch_source_file` tool description tell the agent to pass the
+original download URL linked on the approved page, not an unlinked
+redirect destination. For a ZIP link on the same site as the page, leave
+`requestLinkedSiteApproval` unset. Report the denied site on `SITE_DENIED`
+instead of retrying the download.
+
+Main handles redirect approval independently of that flag. With
+**Allow all** off, Main pauses at an undecided public origin before
+contacting it. Main shows the Pack-scoped approval card for that exact
+origin and resumes the same download when the author grants access.
 **Tool permissions → Allow all** uses the existing automatic site-access
 rules. Autopilot alone does not grant access to a new site. Time spent waiting
-for approval does not count against the download time limit. A saved denial
-stops the download. Unsafe schemes, private or loopback hosts, protocol
-downgrades, and chains over five redirects return `REDIRECT_BLOCKED`.
+for approval does not count against the download time limit. With
+**Allow all** off, a saved denial returns `SITE_DENIED` without a new card.
+Unsafe schemes, private or loopback hosts, protocol downgrades, and chains
+over five redirects return `REDIRECT_BLOCKED`.
 Do not show a second permission card for an already approved site or a
 permitted byte host. Discovery, Browser actions, and Pack handoff do not
 start a Pack scratch download. Only this explicit tool call starts one.
@@ -1108,6 +1119,9 @@ Windows tests cover OS enforcement.
 | Linked-file download learns the byte pattern and falls back per file. | Use a controlled listing whose file pages load the bytes from a second host through a redirect. Verify that only the first file and a file with a different location open their file pages, that other files go straight to the derived address, and that a byte host no approved page loaded is rejected. Verify that a file page that shows the file only in a cross-origin frame resolves through its same-origin file link, and that a byte host that only the frame loaded is rejected. | Planned; fixture tests in `test/browser-agent-control.test.ts` |
 | The agent builds a Pack from official downloads without a site recipe. | In the Windows app, enter “Create an icon pack for the official Google Cloud Platform icons”. Start at the [official Google Cloud icon library](https://cloud.google.com/icons). Inspect the current core product and category bundles, choose one variant per icon in the requested scope, and explain the choice. Count no more than one approval per site, including the separate direct publishing site if needed. Build and reopen the saved Pack offline. A blocked download does not pass this live test. | Planned |
 | A nested ZIP preserves categories and one variant per icon. | Use an outer ZIP with one embedded ZIP. In nested category folders, include the same icon as SVG and PNG, plus a PNG-only icon. List in pages, open the embedded ZIP explicitly, plan with SVG first, and verify the exact imported names, categories, counts, and hashes. Check a standalone PNG through the same tools. Reject a third archive level. | Planned; fixture test in `test/pack-download-sources.test.ts` |
+| The skill and tool description guide the agent through ZIP redirects. | Check both for the original page link, an unset `requestLinkedSiteApproval` for a same-site ZIP link, Main's approval card and resume behavior, and reporting the denied site on `SITE_DENIED`. Neither directs the agent to fetch an unlinked redirect destination. | Planned |
+| The two-icon Fluent fixture resumes after redirect approval and saves a Pack. | With **Allow all** off, use the two-SVG fixture in `test/pack-download-sources.test.ts`. Call `pack_fetch_source_file` with `https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip` and omit `requestLinkedSiteApproval`. The fixture returns HTTP `302` to `https://codeload.github.com/microsoft/fluentui-system-icons/zip/refs/heads/main`. Expect one Pack-scoped card for `https://codeload.github.com` and no request to that origin before approval. Grant access and verify that the same call returns a ZIP handle. Follow the [download flow](#download-based-icon-sources): list the archive and verify exactly two entries, `SVG/home.svg` and `SVG/settings.svg`. Select both. Expect a plan for two icons and a commit that adds two icons to the empty draft. Run `pack_build` once. Verify that the saved Pack contains exactly `Home` and `Settings`. With a saved denial, expect `SITE_DENIED`, no new card, no request to the redirect destination, and no completed file. | Planned |
+| A live run saves the complete requested Fluent icon selection. | In the Windows app, request the full [Fluent System Icons collection](https://github.com/microsoft/fluentui-system-icons) in a new Pack with **Allow all** off. Follow the [download flow](#download-based-icon-sources) and its redirect guidance against the live source. List the archive through the last page and record the expected entries and count for the complete requested selection, with one variant per icon. Verify that the plan's selected count and the commit's added count both match the expected count. Run `pack_build` once after the complete import. Reopen the saved Pack and verify that its icon names, categories, and count match the complete selection. Record any limit error or partial import as a test failure. Keep the existing limits. | Planned |
 | Archive limits reject excess expansion and unsafe entries. | Use small controlled fixtures for excessive declared count, total size, compression ratio, and output that exceeds a declared size. Test a traversal entry, absolute path, symbolic link, case-folded duplicate path, and encrypted entry. Expect the matching error and no listing from a rejected archive index or draft update from a failed import. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and redirects to an undecided public origin, a private host, and a downgraded protocol. Approve and deny the public origin, and repeat with Allow all enabled. Assert one Pack-scoped prompt per undecided public origin when Allow all is off, no prompt for unsafe schemes, private host names or addresses, and downgrades, no request to a blocked address, no new byte-host grant, and no complete scratch file on failure. Verify that approval wait time does not consume the transfer time limit and that owner changes or cancellation prevent the redirected request. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Scratch and draft changes respect the Pack boundary. | Pass IDs to another Pack, stop a fetch and an import, revoke the site after planning, and change the draft before commit. Keep the previous draft and ready Pack. Verify that close, delete, and restart clear scratch, and failed cleanup prevents reuse. End discovery without a fetch call and verify that the app makes no Pack download. | Planned; fixture tests in `test/pack-download-sources.test.ts` |

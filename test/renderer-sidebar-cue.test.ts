@@ -1069,7 +1069,7 @@ test("Project sidebar geometry aligns direct children and indents grandchildren"
   }
 });
 
-test("Pack sidebar row separates disclosure, folder icon, and long name", async () => {
+test("Pack sidebar rows align preview and ordinary label starts", async () => {
   const styles = cssSource!;
   const browser = await chromium.launch({ headless: true });
   try {
@@ -1078,19 +1078,25 @@ test("Pack sidebar row separates disclosure, folder icon, and long name", async 
       stdin: {
         contents: `
           import { fluentButton, fluentIconContainerElement, fluentTextElement } from "./src/renderer/fluent.ts";
-          const disclosure = fluentButton([], {
-            className: "button icon-button sidebar-action-button project-tree-toggle",
-            ariaLabel: "Expand or collapse Pack",
-            appearance: "transparent",
-          }, "chevron-down");
-          disclosure.id = "pack-disclosure";
-          document.querySelector("#pack-heading")!.append(disclosure);
-          const open = fluentButton([
-            fluentIconContainerElement("folder", "nav-icon"),
-            fluentTextElement("span", "Fluent UI System Icons with an intentionally long name", "project-nav-title"),
-          ], { className: "project-nav-title-button fui-Button", appearance: "transparent" });
-          open.id = "pack-open";
-          document.querySelector("#pack-heading")!.append(open);
+          function open(id, label) {
+            const control = fluentButton([
+              fluentIconContainerElement("folder", "nav-icon"),
+              fluentTextElement("span", label, "project-nav-title"),
+            ], { className: "project-nav-title-button fui-Button", appearance: "transparent" });
+            control.id = id;
+            return control;
+          }
+          const preview = document.querySelector("#pack-preview-heading")!;
+          const thumbnail = document.createElement("span");
+          thumbnail.className = "pack-list-thumbnail";
+          preview.append(thumbnail, open(
+            "pack-preview-open",
+            "Microsoft Azure with an intentionally long Pack name",
+          ));
+          document.querySelector("#pack-ordinary-heading")!.append(open(
+            "pack-ordinary-open",
+            "Fluent UI System Icons with an intentionally long Pack name",
+          ));
         `,
         loader: "ts",
         resolveDir: process.cwd(),
@@ -1110,56 +1116,50 @@ test("Pack sidebar row separates disclosure, folder icon, and long name", async 
     </style><aside class="sidebar">
       <div class="sidebar-pack-list">
         <div class="nav-group sidebar-pack-row">
-          <div id="pack-heading" class="project-nav-heading pack-nav-heading pack-nav-heading-has-preview"></div>
+          <div id="pack-preview-heading" class="project-nav-heading pack-nav-heading pack-nav-heading-has-preview"></div>
+          <div id="pack-ordinary-heading" class="project-nav-heading pack-nav-heading"></div>
         </div>
       </div>
     </aside>`);
     await page.addScriptTag({ content: "window.__name = (target) => target;" });
     await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
     await page.waitForFunction(() =>
-      document.querySelectorAll("#pack-heading > .fluent-react-root").length === 2);
+      document.querySelectorAll(
+        "#pack-preview-heading > .fluent-react-root, #pack-ordinary-heading > .fluent-react-root"
+      ).length === 2);
 
     const geometry = await page.evaluate(() => {
-      const wrappers = Array.from(document.querySelectorAll<HTMLElement>("#pack-heading > .fluent-react-root"));
-      const disclosureWrapper = wrappers[0]!;
-      const disclosure = disclosureWrapper.querySelector<HTMLElement>(".fui-Button")!;
-      const disclosureProvider = disclosureWrapper.querySelector<HTMLElement>(".fui-FluentProvider")!;
-      const disclosureChevron = disclosure.querySelector<HTMLElement>("svg")!;
-      const disclosureRect = disclosure.getBoundingClientRect();
-      const disclosureChevronRect = disclosureChevron.getBoundingClientRect();
-      const openWrapper = wrappers[1]!;
-      const open = openWrapper.querySelector<HTMLElement>(".fui-Button")!;
-      const openProvider = openWrapper.querySelector<HTMLElement>(".fui-FluentProvider")!;
-      const icon = open.querySelector<HTMLElement>(".nav-icon")!.getBoundingClientRect();
-      const label = open.querySelector<HTMLElement>(".project-nav-title")!;
-      const labelRect = label.getBoundingClientRect();
+      const preview = document.querySelector<HTMLElement>("#pack-preview-open")!;
+      const ordinary = document.querySelector<HTMLElement>("#pack-ordinary-open")!;
+      const previewLabel = preview.querySelector<HTMLElement>(".project-nav-title")!;
+      const ordinaryLabel = ordinary.querySelector<HTMLElement>(".project-nav-title")!;
+      const previewRect = previewLabel.getBoundingClientRect();
+      const ordinaryRect = ordinaryLabel.getBoundingClientRect();
       return {
-        disclosureProviderPresent: Boolean(disclosureProvider),
-        openProviderPresent: Boolean(openProvider),
-        disclosureRight: disclosureRect.right,
-        disclosureChevronLeft: disclosureChevronRect.left,
-        disclosureChevronRight: disclosureChevronRect.right,
-        iconLeft: icon.left,
-        iconRight: icon.right,
-        labelLeft: labelRect.left,
-        labelWidth: labelRect.width,
-        labelClientWidth: label.clientWidth,
-        labelScrollWidth: label.scrollWidth,
-        labelTextOverflow: getComputedStyle(label).textOverflow,
-        openColumns: getComputedStyle(open).gridTemplateColumns,
+        previewLabelLeft: previewRect.left,
+        ordinaryLabelLeft: ordinaryRect.left,
+        previewLabelWidth: previewRect.width,
+        ordinaryLabelWidth: ordinaryRect.width,
+        previewClientWidth: previewLabel.clientWidth,
+        previewScrollWidth: previewLabel.scrollWidth,
+        ordinaryClientWidth: ordinaryLabel.clientWidth,
+        ordinaryScrollWidth: ordinaryLabel.scrollWidth,
+        previewOverflow: getComputedStyle(previewLabel).textOverflow,
+        ordinaryOverflow: getComputedStyle(ordinaryLabel).textOverflow,
+        previewColumns: getComputedStyle(preview).gridTemplateColumns,
       };
     });
 
-    assert.equal(geometry.disclosureProviderPresent, true);
-    assert.equal(geometry.openProviderPresent, true);
-    assert.ok(geometry.disclosureChevronRight > geometry.disclosureChevronLeft, JSON.stringify(geometry));
-    assert.ok(geometry.labelWidth > 0, JSON.stringify(geometry));
-    assert.equal(geometry.iconLeft, 0, JSON.stringify(geometry));
-    assert.equal(geometry.iconRight, 0, JSON.stringify(geometry));
-    assert.equal(geometry.labelTextOverflow, "ellipsis");
-    assert.ok(geometry.labelScrollWidth > geometry.labelClientWidth, JSON.stringify(geometry));
+    assert.ok(Math.abs(geometry.previewLabelLeft - geometry.ordinaryLabelLeft) <= 1,
+      JSON.stringify(geometry));
+    assert.ok(geometry.previewLabelWidth > 0 && geometry.ordinaryLabelWidth > 0,
+      JSON.stringify(geometry));
+    assert.equal(geometry.previewOverflow, "ellipsis");
+    assert.equal(geometry.ordinaryOverflow, "ellipsis");
+    assert.ok(geometry.previewScrollWidth > geometry.previewClientWidth, JSON.stringify(geometry));
+    assert.ok(geometry.ordinaryScrollWidth > geometry.ordinaryClientWidth, JSON.stringify(geometry));
     assert.equal(
-      geometry.openColumns.trim().split(/\s+/).length,
+      geometry.previewColumns.trim().split(/\s+/).length,
       1,
       JSON.stringify(geometry),
     );
@@ -1524,6 +1524,28 @@ test("Pack rows render when accepted inventory is ready but stay gated for draft
   readyButton?.click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(openedWorkspace, "workspace-azure");
+});
+
+test("Pack sidebar shows one first-load line and stays quiet when listed Packs reload", () => {
+  const harness = createHarness();
+  const packText = () => harness.sidebar.querySelector("#sidebar-pack-flyout")?.textContent ?? "";
+  harness.context.libraryConversationLoading = true;
+  harness.context.libraryIconLoading = true;
+  harness.context.libraryAcceptedLoading = true;
+  harness.api.renderSidebar();
+  assert.equal(packText().match(/Loading/gu)?.length, 1);
+  assert.match(packText(), /Loading Packs…/u);
+  assert.doesNotMatch(packText(), /elapsed/u);
+
+  harness.context.libraryAcceptedItems = [{
+    packId: "pack-azure",
+    version: "1.0.0",
+    contentHash: "hash",
+    name: "Azure",
+  }];
+  harness.api.renderSidebar();
+  assert.match(packText(), /Azure/u);
+  assert.doesNotMatch(packText(), /Loading|elapsed/u);
 });
 
 test("startup wait labels report elapsed time without a percentage or estimate", () => {

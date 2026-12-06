@@ -1377,7 +1377,7 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
     emptyState: () => new FakeElement(),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
-    renderInlineBrowserOriginApprovals: () => [approval],
+    renderInlineBrowserOriginApprovals: () => [{ node: approval, requestedAt: Number.NaN }],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),
     run: (action: () => unknown) => action(),
@@ -1391,6 +1391,74 @@ test("Pack Chat renders resolved origin approval after its user message", () => 
   assert.equal(chatHistory.children[0]?.className, "chat-message chat-message-user");
   assert.equal(chatHistory.children[1], approval);
   assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
+});
+
+test("Pack Chat places each origin approval after the user message that started its run", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const olderApproval = new FakeElement("Allow access to github.com?");
+  const newerApproval = new FakeElement("Allow access to codeload.github.com?");
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 1 },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      draft: "",
+      messages: [
+        { role: "user", status: "complete", text: "Create the Pack", requestId: "one",
+          createdAt: "2026-12-06T10:00:00.000Z" },
+        { role: "assistant", status: "complete", text: "Created.", requestId: "one",
+          createdAt: "2026-12-06T10:05:00.000Z" },
+        { role: "user", status: "complete", text: "Include the full icon library.", requestId: "two",
+          createdAt: "2026-12-06T11:00:00.000Z" },
+      ],
+      changeSets: [],
+    },
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [
+      { node: olderApproval, requestedAt: Date.parse("2026-12-06T10:01:00.000Z") },
+      { node: newerApproval, requestedAt: Date.parse("2026-12-06T11:01:00.000Z") },
+    ],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+  assert.equal(chatHistory.children[0]?.className, "chat-message chat-message-user");
+  assert.equal(chatHistory.children[1], olderApproval);
+  assert.equal(chatHistory.children[2]?.className, "chat-message chat-message-assistant");
+  assert.equal(chatHistory.children[3]?.className, "chat-message chat-message-user");
+  assert.equal(chatHistory.children[4], newerApproval);
 });
 
 test("Pack origin approvals are scoped to their intake and deduped by request id", () => {

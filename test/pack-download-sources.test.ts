@@ -2149,8 +2149,9 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     { name: "SVG/settings.svg", data: VALID_SVG("settings") },
   ]);
 
-  // 1. Live GitHub -> codeload.github.com redirect: prompts once for exact origin, resumes, and imports icons.
+  // 1. Live GitHub -> codeload.github.com redirect: prompts once for exact origin before contacting target, resumes same call, imports Home/Settings, and builds Pack.
   const requested1: string[] = [];
+  const redirectTrace: string[] = [];
   const h1 = await createPackHarness({
     pageUrl: "https://github.com/microsoft/fluentui-system-icons",
     approvedOrigins: ["https://github.com"],
@@ -2164,6 +2165,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     requestApprovalOutcome: true,
     iconHopTransport: async ({ url }) => {
       requested1.push(url.href);
+      redirectTrace.push(`fetch:${url.origin}`);
       if (url.href === "https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip") {
         return { status: 302, headers: { location: "https://codeload.github.com/microsoft/fluentui-system-icons/zip/refs/heads/main" } };
       }
@@ -2201,6 +2203,25 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   });
   t.after(h1.cleanup);
 
+  const origH1Ensure = h1.service["options"].browserHost.ensurePackOriginApproved;
+  h1.service["options"].browserHost.ensurePackOriginApproved = async (win, origin, scope) => {
+    redirectTrace.push(`prompt:${origin}`);
+    assert.equal(requested1.some((u) => u.startsWith(origin)), false);
+    return origH1Ensure(win, origin, scope);
+  };
+
+  const fetchTool = h1.service.toolsForWindow(h1.window).find((tool) => tool.name === "pack_fetch_source_file");
+  assert.ok(fetchTool);
+  const fetchDescription = fetchTool.description ?? "";
+  assert.match(fetchDescription, /original download link on the approved page/u);
+  assert.match(fetchDescription, /Do not pass an unlinked redirect destination/u);
+  assert.match(fetchDescription, /Leave requestLinkedSiteApproval unset for a same-site link/u);
+  assert.match(fetchDescription, /prompts for an unapproved redirect site before contacting it and resumes this call/u);
+  assert.match(fetchDescription, /SITE_DENIED, report the denied site and stop instead of retrying/u);
+  const fetchProps = (fetchTool.parameters as { properties: Record<string, { description?: string }> }).properties;
+  assert.match(fetchProps.url?.description ?? "", /Original HTTP or HTTPS download link URL on that page, not an unlinked redirect destination/u);
+  assert.match(fetchProps.requestLinkedSiteApproval?.description ?? "", /Leave unset for a same-site link or redirect/u);
+
   const fetched = await runTool(h1.service, h1.window, "pack_fetch_source_file", {
     tabId: "tab-1",
     url: "https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip",
@@ -2208,23 +2229,39 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   });
   assert.equal(fetched.ok, true, JSON.stringify(fetched));
   assert.deepEqual(h1.approvalPrompts, ["https://codeload.github.com"]);
+  assert.deepEqual(redirectTrace, [
+    "fetch:https://github.com",
+    "prompt:https://codeload.github.com",
+    "fetch:https://codeload.github.com",
+  ]);
   assert.equal(h1.approvedOrigins.has("https://codeload.github.com"), true);
   assert.equal(h1.approvedOrigins.has("https://unrelated.github.com"), false);
 
   const listed = await runTool(h1.service, h1.window, "pack_list_archive_entries", { fileId: fetched.fileId });
   assert.equal(listed.ok, true);
+  assert.deepEqual(
+    (listed.entries as Array<{ path: string }>).map((entry) => entry.path),
+    ["SVG/home.svg", "SVG/settings.svg"],
+  );
   const plan = await runTool(h1.service, h1.window, "pack_import_source_icons", {
     action: "plan",
     sourceId: listed.archiveId,
     selection: { includeGlobs: ["SVG/**/*.svg"] },
   });
   assert.equal(plan.ok, true);
+  assert.equal(plan.selectedCount, 2);
   const committed = await runTool(h1.service, h1.window, "pack_import_source_icons", {
     action: "commit",
     planId: plan.planId,
   });
   assert.equal(committed.ok, true);
   assert.equal(committed.addedCount, 2);
+  const afterCommit = h1.iconService.currentSnapshot(h1.window)!;
+  assert.deepEqual(afterCommit.assets.map((asset) => asset.name), ["Home", "Settings"]);
+  const built = await h1.iconService.buildForAgent(h1.window, binding(afterCommit));
+  assert.equal(built.creationTask?.pauseReason, "candidate-review");
+  assert.ok(built.candidate);
+  assert.deepEqual(built.assets.map((asset) => asset.name), ["Home", "Settings"]);
 
   // 2. Sequential new origins in redirect chain prompt once per previously unapproved origin.
   const chainRes = await runTool(h1.service, h1.window, "pack_fetch_source_file", {
@@ -2257,13 +2294,15 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   assert.equal(h1.approvalPrompts.length, promptCountBeforeGuards);
   assert.equal(requested1.some((u) => u.includes("127.0.0.1") || u.startsWith("ftp://") || u.startsWith("http://")), false);
 
-  // 4. Denied redirect leaves no scratch residue and repeats without re-prompting.
+  // 4. Denied redirect leaves no scratch residue and repeats without re-prompting or contacting redirect target.
+  const requestedDeny: string[] = [];
   const hDeny = await createPackHarness({
     pageUrl: "https://github.com/org/repo",
     approvedOrigins: ["https://github.com"],
     links: [{ url: "https://github.com/org/repo/archive/main.zip", selector: "a#zip" }],
     requestApprovalOutcome: false,
     iconHopTransport: async ({ url }) => {
+      requestedDeny.push(url.href);
       if (url.hostname === "github.com") {
         return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
       }
@@ -2281,6 +2320,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   assert.equal((denied1.error as { code: string; host: string }).code, "SITE_DENIED");
   assert.equal((denied1.error as { host: string }).host, "codeload.github.com");
   assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
+  assert.deepEqual(requestedDeny, ["https://github.com/org/repo/archive/main.zip"]);
 
   const denied2 = await runTool(hDeny.service, hDeny.window, "pack_fetch_source_file", {
     tabId: "tab-1",
@@ -2290,11 +2330,15 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   assert.equal(denied2.ok, false);
   assert.equal((denied2.error as { code: string }).code, "SITE_DENIED");
   assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
+  assert.deepEqual(requestedDeny, [
+    "https://github.com/org/repo/archive/main.zip",
+    "https://github.com/org/repo/archive/main.zip",
+  ]);
   // Verify no scratch files remain.
   const scratchExists = await access(hDeny.service.scratchRoot).then(() => true, () => false);
   if (scratchExists) {
     const entries = await readdir(hDeny.service.scratchRoot, { recursive: true });
-    assert.equal(entries.some((e) => String(e).endsWith(".part") || String(e).endsWith(".bin")), false);
+    assert.equal(entries.some((e) => String(e).endsWith(".part") || String(e).endsWith(".bin") || String(e).endsWith(".zip")), false);
   }
 
   // 5. Real BrowserAgentControl: Allow-all skips prompt, while Autopilot without Allow-all still prompts.
