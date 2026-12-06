@@ -25,6 +25,7 @@ const readOnlyPackIpcChannels = new Set<string>([
   packCreatorIpcChannels.sendDisclosure,
   packCreatorIpcChannels.acceptanceData,
   packCreatorIpcChannels.chatToolStatus,
+  packCreatorIpcChannels.chatActiveRequest,
   packCreatorIpcChannels.intakeCurrent,
   iconChannels.current,
   iconChannels.listDrafts,
@@ -128,6 +129,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.cancelBuild(window, args[0]));
   handle(packCreatorIpcChannels.chatToolStatus, 0, (window) =>
     options.workspaces.currentPackChatToolStatus(window));
+  handle(packCreatorIpcChannels.chatActiveRequest, 0, (window) =>
+    options.workspaces.currentActivePackChatRequest(window));
   handle(packCreatorIpcChannels.chatLoad, 1, (window, args) =>
     options.workspaces.loadPackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatSaveDraft, 3, (window, args) =>

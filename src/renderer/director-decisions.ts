@@ -35,6 +35,8 @@ function sourceLabel(sourceKind: DirectorDecisionRecord["sourceKind"]): string {
       return "Browser access";
     case "project-question":
       return "Project question";
+    case "worker-approval":
+      return "Worker action";
   }
 }
 

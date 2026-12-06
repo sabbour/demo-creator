@@ -1257,7 +1257,7 @@ export class BrowserAgentControl {
       throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       const afterRead = this.currentPage(generation, browserId, request.tabId);
       if (afterRead.address !== address) throw new Error("The shared page changed during approved asset acquisition.");
-      if (owner?.kind === "pack") {
+      if (owner) {
         const neededOrigin = this.unapprovedOriginFor(afterRead.address, owner);
         if (neededOrigin) {
           throw originApprovalError(
@@ -6995,7 +6995,9 @@ export class BrowserAgentControl {
         if (logical) logical.address = nextUrl;
         void this.updateLiveActivity(page, owner, { captureThumbnail: true })
           .catch(() => this.clearLiveActivity());
-        this.options.onPackTabNavigated?.(owner.id, tabId, nextUrl);
+        if (owner.kind === "pack") {
+          this.options.onPackTabNavigated?.(owner.id, tabId, nextUrl);
+        }
       }
     });
   }
@@ -7005,7 +7007,7 @@ export class BrowserAgentControl {
     if (!activity || !this.browser || !this.browserId) return null;
     if (activity.browserId !== this.browserId || activity.generation !== this.generation) return null;
     const owner = this.options.getOwnerToken?.() ?? null;
-    if (!owner || owner.kind !== "pack" ||
+    if (!owner ||
         owner.id !== activity.ownerId || owner.generation !== activity.ownerGeneration) {
       return null;
     }
@@ -7033,7 +7035,7 @@ export class BrowserAgentControl {
     expectedOwner: BrowserOwnerToken | null,
     options?: { captureThumbnail?: boolean },
   ): Promise<void> {
-    if (!expectedOwner || expectedOwner.kind !== "pack" || !this.browser || !this.browserId) {
+    if (!expectedOwner || !this.browser || !this.browserId) {
       this.clearLiveActivity();
       return;
     }

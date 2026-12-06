@@ -13,7 +13,7 @@ import type { ProjectQuestionProducer } from "./project-questions.js";
 
 const resolveRequestSchema = z.strictObject({
   decisionId: z.string().min(1).max(256),
-  sourceKind: z.enum(["pack-choice", "browser-approval", "project-question"]),
+  sourceKind: z.enum(["pack-choice", "browser-approval", "project-question", "worker-approval"]),
   sourceId: z.string().min(1).max(256),
   ownerId: z.string().min(1).max(256),
   expectedRevision: z.number().int().nonnegative(),
@@ -37,6 +37,15 @@ export interface DirectorDecisionServiceOptions {
   packChoices: PackChoiceDecisionSource;
   browserApprovals: Pick<BrowserOriginApprovalManager, "listDecisions" | "resolveFromDecision">;
   projectQuestions: ProjectQuestionProducer;
+  workerApprovals?: {
+    listDecisions(): Promise<DirectorDecisionRecord[]>;
+    resolveDecision(request: {
+      approvalId: string;
+      ownerId: string;
+      expectedRevision: number;
+      actionId: string;
+    }): Promise<DirectorDecisionRecord>;
+  };
   historyStore: DirectorDecisionHistoryStore;
   onChanged?: () => void;
 }
@@ -47,8 +56,10 @@ export class DirectorDecisionService {
   constructor(private readonly options: DirectorDecisionServiceOptions) {}
 
   async list(window?: BrowserWindow): Promise<DirectorDecisionListResult> {
-    const [packRecords, historyLoad] = await Promise.all([
+    const [packRecords, workerRecords, historyLoad] = await Promise.all([
       window ? this.options.packChoices.list(window).catch(() => [] as DirectorDecisionRecord[]) : Promise.resolve([]),
+      this.options.workerApprovals?.listDecisions().catch(() => [] as DirectorDecisionRecord[]) ??
+        Promise.resolve([]),
       this.options.historyStore.load(),
     ]);
     const browserRecords = this.options.browserApprovals.listDecisions(window);
@@ -58,7 +69,7 @@ export class DirectorDecisionService {
     for (const record of historyLoad.records) {
       byId.set(record.id, { ...record, actions: [], actionable: false });
     }
-    for (const record of [...packRecords, ...browserRecords, ...projectRecords]) {
+    for (const record of [...packRecords, ...browserRecords, ...projectRecords, ...workerRecords]) {
       const existing = byId.get(record.id);
       if (!existing || record.state === "pending" || record.revision >= existing.revision) {
         byId.set(record.id, record);
@@ -160,7 +171,7 @@ export class DirectorDecisionService {
         request.expectedRevision,
         request.actionId,
       );
-    } else {
+    } else if (request.sourceKind === "project-question") {
       const answered = this.options.projectQuestions.answerQuestion({
         questionId: request.sourceId,
         projectId: request.ownerId,
@@ -172,6 +183,16 @@ export class DirectorDecisionService {
         throw new Error("The Project question could not be read after answering.");
       }
       settled = updated;
+    } else {
+      if (!this.options.workerApprovals) {
+        throw new Error("Worker approvals are unavailable.");
+      }
+      settled = await this.options.workerApprovals.resolveDecision({
+        approvalId: request.sourceId,
+        ownerId: request.ownerId,
+        expectedRevision: request.expectedRevision,
+        actionId: request.actionId,
+      });
     }
 
     const historyWrite = await this.options.historyStore.record(settled);

@@ -38,10 +38,13 @@ import {
   directorCreationSentAt,
   directorUsesCreationRoute,
   directorTimelineActivityView,
+  directorChiefPackSummaryUpdates,
+  directorTimelineBrowserRow,
   directorTimelineMessageUpdates,
   directorWorkerChildContext,
   directorWorkerAttemptContext,
 } from "../src/renderer/director-composer.js";
+import { shouldAdoptActivePackChatRequest } from "../src/renderer/pack-chat-request.js";
 import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
 import type {
   DirectorCreationProposal,
@@ -55,6 +58,72 @@ test("Director navigation keeps the agreed order and has no Home destination", (
   );
   assert.equal(directorNavigation.some((item) => (item.label as string) === "Home"), false);
 });
+
+test("Chief browser action resolves the active tab for the status owner", () => {
+  const entry = {
+    ownerId: "pack-a",
+    requestId: "request-a",
+  } as DirectorTimelineEntry;
+  const row = {
+    id: "director:request-a",
+    ownerId: "pack-a",
+    source: "packs",
+    taskId: "request-a",
+    parentLogicalConversationId: "pack:pack-a",
+    editionIds: [],
+    state: "running",
+    lastUpdatedAt: new Date().toISOString(),
+    routeKey: "pack:pack-a",
+    browserActivity: {
+      browserId: "browser-a",
+      tabId: "tab-a",
+      site: "example.test",
+      ownerId: "pack-a",
+      ownerGeneration: 1,
+    },
+  } satisfies import("../src/shared/director.js").DirectorWorkRow;
+  const projection = {
+    work: [row],
+  } as unknown as DirectorProjection;
+  assert.equal(directorTimelineBrowserRow(projection, entry), row);
+  assert.equal(directorTimelineBrowserRow(
+    projection,
+    { ...entry, ownerId: "pack-b" },
+  ), null);
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /if \(directorDecisionsLoading\) \{\s+directorDecisionsRefreshQueued = true;/u);
+  assert.match(source, /if \(directorDecisionsRefreshQueued\) \{\s+directorDecisionsRefreshQueued = false;\s+void refreshDirectorDecisions\(\);/u);
+  assert.match(source, /const browserRow = directorTimelineBrowserRow\([\s\S]*Open browser tab/u);
+  assert.doesNotMatch(source, /Open browser tab"\)[\s\S]*browser\.open/u);
+});
+
+test("Pack renderer adopts main-started requests but ignores other workspaces and self-owned requests", () => {
+  const request = {
+    workspaceId: "pack-a",
+    workspaceKind: "icons" as const,
+    requestId: "request-main",
+    startedAt: "2026-12-05T17:00:00.000Z",
+    binding: makeDirectorPackBinding(),
+    message: "Open the site",
+    events: [],
+  };
+  assert.equal(shouldAdoptActivePackChatRequest(request, "pack-a", null, null), true);
+  assert.equal(shouldAdoptActivePackChatRequest(request, "pack-b", null, null), false);
+  assert.equal(shouldAdoptActivePackChatRequest(request, "pack-a", "request-main", null), false);
+  assert.equal(shouldAdoptActivePackChatRequest(request, "pack-a", null, "request-main"), false);
+});
+
+function makeDirectorPackBinding() {
+  return {
+    workspaceId: "pack-a",
+    expectedWorkspaceRevision: 1,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+}
 
 test("Director owner labels replace Pack scope keys and raw workspace IDs", () => {
   const owner = {
@@ -686,6 +755,9 @@ test("Director creation details and hierarchy use the prototype layouts", () => 
     const css = readFileSync("src/renderer/styles.css", "utf8");
     assert.match(source, /director-creation-more/);
     assert.match(source, /className = "wide session-hierarchy"/);
+    assert.match(source, /tree\.setAttribute\("aria-label", "Agent session hierarchy"\)/);
+    assert.doesNotMatch(source, /textElement\("h1", "Agent session hierarchy"\)/);
+    assert.doesNotMatch(source, /Browse Project and Pack sessions from Chief Director\./);
     assert.match(source, /directorOwnerMatches\(owner, \{ id: work\.ownerId, kind: owner\.kind \}\)/);
     assert.match(source, /No projects yet\./);
     assert.match(css, /\.session-tree,/);
@@ -953,7 +1025,7 @@ test("Director retry stays in the original owner and never replays another trans
   assert.match(source, /mode: directorExecutionMode/);
 });
 
-test("Director presents stream activity with the Pack Chat treatment", () => {
+test("Chief summarizes Pack status while full Pack activity keeps its tool timeline", () => {
   const entry = {
     requestId: "request-1",
     ownerKind: "pack",
@@ -1002,8 +1074,12 @@ test("Director presents stream activity with the Pack Chat treatment", () => {
 
   const source = readFileSync("src/renderer/index.ts", "utf8");
   assert.match(source, /card\.dataset\.directorRequestId = entry\.requestId/);
-  assert.match(source, /const activity = directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activity\)/);
-  assert.match(source, /for \(const update of directorTimelineMessageUpdates\(entry\)\)/);
+  assert.match(source, /if \(activity && entry\.ownerKind !== "pack"\) \{\s+content\.append\(fluentPackChatActivity\(activity\)\.host\);/u);
+  assert.match(source, /entry\.ownerKind === "pack"\s+\? directorChiefPackSummaryUpdates\(entry\)/u);
+  assert.deepEqual(
+    directorChiefPackSummaryUpdates(entry).map((update) => update.statusLabel),
+    ["Completed"],
+  );
 });
 
 test("Director running rows use explicit Fluent spacing", () => {
@@ -1044,6 +1120,15 @@ test("Director presents lowercase running reports and next steps as Pack Chat ac
   assert.match(markup, /The Pack is collecting Azure architecture icons\./);
   assert.match(markup, /Next step: The author confirms the collection before packaging\./);
   assert.doesNotMatch(markup, /director-progress-label/);
+  assert.deepEqual(
+    directorChiefPackSummaryUpdates({
+      ...entry,
+      status: "running",
+    }).map((update) => update.statusLabel),
+    ["running"],
+  );
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /entry\.ownerKind === "pack" \? "Open Pack chat"/u);
 });
 
 test("Director Project cards reject stale owners before applying", () => {

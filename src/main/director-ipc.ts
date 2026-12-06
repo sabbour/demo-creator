@@ -188,6 +188,7 @@ async function loadProjects(
 
   const owners: DirectorOwner[] = [];
   const work: DirectorWorkRow[] = [];
+  const liveActivity = options.getPackBrowserActivity?.() ?? null;
   for (const [projectId, entry] of candidates) {
     try {
       const context = open?.project.id === projectId
@@ -222,8 +223,18 @@ async function loadProjects(
           name: edition.name,
         })),
       });
-      work.push(...visible.map((record) => projectWorkRow(projectId, record)));
-      work.push(...ownerTimeline.map(directorTimelineWorkRow));
+      const projectRows = [
+        ...visible.map((record) => projectWorkRow(projectId, record)),
+        ...ownerTimeline.map(directorTimelineWorkRow),
+      ];
+      if (liveActivity?.ownerId === projectId) {
+        const target = projectRows.find((row) => row.state === "running") ?? projectRows[0];
+        if (target) {
+          target.browserActivity = liveActivity;
+          if (target.state === "idle") target.state = "running";
+        }
+      }
+      work.push(...projectRows);
     } catch (error) {
       reasons.push(safeReason(error));
     }

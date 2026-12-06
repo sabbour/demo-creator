@@ -16,7 +16,7 @@ const ownerSchema = z.strictObject({
 
 const historyRecordSchema = z.strictObject({
   id: z.string().min(1),
-  sourceKind: z.enum(["pack-choice", "browser-approval", "project-question"]),
+  sourceKind: z.enum(["pack-choice", "browser-approval", "project-question", "worker-approval"]),
   sourceId: z.string().min(1),
   owner: ownerSchema,
   question: z.string().min(1).max(512),

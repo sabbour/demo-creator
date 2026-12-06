@@ -4223,6 +4223,11 @@ test("simultaneous Pack Chat sends reserve the review before admission", async (
     /Pack Chat request is already running/u,
   );
   await modelStarted.promise;
+  const active = harness.service.currentActivePackChatRequest(harness.window);
+  assert.equal(active?.workspaceId, workspace.workspaceId);
+  assert.equal(active?.requestId, review.reviewId);
+  assert.equal(active?.message, "Create the requested Pack outcome.");
+  assert.ok(active?.events.some((event) => event.type === "start"));
   assert.equal(modelCalls, 1);
   modelResponse.resolve({ message: "The Pack outcome is ready to review.", changeSet: null });
   const state = await sending;
@@ -4682,6 +4687,11 @@ test("loading the active Pack reattaches while another Pack stays blocked", asyn
       reviewId: review.reviewId,
     });
     await modelStarted.promise;
+    const active = harness.service.currentActivePackChatRequest(harness.window);
+    assert.equal(active?.workspaceId, snapshot.workspaceId);
+    assert.equal(active?.requestId, review.reviewId);
+    assert.equal(active?.message, "Keep this workspace running.");
+    assert.ok(active?.events.some((event) => event.type === "start"));
 
     assert.equal(
       (await harness.service.load(harness.window, snapshot.workspaceId))?.workspaceId,
@@ -4693,6 +4703,7 @@ test("loading the active Pack reattaches while another Pack stays blocked", asyn
     );
     modelResult.resolve({ message: "Completed.", changeSet: null });
     await sending;
+    assert.equal(harness.service.currentActivePackChatRequest(harness.window), null);
   } finally {
     harness.destroy();
   }

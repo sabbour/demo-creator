@@ -14,6 +14,16 @@ import {
   packVersionSchema,
 } from "./packs.js";
 
+export interface ActivePackChatRequestV1 {
+  workspaceId: string;
+  workspaceKind: "components" | "icons";
+  requestId: string;
+  startedAt: string;
+  binding: PackWorkspaceBindingV1;
+  message: string;
+  events: import("./chat-stream.js").ChatStreamEvent[];
+}
+
 export const packChatPackReferenceSchemaV1 = z.strictObject({
   packId: packIdSchema,
   version: packVersionSchema,

@@ -10,6 +10,7 @@ import type {
   DirectorWorkerProposal,
   DirectorWorkerSnapshot,
 } from "../shared/director-workers.js";
+import type { DirectorDecisionRecord, DirectorDecisionState } from "../shared/director-decisions.js";
 import {
   directorWorkerApprovalSchema,
   directorWorkerAttemptSchema,
@@ -264,6 +265,40 @@ export class DirectorWorkerService {
     });
     this.emit();
     return this.load();
+  }
+
+  async listDecisions(): Promise<DirectorDecisionRecord[]> {
+    const snapshot = await this.load();
+    return snapshot.approvals.map((approval) =>
+      this.toDecisionRecord(approval, snapshot));
+  }
+
+  async resolveDecision(request: {
+    approvalId: string;
+    ownerId: string;
+    expectedRevision: number;
+    actionId: string;
+  }): Promise<DirectorDecisionRecord> {
+    const current = (await this.listDecisions()).find((item) =>
+      item.sourceId === request.approvalId);
+    if (!current) throw new Error("The worker approval was not found.");
+    if (current.owner.id !== request.ownerId) {
+      throw new Error("The worker approval belongs to another workspace.");
+    }
+    if (current.revision !== request.expectedRevision) {
+      throw new Error("The worker approval changed. Refresh and try again.");
+    }
+    if (request.actionId !== "approve" && request.actionId !== "deny") {
+      throw new Error("The selected action is not valid for this worker approval.");
+    }
+    await this.approve(
+      request.approvalId,
+      request.actionId === "approve" ? "approved" : "denied",
+    );
+    const updated = (await this.listDecisions()).find((item) =>
+      item.sourceId === request.approvalId);
+    if (!updated) throw new Error("The worker approval could not be read after answering.");
+    return updated;
   }
 
   async canCommitApproval(approvalId: string, actionHash: string): Promise<boolean> {
@@ -705,6 +740,50 @@ export class DirectorWorkerService {
     const proposal = plan?.workers.find((item) => item.workerId === attempt.workerId);
     if (!proposal) throw new Error("The worker proposal is unavailable.");
     return proposal;
+  }
+
+  private toDecisionRecord(
+    approval: DirectorWorkerApproval,
+    snapshot: DirectorWorkerSnapshot,
+  ): DirectorDecisionRecord {
+    const attempt = snapshot.attempts.find((item) => item.id === approval.attemptId);
+    const proposal = attempt
+      ? snapshot.plans.find((item) => item.id === attempt.planId)?.workers.find((item) =>
+        item.workerId === attempt.workerId)
+      : undefined;
+    const state: DirectorDecisionState =
+      approval.state === "pending" ? "pending"
+        : approval.state === "invalidated" ? "cancelled"
+          : "answered";
+    const pending = state === "pending";
+    return {
+      id: `worker-approval:${approval.id}`,
+      sourceKind: "worker-approval",
+      sourceId: approval.id,
+      owner: {
+        id: approval.ownerId,
+        kind: proposal?.ownerKind ?? "project",
+        label: proposal?.ownerLabel ?? approval.ownerId,
+        routeKey: `${proposal?.ownerKind ?? "project"}:${approval.ownerId}`,
+      },
+      question: `Allow this worker action? ${approval.action}`,
+      reason: "A Director worker requested approval before it changes the workspace.",
+      actions: pending ? [
+        { id: "approve", label: "Approve", tone: "positive" },
+        { id: "deny", label: "Deny", tone: "negative" },
+      ] : [],
+      state,
+      revision: pending ? 1 : 2,
+      createdAt: attempt?.createdAt ?? approval.approvedAt,
+      updatedAt: approval.approvedAt,
+      actionable: pending,
+      ...(pending ? {} : {
+        redactedOutcome: approval.state === "denied"
+          ? "Denied"
+          : approval.state === "invalidated" ? "Cancelled" : "Approved",
+        selectedActionId: approval.state === "denied" ? "deny" : "approve",
+      }),
+    };
   }
 
   private async ensureLoaded(): Promise<void> {

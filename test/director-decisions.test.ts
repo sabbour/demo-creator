@@ -678,3 +678,25 @@ test("Pack-scoped browser approval with no renderer answer stays pending and res
     true,
   );
 });
+
+test("browser approval answered in the originating chat immediately settles the inbox record", async () => {
+  const win = fakeWindow();
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const prompt = browserApprovals.requestApproval(
+    win,
+    "https://iconcloud.design",
+    undefined,
+    "pack",
+    "pack:icon-workspace-x",
+  );
+  const pending = browserApprovals.listDecisions(win)[0]!;
+  browserApprovals.resolve(win, pending.sourceId, true);
+
+  assert.deepEqual(await prompt, { approved: true });
+  const settled = browserApprovals.listDecisions(win)[0]!;
+  assert.equal(settled.state, "answered");
+  assert.equal(settled.actionable, false);
+  assert.equal(settled.redactedOutcome, "Approved for this Pack");
+  assert.equal(settled.selectedActionId, "allow-pack");
+  assert.deepEqual(settled.actions, []);
+});

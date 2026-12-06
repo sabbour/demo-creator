@@ -139,6 +139,15 @@ export function directorTimelineTerminalChanged(
   });
 }
 
+export function directorTimelineBrowserRow(
+  projection: DirectorProjection | null,
+  entry: DirectorTimelineEntry,
+): import("../shared/director.js").DirectorWorkRow | null {
+  return projection?.work.find((row) =>
+    row.ownerId === entry.ownerId &&
+    row.browserActivity?.ownerId === entry.ownerId) ?? null;
+}
+
 export function directorVisibleTimelineEntries(
   entries: readonly DirectorTimelineEntry[],
   creation: DirectorCreationState | null,
@@ -603,6 +612,19 @@ export function directorTimelineMessageUpdates(
 ): DirectorTimelineEntry["assistantUpdates"] {
   return entry.assistantUpdates.filter((update) =>
     !directorActivityLabels.has(update.statusLabel) && !directorStatusReport(update));
+}
+
+export function directorChiefPackSummaryUpdates(
+  entry: DirectorTimelineEntry,
+): DirectorTimelineEntry["assistantUpdates"] {
+  if (["completed", "failed", "interrupted"].includes(entry.status)) {
+    const final = directorTimelineMessageUpdates(entry).at(-1);
+    return final ? [final] : [];
+  }
+  const latestProgress = entry.assistantUpdates
+    .filter(directorStatusReport)
+    .at(-1);
+  return latestProgress ? [latestProgress] : [];
 }
 
 export function directorTimelineActivityView(

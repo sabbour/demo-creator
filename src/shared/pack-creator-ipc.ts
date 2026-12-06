@@ -29,6 +29,8 @@ export const packCreatorIpcChannels = {
   cancelBuild: "pack-creator:cancel-build",
   chatToolStatus: "pack-creator:chat-tool-status",
   chatToolStatusChanged: "pack-creator:chat-tool-status-changed",
+  chatActiveRequest: "pack-creator:chat-active-request",
+  chatActiveRequestChanged: "pack-creator:chat-active-request-changed",
   chatLoad: "pack-creator:chat-load",
   chatSaveDraft: "pack-creator:chat-save-draft",
   chatPrepare: "pack-creator:chat-prepare",

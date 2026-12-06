@@ -55,6 +55,7 @@ import {
   type PackIconChatChangeV2,
   type PackIconChatChangeSetV2,
   type PackChatReviewV1,
+  type ActivePackChatRequestV1,
   type PackChatStateV1,
   type PackChatMessageV1,
   type PackChatWorkspaceChangeV1,
@@ -331,8 +332,10 @@ interface ActivePackChatRequest extends PendingPackChatReview {
   controller: AbortController;
   completion: Promise<PackChatStateV1> | null;
   canvasToolUpdated: boolean;
+  startedAt: string;
   dependencyChangeSetId?: string;
   selfCommitDepth?: number;
+  events: ChatStreamEvent[];
   requestedDownload?: {
     inventory: PackBrowserIconInventorySummaryV2;
     change: z.infer<typeof packIconAcquisitionChangeSchemaV2>;
@@ -1387,6 +1390,10 @@ export interface PackCreatorWorkspaceOptions {
   onPackChatToolStatus?(
     window: ReferenceBrowserWindow,
     status: PackChatToolStatusV1,
+  ): void;
+  onActivePackChatRequest?(
+    window: ReferenceBrowserWindow,
+    request: ActivePackChatRequestV1 | null,
   ): void;
   onChatStream?(event: ChatStreamEvent): void;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
@@ -3644,6 +3651,24 @@ export class PackCreatorWorkspaceService {
   ): PackChatToolStatusV1 | null {
     const status = this.packChatToolStatuses.get(window);
     return status ? structuredClone(status) : null;
+  }
+
+  currentActivePackChatRequest(
+    window: ReferenceBrowserWindow,
+  ): ActivePackChatRequestV1 | null {
+    const active = this.activePackChatRequests.get(window);
+    if (!active) return null;
+    const workspaceId = active.review.binding.workspaceId;
+    const workspace = active.workspace;
+    return {
+      workspaceId,
+      workspaceKind: this.packChatKind(workspace),
+      requestId: active.review.reviewId,
+      startedAt: active.startedAt,
+      binding: structuredClone(active.review.binding),
+      message: active.review.message,
+      events: structuredClone(active.events),
+    };
   }
 
   workspaceTools(window: ReferenceBrowserWindow): Tool[] {
@@ -7491,8 +7516,11 @@ export class PackCreatorWorkspaceService {
       controller: new AbortController(),
       completion: null,
       canvasToolUpdated: false,
+      startedAt: new Date().toISOString(),
+      events: [],
     };
     this.activePackChatRequests.set(window, active);
+    this.publishActivePackChatRequest(window);
     this.publishPackChatToolStatus(window, {
       workspaceId: workspace.kind === "component"
         ? workspace.workspace.service.currentSnapshot().workspaceId
@@ -7524,7 +7552,10 @@ export class PackCreatorWorkspaceService {
         throw new Error("The Pack Chat request changed before admission.");
       }
     } catch (error) {
-      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      if (this.activePackChatRequests.get(window) === active) {
+        this.activePackChatRequests.delete(window);
+        this.publishActivePackChatRequest(window);
+      }
       this.clearPackChatToolStatus(window);
       throw error;
     }
@@ -7532,7 +7563,10 @@ export class PackCreatorWorkspaceService {
       review.binding.workspaceId,
       this.packChatKind(workspace),
     ).catch((error) => {
-      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      if (this.activePackChatRequests.get(window) === active) {
+        this.activePackChatRequests.delete(window);
+        this.publishActivePackChatRequest(window);
+      }
       this.clearPackChatToolStatus(window);
       throw error;
     });
@@ -7569,7 +7603,10 @@ export class PackCreatorWorkspaceService {
           : changeSet),
       }));
     } catch (error) {
-      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      if (this.activePackChatRequests.get(window) === active) {
+        this.activePackChatRequests.delete(window);
+        this.publishActivePackChatRequest(window);
+      }
       this.clearPackChatToolStatus(window);
       throw error;
     }
@@ -7617,6 +7654,7 @@ export class PackCreatorWorkspaceService {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
         active.controller.abort();
         this.activePackChatRequests.delete(window);
+        this.publishActivePackChatRequest(window);
         this.clearPreparedPackChat(active);
         this.clearPackChatToolStatus(window);
         this.componentContinuations.delete(window);
@@ -7632,7 +7670,10 @@ export class PackCreatorWorkspaceService {
     this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
     active.controller.abort();
     if (active.completion) void active.completion.catch(() => undefined);
-    if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+    if (this.activePackChatRequests.get(window) === active) {
+      this.activePackChatRequests.delete(window);
+      this.publishActivePackChatRequest(window);
+    }
     this.clearPreparedPackChat(active);
     this.clearPackChatToolStatus(window);
     if (continuation) {
@@ -7656,6 +7697,7 @@ export class PackCreatorWorkspaceService {
     active.controller.abort("window-closed");
     if (this.activePackChatRequests.get(window) === active) {
       this.activePackChatRequests.delete(window);
+      this.publishActivePackChatRequest(window);
     }
     this.clearPreparedPackChat(active);
     this.clearPackChatToolStatus(window);
@@ -9116,7 +9158,10 @@ export class PackCreatorWorkspaceService {
           review.reviewId,
         ).catch(() => undefined);
       }
-      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      if (this.activePackChatRequests.get(window) === active) {
+        this.activePackChatRequests.delete(window);
+        this.publishActivePackChatRequest(window);
+      }
       this.clearPreparedPackChat(active);
       this.clearPackChatToolStatus(window);
     }
@@ -9182,6 +9227,10 @@ export class PackCreatorWorkspaceService {
           ...payload,
         });
         sequence += 1;
+        const active = this.activePackChatRequests.get(window);
+        if (active?.review.reviewId === requestId) {
+          active.events = [...active.events, event].slice(-500);
+        }
         contents.send(chatStreamChannel, event);
         this.options.onChatStream?.(event);
         if (terminal) settled = true;
@@ -9392,6 +9441,13 @@ export class PackCreatorWorkspaceService {
     if (!status) return;
     this.packChatToolStatuses.delete(window);
     this.options.onPackChatToolStatus?.(window, { ...status, status: "idle" });
+  }
+
+  private publishActivePackChatRequest(window: ReferenceBrowserWindow): void {
+    this.options.onActivePackChatRequest?.(
+      window,
+      this.currentActivePackChatRequest(window),
+    );
   }
 
   private clearPreparedPackChat(pending: PendingPackChatReview): void {
@@ -9944,7 +10000,10 @@ export class PackCreatorWorkspaceService {
       throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
     }
     this.activePackChatRequests.get(window)?.controller.abort();
-    if (force) this.activePackChatRequests.delete(window);
+    if (force) {
+      this.activePackChatRequests.delete(window);
+      this.publishActivePackChatRequest(window);
+    }
     this.clearPackChatToolStatus(window);
     this.clearPendingPackChatReview(window);
     this.pendingOpens.get(window)?.unsubscribe();
@@ -9974,6 +10033,7 @@ export class PackCreatorWorkspaceService {
     active?.controller.abort();
     if (active?.completion) void active.completion.catch(() => undefined);
     this.activePackChatRequests.delete(window);
+    this.publishActivePackChatRequest(window);
     const intake = this.activePackIntakeRequests.get(window);
     intake?.controller.abort("window-closed");
     if (intake?.completion) void intake.completion.catch(() => undefined);

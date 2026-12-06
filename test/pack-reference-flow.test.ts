@@ -12,6 +12,7 @@ import {
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 import { browserDriverStatusText } from "../src/renderer/browser-canvas.js";
 import { parsePackSlashCommand } from "../src/renderer/pack-browser-access.js";
+import { shouldAdoptActivePackChatRequest } from "../src/renderer/pack-chat-request.js";
 
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -21,6 +22,7 @@ const names = ["bindPackConversationWorkspace", "updatePackWorkspace", "openPack
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
   "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
   "markPackChatMessageAccepted",
+  "refreshActivePackChatRequest", "adoptActivePackChatRequest", "settleAdoptedPackChatRequest",
   "insertChatMention", "removeChatMention", "currentPackReferences",
   "getPackReferenceMessageError",
   "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
@@ -432,6 +434,7 @@ function harness() {
     packLibraryChatState: null as unknown,
     packLibraryChatLoadGeneration: 0,
     rendererErrorText,
+    shouldAdoptActivePackChatRequest,
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
     packChatWorkspaceSnapshot: null as typeof snapshot | null,
@@ -1676,9 +1679,14 @@ test("late Pack Chat activity rerenders instead of updating a detached root", as
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "startPackChatActivityTracking");
   assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
+  const applyDeclaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "applyTrackedPackChatEvent");
+  assert.ok(applyDeclaration);
+  const code = ts.transpileModule(
+    `${declaration.getText()}\n${applyDeclaration.getText()}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
+    },
+  ).outputText;
   const scope = { kind: "pack-intake", intakeId: "intake", intakeRevision: 1 };
   let listener: ((event: Record<string, unknown>) => void) | null = null;
   let renders = 0;
@@ -1920,6 +1928,9 @@ test("Pack completion keeps the connected activity widget and focused state", ()
 test("Pack intake and workspace live text updates one stable response and rejects stale or terminal deltas", () => {
   const declarations = [
     "startPackChatActivityTracking",
+    "applyTrackedPackChatEvent",
+    "isScrollHostAtBottom",
+    "shouldFollowScrollHostBottom",
     "updatePackChatStreamNode",
     "isChatAtBottom",
     "followChatBottom",
@@ -1950,7 +1961,10 @@ test("Pack intake and workspace live text updates one stable response and reject
       isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
         widget.isMounted?.() ?? widget.host.isConnected,
       chatRequestStatus: { textContent: "" },
-      chatHistory: { scrollTop: 80, scrollHeight: 100, clientHeight: 20 },
+      chatHistory: {
+        scrollTop: 80, scrollHeight: 100, clientHeight: 20,
+        dataset: {} as Record<string, string>,
+      },
       stopPackChatActivityTracking: () => {},
       packChatStreamText: "",
       packChatStreamNode: null as Record<string, unknown> | null,
@@ -2107,6 +2121,7 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
       name: "Icons", label: "Icons @ 1.0.0", start: 4, end: 18,
     }],
     packMessageBrowserContext: () => "",
+    queueChatHistoryBottom: () => {},
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -2189,6 +2204,7 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
     getPackBrowserMessageError: () => null,
     packMessageBrowserContext: () => "",
     rendererErrorText,
+    queueChatHistoryBottom: () => {},
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -2306,6 +2322,8 @@ test("one shared-tab intake Send serializes context and retains the icon continu
     } as import("../src/shared/pack-chat-activity.js").PackChatActivityState,
     packChatActivityWidget: null,
     packChatStreamNode: null,
+    rendererErrorText,
+    queueChatHistoryBottom: () => {},
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
     sameValidPackBrowserMention: () => true,
@@ -2494,6 +2512,7 @@ test("the bound icon workspace retains the original shared-tab request", async (
     packMessageBrowserContext: () => "",
     sameValidPackBrowserMention: () => true,
     renderChatPanel: () => {},
+    queueChatHistoryBottom: () => {},
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -2562,6 +2581,7 @@ test("Pack Chat keeps the draft when Send admission fails", async () => {
     getPackBrowserMessageError: () => null,
     packMessageBrowserContext: () => "",
     rendererErrorText,
+    queueChatHistoryBottom: () => {},
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
@@ -3417,9 +3437,13 @@ test("a Pack Chat request adopted from a tool status settles on its terminal str
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "startPackChatActivityTracking");
   assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
+  const applyDeclaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "applyTrackedPackChatEvent");
+  assert.ok(applyDeclaration);
+  const code = ts.transpileModule(
+    `${declaration.getText()}\n${applyDeclaration.getText()}`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
   const { endsAdoptedPackChatRequest } = await import("../src/shared/pack-chat-activity.js");
   const scope = { kind: "pack-workspace", workspaceKind: "icons", binding: { workspaceId: "workspace", expectedWorkspaceRevision: 3 } };
   // Main started the request at an older workspace revision than the one the renderer adopted it at.
@@ -3453,4 +3477,177 @@ test("a Pack Chat request adopted from a tool status settles on its terminal str
   assert.equal(settled, 0);
   listener!({ agent: "Pack", requestId: "request-main", sequence: 6, binding: requestBinding, type: "complete", message: "Done." });
   assert.equal(settled, 1);
+});
+
+test("a main-started Pack request clears renderer busy state after adoption settles", async () => {
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const lifecycleNames = [
+    "startPackChatActivityTracking",
+    "applyTrackedPackChatEvent",
+    "adoptActivePackChatRequest",
+    "settleAdoptedPackChatRequest",
+    "sendReviewedPackChat",
+  ];
+  const lifecycleCode = ts.transpileModule(
+    lifecycleNames.map((name) => {
+      const declaration = parsed.statements.find((item) =>
+        ts.isFunctionDeclaration(item) && item.name?.text === name);
+      assert.ok(declaration, `Missing ${name}`);
+      return declaration.getText();
+    }).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const { endsAdoptedPackChatRequest } =
+    await import("../src/shared/pack-chat-activity.js");
+  let streamListener: ((event: Record<string, unknown>) => void) | null = null;
+  const binding = {
+    workspaceId: "workspace",
+    expectedWorkspaceRevision: 2,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const terminalState = {
+    schemaVersion: 1,
+    revision: 2,
+    workspaceId: "workspace",
+    draft: "",
+    messages: [],
+    changeSets: [],
+  };
+  const context = {
+    packChatBusy: false,
+    packChatRequestActive: false,
+    packChatRequestId: null as string | null,
+    packChatRequestBinding: null as typeof binding | null,
+    packChatAdoptedRequestId: null as string | null,
+    packChatToolTaskId: null as string | null,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace" },
+    packChatState: { ...terminalState, messages: [] },
+    packChatStreamText: "",
+    packChatActivityState: null,
+    packChatStreamNode: null,
+    packChatActivityUnsubscribe: null,
+    chatRequestStatus: { textContent: "" },
+    localVoiceController: null,
+    packChatReview: {
+      reviewId: "request-next",
+      binding,
+      message: "Continue the Pack.",
+    } as unknown,
+    chatMessageInput: { value: "" },
+    chatMentions: [] as unknown[],
+    packChatToolStatus: null,
+    packChatNotice: "",
+    shouldAdoptActivePackChatRequest,
+    createPackChatActivityState: (requestId: string, scope: unknown) => ({
+      requestId,
+      binding: scope,
+      status: "running",
+      agent: "Pack",
+      lastSequence: 0,
+      tools: [],
+    }),
+    applyPackChatActivityEvent: (state: Record<string, unknown>) => state,
+    endsAdoptedPackChatRequest,
+    sameChatTaskBinding: () => true,
+    getPackBrowserMessageError: () => null,
+    getPackReferenceMessageError: () => null,
+    queueChatHistoryBottom: () => {},
+    clearAcceptedPackComposerDraft: () => false,
+    resizeChatComposer: () => {},
+    composerValueBeforeInput: "",
+    rendererErrorText: (error: unknown) => error instanceof Error ? error.message : String(error),
+    packChatActivityOutcome: () => "complete",
+    finishPackChatActivity: () => {},
+    stopPackChatActivityTracking: () => {},
+    markPackChatMessageAccepted: () => {},
+    updatePackChatStreamNode: () => {},
+    renderChatPanel: () => {},
+    refreshCopilotUsage: async () => {},
+    replacePackChatState: (state: unknown) => {
+      context.packChatState = state as typeof context.packChatState;
+    },
+    document: {
+      createElement: () => ({
+        className: "",
+        append() {},
+      }),
+    },
+    window: {
+      setTimeout: (callback: () => void) => {
+        callback();
+        return 1;
+      },
+      demoCreator: {
+        onChatStream: (listener: typeof streamListener) => {
+          streamListener = listener;
+          return () => {};
+        },
+        loadPackChat: async () => terminalState,
+      },
+    },
+  };
+  let nextSendCount = 0;
+  (context.window.demoCreator as {
+    sendPackChat?: (request: unknown) => Promise<unknown>;
+  }).sendPackChat = async () => {
+    nextSendCount += 1;
+    return {
+      ...terminalState,
+      messages: [
+        {
+          role: "user",
+          requestId: "request-next",
+          status: "complete",
+        },
+        {
+          role: "assistant",
+          requestId: "request-next",
+          status: "complete",
+        },
+      ],
+    };
+  };
+  const lifecycle = runInNewContext(
+    `${lifecycleCode}; ({
+      adopt: adoptActivePackChatRequest,
+      settle: settleAdoptedPackChatRequest,
+      send: sendReviewedPackChat
+    })`,
+    context,
+  ) as {
+    adopt(request: unknown): void;
+    settle(): void;
+    send(): Promise<void>;
+  };
+  const request = {
+    workspaceId: "workspace",
+    workspaceKind: "icons",
+    requestId: "request-main",
+    startedAt: "2026-12-05T18:00:00.000Z",
+    binding,
+    message: "Open iconcloud.design",
+    events: [],
+  };
+
+  lifecycle.adopt(request);
+  assert.equal(context.packChatBusy, true);
+  assert.equal(context.packChatRequestActive, true);
+  assert.ok(streamListener);
+
+  (streamListener as unknown as (event: Record<string, unknown>) => void)({
+    agent: "Pack",
+    requestId: "request-main",
+    sequence: 1,
+    binding: { kind: "pack-workspace", workspaceKind: "icons", binding },
+    type: "complete",
+    message: "Opened the Pack source.",
+  });
+  assert.equal(context.packChatBusy, false);
+  assert.equal(context.packChatRequestActive, false);
+  await lifecycle.send();
+  assert.equal(nextSendCount, 1);
 });

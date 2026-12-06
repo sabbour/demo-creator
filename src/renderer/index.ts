@@ -159,6 +159,8 @@ import {
   directorProjectCandidateCurrent,
   directorProjectActionBlocker,
   directorTimelineTerminalChanged,
+  directorTimelineBrowserRow,
+  directorChiefPackSummaryUpdates,
   directorVisibleTimelineEntries,
   applyDirectorProjectCandidate,
   authorizeDirectorA2UIAction,
@@ -227,6 +229,8 @@ import {
   type DirectorDecisionListResult,
   type DirectorDecisionRecord,
 } from "../shared/director-decisions.js";
+import type { ActivePackChatRequestV1 } from "../shared/pack-chat.js";
+import { shouldAdoptActivePackChatRequest } from "./pack-chat-request.js";
 import {
   createFluentDropdown,
   createFluentMentionList,
@@ -551,39 +555,6 @@ function renderDirectorWorkerChildControls(
         });
     }, { className: "button" }));
   }
-  for (const approval of context.approvals) {
-    section.append(textElement("p", approval.action, "director-worker-detail"));
-    actions.append(
-      button("Approve", () => {
-        void window.demoCreator.approveDirectorWorkerEffect({
-          approvalId: approval.id,
-          decision: "approved",
-        }).then((snapshot) => {
-          directorWorkers = snapshot;
-          renderContent();
-        }).catch((error: unknown) => {
-          setNotice(rendererErrorText(
-            error,
-            "The worker action could not be approved.",
-          ), true);
-        });
-      }, { className: "button button-primary" }),
-      button("Deny", () => {
-        void window.demoCreator.approveDirectorWorkerEffect({
-          approvalId: approval.id,
-          decision: "denied",
-        }).then((snapshot) => {
-          directorWorkers = snapshot;
-          renderContent();
-        }).catch((error: unknown) => {
-          setNotice(rendererErrorText(
-            error,
-            "The worker action could not be denied.",
-          ), true);
-        });
-      }, { className: "button" }),
-    );
-  }
   section.append(actions);
   return section;
 }
@@ -645,6 +616,16 @@ function renderDirectorWorkerChildSession(
       : { type: "project", instanceId: context.proposal.ownerId },
   });
   if (controls) thread.append(controls);
+  for (const decision of directorDecisions?.decisions ?? []) {
+    if (decision.sourceKind === "worker-approval" &&
+        decision.owner.id === context.proposal.ownerId) {
+      thread.append(renderDirectorDecisionCard(
+        decision,
+        directorDecisionActions(),
+        true,
+      ));
+    }
+  }
   const back = button("Back to Chief Director", () => {
     directorSelectedWorkerAttemptId = null;
     renderContent();
@@ -1309,8 +1290,13 @@ async function mutateDirectorBoard(
 }
 
 async function refreshDirectorDecisions(): Promise<void> {
-  if (directorDecisionsLoading || typeof window.demoCreator.listDirectorDecisions !== "function") return;
+  if (typeof window.demoCreator.listDirectorDecisions !== "function") return;
+  if (directorDecisionsLoading) {
+    directorDecisionsRefreshQueued = true;
+    return;
+  }
   directorDecisionsLoading = true;
+  directorDecisionsRefreshQueued = false;
   try {
     directorDecisions = await window.demoCreator.listDirectorDecisions();
   } catch (error) {
@@ -1322,7 +1308,13 @@ async function refreshDirectorDecisions(): Promise<void> {
     directorDecisionsLoading = false;
     renderSidebar();
     if (isHomeDestination() && directorDestination === "decision-inbox") renderContent();
+    if (!isHomeDestination() && packScreen) renderChatPanel();
     if (!isHomeDestination() && project) renderChatLiveCard();
+    if (isHomeDestination() && directorDestination === "chief-director") renderContent();
+    if (directorDecisionsRefreshQueued) {
+      directorDecisionsRefreshQueued = false;
+      void refreshDirectorDecisions();
+    }
   }
 }
 
@@ -1557,16 +1549,20 @@ async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
     return;
   }
   const owner = directorOwnerForRow(directorProjection, row);
-  if (!owner || owner.kind !== "pack" || owner.id !== activity.ownerId) {
+  if (!owner || owner.id !== activity.ownerId) {
     setNotice("This browser session is no longer active.", true);
     return;
   }
-  const samePackOpen = packScreen && (
+  const samePackOpen = owner.kind === "pack" && packScreen && (
     packChatWorkspaceSnapshot?.workspaceId === owner.id ||
     packIntakeState?.intakeId === owner.id ||
     activeSidebarPackKey() === `pack:${owner.id}`
   );
-  if (!samePackOpen) {
+  const sameProjectOpen = owner.kind === "project" && project?.id === owner.id;
+  if (!samePackOpen && !sameProjectOpen) {
+    if (owner.kind === "project") {
+      await openDirectorOwner(owner);
+    } else {
     if (owner.lifecycle !== "accepted") {
       const load = owner.id.startsWith("icon-workspace-")
         ? window.demoCreator.loadPackIconCollection(owner.id)
@@ -1583,14 +1579,15 @@ async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
       setNotice(`Pack ${directorDisplayOwnerLabel(owner)} is not available.`, true);
       return;
     }
-    const opened = await openSidebarPack(
-      targetRow,
-      false,
-      owner.lifecycle === "accepted" ? null : owner.id,
-      owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
-      activity.browserId,
-    );
-    if (!opened) return;
+      const opened = await openSidebarPack(
+        targetRow,
+        false,
+        owner.lifecycle === "accepted" ? null : owner.id,
+        owner.lifecycle === "accepted" ? owner.packVersion ?? null : null,
+        activity.browserId,
+      );
+      if (!opened) return;
+    }
   }
   if (!m1dBrowserAgentState.sharing ||
       m1dBrowserAgentState.browserId !== activity.browserId ||
@@ -2484,6 +2481,8 @@ window.demoCreator.onPackChatToolStatusChanged((status) => {
   renderPackChatToolStatus();
   renderChatPanel();
 });
+window.demoCreator.onActivePackChatRequestChanged(adoptActivePackChatRequest);
+void refreshActivePackChatRequest();
 void window.demoCreator.getPackChatToolStatus().then((status) => {
   packChatToolStatus = status;
   packChatToolTaskId = status?.taskId ?? null;
@@ -2682,6 +2681,7 @@ let selectedProjectBoardLoading = false;
 let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
+let directorDecisionsRefreshQueued = false;
 let directorTimeline: DirectorTimelineSnapshot | null = null;
 let directorWorkers: DirectorWorkerSnapshot = { plans: [], attempts: [], approvals: [] };
 let directorSelectedWorkerAttemptId: string | null = null;
@@ -3400,8 +3400,19 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
   const activeScope = currentPackOriginApprovalScope();
   syncPendingInlineBrowserOriginApprovals(activeScope);
   const cards: HTMLElement[] = [];
+  const ownerId = activeScope?.replace(/^(pack|intake):/u, "") ?? null;
+  const decisionApprovals = directorDecisions?.decisions.filter((decision) =>
+    ["browser-approval", "worker-approval"].includes(decision.sourceKind) &&
+    decision.owner.id.replace(/^(pack|intake):/u, "") === ownerId) ?? [];
+  const representedRequests = new Set(decisionApprovals
+    .filter((decision) => decision.sourceKind === "browser-approval")
+    .map((decision) => decision.sourceId));
+  for (const decision of decisionApprovals) {
+    cards.push(renderDirectorDecisionCard(decision, directorDecisionActions(), true));
+  }
   for (const approval of inlineBrowserOriginApprovals.values()) {
     if (approval.request.packScopeKey !== activeScope) continue;
+    if (representedRequests.has(approval.request.requestId)) continue;
     const card = document.createElement("section");
     card.className = "pack-chat-origin-approval chat-card";
     card.dataset.originApproval = approval.request.requestId;
@@ -8843,29 +8854,91 @@ function startPackChatActivityTracking(
     if (event.agent !== "Pack" || !packChatActivityState ||
         event.requestId !== packChatActivityState.requestId ||
         (!adopted && !sameChatTaskBinding(event.binding, scope))) return;
-    const next = applyPackChatActivityEvent(packChatActivityState, event);
-    if (next !== packChatActivityState) {
-      markPackChatMessageAccepted(event.requestId);
-      packChatActivityState = next;
-      if (event.type === "start") chatRequestStatus.textContent = "Pack agent working";
-      if (event.type === "delta") {
-        packChatStreamText = (packChatStreamText + event.delta).slice(0, 16_384);
-      } else if (event.type === "complete") {
-        packChatStreamText = event.message.slice(0, 16_384);
-        chatRequestStatus.textContent = "Response complete";
-      } else if (event.type === "cancelled") {
-        chatRequestStatus.textContent = "Response stopped";
-      }
-      updatePackChatStreamNode();
-      if (!packChatStreamNode?.node.isConnected) renderChatPanel();
-    }
-    if (endsAdoptedPackChatRequest(packChatAdoptedRequestId, event)) settleAdoptedPackChatRequest();
+    applyTrackedPackChatEvent(event);
   });
+}
+
+function applyTrackedPackChatEvent(event: import("../shared/chat-stream.js").ChatStreamEvent): void {
+  if (!packChatActivityState) return;
+  const next = applyPackChatActivityEvent(packChatActivityState, event);
+  if (next !== packChatActivityState) {
+    markPackChatMessageAccepted(event.requestId);
+    packChatActivityState = next;
+    if (event.type === "start") chatRequestStatus.textContent = "Pack agent working";
+    if (event.type === "delta") {
+      packChatStreamText = (packChatStreamText + event.delta).slice(0, 16_384);
+    } else if (event.type === "complete") {
+      packChatStreamText = event.message.slice(0, 16_384);
+      chatRequestStatus.textContent = "Response complete";
+    } else if (event.type === "cancelled") {
+      chatRequestStatus.textContent = "Response stopped";
+    }
+    updatePackChatStreamNode();
+    if (!packChatStreamNode?.node.isConnected) renderChatPanel();
+  }
+  if (endsAdoptedPackChatRequest(packChatAdoptedRequestId, event)) {
+    settleAdoptedPackChatRequest();
+  }
+}
+
+function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): void {
+  if (!request && packChatAdoptedRequestId) {
+    settleAdoptedPackChatRequest();
+    return;
+  }
+  if (!shouldAdoptActivePackChatRequest(
+    request,
+    packChatWorkspaceSnapshot?.workspaceId ?? null,
+    packChatRequestActive ? packChatRequestId : null,
+    packChatAdoptedRequestId,
+  )) return;
+  packChatBusy = true;
+  packChatRequestActive = true;
+  packChatRequestId = request.requestId;
+  packChatRequestBinding = request.binding;
+  packChatAdoptedRequestId = request.requestId;
+  packChatToolTaskId = request.requestId;
+  if (packChatState &&
+      packChatState.workspaceId === request.workspaceId &&
+      !packChatState.messages.some((message) => message.requestId === request.requestId)) {
+    packChatState = {
+      ...packChatState,
+      messages: [
+        ...packChatState.messages,
+        {
+          messageId: `message-${request.requestId}`,
+          requestId: request.requestId,
+          role: "user" as const,
+          text: request.message,
+          status: "sending" as const,
+          createdAt: request.startedAt,
+        },
+      ].slice(-200),
+    };
+  }
+  startPackChatActivityTracking(request.requestId, {
+    kind: "pack-workspace",
+    workspaceKind: request.workspaceKind,
+    binding: request.binding,
+  });
+  for (const event of request.events) {
+    if (event.requestId === request.requestId) applyTrackedPackChatEvent(event);
+  }
+  renderChatPanel();
+}
+
+async function refreshActivePackChatRequest(): Promise<void> {
+  try {
+    adoptActivePackChatRequest(await window.demoCreator.getActivePackChatRequest());
+  } catch (error) {
+    console.error("Could not read the active Pack Chat request:", error);
+  }
 }
 
 /** Ends the busy state of a Pack Chat request that main started, once its stream ends. */
 function settleAdoptedPackChatRequest(): void {
   const binding = packChatRequestBinding;
+  packChatBusy = false;
   packChatAdoptedRequestId = null;
   packChatRequestActive = false;
   packChatRequestId = null;
@@ -11233,7 +11306,7 @@ function renderChatLiveCard(): void {
   chatLiveCard.hidden = false;
   if (project && directorDecisions) {
     const projectQuestions = directorDecisions.decisions.filter(
-      (item) => item.sourceKind === "project-question" && item.owner.id === project?.id,
+      (item) => item.owner.kind === "project" && item.owner.id === project?.id,
     );
     for (const question of projectQuestions) {
       chatLiveCard.append(renderDirectorDecisionCard(question, directorDecisionActions(), true));
@@ -16534,6 +16607,7 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     disposePackCreator?.showNotice(packNotice, true);
   }
   if (packScreen) render();
+  void refreshActivePackChatRequest();
   if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
 }
 
@@ -16605,6 +16679,7 @@ async function updateIconPackChat(
     disposePackCreator?.showNotice(packNotice, true);
   }
   if (packScreen) render();
+  void refreshActivePackChatRequest();
   if (typeof showBuiltPackCanvas === "function") showBuiltPackCanvas(snapshot);
 }
 
@@ -17177,6 +17252,13 @@ function renderContent(): void {
         thread.append(renderDirectorTimelineStatusCard(entry));
       }
     }
+    for (const decision of directorDecisions?.decisions ?? []) {
+      thread.append(renderDirectorDecisionCard(
+        decision,
+        directorDecisionActions(),
+        true,
+      ));
+    }
     if (directorCreation.state && !resolvedCreation) {
       const sentAt = directorCreationSentAt(
         directorCreation.state,
@@ -17729,36 +17811,6 @@ function renderContent(): void {
         article.append(controls);
         section.append(article);
       }
-      for (const approval of directorWorkers.approvals.filter((item) => item.state === "pending")) {
-        const card = document.createElement("article");
-        card.className = "director-worker-approval";
-        card.append(
-          textElement("strong", "Worker action needs approval"),
-          textElement("p", approval.action),
-        );
-        const actions = document.createElement("div");
-        actions.className = "director-worker-actions";
-        actions.append(button("Approve", () => {
-          void window.demoCreator.approveDirectorWorkerEffect({
-            approvalId: approval.id,
-            decision: "approved",
-          }).then((snapshot) => {
-            directorWorkers = snapshot;
-            renderContent();
-          });
-        }, { className: "button button-primary" }));
-        actions.append(button("Deny", () => {
-          void window.demoCreator.approveDirectorWorkerEffect({
-            approvalId: approval.id,
-            decision: "denied",
-          }).then((snapshot) => {
-            directorWorkers = snapshot;
-            renderContent();
-          });
-        }, { className: "button" }));
-        card.append(actions);
-        section.append(card);
-      }
       return section;
   }
 
@@ -17778,8 +17830,29 @@ function renderContent(): void {
       textElement("time", new Date(entry.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })),
     );
     content.append(head);
+    const statusOwner = directorProjection?.owners.find((owner) =>
+      owner.id === entry.ownerId && owner.kind === entry.ownerKind);
+    if (statusOwner) {
+      const ownerActions = document.createElement("div");
+      ownerActions.className = "director-row-actions";
+      ownerActions.append(button(
+        entry.ownerKind === "pack" ? "Open Pack chat" : "Open Project",
+        () => { void openDirectorOwner(statusOwner); },
+        { className: "button director-row-action" },
+      ));
+      content.append(ownerActions);
+    }
     if (entry.blockerMessage) {
       content.append(textElement("p", entry.blockerMessage));
+    }
+    const browserRow = directorTimelineBrowserRow(directorProjection, entry);
+    if (browserRow?.browserActivity) {
+      const browserActions = document.createElement("div");
+      browserActions.className = "director-row-actions";
+      browserActions.append(button("Open browser tab", () => {
+        void openDirectorWorkBrowser(browserRow);
+      }, { className: "button director-row-action" }));
+      content.append(browserActions);
     }
     if (entry.workerPlan) {
       const plan = entry.workerPlan;
@@ -17804,10 +17877,13 @@ function renderContent(): void {
       content.append(review);
     }
 
-    if (activity) {
+    if (activity && entry.ownerKind !== "pack") {
       content.append(fluentPackChatActivity(activity).host);
     }
-    for (const update of directorTimelineMessageUpdates(entry)) {
+    const summaryUpdates = entry.ownerKind === "pack"
+      ? directorChiefPackSummaryUpdates(entry)
+      : directorTimelineMessageUpdates(entry);
+    for (const update of summaryUpdates) {
       const updateRow = document.createElement("section");
       updateRow.className = "director-progress-step";
       updateRow.append(
@@ -18817,13 +18893,9 @@ function renderContent(): void {
   function renderDirectorHierarchy(): HTMLElement {
     const hierarchy = document.createElement("div");
     hierarchy.className = "wide session-hierarchy";
-    hierarchy.append(
-      textElement("h1", "Agent session hierarchy"),
-      textElement("p", "Browse Project and Pack sessions from Chief Director.", "director-hierarchy-description"),
-    );
     const tree = document.createElement("ul");
     tree.className = "session-tree";
-    tree.setAttribute("aria-label", "Agent sessions");
+    tree.setAttribute("aria-label", "Agent session hierarchy");
     const node = (
       name: string,
       state: DirectorWorkState,

@@ -15,7 +15,10 @@ import type {
   DirectorDecisionState,
 } from "../shared/director-decisions.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
-import { normalizePackScopeKey } from "./browser-owner-adapters.js";
+import {
+  normalizePackScopeKey,
+  type BrowserOwnerToken,
+} from "./browser-owner-adapters.js";
 
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
@@ -165,6 +168,7 @@ export class BrowserOriginApprovalManager {
     origin: string,
     ownerKind?: "pack" | "resource" | "reference",
     packScopeKey?: string,
+    owner?: BrowserOwnerToken,
     componentAction?: BrowserComponentActionApprovalPayload,
   ): TrackedBrowserApproval {
     const isPackScoped = ownerKind === "pack" && Boolean(packScopeKey);
@@ -177,14 +181,16 @@ export class BrowserOriginApprovalManager {
       window,
       kind,
       origin: sanitizeBrowserOrigin(origin),
-      ownerId: isPackScoped && packScopeKey ? packScopeKey : "browser:session",
+      ownerId: isPackScoped && packScopeKey
+        ? packScopeKey
+        : owner?.kind === "project" ? owner.id : "browser:session",
       ownerKind: isPackScoped ? "pack" : "project",
       ownerLabel: isPackScoped && normalizedPackOwner
         ? `Pack ${normalizedPackOwner}`
-        : "Browser session",
+        : owner?.kind === "project" ? `Project ${owner.id}` : "Browser session",
       routeKey: isPackScoped && normalizedPackOwner
         ? `pack:${normalizedPackOwner}`
-        : "project:current",
+        : owner?.kind === "project" ? `project:${owner.id}` : "project:current",
       isPackScoped,
       ...(ownerKind ? { requestOwnerKind: ownerKind } : {}),
       ...(packScopeKey ? { packScopeKey } : {}),
@@ -328,6 +334,7 @@ export class BrowserOriginApprovalManager {
     signal?: AbortSignal,
     ownerKind?: "pack" | "resource" | "reference",
     packScopeKey?: string,
+    owner?: BrowserOwnerToken,
   ): Promise<BrowserOriginApprovalResult> {
     if (signal?.aborted) {
       return Promise.resolve({ approved: false, reason: "request-ended" });
@@ -336,7 +343,7 @@ export class BrowserOriginApprovalManager {
       return Promise.resolve({ approved: false, reason: "ui-unavailable" });
     }
     const requestId = randomUUID();
-    this.trackRequest(requestId, window, "origin", origin, ownerKind, packScopeKey);
+    this.trackRequest(requestId, window, "origin", origin, ownerKind, packScopeKey, owner);
     return new Promise<BrowserOriginApprovalResult>((resolve) => {
       let settled = false;
       const finish = (result: BrowserOriginApprovalResult, notifyRenderer = true) => {
@@ -395,6 +402,7 @@ export class BrowserOriginApprovalManager {
     ownerKind?: "pack" | "resource" | "reference",
     packScopeKey?: string,
     timeoutMs = 120_000,
+    owner?: BrowserOwnerToken,
   ): Promise<BrowserComponentActionApprovalResult> {
     if (signal?.aborted) {
       return Promise.resolve({ decision: "cancelled", reason: "request-ended" });
@@ -410,6 +418,7 @@ export class BrowserOriginApprovalManager {
       origin,
       ownerKind,
       packScopeKey,
+      owner,
       componentAction,
     );
     return new Promise<BrowserComponentActionApprovalResult>((resolve) => {

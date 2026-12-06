@@ -925,6 +925,7 @@ export class DirectorSendService {
           changed = true;
           continue;
         }
+
         if (this.options.authorizeStart) {
           try {
             await this.options.authorizeStart(freshOwner);
@@ -997,6 +998,10 @@ export class DirectorSendService {
         toDispatch.map(({ owner, entry }) => this.dispatchReserved(owner, entry)),
       );
     }
+  }
+
+  refreshExternalState(): void {
+    this.emitTimeline();
   }
 
   async recordOwnerEvent(event: DirectorOwnerEvent): Promise<void> {

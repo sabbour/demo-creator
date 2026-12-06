@@ -975,6 +975,12 @@ packWorkspaces = new PackCreatorWorkspaceService({
       window.webContents.send(packCreatorIpcChannels.chatToolStatusChanged, status);
     }
   },
+  onActivePackChatRequest: (window, request) => {
+    invalidateDirector();
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(packCreatorIpcChannels.chatActiveRequestChanged, request);
+    }
+  },
   onChatStream: forwardDirectorOwnerStream,
   onToolProgress: (toolCallId, completed, total) =>
     copilot.reportBrowserToolProgress(toolCallId, completed, total),
@@ -1774,15 +1780,23 @@ function createWindow(): void {
       packWorkspaces.compareComponentScreenshots(window as ReferenceBrowserWindow, args),
     comparePatternScreenshots: (args) =>
       packWorkspaces.comparePatternScreenshots(window as ReferenceBrowserWindow, args),
-    requestOriginApproval: ({ origin, ownerKind, packScopeKey, signal }) =>
+    requestOriginApproval: ({ origin, owner, ownerKind, packScopeKey, signal }) =>
       browserOriginApprovals.requestApproval(
         window,
         origin,
         signal,
         ownerKind,
         packScopeKey,
+        owner ?? undefined,
       ),
-    requestComponentActionApproval: ({ origin, componentAction, ownerKind, packScopeKey, signal }) =>
+    requestComponentActionApproval: ({
+      origin,
+      owner,
+      componentAction,
+      ownerKind,
+      packScopeKey,
+      signal,
+    }) =>
       browserOriginApprovals.requestComponentActionApproval(
         window,
         origin,
@@ -1790,6 +1804,8 @@ function createWindow(): void {
         signal,
         ownerKind,
         packScopeKey,
+        120_000,
+        owner ?? undefined,
       ),
     onOriginApprovalOutcome: ({ origin, outcome }) => {
       void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
@@ -2849,6 +2865,7 @@ const directorWorkers = new DirectorWorkerService({
   },
   ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
   onChanged: () => {
+    notifyDirectorDecisionsChanged();
     const window = mainWindow;
     if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
       void directorWorkers.load().then((snapshot) =>
@@ -3323,6 +3340,8 @@ const notifyDirectorDecisionsChanged = () => {
     mainWindow.webContents.send(directorDecisionIpcChannels.changed);
   }
   invalidateDirector();
+  directorSend?.refreshExternalState();
+  void directorSend?.recheckQueue().catch(() => undefined);
 };
 const projectQuestions = new ProjectQuestionProducer({
   onChanged: () => notifyDirectorDecisionsChanged(),
@@ -3336,6 +3355,7 @@ const directorDecisions = new DirectorDecisionService({
   },
   browserApprovals: browserOriginApprovals,
   projectQuestions,
+  workerApprovals: directorWorkers,
   historyStore: directorDecisionHistory,
   onChanged: () => notifyDirectorDecisionsChanged(),
 });

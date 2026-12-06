@@ -7,7 +7,8 @@ export const directorDecisionIpcChannels = {
 export type DirectorDecisionSourceKind =
   | "pack-choice"
   | "browser-approval"
-  | "project-question";
+  | "project-question"
+  | "worker-approval";
 
 export type DirectorDecisionState =
   | "pending"

@@ -181,6 +181,13 @@ const api: DesktopApi = {
     ipcRenderer.on(packChannels.chatToolStatusChanged, handler);
     return () => ipcRenderer.removeListener(packChannels.chatToolStatusChanged, handler);
   },
+  getActivePackChatRequest: () => ipcRenderer.invoke(packChannels.chatActiveRequest),
+  onActivePackChatRequestChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: import("../shared/pack-chat.js").ActivePackChatRequestV1 | null) =>
+      listener(value);
+    ipcRenderer.on(packChannels.chatActiveRequestChanged, handler);
+    return () => ipcRenderer.removeListener(packChannels.chatActiveRequestChanged, handler);
+  },
   loadPackChat: (binding) => ipcRenderer.invoke(packChannels.chatLoad, binding),
   savePackChatDraft: (binding, draft, packReferences) =>
     ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft, packReferences),
