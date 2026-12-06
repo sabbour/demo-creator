@@ -2222,6 +2222,12 @@ async function openSidebarPack(
   preserveLiveBrowserId?: string,
 ): Promise<boolean> {
   if (preserveActive && row.key === activeSidebarPackKey()) return true;
+  const navigationGeneration = ++packSidebarNavigationGeneration;
+  while (packBusy && packOperation) await packOperation;
+  if (navigationGeneration !== packSidebarNavigationGeneration ||
+      (preserveActive && row.key === activeSidebarPackKey())) return false;
+  disposePackCreator?.showNotice(`Opening ${row.name}…`);
+  render();
   const requestedWorkspaceId = workspaceId === undefined
     ? row.drafts[0]?.item.workspaceId
     : workspaceId;
@@ -2235,6 +2241,7 @@ async function openSidebarPack(
     : requestedIntakeId
       ? await liveBrowserIdForPackIntake(requestedIntakeId) ?? undefined
       : undefined;
+  if (navigationGeneration !== packSidebarNavigationGeneration) return false;
   const previousDestination = isHomeDestination() ? directorDestination : null;
   packLibraryChatLoadGeneration += 1;
   const opened = await runPackOperation(async () => {
@@ -2258,23 +2265,27 @@ async function openSidebarPack(
           : row.drafts.find((draft) => draft.item.workspaceId === workspaceId);
       if (firstDraft?.kind === "setup") {
         packIntakeState = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
+        if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         packChatWorkspaceSnapshot = null;
         bindPackConversationWorkspace(null);
         disposePackCreator?.openIntake();
       } else if (firstDraft?.kind === "component") {
         if (firstDraft.item.kind !== "draft") throw new Error("This Pack draft is unreadable.");
         const snapshot = await window.demoCreator.loadPackWorkspace(firstDraft.item.workspaceId);
+        if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         if (!snapshot) throw new Error("The Pack draft could not be loaded.");
         await updatePackWorkspace(snapshot);
         disposePackCreator?.openWorkspace(snapshot);
       } else if (firstDraft?.kind === "icon" && firstDraft.item.status === "draft") {
         const snapshot = await window.demoCreator.loadPackIconCollection(firstDraft.item.workspaceId);
+        if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         if (!snapshot) throw new Error("The icon Pack draft could not be loaded.");
         await updateIconPackChat(snapshot);
         disposePackCreator?.openWorkspace(snapshot);
       } else if (firstDraft) {
         throw new Error("This Pack draft is unreadable.");
       } else {
+        if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         const accepted = packVersion
           ? row.accepted.find((record) => record.version === packVersion)
           : row.accepted[0];
@@ -2286,12 +2297,14 @@ async function openSidebarPack(
       render();
       return true;
     } catch (error) {
+      if (navigationGeneration !== packSidebarNavigationGeneration) return false;
       const message = rendererErrorText(error, "The Pack could not be opened.");
       packSidebarNavigationErrors.set(row.key, message);
       renderSidebar();
       return false;
     }
   });
+  if (navigationGeneration !== packSidebarNavigationGeneration) return false;
   if (opened && previousDestination) directorHistory.push({ destination: previousDestination });
   return opened;
 }
@@ -2776,6 +2789,7 @@ let packCreatorHost: HTMLElement | null = null;
 let disposePackCreator: PackCreatorDisposer | null = null;
 let packBusy = false;
 let packOperation: Promise<void> | null = null;
+let packSidebarNavigationGeneration = 0;
 let packNotice = "";
 let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
 let packOwner: PackWorkspaceOwner | null = null;
@@ -9968,7 +9982,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     if (!buildFailureCollapsed) failure.setAttribute("role", "alert");
     failure.append(
       textElement("summary", buildFailureCollapsed
-        ? "Previous Pack build failure"
+        ? "Earlier attempt failed"
         : "The Pack build stopped"),
       textElement("p", rendererErrorText(failedBuildCause, "The Pack build stopped before the icons were added.")),
       button("Try again", () => void run(() => snapshot
@@ -10008,7 +10022,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     }
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
-    if (entry.status === "failed") item.classList.add("chat-message-failed");
+    if (entry.status === "failed" && entry.role === "assistant") {
+      item.classList.add("chat-message-failed");
+    }
     if (failureCollapsed) item.classList.add("chat-message-failed-collapsed");
     item.setAttribute("aria-label", entry.role === "user" ? "Pack Chat message" : "Pack Chat response");
     const body = document.createElement("div");
@@ -10026,7 +10042,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       if (failureCollapsed) {
         collapsedFailure = document.createElement("details");
         collapsedFailure.className = "pack-chat-collapsed-failure";
-        collapsedFailure.append(textElement("summary", "Previous Pack response failed"));
+        collapsedFailure.append(textElement("summary", "Earlier attempt failed"));
         collapsedFailure.append(renderChatMarkdown(entry.text, (url) =>
           run(() => window.demoCreator.openExternalLink(url))));
         body.append(collapsedFailure);

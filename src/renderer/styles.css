@@ -2070,7 +2070,7 @@ summary:focus-visible {
   padding: var(--size120);
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusMedium);
-  background: var(--colorStatusDangerBackground1);
+  background: var(--colorNeutralBackground2);
 }
 
 .pack-chat-failure-card p {
@@ -2087,6 +2087,10 @@ summary:focus-visible {
 
 .pack-chat-failure-card:not([open]) summary {
   color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-failure-card:not([open]) {
+  background: transparent;
 }
 
 .pack-chat-failure-card > p,
@@ -2324,7 +2328,7 @@ summary:focus-visible {
   line-height: var(--lineHeightCaption);
 }
 
-.chat-message-failed .chat-message-body {
+.chat-message-assistant.chat-message-failed .chat-message-body {
   border-radius: var(--borderRadiusMedium);
   background: var(--colorStatusDangerBackground1);
   padding: var(--size80);
@@ -5885,8 +5889,14 @@ summary:focus-visible {
 }
 
 .sidebar .pack-nav-heading-has-preview .project-nav-title-button.fui-Button {
+  min-width: 0;
   grid-template-columns: minmax(0, 1fr);
   padding-left: 0;
+}
+
+.sidebar .pack-nav-heading-has-preview .project-nav-title-button > .fluent-react-root,
+.sidebar .pack-nav-heading-has-preview .project-nav-title-button .fui-Button__content {
+  min-width: 0;
 }
 
 .sidebar .pack-nav-heading-has-preview .nav-icon {
@@ -10350,7 +10360,7 @@ svg.empty-state-icon {
 
 .pack-library-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--size120);
   padding: var(--size120) 0;
@@ -10358,7 +10368,7 @@ svg.empty-state-icon {
 }
 
 .pack-library-item-has-preview {
-  grid-template-columns: 48px minmax(0, 1fr) auto auto;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
 }
 
 .pack-library-item-has-preview > .pack-list-thumbnail {
@@ -10440,6 +10450,18 @@ svg.empty-state-icon {
   gap: var(--size120);
 }
 
+.pack-library-row-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--size80);
+}
+
+.pack-library-versions {
+  margin-left: var(--size320);
+  padding-left: var(--size80);
+}
+
 .pack-library-version-name {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -10476,6 +10498,12 @@ svg.empty-state-icon {
 
   .pack-library-item {
     align-items: flex-start;
+  }
+
+  .pack-library-row-actions,
+  .pack-library-version {
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 }
 

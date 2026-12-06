@@ -1521,7 +1521,8 @@
   content: "";
 }
 
-.pack-sheet-status.is-ready {
+.pack-sheet-status.is-ready,
+.pack-sheet-status.is-accepted {
   color: var(--colorStatusSuccessForeground1);
   background: var(--colorStatusSuccessBackground1);
 }

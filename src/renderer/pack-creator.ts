@@ -569,6 +569,20 @@ export function packBuildStatusText(build: PackWorkspaceSnapshotV1["build"]): st
   return `Build ${build.status}: ${build.reason}`;
 }
 
+export function packIconWorkspaceStatus(
+  snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  accepted: boolean,
+  failedChatMessage: boolean,
+): "Accepted" | "Failed" | "Ready" | "Building" | "Paused" | "Stopped" | "Not started" {
+  if (accepted) return "Accepted";
+  if (snapshot.creationTask?.status === "failed" || failedChatMessage) return "Failed";
+  if (snapshot.assets.length > 0) return "Ready";
+  if (snapshot.creationTask?.status === "running") return "Building";
+  if (snapshot.creationTask?.status === "paused") return "Paused";
+  if (snapshot.creationTask?.status === "stopped") return "Stopped";
+  return "Not started";
+}
+
 function node<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   text?: string,
@@ -4102,6 +4116,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       ));
     }
     if (!current && !iconSnapshot && !createOpen) {
+      headerActions.append(
+        actionButton("Import ZIP", () => { void importPackExchangeZip(); }, {
+          disabled: exchangeBusy || Boolean(busy),
+          focusKey: "import-pack-zip",
+        }),
+        actionButton("Import from GitHub", () => { void preparePackGitHubImport(); }, {
+          disabled: exchangeBusy || Boolean(busy),
+          focusKey: "import-pack-github",
+        }),
+      );
       headerActions.append(actionButton("New Pack", () => {
         if (!options.getCopilotState().ready) {
           setNotice("Connect Copilot to continue setup.", true);
@@ -4404,29 +4428,23 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
       .reverse()
       .find((message) => message.role === "assistant" && message.status === "failed");
-    const state = snapshot.creationTask?.status === "failed" || failedChatMessage
-      ? "Failed"
-      : snapshot.assets.length > 0
-        ? "Ready"
-        : snapshot.creationTask?.status === "running"
-          ? "Building"
-          : snapshot.creationTask?.status === "paused"
-            ? "Paused"
-            : snapshot.creationTask?.status === "stopped"
-              ? "Stopped"
-              : "Not started";
-    const status = node("span", state, `pack-sheet-status is-${state.toLowerCase()}`);
-    status.setAttribute("role", "status");
-    const actions = node("div", undefined, "pack-sheet-header-actions");
-    actions.append(status);
-    actions.append(deletePackControl(snapshot.workspaceId, snapshot.brief.product.name));
-    appendPackDeleteConfirmation(header, snapshot.workspaceId);
     const acceptedCandidate = snapshot.candidate
       ? acceptedPackRecords.find((record) =>
         record.packId === snapshot.candidate!.output.identity.packId &&
         record.version === snapshot.candidate!.output.identity.version &&
         record.contentHash === snapshot.candidate!.packageContentHash)
       : null;
+    const state = packIconWorkspaceStatus(snapshot, Boolean(acceptedCandidate), Boolean(failedChatMessage));
+    const status = node(
+      "span",
+      state,
+      `pack-sheet-status is-${state.toLowerCase()}`,
+    );
+    status.setAttribute("role", "status");
+    const actions = node("div", undefined, "pack-sheet-header-actions");
+    actions.append(status);
+    actions.append(deletePackControl(snapshot.workspaceId, snapshot.brief.product.name));
+    appendPackDeleteConfirmation(header, snapshot.workspaceId);
     if (acceptedCandidate) {
       const accepted = node(
         "span",
@@ -6078,18 +6096,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const loading = draftsLoading || iconDraftsLoading || acceptedLibraryLoading;
     const hasItems = savedDrafts.length > 0 || iconDrafts.length > 0 || acceptedPackRecords.length > 0;
     const hasErrors = Boolean(draftsError || iconDraftsError || acceptedPackError);
-    const exchangeActions = node("div", undefined, "pack-library-exchange-actions");
-    exchangeActions.append(
-      actionButton("Import ZIP", () => { void importPackExchangeZip(); }, {
-        disabled: exchangeBusy || Boolean(busy),
-        focusKey: "import-pack-zip",
-      }),
-      actionButton("Import from GitHub", () => { void preparePackGitHubImport(); }, {
-        disabled: exchangeBusy || Boolean(busy),
-        focusKey: "import-pack-github",
-      }),
-    );
-    section.append(exchangeActions);
     if (exchangeProgress) {
       const progress = node("div", undefined, "pack-library-exchange-progress");
       const status = node(
@@ -6204,9 +6210,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           const version = node("li", undefined, "pack-library-version");
           const key = `${record.packId}@${record.version}:${record.contentHash}`;
           const summary = acceptedPackSummaries.get(key);
+          const versionActions = node("div", undefined, "pack-library-row-actions");
           version.append(
             node("span", `${summary?.name ?? fallbackName} · Version ${record.version}`,
-              "pack-library-version-name"),
+              "pack-library-version-name"));
+          versionActions.append(
             actionButton(
               acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
               () => { void openAcceptedPack(record); },
@@ -6224,12 +6232,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
               focusKey: `publish-pack-github-${record.packId}-${record.version}`,
             }),
           );
+          if (record === versions[versions.length - 1]) {
+            versionActions.append(deletePackControl(packId, fallbackName,
+              versions.reduce((count, item) =>
+                Math.max(count, item.usedByProjectCount ?? 0), 0),
+              "saved-versions"));
+          }
+          version.append(versionActions);
           versionsList.append(version);
         }
         row.append(versionsList);
-        row.append(deletePackControl(packId, fallbackName,
-          versions.reduce((count, record) => Math.max(count, record.usedByProjectCount ?? 0), 0),
-          "saved-versions"));
         appendPackDeleteConfirmation(row, packId);
         return true;
       };
@@ -6306,7 +6318,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         ));
         const preview = renderPackListPreview(record.previewIcons);
         if (preview) row.classList.add("pack-library-item-has-preview");
-        row.append(preview ?? details, ...(preview ? [details] : []), actionButton(
+        const rowActions = node("div", undefined, "pack-library-row-actions");
+        rowActions.append(actionButton(
           acceptedPackLoadingId === `${record.packId}@${record.version}` ? "Opening…" : "Open",
           () => { void openAcceptedPack(record); },
           {
@@ -6322,6 +6335,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           focusKey: `publish-pack-github-${record.packId}-${record.version}`,
         }), deletePackControl(record.packId, summary?.name ?? `Pack version ${record.version}`,
           record.usedByProjectCount ?? 0, "saved-versions"));
+        row.append(preview ?? details, ...(preview ? [details] : []), rowActions);
         appendPackDeleteConfirmation(row, record.packId);
         list.append(row);
       }

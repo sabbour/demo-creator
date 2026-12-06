@@ -1714,7 +1714,10 @@ export class PackIconCollectionWorkspaceService {
     );
     this.assertCurrent(window, workspace, request.binding);
     const task = workspace.snapshot.creationTask;
-    if (task?.status === "paused" && task.pauseReason === "candidate-review") {
+    if (task && (
+      task.status === "paused" && task.pauseReason === "candidate-review" ||
+      task.status === "failed"
+    )) {
       const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
         ...workspace.snapshot,
         revision: workspace.snapshot.revision + 1,

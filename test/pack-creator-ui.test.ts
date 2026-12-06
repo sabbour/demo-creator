@@ -2220,6 +2220,38 @@ test("a matching accepted icon version opens with an accepted state", async (t) 
     element.tagName === "button" && element.textContent === "Accept Pack"), false);
 });
 
+test("Pack Chat user messages do not receive failed assistant styling", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(
+    source,
+    /entry\.status === "failed" && entry\.role === "assistant"/u,
+  );
+});
+
+test("sidebar Pack navigation records and checks the latest click generation", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(
+    source,
+    /const navigationGeneration = \+\+packSidebarNavigationGeneration/u,
+  );
+  assert.match(
+    source,
+    /navigationGeneration !== packSidebarNavigationGeneration/u,
+  );
+});
+
+test("an accepted icon version overrides an older failed task and chat state", () => {
+  const snapshot = makeIconSnapshot("icon-contact-sheet-stale-failure");
+  snapshot.creationTask = makeTask(makeSnapshot(snapshot.workspaceId, 1, null), {
+    taskId: "task-icon-stale-failure",
+    status: "failed",
+    stage: "checking-icons",
+    message: "Earlier download failed.",
+  });
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, true, true), "Accepted");
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false), "Failed");
+});
+
 test("a failed automatic packaged icon preview shows its error once and does not retry", async (t) => {
   const snapshot = makeIconSnapshot("icon-packaged-preview-failure");
   addIconAssets(snapshot, 1);
