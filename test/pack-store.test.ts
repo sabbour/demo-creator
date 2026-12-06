@@ -32,6 +32,8 @@ import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 class MemoryFileSystem implements PackStoreFileSystem {
   private readonly directories = new Set<string>();
   private readonly files = new Map<string, Buffer>();
+  readonly readCounts = new Map<string, number>();
+  workspaceReads = 0;
   failNextWorkspaceRename = false;
 
   async mkdir(directory: string): Promise<void> {
@@ -78,7 +80,10 @@ class MemoryFileSystem implements PackStoreFileSystem {
   }
 
   async readFile(file: string): Promise<Buffer> {
-    const contents = this.files.get(path.resolve(file));
+    const key = path.resolve(file);
+    this.readCounts.set(key, (this.readCounts.get(key) ?? 0) + 1);
+    if (path.basename(file) === "workspace.json") this.workspaceReads += 1;
+    const contents = this.files.get(key);
     if (!contents) throw Object.assign(new Error("Missing file."), { code: "ENOENT" });
     return Buffer.from(contents);
   }
@@ -159,8 +164,11 @@ test("saves and lists a brief-only workspace without creating a candidate packag
     assert.deepEqual(loaded?.directorCreation, creation);
   });
 
+  fileSystem.readCounts.clear();
+  fileSystem.workspaceReads = 0;
   const listed = await store.listWorkspaces();
   assert.equal(listed.length, 1);
+  assert.equal(fileSystem.workspaceReads, 1);
   const listedDraft = listed.find((item) => item.kind === "draft");
   assert.ok(listedDraft);
   assert.equal(listedDraft.workspaceId, workspace.workspaceId);

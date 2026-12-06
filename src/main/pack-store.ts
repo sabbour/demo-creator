@@ -266,6 +266,14 @@ export class PackStore {
       throw new Error("The saved Pack workspace is not valid JSON.");
     }
 
+    return this.loadStoredWorkspace(directory, raw, workspaceId);
+  }
+
+  private async loadStoredWorkspace(
+    directory: string,
+    raw: unknown,
+    workspaceId: string,
+  ): Promise<PackStoredWorkspaceV1> {
     const stored = storedSnapshotSchema.parse(raw);
     const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved Pack workspace identity changed.");
@@ -518,12 +526,14 @@ export class PackStore {
         if (!bytes) continue;
         raw = JSON.parse(bytes.toString("utf8"));
         const stored = storedSnapshotSchema.parse(raw);
-        const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
+        const snapshotIdentity = validatePackWorkspaceSnapshot(
+          stored.snapshot,
+          this.sha256,
+        ).workspaceId;
+        const loaded = await this.loadStoredWorkspace(directory, stored, snapshotIdentity);
+        const snapshot = loaded.snapshot;
         if (entry.name !== path.basename(this.workspaceDirectory(snapshot.workspaceId))) {
           throw new Error("The saved workspace name does not match its record.");
-        }
-        if (!await this.loadWorkspace(snapshot.workspaceId)) {
-          throw new Error("The saved workspace could not be loaded.");
         }
         const candidate = snapshot.candidate;
         workspaces.push({

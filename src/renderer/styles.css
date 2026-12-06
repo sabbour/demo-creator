@@ -5126,6 +5126,13 @@ summary:focus-visible {
   line-height: var(--lineHeightBase200);
 }
 
+.director-startup-status {
+  margin: var(--size80);
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+}
+
 .director-load-error {
   display: flex;
   align-items: center;
@@ -5882,13 +5889,13 @@ summary:focus-visible {
 }
 
 .sidebar .pack-nav-heading-has-preview {
-  grid-template-columns: 18px minmax(0, 1fr) 32px;
+  grid-template-columns: 32px minmax(0, 1fr) 32px;
   column-gap: var(--size40);
   align-items: center;
   padding-left: 10px;
 }
 
-.sidebar .pack-nav-heading-has-preview .project-nav-title-button.fui-Button {
+.sidebar .pack-nav-heading.pack-nav-heading-has-preview .project-nav-title-button.fui-Button {
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
   padding-left: 0;

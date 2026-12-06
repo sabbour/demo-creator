@@ -242,6 +242,8 @@ type TestApi = {
   refreshPackWorkspaceInventory(): Promise<void>;
   refreshLibraryConversationItems(): Promise<void>;
   renderSidebarPreservingFocus(): void;
+  startupElapsedText(label: string, startedAt: number, now?: number): string;
+  sidebarPackNavigationReady(row: Record<string, any>): boolean;
   openSidebarPackChat(row: Record<string, any>): Promise<void>;
   startNewPackFromSidebar(): Promise<void>;
   renderProject(): void;
@@ -427,6 +429,8 @@ function createHarness(): {
     runPackOperation: async (action: () => Promise<boolean | void>) =>
       await action() !== false,
     leavePackForListAction: async () => true,
+    liveBrowserIdForPackWorkspace: async () => null,
+    liveBrowserIdForPackIntake: async () => null,
     openPackWorkspaceAction: async () => { context.packScreen = true; },
     updatePackWorkspace: async (snapshot: unknown) => {
       context.packChatWorkspaceSnapshot = snapshot;
@@ -436,14 +440,26 @@ function createHarness(): {
     },
     libraryConversationItems: [],
     libraryConversationLoading: false,
+    libraryConversationLoadSucceeded: true,
+    libraryConversationLoadStartedAt: 0,
     libraryConversationError: "",
     libraryIconItems: [],
     libraryIconLoading: false,
+    libraryIconLoadSucceeded: true,
+    libraryIconLoadStartedAt: 0,
     libraryIconError: "",
     libraryAcceptedItems: [],
     libraryAcceptedLoading: false,
+    libraryAcceptedLoadSucceeded: true,
+    libraryAcceptedLoadStartedAt: 0,
     libraryAcceptedError: "",
+    directorDecisions: { decisions: [] },
+    directorProjection: null,
+    directorNavigation: [],
+    directorDestination: "chief-director",
+    directorBoard: null,
     packSidebarNavigationErrors: new Map<string, string>(),
+    packSidebarNavigationGeneration: 0,
     libraryConversationGeneration: 0,
     packWorkspaceInventoryGeneration: 0,
     packIconInventoryGeneration: 0,
@@ -504,6 +520,10 @@ function createHarness(): {
     actionKinds: ["click", "type", "select", "scroll", "altTab", "zoom", "hover", "hold"],
     projectConflict: false,
     structuredClone,
+    performance: { now: () => 1000 },
+    announceStartupState() {},
+    recordStartupFirstData() {},
+    recordStartupSourceTiming() {},
     comparePackVersionPrecedence,
     navigator: { platform: "Win32" },
     window: {
@@ -555,6 +575,7 @@ function createHarness(): {
     fluentIcon: () => new FixtureElement("span", document),
     fluentIconContainerElement: (_icon: string, className: string) =>
       new FixtureElement("span", document, className),
+    renderPackListPreview: () => null,
     fluentTextElement: (tag: string, label: string, className = "") =>
       new FixtureElement(tag, document, className, label),
     fluentDocumentMenu: (label: string, actions: Array<{ label: string; iconName?: string; onClick(): void }>) => {
@@ -658,6 +679,7 @@ function createHarness(): {
     "openSidebarPackChat", "startNewPackFromSidebar",
     "refreshLibraryConversationItems", "refreshPackWorkspaceInventory", "refreshPackIconInventory",
     "refreshAcceptedPackInventory", "renderSidebarPreservingFocus",
+    "startupElapsedText", "sidebarPackNavigationReady", "startupWaitStatus",
     "stableSidebarProjectOrder", "projectPathIdentity", "refreshRecentProjects",
     "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
     "bindProjectTreeKeyboard", "focusParentTreeControl",
@@ -1088,7 +1110,7 @@ test("Pack sidebar row separates disclosure, folder icon, and long name", async 
     </style><aside class="sidebar">
       <div class="sidebar-pack-list">
         <div class="nav-group sidebar-pack-row">
-          <div id="pack-heading" class="project-nav-heading pack-nav-heading"></div>
+          <div id="pack-heading" class="project-nav-heading pack-nav-heading pack-nav-heading-has-preview"></div>
         </div>
       </div>
     </aside>`);
@@ -1124,17 +1146,23 @@ test("Pack sidebar row separates disclosure, folder icon, and long name", async 
         labelClientWidth: label.clientWidth,
         labelScrollWidth: label.scrollWidth,
         labelTextOverflow: getComputedStyle(label).textOverflow,
+        openColumns: getComputedStyle(open).gridTemplateColumns,
       };
     });
 
     assert.equal(geometry.disclosureProviderPresent, true);
     assert.equal(geometry.openProviderPresent, true);
     assert.ok(geometry.disclosureChevronRight > geometry.disclosureChevronLeft, JSON.stringify(geometry));
-    assert.ok(geometry.iconLeft - geometry.disclosureRight >= 7, JSON.stringify(geometry));
-    assert.ok(geometry.labelLeft - geometry.iconRight >= 7, JSON.stringify(geometry));
     assert.ok(geometry.labelWidth > 0, JSON.stringify(geometry));
+    assert.equal(geometry.iconLeft, 0, JSON.stringify(geometry));
+    assert.equal(geometry.iconRight, 0, JSON.stringify(geometry));
     assert.equal(geometry.labelTextOverflow, "ellipsis");
     assert.ok(geometry.labelScrollWidth > geometry.labelClientWidth, JSON.stringify(geometry));
+    assert.equal(
+      geometry.openColumns.trim().split(/\s+/).length,
+      1,
+      JSON.stringify(geometry),
+    );
   } finally {
     await browser.close();
   }
@@ -1403,7 +1431,15 @@ test("Pack inventory failures keep healthy rows and retry only the failed source
   const calls = { workspaces: 0, icons: 0, accepted: 0 };
   harness.context.window.demoCreator.listPackWorkspaces = async () => {
     calls.workspaces += 1;
-    throw new Error("draft failure");
+    if (calls.workspaces === 1) throw new Error("draft failure");
+    return [{
+      kind: "draft",
+      workspaceId: "workspace-draft",
+      revision: 1,
+      name: "Recovered draft",
+      brief: {},
+      candidate: null,
+    }];
   };
   harness.context.window.demoCreator.listPackIconCollectionDrafts = async () => {
     calls.icons += 1;
@@ -1420,6 +1456,86 @@ test("Pack inventory failures keep healthy rows and retry only the failed source
   assert.equal(calls.workspaces, 1);
   assert.equal(calls.icons, 0);
   assert.equal(calls.accepted, 0);
+  harness.api.renderSidebar();
+  findInTree(harness.sidebar, (node) => node.tagName === "button" &&
+    node.textContent === "Retry")?.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.workspaces, 2);
+  assert.equal(calls.icons, 0);
+  assert.equal(calls.accepted, 0);
+  assert.equal(harness.context.libraryConversationError, "");
+  assert.ok(harness.api.sidebarPackRows().some((row) =>
+    row.drafts.some((draft) => draft.item.workspaceId === "workspace-draft")));
+});
+
+test("Pack rows render when accepted inventory is ready but stay gated for draft inventory", async () => {
+  const harness = createHarness();
+  let resolveWorkspaces!: (items: Array<Record<string, any>>) => void;
+  let resolveIcons!: (items: Array<Record<string, any>>) => void;
+  let resolveAccepted!: (items: Array<Record<string, any>>) => void;
+  harness.context.window.demoCreator.listPackWorkspaces = () =>
+    new Promise((resolve) => { resolveWorkspaces = resolve; });
+  harness.context.window.demoCreator.listPackIconCollectionDrafts = () =>
+    new Promise((resolve) => { resolveIcons = resolve; });
+  harness.context.window.demoCreator.listAcceptedPacks = () =>
+    new Promise((resolve) => { resolveAccepted = resolve; });
+
+  const loading = harness.api.refreshLibraryConversationItems();
+  resolveAccepted([{
+    packId: "pack-azure",
+    version: "2.0.0",
+    contentHash: "hash",
+    name: "Microsoft Azure",
+  }]);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const earlyRow = harness.api.sidebarPackRows()[0];
+  assert.equal(earlyRow?.name, "Microsoft Azure");
+  assert.equal(harness.api.sidebarPackNavigationReady(earlyRow), false);
+  harness.api.renderSidebar();
+  const earlyButton = findInTree(harness.sidebar, (node) =>
+    node.getAttribute("data-sidebar-focus-key") === "pack:pack-azure:open");
+  assert.equal(earlyButton?.disabled, true);
+  earlyButton?.click();
+  assert.equal(harness.context.packScreen, false);
+
+  resolveWorkspaces([{
+    kind: "draft",
+    workspaceId: "workspace-azure",
+    revision: 2,
+    name: "Azure draft",
+    packId: "pack-azure",
+    brief: {},
+    candidate: null,
+  }]);
+  resolveIcons([]);
+  await loading;
+  harness.api.renderSidebar();
+
+  const readyButton = findInTree(harness.sidebar, (node) =>
+    node.getAttribute("data-sidebar-focus-key") === "pack:pack-azure:open");
+  assert.equal(readyButton?.disabled, false);
+  assert.equal(harness.api.sidebarPackRows()[0]?.drafts[0]?.item.workspaceId, "workspace-azure");
+  let openedWorkspace = "";
+  harness.context.window.demoCreator.loadPackWorkspace = async (workspaceId: string) => {
+    openedWorkspace = workspaceId;
+    return { workspaceId };
+  };
+  readyButton?.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(openedWorkspace, "workspace-azure");
+});
+
+test("startup wait labels report elapsed time without a percentage or estimate", () => {
+  const harness = createHarness();
+  assert.equal(
+    harness.api.startupElapsedText("Loading saved work…", 1000, 4950),
+    "Loading saved work… 3s elapsed",
+  );
+  assert.doesNotMatch(
+    harness.api.startupElapsedText("Loading saved work…", 1000, 4950),
+    /%|remaining|estimate/iu,
+  );
 });
 
 test("Director-visible icon inventory is refreshed into the Packs sidebar mapping", async () => {

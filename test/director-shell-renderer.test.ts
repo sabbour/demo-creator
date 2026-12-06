@@ -230,6 +230,19 @@ test("renderer opens Pack rows directly and applies shared 14 pixel chat text", 
   assert.equal(source.includes('button("Chat", () => { void openSidebarPackChat(row); }'), false);
   assert.match(css, /\.chat-message-body \{[^}]*font-size: 14px;[^}]*line-height: 1\.5;/);
   assert.match(css, /\.chat-composer \.fui-Textarea textarea \{[^}]*font-size: 14px;[^}]*line-height: 1\.5;/);
+  assert.match(
+    css,
+    /\.sidebar \.pack-nav-heading-has-preview \{[^}]*grid-template-columns: 32px minmax\(0, 1fr\) 32px;/,
+  );
+});
+
+test("startup keeps the Director shell visible and updates elapsed labels quietly", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.doesNotMatch(source, /directorLoading && !directorProjection/);
+  assert.match(source, /if \(directorDestination === "chief-director"\) \{\s+page\.append\(renderDirectorWelcome\(\)\)/);
+  assert.match(source, /status\.setAttribute\("aria-live", "off"\)/);
+  assert.match(source, /announceStartupState\("Saved work loaded\."\)/);
+  assert.match(source, /setInterval\(updateStartupElapsedStatuses, 1000\)/);
 });
 
 test("Director opens the exact Pack owner represented by each sidebar row", async () => {
@@ -249,6 +262,7 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
   let refreshCalls = 0;
   const context = {
     sidebarPackRows: () => rows,
+    sidebarPackNavigationReady: () => true,
     refreshLibraryConversationItems: async () => {
       refreshCalls += 1;
     },
@@ -256,15 +270,19 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
     isHomeDestination: () => false,
     directorDestination: null,
     packLibraryChatLoadGeneration: 0,
+    packSidebarNavigationGeneration: 0,
     directorHistory: [],
     runPackOperation: async (operation: () => Promise<boolean>) => operation(),
     packScreen: true,
+    packBusy: false,
+    packOperation: null,
     leavePackForListAction: async () => true,
     packIntakeState: null,
     packChatWorkspaceSnapshot: null,
     liveBrowserIdForPackWorkspace: async () => null,
     liveBrowserIdForPackIntake: async () => null,
     disposePackCreator: {
+      showNotice() {},
       openIntake: () => { opened.push("intake:fluent-intake"); },
       openWorkspace: (snapshot: Record<string, any>) => { opened.push(`workspace:${snapshot.workspaceId}`); },
       openAccepted: async (record: Record<string, any>) => { acceptedRecords.push(record); return true; },
@@ -333,7 +351,7 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
     "workspace:icon-workspace",
   ]);
   assert.deepEqual(acceptedRecords, [{ version: "1.0.0" }]);
-  assert.equal(refreshCalls, 3);
+  assert.equal(refreshCalls, 0);
   assert.deepEqual(notices, []);
 });
 

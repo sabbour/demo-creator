@@ -1107,7 +1107,6 @@ async function selectDirectorDestination(
     await runPackOperation(async () => { await closePackWorkspace(); });
     if (packScreen) return;
   }
-  void refreshLibraryConversationItems();
   if (isHomeDestination()) {
     welcomeSetupOpen = false;
     if (rememberHistory && directorDestination !== destination) {
@@ -1178,7 +1177,9 @@ function startupWaitStatus(label: string, startedAt: number, className = "startu
 }
 
 function updateStartupElapsedStatuses(): void {
-  for (const status of document.querySelectorAll<HTMLElement>("[data-startup-waiting]")) {
+  for (const status of Array.from(
+    document.querySelectorAll<HTMLElement>("[data-startup-waiting]"),
+  )) {
     const label = status.dataset.startupWaiting;
     const startedAt = Number(status.dataset.startupStartedAt);
     if (label && Number.isFinite(startedAt)) {
@@ -1554,13 +1555,6 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
 
 async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
   if (owner.kind === "pack") {
-    if (owner.lifecycle !== "accepted") {
-      const load = owner.id.startsWith("icon-workspace-")
-        ? window.demoCreator.loadPackIconCollection(owner.id)
-        : window.demoCreator.loadPackWorkspace(owner.id);
-      await load.catch(() => null);
-      await refreshLibraryConversationItems();
-    }
     const rows = sidebarPackRows();
     const row = owner.lifecycle === "accepted"
       ? rows.find((item) => item.packId === owner.id)
@@ -1640,13 +1634,6 @@ async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
     if (owner.kind === "project") {
       await openDirectorOwner(owner);
     } else {
-    if (owner.lifecycle !== "accepted") {
-      const load = owner.id.startsWith("icon-workspace-")
-        ? window.demoCreator.loadPackIconCollection(owner.id)
-        : window.demoCreator.loadPackWorkspace(owner.id);
-      await load.catch(() => null);
-      await refreshLibraryConversationItems();
-    }
     const rows = sidebarPackRows();
     const targetRow = owner.lifecycle === "accepted"
       ? rows.find((item) => item.packId === owner.id)
@@ -2045,7 +2032,6 @@ async function selectProjectDestination(): Promise<void> {
     lastComposerSelection = { start, end };
   }
   render();
-  void refreshLibraryConversationItems();
 }
 
 async function refreshLibraryConversationItems(): Promise<void> {
@@ -25357,11 +25343,20 @@ void initializeRequestDiagnosticsSetting();
 welcomeChatLoadPromise = Promise.resolve();
 homeSelected = true;
 directorDestination = "chief-director";
-render();
 void refreshDirectorProjection();
+void refreshLibraryConversationItems();
+render();
+requestAnimationFrame(() => {
+  if (!rendererStartupViewLogged) {
+    rendererStartupViewLogged = true;
+    console.info(
+      `[startup] usable view ${Math.round(performance.now() - rendererStartupStartedAt)}ms`,
+    );
+  }
+});
+setInterval(updateStartupElapsedStatuses, 1000);
 void refreshLocalVoiceSetupStatus();
 void refreshRecentProjects();
-void refreshLibraryConversationItems();
 void refreshConversationRecords();
 void run(checkCopilot);
 
