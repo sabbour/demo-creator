@@ -191,6 +191,7 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /\.reference-browser-address input:focus-visible\s*\{[^}]*outline:\s*0/s);
   assert.match(styles, /\.browser-host\s*\{[^}]*min-height:\s*0;[^}]*flex:\s*1 1 0/s);
   assert.match(styles, /\.reference-browser-viewport\s*\{[^}]*min-height:\s*0;[^}]*flex:\s*1 1 0/s);
+  assert.match(styles, /\.reference-browser-viewport\s*\{[^}]*background:\s*var\(--colorNeutralBackground4\)/s);
   assert.match(styles, /\.reference-browser-address input\s*\{[^}]*margin:\s*0;[^}]*padding:\s*0;[^}]*font-size:\s*var\(--fontSizeBody\)/s);
   assert.doesNotMatch(renderer, /reference-browser-safety-line/);
   assert.doesNotMatch(styles, /reference-browser-safety-line/);

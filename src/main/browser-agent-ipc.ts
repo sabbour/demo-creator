@@ -97,7 +97,6 @@ function browserApprovalActions(tracked: TrackedBrowserApproval): DirectorDecisi
       id: tracked.isPackScoped ? "allow-pack" : "allow-once",
       label: tracked.isPackScoped ? "Allow for this Pack" : "Allow once for this session",
       tone: "positive",
-      requiresConfirmation: true,
     },
     {
       id: "deny",

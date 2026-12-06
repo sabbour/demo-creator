@@ -3421,96 +3421,16 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
       Boolean(approval.request.componentAction);
     let host = approval.request.origin;
     try { host = new URL(approval.request.origin).host; } catch {}
-    const heading = textElement(
-      "h3",
-      isComponentAction && approval.request.componentAction
-        ? `Allow ${approval.request.componentAction.inputKind} on ${approval.request.componentAction.controlLabel}?`
-        : `Allow access to ${host}?`,
-    );
-    heading.id = `origin-approval-${approval.request.requestId}`;
-    card.setAttribute("aria-labelledby", heading.id);
-    if (isComponentAction && approval.request.componentAction) {
-      const action = approval.request.componentAction;
-      card.append(
-        heading,
-        textElement(
-          "p",
-          `Site: ${action.site} · Control: ${action.controlLabel} · Action: ${action.inputKind} (${action.action}). ${action.reason}`,
-          "chat-card-context",
-        ),
-      );
-    } else {
-      card.append(
-        heading,
-        textElement("p", `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`, "chat-card-context"),
-      );
-    }
-    const actions = document.createElement("div");
-    actions.className = "chat-card-actions";
-    if (approval.status === "pending") {
-      if (isComponentAction) {
-        const resolveChoice = (
-          choice: "approve-once" | "open-myself" | "skip",
-          nextStatus: InlineBrowserOriginApproval["status"],
-        ) => {
-          void window.demoCreator.browserAgent.resolveOriginApproval(
-            approval.request.requestId,
-            { choice },
-          ).then(() => {
-            approval.status = nextStatus;
-            pendingBrowserOriginApprovals.delete(approval.request.requestId);
-            renderChatPanel();
-          }).catch(() => {
-            approval.status = "pending";
-            renderChatPanel();
-          });
-        };
-        const approveOnce = button("Approve once", () => resolveChoice("approve-once", "approved"), {
-          className: "button button-primary",
-        });
-        approveOnce.dataset.originApprovalAllow = "";
-        actions.append(
-          approveOnce,
-          button("Open it myself", () => resolveChoice("open-myself", "open-myself"), {
-            className: "button button-quiet",
-          }),
-          button("Skip", () => resolveChoice("skip", "skipped"), {
-            className: "button button-quiet",
-          }),
-        );
-      } else {
-        const allow = button("Allow for this Pack", () => {
-            void window.demoCreator.browserAgent.resolveOriginApproval(
-              approval.request.requestId,
-              { approved: true },
-            ).then(() => {
-              approval.status = "approved";
-              pendingBrowserOriginApprovals.delete(approval.request.requestId);
-              renderChatPanel();
-                }).catch(() => {
-                  approval.status = "pending";
-                  renderChatPanel();
-                });
-          }, { className: "button button-primary" });
-        allow.dataset.originApprovalAllow = "";
-        actions.append(
-          allow,
-          button("Do not allow", () => {
-            void window.demoCreator.browserAgent.resolveOriginApproval(
-              approval.request.requestId,
-              { approved: false, reason: "denied" },
-            ).then(() => {
-              approval.status = "blocked";
-              pendingBrowserOriginApprovals.delete(approval.request.requestId);
-              renderChatPanel();
-            }).catch(() => {
-              approval.status = "pending";
-              renderChatPanel();
-            });
-          }, { className: "button button-quiet" }),
-        );
-      }
-    } else {
+    const titleText = isComponentAction && approval.request.componentAction
+      ? `Allow ${approval.request.componentAction.inputKind} on ${approval.request.componentAction.controlLabel}?`
+      : `Allow access to ${host}?`;
+    const contextText = isComponentAction && approval.request.componentAction
+      ? `Site: ${approval.request.componentAction.site} · Control: ${approval.request.componentAction.controlLabel} · Action: ${approval.request.componentAction.inputKind} (${approval.request.componentAction.action}). ${approval.request.componentAction.reason}`
+      : `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`;
+    const headingId = `origin-approval-${approval.request.requestId}`;
+    card.setAttribute("aria-labelledby", headingId);
+
+    if (approval.status !== "pending") {
       const outcomeText = approval.status === "approved"
         ? (isComponentAction ? "Approved once" : "Approved for this Pack")
         : approval.status === "open-myself"
@@ -3518,7 +3438,107 @@ function renderInlineBrowserOriginApprovals(): HTMLElement[] {
           : approval.status === "skipped"
             ? "Skipped"
             : "Blocked";
-      actions.append(textElement("p", outcomeText, "chat-message-outcome"));
+      const badgeState = approval.status === "approved" ? "answered" : "cancelled";
+      card.classList.add("decision", "decision-completed");
+      const details = document.createElement("details");
+      details.className = "decision-details";
+      const summary = document.createElement("summary");
+      summary.className = "decision-summary";
+      const summaryMain = document.createElement("span");
+      summaryMain.className = "decision-summary-main";
+      const kindSpan = textElement("span", "Browser access", "decision-summary-kind");
+      const titleSpan = textElement("span", titleText, "decision-summary-title");
+      titleSpan.id = headingId;
+      summaryMain.append(kindSpan, titleSpan);
+      const summaryMeta = document.createElement("span");
+      summaryMeta.className = "decision-summary-meta";
+      summaryMeta.append(
+        textElement("span", outcomeText, `decision-badge decision-state-${badgeState}`),
+        (() => {
+          const chevron = textElement("span", "▸", "decision-summary-chevron");
+          chevron.setAttribute("aria-hidden", "true");
+          return chevron;
+        })(),
+      );
+      summary.append(summaryMain, summaryMeta);
+      const body = document.createElement("div");
+      body.className = "decision-body";
+      body.append(textElement("p", contextText, "chat-card-context"));
+      details.append(summary, body);
+      card.append(details);
+      cards.push(card);
+      continue;
+    }
+
+    const heading = textElement("h3", titleText);
+    heading.id = headingId;
+    card.append(heading, textElement("p", contextText, "chat-card-context"));
+    const actions = document.createElement("div");
+    actions.className = "chat-card-actions";
+    if (isComponentAction) {
+      let submitted = false;
+      const resolveChoice = (
+        choice: "approve-once" | "open-myself" | "skip",
+        nextStatus: InlineBrowserOriginApproval["status"],
+      ) => {
+        if (submitted) return;
+        submitted = true;
+        for (const btn of Array.from(actions.querySelectorAll("button"))) btn.disabled = true;
+        void window.demoCreator.browserAgent.resolveOriginApproval(
+          approval.request.requestId,
+          { choice },
+        ).then(() => {
+          approval.status = nextStatus;
+          pendingBrowserOriginApprovals.delete(approval.request.requestId);
+          renderChatPanel();
+        }).catch((error: unknown) => {
+          approval.status = "pending";
+          packChatNotice = rendererErrorText(error, "The browser approval could not be recorded.");
+          renderChatPanel();
+        });
+      };
+      const approveOnce = button("Approve once", () => resolveChoice("approve-once", "approved"), {
+        className: "button button-primary",
+      });
+      approveOnce.dataset.originApprovalAllow = "";
+      actions.append(
+        approveOnce,
+        button("Open it myself", () => resolveChoice("open-myself", "open-myself"), {
+          className: "button button-quiet",
+        }),
+        button("Skip", () => resolveChoice("skip", "skipped"), {
+          className: "button button-quiet",
+        }),
+      );
+    } else {
+      let submitted = false;
+      const resolveOrigin = (approved: boolean) => {
+        if (submitted) return;
+        submitted = true;
+        for (const btn of Array.from(actions.querySelectorAll("button"))) btn.disabled = true;
+        void window.demoCreator.browserAgent.resolveOriginApproval(
+          approval.request.requestId,
+          approved ? { approved: true } : { approved: false, reason: "denied" },
+        ).then(() => {
+          approval.status = approved ? "approved" : "blocked";
+          pendingBrowserOriginApprovals.delete(approval.request.requestId);
+          renderChatPanel();
+        }).catch((error: unknown) => {
+          approval.status = "pending";
+          packChatNotice = rendererErrorText(error, "The browser approval could not be recorded.");
+          renderChatPanel();
+        });
+      };
+      const allow = button("Allow for this Pack", () => resolveOrigin(true), {
+        className: "button button-primary",
+      });
+      allow.dataset.originApprovalAllow = "";
+      actions.append(
+        allow,
+        button("Do not allow", () => resolveOrigin(false), {
+          className: "button button-quiet",
+        }),
+      );
     }
     card.append(actions);
     cards.push(card);

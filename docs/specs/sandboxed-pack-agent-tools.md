@@ -741,9 +741,15 @@ grant for this source, Main shows the existing **Allow for this Pack** card.
 After approval, Main uses the linked site as the byte source for that
 exact link without opening the file in the Browser. Keep the referring
 page binding and both site decisions current. A saved denial stops the
-fetch. The flag never applies to a redirect target. A blocked redirect
-returns an error without an approval card. Do
-not show a second permission card for an already approved site or a
+fetch. Redirect approval does not depend on this flag. When a download
+redirects to an undecided public origin, Main requests Pack-scoped approval
+for that exact origin and resumes the same download after approval.
+**Tool permissions → Allow all** uses the existing automatic site-access
+rules. Autopilot alone does not grant access to a new site. Time spent waiting
+for approval does not count against the download time limit. A saved denial
+stops the download. Unsafe schemes, private or loopback hosts, protocol
+downgrades, and chains over five redirects return `REDIRECT_BLOCKED`.
+Do not show a second permission card for an already approved site or a
 permitted byte host. Discovery, Browser actions, and Pack handoff do not
 start a Pack scratch download. Only this explicit tool call starts one.
 
@@ -928,7 +934,7 @@ paths, or stack traces.
 | Code | Message or meaning | Agent next step |
 | --- | --- | --- |
 | `SOURCE_NOT_APPROVED`, `SITE_DENIED` | This site is not allowed for this Pack. | For a direct publishing link, use the Pack site decision. After denial, use another approved source or save the draft. |
-| `REDIRECT_BLOCKED`, `LINK_NOT_FOUND` | The download left the permitted sites, or the link is no longer on the shared page. | Find another published link. Do not request approval for a redirect target. |
+| `REDIRECT_BLOCKED`, `LINK_NOT_FOUND` | The redirect violates a network, scheme, downgrade, or depth rule, or the link is no longer on the shared page. | Find another published link. |
 | `DOWNLOAD_FAILED`, `TIMEOUT` | The file could not be downloaded, or the transfer ran out of time. | Retry the same link once if it is still current. |
 | `DOWNLOAD_TOO_LARGE`, `SCRATCH_LIMIT`, `FILE_TYPE_UNSUPPORTED` | The file exceeds a limit or is not a supported download. | Try a smaller supported download. If scratch is full, report it and resume in a new request. |
 | `ARCHIVE_INVALID`, `ARCHIVE_UNSAFE_PATH`, `ARCHIVE_DUPLICATE_PATH`, `ARCHIVE_ENCRYPTED`, `ARCHIVE_LIMIT`, `ARCHIVE_DEPTH_LIMIT` | The archive is invalid, contains an unsafe or encrypted entry, or exceeds an archive limit. | Use another published archive or a direct icon source. Do not bypass the archive check. |
@@ -1103,7 +1109,7 @@ Windows tests cover OS enforcement.
 | The agent builds a Pack from official downloads without a site recipe. | In the Windows app, enter “Create an icon pack for the official Google Cloud Platform icons”. Start at the [official Google Cloud icon library](https://cloud.google.com/icons). Inspect the current core product and category bundles, choose one variant per icon in the requested scope, and explain the choice. Count no more than one approval per site, including the separate direct publishing site if needed. Build and reopen the saved Pack offline. A blocked download does not pass this live test. | Planned |
 | A nested ZIP preserves categories and one variant per icon. | Use an outer ZIP with one embedded ZIP. In nested category folders, include the same icon as SVG and PNG, plus a PNG-only icon. List in pages, open the embedded ZIP explicitly, plan with SVG first, and verify the exact imported names, categories, counts, and hashes. Check a standalone PNG through the same tools. Reject a third archive level. | Planned; fixture test in `test/pack-download-sources.test.ts` |
 | Archive limits reject excess expansion and unsafe entries. | Use small controlled fixtures for excessive declared count, total size, compression ratio, and output that exceeds a declared size. Test a traversal entry, absolute path, symbolic link, case-folded duplicate path, and encrypted entry. Expect the matching error and no listing from a rejected archive index or draft update from a failed import. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
-| Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and a redirect to an unapproved or private host. Assert no request to a blocked host, no redirect approval card, no new byte-host grant, and no complete scratch file on failure. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
+| Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and redirects to an undecided public origin, a private host, and a downgraded protocol. Approve and deny the public origin, and repeat with Allow all enabled. Assert one Pack-scoped prompt per undecided public origin when Allow all is off, no prompt for unsafe schemes, private host names or addresses, and downgrades, no request to a blocked address, no new byte-host grant, and no complete scratch file on failure. Verify that approval wait time does not consume the transfer time limit and that owner changes or cancellation prevent the redirected request. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Scratch and draft changes respect the Pack boundary. | Pass IDs to another Pack, stop a fetch and an import, revoke the site after planning, and change the draft before commit. Keep the previous draft and ready Pack. Verify that close, delete, and restart clear scratch, and failed cleanup prevents reuse. End discovery without a fetch call and verify that the app makes no Pack download. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Archive members pass the normal icon checks. | Select a valid icon with an SVG that contains a script. Expect one imported icon, the valid one. Check the Pack report for the rejected icon's name and reason. Repeat with a raster with mismatched bytes instead of the unsafe SVG; expect `ICON_INVALID` and no partial batch update. | Planned |
 | Differently named icons with the same bytes stay separate. | Discover a grid with two names that share a source ID and SVG bytes, plus one repeated tile. Expect two icons after discovery and download. | Planned; fixture test in `test/browser-agent-control.test.ts` |

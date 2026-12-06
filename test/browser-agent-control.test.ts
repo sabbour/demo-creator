@@ -6107,12 +6107,15 @@ type PageEvaluate = (...args: unknown[]) => Promise<unknown>;
 async function discoveredCategoryInventory(
   t: import("node:test").TestContext,
   recovery: false | "reconnect" | "deny" | "abort" | "owner-swap" = false,
+  computeIconCount = 2,
 ) {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
   const iconsByCategory: Record<string, string[]> = {
-    compute: ["Virtual Machines", "Batch"],
+    compute: computeIconCount === 2
+      ? ["Virtual Machines", "Batch"]
+      : Array.from({ length: computeIconCount }, (_, index) => `Compute ${index + 1}`),
     storage: ["Blob Storage"],
   };
   const routeSite = async (target: Page) => {
@@ -6155,6 +6158,8 @@ async function discoveredCategoryInventory(
   let reconnectBrowser: ReturnType<typeof makeBrowser> | null = null;
   let sentinelAtReconnect: unknown;
   let activeBrowserId: string | null = browserId;
+  let evaluateInterceptor:
+    ((args: unknown[], evaluate: PageEvaluate) => Promise<unknown>) | null = null;
   const control = new BrowserAgentControl({
     getTarget: (selectedBrowserId?: string) =>
       selectedBrowserId === browserId || (!selectedBrowserId && activeBrowserId)
@@ -6234,7 +6239,7 @@ async function discoveredCategoryInventory(
   const inventory = await control.discoverIconInventory(browserId, {
     containerSelector: "#main",
     categorySelector: 'nav a[href="/browse/azure-icons/compute"], nav a[href="/browse/azure-icons/storage"]',
-    expectedTotal: 3,
+    expectedTotal: computeIconCount + 1,
   });
   const evaluate = page.evaluate.bind(page) as unknown as PageEvaluate;
   return {
@@ -6258,6 +6263,11 @@ async function discoveredCategoryInventory(
     async replacePage(): Promise<void> {
       const replacement = await realBrowser.newPage();
       await routeSite(replacement);
+      if (evaluateInterceptor) {
+        const replacementEvaluate = replacement.evaluate.bind(replacement) as unknown as PageEvaluate;
+        replacement.evaluate = ((...args: unknown[]) =>
+          evaluateInterceptor!(args, replacementEvaluate)) as unknown as Page["evaluate"];
+      }
       await replacement.goto(page.url());
       pages.splice(0, pages.length, replacement);
       await page.close();
@@ -6271,12 +6281,19 @@ async function discoveredCategoryInventory(
         await page.close();
       }
     },
-    acquire: (signal?: AbortSignal) => control.acquireIconInventory(browserId, {
-      pageUrl: inventory.pageUrl,
-      inventoryHash: inventory.inventoryHash,
-      expectedCount: inventory.totalCount,
-    }, signal ? { signal } : undefined),
+    acquire: (signal?: AbortSignal, onProgress?: (acquired: number) => void) =>
+      control.acquireIconInventory(browserId, {
+        pageUrl: inventory.pageUrl,
+        inventoryHash: inventory.inventoryHash,
+        expectedCount: inventory.totalCount,
+      }, signal || onProgress
+        ? {
+            ...(signal ? { signal } : {}),
+            ...(onProgress ? { onProgress } : {}),
+          }
+        : undefined),
     interceptEvaluate(handler: (args: unknown[], evaluate: PageEvaluate) => Promise<unknown>) {
+      evaluateInterceptor = handler;
       page.evaluate = ((...args: unknown[]) => handler(args, evaluate)) as unknown as Page["evaluate"];
     },
     // Navigates while a page.evaluate call runs, then throws the error that call returns.
@@ -6341,6 +6358,66 @@ test("icon acquisition finds the shared page again when the page closes during a
   assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
   assert.ok(shared.connectionEvents.includes("page-closed"));
   assert.ok(shared.connectionEvents.includes("page-recovered"));
+  await shared.control.stop();
+});
+
+test("icon acquisition batches a large category and resumes every remaining icon after recovery", async (t) => {
+  const iconCount = packLimitsIconCollectionV2.acquisitionBatchSize * 2 + 1;
+  const shared = await discoveredCategoryInventory(t, false, iconCount);
+  const batchSizes: number[] = [];
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (!readsArgument(args, "entries")) return evaluate(...args);
+    const entries = (args[1] as { entries: unknown[] }).entries;
+    batchSizes.push(entries.length);
+    if (closes === 0 && batchSizes.length === 2) {
+      closes += 1;
+      await shared.replacePage();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+
+  const assets = await shared.acquire();
+  const expectedIds = Array.from({ length: iconCount }, (_, index) => `compute-${index}`)
+    .concat("storage-0");
+
+  assert.equal(assets.length, iconCount + 1);
+  assert.deepEqual(assets.map((asset) => asset.stableId), expectedIds);
+  assert.equal(new Set(assets.map((asset) => asset.stableId)).size, assets.length);
+  assert.deepEqual(batchSizes, [
+    packLimitsIconCollectionV2.acquisitionBatchSize,
+    packLimitsIconCollectionV2.acquisitionBatchSize,
+    packLimitsIconCollectionV2.acquisitionBatchSize,
+    1,
+    1,
+  ]);
+  assert.equal(closes, 1);
+  assert.ok(shared.connectionEvents.includes("page-recovered"));
+  await shared.control.stop();
+});
+
+test("icon acquisition discards a batch read when the request is cancelled in flight", async (t) => {
+  const iconCount = packLimitsIconCollectionV2.acquisitionBatchSize + 1;
+  const shared = await discoveredCategoryInventory(t, false, iconCount);
+  const controller = new AbortController();
+  const batchSizes: number[] = [];
+  const progress: number[] = [];
+  shared.interceptEvaluate(async (args, evaluate) => {
+    const result = await evaluate(...args);
+    if (readsArgument(args, "entries")) {
+      batchSizes.push((args[1] as { entries: unknown[] }).entries.length);
+      controller.abort();
+    }
+    return result;
+  });
+
+  await assert.rejects(
+    shared.acquire(controller.signal, (acquired) => progress.push(acquired)),
+    /Icon acquisition was cancelled/u,
+  );
+  assert.deepEqual(batchSizes, [packLimitsIconCollectionV2.acquisitionBatchSize]);
+  assert.deepEqual(progress, []);
   await shared.control.stop();
 });
 

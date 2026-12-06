@@ -404,6 +404,101 @@ test("Director creation stays available without a target and restores attempts",
     assert.equal(controller.state?.attemptId, restored.attemptId);
 });
 
+test("Director creation starts fresh after a created attempt and preserves it", async () => {
+    const created = {
+      schemaVersion: 1,
+      lifetimeId: "11111111-1111-4111-8111-111111111111",
+      attemptId: "22222222-2222-4222-8222-222222222222",
+      requestId: "33333333-3333-4333-8333-333333333333",
+      kind: "pack",
+      proposalRevision: 1,
+      confirmationRevision: 1,
+      mode: "interactive",
+      modelId: "model",
+      draft: "Create the Azure Pack",
+      proposal: null,
+      details: null,
+      message: "",
+      status: "created",
+      stopped: false,
+      result: {
+        kind: "pack",
+        ownerId: "azure-pack",
+        packId: "azure-pack",
+        workspaceId: "azure-workspace",
+        warnings: [],
+      },
+    } satisfies DirectorCreationState;
+    const freshAttemptId = "44444444-4444-4444-8444-444444444444";
+    const stored: DirectorCreationState[] = [created];
+    const preparedRequests: Array<{
+      attemptId?: string;
+      kind?: "project" | "pack";
+      route?: string;
+    }> = [];
+    const controller = new DirectorCreationController({
+      load: async () => structuredClone(stored),
+      prepare: async (request) => {
+        preparedRequests.push(request);
+        const { result: _result, ...createdWithoutResult } = created;
+        const state: DirectorCreationState = {
+          ...createdWithoutResult,
+          attemptId: freshAttemptId,
+          requestId: "55555555-5555-4555-8555-555555555555",
+          lifetimeId: "66666666-6666-4666-8666-666666666666",
+          draft: request.message,
+          status: "review" as const,
+        };
+        stored.push(state);
+        return {
+          kind: "setup",
+          requestId: state.requestId,
+          attemptId: state.attemptId,
+          proposalRevision: state.proposalRevision,
+          disclosure: {
+            summary: "Set up a Pack",
+            message: request.message,
+            currentValues: {},
+            modelId: request.modelId,
+            mode: "interactive",
+          },
+        };
+      },
+      send: async () => { throw new Error("unused"); },
+      edit: async () => { throw new Error("unused"); },
+      confirm: async () => { throw new Error("unused"); },
+      stop: async () => { throw new Error("unused"); },
+    }, async () => undefined);
+    controller.adopt(structuredClone(created));
+
+    for (const request of [
+      {
+        message: "Create the Fluent UI Pack",
+        modelId: "model",
+        kind: "pack" as const,
+        attemptId: created.attemptId,
+      },
+      {
+        message: "Choose the Fluent UI Pack route",
+        modelId: "model",
+        route: "new-pack" as const,
+        attemptId: created.attemptId,
+      },
+    ]) {
+      controller.adopt(structuredClone(created));
+      await controller.prepare(request);
+      assert.equal(controller.prepared?.kind, "setup");
+    }
+
+    assert.equal(preparedRequests.length, 2);
+    assert.ok(preparedRequests.every((request) => request.attemptId === undefined));
+    assert.equal(stored.length, 3);
+    assert.equal(stored.filter((state) =>
+      state.attemptId === created.attemptId && state.status === "created").length, 1);
+    assert.equal(stored.filter((state) =>
+      state.attemptId === freshAttemptId && state.status === "review").length, 2);
+});
+
 test("Director creation timestamps remain fixed for the creation attempt", () => {
   const sentTimes = new Map<string, string>();
   const state = {

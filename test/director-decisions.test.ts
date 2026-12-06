@@ -700,3 +700,341 @@ test("browser approval answered in the originating chat immediately settles the 
   assert.equal(settled.selectedActionId, "allow-pack");
   assert.deepEqual(settled.actions, []);
 });
+
+test("scoped browser approvals resolve in one click without confirmation dialog and ignore double-clicks", async () => {
+  type FakeEl = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    type?: string;
+    disabled?: boolean;
+    id?: string;
+    dataset: Record<string, string>;
+    children: FakeEl[];
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    classList: { add: (...names: string[]) => void; contains: (name: string) => boolean };
+    setAttribute: (k: string, v: string) => void;
+    addEventListener: (ev: string, fn: () => void) => void;
+    append: (...nodes: FakeEl[]) => void;
+    click: () => void;
+  };
+  const makeEl = (tag: string): FakeEl => {
+    const classes = new Set<string>();
+    const el: FakeEl = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      attributes: {},
+      listeners: {},
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        contains: (name) => classes.has(name) || el.className.split(/\s+/u).includes(name),
+      },
+      setAttribute: (k, v) => { el.attributes[k] = v; },
+      addEventListener: (ev, fn) => {
+        el.listeners[ev] ??= [];
+        el.listeners[ev]!.push(fn);
+      },
+      append: (...nodes) => { el.children.push(...nodes); },
+      click: () => {
+        if (el.disabled) return;
+        for (const fn of el.listeners.click ?? []) fn();
+      },
+    };
+    return el;
+  };
+  (globalThis as unknown as { document: { createElement: (t: string) => FakeEl } }).document = {
+    createElement: makeEl,
+  };
+
+  const win = fakeWindow();
+  const browserApprovals = new BrowserOriginApprovalManager();
+  const packPrompt = browserApprovals.requestApproval(
+    win,
+    "https://iconcloud.design",
+    undefined,
+    "pack",
+    "pack:icon-workspace-x",
+  );
+  const componentPrompt = browserApprovals.requestComponentActionApproval(
+    win,
+    "https://portal.azure.com",
+    {
+      site: "portal.azure.com",
+      controlLabel: "Create",
+      action: "open",
+      inputKind: "click",
+      reason: "Open create blade",
+    },
+    undefined,
+    "pack",
+    "pack:icon-workspace-x",
+  );
+
+  const decisions = browserApprovals.listDecisions(win);
+  assert.equal(decisions.length, 2);
+
+  const findButtons = (node: FakeEl): FakeEl[] => {
+    const out: FakeEl[] = [];
+    if (node.tagName === "BUTTON") out.push(node);
+    for (const child of node.children) out.push(...findButtons(child));
+    return out;
+  };
+
+  const packDecision = decisions.find((d) => d.originScopeKey === "https://iconcloud.design")!;
+  assert.equal(packDecision.actions.some((a) => a.requiresConfirmation), false);
+
+  const componentDecision = decisions.find((d) => d.originScopeKey === "https://portal.azure.com")!;
+  const approveOnceAction = componentDecision.actions.find((a) => a.id === "approve-once");
+  assert.equal(approveOnceAction?.requiresConfirmation, true);
+
+  let confirmCalls = 0;
+  const resolvedActions: string[] = [];
+  const card = renderDirectorDecisionCard(packDecision, {
+    resolve: (_decision, action) => {
+      resolvedActions.push(action.id);
+    },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    confirm: () => {
+      confirmCalls += 1;
+    },
+  }) as unknown as FakeEl;
+
+  const buttons = findButtons(card).filter((b) => Boolean(b.dataset.decisionAction));
+  const allowBtn = buttons.find((b) => b.dataset.decisionAction === "allow-pack")!;
+  const denyBtn = buttons.find((b) => b.dataset.decisionAction === "deny")!;
+
+  allowBtn.click();
+  allowBtn.click();
+  denyBtn.click();
+
+  assert.equal(confirmCalls, 0);
+  assert.deepEqual(resolvedActions, ["allow-pack"]);
+  assert.equal(allowBtn.disabled, true);
+  assert.equal(denyBtn.disabled, true);
+
+  // Component-action approval retains confirmation before resolving.
+  let componentConfirmCalls = 0;
+  const componentResolved: string[] = [];
+  const componentCard = renderDirectorDecisionCard(componentDecision, {
+    resolve: (_decision, action) => {
+      componentResolved.push(action.id);
+    },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    confirm: (_d, _a, onConfirm) => {
+      componentConfirmCalls += 1;
+      onConfirm();
+    },
+  }) as unknown as FakeEl;
+  const approveOnceBtn = findButtons(componentCard).find((b) => b.dataset.decisionAction === "approve-once")!;
+  approveOnceBtn.click();
+  assert.equal(componentConfirmCalls, 1);
+  assert.deepEqual(componentResolved, ["approve-once"]);
+
+  // Rejected async resolve and synchronous throw both show an error alert and permit retry.
+  const findAlerts = (node: FakeEl): FakeEl[] => {
+    const out: FakeEl[] = [];
+    if (node.attributes.role === "alert") out.push(node);
+    for (const child of node.children) out.push(...findAlerts(child));
+    return out;
+  };
+  let attemptCount = 0;
+  const retryCard = renderDirectorDecisionCard(packDecision, {
+    resolve: async () => {
+      attemptCount += 1;
+      if (attemptCount === 1) throw new Error("network error");
+    },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+  }) as unknown as FakeEl;
+  const retryAllowBtn = findButtons(retryCard).find((b) => b.dataset.decisionAction === "allow-pack")!;
+  retryAllowBtn.click();
+  assert.equal(retryAllowBtn.disabled, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(retryAllowBtn.disabled, false);
+  const asyncAlerts = findAlerts(retryCard);
+  assert.equal(asyncAlerts.length, 1);
+  assert.equal(asyncAlerts[0]!.textContent, "network error");
+  retryAllowBtn.click();
+  assert.equal(attemptCount, 2);
+
+  let syncAttemptCount = 0;
+  const syncRetryCard = renderDirectorDecisionCard(packDecision, {
+    resolve: () => {
+      syncAttemptCount += 1;
+      if (syncAttemptCount === 1) throw new Error("sync failure");
+    },
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+  }) as unknown as FakeEl;
+  const syncRetryBtn = findButtons(syncRetryCard).find((b) => b.dataset.decisionAction === "allow-pack")!;
+  syncRetryBtn.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(syncRetryBtn.disabled, false);
+  const syncAlerts = findAlerts(syncRetryCard);
+  assert.equal(syncAlerts.length, 1);
+  assert.equal(syncAlerts[0]!.textContent, "sync failure");
+  syncRetryBtn.click();
+  assert.equal(syncAttemptCount, 2);
+
+  browserApprovals.resolve(win, packDecision.sourceId, false);
+  await packPrompt;
+  browserApprovals.resolve(win, componentDecision.sourceId, { choice: "skip" });
+  await componentPrompt;
+});
+
+test("completed decision cards collapse by default with accessible summary while pending cards stay expanded", () => {
+  type FakeEl = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    open?: boolean;
+    id?: string;
+    dataset: Record<string, string>;
+    children: FakeEl[];
+    attributes: Record<string, string>;
+    listeners: Record<string, Array<() => void>>;
+    classList: { add: (...names: string[]) => void; contains: (name: string) => boolean };
+    setAttribute: (k: string, v: string) => void;
+    addEventListener: (ev: string, fn: () => void) => void;
+    append: (...nodes: FakeEl[]) => void;
+  };
+  const makeEl = (tag: string): FakeEl => {
+    const classes = new Set<string>();
+    const el: FakeEl = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      dataset: {},
+      children: [],
+      attributes: {},
+      listeners: {},
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        contains: (name) => classes.has(name) || el.className.split(/\s+/u).includes(name),
+      },
+      setAttribute: (k, v) => { el.attributes[k] = v; },
+      addEventListener: (ev, fn) => {
+        el.listeners[ev] ??= [];
+        el.listeners[ev]!.push(fn);
+      },
+      append: (...nodes) => { el.children.push(...nodes); },
+    };
+    return el;
+  };
+  (globalThis as unknown as { document: { createElement: (t: string) => FakeEl } }).document = {
+    createElement: makeEl,
+  };
+
+  const findAll = (node: FakeEl, pred: (el: FakeEl) => boolean): FakeEl[] => {
+    const out: FakeEl[] = [];
+    if (pred(node)) out.push(node);
+    for (const child of node.children) out.push(...findAll(child, pred));
+    return out;
+  };
+
+  const actions = {
+    resolve: () => undefined,
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+  };
+
+  const pendingRecord: DirectorDecisionRecord = {
+    id: "browser-approval:pending-1",
+    sourceKind: "browser-approval",
+    sourceId: "pending-1",
+    owner: { id: "pack:p1", kind: "pack", label: "Azure Pack", routeKey: "pack:p1" },
+    question: "Allow access to iconcloud.design?",
+    reason: "Allow Demo Creator to open https://iconcloud.design.",
+    actions: [
+      { id: "allow-pack", label: "Allow for this Pack", tone: "positive" },
+      { id: "deny", label: "Do not allow", tone: "negative" },
+    ],
+    state: "pending",
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: true,
+  };
+
+  const pendingCard = renderDirectorDecisionCard(pendingRecord, actions, true) as unknown as FakeEl;
+  assert.equal(findAll(pendingCard, (el) => el.tagName === "DETAILS").length, 0);
+  assert.equal(findAll(pendingCard, (el) => el.tagName === "BUTTON" && Boolean(el.dataset.decisionAction)).length, 2);
+
+  for (const sourceKind of ["browser-approval", "worker-approval"] as const) {
+    for (const [state, outcome] of [
+      ["answered", "Approved"],
+      ["timed-out", "Timed out"],
+      ["stale", "Stale"],
+      ["cancelled", "Cancelled"],
+    ] as const) {
+      const settledRecord: DirectorDecisionRecord = {
+        ...pendingRecord,
+        sourceKind,
+        id: `${sourceKind}:${state}-1`,
+        state,
+        actionable: false,
+        actions: [],
+        redactedOutcome: outcome,
+      };
+      const card = renderDirectorDecisionCard(settledRecord, actions, true) as unknown as FakeEl;
+      assert.equal(card.classList.contains("decision-completed"), true);
+      const details = findAll(card, (el) => el.tagName === "DETAILS");
+      assert.equal(details.length, 1);
+      assert.notEqual(details[0]!.open, true);
+
+      const summaries = findAll(details[0]!, (el) => el.tagName === "SUMMARY");
+      assert.equal(summaries.length, 1);
+      const titleId = card.attributes["aria-labelledby"];
+      assert.ok(titleId);
+      assert.equal(findAll(summaries[0]!, (el) => el.id === titleId).length, 1);
+
+      const badges = findAll(summaries[0]!, (el) => el.classList.contains(`decision-state-${state}`));
+      assert.equal(badges.length, 1);
+      assert.equal(badges[0]!.textContent, outcome);
+
+      const bodyDetails = findAll(details[0]!, (el) => el.classList.contains("decision-body"));
+      assert.equal(bodyDetails.length, 1);
+      assert.equal(findAll(bodyDetails[0]!, (el) => el.tagName === "P" && el.textContent.includes("iconcloud.design")).length, 1);
+      assert.equal(findAll(bodyDetails[0]!, (el) => el.classList.contains("decision-chat-link")).length, 1);
+    }
+  }
+
+  // Failed approvals and records with errorMessage stay expanded so errors remain visible.
+  const failedApproval = renderDirectorDecisionCard({
+    ...pendingRecord,
+    id: "browser-approval:failed-1",
+    state: "failed",
+    actionable: false,
+    actions: [],
+    redactedOutcome: "Failed",
+    errorMessage: "Network failure",
+  }, actions, true) as unknown as FakeEl;
+  assert.equal(findAll(failedApproval, (el) => el.tagName === "DETAILS").length, 0);
+  assert.equal(findAll(failedApproval, (el) => el.attributes.role === "alert").length, 1);
+
+  // Non-approval records (pack-choice, project-question) keep their existing expanded presentation.
+  for (const nonApprovalKind of ["pack-choice", "project-question"] as const) {
+    const nonApprovalCard = renderDirectorDecisionCard({
+      ...pendingRecord,
+      sourceKind: nonApprovalKind,
+      id: `${nonApprovalKind}:answered-1`,
+      state: "answered",
+      actionable: false,
+      actions: [],
+      redactedOutcome: "Answered: Option A",
+    }, actions, true) as unknown as FakeEl;
+    assert.equal(nonApprovalCard.classList.contains("decision-completed"), false);
+    assert.equal(findAll(nonApprovalCard, (el) => el.tagName === "DETAILS").length, 0);
+  }
+});

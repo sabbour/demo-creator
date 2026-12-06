@@ -5602,6 +5602,81 @@ summary:focus-visible {
   margin: 0;
 }
 
+.pack-chat-origin-approval.decision-completed {
+  display: block;
+  padding: 0;
+}
+
+.decision-details {
+  margin: 0;
+}
+
+.decision-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--size80);
+  padding: var(--size60) var(--size100);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--borderRadiusMedium);
+}
+
+.decision-summary::-webkit-details-marker {
+  display: none;
+}
+
+.decision-summary:hover {
+  background: var(--colorNeutralBackground2);
+}
+
+.decision-summary-main {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 200px;
+  align-items: baseline;
+  gap: var(--size60);
+  flex-wrap: wrap;
+}
+
+.decision-summary-kind {
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.decision-summary-title {
+  color: var(--colorNeutralForeground1);
+  font-size: var(--fontSizeBase300);
+  font-weight: var(--fontWeightSemibold);
+  overflow-wrap: anywhere;
+}
+
+.decision-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--size60);
+  flex: 0 0 auto;
+}
+
+.decision-summary-chevron {
+  display: inline-block;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  transition: transform 120ms ease;
+}
+
+.decision-details[open] .decision-summary {
+  border-bottom: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium) var(--borderRadiusMedium) 0 0;
+  background: var(--colorNeutralBackground2);
+}
+
+.decision-details[open] .decision-summary-chevron {
+  transform: rotate(90deg);
+}
+
 .choice-list {
   display: flex;
   flex-wrap: wrap;
@@ -6188,20 +6263,23 @@ summary:focus-visible {
   flex: 1 1 auto;
   align-items: center;
   gap: var(--size60);
+  color: var(--colorNeutralForeground1);
+}
+
+.is-agent-driving .reference-browser-driver {
+  color: var(--colorBrandForeground1);
 }
 
 .reference-browser-driver-icon {
   width: 16px;
   height: 16px;
   flex: 0 0 16px;
-  color: var(--colorBrandForeground1);
 }
 
 .reference-browser-driver-label {
   max-width: 180px;
   flex: 0 0 auto;
-  color: var(--colorNeutralForeground1);
-  font-weight: 600;
+  font-weight: var(--fontWeightSemibold);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6219,7 +6297,7 @@ summary:focus-visible {
 
 .reference-browser-progress {
   width: 80px;
-  height: 2px;
+  height: var(--size40);
   flex: 0 1 80px;
   overflow: hidden;
   border-radius: var(--borderRadiusSmall);
@@ -6331,7 +6409,7 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--colorNeutralBackground3);
+  background: var(--colorNeutralBackground4);
 }
 
 .reference-browser-viewport.is-agent-controlled .reference-browser-page-frame {

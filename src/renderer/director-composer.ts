@@ -346,7 +346,12 @@ export class DirectorCreationController {
 
     async prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult> {
       this.error = "";
-      const result = await this.api.prepare(request);
+      const previous = this.state;
+      const safeRequest = previous?.status === "created" &&
+        request.attemptId === previous.attemptId
+        ? (({ attemptId: _attemptId, ...fresh }) => fresh)(request)
+        : request;
+      const result = await this.api.prepare(safeRequest);
       this.prepared = result;
       if (result.kind === "setup" && this.state?.attemptId !== result.attemptId) {
         this.state = null;

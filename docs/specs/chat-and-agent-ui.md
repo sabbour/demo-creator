@@ -2924,12 +2924,20 @@ Show pending and answered items separately.
 Main checks the exact source, owner, request lifetime and choice revision.
 The source settles the decision once, even if both views act together.
 Both views update from the source result, not from a local assumption.
-Canceling confirmation makes no decision. Distinguish stale, timed out,
-cancelled and failed from answered. Retain bounded, redacted answered history
-where the source does not already retain it. A failed history write does not
-repeat the action; refresh the source before retry. Navigation keeps a live
-request active when its source allows; otherwise show the cancellation.
-Restart never restores a live browser prompt or replays its action.
+Scoped browser site-access cards that already show the exact origin, owner,
+scope, and explicit allow or deny choices resolve on one click without a second
+confirmation dialog. Component-action approvals (`Approve once`) and other
+actions that require confirmation settle only after confirmation; canceling
+confirmation makes no decision. Pending decisions, `pack-choice` and
+`project-question` cards, and failed decisions with errors stay expanded.
+Completed approval cards (`browser-approval` and `worker-approval`) without
+errors collapse by default into a compact summary that expands to show the full
+details, owner, and outcome. Distinguish stale, timed out, cancelled and failed
+from answered. Retain bounded, redacted answered history where the source does
+not already retain it. A failed history write does not repeat the action;
+refresh the source before retry. Navigation keeps a live request active when
+its source allows; otherwise show the cancellation. Restart never restores a
+live browser prompt or replays its action.
 Follow [scoped permissions](./scoped-permissions.md#chief-director-decision-access-proposed)
 and keep Apply and other approvals on their existing paths.
 

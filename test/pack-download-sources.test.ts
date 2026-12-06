@@ -922,7 +922,7 @@ test("network policy enforces approvals, denies redirects to unpermitted/private
   assert.equal(cdnOk.ok, true);
   assert.equal(harness.approvalPrompts.length, 1);
 
-  // 4. Redirect to unpermitted host -> REDIRECT_BLOCKED, never hits evil-cdn.test, no prompt.
+  // 4. Redirect to unpermitted host prompts once; user denial -> SITE_DENIED, never hits evil-cdn.test, and repeat skips prompt.
   const redirUnpermitted = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
     tabId: "tab-1",
     url: "https://source-a.test/redirect-unpermitted",
@@ -930,10 +930,20 @@ test("network policy enforces approvals, denies redirects to unpermitted/private
     requestLinkedSiteApproval: true,
   });
   assert.equal(redirUnpermitted.ok, false);
-  assert.equal((redirUnpermitted.error as { code: string; host: string }).code, "REDIRECT_BLOCKED");
+  assert.equal((redirUnpermitted.error as { code: string; host: string }).code, "SITE_DENIED");
   assert.equal((redirUnpermitted.error as { host: string }).host, "evil-cdn.test");
   assert.equal(requestedUrls.some((u) => u.includes("evil-cdn.test")), false);
-  assert.equal(harness.approvalPrompts.length, 1);
+  assert.equal(harness.approvalPrompts.length, 2);
+  assert.equal(harness.approvalPrompts[1], "https://evil-cdn.test");
+
+  const redirUnpermittedRepeat = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://source-a.test/redirect-unpermitted",
+    format: "zip",
+  });
+  assert.equal(redirUnpermittedRepeat.ok, false);
+  assert.equal((redirUnpermittedRepeat.error as { code: string }).code, "SITE_DENIED");
+  assert.equal(harness.approvalPrompts.length, 2);
 
   // 5. Redirect to private IP -> REDIRECT_BLOCKED.
   const redirPrivate = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
@@ -2131,4 +2141,363 @@ test("serializes parallel calls without BUSY, reports actionable BUSY/INVALID_IN
   assert.match(busyErr.message, /Another download operation for this Pack is running; call again after it finishes\./u);
   (slowResolve as (() => void) | null)?.();
   await firstSlow;
+});
+
+test("redirect approval prompts for exact origin, resumes download, enforces pre-prompt guards, honors all-sites/autopilot, handles stale/cancel, and excludes approval wait from download timeout", async (t) => {
+  const validZip = buildSyntheticZip([
+    { name: "SVG/home.svg", data: VALID_SVG("home") },
+    { name: "SVG/settings.svg", data: VALID_SVG("settings") },
+  ]);
+
+  // 1. Live GitHub -> codeload.github.com redirect: prompts once for exact origin, resumes, and imports icons.
+  const requested1: string[] = [];
+  const h1 = await createPackHarness({
+    pageUrl: "https://github.com/microsoft/fluentui-system-icons",
+    approvedOrigins: ["https://github.com"],
+    links: [
+      { url: "https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip", selector: "a#zip" },
+      { url: "https://github.com/redirect-chain", selector: "a#chain" },
+      { url: "https://github.com/redirect-ftp", selector: "a#ftp" },
+      { url: "https://github.com/redirect-private", selector: "a#priv" },
+      { url: "https://github.com/redirect-downgrade", selector: "a#down" },
+    ],
+    requestApprovalOutcome: true,
+    iconHopTransport: async ({ url }) => {
+      requested1.push(url.href);
+      if (url.href === "https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip") {
+        return { status: 302, headers: { location: "https://codeload.github.com/microsoft/fluentui-system-icons/zip/refs/heads/main" } };
+      }
+      if (url.href === "https://codeload.github.com/microsoft/fluentui-system-icons/zip/refs/heads/main") {
+        return {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(validZip.byteLength) },
+          body: validZip,
+        };
+      }
+      if (url.href === "https://github.com/redirect-chain") {
+        return { status: 302, headers: { location: "https://redir-1.test/step" } };
+      }
+      if (url.href === "https://redir-1.test/step") {
+        return { status: 302, headers: { location: "https://redir-2.test/final.zip" } };
+      }
+      if (url.href === "https://redir-2.test/final.zip") {
+        return {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(validZip.byteLength) },
+          body: validZip,
+        };
+      }
+      if (url.href === "https://github.com/redirect-ftp") {
+        return { status: 302, headers: { location: "ftp://files.test/icons.zip" } };
+      }
+      if (url.href === "https://github.com/redirect-private") {
+        return { status: 302, headers: { location: "https://127.0.0.1/icons.zip" } };
+      }
+      if (url.href === "https://github.com/redirect-downgrade") {
+        return { status: 302, headers: { location: "http://codeload.github.com/icons.zip" } };
+      }
+      return { status: 404, headers: {} };
+    },
+  });
+  t.after(h1.cleanup);
+
+  const fetched = await runTool(h1.service, h1.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip",
+    format: "zip",
+  });
+  assert.equal(fetched.ok, true, JSON.stringify(fetched));
+  assert.deepEqual(h1.approvalPrompts, ["https://codeload.github.com"]);
+  assert.equal(h1.approvedOrigins.has("https://codeload.github.com"), true);
+  assert.equal(h1.approvedOrigins.has("https://unrelated.github.com"), false);
+
+  const listed = await runTool(h1.service, h1.window, "pack_list_archive_entries", { fileId: fetched.fileId });
+  assert.equal(listed.ok, true);
+  const plan = await runTool(h1.service, h1.window, "pack_import_source_icons", {
+    action: "plan",
+    sourceId: listed.archiveId,
+    selection: { includeGlobs: ["SVG/**/*.svg"] },
+  });
+  assert.equal(plan.ok, true);
+  const committed = await runTool(h1.service, h1.window, "pack_import_source_icons", {
+    action: "commit",
+    planId: plan.planId,
+  });
+  assert.equal(committed.ok, true);
+  assert.equal(committed.addedCount, 2);
+
+  // 2. Sequential new origins in redirect chain prompt once per previously unapproved origin.
+  const chainRes = await runTool(h1.service, h1.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/redirect-chain",
+    format: "zip",
+  });
+  assert.equal(chainRes.ok, true, JSON.stringify(chainRes));
+  assert.deepEqual(h1.approvalPrompts, [
+    "https://codeload.github.com",
+    "https://redir-1.test",
+    "https://redir-2.test",
+  ]);
+
+  // 3. Pre-prompt guards reject scheme, private IP, and HTTPS->HTTP downgrade with REDIRECT_BLOCKED without prompting.
+  const promptCountBeforeGuards = h1.approvalPrompts.length;
+  for (const guardUrl of [
+    "https://github.com/redirect-ftp",
+    "https://github.com/redirect-private",
+    "https://github.com/redirect-downgrade",
+  ]) {
+    const res = await runTool(h1.service, h1.window, "pack_fetch_source_file", {
+      tabId: "tab-1",
+      url: guardUrl,
+      format: "zip",
+    });
+    assert.equal(res.ok, false);
+    assert.equal((res.error as { code: string }).code, "REDIRECT_BLOCKED");
+  }
+  assert.equal(h1.approvalPrompts.length, promptCountBeforeGuards);
+  assert.equal(requested1.some((u) => u.includes("127.0.0.1") || u.startsWith("ftp://") || u.startsWith("http://")), false);
+
+  // 4. Denied redirect leaves no scratch residue and repeats without re-prompting.
+  const hDeny = await createPackHarness({
+    pageUrl: "https://github.com/org/repo",
+    approvedOrigins: ["https://github.com"],
+    links: [{ url: "https://github.com/org/repo/archive/main.zip", selector: "a#zip" }],
+    requestApprovalOutcome: false,
+    iconHopTransport: async ({ url }) => {
+      if (url.hostname === "github.com") {
+        return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
+      }
+      throw new Error("Should not fetch denied redirect target");
+    },
+  });
+  t.after(hDeny.cleanup);
+
+  const denied1 = await runTool(hDeny.service, hDeny.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/org/repo/archive/main.zip",
+    format: "zip",
+  });
+  assert.equal(denied1.ok, false);
+  assert.equal((denied1.error as { code: string; host: string }).code, "SITE_DENIED");
+  assert.equal((denied1.error as { host: string }).host, "codeload.github.com");
+  assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
+
+  const denied2 = await runTool(hDeny.service, hDeny.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/org/repo/archive/main.zip",
+    format: "zip",
+  });
+  assert.equal(denied2.ok, false);
+  assert.equal((denied2.error as { code: string }).code, "SITE_DENIED");
+  assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
+  // Verify no scratch files remain.
+  const scratchExists = await access(hDeny.service.scratchRoot).then(() => true, () => false);
+  if (scratchExists) {
+    const entries = await readdir(hDeny.service.scratchRoot, { recursive: true });
+    assert.equal(entries.some((e) => String(e).endsWith(".part") || String(e).endsWith(".bin")), false);
+  }
+
+  // 5. Real BrowserAgentControl: Allow-all skips prompt, while Autopilot without Allow-all still prompts.
+  for (const allowAll of [false, true]) {
+    const rootCtrl = path.join(process.cwd(), "test", `.test-work-ctrl-redir-${randomUUID()}`);
+    await mkdir(rootCtrl, { recursive: true });
+    t.after(() => rm(rootCtrl, { recursive: true, force: true }));
+    const win = { isDestroyed: () => false } as ReferenceBrowserWindow;
+    const scopeKey = `pack:ws-${allowAll ? "all" : "auto"}`;
+    const prompts: string[] = [];
+    const owner: BrowserOwnerToken = {
+      kind: "pack",
+      id: `ws-${allowAll ? "all" : "auto"}`,
+      generation: 1,
+      packScopeKey: scopeKey,
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => null,
+      onStateChanged: () => {},
+      getOwnerToken: () => owner,
+      isPackBrowserAllSitesEnabled: () => allowAll,
+      requestOriginApproval: async ({ origin }) => {
+        prompts.push(origin);
+        return { approved: true };
+      },
+    });
+    control.approveOrigin("https://github.com", owner);
+    const svc = new PackDownloadSourceService({
+      userDataDirectory: rootCtrl,
+      decodeImage: () => ({ width: 24, height: 24 }),
+      resolveWorkspaceContext: () => ({
+        workspaceId: owner.id,
+        ownerGeneration: 1,
+        requestId: "req-1",
+        draftRevision: 0,
+        existingAssetCount: 0,
+        existingAssetBytes: 0,
+        existingAssetNames: new Set(),
+        importIcons: async () => ({ addedCount: 0, inventoryCount: 0 }),
+      }),
+      browserHost: {
+        getPackDownloadPageContext: (_w, tabId) => ({
+          browserId: "b1",
+          generation: 1,
+          tabId,
+          pageUrl: "https://github.com/org/repo",
+          origin: "https://github.com",
+          scopeKey,
+          approved: true,
+          denied: false,
+        }),
+        findPackDownloadLink: async (_w, _tabId, targetUrl) => ({ matchedUrl: targetUrl, selector: "a#zip" }),
+        isOriginApprovedForPack: (_w, u, s) => control.isOriginApprovedForPack(u, s),
+        isSiteDeniedForPack: (_w, s, u) => control.isSiteDeniedForPack(s, u),
+        isPackDownloadOriginPermitted: (_w, s, r, u) => control.isPackDownloadOriginPermitted(s, r, u),
+        getPackDownloadPermittedOrigins: (_w, s, r) => control.getPackDownloadPermittedOrigins(s, r),
+        ensurePackOriginApproved: (_w, u, s) => control.ensurePackOriginApproved(u, s),
+        getDownloadTransportOptions: () => ({
+          dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          iconHopTransport: async ({ url }) => {
+            if (url.hostname === "github.com") {
+              return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
+            }
+            return {
+              status: 200,
+              headers: { "content-type": "application/zip", "content-length": String(validZip.byteLength) },
+              body: validZip,
+            };
+          },
+        }),
+      },
+    });
+
+    const res = await runTool(svc, win, "pack_fetch_source_file", {
+      tabId: "tab-1",
+      url: "https://github.com/org/repo/archive/main.zip",
+      format: "zip",
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.deepEqual(prompts, allowAll ? [] : ["https://codeload.github.com"]);
+  }
+
+  // 6. Stale owner and cancellation while waiting for redirect approval stop cleanly with no target fetch.
+  for (const mode of ["stale-owner", "cancel"] as const) {
+    let fetchedTarget = false;
+    let releasePrompt!: () => void;
+    const promptEntered = new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    });
+    const rootWait = path.join(process.cwd(), "test", `.test-work-wait-${randomUUID()}`);
+    await mkdir(rootWait, { recursive: true });
+    t.after(() => rm(rootWait, { recursive: true, force: true }));
+    const win = { isDestroyed: () => false } as ReferenceBrowserWindow;
+    let ownerGen = 1;
+    const abortCtrl = new AbortController();
+    let resolveApproval!: () => void;
+
+    const svc = new PackDownloadSourceService({
+      userDataDirectory: rootWait,
+      decodeImage: () => ({ width: 24, height: 24 }),
+      resolveWorkspaceContext: () => ({
+        workspaceId: "ws-wait",
+        ownerGeneration: ownerGen,
+        requestId: "req-wait",
+        draftRevision: 0,
+        existingAssetCount: 0,
+        existingAssetBytes: 0,
+        existingAssetNames: new Set(),
+        signal: abortCtrl.signal,
+        importIcons: async () => ({ addedCount: 0, inventoryCount: 0 }),
+      }),
+      browserHost: {
+        getPackDownloadPageContext: (_w, tabId) => ({
+          browserId: "b1", generation: 1, tabId,
+          pageUrl: "https://github.com/org/repo", origin: "https://github.com",
+          scopeKey: "pack:ws-wait", approved: true, denied: false,
+        }),
+        findPackDownloadLink: async (_w, _tabId, targetUrl) => ({ matchedUrl: targetUrl, selector: "a#zip" }),
+        isOriginApprovedForPack: (_w, u) => new URL(u).origin === "https://github.com",
+        isSiteDeniedForPack: () => false,
+        isPackDownloadOriginPermitted: (_w, _s, _r, u) => new URL(u).origin === "https://github.com",
+        getPackDownloadPermittedOrigins: () => ["https://github.com"],
+        ensurePackOriginApproved: async () => {
+          releasePrompt();
+          await new Promise<void>((resolve) => { resolveApproval = resolve; });
+        },
+        getDownloadTransportOptions: () => ({
+          dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          iconHopTransport: async ({ url }) => {
+            if (url.hostname === "github.com") {
+              return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
+            }
+            fetchedTarget = true;
+            return { status: 200, headers: { "content-type": "application/zip" }, body: validZip };
+          },
+        }),
+      },
+    });
+
+    const pending = runTool(svc, win, "pack_fetch_source_file", {
+      tabId: "tab-1",
+      url: "https://github.com/org/repo/archive/main.zip",
+      format: "zip",
+    });
+    await promptEntered;
+    if (mode === "stale-owner") ownerGen = 2;
+    else abortCtrl.abort();
+    resolveApproval();
+
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal((res.error as { code: string }).code, "CANCELLED");
+    assert.equal(fetchedTarget, false);
+  }
+
+  // 7. Slow human approval (> totalDownloadTimeoutMs) does not expire active download, while slow network transfer still times out.
+  let delayNextNetworkHopMs = 0;
+  const hSlowApproval = await createPackHarness({
+    pageUrl: "https://github.com/org/repo",
+    approvedOrigins: ["https://github.com"],
+    links: [
+      { url: "https://github.com/org/repo/archive/fast.zip", selector: "a#fast" },
+      { url: "https://github.com/org/repo/archive/slow-net.zip", selector: "a#slow" },
+    ],
+    limits: { totalDownloadTimeoutMs: 80, inactivityTimeoutMs: 80 },
+    iconHopTransport: async ({ url }) => {
+      if (url.hostname === "github.com") {
+        return { status: 302, headers: { location: `https://codeload.github.com${url.pathname}` } };
+      }
+      if (delayNextNetworkHopMs > 0) {
+        await new Promise((r) => setTimeout(r, delayNextNetworkHopMs));
+      }
+      return {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(validZip.byteLength) },
+        body: validZip,
+      };
+    },
+  });
+  t.after(hSlowApproval.cleanup);
+
+  const origEnsure = hSlowApproval.service["options"].browserHost.ensurePackOriginApproved;
+  hSlowApproval.service["options"].browserHost.ensurePackOriginApproved = async (win, origin, scope) => {
+    await new Promise((r) => setTimeout(r, 130));
+    hSlowApproval.approvedOrigins.add(origin);
+    void origEnsure;
+    void win;
+    void scope;
+  };
+
+  const slowApprovalOk = await runTool(hSlowApproval.service, hSlowApproval.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/org/repo/archive/fast.zip",
+    format: "zip",
+  });
+  assert.equal(slowApprovalOk.ok, true, JSON.stringify(slowApprovalOk));
+
+  delayNextNetworkHopMs = 150;
+  const slowNetTimeout = await runTool(hSlowApproval.service, hSlowApproval.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://github.com/org/repo/archive/slow-net.zip",
+    format: "zip",
+  });
+  assert.equal(slowNetTimeout.ok, false);
+  assert.equal((slowNetTimeout.error as { code: string }).code, "TIMEOUT");
 });

@@ -1352,37 +1352,18 @@ export class PackDownloadSourceService {
             host: parsedTarget.hostname,
           });
         }
-        try {
-          await this.options.browserHost.ensurePackOriginApproved(
-            window,
-            targetOrigin,
-            pageCtx.scopeKey,
-          );
-        } catch {
-          if (this.options.browserHost.isSiteDeniedForPack(window, pageCtx.scopeKey, targetOrigin)) {
-            throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
-              host: parsedTarget.hostname,
-            });
-          }
-          throw new PackDownloadSourceError("SOURCE_NOT_APPROVED", "This site is not allowed for this Pack.", {
-            host: parsedTarget.hostname,
-          });
-        }
-        if (this.options.browserHost.isSiteDeniedForPack(window, pageCtx.scopeKey, targetOrigin)) {
-          throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
-            host: parsedTarget.hostname,
-          });
-        }
-        if (!this.options.browserHost.isPackDownloadOriginPermitted(
+        await this.ensureOriginApprovedForPackDownload({
           window,
-          pageCtx.scopeKey,
-          pageCtx.origin,
-          targetOrigin,
-        )) {
-          throw new PackDownloadSourceError("SOURCE_NOT_APPROVED", "This site is not allowed for this Pack.", {
-            host: parsedTarget.hostname,
-          });
-        }
+          scopeKey: pageCtx.scopeKey,
+          origin: targetOrigin,
+          hostname: parsedTarget.hostname,
+          tabId: args.tabId,
+          pageCtx,
+          context,
+          signal,
+          staleErrorCode: "STALE_HANDLE",
+          staleMessage: "The Pack workspace changed before download.",
+        });
       }
 
       if (signal.aborted) {
@@ -1409,6 +1390,7 @@ export class PackDownloadSourceService {
       );
       permittedOrigins.add(pageCtx.origin);
       permittedOrigins.add(targetOrigin);
+      const approvedRedirectOrigins = new Set<string>();
 
       await mkdir(this.scratchRoot, { recursive: true, mode: 0o700 });
       await mkdir(state.scratchDir, { recursive: true, mode: 0o700 });
@@ -1448,6 +1430,21 @@ export class PackDownloadSourceService {
             pageCtx.origin,
             origin,
           ),
+        approveRedirectOrigin: async (redirectOrigin: string, redirectHostname: string) => {
+          await this.ensureOriginApprovedForPackDownload({
+            window,
+            scopeKey: pageCtx.scopeKey,
+            origin: redirectOrigin,
+            hostname: redirectHostname,
+            tabId: args.tabId,
+            pageCtx,
+            context,
+            signal,
+            staleErrorCode: "CANCELLED",
+            staleMessage: "The Pack workspace changed during download.",
+          });
+          approvedRedirectOrigins.add(redirectOrigin);
+        },
         assertStillCurrent: () => {
           const latest = this.options.resolveWorkspaceContext(window);
           if (!latest || latest.workspaceId !== context.workspaceId ||
@@ -1464,6 +1461,23 @@ export class PackDownloadSourceService {
             shareGeneration: pageCtx.generation,
             pageUrl: pageCtx.pageUrl,
           });
+          for (const redirectOrigin of approvedRedirectOrigins) {
+            if (this.options.browserHost.isSiteDeniedForPack(window, pageCtx.scopeKey, redirectOrigin)) {
+              throw new PackDownloadSourceError("SITE_DENIED", "The download site is not allowed for this Pack.", {
+                host: new URL(redirectOrigin).hostname,
+              });
+            }
+            if (!this.options.browserHost.isPackDownloadOriginPermitted(
+              window,
+              pageCtx.scopeKey,
+              pageCtx.origin,
+              redirectOrigin,
+            )) {
+              throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download host is no longer permitted for this Pack.", {
+                host: new URL(redirectOrigin).hostname,
+              });
+            }
+          }
         },
       });
 
@@ -1531,6 +1545,104 @@ export class PackDownloadSourceService {
     });
   }
 
+  private async ensureOriginApprovedForPackDownload(params: {
+    window: ReferenceBrowserWindow;
+    scopeKey: string;
+    origin: string;
+    hostname: string;
+    tabId: string;
+    pageCtx: PackDownloadPageContext;
+    context: PackDownloadWorkspaceContext;
+    signal: AbortSignal;
+    staleErrorCode: "STALE_HANDLE" | "CANCELLED";
+    staleMessage: string;
+  }): Promise<void> {
+    if (this.options.browserHost.isSiteDeniedForPack(params.window, params.scopeKey, params.origin)) {
+      throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
+        host: params.hostname,
+      });
+    }
+    try {
+      await this.options.browserHost.ensurePackOriginApproved(
+        params.window,
+        params.origin,
+        params.scopeKey,
+      );
+    } catch (error) {
+      if (error instanceof PackDownloadSourceError) throw error;
+      if (params.signal.aborted) {
+        throw new PackDownloadSourceError("CANCELLED", "Download stopped.");
+      }
+      const latest = this.options.resolveWorkspaceContext(params.window);
+      if (!latest || latest.workspaceId !== params.context.workspaceId ||
+          latest.ownerGeneration !== params.context.ownerGeneration) {
+        throw new PackDownloadSourceError(params.staleErrorCode, params.staleMessage);
+      }
+      let afterPage: PackDownloadPageContext;
+      try {
+        afterPage = this.options.browserHost.getPackDownloadPageContext(params.window, params.tabId);
+      } catch {
+        throw new PackDownloadSourceError("STALE_HANDLE", "The shared browser page is no longer available.");
+      }
+      if (afterPage.browserId !== params.pageCtx.browserId ||
+          afterPage.generation !== params.pageCtx.generation ||
+          afterPage.pageUrl !== params.pageCtx.pageUrl ||
+          afterPage.denied ||
+          !afterPage.approved) {
+        throw new PackDownloadSourceError("STALE_HANDLE", "The shared browser page changed. Re-check the page and try again.");
+      }
+      if (this.options.browserHost.isSiteDeniedForPack(params.window, params.scopeKey, params.origin)) {
+        throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
+          host: params.hostname,
+        });
+      }
+      if (error instanceof Error && error.name === "BrowserOriginApprovalTimeoutError") {
+        throw new PackDownloadSourceError("TIMEOUT", error.message, {
+          host: params.hostname,
+        });
+      }
+      throw new PackDownloadSourceError("SOURCE_NOT_APPROVED", "This site is not allowed for this Pack.", {
+        host: params.hostname,
+      });
+    }
+    if (params.signal.aborted) {
+      throw new PackDownloadSourceError("CANCELLED", "Download stopped.");
+    }
+    const latest = this.options.resolveWorkspaceContext(params.window);
+    if (!latest || latest.workspaceId !== params.context.workspaceId ||
+        latest.ownerGeneration !== params.context.ownerGeneration) {
+      throw new PackDownloadSourceError(params.staleErrorCode, params.staleMessage);
+    }
+    let afterPage: PackDownloadPageContext;
+    try {
+      afterPage = this.options.browserHost.getPackDownloadPageContext(params.window, params.tabId);
+    } catch {
+      throw new PackDownloadSourceError("STALE_HANDLE", "The shared browser page is no longer available.");
+    }
+    if (afterPage.browserId !== params.pageCtx.browserId ||
+        afterPage.generation !== params.pageCtx.generation ||
+        afterPage.pageUrl !== params.pageCtx.pageUrl ||
+        afterPage.denied ||
+        !afterPage.approved) {
+      throw new PackDownloadSourceError("STALE_HANDLE", "The shared browser page changed. Re-check the page and try again.");
+    }
+    if (this.options.browserHost.isSiteDeniedForPack(params.window, params.scopeKey, params.origin)) {
+      throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
+        host: params.hostname,
+      });
+    }
+    if (!this.options.browserHost.isPackDownloadOriginPermitted(
+      params.window,
+      params.scopeKey,
+      params.pageCtx.origin,
+      params.origin,
+    )) {
+      throw new PackDownloadSourceError("SOURCE_NOT_APPROVED", "This site is not allowed for this Pack.", {
+        host: params.hostname,
+      });
+    }
+  }
+
   private async downloadWithRedirects(params: {
     initialUrl: string;
     referringProtocol: string;
@@ -1558,9 +1670,11 @@ export class PackDownloadSourceService {
     createConnection?: http.ClientRequestArgs["createConnection"];
     onProgress: (receivedBytes: number, totalBytes: number | null) => void;
     isOriginPermitted?: (origin: string) => boolean;
+    approveRedirectOrigin?: (origin: string, hostname: string) => Promise<void>;
     assertStillCurrent: () => void;
   }): Promise<{ finalUrl: string; sizeBytes: number; sha256: string }> {
     const startMs = Date.now();
+    let pausedApprovalMs = 0;
     let currentUrl = params.initialUrl;
     let sawHttps = params.referringProtocol === "https:";
     const lookupFn = params.dnsLookup ?? ((hostname, opts) => dns.lookup(hostname, opts));
@@ -1571,7 +1685,7 @@ export class PackDownloadSourceService {
       }
       params.assertStillCurrent();
 
-      const elapsed = Date.now() - startMs;
+      const elapsed = Date.now() - startMs - pausedApprovalMs;
       const remainingTotalMs = this.limits.totalDownloadTimeoutMs - elapsed;
       if (remainingTotalMs <= 0) {
         throw new PackDownloadSourceError("TIMEOUT", "The download exceeded the 120-second time limit.");
@@ -1597,9 +1711,29 @@ export class PackDownloadSourceService {
         ? params.isOriginPermitted(parsed.origin)
         : params.permittedOrigins.has(parsed.origin);
       if (!originPermitted) {
-        throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download redirected outside the permitted sites.", {
-          host: parsed.hostname,
-        });
+        if (!params.approveRedirectOrigin) {
+          throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download redirected outside the permitted sites.", {
+            host: parsed.hostname,
+          });
+        }
+        const approvalWaitStart = Date.now();
+        try {
+          await params.approveRedirectOrigin(parsed.origin, parsed.hostname);
+        } finally {
+          pausedApprovalMs += Date.now() - approvalWaitStart;
+        }
+        if (params.signal.aborted) {
+          throw new PackDownloadSourceError("CANCELLED", "Download stopped.");
+        }
+        params.assertStillCurrent();
+        const permittedAfter = params.isOriginPermitted
+          ? params.isOriginPermitted(parsed.origin)
+          : params.permittedOrigins.has(parsed.origin);
+        if (!permittedAfter) {
+          throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download redirected outside the permitted sites.", {
+            host: parsed.hostname,
+          });
+        }
       }
       if (parsed.protocol === "https:") {
         sawHttps = true;

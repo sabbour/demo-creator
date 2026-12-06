@@ -3172,8 +3172,18 @@ export class BrowserAgentControl {
             if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
             if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
             this.assertCurrentShare(activeGeneration, currentBrowserId);
-            const batch = [...unresolved.values()];
-            const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
+            const pending = [...unresolved.values()];
+            for (let batchOffset = 0;
+              batchOffset < pending.length;
+              batchOffset += packLimitsIconCollectionV2.acquisitionBatchSize) {
+              if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+              if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
+              this.assertCurrentShare(activeGeneration, currentBrowserId);
+              const batch = pending.slice(
+                batchOffset,
+                batchOffset + packLimitsIconCollectionV2.acquisitionBatchSize,
+              );
+              const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
               type Inspected = {
                 element: Element;
                 kind: "image" | "svg" | null;
@@ -3428,137 +3438,141 @@ export class BrowserAgentControl {
                 kind: item.kind,
               })),
               iconSelector,
-            });
-            const byId = new Map(batch.map((item) => [item.stableId, item]));
-            const imageTasks: Array<{
-              item: StoredDiscoveredIcon;
-              sourceUrl: string;
-            }> = [];
-            for (const extractedEntry of extracted) {
-              const item = byId.get(extractedEntry.stableId)!;
-              const entry = "svgCandidates" in extractedEntry
-                ? (() => {
-                    const matches = item.contentHash
-                      ? extractedEntry.svgCandidates.filter((candidate) =>
-                        createHash("sha256").update(candidate.identityContent).digest("hex") ===
-                        item.contentHash)
-                      : [];
-                    const match = matches[0];
-                    if (!match) return null;
-                    return {
-                      stableId: extractedEntry.stableId,
-                      kind: "svg" as const,
-                      content: match.content,
-                      identityContent: match.identityContent,
-                      sourceUrl: null,
-                    };
-                  })()
-                : extractedEntry;
-              if ("error" in extractedEntry) {
-                failures.set(item.stableId, extractedEntry.error);
-                continue;
-              }
-              if (!entry) {
-                failures.set(item.stableId, item.contentHash
-                  ? "SVG content changed"
-                  : "selector did not resolve uniquely");
-                continue;
-              }
-              if (entry.kind !== item.kind) {
-                failures.set(item.stableId, "element type changed");
-                continue;
-              }
-              if (entry.kind === "svg") {
-                if (item.contentHash &&
-                    createHash("sha256").update(entry.identityContent).digest("hex") !== item.contentHash) {
-                  failures.set(item.stableId, "SVG content changed");
+              });
+              if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+              if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
+              this.assertCurrentShare(activeGeneration, currentBrowserId);
+              const byId = new Map(batch.map((item) => [item.stableId, item]));
+              const imageTasks: Array<{
+                item: StoredDiscoveredIcon;
+                sourceUrl: string;
+              }> = [];
+              for (const extractedEntry of extracted) {
+                const item = byId.get(extractedEntry.stableId)!;
+                const entry = "svgCandidates" in extractedEntry
+                  ? (() => {
+                      const matches = item.contentHash
+                        ? extractedEntry.svgCandidates.filter((candidate) =>
+                          createHash("sha256").update(candidate.identityContent).digest("hex") ===
+                          item.contentHash)
+                        : [];
+                      const match = matches[0];
+                      if (!match) return null;
+                      return {
+                        stableId: extractedEntry.stableId,
+                        kind: "svg" as const,
+                        content: match.content,
+                        identityContent: match.identityContent,
+                        sourceUrl: null,
+                      };
+                    })()
+                  : extractedEntry;
+                if ("error" in extractedEntry) {
+                  failures.set(item.stableId, extractedEntry.error);
                   continue;
                 }
-                const bytes = new TextEncoder().encode(entry.content);
-                if (!bytes.byteLength || bytes.byteLength > packLimitsIconCollectionV2.fileBytes) {
-                  throw new Error(`The approved icon "${item.name}" exceeds the file byte limit.`);
+                if (!entry) {
+                  failures.set(item.stableId, item.contentHash
+                    ? "SVG content changed"
+                    : "selector did not resolve uniquely");
+                  continue;
                 }
-                totalBytes += bytes.byteLength;
-                if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
-                  throw new Error("The acquired icons exceed the collection byte limit.");
+                if (entry.kind !== item.kind) {
+                  failures.set(item.stableId, "element type changed");
+                  continue;
                 }
-                targetResults.set(item.stableId, {
-                  stableId: item.stableId,
-                  name: item.name,
-                  selector: item.selector,
-                  pageUrl: item.pageUrl,
-                  categoryPath: item.categoryPath,
-                  ...(item.keywords ? { keywords: item.keywords } : {}),
-                  sourceName: item.sourceName || item.displayName,
-                  sourceUrl: null,
-                  mime: "image/svg+xml",
-                  bytes,
-                });
-                unresolved.delete(item.stableId);
-              } else {
-                const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
-                if (!isAllowedPublicReferenceUrl(sourceUrl) ||
-                    (!(owner?.kind === "pack" && this.isPackAllSitesActive()) &&
-                      !permittedAssetOrigins.has(new URL(sourceUrl).origin))) {
-                  throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
+                if (entry.kind === "svg") {
+                  if (item.contentHash &&
+                      createHash("sha256").update(entry.identityContent).digest("hex") !== item.contentHash) {
+                    failures.set(item.stableId, "SVG content changed");
+                    continue;
+                  }
+                  const bytes = new TextEncoder().encode(entry.content);
+                  if (!bytes.byteLength || bytes.byteLength > packLimitsIconCollectionV2.fileBytes) {
+                    throw new Error(`The approved icon "${item.name}" exceeds the file byte limit.`);
+                  }
+                  totalBytes += bytes.byteLength;
+                  if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
+                    throw new Error("The acquired icons exceed the collection byte limit.");
+                  }
+                  targetResults.set(item.stableId, {
+                    stableId: item.stableId,
+                    name: item.name,
+                    selector: item.selector,
+                    pageUrl: item.pageUrl,
+                    categoryPath: item.categoryPath,
+                    ...(item.keywords ? { keywords: item.keywords } : {}),
+                    sourceName: item.sourceName || item.displayName,
+                    sourceUrl: null,
+                    mime: "image/svg+xml",
+                    bytes,
+                  });
+                  unresolved.delete(item.stableId);
+                } else {
+                  const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
+                  if (!isAllowedPublicReferenceUrl(sourceUrl) ||
+                      (!(owner?.kind === "pack" && this.isPackAllSitesActive()) &&
+                        !permittedAssetOrigins.has(new URL(sourceUrl).origin))) {
+                    throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
+                  }
+                  imageTasks.push({ item, sourceUrl });
                 }
-                imageTasks.push({ item, sourceUrl });
               }
-            }
-            const extractionAllowHttp = new URL(extractionPage.url()).protocol === "http:" &&
-              new URL(stored.rootOrigin).protocol === "http:";
-            for (let offset = 0;
-              offset < imageTasks.length;
-              offset += packLimitsIconCollectionV2.acquisitionConcurrency) {
-              const chunk = imageTasks.slice(
-                offset,
-                offset + packLimitsIconCollectionV2.acquisitionConcurrency,
-              );
-              const fetched = await Promise.all(chunk.map(async ({ item, sourceUrl }) => {
-                const { mime, bytes, finalUrl } = await abortable(
-                  this.fetchPermittedIconBytes(
-                    sourceUrl,
-                    permittedAssetOrigins,
-                    packLimitsIconCollectionV2.fileBytes,
-                    item.name,
-                    options?.signal,
-                    { allowHttpInitial: extractionAllowHttp, owner, scopeKey },
-                  ),
-                  options?.signal,
-                  "Icon acquisition was cancelled.",
+              const extractionAllowHttp = new URL(extractionPage.url()).protocol === "http:" &&
+                new URL(stored.rootOrigin).protocol === "http:";
+              for (let offset = 0;
+                offset < imageTasks.length;
+                offset += packLimitsIconCollectionV2.acquisitionConcurrency) {
+                const chunk = imageTasks.slice(
+                  offset,
+                  offset + packLimitsIconCollectionV2.acquisitionConcurrency,
                 );
-                return { item, mime, bytes, finalUrl };
-              }));
-              if (owner?.kind === "pack") {
-                const neededOrigin = this.unapprovedOriginFor(extractionPage.url(), owner);
-                if (neededOrigin) {
-                  throw originApprovalError(
-                    neededOrigin,
-                    scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+                const fetched = await Promise.all(chunk.map(async ({ item, sourceUrl }) => {
+                  const { mime, bytes, finalUrl } = await abortable(
+                    this.fetchPermittedIconBytes(
+                      sourceUrl,
+                      permittedAssetOrigins,
+                      packLimitsIconCollectionV2.fileBytes,
+                      item.name,
+                      options?.signal,
+                      { allowHttpInitial: extractionAllowHttp, owner, scopeKey },
+                    ),
+                    options?.signal,
+                    "Icon acquisition was cancelled.",
                   );
+                  return { item, mime, bytes, finalUrl };
+                }));
+                if (owner?.kind === "pack") {
+                  const neededOrigin = this.unapprovedOriginFor(extractionPage.url(), owner);
+                  if (neededOrigin) {
+                    throw originApprovalError(
+                      neededOrigin,
+                      scopeKey && this.isStoredSiteDeniedForScope(scopeKey, neededOrigin) ? "previously-denied" : "denied",
+                    );
+                  }
                 }
-              }
-              for (const { item, mime, bytes, finalUrl } of fetched) {
-                totalBytes += bytes.byteLength;
-                if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
-                  throw new Error("The acquired icons exceed the collection byte limit.");
+                for (const { item, mime, bytes, finalUrl } of fetched) {
+                  totalBytes += bytes.byteLength;
+                  if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
+                    throw new Error("The acquired icons exceed the collection byte limit.");
+                  }
+                  const finalParsed = new URL(finalUrl);
+                  const safeSource = new URL(finalParsed.origin);
+                  safeSource.pathname = finalParsed.pathname;
+                  targetResults.set(item.stableId, {
+                    stableId: item.stableId,
+                    name: item.name,
+                    selector: item.selector,
+                    pageUrl: item.pageUrl,
+                    categoryPath: item.categoryPath,
+                    ...(item.keywords ? { keywords: item.keywords } : {}),
+                    sourceName: item.sourceName || item.displayName,
+                    sourceUrl: safeSource.href,
+                    mime,
+                    bytes,
+                  });
+                  unresolved.delete(item.stableId);
                 }
-                const finalParsed = new URL(finalUrl);
-                const safeSource = new URL(finalParsed.origin);
-                safeSource.pathname = finalParsed.pathname;
-                targetResults.set(item.stableId, {
-                  stableId: item.stableId,
-                  name: item.name,
-                  selector: item.selector,
-                  pageUrl: item.pageUrl,
-                  categoryPath: item.categoryPath,
-                  ...(item.keywords ? { keywords: item.keywords } : {}),
-                  sourceName: item.sourceName || item.displayName,
-                  sourceUrl: safeSource.href,
-                  mime,
-                  bytes,
-                });
-                unresolved.delete(item.stableId);
               }
             }
             options?.onProgress?.(results.length + targetResults.size, request.expectedCount);

@@ -8,7 +8,7 @@ import {
 import { directorOwnerDisplayLabel } from "./director-shell.js";
 
 export interface DirectorDecisionRendererActions {
-  resolve(decision: DirectorDecisionRecord, action: DirectorDecisionAction): void;
+  resolve(decision: DirectorDecisionRecord, action: DirectorDecisionAction): void | Promise<void>;
   openOwner(decision: DirectorDecisionRecord): void;
   openInbox(): void;
   refresh(): void;
@@ -63,10 +63,78 @@ export function renderDirectorDecisionCard(
   origin = false,
 ): HTMLElement {
   const card = document.createElement("article");
-  card.className = "decision";
+  const pending = isDirectorDecisionPending(decision);
+  const isApprovalStep =
+    decision.sourceKind === "browser-approval" ||
+    decision.sourceKind === "worker-approval";
+  const completed =
+    isApprovalStep &&
+    !pending &&
+    decision.state !== "resolving" &&
+    decision.state !== "failed" &&
+    !decision.errorMessage;
+  card.className = completed ? "decision decision-completed" : "decision";
   card.dataset.decisionId = decision.id;
   card.dataset.decisionState = decision.state;
   card.setAttribute("aria-labelledby", `decision-title-${decision.id}`);
+
+  const ownerLabel = directorDecisionOwnerLabel(decision, actions.ownerLabel?.(decision));
+  const foot = document.createElement("div");
+  foot.className = "decision-foot";
+  foot.append(
+    textEl("small", `Owner: ${ownerLabel} · ${formatTimestamp(decision.updatedAt)}`),
+  );
+  const linkBtn = document.createElement("button");
+  linkBtn.type = "button";
+  linkBtn.className = "button decision-chat-link";
+  linkBtn.textContent = origin ? "Decision inbox" : "Open original chat →";
+  linkBtn.addEventListener("click", () => {
+    if (origin) actions.openInbox();
+    else actions.openOwner(decision);
+  });
+  foot.append(linkBtn);
+
+  if (completed) {
+    const details = document.createElement("details");
+    details.className = "decision-details";
+
+    const summary = document.createElement("summary");
+    summary.className = "decision-summary";
+
+    const summaryMain = document.createElement("span");
+    summaryMain.className = "decision-summary-main";
+    summaryMain.append(textEl("span", sourceLabel(decision.sourceKind), "decision-summary-kind"));
+    const title = textEl("span", decision.question, "decision-summary-title");
+    title.id = `decision-title-${decision.id}`;
+    summaryMain.append(title);
+
+    const summaryMeta = document.createElement("span");
+    summaryMeta.className = "decision-summary-meta";
+    const outcomeText = decision.redactedOutcome ?? directorDecisionStateLabel(decision.state);
+    summaryMeta.append(
+      textEl("span", outcomeText, `decision-badge decision-state-${decision.state}`),
+    );
+    const chevron = textEl("span", "▸", "decision-summary-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    summaryMeta.append(chevron);
+
+    summary.append(summaryMain, summaryMeta);
+
+    const body = document.createElement("div");
+    body.className = "decision-body";
+    if (decision.reason) {
+      body.append(textEl("p", decision.reason));
+    }
+    if (decision.errorMessage) {
+      const err = textEl("p", decision.errorMessage, "decision-error-note");
+      err.setAttribute("role", "alert");
+      body.append(err);
+    }
+    body.append(foot);
+    details.append(summary, body);
+    card.append(details);
+    return card;
+  }
 
   const head = document.createElement("div");
   head.className = "decision-head";
@@ -87,15 +155,40 @@ export function renderDirectorDecisionCard(
   if (decision.reason) {
     body.append(textEl("p", decision.reason));
   }
+  let errorNote: HTMLElement | null = null;
   if (decision.errorMessage) {
-    const err = textEl("p", decision.errorMessage, "decision-error-note");
-    err.setAttribute("role", "alert");
-    body.append(err);
+    errorNote = textEl("p", decision.errorMessage, "decision-error-note");
+    errorNote.setAttribute("role", "alert");
+    body.append(errorNote);
   }
 
-  if (isDirectorDecisionPending(decision)) {
+  if (pending) {
     const list = document.createElement("div");
     list.className = "choice-list";
+    const actionButtons: HTMLButtonElement[] = [];
+    let resolvedOnce = false;
+    const submitAction = async (action: DirectorDecisionAction) => {
+      if (resolvedOnce) return;
+      resolvedOnce = true;
+      for (const actionBtn of actionButtons) actionBtn.disabled = true;
+      try {
+        await actions.resolve(decision, action);
+      } catch (error) {
+        resolvedOnce = false;
+        for (const actionBtn of actionButtons) actionBtn.disabled = false;
+        const message =
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "The decision could not be recorded.";
+        if (!errorNote) {
+          errorNote = textEl("p", message, "decision-error-note");
+          errorNote.setAttribute("role", "alert");
+          body.append(errorNote);
+        } else {
+          errorNote.textContent = message;
+        }
+      }
+    };
     for (const action of decision.actions) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -107,12 +200,16 @@ export function renderDirectorDecisionCard(
         btn.append(textEl("small", action.description));
       }
       btn.addEventListener("click", () => {
+        if (resolvedOnce) return;
         if (action.requiresConfirmation && actions.confirm) {
-          actions.confirm(decision, action, () => actions.resolve(decision, action));
+          actions.confirm(decision, action, () => {
+            void submitAction(action);
+          });
           return;
         }
-        actions.resolve(decision, action);
+        void submitAction(action);
       });
+      actionButtons.push(btn);
       list.append(btn);
     }
     body.append(list);
@@ -124,22 +221,6 @@ export function renderDirectorDecisionCard(
     outcomeWrap.append(outcomeBadge);
     body.append(outcomeWrap);
   }
-
-  const foot = document.createElement("div");
-  foot.className = "decision-foot";
-  const ownerLabel = directorDecisionOwnerLabel(decision, actions.ownerLabel?.(decision));
-  foot.append(
-    textEl("small", `Owner: ${ownerLabel} · ${formatTimestamp(decision.updatedAt)}`),
-  );
-  const linkBtn = document.createElement("button");
-  linkBtn.type = "button";
-  linkBtn.className = "button decision-chat-link";
-  linkBtn.textContent = origin ? "Decision inbox" : "Open original chat →";
-  linkBtn.addEventListener("click", () => {
-    if (origin) actions.openInbox();
-    else actions.openOwner(decision);
-  });
-  foot.append(linkBtn);
 
   body.append(foot);
   card.append(head, body);
