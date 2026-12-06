@@ -14,9 +14,10 @@ import {
   ArchiveReaderError,
   createArchiveTreeBudget,
   extractSingleZipMemberToScratch,
+  indexTgzArchive,
   indexZipArchive,
   normalizeArchiveComparisonText,
-  readZipEntriesBytes,
+  readArchiveEntriesBytes,
   safeErrorEntryPath,
   type ArchiveTreeBudget,
   type IndexedArchiveEntry,
@@ -37,14 +38,13 @@ import {
 } from "./safe-media.js";
 
 export const DOWNLOAD_SOURCE_LIMITS = Object.freeze({
-  maxZipBytes: 128 * 1024 * 1024,
+  maxZipBytes: 256 * 1024 * 1024,
   maxStandaloneIconBytes: 32 * 1024 * 1024,
   maxPackScratchBytes: 512 * 1024 * 1024,
   maxGlobalScratchBytes: 1024 * 1024 * 1024,
   maxTopLevelDownloads: 4,
   maxRedirects: 5,
   inactivityTimeoutMs: 10_000,
-  totalDownloadTimeoutMs: 120_000,
   operationQueueTimeoutMs: 60_000,
   maxPlanExactEntryIds: 256,
   maxPlanRuleItems: 32,
@@ -53,8 +53,12 @@ export const DOWNLOAD_SOURCE_LIMITS = Object.freeze({
   maxCollectionBytes: packLimitsIconCollectionV2.aggregateBytes,
 });
 
-export type DownloadSourceFormat = "zip" | "svg" | "png" | "webp" | "jpeg";
+export type DownloadSourceFormat = "zip" | "tgz" | "svg" | "png" | "webp" | "jpeg";
 export type IconMimeType = "image/svg+xml" | "image/png" | "image/webp" | "image/jpeg";
+
+function isArchiveFormat(format: DownloadSourceFormat): format is "zip" | "tgz" {
+  return format === "zip" || format === "tgz";
+}
 
 export type PackDownloadSourceErrorCode =
   | "SOURCE_NOT_APPROVED"
@@ -308,7 +312,6 @@ export interface PackDownloadSourceServiceOptions {
     maxPackScratchBytes: number;
     maxGlobalScratchBytes: number;
     inactivityTimeoutMs: number;
-    totalDownloadTimeoutMs: number;
     operationQueueTimeoutMs: number;
   }>;
 }
@@ -352,7 +355,7 @@ interface PlannedImportEntry {
   readonly archivePath: string | null;
   readonly sizeBytes: number;
   readonly sha256: string | null;
-  readonly format: Exclude<DownloadSourceFormat, "zip">;
+  readonly format: Exclude<DownloadSourceFormat, "zip" | "tgz">;
   readonly mime: IconMimeType;
   readonly name: string;
   readonly category?: string;
@@ -401,7 +404,7 @@ interface PackScratchState {
 const fetchSourceFileArgsSchema = z.strictObject({
   tabId: z.string().trim().min(1).max(128),
   url: z.string().trim().min(1).max(4000),
-  format: z.enum(["zip", "svg", "png", "webp", "jpeg"]),
+  format: z.enum(["zip", "tgz", "svg", "png", "webp", "jpeg"]),
   requestLinkedSiteApproval: z.boolean().optional(),
 });
 
@@ -487,7 +490,7 @@ function sanitizeProvenanceUrl(rawUrl: string): string {
   return `${parsed.origin}${parsed.pathname}`;
 }
 
-function formatToMime(format: Exclude<DownloadSourceFormat, "zip">): IconMimeType {
+function formatToMime(format: Exclude<DownloadSourceFormat, "zip" | "tgz">): IconMimeType {
   switch (format) {
     case "svg":
       return "image/svg+xml";
@@ -544,6 +547,10 @@ function isSupportedContentTypeForFormat(contentTypeHeader: string | undefined, 
       return mediaType === "application/zip" ||
         mediaType === "application/x-zip-compressed" ||
         mediaType === "application/octet-stream";
+    case "tgz":
+      return mediaType === "application/gzip" ||
+        mediaType === "application/x-gzip" ||
+        mediaType === "application/octet-stream";
     case "svg":
       return mediaType === "image/svg+xml";
     case "png":
@@ -564,6 +571,8 @@ function hasValidFormatSignature(bytes: Uint8Array, format: DownloadSourceFormat
         ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
          (bytes[2] === 0x05 && bytes[3] === 0x06) ||
          (bytes[2] === 0x07 && bytes[3] === 0x08)));
+    case "tgz":
+      return bytes.byteLength >= 3 && bytes[0] === 0x1f && bytes[1] === 0x8b && bytes[2] === 0x08;
     case "png":
       return bytes.byteLength >= 8 &&
         Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
@@ -706,7 +715,6 @@ export class PackDownloadSourceService {
     maxPackScratchBytes: number;
     maxGlobalScratchBytes: number;
     inactivityTimeoutMs: number;
-    totalDownloadTimeoutMs: number;
     operationQueueTimeoutMs: number;
   };
   private readonly statesByPack = new Map<string, PackScratchState>();
@@ -1378,7 +1386,7 @@ export class PackDownloadSourceService {
         throw new PackDownloadSourceError("STALE_HANDLE", "The shared browser page changed before download.");
       }
 
-      const maxFileBytes = args.format === "zip"
+      const maxFileBytes = isArchiveFormat(args.format)
         ? this.limits.maxZipBytes
         : this.limits.maxStandaloneIconBytes;
       const permittedOrigins = new Set<string>(

@@ -2307,9 +2307,11 @@ the shared IconCloud page supplies the 1,466-tile source.
 **Fluent library split — accepted on 2026-11-27.** [IconCloud](https://iconcloud.design)
 lists 17,219 Fluent UI System Icons. Use two Packs: **Fluent Regular**
 (8,547 source icons) and **Fluent Filled** (8,672 source icons). Discover
-the full inventory of each variant in its own Pack. The limit stays at
-10,000 icons per collection. Report any safety exclusions separately from
-source discovery counts.
+the full inventory of each variant in its own Pack. This split fits the
+accepted 10,000-icon limit. The [proposed Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed)
+supports a separate workflow: build one full Fluent Pack from either
+[official download](./sandboxed-pack-agent-tools.md#download-based-icon-sources).
+Report any safety exclusions separately from source discovery counts.
 
 1. **Approve the site, then discover.** Use the inline site card before opening
    the source. In Pack Chat and its bound Canvas, show the source, named icons,
@@ -2820,7 +2822,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-43 keeps Pack Chat bound to the icon workspace. | Reopen its name, composer, history, and unsent text. Apply a valid icon or source change and build automatically. Reject forged or component-shaped responses, unauthorized model-context bytes, stale revisions, and late results after Stop or workspace switches. | Planned |
 | PACK-43 file intake responds to the source name without a refresh. | Type empty, whitespace-only, non-empty, and cleared names in a new draft; assert the chooser state changes on input while focus stays in the field. Check busy-state blocking, chooser cancellation, successful original-file intake, and the URL-versus-original-bytes explanation. | Planned |
 | PACK-43 builds one 1,466-icon Pack from a shared page. | Give the agent the library URL and approve the site once. Use a controlled page with 1,466 tile IDs, including repeated SVG payloads and icons outside the initial view. Reopen the ready Pack offline with the saved site decision and every selected icon's site and page URL. | Planned |
-| PACK-43 splits Fluent UI System Icons into two collections within the existing limit. | Discover the IconCloud variants separately. Verify 8,547 Regular and 8,672 Filled source icons account for all 17,219 entries, with each collection under 10,000. Reconcile imported counts with named safety exclusions. | Planned |
+| PACK-43 splits the IconCloud Fluent UI System Icons into two collections. | Discover the IconCloud variants separately. Verify 8,547 Regular and 8,672 Filled source icons account for all 17,219 entries, with each collection under the accepted 10,000-icon limit. Reconcile imported counts with named safety exclusions. The [download-based Fluent check](./sandboxed-pack-agent-tools.md#acceptance-and-validation) covers the proposed single-Pack workflow. | Planned |
 | PACK-43 omits unsafe SVGs and keeps the safe icons. | Build with a safe SVG, one with active content, and one with an external reference. Verify that the safe icon saves, neither unsafe icon enters the gallery or package, and the reopened check report names both failures and their reasons. Repeat without any safe icons and verify that the build fails and preserves the last saved version. | Planned |
 | PACK-43 rediscovers a browser source on retry. | Fail a download, change the controlled source inventory, then choose **Try again**. Verify that discovery runs before another download and acquisition binds to the fresh inventory under the current site decision. | Planned |
 | PACK-43 preserves saved work when intake loses its binding. | Exercise duplicate, missing, or changed entries, an unrelated site, share loss, revoked site access, and a stopped batch. Preserve the last saved draft and accepted version. | Planned |

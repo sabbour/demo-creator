@@ -21,6 +21,9 @@ the local icon-only scope.
 **Status of Pack Exchange:** Accepted on 2026-11-27 for PACKFMT-9 and PACKFMT-10.
 **Acceptance:** Planned. See [ADR 0033](../architecture/decisions/0033-exchange-immutable-pack-versions.md).
 
+**Status of the Icon Pack capacity amendment:** Proposed. **Acceptance:** Planned.
+See [Icon Pack capacity](#icon-pack-capacity-proposed).
+
 This specification is for Pack Creator, pipeline, and runtime contributors.
 It defines the missing Pack format and Demo compatibility prerequisite in
 [M2](./milestone-roadmap.md#m2--capture-packs-and-preview).
@@ -285,8 +288,10 @@ or submodules.
 **Size and progress.** Plan for 1,466 Azure source icons, 8,547 Fluent Regular
 source icons, and 8,672 Fluent Filled source icons. Report accepted counts
 separately from source counts when safety checks exclude icons.
-Keep the local icon collection limits: 10,000 icons, 32,768 listed files,
-32 MiB per file, 256 MiB of listed bytes, and a 32 MiB manifest.
+The accepted local icon collection limits are 10,000 icons, 32,768 listed
+files, 32 MiB per file, 256 MiB of listed bytes, and a 32 MiB manifest.
+Apply the [proposed Icon Pack capacity](#icon-pack-capacity-proposed) to
+both local storage and Pack Exchange when the amendment takes effect.
 
 Apply the [PACK-55 limits](./product-packs.md#pack-55--pack-to-pack-dependencies)
 to Component Packs: 20,000 bundled dependency icons, 42,000 listed files,
@@ -505,6 +510,24 @@ limit. Increasing just the asset limit cannot make this collection fit.
   or dependency download is implied. Revalidate each claimed consuming
   preview/export profile before reporting support.
 
+### Icon Pack capacity (Proposed)
+
+Allow up to **32,000 icons per Icon Pack**. This fits the roughly 21,800
+distinct Fluent UI System Icons in either [official download source](./sandboxed-pack-agent-tools.md#download-based-icon-sources)
+and leaves room for growth. Count selected icons after variant selection,
+including icons already in the draft. The 43,440 SVG files in the repository
+ZIP include duplicate copies and do not set the Pack's icon count.
+
+Apply the same icon count limit to intake, draft save and reopen, build,
+validation, library installation, and Pack Exchange. Allow up to 64,100
+listed files for the originals, SVG derivatives, and check files. Allow a
+manifest of up to 64 MiB and 4 million parsed nodes. Keep the 32 MiB
+per-file and 256 MiB total listed-byte limits. All limits apply
+independently. Keep the 65,536-entry Exchange envelope limit and the
+Component Pack limits unchanged. Keep the icon-only schema version and
+content hash rules unchanged. Packs that exceed an older reader's limits
+require a reader that supports the new capacity.
+
 ## Contracts and boundaries
 
 - Pack Creator builds and saves Packs. The library owns immutable ready
@@ -573,6 +596,7 @@ delete the repository or retry a write without approval.
 | An icon-only artifact uses existing asset records with no components or authorable files. | Download icons and build and preview the Pack. Reopen it and compare each asset's site, page URL, original, and derivative. Use the exact ready version in a demo. Reject empty collections, fake receipts, forbidden code files, unknown kinds or versions, and invalid transforms. | Planned |
 | Icon builds enforce applicable checks and preserve component safety. | Fail each icon safety or integrity check and alter an input hash. The new version stays unavailable and the last ready version remains usable. Apply the existing v1 path and hash checks to component Packs. | Planned |
 | Large icon collections keep strict limits and exact-version integrity. | Run the PACK-43 full-inventory fixture through the real writers and readers. Exercise each icon budget at its limit and one over. Mutate originals, derivatives, and receipt links; add an unlisted file. Require rejection before display or acceptance. Interrupt draft save and library installation before publication; reopen the last good revision and verify no new accepted record or overwrite. Check that the renderer receives pages and bounded previews, not the package bytes. | Planned |
+| The raised limits hold across save, build, reopen, and exchange. | Build a 32,000-icon SVG fixture with originals, derivatives, and receipts within the byte limits. Save and reopen the Pack, then exchange it and compare its inventory and content hash. Try adding a 32,001st icon to the existing draft; expect rejection without truncation or draft changes. Exercise the listed-file, manifest byte and node, and package byte caps separately. | Planned |
 | Exact icon pins work across projects without a component reference. | Resolve one accepted asset in two projects/editions and each claimed output; preserve exact bytes on reopen. Reject stale, missing, altered, or incompatible pins. Verify old documents remain unchanged and unsupported readers reject the versioned extension without dropping bindings. | Planned |
 
 ## Rollout and compatibility

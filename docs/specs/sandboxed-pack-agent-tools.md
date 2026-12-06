@@ -24,6 +24,10 @@ and [Linked-file icon sources](#linked-file-icon-sources).
 See [ADR 0029](../architecture/decisions/0029-bounded-tools-for-download-based-icon-sources.md)
 and [Download-based icon sources](#download-based-icon-sources).
 
+**Large icon libraries and npm archives amendment:** Proposed.
+**Acceptance:** Planned. See [Download-based icon sources](#download-based-icon-sources)
+and [Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed).
+
 **Shared Tool permissions → Allow all, separated chat mode/permission controls,
 and previously-denied site messaging amendment:** Proposed on 2026-11-29.
 **Acceptance:** Planned. See
@@ -694,14 +698,34 @@ the shared tab and saved site decisions across the handoff. Register the
 three tools below in active Icon Pack workspace Chat, not in Component Pack
 Chat. Do not queue a `pack_download_icons` call for this path.
 
-Add one rule to `pack-icon-target`: **If a source offers the requested icons
-as a download, get the file through the approved source, inspect what it
-contains, and choose one variant per icon. Tell the author what you chose
-and why.** Use the author's scope and the listed files to make that choice.
-Do not add rules for specific sites. After importing the complete requested
-selection, call `pack_build` once to save and preview the Pack. If a source
-fails, report the missing scope. Do not build a partial selection as the
-complete request.
+**Large-library goal (Proposed).** Build one Icon Pack from either official
+distribution of Fluent UI System Icons. The measured repository ZIP was
+158,691,335 bytes (151.3 MiB) with no declared download size. It contained
+about 150,400 entries and 43,440 SVG files, including 21,903 in `assets/`
+and 21,532 platform copies in `ios/`. The `@fluentui/svg-icons` npm archive
+was 2.7 MiB with 21,850 entries, including
+21,847 SVG files. The ZIP exceeds the previous download and entry limits,
+and both sources exceed the previous 10,000-icon limit. A slow ZIP transfer
+also hit the previous 120-second total download limit.
+
+Update both the [icon source skill](../../resources/agent-runtime/skills/pack-icon-target/SKILL.md)
+and the [Icon Pack Chat task](../../resources/agent-runtime/tasks/pack-icons-chat.md):
+use the author's chosen supported source. When the author leaves the choice
+open, the agent can use a linked npm package if the publisher distributes
+the requested icons through that package. An official repository ZIP stays
+valid; npm is not required. Fetch the archive through the approved source.
+When a source ships the same icon set in several folders, select its one
+canonical SVG folder. For Fluent, use `assets/**/SVG/*.svg` in the
+repository ZIP or `icons/*.svg` in the `@fluentui/svg-icons` archive.
+This excludes platform copies in folders such as `ios/` and `android/`.
+For the full library, select every distinct SVG file in that folder.
+Keep each size and style as a separate icon, for example,
+`ic_fluent_home_24_regular.svg` and `ic_fluent_home_20_filled.svg`.
+Tell the author what you chose and why. After importing the complete
+requested selection, call `pack_build` once to save and preview the Pack.
+If a source fails,
+report the missing scope. Do not build a partial selection as the complete
+request.
 
 #### Tool contracts
 
@@ -711,13 +735,18 @@ workspace revision. The agent supplies only the values below.
 
 **`pack_fetch_source_file`** downloads one file linked from the approved
 page on `tabId`. Main matches `url` to a link in the page's main document.
-`tabId`, `url`, and `format` are required strings. `format` is `zip`, `svg`,
-`png`, `webp`, or `jpeg` (`.jpg` and `.jpeg`). Main checks the response
+`tabId`, `url`, and `format` are required strings. `format` is `zip`, `tgz`,
+`svg`, `png`, `webp`, or `jpeg` (`.jpg` and `.jpeg`). Main checks the response
 type and bytes against the chosen format. For ZIP, it
 accepts `application/zip`, `application/x-zip-compressed`, or
 `application/octet-stream`. It requires a ZIP signature for each of these
-types. For icons, use the existing image types and check that the bytes
-match. Run full image validation at import.
+types. For `tgz`, accept a gzip-compressed tar archive (`.tgz`) served as
+`application/gzip`, `application/x-gzip`, or `application/octet-stream`.
+Check the gzip signature at download and validate the tar structure through
+the archive reader. The package is an icon source, not executable input.
+Do not run npm, install dependencies, or run package scripts. For icons,
+use the existing image types and check that the bytes match. Run full image
+validation at import.
 
 ```json
 {"tabId":"tab-1","url":"https://example.com/icons.zip","format":"zip"}
@@ -741,7 +770,8 @@ grant for this source, Main shows the existing **Allow for this Pack** card.
 After approval, Main uses the linked site as the byte source for that
 exact link without opening the file in the Browser. Keep the referring
 page binding and both site decisions current. A saved denial stops the
-fetch.
+fetch. A direct link to `registry.npmjs.org` uses the same origin approval
+rules as any other publishing site.
 
 **Redirect guidance (Proposed).** The `pack-icon-target` skill and the
 `pack_fetch_source_file` tool description tell the agent to pass the
@@ -755,8 +785,8 @@ Main handles redirect approval independently of that flag. With
 contacting it. Main shows the Pack-scoped approval card for that exact
 origin and resumes the same download when the author grants access.
 **Tool permissions → Allow all** uses the existing automatic site-access
-rules. Autopilot alone does not grant access to a new site. Time spent waiting
-for approval does not count against the download time limit. With
+rules. Autopilot alone does not grant access to a new site. The no-data timer
+does not run while Main waits for approval. With
 **Allow all** off, a saved denial returns `SITE_DENIED` without a new card.
 Unsafe schemes, private or loopback hosts, protocol downgrades, and chains
 over five redirects return `REDIRECT_BLOCKED`.
@@ -764,19 +794,25 @@ Do not show a second permission card for an already approved site or a
 permitted byte host. Discovery, Browser actions, and Pack handoff do not
 start a Pack scratch download. Only this explicit tool call starts one.
 
-**`pack_list_archive_entries`** opens a ZIP and lists entries. Main checks
+**`pack_list_archive_entries`** opens a ZIP or `.tgz` and lists entries. Main checks
 the entire archive index before returning any entries. Later calls use
 the cached index. The required string `fileId` identifies the downloaded
 file. To open an embedded ZIP explicitly, set `fileId` to its parent
 `archiveId` and pass the embedded member's `entryId`.
 Check the embedded file's streamed size and checksum before indexing it.
-Do not expand other members during listing. Use the optional string
-`pathPrefix` to match whole directory segments. Omit the optional
+For ZIP, do not expand other members during listing. For `.tgz`, stream
+through the tar in bounded chunks and keep the validated index, not a copy
+of the expanded archive. Discard file payloads during indexing. Validate
+all paths, including paths supplied by tar metadata, before returning the
+first page. Directory entries are metadata; only regular files supply icon
+bytes. Reject symbolic links, hard links, devices, sparse files, and other
+special entries. Do not open nested archives inside a `.tgz`. Use the
+optional string `pathPrefix` to match whole directory segments. Omit the optional
 string `cursor` for the first page. Pass `nextCursor` for the next page
 with the same inputs; `null` marks the last page. Main orders entries
 by validated path. `entryCount` counts the whole archive; `matches`
-counts entries that match the prefix. Future format readers use the same
-entry contract.
+counts entries that match the prefix. Both readers use the same entry
+contract.
 
 ```json
 {"fileId":"file-1"}
@@ -837,6 +873,11 @@ handle lists so multi-archive sessions can reference each source handle.
 {"ok":true,"planId":"plan-1","selectedCount":1,"omittedVariants":1,"categories":[{"name":"Compute","count":1}]}
 ```
 
+Apply the folder include filter before grouping files. For Fluent, pass
+the canonical SVG pattern above in `selection.includeGlobs` on the `plan`
+call. If the archive listing shows a wrapper directory, prepend it to the
+pattern so it matches the archive paths.
+
 For each category, group identical file stems across formats and named
 variant folders. Compare stems and paths after case folding and Unicode
 normalization. Use the format order first, then the variant folder order;
@@ -844,7 +885,8 @@ unlisted formats are out of scope and unlisted folders rank after named
 variants. If the choices still tie, return `SELECTION_AMBIGUOUS`; the
 agent must refine the rules or select exact entries. Exact selection must
 also contain one file per icon key. Do not infer that two different stems
-are variants. Derive names and categories from file names and folder paths
+are variants. Keep size and style suffixes in the stems used for grouping.
+Derive names and categories from file names and folder paths
 using the linked-file naming rules. Omit named variant folders. For example,
 `compute/virtual_machine.svg` becomes **Virtual machine** in **Compute**.
 
@@ -857,9 +899,11 @@ using the linked-file naming rules. Omit named variant folders. For example,
 ```
 
 Main binds the plan to the exact selected entries, source bytes, live share,
-and draft revision. On commit, stream only the selected entries. Reject a
-size or checksum mismatch. Run the existing XML allowlist and safe render
-for SVG, and the existing format, dimensions, and decode checks for rasters.
+and draft revision. On commit, read only selected ZIP members. For `.tgz`,
+stream one pass through the bound archive and discard unselected payloads.
+Stage only selected icon bytes. Reject a size or checksum mismatch. Run the
+existing XML allowlist and safe render for SVG, and the existing format,
+dimensions, and decode checks for rasters.
 The XML allowlist accepts a `<style>` element only when it holds plain class
 rules, such as `.st1 { fill: #4285f4; }`, whose values pass the same checks as
 a `style` attribute. It moves each rule to the `style` attribute of the
@@ -885,12 +929,19 @@ unchanged. A successful import does not build or accept the Pack.
 
 | Resource | Limit and enforcement |
 | --- | --- |
-| Network | 5 redirects, 10 seconds without data, 120 seconds total per download. Require an identity-encoded response. Check the declared length before writing and count actual bytes as they arrive. |
-| Download and scratch storage | 128 MiB per ZIP and 32 MiB per standalone icon. MiB means 1,048,576 bytes. Cap scratch at 512 MiB per Pack and 1 GiB across all Packs, including incomplete writes and staged icons, with up to 4 top-level downloads and 1 active fetch, archive operation, or import per Pack (concurrent calls serialize in a 60-second queue before returning `BUSY`). Reject over-budget operations rather than evicting a file during use. |
-| Archive expansion | At most 10,000 entries and 256 MiB expanded bytes across a top-level archive and all its opened descendants. At most 32 MiB expanded bytes per entry. Before listing, check declared sizes and a maximum 200:1 expanded-to-compressed ratio per entry and for each archive. A nonempty entry with zero compressed bytes fails. Check actual output during reads. Do not reset the tree budget for each embedded archive. |
-| Nesting and paths | 2 archive levels: a downloaded ZIP and its embedded ZIP files. Refuse to open any deeper ZIP. Allow at most 16 directory levels and 240 characters per relative path. Reject absolute, drive, or network paths; `.` or `..` segments; backslashes; Windows device names and invalid characters; trailing dots or spaces; and paths that collide after case folding and Unicode normalization. Reject file-directory conflicts, symbolic links, and all entries other than regular files and directories. |
+| Network | 5 redirects. Stop with `TIMEOUT` after 10 seconds without a response or additional body data while the request is active. Reset the timer when body data arrives. Downloads have no total elapsed-time limit. **Stop** still cancels the transfer. Require an identity-encoded HTTP response. Check the declared length before writing and count actual bytes as they arrive, even without `Content-Length`. |
+| Download and scratch storage | 256 MiB per ZIP or `.tgz` and 32 MiB per standalone icon. MiB means 1,048,576 bytes. Cap scratch at 512 MiB per Pack and 1 GiB across all Packs, including incomplete writes and staged icons, with up to 4 top-level downloads and 1 active fetch, archive operation, or import per Pack (concurrent calls serialize in a 60-second queue before returning `BUSY`). Charge staged bytes before writing. Reject over-budget operations rather than evicting a file during use. |
+| Archive entry count | At most 200,000 entries across the top-level archive and its opened descendants. Count every entry before filtering, including directories, non-icon files, and tar metadata records. An entry limit failure returns `ARCHIVE_LIMIT`, not a partial index. |
+| Archive expansion | Keep 256 MiB expanded bytes across a top-level archive and its opened descendants, and 32 MiB expanded bytes per entry. Check declared sizes and actual output. For ZIP, keep the 200:1 expanded-to-compressed limit per entry and per archive; a nonempty entry with zero compressed bytes fails. For `.tgz`, enforce 200:1 for the whole gzip stream, because tar members have no separate compressed sizes. Count all output, including tar headers, padding, and skipped files. Enforce these bounds during each streaming pass. Do not reset the tree budget for each embedded ZIP. |
+| Nesting and paths | 2 archive levels for ZIP: a downloaded ZIP and its embedded ZIP files. Refuse to open any deeper ZIP. Allow at most 16 directory levels and 240 characters per relative path. Reject absolute, drive, or network paths; `.` or `..` segments; backslashes; Windows device names and invalid characters; trailing dots or spaces; and paths that collide after case folding and Unicode normalization. Reject file-directory conflicts, symbolic links, hard links, devices, and other special entries. |
 | Tool input and output | Return at most 64 entries per list page and 16 categories per plan summary, with the highest counts first. Allow at most 256 exact entry IDs or paths, or 32 entries per prefix, glob, or variant-folder list. A rule-based plan can select up to the collection limit without sending one ID per icon. |
-| Inventory | Use the existing limits: 10,000 icons, 32 MiB per icon, and 256 MiB total. Count icons and bytes already in the draft. |
+| Inventory | Use the proposed [Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed). Count icons and bytes already in the draft. |
+
+The 256 MiB download and 200,000-entry limits leave room above the measured
+ZIP size and entry count. At 233.4 MiB expanded, the full repository ZIP
+fits the existing 256 MiB expansion limit. Stream expanded data without
+keeping it all in memory or writing it all to disk. The expansion limits
+stop decompression bombs; the scratch limits bound local disk use.
 
 Main keeps scratch under the app's private local data directory
 (`userData\pack-download-scratch`), with one randomly named directory per
@@ -934,7 +985,7 @@ request stops or fails, report the reason and a reachable next action
 instead of promising a complete Pack.
 
 Return failures as `{"ok":false,"error":{"code":"DOWNLOAD_TOO_LARGE",
-"message":"The download exceeds the 128 MiB limit.","limitBytes":134217728}}`.
+"message":"The download exceeds the 256 MiB limit.","limitBytes":268435456}}`.
 Include the safe host or entry path when it helps identify the failure.
 Use optional strings `host` and `entryPath` for those details. Include
 the number `limitBytes` for byte limits and `limit` for count, ratio,
@@ -946,7 +997,7 @@ paths, or stack traces.
 | --- | --- | --- |
 | `SOURCE_NOT_APPROVED`, `SITE_DENIED` | This site is not allowed for this Pack. | For a direct publishing link, use the Pack site decision. After denial, use another approved source or save the draft. |
 | `REDIRECT_BLOCKED`, `LINK_NOT_FOUND` | The redirect violates a network, scheme, downgrade, or depth rule, or the link is no longer on the shared page. | Find another published link. |
-| `DOWNLOAD_FAILED`, `TIMEOUT` | The file could not be downloaded, or the transfer ran out of time. | Retry the same link once if it is still current. |
+| `DOWNLOAD_FAILED`, `TIMEOUT` | The file could not be downloaded, or the download received no data for 10 seconds. | Retry the same link once if it is still current. |
 | `DOWNLOAD_TOO_LARGE`, `SCRATCH_LIMIT`, `FILE_TYPE_UNSUPPORTED` | The file exceeds a limit or is not a supported download. | Try a smaller supported download. If scratch is full, report it and resume in a new request. |
 | `ARCHIVE_INVALID`, `ARCHIVE_UNSAFE_PATH`, `ARCHIVE_DUPLICATE_PATH`, `ARCHIVE_ENCRYPTED`, `ARCHIVE_LIMIT`, `ARCHIVE_DEPTH_LIMIT` | The archive is invalid, contains an unsafe or encrypted entry, or exceeds an archive limit. | Use another published archive or a direct icon source. Do not bypass the archive check. |
 | `SELECTION_EMPTY`, `SELECTION_AMBIGUOUS`, `ICON_INVALID`, `COLLECTION_LIMIT` | No files match, variant choices tie, an icon failed its checks, or the collection would exceed its limits. | Refine the selection or find a valid variant. Ask to narrow the requested scope if it cannot be completed. |
@@ -1121,9 +1172,14 @@ Windows tests cover OS enforcement.
 | A nested ZIP preserves categories and one variant per icon. | Use an outer ZIP with one embedded ZIP. In nested category folders, include the same icon as SVG and PNG, plus a PNG-only icon. List in pages, open the embedded ZIP explicitly, plan with SVG first, and verify the exact imported names, categories, counts, and hashes. Check a standalone PNG through the same tools. Reject a third archive level. | Planned; fixture test in `test/pack-download-sources.test.ts` |
 | The skill and tool description guide the agent through ZIP redirects. | Check both for the original page link, an unset `requestLinkedSiteApproval` for a same-site ZIP link, Main's approval card and resume behavior, and reporting the denied site on `SITE_DENIED`. Neither directs the agent to fetch an unlinked redirect destination. | Planned |
 | The two-icon Fluent fixture resumes after redirect approval and saves a Pack. | With **Allow all** off, use the two-SVG fixture in `test/pack-download-sources.test.ts`. Call `pack_fetch_source_file` with `https://github.com/microsoft/fluentui-system-icons/archive/refs/heads/main.zip` and omit `requestLinkedSiteApproval`. The fixture returns HTTP `302` to `https://codeload.github.com/microsoft/fluentui-system-icons/zip/refs/heads/main`. Expect one Pack-scoped card for `https://codeload.github.com` and no request to that origin before approval. Grant access and verify that the same call returns a ZIP handle. Follow the [download flow](#download-based-icon-sources): list the archive and verify exactly two entries, `SVG/home.svg` and `SVG/settings.svg`. Select both. Expect a plan for two icons and a commit that adds two icons to the empty draft. Run `pack_build` once. Verify that the saved Pack contains exactly `Home` and `Settings`. With a saved denial, expect `SITE_DENIED`, no new card, no request to the redirect destination, and no completed file. | Planned |
-| A live run saves the complete requested Fluent icon selection. | In the Windows app, request the full [Fluent System Icons collection](https://github.com/microsoft/fluentui-system-icons) in a new Pack with **Allow all** off. Follow the [download flow](#download-based-icon-sources) and its redirect guidance against the live source. List the archive through the last page and record the expected entries and count for the complete requested selection, with one variant per icon. Verify that the plan's selected count and the commit's added count both match the expected count. Run `pack_build` once after the complete import. Reopen the saved Pack and verify that its icon names, categories, and count match the complete selection. Record any limit error or partial import as a test failure. Keep the existing limits. | Planned |
+| A live run saves the complete requested Fluent icon selection. | In the Windows app, request the full [Fluent System Icons collection](https://github.com/microsoft/fluentui-system-icons) in a new Pack with **Allow all** off. Follow the [download flow](#download-based-icon-sources) and its redirect guidance against the live source. List the archive through the last page and record the expected entries and count for the canonical SVG selection, with all sizes and styles. Verify that the plan's selected count and the commit's added count both match the expected count. Run `pack_build` once after the complete import. Reopen the saved Pack and verify that its icon names, categories, and count match the complete selection. Use the proposed [download and archive limits](#limits-and-scratch-lifecycle) and [Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed). Record any limit error or partial import as a test failure. | Planned |
 | Archive limits reject excess expansion and unsafe entries. | Use small controlled fixtures for excessive declared count, total size, compression ratio, and output that exceeds a declared size. Test a traversal entry, absolute path, symbolic link, case-folded duplicate path, and encrypted entry. Expect the matching error and no listing from a rejected archive index or draft update from a failed import. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
-| Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and redirects to an undecided public origin, a private host, and a downgraded protocol. Approve and deny the public origin, and repeat with Allow all enabled. Assert one Pack-scoped prompt per undecided public origin when Allow all is off, no prompt for unsafe schemes, private host names or addresses, and downgrades, no request to a blocked address, no new byte-host grant, and no complete scratch file on failure. Verify that approval wait time does not consume the transfer time limit and that owner changes or cancellation prevent the redirected request. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
+| Either Fluent distribution produces one complete Icon Pack. | Use fixed snapshots of the official repository ZIP and `@fluentui/svg-icons` archive. Serve the ZIP without `Content-Length`. Verify each whole-entry count. Call `pack_import_source_icons` with `action: "plan"` and the canonical `includeGlobs` pattern for that archive. Verify that `selectedCount` matches the expected canonical file count, about 21,800 and below 32,000. Commit the plan, then build and reopen one Pack. Compare the saved icon identities with the expected selection. Verify that different sizes and both Regular and Filled stay separate, platform copies are absent, and the report names any safety exclusions. | Planned |
+| The entry cap counts all entries before filtering. | For each format, index a safe fixture at the cap, then add one non-icon member and repeat with a filter that selects few icons. Expect `ARCHIVE_LIMIT` and no partial index. Repeat with a nested ZIP that crosses the shared cap. | Planned |
+| Tar indexing and import enforce archive safety bounds. | Verify paged indexing and exact selected SVG bytes from a valid `.tgz`. Use fixtures for traversal in a tar header and a metadata path override, links, a device, bad gzip or tar integrity, oversized members, excessive expanded output from skipped members, excessive gzip expansion ratio, and scratch exhaustion. On failure, verify no draft change or reusable partial result. | Planned |
+| A steady download has no total timeout, while a stalled download stops. | Use a controlled clock. Transfer data at intervals under 10 seconds for more than 120 seconds; verify the completed file. Stall before response or between chunks for 10 seconds; expect `TIMEOUT` and no completed file. Wait longer than 10 seconds on an approval card; approve and verify the same request continues. Select **Stop** during another active download and verify cleanup. | Planned |
+| npm is an optional source under the existing approval rules. | Check that the skill and task preserve the author's choice of ZIP or official npm archive. With **Allow all** off, use a direct registry link from an approved page. Verify no request reaches `registry.npmjs.org` before approval, approval resumes the fetch, and denial prevents it. | Planned |
+| Oversized, unsupported, and unapproved downloads stop before import. | Use controlled endpoints for a declared oversized file, a stream that crosses the cap without a declared length, and HTML served as a ZIP. Test a direct link to an unapproved host without the approval flag, its saved denial, a permitted source-bound byte host, and redirects to an undecided public origin, a private host, and a downgraded protocol. Approve and deny the public origin, and repeat with Allow all enabled. Assert one Pack-scoped prompt per undecided public origin when Allow all is off, no prompt for unsafe schemes, private host names or addresses, and downgrades, no request to a blocked address, no new byte-host grant, and no complete scratch file on failure. Verify that owner changes or cancellation prevent the redirected request. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Scratch and draft changes respect the Pack boundary. | Pass IDs to another Pack, stop a fetch and an import, revoke the site after planning, and change the draft before commit. Keep the previous draft and ready Pack. Verify that close, delete, and restart clear scratch, and failed cleanup prevents reuse. End discovery without a fetch call and verify that the app makes no Pack download. | Planned; fixture tests in `test/pack-download-sources.test.ts` |
 | Archive members pass the normal icon checks. | Select a valid icon with an SVG that contains a script. Expect one imported icon, the valid one. Check the Pack report for the rejected icon's name and reason. Repeat with a raster with mismatched bytes instead of the unsafe SVG; expect `ICON_INVALID` and no partial batch update. | Planned |
 | Differently named icons with the same bytes stay separate. | Discover a grid with two names that share a source ID and SVG bytes, plus one repeated tile. Expect two icons after discovery and download. | Planned; fixture test in `test/browser-agent-control.test.ts` |

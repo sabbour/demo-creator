@@ -1,15 +1,15 @@
-import { createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { lstat, mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
-import { crc32 } from "node:zlib";
+import { crc32, createGunzip } from "node:zlib";
 import { open, type Entry, type ZipFile } from "yauzl";
 
 export const ARCHIVE_LIMITS = Object.freeze({
-  maxZipDownloadBytes: 128 * 1024 * 1024,
+  maxZipDownloadBytes: 256 * 1024 * 1024,
   maxIconFileBytes: 32 * 1024 * 1024,
-  maxTreeEntries: 10_000,
+  maxTreeEntries: 200_000,
   maxTreeExpandedBytes: 256 * 1024 * 1024,
   maxEntryExpandedBytes: 32 * 1024 * 1024,
   maxExpansionRatio: 200,
@@ -90,6 +90,7 @@ export interface ArchiveReaderLimits {
 
 export interface IndexedZipArchive {
   readonly archiveId: string;
+  readonly format?: "zip" | "tgz";
   readonly depth: number;
   readonly scratchFilePath: string;
   readonly treeBudget: ArchiveTreeBudget;
@@ -586,6 +587,7 @@ export async function indexZipArchive(options: {
 
   return {
     archiveId: options.archiveId,
+    format: "zip",
     depth: options.depth,
     scratchFilePath: options.filePath,
     treeBudget: options.treeBudget,
@@ -945,4 +947,717 @@ async function streamEntryToFile(
     throw classifyYauzlError(error);
   }
   verifyFinished();
+}
+
+const TAR_BLOCK_SIZE = 512;
+const TAR_MAX_METADATA_BYTES = 64 * 1024;
+
+function isZeroTarBlock(block: Buffer): boolean {
+  for (let i = 0; i < block.byteLength; i++) {
+    if (block[i] !== 0) return false;
+  }
+  return true;
+}
+
+function readTarString(block: Buffer, start: number, end: number): string {
+  const slice = block.subarray(start, end);
+  const zeroIndex = slice.indexOf(0);
+  return (zeroIndex >= 0 ? slice.subarray(0, zeroIndex) : slice).toString("utf8");
+}
+
+function parseTarOctal(block: Buffer, start: number, end: number, allowEmpty = false): number | null {
+  const raw = readTarString(block, start, end).trim();
+  if (!raw) return allowEmpty ? 0 : null;
+  if (!/^[0-7]+$/u.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 8);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parseTarSize(block: Buffer, start: number, end: number): number | null {
+  const firstByte = block[start] ?? 0;
+  if ((firstByte & 0x80) !== 0) {
+    // Base-256 big-endian non-negative integer
+    if ((firstByte & 0x40) !== 0) return null; // negative
+    let value = BigInt(firstByte & 0x3f);
+    for (let i = start + 1; i < end; i++) {
+      value = (value << 8n) | BigInt(block[i]!);
+    }
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(value);
+  }
+  return parseTarOctal(block, start, end, true);
+}
+
+function verifyTarChecksum(block: Buffer): boolean {
+  const expected = parseTarOctal(block, 148, 156, false);
+  if (expected === null) return false;
+  let unsignedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    unsignedSum += i >= 148 && i < 156 ? 0x20 : block[i]!;
+  }
+  return unsignedSum === expected;
+}
+
+interface ParsedTarHeader {
+  rawName: string;
+  mode: number;
+  size: number;
+  typeflag: string;
+  linkname: string;
+}
+
+function parseTarHeaderBlock(block: Buffer): ParsedTarHeader {
+  if (!verifyTarChecksum(block)) {
+    throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains a corrupt header checksum.");
+  }
+  const mode = parseTarOctal(block, 100, 108, true);
+  const size = parseTarSize(block, 124, 136);
+  if (mode === null || size === null) {
+    throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains an invalid entry header.");
+  }
+  const name = readTarString(block, 0, 100);
+  const magic = block.subarray(257, 263).toString("ascii");
+  const prefix = magic.startsWith("ustar") ? readTarString(block, 345, 500) : "";
+  const rawName = prefix ? `${prefix}/${name}` : name;
+  const typeByte = block[156] ?? 0;
+  const typeflag = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
+  const linkname = readTarString(block, 157, 257);
+  return { rawName, mode, size, typeflag, linkname };
+}
+
+interface PaxHeaderOverrides {
+  path?: string;
+  size?: number;
+  hasLinkpath?: boolean;
+}
+
+function parsePaxHeaderPayload(payload: Buffer): PaxHeaderOverrides {
+  const overrides: PaxHeaderOverrides = {};
+  let offset = 0;
+  while (offset < payload.byteLength) {
+    const spaceIdx = payload.indexOf(0x20, offset);
+    if (spaceIdx <= offset) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains a malformed PAX header.");
+    }
+    const lenText = payload.subarray(offset, spaceIdx).toString("ascii");
+    if (!/^\d+$/u.test(lenText)) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains an invalid PAX record length.");
+    }
+    const recordLen = Number.parseInt(lenText, 10);
+    if (!Number.isSafeInteger(recordLen) || recordLen < 5 || offset + recordLen > payload.byteLength) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains a truncated PAX record.");
+    }
+    const recordEnd = offset + recordLen;
+    if (payload[recordEnd - 1] !== 0x0a) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains an unterminated PAX record.");
+    }
+    const body = payload.subarray(spaceIdx + 1, recordEnd - 1).toString("utf8");
+    const eqIdx = body.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains a malformed PAX key.");
+    }
+    const key = body.slice(0, eqIdx);
+    const value = body.slice(eqIdx + 1);
+    if (key === "path") {
+      if (!value) {
+        throw new ArchiveReaderError("ARCHIVE_UNSAFE_PATH", "The tar archive contains an empty PAX path.");
+      }
+      overrides.path = value;
+    } else if (key === "size") {
+      if (!/^\d+$/u.test(value)) {
+        throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains an invalid PAX size.");
+      }
+      const parsedSize = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+        throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive contains an out-of-range PAX size.");
+      }
+      overrides.size = parsedSize;
+    } else if (key === "linkpath") {
+      overrides.hasLinkpath = true;
+    }
+    offset = recordEnd;
+  }
+  return overrides;
+}
+
+async function openRegularArchiveFileSize(filePath: string, maxFileBytes: number, minBytes: number): Promise<number> {
+  let info;
+  try {
+    info = await lstat(filePath);
+  } catch {
+    throw new ArchiveReaderError("ARCHIVE_INVALID", "The archive file is no longer available.");
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new ArchiveReaderError("ARCHIVE_INVALID", "The archive must be a regular file.");
+  }
+  if (info.size < minBytes || info.size > maxFileBytes) {
+    throw new ArchiveReaderError(
+      info.size > maxFileBytes ? "ARCHIVE_LIMIT" : "ARCHIVE_INVALID",
+      info.size > maxFileBytes
+        ? "The archive file exceeds the allowed byte limit."
+        : "The archive file is invalid or empty.",
+      info.size > maxFileBytes ? { limitBytes: maxFileBytes } : undefined,
+    );
+  }
+  return info.size;
+}
+
+class GzipTarReader {
+  private readonly readStream: ReturnType<typeof createReadStream>;
+  private readonly gunzip = createGunzip();
+  private readonly iterator: AsyncIterator<Buffer>;
+  private buffered: Buffer = Buffer.alloc(0);
+  private eof = false;
+  private expandedBytes = 0;
+  private closed = false;
+  private readonly onAbort: () => void;
+
+  constructor(
+    filePath: string,
+    private readonly compressedSize: number,
+    private readonly baseExpandedBytes: number,
+    private readonly limits: ArchiveReaderLimits,
+    private readonly signal?: AbortSignal,
+  ) {
+    this.readStream = createReadStream(filePath);
+    this.readStream.on("error", (err) => {
+      this.gunzip.destroy(err);
+    });
+    this.readStream.pipe(this.gunzip);
+    this.iterator = this.gunzip[Symbol.asyncIterator]();
+    this.onAbort = () => {
+      this.destroy(new ArchiveReaderError("CANCELLED", "Archive inspection stopped."));
+    };
+    this.signal?.addEventListener("abort", this.onAbort, { once: true });
+  }
+
+  private checkExpansionBounds(delta: number): void {
+    this.expandedBytes += delta;
+    if (this.baseExpandedBytes + this.expandedBytes > this.limits.maxTreeExpandedBytes) {
+      throw new ArchiveReaderError(
+        "ARCHIVE_LIMIT",
+        `The archive exceeds the ${Math.round(this.limits.maxTreeExpandedBytes / (1024 * 1024))} MiB expanded byte limit.`,
+        { limitBytes: this.limits.maxTreeExpandedBytes },
+      );
+    }
+    if (this.compressedSize === 0 ||
+        this.expandedBytes > this.compressedSize * this.limits.maxExpansionRatio) {
+      throw new ArchiveReaderError(
+        "ARCHIVE_LIMIT",
+        `The archive exceeds the ${this.limits.maxExpansionRatio}:1 expansion ratio limit.`,
+        { limit: this.limits.maxExpansionRatio },
+      );
+    }
+  }
+
+  private async pullNextChunk(): Promise<boolean> {
+    if (this.eof) return false;
+    if (this.signal?.aborted) {
+      throw new ArchiveReaderError("CANCELLED", "Archive inspection stopped.");
+    }
+    let next: IteratorResult<Buffer>;
+    try {
+      next = await this.iterator.next();
+    } catch (err) {
+      if (err instanceof ArchiveReaderError) throw err;
+      if (this.signal?.aborted) {
+        throw new ArchiveReaderError("CANCELLED", "Archive inspection stopped.");
+      }
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The gzip tar archive is invalid or damaged.");
+    }
+    if (next.done) {
+      this.eof = true;
+      return false;
+    }
+    const chunk = next.value;
+    if (chunk.byteLength > 0) {
+      this.checkExpansionBounds(chunk.byteLength);
+      this.buffered = this.buffered.byteLength === 0
+        ? chunk
+        : Buffer.concat([this.buffered, chunk]);
+    }
+    return true;
+  }
+
+  async readExactOrEof(length: number): Promise<Buffer | null> {
+    if (length === 0) return Buffer.alloc(0);
+    while (this.buffered.byteLength < length) {
+      const got = await this.pullNextChunk();
+      if (!got) {
+        if (this.buffered.byteLength === 0) return null;
+        throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive ended unexpectedly.");
+      }
+    }
+    const out = this.buffered.subarray(0, length);
+    this.buffered = this.buffered.subarray(length);
+    return out;
+  }
+
+  async readExact(length: number): Promise<Buffer> {
+    const out = await this.readExactOrEof(length);
+    if (out === null) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive ended unexpectedly.");
+    }
+    return out;
+  }
+
+  async streamExact(length: number, onChunk: (chunk: Buffer) => void): Promise<void> {
+    let remaining = length;
+    while (remaining > 0) {
+      if (this.buffered.byteLength === 0) {
+        const got = await this.pullNextChunk();
+        if (!got) {
+          throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive ended unexpectedly.");
+        }
+      }
+      const take = Math.min(remaining, this.buffered.byteLength);
+      if (take > 0) {
+        onChunk(this.buffered.subarray(0, take));
+        this.buffered = this.buffered.subarray(take);
+        remaining -= take;
+      }
+    }
+  }
+
+  async skipExact(length: number): Promise<void> {
+    await this.streamExact(length, () => undefined);
+  }
+
+  async drain(): Promise<void> {
+    while (await this.pullNextChunk()) {
+      this.buffered = Buffer.alloc(0);
+    }
+    this.buffered = Buffer.alloc(0);
+  }
+
+  getExpandedBytes(): number {
+    return this.expandedBytes;
+  }
+
+  destroy(err?: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.signal?.removeEventListener("abort", this.onAbort);
+    this.readStream.destroy(err);
+    this.gunzip.destroy(err);
+  }
+}
+
+export async function indexTgzArchive(options: {
+  archiveId: string;
+  filePath: string;
+  depth: number;
+  treeBudget: ArchiveTreeBudget;
+  mintEntryId: () => string;
+  limits?: Partial<ArchiveReaderLimits>;
+  signal?: AbortSignal;
+  onProgress?: (entriesChecked: number) => void;
+}): Promise<IndexedZipArchive> {
+  const limits: ArchiveReaderLimits = {
+    maxZipDownloadBytes: options.limits?.maxZipDownloadBytes ?? ARCHIVE_LIMITS.maxZipDownloadBytes,
+    maxTreeEntries: options.limits?.maxTreeEntries ?? ARCHIVE_LIMITS.maxTreeEntries,
+    maxTreeExpandedBytes: options.limits?.maxTreeExpandedBytes ?? ARCHIVE_LIMITS.maxTreeExpandedBytes,
+    maxEntryExpandedBytes: options.limits?.maxEntryExpandedBytes ?? ARCHIVE_LIMITS.maxEntryExpandedBytes,
+    maxExpansionRatio: options.limits?.maxExpansionRatio ?? ARCHIVE_LIMITS.maxExpansionRatio,
+    maxArchiveLevels: options.limits?.maxArchiveLevels ?? ARCHIVE_LIMITS.maxArchiveLevels,
+  };
+  if (options.depth !== 1) {
+    throw new ArchiveReaderError(
+      "ARCHIVE_DEPTH_LIMIT",
+      "Nested .tgz archives are not supported.",
+      { limit: 1 },
+    );
+  }
+  if (options.signal?.aborted) {
+    throw new ArchiveReaderError("CANCELLED", "Archive inspection stopped.");
+  }
+
+  const compressedSize = await openRegularArchiveFileSize(options.filePath, limits.maxZipDownloadBytes, 18);
+  const reader = new GzipTarReader(
+    options.filePath,
+    compressedSize,
+    options.treeBudget.declaredExpandedBytesUsed,
+    limits,
+    options.signal,
+  );
+
+  interface PendingTgzEntry {
+    validated: ValidatedEntryPath;
+    sizeBytes: number;
+    crc32: number;
+  }
+
+  const pendingEntries: PendingTgzEntry[] = [];
+  const seenKeys = new Set<string>();
+  const fileKeys = new Set<string>();
+  const dirKeys = new Set<string>();
+  const impliedDirKeys = new Set<string>();
+  let recordsSeen = 0;
+  let nextPax: PaxHeaderOverrides | null = null;
+  let globalPax: PaxHeaderOverrides = {};
+  let gnuLongName: string | null = null;
+
+  try {
+    while (true) {
+      const headerBlock = await reader.readExactOrEof(TAR_BLOCK_SIZE);
+      if (headerBlock === null) break;
+      if (isZeroTarBlock(headerBlock)) {
+        // Consume optional second zero block and drain trailing gzip padding/trailer.
+        await reader.drain();
+        break;
+      }
+
+      const header = parseTarHeaderBlock(headerBlock);
+      recordsSeen++;
+      if (options.treeBudget.entriesUsed + recordsSeen > limits.maxTreeEntries) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_LIMIT",
+          `The archive exceeds the ${limits.maxTreeEntries.toLocaleString("en-US")}-entry limit.`,
+          { limit: limits.maxTreeEntries },
+        );
+      }
+
+      if (header.typeflag === "x" || header.typeflag === "g" || header.typeflag === "L") {
+        if (header.size > TAR_MAX_METADATA_BYTES) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_LIMIT",
+            "A tar metadata header exceeds the allowed byte limit.",
+            { limitBytes: TAR_MAX_METADATA_BYTES },
+          );
+        }
+        const payload = await reader.readExact(header.size);
+        const padBytes = (TAR_BLOCK_SIZE - (header.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        await reader.skipExact(padBytes);
+        if (header.typeflag === "L") {
+          gnuLongName = payload.toString("utf8").replace(/\0+$/u, "");
+        } else {
+          const pax = parsePaxHeaderPayload(payload);
+          if (header.typeflag === "g") {
+            globalPax = { ...globalPax, ...pax };
+          } else {
+            nextPax = { ...nextPax, ...pax };
+          }
+        }
+        continue;
+      }
+
+      const effectivePathRaw = nextPax?.path ?? gnuLongName ?? globalPax.path ?? header.rawName;
+      const effectiveSize = nextPax?.size ?? globalPax.size ?? header.size;
+      const hasLinkpath = Boolean(nextPax?.hasLinkpath || globalPax.hasLinkpath || header.linkname.length > 0);
+      nextPax = null;
+      gnuLongName = null;
+
+      if (header.typeflag === "1" || header.typeflag === "2") {
+        throw new ArchiveReaderError(
+          "ARCHIVE_UNSAFE_PATH",
+          "Symbolic links and hard links are not allowed in archives.",
+          { entryPath: safeErrorEntryPath(effectivePathRaw) },
+        );
+      }
+      if (header.typeflag !== "0" && header.typeflag !== "5") {
+        throw new ArchiveReaderError(
+          "ARCHIVE_INVALID",
+          "Special files and unsupported tar entries are not allowed in archives.",
+          { entryPath: safeErrorEntryPath(effectivePathRaw) },
+        );
+      }
+      if (hasLinkpath) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_UNSAFE_PATH",
+          "Links are not allowed in archives.",
+          { entryPath: safeErrorEntryPath(effectivePathRaw) },
+        );
+      }
+
+      const fileTypeBits = header.mode & 0o170000;
+      if (header.typeflag === "5") {
+        if (fileTypeBits !== 0 && fileTypeBits !== 0o040000) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "A directory entry has non-directory mode bits.",
+            { entryPath: safeErrorEntryPath(effectivePathRaw) },
+          );
+        }
+        if (effectiveSize !== 0) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "Directory entries must have zero expanded size.",
+            { entryPath: safeErrorEntryPath(effectivePathRaw) },
+          );
+        }
+      } else {
+        if (fileTypeBits !== 0 && fileTypeBits !== 0o100000) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "Special files are not allowed in archives.",
+            { entryPath: safeErrorEntryPath(effectivePathRaw) },
+          );
+        }
+      }
+
+      if (effectiveSize > limits.maxEntryExpandedBytes) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_LIMIT",
+          `An archive entry exceeds the ${Math.round(limits.maxEntryExpandedBytes / (1024 * 1024))} MiB expanded size limit.`,
+          { entryPath: safeErrorEntryPath(effectivePathRaw), limitBytes: limits.maxEntryExpandedBytes },
+        );
+      }
+
+      const normalizedInputPath = header.typeflag === "5" && !effectivePathRaw.endsWith("/")
+        ? `${effectivePathRaw}/`
+        : effectivePathRaw;
+      const validated = validateArchiveEntryPath(normalizedInputPath);
+
+      if (seenKeys.has(validated.normalizedKey)) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_DUPLICATE_PATH",
+          "The archive contains duplicate paths after normalization.",
+          { entryPath: validated.path },
+        );
+      }
+      seenKeys.add(validated.normalizedKey);
+
+      if (validated.isDirectory) {
+        dirKeys.add(validated.normalizedKey);
+        if (fileKeys.has(validated.normalizedKey)) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "The archive contains a file-directory conflict.",
+            { entryPath: validated.path },
+          );
+        }
+      } else {
+        fileKeys.add(validated.normalizedKey);
+        if (dirKeys.has(validated.normalizedKey) || impliedDirKeys.has(validated.normalizedKey)) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "The archive contains a file-directory conflict.",
+            { entryPath: validated.path },
+          );
+        }
+      }
+
+      for (let i = 1; i < validated.normalizedSegments.length; i++) {
+        const ancestor = validated.normalizedSegments.slice(0, i).join("/");
+        impliedDirKeys.add(ancestor);
+        if (fileKeys.has(ancestor)) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_INVALID",
+            "The archive contains a file-directory conflict.",
+            { entryPath: validated.path },
+          );
+        }
+      }
+
+      let entryCrc = 0;
+      if (effectiveSize > 0) {
+        await reader.streamExact(effectiveSize, (chunk) => {
+          entryCrc = crc32(chunk, entryCrc);
+        });
+        const padBytes = (TAR_BLOCK_SIZE - (effectiveSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        await reader.skipExact(padBytes);
+      }
+
+      pendingEntries.push({
+        validated,
+        sizeBytes: effectiveSize,
+        crc32: entryCrc >>> 0,
+      });
+      if (pendingEntries.length === 1 || pendingEntries.length % 200 === 0) {
+        options.onProgress?.(pendingEntries.length);
+      }
+    }
+
+    if (nextPax !== null || gnuLongName !== null) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive ended with an incomplete metadata header.");
+    }
+    if (recordsSeen === 0) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "The tar archive is empty.");
+    }
+    for (const fileKey of fileKeys) {
+      if (dirKeys.has(fileKey) || impliedDirKeys.has(fileKey)) {
+        throw new ArchiveReaderError("ARCHIVE_INVALID", "The archive contains a file-directory conflict.");
+      }
+    }
+  } finally {
+    reader.destroy();
+  }
+
+  options.treeBudget.entriesUsed += recordsSeen;
+  options.treeBudget.declaredExpandedBytesUsed += reader.getExpandedBytes();
+  options.onProgress?.(pendingEntries.length);
+
+  pendingEntries.sort((left, right) =>
+    left.validated.path < right.validated.path ? -1 : left.validated.path > right.validated.path ? 1 : 0);
+
+  const entries: IndexedArchiveEntry[] = [];
+  const entriesById = new Map<string, IndexedArchiveEntry>();
+  const entriesByPath = new Map<string, IndexedArchiveEntry>();
+
+  for (const item of pendingEntries) {
+    const record: IndexedArchiveEntry = {
+      entryId: options.mintEntryId(),
+      path: item.validated.path,
+      normalizedKey: item.validated.normalizedKey,
+      normalizedSegments: item.validated.normalizedSegments,
+      folderSegments: item.validated.folderSegments,
+      fileName: item.validated.fileName,
+      stem: item.validated.stem,
+      sizeBytes: item.sizeBytes,
+      compressedSizeBytes: 0,
+      crc32: item.crc32,
+      type: item.validated.type,
+      isDirectory: item.validated.isDirectory,
+    };
+    entries.push(record);
+    entriesById.set(record.entryId, record);
+    entriesByPath.set(record.path, record);
+  }
+
+  return {
+    archiveId: options.archiveId,
+    format: "tgz",
+    depth: options.depth,
+    scratchFilePath: options.filePath,
+    treeBudget: options.treeBudget,
+    limits,
+    entries,
+    entriesById,
+    entriesByPath,
+  };
+}
+
+export async function readTgzEntriesBytes(
+  archive: IndexedZipArchive,
+  targets: readonly IndexedArchiveEntry[],
+  options: {
+    signal?: AbortSignal;
+    onEntry: (target: IndexedArchiveEntry, bytes: Buffer) => Promise<void> | void;
+  },
+): Promise<void> {
+  if (!targets.length) return;
+  const limits = archive.limits ?? ARCHIVE_LIMITS;
+  const compressedSize = await openRegularArchiveFileSize(archive.scratchFilePath, limits.maxZipDownloadBytes, 18);
+  const targetsByPath = new Map(targets.map((target) => [target.path, target]));
+  const remainingPaths = new Set(targetsByPath.keys());
+
+  const reader = new GzipTarReader(
+    archive.scratchFilePath,
+    compressedSize,
+    archive.treeBudget.streamedBytesUsed,
+    limits,
+    options.signal,
+  );
+
+  let nextPax: PaxHeaderOverrides | null = null;
+  let globalPax: PaxHeaderOverrides = {};
+  let gnuLongName: string | null = null;
+
+  try {
+    while (true) {
+      const headerBlock = await reader.readExactOrEof(TAR_BLOCK_SIZE);
+      if (headerBlock === null) break;
+      if (isZeroTarBlock(headerBlock)) {
+        await reader.drain();
+        break;
+      }
+
+      const header = parseTarHeaderBlock(headerBlock);
+      if (header.typeflag === "x" || header.typeflag === "g" || header.typeflag === "L") {
+        if (header.size > TAR_MAX_METADATA_BYTES) {
+          throw new ArchiveReaderError(
+            "ARCHIVE_LIMIT",
+            "A tar metadata header exceeds the allowed byte limit.",
+            { limitBytes: TAR_MAX_METADATA_BYTES },
+          );
+        }
+        const payload = await reader.readExact(header.size);
+        const padBytes = (TAR_BLOCK_SIZE - (header.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+        await reader.skipExact(padBytes);
+        if (header.typeflag === "L") {
+          gnuLongName = payload.toString("utf8").replace(/\0+$/u, "");
+        } else {
+          const pax = parsePaxHeaderPayload(payload);
+          if (header.typeflag === "g") {
+            globalPax = { ...globalPax, ...pax };
+          } else {
+            nextPax = { ...nextPax, ...pax };
+          }
+        }
+        continue;
+      }
+
+      const effectivePathRaw = nextPax?.path ?? gnuLongName ?? globalPax.path ?? header.rawName;
+      const effectiveSize = nextPax?.size ?? globalPax.size ?? header.size;
+      const hasLinkpath = Boolean(nextPax?.hasLinkpath || globalPax.hasLinkpath || header.linkname.length > 0);
+      nextPax = null;
+      gnuLongName = null;
+
+      if (header.typeflag === "1" || header.typeflag === "2" || hasLinkpath) {
+        throw new ArchiveReaderError("ARCHIVE_UNSAFE_PATH", "Links are not allowed in archives.");
+      }
+      if (header.typeflag !== "0" && header.typeflag !== "5") {
+        throw new ArchiveReaderError("ARCHIVE_INVALID", "Special files are not allowed in archives.");
+      }
+
+      const normalizedInputPath = header.typeflag === "5" && !effectivePathRaw.endsWith("/")
+        ? `${effectivePathRaw}/`
+        : effectivePathRaw;
+      const validated = validateArchiveEntryPath(normalizedInputPath);
+      const target = targetsByPath.get(validated.path);
+
+      if (!target) {
+        if (effectiveSize > 0) {
+          await reader.skipExact(effectiveSize);
+          const padBytes = (TAR_BLOCK_SIZE - (effectiveSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+          await reader.skipExact(padBytes);
+        }
+        continue;
+      }
+
+      if (effectiveSize !== target.sizeBytes || effectiveSize > limits.maxEntryExpandedBytes) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_INVALID",
+          "The archive entry metadata changed before reading.",
+          { entryPath: target.path },
+        );
+      }
+
+      const bytes = await reader.readExact(effectiveSize);
+      const padBytes = (TAR_BLOCK_SIZE - (effectiveSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+      await reader.skipExact(padBytes);
+
+      if ((crc32(bytes) >>> 0) !== target.crc32) {
+        throw new ArchiveReaderError(
+          "ARCHIVE_INVALID",
+          "The archive entry failed its CRC-32 checksum check.",
+          { entryPath: target.path },
+        );
+      }
+
+      remainingPaths.delete(target.path);
+      await options.onEntry(target, bytes);
+    }
+
+    if (remainingPaths.size > 0) {
+      throw new ArchiveReaderError("ARCHIVE_INVALID", "Selected archive entries were not found.");
+    }
+  } finally {
+    archive.treeBudget.streamedBytesUsed += reader.getExpandedBytes();
+    reader.destroy();
+  }
+}
+
+export async function readArchiveEntriesBytes(
+  archive: IndexedZipArchive,
+  targets: readonly IndexedArchiveEntry[],
+  options: {
+    signal?: AbortSignal;
+    onEntry: (target: IndexedArchiveEntry, bytes: Buffer) => Promise<void> | void;
+  },
+): Promise<void> {
+  if (archive.format === "tgz") {
+    return readTgzEntriesBytes(archive, targets, options);
+  }
+  return readZipEntriesBytes(archive, targets, options);
 }

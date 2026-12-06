@@ -25,17 +25,17 @@ export const packLimitsDependencyV1 = Object.freeze({
 });
 
 export const packLimitsIconCollectionV2 = Object.freeze({
-  assets: 10_000,
+  assets: 32_000,
   sources: 128,
-  files: 32_768,
+  files: 64_100,
   fileBytes: 32 * 1024 * 1024,
   aggregateBytes: 256 * 1024 * 1024,
-  manifestBytes: 32 * 1024 * 1024,
-  diagnostics: 10_000,
+  manifestBytes: 64 * 1024 * 1024,
+  diagnostics: 32_000,
   jsonDepth: 24,
-  jsonNodes: 1_000_000,
+  jsonNodes: 4_000_000,
   discoveryPageSize: 512,
-  discoveryMaxPages: 32,
+  discoveryMaxPages: 64,
   acquisitionBatchSize: 32,
   acquisitionConcurrency: 4,
   acquisitionItemTimeoutMs: 10_000,
