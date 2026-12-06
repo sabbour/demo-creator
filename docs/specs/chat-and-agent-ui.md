@@ -31,6 +31,9 @@ designs remain Proposed.
 See [Chief Director across Projects and Packs](#chief-director-across-projects-and-packs-accepted).
 Acceptance checks are Planned.
 
+**Status of Chief Director workspace startup (CHAT-96):** Proposed.
+See [Workspace startup](#workspace-startup--proposed). Acceptance checks are Planned.
+
 **Status of the Director chat, creation, and work sessions amendment (CHAT-92–95):** Proposed.
 The author chose to restore the earlier chat features and to describe and
 confirm new Packs and Projects in Director. The requirements below propose
@@ -2911,6 +2914,34 @@ Pack or Project.
   stop the preview when the author leaves the overview. Discard late
   results from requests that are no longer current.
 
+##### Workspace startup — Proposed
+
+On packaged Windows startup, Chief Director showed only **Loading work…**
+and the sidebar showed **Loading Packs…** before saved work appeared. The
+author could not tell what was ready or use the blank overview. This proposal
+covers the first load of the Chief Director overview and the Packs sidebar.
+
+- **CHAT-96 — Show the workspace while saved work loads.** Show the Chief
+  Director heading, overview layout, and sidebar from the first render.
+  Keep Settings and other actions that do not need the missing data usable
+  under their existing rules. Explain why an action that needs missing data
+  is unavailable. Show each successful result as soon as it is ready, without
+  waiting for unrelated startup results.
+- Show a separate status for each area that is waiting, such as **Loading
+  saved work…** in Chief Director and **Loading Packs…** in the sidebar.
+  Show elapsed wait time while the result is pending. Use a waiting indicator
+  without a percentage or a finish estimate. Change the status when a real
+  result arrives, not when a timer guesses that a step has finished.
+  Announce status changes to screen readers without moving focus or
+  announcing each timer update. Show an empty state only after all sources
+  for that area load successfully and return no items.
+- If a source fails or reaches the startup wait limit, replace its waiting
+  status with what did not load and a **Retry** action for that source.
+  Keep usable results visible. Retry reloads data without starting or
+  resuming any saved run. Ignore results from attempts that ended or were
+  replaced, and do not move the author back to Chief Director after navigation.
+  Keep the existing Pack inventory and navigation rules in CHAT-65 and CHAT-91.
+
 ##### Shared decision inbox
 
 The inbox and the original chat show the same decision. The originating
@@ -5250,6 +5281,13 @@ Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
+### Workspace startup acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| The startup view and ready data do not wait for unrelated results (CHAT-96). | Launch the packaged Windows app with saved work and Packs. Hold the Director result and one Pack source. Check that the heading and overview layout appear on the first render, Settings opens by keyboard, and ready Pack rows appear. Check both waiting labels and elapsed wait time, with no percentage, finish estimate, or invented stage. Release the Director result first and check that saved work appears while the Pack source still waits. Check that the screen reader announces status changes without moving focus or reading every tick. Repeat with empty results; each area stays in a waiting state until all its sources succeed. | Planned |
+| Startup failures and stalls have a safe retry (CHAT-96). | In each area, test a failed load and a load held past the startup wait limit. Check that the area names what did not load and offers Retry while ready data stays visible. Retry and check that the missing data appears. Repeat, navigate away during Retry, and deliver the old response after the new one. Check that the old response changes nothing, navigation stays where the author left it, and no saved run starts again. Include a saved failed run and check that it appears as failed work, not as a startup error. | Planned |
+
 ### Director multi-worker acceptance
 
 | Criterion | How to verify | State or evidence |
@@ -5731,6 +5769,11 @@ requires an explicit reviewed catalog revision and compatibility fixtures;
 never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
+
+**Startup timing (CHAT-96):** Measure each startup source in the packaged
+Windows app with representative saved Packs. Use those timings to choose
+the wait limit and identify any work to speed up. The current evidence
+supports showing ready results sooner, not a total startup time target.
 
 **Skill activation — Lead/Integrations:** Name the approved skills for each
 task before enabling them. Start with explicit preload of required skills
