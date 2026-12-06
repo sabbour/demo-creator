@@ -2927,6 +2927,14 @@ covers the first load of the Chief Director overview and the Packs sidebar.
   under their existing rules. Explain why an action that needs missing data
   is unavailable. Show each successful result as soon as it is ready, without
   waiting for unrelated startup results.
+- Show a Pack row as soon as any inventory source reports it. Keep actions
+  that select or open a Pack destination, including **Chat**, unavailable
+  until both draft and accepted inventory have returned current results.
+  A successful empty result counts; a pending or failed load does not. Once
+  both results are known, use CHAT-65: keep the current destination when
+  reselecting the open Pack. For a different Pack, open the first saved draft
+  in Packs list order, or the newest accepted version if there is no draft.
+  A saved setup row still opens that setup.
 - Show a separate status for each area that is waiting, such as **Loading
   saved work…** in Chief Director and **Loading Packs…** in the sidebar.
   Show elapsed wait time while the result is pending. Use a waiting indicator
@@ -2939,7 +2947,10 @@ covers the first load of the Chief Director overview and the Packs sidebar.
   status with what did not load and a **Retry** action for that source.
   Keep usable results visible. Retry reloads data without starting or
   resuming any saved run. Ignore results from attempts that ended or were
-  replaced, and do not move the author back to Chief Director after navigation.
+  replaced, even while a retry is pending. A result must not navigate back
+  to Chief Director. When the author returns, show the current Director
+  result or loading status. The Packs sidebar keeps its own results and
+  retries. They continue when the author leaves or returns to Chief Director.
   Keep the existing Pack inventory and navigation rules in CHAT-65 and CHAT-91.
 
 ##### Shared decision inbox
@@ -5286,7 +5297,9 @@ Failure and recovery checks remain Planned.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | The startup view and ready data do not wait for unrelated results (CHAT-96). | Launch the packaged Windows app with saved work and Packs. Hold the Director result and one Pack source. Check that the heading and overview layout appear on the first render, Settings opens by keyboard, and ready Pack rows appear. Check both waiting labels and elapsed wait time, with no percentage, finish estimate, or invented stage. Release the Director result first and check that saved work appears while the Pack source still waits. Check that the screen reader announces status changes without moving focus or reading every tick. Repeat with empty results; each area stays in a waiting state until all its sources succeed. | Planned |
-| Startup failures and stalls have a safe retry (CHAT-96). | In each area, test a failed load and a load held past the startup wait limit. Check that the area names what did not load and offers Retry while ready data stays visible. Retry and check that the missing data appears. Repeat, navigate away during Retry, and deliver the old response after the new one. Check that the old response changes nothing, navigation stays where the author left it, and no saved run starts again. Include a saved failed run and check that it appears as failed work, not as a startup error. | Planned |
+| A visible Pack row waits for the correct destination (CHAT-96). | Return accepted inventory before the matching saved draft. Check that one Pack row appears immediately but mouse and keyboard activation cannot select or open a destination, including Chat. Return the draft and check that the same row opens the saved draft, not the accepted version. Repeat with a successful empty draft result and check that the row opens the newest accepted version. | Planned |
+| Startup failures and stalls have a safe retry (CHAT-96). | In each area, test a failed load and a load held past the startup wait limit. Check that the affected area names the missing data and offers Retry while ready data stays visible. In separate runs, deliver the old response while Retry is pending and after Retry succeeds. Check that only the retry response updates data or status. Leave Chief Director during its retry and check that completion does not move the author back. Re-enter and check that Director shows the current result. For a Packs retry, leave Director and check that rows stay visible and the retry completes in the sidebar. Return and check that the sidebar does not reload. Check that retry starts no saved run and that a previously failed run appears as failed work, not a startup error. | Planned |
+| Startup timings measure what the author waits for (CHAT-96). | Launch the packaged Windows app with representative saved work and Packs. Measure from app launch to the first usable view: the overview and sidebar are visible and Settings is available. Measure from launch to the first saved work item or Pack row on screen. Record which area shows data first and the duration of each startup source. | Planned |
 
 ### Director multi-worker acceptance
 
@@ -5770,10 +5783,9 @@ never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
 
-**Startup timing (CHAT-96):** Measure each startup source in the packaged
-Windows app with representative saved Packs. Use those timings to choose
-the wait limit and identify any work to speed up. The current evidence
-supports showing ready results sooner, not a total startup time target.
+**Startup timing (CHAT-96):** Use the launch-to-view, launch-to-data, and
+source timings from the packaged Windows app to choose the wait limit and
+identify what to speed up. The wait limit and any speed target remain open.
 
 **Skill activation — Lead/Integrations:** Name the approved skills for each
 task before enabling them. Start with explicit preload of required skills
