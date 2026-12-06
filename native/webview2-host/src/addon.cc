@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <climits>
 #include <algorithm>
 #include <cwchar>
 #include <functional>
@@ -1336,7 +1337,10 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   void EmitDiagnostic(const char* phase, const char* step, std::optional<HRESULT> result,
                       const std::string& uriScheme = "", const std::string& mimePrefix = "",
                       int webErrorStatus = -1, int httpStatus = -1,
-                      const CaptureViewportMetrics* viewport = nullptr) {
+                      const CaptureViewportMetrics* viewport = nullptr,
+                      UINT64 navigationId = 0, const char* navigationKind = "",
+                      int isErrorPage = -1, int processFailedKind = -1,
+                      int processFailedReason = -1, int processFailedExitCode = INT_MIN) {
     if (!diagnostic_) return;
     Napi::Env env = diagnostic_.Env();
     InJs(env, [&] {
@@ -1354,6 +1358,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, webErrorStatus)));
       event.Set("httpStatus", httpStatus < 0
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, httpStatus)));
+      if (navigationId != 0) {
+        event.Set("navigationId", Napi::String::New(env, std::to_string(navigationId)));
+        event.Set("navigationKind", Napi::String::New(env, navigationKind));
+      }
+      if (isErrorPage >= 0) {
+        event.Set("isErrorPage", Napi::Boolean::New(env, isErrorPage != 0));
+      }
+      if (processFailedKind >= 0) {
+        event.Set("processFailedKind", Napi::Number::New(env, processFailedKind));
+      }
+      if (processFailedReason >= 0) {
+        event.Set("processFailedReason", Napi::Number::New(env, processFailedReason));
+      }
+      if (processFailedExitCode != INT_MIN) {
+        event.Set("processFailedExitCode", Napi::Number::New(env, processFailedExitCode));
+      }
       if (viewport) {
         event.Set("expectedWidth", Napi::Number::New(env, viewport->expectedWidth));
         event.Set("expectedHeight", Napi::Number::New(env, viewport->expectedHeight));
@@ -1642,6 +1662,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
               LPWSTR uri = nullptr;
               const HRESULT uriResult = args->get_Uri(&uri);
+              UINT64 diagnosticNavigationId = 0;
+              const bool hasDiagnosticNavigationId =
+                  SUCCEEDED(args->get_NavigationId(&diagnosticNavigationId));
+              EmitDiagnostic("load", "navigation-starting", std::nullopt, "", "", -1, -1,
+                             nullptr, hasDiagnosticNavigationId ? diagnosticNavigationId : 0,
+                             "main");
               const bool fixtureNavigation = SUCCEEDED(uriResult) && uri &&
                   !authorReferenceEnabled_ && loadPending_ && !initialNavigationSeen_ &&
                   (wcscmp(uri, L"about:blank") == 0 ||
@@ -1694,6 +1720,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
               LPWSTR uri = nullptr;
               const HRESULT uriResult = args->get_Uri(&uri);
+              UINT64 diagnosticNavigationId = 0;
+              const bool hasDiagnosticNavigationId =
+                  SUCCEEDED(args->get_NavigationId(&diagnosticNavigationId));
+              EmitDiagnostic("load", "frame-navigation-starting", std::nullopt, "", "", -1, -1,
+                             nullptr, hasDiagnosticNavigationId ? diagnosticNavigationId : 0,
+                             "frame");
               if (authorReferenceEnabled_ && SUCCEEDED(uriResult) &&
                   IsHttpAuthorUri(uri)) {
                 if (!AdvancePageRevision(false)) {
@@ -1713,6 +1745,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             }).Get(), &frameNavigationToken_);
     if (FAILED(result)) return result;
     hasFrameNavigationToken_ = true;
+
+    failureStep_ = "register-content-loading";
+    result = webView_->add_ContentLoading(
+        Callback<ICoreWebView2ContentLoadingEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
+              UINT64 navigationId = 0;
+              BOOL isErrorPage = FALSE;
+              const bool hasNavigationId = SUCCEEDED(args->get_NavigationId(&navigationId));
+              const bool hasErrorPage = SUCCEEDED(args->get_IsErrorPage(&isErrorPage));
+              EmitDiagnostic("load", "content-loading", std::nullopt, "", "", -1, -1, nullptr,
+                             hasNavigationId ? navigationId : 0, "main",
+                             hasErrorPage ? static_cast<int>(isErrorPage) : -1);
+              return S_OK;
+            }).Get(), &contentLoadingToken_);
+    if (FAILED(result)) return result;
+    hasContentLoadingToken_ = true;
 
     failureStep_ = "register-navigation-completed";
     result = webView_->add_NavigationCompleted(
@@ -1828,7 +1876,24 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     failureStep_ = "register-process-failed";
     result = webView_->add_ProcessFailed(
         Callback<ICoreWebView2ProcessFailedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+            [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+              COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+              const HRESULT kindResult = args->get_ProcessFailedKind(&kind);
+              ComPtr<ICoreWebView2ProcessFailedEventArgs2> extended;
+              COREWEBVIEW2_PROCESS_FAILED_REASON reason;
+              int exitCode = INT_MIN;
+              bool hasReason = false;
+              bool hasExitCode = false;
+              if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&extended)))) {
+                hasReason = SUCCEEDED(extended->get_Reason(&reason));
+                INT32 nativeExitCode = 0;
+                hasExitCode = SUCCEEDED(extended->get_ExitCode(&nativeExitCode));
+                if (hasExitCode) exitCode = static_cast<int>(nativeExitCode);
+              }
+              EmitDiagnostic(
+                  "process", "process-failed", std::nullopt, "", "", -1, -1, nullptr, 0, "",
+                  -1, SUCCEEDED(kindResult) ? static_cast<int>(kind) : -1,
+                  hasReason ? static_cast<int>(reason) : -1, exitCode);
               processFailed_ = true;
               loaded_ = false;
               if (!SetNativeManualInput(false)) inputGateReady_ = false;
@@ -3368,6 +3433,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (webView_) {
       if (hasNavigationToken_ && !Removed(webView_->remove_NavigationStarting(navigationToken_))) succeeded = false;
       if (hasFrameNavigationToken_ && !Removed(webView_->remove_FrameNavigationStarting(frameNavigationToken_))) succeeded = false;
+      if (hasContentLoadingToken_ && !Removed(webView_->remove_ContentLoading(contentLoadingToken_))) succeeded = false;
       if (hasNavigationCompletedToken_ && !Removed(webView_->remove_NavigationCompleted(navigationCompletedToken_))) succeeded = false;
       if (hasResourceToken_ && !Removed(webView_->remove_WebResourceRequested(resourceToken_))) succeeded = false;
       if (hasPermissionToken_ && !Removed(webView_->remove_PermissionRequested(permissionToken_))) succeeded = false;
@@ -3533,6 +3599,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   PendingPtr pageReadPending_;
   EventRegistrationToken navigationToken_{};
   EventRegistrationToken frameNavigationToken_{};
+  EventRegistrationToken contentLoadingToken_{};
   EventRegistrationToken navigationCompletedToken_{};
   EventRegistrationToken responseReceivedToken_{};
   EventRegistrationToken resourceToken_{};
@@ -3584,6 +3651,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   int navigationError_ = -1;
   bool hasNavigationToken_ = false;
   bool hasFrameNavigationToken_ = false;
+  bool hasContentLoadingToken_ = false;
   bool hasNavigationCompletedToken_ = false;
   bool hasResponseReceivedToken_ = false;
   bool hasResourceToken_ = false;

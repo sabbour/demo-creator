@@ -212,6 +212,7 @@ export class DirectorCreationService {
       confirmationRevision: null,
       mode,
       modelId: request.modelId,
+      createdAt: current?.createdAt ?? (this.options.now?.() ?? new Date()).toISOString(),
       draft: request.message,
       proposal: current?.proposal ?? null,
       details: current?.details ?? null,

@@ -120,6 +120,15 @@ export function renderDirectorBoardQueue(
       options,
     ),
     lane(
+      "Failed",
+      "Work that needs attention before it can continue",
+      failedTickets(board),
+      failedProjectedWork(board, options.projectedWork),
+      board,
+      actions,
+      options,
+    ),
+    lane(
       "Done",
       "Completed work",
       completedTickets(board),
@@ -309,7 +318,10 @@ function inProgressTickets(board: DirectorBoardSnapshot | null): DirectorBoardTi
 function queuedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTicket[] {
   const active = new Set(inProgressTickets(board).map((ticket) => ticket.id));
   return (board?.tickets ?? [])
-    .filter((ticket) => !active.has(ticket.id) && ticket.runState !== "completed")
+    .filter((ticket) => !active.has(ticket.id) &&
+      ticket.runState !== "completed" &&
+      ticket.runState !== "failed" &&
+      ticket.runState !== "interrupted")
     .sort(sortTickets);
 }
 
@@ -320,6 +332,12 @@ function waitingTickets(_board: DirectorBoardSnapshot | null): DirectorBoardTick
 function completedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTicket[] {
   return (board?.tickets ?? [])
     .filter((ticket) => ticket.runState === "completed")
+    .sort(sortTickets);
+}
+
+function failedTickets(board: DirectorBoardSnapshot | null): DirectorBoardTicket[] {
+  return (board?.tickets ?? [])
+    .filter((ticket) => ticket.runState === "failed" || ticket.runState === "interrupted")
     .sort(sortTickets);
 }
 
@@ -348,7 +366,16 @@ function queuedProjectedWork(
   items: DirectorBoardRendererOptions["projectedWork"],
 ): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
   return projectedWorkNotOnBoard(board, items).filter((item) =>
-    item.state !== "running" && item.state !== "completed" && item.state !== "needs-you");
+    item.state !== "running" && item.state !== "completed" && item.state !== "needs-you" &&
+    item.state !== "failed" && item.state !== "interrupted");
+}
+
+function failedProjectedWork(
+  board: DirectorBoardSnapshot | null,
+  items: DirectorBoardRendererOptions["projectedWork"],
+): NonNullable<DirectorBoardRendererOptions["projectedWork"]> {
+  return projectedWorkNotOnBoard(board, items).filter((item) =>
+    item.state === "failed" || item.state === "interrupted");
 }
 
 function needsYouProjectedWork(

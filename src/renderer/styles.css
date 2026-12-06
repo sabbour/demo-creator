@@ -212,8 +212,13 @@
   z-index: 1;
   display: grid;
   width: var(--tree-marker);
+  min-width: var(--tree-marker);
   height: var(--tree-marker);
+  min-height: var(--tree-marker);
+  flex: 0 0 var(--tree-marker);
+  aspect-ratio: 1;
   grid-column: 2;
+  justify-self: center;
   place-items: center;
   border: 1.5px solid currentColor;
   border-radius: 50%;
@@ -1988,6 +1993,7 @@ summary:focus-visible {
   flex-direction: column;
   gap: var(--size200);
   overflow: auto;
+  overflow-anchor: auto;
   padding: var(--size200);
   scrollbar-gutter: stable;
   background: var(--surface);
@@ -3356,8 +3362,7 @@ summary:focus-visible {
 }
 
 .chat-composer-trailing-controls > .fluent-react-root > .fui-FluentProvider,
-.chat-composer-trailing-controls > .fluent-react-root > .fui-FluentProvider > .fui-Spinner,
-.chat-composer-trailing-controls > .director-composer-progress {
+.chat-composer-trailing-controls > .fluent-react-root > .fui-FluentProvider > .fui-Spinner {
   flex: 0 0 var(--size320);
   width: var(--size320);
   min-width: var(--size320);
@@ -3422,7 +3427,8 @@ summary:focus-visible {
   min-width: 0;
 }
 
-.chat-composer .copilot-usage-trigger {
+.chat-composer .copilot-usage-trigger,
+.director-composer .copilot-usage-trigger {
   width: var(--size280);
   min-width: var(--size280);
   height: var(--size280);
@@ -3433,12 +3439,15 @@ summary:focus-visible {
 }
 
 .chat-composer .copilot-usage-trigger:hover:not(:disabled),
-.chat-composer .copilot-usage-trigger:active:not(:disabled) {
+.chat-composer .copilot-usage-trigger:active:not(:disabled),
+.director-composer .copilot-usage-trigger:hover:not(:disabled),
+.director-composer .copilot-usage-trigger:active:not(:disabled) {
   border-color: transparent;
   background: transparent;
 }
 
-.chat-composer .copilot-usage-trigger:focus-visible {
+.chat-composer .copilot-usage-trigger:focus-visible,
+.director-composer .copilot-usage-trigger:focus-visible {
   outline: 2px solid var(--colorFocusRing);
   outline-offset: 2px;
 }
@@ -4510,6 +4519,7 @@ summary:focus-visible {
   flex-direction: column;
   gap: 19px;
   overflow: auto;
+  overflow-anchor: auto;
   padding: 16px 20px;
 }
 
@@ -4778,26 +4788,10 @@ summary:focus-visible {
   flex: 1 1 auto;
 }
 
-.director-composer-controls > .copilot-usage-control {
-  flex: 0 0 auto;
-}
-
 .director-composer .copilot-usage-trigger:focus-visible,
 .director-composer #chat-microphone:focus-visible {
   outline: 2px solid var(--colorFocusRing);
   outline-offset: 2px;
-}
-
-.director-composer-progress {
-  margin: 0;
-}
-
-.director-composer-progress .fui-Spinner__label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
 }
 
 .director-composer .chat-voice-status-row {
@@ -5120,11 +5114,12 @@ summary:focus-visible {
 
 .director-board-queue .board {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(220px, 1fr));
   gap: var(--spacingHorizontalL);
   font-size: 16px;
   line-height: 24px;
   scroll-margin-bottom: 80px;
+  overflow-x: auto;
 }
 
 .director-board-queue .lane {
@@ -5566,6 +5561,10 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
 }
 
+.director-decisions-inbox .decision + .decision {
+  margin-top: var(--size80);
+}
+
 .decision-head {
   display: flex;
   align-items: center;
@@ -5606,9 +5605,9 @@ summary:focus-visible {
 .choice-list {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: var(--size80);
-  margin: var(--size100) 0;
+  margin: var(--size80) 0 var(--size40);
 }
 
 .choice {
@@ -5617,12 +5616,14 @@ summary:focus-visible {
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  padding: 4px 12px;
-  gap: var(--size20);
+  padding: var(--size40) var(--size120);
+  gap: var(--size40);
   font-size: var(--fontSizeBase300);
+  font-weight: var(--fontWeightSemibold);
 }
 
 .choice small {
+  color: inherit;
   font-weight: var(--fontWeightRegular);
   line-height: 1.35;
 }
@@ -5664,14 +5665,52 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--size80);
+  margin-top: var(--size80);
+  padding-top: var(--size40);
   font-size: var(--fontSizeBase200);
   color: var(--colorNeutralForeground3);
 }
 
 .decision-foot .button {
   min-height: var(--size240);
-  padding-block: var(--size20);
+  padding: var(--size20) var(--size40);
+}
+
+.decision-foot .decision-chat-link {
+  min-height: var(--size240);
+  border-color: transparent;
+  background: transparent;
+  color: var(--colorBrandForegroundLink);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.decision-foot .decision-chat-link:hover:not(:disabled) {
+  background: var(--colorNeutralBackground1Hover);
+  color: var(--colorBrandForegroundLinkHover);
+}
+
+@media (max-width: 520px) {
+  .choice-list {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .choice-list .choice {
+    width: 100%;
+  }
+
+  .decision-foot {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--size20);
+  }
+
+  .decision-foot .decision-chat-link {
+    margin-left: calc(var(--size40) * -1);
+  }
 }
 
 @media (max-width: 820px) {

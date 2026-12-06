@@ -6845,6 +6845,122 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
   }
 });
 
+test("a closed shared page settles Pack Chat and its activity as a terminal failure", async () => {
+  let iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 = {
+    ...makeIconChatSnapshot(),
+    assets: [],
+  };
+  const inventory = {
+    pageUrl: "https://example.test/icons",
+    inventoryHash: "e".repeat(64),
+    totalCount: 1,
+    uniqueContentCount: 1,
+    expectedTotal: 1,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-24T00:00:00.000Z",
+  };
+  let iconService!: PackIconCollectionWorkspaceService;
+  let toolResult: unknown;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => {
+      const tool = harness.service.acquisitionTools(harness.window)
+        .find((item) => item.name === "pack_download_icons");
+      assert.ok(tool?.handler);
+      toolResult = await tool.handler({ inventoryHash: inventory.inventoryHash }, {
+        sessionId: "session",
+        toolCallId: "closed-page-download",
+        toolName: "pack_download_icons",
+        arguments: { inventoryHash: inventory.inventoryHash },
+      });
+      return { message: "The download did not complete.", changeSet: null };
+    },
+    () => iconService,
+    undefined,
+    undefined,
+    undefined,
+    async () => structuredClone(inventory),
+    undefined,
+    {
+      isOriginApprovedForPack: () => true,
+    },
+  );
+  iconService = {
+    currentSnapshot: () => iconSnapshot,
+    startPackChatDownloadTask: async () => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        creationTask: {
+          schemaVersion: 1,
+          taskId: "task-closed-page",
+          sequence: 1,
+          binding: iconWorkspaceBindingForTest(iconSnapshot),
+          status: "running",
+          stage: "preparing-icons",
+          pauseReason: null,
+          message: "Downloading icons.",
+          updatedAt: new Date().toISOString(),
+          lastSaved: null,
+        },
+      };
+      return iconSnapshot;
+    },
+    addBrowserInventory: async () => {
+      throw new Error(
+        "The shared browser page closed and could not be recovered. Reopen the source page and retry the Pack.",
+      );
+    },
+    settlePackChatDownloadTask: async (
+      _window: ReferenceBrowserWindow,
+      message: string,
+      status: "failed" | "stopped",
+    ) => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        creationTask: {
+          ...iconSnapshot.creationTask!,
+          sequence: iconSnapshot.creationTask!.sequence + 1,
+          status,
+          stage: "review",
+          message,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      return iconSnapshot;
+    },
+  } as unknown as PackIconCollectionWorkspaceService;
+  const binding = iconWorkspaceBindingForTest(iconSnapshot);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Download the approved icons.",
+    modelId: "model-live",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  assert.deepEqual(toolResult, {
+    textResultForLlm:
+      "The shared browser page closed and could not be recovered. Reopen the source page and retry the Pack.",
+    resultType: "failure",
+  });
+  assert.equal(state.messages.at(-1)?.status, "failed");
+  assert.match(state.messages.at(-1)?.text ?? "", /could not be recovered/u);
+  assert.equal(iconSnapshot.creationTask?.status, "failed");
+  assert.equal(
+    harness.activityEvents.filter((event) => event.requestId === review.reviewId).at(-1)?.type,
+    "error",
+  );
+  harness.destroy();
+});
+
 test("Pack Chat proposes and accepts compact 1,466-icon acquire-browser-inventory via host-held inventory", async (t) => {
   const root = await makeTestDirectory();
   t.after(() => root.cleanup());
@@ -7910,6 +8026,12 @@ test("a complete icon scope hands off to the Pack stage even when the setup agen
   assert.equal(packStagePrompts.length, 1);
   assert.match(packStagePrompts[0]!, /download files, such as a ZIP archive/u);
   assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
+
+  // Showing the Pack screen again must keep the workspace and its browser.
+  const library = harness.service.viewPackLibraryChat(harness.window);
+  assert.equal(library.messages.length, 0);
+  assert.equal(harness.browserOwners.getBrowserBinding(harness.window)?.kind, "pack-workspace");
+  assert.equal(harness.service.currentPackLibraryChat(harness.window), null);
 });
 
 test("a loop-guard stop after a complete icon scope still continues to the Pack stage", async (t) => {

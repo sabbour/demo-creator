@@ -110,8 +110,8 @@ async function readRendererSource(): Promise<string> {
 
 test("premium request ring has a clear hit area and focus ring", async () => {
   const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
-  assert.match(styles, /\.chat-composer \.copilot-usage-trigger\s*\{[^}]*width:\s*var\(--size280\);[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
-  assert.match(styles, /\.chat-composer \.copilot-usage-trigger:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
+  assert.match(styles, /\.chat-composer \.copilot-usage-trigger,\s*\.director-composer \.copilot-usage-trigger\s*\{[^}]*width:\s*var\(--size280\);[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
+  assert.match(styles, /\.chat-composer \.copilot-usage-trigger:focus-visible,\s*\.director-composer \.copilot-usage-trigger:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
 });
 
 test("usage ring and unknown state use the light neutral track", async () => {
@@ -261,7 +261,16 @@ test("Copilot usage shows only premium requests in the ring and popover", async 
   assert.equal(ring.classList.contains("is-unknown"), true);
   assert.equal(buckets.children.length, 0);
 
-  assert.match(source, /controls\.append\(composerSettings\.host, copilotUsageControl, chatMicrophone\)/);
+  assert.match(source, /id="copilot-usage-button"[^>]*data-native-button/);
+  assert.match(source, /id="copilot-usage-close"[^>]*data-native-button/);
+  assert.match(source, /id="copilot-usage-refresh"[^>]*data-native-button/);
+  assert.match(source, /<div class="chat-composer-trailing-controls">[\s\S]*class="copilot-usage-control"[\s\S]*id="chat-microphone"/);
+  assert.match(source, /trailingControls\.append\(copilotUsageControl\)[\s\S]*trailingControls\.append\(chatMicrophoneHost\)/);
+  assert.match(source, /chatComposerTrailingControls\.append\(\s*copilotUsageControl,\s*chatMicrophoneHost,\s*chatSendButtonHost,\s*\)/);
+  assert.doesNotMatch(source, /chatComposerTrailingControls\.append\(chatMicrophone, chatSendButton\)/);
+  assert.match(source, /function renderChatPanel\(\): void \{[\s\S]*renderPackChatToolStatus\(\);\s*renderCopilotUsage\(\);/);
+  assert.match(source, /async function sendReviewedPackChat\([\s\S]*finally \{[\s\S]*refreshCopilotUsage\(true\)/);
+  assert.match(source, /async function sendReviewedPackIntake\([\s\S]*finally \{[\s\S]*refreshCopilotUsage\(true\)/);
   assert.match(source, /renderCopilotUsage\(\);\s*renderVoiceControllerUi\(\)/);
 });
 test("usage popover returns focus and refreshes stale data on open", async () => {
@@ -332,6 +341,7 @@ test("usage popover clamps to the chat panel and opens below when there is more 
     width: Math.min(360, Number.parseFloat(popover.style.maxWidth) || 360),
     height: Math.min(240, Number.parseFloat(popover.style.maxHeight) || 240)
   });
+
   const context = {
     copilotUsagePopover: popover,
     copilotUsageButton: button,
@@ -350,6 +360,41 @@ test("usage popover clamps to the chat panel and opens below when there is more 
   buttonBounds = { left: 260, right: 300, top: 340, bottom: 368, width: 40, height: 28 };
   position();
   assert.equal(controlBounds.top + Number.parseFloat(popover.style.top), 92);
+});
+
+test("usage popover uses the full Director pane instead of the short composer", async () => {
+  const source = await readRendererSource();
+  const directorPane = mockElement();
+  directorPane.getBoundingClientRect = () => ({
+    left: 20, right: 620, top: 20, bottom: 620, width: 600, height: 600
+  });
+  const control = mockElement();
+  control.getBoundingClientRect = () => ({
+    left: 500, right: 540, top: 480, bottom: 508, width: 40, height: 28
+  });
+  const popover = mockElement();
+  popover.parentElement = control;
+  popover.getBoundingClientRect = () => ({
+    left: 0, right: 0, top: 0, bottom: 0,
+    width: Math.min(360, Number.parseFloat(popover.style.maxWidth) || 360),
+    height: Math.min(240, Number.parseFloat(popover.style.maxHeight) || 240)
+  });
+  (popover as MockElement & { closest: (selector: string) => MockElement }).closest = (selector: string) =>
+    selector === ".director-thread-pane, .chat-panel" ? directorPane : popover;
+  const button = mockElement();
+  button.getBoundingClientRect = control.getBoundingClientRect;
+  const position = loadFunction(source, "positionCopilotUsagePopover", {
+    copilotUsagePopover: popover,
+    copilotUsageButton: button,
+    chatPanel: mockElement(),
+    window: { innerWidth: 1000, innerHeight: 800 },
+    getComputedStyle: () => ({ getPropertyValue: () => "8px" })
+  } as unknown as TestContext);
+
+  position();
+
+  assert.equal(popover.style.maxHeight, "444px");
+  assert.equal(Number.parseFloat(popover.style.maxWidth), 584);
 });
 
 test("usage refresh shows checking and ignores old responses, failures, and account epochs", async () => {

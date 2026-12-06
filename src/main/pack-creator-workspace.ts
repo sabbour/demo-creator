@@ -1461,6 +1461,7 @@ export class PackCreatorWorkspaceService {
     { key: string; files: PackSourceFileV1[] }
   >();
   private readonly activePackChoiceRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChoiceRequest>();
+  private readonly activeIconDownloads = new WeakMap<ReferenceBrowserWindow, number>();
   private readonly lastIconOwnerIds = new WeakMap<ReferenceBrowserWindow, string>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {
@@ -1601,6 +1602,7 @@ export class PackCreatorWorkspaceService {
     },
     signal?: AbortSignal,
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    this.activeIconDownloads.set(window, (this.activeIconDownloads.get(window) ?? 0) + 1);
     try {
       let current = await service.startPackChatDownloadTask(
         window,
@@ -1628,33 +1630,62 @@ export class PackCreatorWorkspaceService {
         signal?.aborted ? "stopped" : "failed",
       );
       throw error;
+    } finally {
+      const remaining = (this.activeIconDownloads.get(window) ?? 1) - 1;
+      if (remaining > 0) this.activeIconDownloads.set(window, remaining);
+      else this.activeIconDownloads.delete(window);
     }
   }
 
-    bindPackLibrary(window: ReferenceBrowserWindow): PackLibraryChatStateV1 {
-      if (window.isDestroyed()) throw new Error("The Pack library is unavailable.");
-      if (this.activePackChatRequests.has(window)) {
-        throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
-      }
-      if (this.activePackIntakeRequests.has(window)) {
-        throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
-      }
-      if (this.openWorkspaces.has(window)) this.close(window);
-      const icons = this.options.getIconCollections?.();
-      icons?.releaseWindow?.(window);
-      this.packIntakes.delete(window);
-      this.options.browserOwners.clear(window);
-      this.options.browserOwners.bindLibrary(window);
-      const state = this.packLibraryChatStates.get(window) ??
-        packLibraryChatStateSchemaV1.parse({
-          schemaVersion: 1,
-          revision: 0,
-          draft: "",
-          messages: [],
-        });
-      this.packLibraryChatStates.set(window, state);
-      return structuredClone(state);
+  private hasActivePackRun(window: ReferenceBrowserWindow): boolean {
+    return this.activePackChatRequests.has(window) ||
+      this.activePackIntakeRequests.has(window) ||
+      this.activePackChoiceRequests.has(window) ||
+      this.activeIconDownloads.has(window);
+  }
+
+  /**
+   * Returns the library Chat state for display. Showing the Pack screen must not close an
+   * open Pack workspace or its browser, so this binds the library only when nothing else
+   * owns the window.
+   */
+  viewPackLibraryChat(window: ReferenceBrowserWindow): PackLibraryChatStateV1 {
+    const current = this.currentPackLibraryChat(window);
+    if (current) return current;
+    if (this.hasActivePackRun(window) || this.openWorkspaces.has(window) ||
+        this.packIntakes.has(window) ||
+        this.options.getIconCollections?.()?.currentSnapshot(window)) {
+      return packLibraryChatStateSchemaV1.parse({
+        schemaVersion: 1,
+        revision: 0,
+        draft: "",
+        messages: [],
+      });
     }
+    return this.bindPackLibrary(window);
+  }
+
+  bindPackLibrary(window: ReferenceBrowserWindow): PackLibraryChatStateV1 {
+    if (window.isDestroyed()) throw new Error("The Pack library is unavailable.");
+    if (this.hasActivePackRun(window)) {
+      throw new Error("A Pack run is still using the browser. Stop the run or wait for it to finish.");
+    }
+    if (this.openWorkspaces.has(window)) this.close(window);
+    const icons = this.options.getIconCollections?.();
+    icons?.releaseWindow?.(window);
+    this.packIntakes.delete(window);
+    this.options.browserOwners.clear(window);
+    this.options.browserOwners.bindLibrary(window);
+    const state = this.packLibraryChatStates.get(window) ??
+      packLibraryChatStateSchemaV1.parse({
+        schemaVersion: 1,
+        revision: 0,
+        draft: "",
+        messages: [],
+      });
+    this.packLibraryChatStates.set(window, state);
+    return structuredClone(state);
+  }
 
     currentPackLibraryChat(window: ReferenceBrowserWindow): PackLibraryChatStateV1 | null {
       const state = this.packLibraryChatStates.get(window);
@@ -8747,6 +8778,12 @@ export class PackCreatorWorkspaceService {
         );
       if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
       this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
+      if (workspace.kind === "icons" && active.requestedDownload) {
+        const downloadTask = workspace.service.currentSnapshot(window)?.creationTask;
+        if (downloadTask?.status === "failed") {
+          throw new Error(downloadTask.message);
+        }
+      }
       const validateRawResponse = (value: unknown) => {
         if (workspace.kind === "icons") {
           const parsed = packIconChatResponseSchemaV2.parse(value);

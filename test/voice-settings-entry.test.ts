@@ -63,7 +63,7 @@ test("the microphone starts dictation without opening Settings and cancels prepa
       stop: async () => { actions.push("stop"); },
       cancel: async () => { actions.push("cancel"); }
     },
-    pendingVoiceGestureSnapshot: null,
+    pendingVoiceGestureSnapshot: null as Record<string, unknown> | null,
     voiceSetupAttemptPending: false,
     voiceModelDownloadPending: false,
     localVoiceModelInstalled: true,
@@ -78,6 +78,12 @@ test("the microphone starts dictation without opening Settings and cancels prepa
     welcomeRequestActive: false,
     welcomeStopping: false,
     welcomeChatLoading: false,
+    welcomeSetupOpen: false,
+    packScreen: false,
+    home: true,
+    isHomeDestination: () => context.home,
+    isProjectChatComposer: () => context.home && context.welcomeSetupOpen && !context.packScreen,
+    directorSendPending: false,
     invalidateVoiceSetupStatus() {},
     voiceComposerPort: { snapshot: () => snapshot },
     renderChatPanel() {},
@@ -104,6 +110,12 @@ test("the microphone starts dictation without opening Settings and cancels prepa
   api.microphoneClick({ isTrusted: true });
   await pending;
   assert.deepEqual(actions, ["start", "cancel", "stop"]);
+
+  state.phase = "cancelled";
+  context.pendingVoiceGestureSnapshot = { ...snapshot, projectId: null, editionIds: [], contextId: "director:old" };
+  api.microphoneClick({ isTrusted: true });
+  await pending;
+  assert.deepEqual(actions, ["start", "cancel", "stop", "start"]);
 });
 
 test("a missing model opens Voice dictation settings until the user starts a download", async () => {
@@ -163,6 +175,12 @@ test("a missing model opens Voice dictation settings until the user starts a dow
     welcomeRequestActive: false,
     welcomeStopping: false,
     welcomeChatLoading: false,
+    welcomeSetupOpen: false,
+    packScreen: false,
+    home: true,
+    isHomeDestination: () => context.home,
+    isProjectChatComposer: () => context.home && context.welcomeSetupOpen && !context.packScreen,
+    directorSendPending: false,
     pendingVoiceGestureSnapshot: null,
     openSettings: () => { actions.push("open-settings"); },
     selectSettingsSection: (section: string) => { actions.push(`settings-${section}`); },
@@ -190,6 +208,35 @@ test("a missing model opens Voice dictation settings until the user starts a dow
     "open-settings",
     "settings-voice"
   ]);
+
+  context.welcomeChatLoading = true;
+  context.home = true;
+  context.welcomeSetupOpen = false;
+  context.packScreen = false;
+  api.microphoneClick({ isTrusted: true });
+  await pending;
+  assert.deepEqual(actions.slice(-3), [
+    "Download the speech model in Voice dictation settings before recording.",
+    "open-settings",
+    "settings-voice"
+  ], "Chief Director must reach the missing-model action while Project Chat is loading");
+  context.packScreen = true;
+  api.microphoneClick({ isTrusted: true });
+  await pending;
+  assert.deepEqual(actions.slice(-3), [
+    "Download the speech model in Voice dictation settings before recording.",
+    "open-settings",
+    "settings-voice"
+  ], "Pack Chat must reach the missing-model action while Project Chat is loading");
+  context.packScreen = false;
+  context.welcomeSetupOpen = true;
+  actions.length = 0;
+  api.microphoneClick({ isTrusted: true });
+  await pending;
+  assert.deepEqual(actions, ["Wait for the current chat operation before starting dictation."],
+    "Project Chat must still block dictation while loading");
+  context.welcomeChatLoading = false;
+  context.welcomeSetupOpen = false;
 
   api.downloadClick({ isTrusted: true });
   await pending;
@@ -295,6 +342,214 @@ test("dictation controls have icon buttons with accessible names and tooltips", 
   assert.doesNotMatch(source, /id="chat-voice-preview"/u);
 });
 
+test("composer controls keep the same Fluent buttons across Director content replacement", async (t) => {
+  const edge = path.join(
+    process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+    "Microsoft", "Edge", "Application", "msedge.exe"
+  );
+  if (process.platform !== "win32" || !(await access(edge).then(() => true, () => false))) {
+    t.skip("Microsoft Edge is not available.");
+    return;
+  }
+  const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
+  const parkingIndex = source.indexOf("parkFluentControlsBeforeReplace(content, chatComposerParking");
+  const replaceIndex = source.indexOf("content.replaceChildren()", parkingIndex);
+  assert.ok(parkingIndex >= 0 && replaceIndex > parkingIndex,
+    "Director content must park shared Fluent controls before replacing the page");
+  assert.match(
+    source.slice(parkingIndex, replaceIndex),
+    /copilotUsageControl,[\s\S]*chatMicrophoneHost,[\s\S]*chatVoiceStatusRow,[\s\S]*chatVoiceReview/,
+  );
+  const usageMarkup = source.match(
+    /<div class="copilot-usage-control">[\s\S]*?<\/section>\s*<\/div>/u,
+  )?.[0];
+  assert.ok(usageMarkup, "Expected production Copilot usage markup.");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const upgrade = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "upgradeStaticControls"
+  );
+  assert.ok(upgrade);
+  const fluentBundle = await build({
+    stdin: {
+      contents: `export * from ${JSON.stringify(path.resolve("src", "renderer", "fluent.ts"))};
+        import { fluentButton } from ${JSON.stringify(path.resolve("src", "renderer", "fluent.ts"))};
+        ${upgrade.getText(parsed)}
+        export { upgradeStaticControls };`,
+      resolveDir: process.cwd(),
+      loader: "ts"
+    },
+    bundle: true, write: false, platform: "browser", format: "iife", globalName: "FluentFixture"
+  });
+  const profile = path.resolve("test", "artifacts", `voice-fluent-lifecycle-${randomUUID()}`);
+  await mkdir(path.dirname(profile), { recursive: true });
+  await mkdir(profile);
+  try {
+    const browser = await chromium.launchPersistentContext(profile, {
+      executablePath: edge,
+      headless: true,
+      env: { ...process.env, TEMP: profile, TMP: profile },
+      args: [
+        "--disable-background-networking", "--disable-component-update", "--disable-sync",
+        "--no-first-run", "--no-default-browser-check", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
+      ]
+    });
+    try {
+      const page = browser.pages()[0] ?? await browser.newPage();
+      await page.setContent(`
+        <div id="root">
+          <main id="content"><section id="old-composer"></section></main>
+          <div id="parking" hidden></div>
+        </div>
+      `);
+      await page.addScriptTag({ content: fluentBundle.outputFiles[0]!.text });
+      await page.addScriptTag({ content: `
+        (async () => {
+        const fluent = window.FluentFixture;
+        const upgrade = fluent.upgradeStaticControls;
+        const root = document.querySelector("#root");
+        fluent.installFluentProvider(root);
+        const content = document.querySelector("#content");
+        const parking = document.querySelector("#parking");
+        const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
+        const runCycle = async (park, keepNativeMarkers = true) => {
+          const oldComposer = document.createElement("section");
+          content.append(oldComposer);
+          const microphoneHost = fluent.fluentButton("", { id: "chat-microphone", type: "button" }, "microphone");
+          const usageFixture = document.createElement("div");
+          usageFixture.innerHTML = keepNativeMarkers
+            ? ${JSON.stringify(usageMarkup)}
+            : ${JSON.stringify(usageMarkup)}.replaceAll(" data-native-button", "");
+          oldComposer.append(usageFixture);
+          upgrade(usageFixture);
+          const usageControl = usageFixture.firstElementChild;
+          const usageButton = usageControl.querySelector("#copilot-usage-button");
+          const ring = usageControl.querySelector("#copilot-usage-ring");
+          const buckets = usageControl.querySelector("#copilot-usage-buckets");
+          const popover = usageControl.querySelector("#copilot-usage-popover");
+          const closeButton = usageControl.querySelector("#copilot-usage-close");
+          const refreshButton = usageControl.querySelector("#copilot-usage-refresh");
+          const usageRoot = usageButton.closest(".fluent-button-host") ?? usageButton;
+          const closeRoot = closeButton.closest(".fluent-button-host") ?? closeButton;
+          const refreshRoot = refreshButton.closest(".fluent-button-host") ?? refreshButton;
+          buckets.replaceChildren(document.createTextNode("14% used"));
+          const markerCount = usageControl.querySelectorAll("[data-native-button]").length;
+          const hostCount = usageControl.querySelectorAll(".fluent-button-host").length;
+          oldComposer.replaceChildren(usageControl, microphoneHost);
+          const originalMicrophone = microphoneHost.querySelector("button");
+          let microphoneClicks = 0;
+          let usageClicks = 0;
+          let closeClicks = 0;
+          let refreshClicks = 0;
+          originalMicrophone.addEventListener("click", () => { microphoneClicks += 1; });
+          usageButton.addEventListener("click", () => { usageClicks += 1; });
+          closeButton.addEventListener("click", () => { closeClicks += 1; });
+          refreshButton.addEventListener("click", () => { refreshClicks += 1; });
+          if (park) {
+            fluent.parkFluentControlsBeforeReplace(
+              content,
+              parking,
+              [usageControl, microphoneHost],
+            );
+          }
+          content.replaceChildren();
+          await nextTurn();
+          const nextComposer = document.createElement("section");
+          nextComposer.append(usageControl, microphoneHost);
+          content.append(nextComposer);
+          fluent.updateFluentButton(microphoneHost, {
+            disabled: false,
+            ariaLabel: "Dictate",
+            icon: "microphone",
+          });
+          ring.style.setProperty("--copilot-usage-used", "14%");
+          usageButton.setAttribute("aria-label", "Premium requests: 14% used. Open details.");
+          await nextTurn();
+          const currentMicrophone = microphoneHost.querySelector("button");
+          const currentUsage = usageRoot.matches("button") ? usageRoot : usageRoot.querySelector("button");
+          const currentClose = closeRoot.matches("button") ? closeRoot : closeRoot.querySelector("button");
+          const currentRefresh = refreshRoot.matches("button") ? refreshRoot : refreshRoot.querySelector("button");
+          currentMicrophone.click();
+          currentUsage?.click();
+          currentClose?.click();
+          currentRefresh?.click();
+          return {
+            microphoneSame: currentMicrophone === originalMicrophone,
+            usageSame: usageButton === currentUsage,
+            closeNative: closeButton === currentClose,
+            refreshNative: refreshButton === currentRefresh,
+            usageRing: ring.style.getPropertyValue("--copilot-usage-used"),
+            usageBody: buckets.textContent,
+            microphoneClicks,
+            usageClicks,
+            closeClicks,
+            refreshClicks,
+            markerCount,
+            hostCount,
+          };
+        };
+        window.composerLifecycleResult = {
+          detached: await runCycle(false),
+          parked: await runCycle(true),
+          withoutNativeMarkers: await runCycle(false, false),
+        };
+        })();
+      ` });
+      await page.waitForFunction("window.composerLifecycleResult");
+      const result = await page.evaluate("window.composerLifecycleResult") as {
+        detached: { microphoneSame: boolean; usageSame: boolean; closeNative: boolean; refreshNative: boolean; usageRing: string; usageBody: string; microphoneClicks: number; usageClicks: number; closeClicks: number; refreshClicks: number; markerCount: number; hostCount: number };
+        parked: { microphoneSame: boolean; usageSame: boolean; closeNative: boolean; refreshNative: boolean; usageRing: string; usageBody: string; microphoneClicks: number; usageClicks: number; closeClicks: number; refreshClicks: number; markerCount: number; hostCount: number };
+        withoutNativeMarkers: { microphoneSame: boolean; usageSame: boolean; closeNative: boolean; refreshNative: boolean; usageRing: string; usageBody: string; microphoneClicks: number; usageClicks: number; closeClicks: number; refreshClicks: number; markerCount: number; hostCount: number };
+      };
+      assert.deepEqual(result.detached, {
+        microphoneSame: false,
+        usageSame: true,
+        closeNative: true,
+        refreshNative: true,
+        usageRing: "14%",
+        usageBody: "14% used",
+        microphoneClicks: 0,
+        usageClicks: 1,
+        closeClicks: 1,
+        refreshClicks: 1,
+        markerCount: 3,
+        hostCount: 0,
+      });
+      assert.deepEqual(result.parked, {
+        microphoneSame: true,
+        usageSame: true,
+        closeNative: true,
+        refreshNative: true,
+        usageRing: "14%",
+        usageBody: "14% used",
+        microphoneClicks: 1,
+        usageClicks: 1,
+        closeClicks: 1,
+        refreshClicks: 1,
+        markerCount: 3,
+        hostCount: 0,
+      });
+      assert.deepEqual(result.withoutNativeMarkers, {
+        microphoneSame: false,
+        usageSame: false,
+        closeNative: false,
+        refreshNative: false,
+        usageRing: "14%",
+        usageBody: "14% used",
+        microphoneClicks: 0,
+        usageClicks: 0,
+        closeClicks: 0,
+        refreshClicks: 0,
+        markerCount: 0,
+        hostCount: 3,
+      });
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("the bottom voice status follows download, loading, and recording", async () => {
   const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -312,9 +567,13 @@ test("the bottom voice status follows download, loading, and recording", async (
   const statusText = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "voiceControllerStatusText"
   );
+  const projectComposer = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "isProjectChatComposer"
+  );
   assert.equal(declarations.length, 6);
   assert.ok(render);
   assert.ok(statusText);
+  assert.ok(projectComposer);
   const state: { phase: string; preparation?: string; progress?: number; error?: string; transcript?: string; modelDownloaded?: boolean } = {
     phase: "preparing", preparation: "downloading", progress: 12
   };
@@ -337,6 +596,9 @@ test("the bottom voice status follows download, loading, and recording", async (
     chatRequestActive: false, chatBusy: false, voiceModelInstallPending: false,
     packChatRequestActive: false, packChatBusy: false,
     welcomeRequestActive: false, welcomeStopping: false, welcomeChatLoading: false,
+    welcomeSetupOpen: false, packScreen: false, home: true,
+    isHomeDestination: () => context.home,
+    isDirectorChatComposer: () => false,
     voiceModelInstallCompleted: false, voiceModelInstallMessage: "",
     chatMicrophone: microphone,
     chatVoiceDownloadCancelButton: downloadCancel,
@@ -357,6 +619,7 @@ test("the bottom voice status follows download, loading, and recording", async (
   };
   const code = `${declarations.map((statement) => statement.getText(file)).join("\n")}
     ${statusText.getText(file)}
+    ${projectComposer.getText(file)}
     ${render.getText(file)}
     globalThis.beginVoiceDownload = () => { voiceModelDownloadPending = true; };
     globalThis.voiceModelDownloadState = () => ({ pending: voiceModelDownloadPending, succeeded: voiceModelDownloadSucceeded });
@@ -433,6 +696,27 @@ test("the bottom voice status follows download, loading, and recording", async (
   delete state.modelDownloaded;
   api.render();
   assert.equal(context.chatVoiceStatusRow.hidden, true);
+
+  context.welcomeChatLoading = true;
+  context.home = true;
+  context.welcomeSetupOpen = false;
+  context.packScreen = false;
+  api.render();
+  assert.equal(updates.get(microphone)?.disabled, false,
+    "Chief Director must ignore Project Chat loading");
+  context.packScreen = true;
+  api.render();
+  assert.equal(updates.get(microphone)?.disabled, false,
+    "Pack Chat must ignore Project Chat loading");
+  context.packScreen = false;
+  context.welcomeSetupOpen = true;
+  api.render();
+  assert.equal(updates.get(microphone)?.disabled, true,
+    "Project Chat must stay disabled while its state loads");
+  context.welcomeChatLoading = false;
+  context.welcomeSetupOpen = false;
+  context.packScreen = false;
+
   state.phase = "preparing";
   state.preparation = "loading";
   controller.sendBlocked = true;
@@ -484,6 +768,7 @@ test("active voice input blocks Chat send and clear while preserving Stop", asyn
     home: true,
     chatMessageInput: { value: "draft live words" },
     isClearChatCommand: (value: string) => value === "/clear",
+    parsePackSlashCommand: () => null,
     isHomeDestination: () => context.home,
     clearCurrentChat: async () => { calls.push("clear"); },
     preparePackChatMessage: async () => { calls.push("prepare-pack"); },
@@ -555,6 +840,7 @@ test("active voice input blocks Chat send and clear while preserving Stop", asyn
   const welcomeContext = {
     localVoiceController: controller,
     isClearChatCommand: context.isClearChatCommand,
+    parsePackSlashCommand: () => null,
     chatMessageInput: context.chatMessageInput,
     welcomeChatLoading: false, welcomeChatContextId: "home", welcomeChatLoadError: "",
     welcomeSetupContinuationInFlight: false, welcomeMetadataNeedsRetry: false,
@@ -685,6 +971,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
     let chatSessionScopeOverride = null, selectedResourceContent = new Set(), selectedModelId = "";
     let chatCommandPickerDismissed = false, mentionPickerCount = 0, voiceModelDownloadPending = false, notice = "";
     function isHomeDestination() { return false; }
+    function isDirectorChatComposer() { return false; }
     function resizeChatComposer() {}
     function openMentionPicker() { mentionPickerCount++; }
     function setNotice(message) { notice = message; }
@@ -803,7 +1090,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
       await page.addScriptTag({ content: fluentBundle.outputFiles[0]!.text });
       const geometry = await run(`(() => {
         const panel = document.querySelector(".chat-panel");
-        panel.style.cssText += ";--size40:4px;--size80:8px;--size120:12px;--fontSizeCaption:12px;--lineHeightCaption:16px";
+        panel.style.cssText += ";--size40:4px;--size80:8px;--size120:12px;--size320:32px;--fontSizeCaption:12px;--lineHeightCaption:16px";
         for (const [id, label, icon] of [
           ["chat-microphone", "Dictate", "microphone"],
           ["chat-voice-cancel", "Cancel voice input", "dismiss"]
@@ -855,7 +1142,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
         last: { status: DOMRect; cancel: DOMRect };
         truncated: boolean; overflow: string; wrapping: string;
       };
-      assert.equal(geometry.first.microphone.width, 24);
+      assert.equal(geometry.first.microphone.width, 32);
       assert.equal(geometry.first.microphone.x, geometry.before.x);
       assert.equal(geometry.first.status.x, geometry.first.toolbar.x);
       assert.equal(geometry.first.status.width, geometry.last.status.width);
@@ -943,6 +1230,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
         let voiceInputDevices = [], chatRequestActive = false, chatBusy = false;
         let packChatRequestActive = false, packChatBusy = false;
         let welcomeRequestActive = false, welcomeStopping = false, welcomeChatLoading = false;
+        let directorSendPending = false;
         let localVoiceController, receive, generation = 0, cancels = 0, captures = 0;
         const starts = [];
         const identity = () => ({
@@ -963,6 +1251,8 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
         const voiceComposerPort = composer;
         const capture = { async start() { captures++; throw new Error("A download must not start capture."); } };
         function invalidateVoiceSetupStatus() {}
+        function isDirectorChatComposer() { return false; }
+        function isProjectChatComposer() { return false; }
         function setNotice() {}
         function run(callback) { return Promise.resolve().then(callback); }
         function renderChatPanel() { renderVoiceControllerUi(); }

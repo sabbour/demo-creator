@@ -152,6 +152,7 @@ import type {
 import {
   buildDirectorTargetOptions,
   DirectorCreationController,
+  directorCreationSentAt,
   DirectorDraftStore,
   recipientDraftKey,
   directorRetryDraft,
@@ -239,6 +240,7 @@ import {
   fluentChatProgress,
   fluentPackChatActivity,
   fluentPackChatToolStatus,
+  parkFluentControlsBeforeReplace,
   fluentDialogFromElement,
   fluentDocumentMenu,
   bindFluentDocumentMenu,
@@ -859,21 +861,21 @@ root.innerHTML = `
                   <label class="chat-toolbar-control chat-model-control" for="chat-model"><span class="visually-hidden">Copilot model</span><select id="chat-model"></select></label>
                   <label id="chat-effort-field" class="chat-toolbar-control chat-effort-control" for="chat-effort"><span class="visually-hidden">Reasoning effort</span><select id="chat-effort"></select></label>
                   </div>
-                  <div class="copilot-usage-control">
-                    <button id="copilot-usage-button" class="button button-quiet icon-button copilot-usage-trigger" type="button" aria-label="Premium requests" title="Premium requests" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover"></button>
-                    <span id="copilot-usage-ring" class="copilot-usage-ring" aria-hidden="true"></span>
-                    <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
-                      <header class="copilot-usage-header">
-                        <h2 id="copilot-usage-title">Premium requests</h2>
-                        <button id="copilot-usage-close" class="button button-quiet composer-text-trigger copilot-usage-close" type="button">Close</button>
-                      </header>
-                      <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
-                      <div id="copilot-usage-buckets" class="copilot-usage-buckets"></div>
-                      <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
-                      <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
-                    </section>
-                  </div>
                   <div class="chat-composer-trailing-controls">
+                    <div class="copilot-usage-control">
+                      <button id="copilot-usage-button" class="button button-quiet icon-button copilot-usage-trigger" data-native-button type="button" aria-label="Premium requests" title="Premium requests" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover"></button>
+                      <span id="copilot-usage-ring" class="copilot-usage-ring" aria-hidden="true"></span>
+                      <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
+                        <header class="copilot-usage-header">
+                          <h2 id="copilot-usage-title">Premium requests</h2>
+                          <button id="copilot-usage-close" class="button button-quiet composer-text-trigger copilot-usage-close" data-native-button type="button">Close</button>
+                        </header>
+                        <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
+                        <div id="copilot-usage-buckets" class="copilot-usage-buckets"></div>
+                        <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
+                        <button id="copilot-usage-refresh" class="button button-quiet" data-native-button type="button">Refresh</button>
+                      </section>
+                    </div>
                     <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
                     <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
                   </div>
@@ -2576,6 +2578,12 @@ const chatMessageInput = mustGet<HTMLTextAreaElement>("#chat-message");
 const chatCommandPicker = mustGet<HTMLElement>("#chat-command-picker");
 const chatCommandClearOption = mustGet<HTMLButtonElement>("#chat-command-clear");
 const chatMicrophone = mustGet<HTMLButtonElement>("#chat-microphone");
+const chatMicrophoneHostElement = chatMicrophone.closest<HTMLElement>(".fluent-button-host");
+if (!chatMicrophoneHostElement) throw new Error("The dictate control is missing its Fluent host.");
+const chatMicrophoneHost = chatMicrophoneHostElement as HTMLButtonElement;
+const chatComposerParking = document.createElement("div");
+chatComposerParking.hidden = true;
+document.body.append(chatComposerParking);
 const chatVoiceCancelButton = mustGet<HTMLButtonElement>("#chat-voice-cancel");
 const chatVoiceStatusRow = mustGet<HTMLElement>(".chat-voice-status-row");
 const chatVoiceStatus = mustGet<HTMLElement>("#chat-voice-status");
@@ -2613,6 +2621,9 @@ const copilotUsageControlElement = copilotUsageButton.closest<HTMLElement>(".cop
 const chatComposerToolbar = mustGet<HTMLElement>(".chat-composer-toolbar");
 const chatComposerTrailingControls = mustGet<HTMLElement>(".chat-composer-trailing-controls");
 const chatSendButton = mustGet<HTMLButtonElement>("#chat-send");
+const chatSendButtonHostElement = chatSendButton.closest<HTMLElement>(".fluent-button-host");
+if (!chatSendButtonHostElement) throw new Error("The Chat send control is missing its Fluent host.");
+const chatSendButtonHost = chatSendButtonHostElement as HTMLButtonElement;
 if (!copilotUsageControlElement) throw new Error("The Copilot usage control is missing.");
 const copilotUsageControl = copilotUsageControlElement;
 const chatContextMenu = mustGet<HTMLElement>("#chat-context-menu");
@@ -2682,6 +2693,7 @@ let directorSendPending = false;
 let directorPrepareGeneration = 0;
 let directorCreationResultMessage = "";
 let directorCreationRouteMessage = "";
+let forceDirectorThreadToBottom = false;
 const directorCreation = new DirectorCreationController({
   load: () => window.demoCreator.loadDirectorCreation(),
   prepare: (request) => window.demoCreator.prepareDirectorCreation(request),
@@ -2693,6 +2705,7 @@ const directorCreation = new DirectorCreationController({
   await openDirectorCreationResult(state);
 });
 const directorCreationFieldDrafts = new Map<string, Record<string, string>>();
+const directorCreationSentTimes = new Map<string, string>();
 
 async function openDirectorCreationResult(state: DirectorCreationState): Promise<void> {
   const result = state.result;
@@ -2702,13 +2715,7 @@ async function openDirectorCreationResult(state: DirectorCreationState): Promise
     directorCreationResultMessage = "Project created and opened.";
   } else if (result.kind === "pack" && result.workspaceId) {
     await refreshLibraryConversationItems();
-    const row = sidebarPackRows().find((item) =>
-      item.drafts.some((draft) =>
-        ("workspaceId" in draft.item && draft.item.workspaceId === result.workspaceId)));
-    if (row) await openSidebarPack(row, false, result.workspaceId);
-    directorCreationResultMessage = row
-      ? "Pack created and opened."
-      : "Pack created.";
+    directorCreationResultMessage = "Pack created. The Pack run is now starting.";
   }
 }
 const directorCandidateActions = new Map<string, DirectorCandidateRetirementState<
@@ -6389,7 +6396,9 @@ function renderVoiceControllerUi(): void {
   chatVoiceDownloadCancelButton.disabled = state.phase === "cancelling";
   renderVoiceSettingsControlsUi();
   const microphoneUnavailable = chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
-    welcomeRequestActive || welcomeStopping || welcomeChatLoading || voiceModelInstallPending || downloadActive ||
+    welcomeRequestActive || welcomeStopping ||
+    (isProjectChatComposer() && welcomeChatLoading) ||
+    voiceModelInstallPending || downloadActive ||
     (isDirectorChatComposer() && directorSendPending) ||
     state.phase === "requesting-permission" ||
     state.phase === "transcribing" ||
@@ -6490,15 +6499,24 @@ function isDirectorChatComposer(): boolean {
     directorDestination === "chief-director";
 }
 
+function isProjectChatComposer(): boolean {
+  return isHomeDestination() && welcomeSetupOpen && !packScreen;
+}
+
 function restoreChatComposerControls(): void {
   if (composerSettings.host.parentElement !== chatSettingsControls) {
     chatSettingsControls.append(composerSettings.host);
   }
-  if (copilotUsageControl.parentElement !== chatComposerToolbar) {
-    chatSendButton.before(copilotUsageControl);
-  }
-  if (chatMicrophone.parentElement !== chatComposerToolbar) {
-    chatSendButton.before(chatMicrophone);
+  if (copilotUsageControl.parentElement !== chatComposerTrailingControls ||
+      chatMicrophoneHost.parentElement !== chatComposerTrailingControls ||
+      chatSendButtonHost.parentElement !== chatComposerTrailingControls ||
+      copilotUsageControl.nextElementSibling !== chatMicrophoneHost ||
+      chatMicrophoneHost.nextElementSibling !== chatSendButtonHost) {
+    chatComposerTrailingControls.append(
+      copilotUsageControl,
+      chatMicrophoneHost,
+      chatSendButtonHost,
+    );
   }
   if (chatVoiceStatusRow.parentElement !== chatForm) {
     chatVoiceAnnouncement.before(chatVoiceStatusRow);
@@ -6547,10 +6565,8 @@ function renderChatPanel(): void {
       : undefined);
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
-  if (!isDirectorChatComposer()) {
-    chatComposerTrailingControls.append(chatMicrophone, chatSendButton);
-  }
   renderPackChatToolStatus();
+  renderCopilotUsage();
   chatContextButton.hidden = isPackChat;
   chatMentionTokensContainer.hidden = !isPackChat && chatMentions.length === 0;
   chatImageTiles.hidden = isPackChat;
@@ -8711,6 +8727,7 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
     packLibraryChatRequestActive = true;
     packLibraryChatRequestId = review.reviewId;
     const draft = chatMessageInput.value;
+    queueChatHistoryBottom();
     try {
       const outcome = await window.demoCreator.sendPackLibraryChat({
         reviewId: review.reviewId,
@@ -8742,6 +8759,7 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
       packLibraryChatReview = null;
       disposePackCreator?.refresh();
       renderChatPanel();
+      void refreshCopilotUsage(true);
     }
   }
 function packMessageBrowserContext(): string {
@@ -8854,6 +8872,7 @@ function settleAdoptedPackChatRequest(): void {
   packChatRequestBinding = null;
   stopPackChatActivityTracking();
   renderChatPanel();
+  void refreshCopilotUsage(true);
   if (!binding) return;
   void window.demoCreator.loadPackChat(binding).then((state) => {
     if (packChatWorkspaceSnapshot?.workspaceId !== state.workspaceId) return;
@@ -8913,16 +8932,49 @@ function isScrollHostAtBottom(host: HTMLElement, threshold = 40): boolean {
   return host.scrollHeight - host.scrollTop <= host.clientHeight + threshold;
 }
 
+function shouldFollowScrollHostBottom(host: HTMLElement, threshold = 40): boolean {
+  const lastTop = Number(host.dataset.chatScrollLastTop);
+  const atBottom = host.scrollHeight - host.scrollTop <= host.clientHeight + 1;
+  if (atBottom) {
+    delete host.dataset.chatScrollUserUp;
+  } else if (Number.isFinite(lastTop) && host.scrollTop < lastTop - 1) {
+    host.dataset.chatScrollUserUp = "true";
+  }
+  host.dataset.chatScrollLastTop = String(host.scrollTop);
+  return host.dataset.chatScrollUserUp !== "true" &&
+    isScrollHostAtBottom(host, threshold);
+}
+
 function followScrollHostBottom(host: HTMLElement, follow: boolean): void {
-  if (follow) host.scrollTop = host.scrollHeight;
+  restoreScrollHostPosition(host, host.scrollTop, follow);
+}
+
+function restoreScrollHostPosition(
+  host: HTMLElement,
+  previousScrollTop: number,
+  follow: boolean,
+): void {
+  host.scrollTop = follow ? host.scrollHeight : previousScrollTop;
+  host.dataset.chatScrollLastTop = String(host.scrollTop);
+  if (follow) delete host.dataset.chatScrollUserUp;
+  else if (host.scrollHeight > host.clientHeight + 1) {
+    host.dataset.chatScrollUserUp = "true";
+  }
 }
 
 function isChatAtBottom(): boolean {
-  return chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 40;
+  return shouldFollowScrollHostBottom(chatHistory);
 }
 
 function followChatBottom(follow: boolean): void {
   if (follow) chatHistory.scrollTop = chatHistory.scrollHeight;
+}
+
+function queueChatHistoryBottom(): void {
+  if (chatHistory.dataset) chatHistory.dataset.chatScrollToBottom = "true";
+  delete chatHistory.dataset.chatScrollUserUp;
+  chatHistory.scrollTop = chatHistory.scrollHeight;
+  chatHistory.dataset.chatScrollLastTop = String(chatHistory.scrollTop);
 }
 
 function captureActivityFocus(widget: ChatActivityWidget): HTMLElement | undefined {
@@ -9014,6 +9066,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
     intakeId: review.intakeId,
     intakeRevision: review.revision,
   });
+  queueChatHistoryBottom();
   renderChatPanel();
   packChatBusy = false;
   try {
@@ -9089,6 +9142,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
     packIntakeRequestId = null;
     disposePackCreator?.refresh();
     renderChatPanel();
+    void refreshCopilotUsage(true);
   }
 }
 
@@ -9116,6 +9170,7 @@ async function stopPackIntakeRequest(force = false): Promise<void> {
     packIntakeRequestId = null;
     disposePackCreator?.refresh();
     renderChatPanel();
+    void refreshCopilotUsage(true);
   }
 }
 
@@ -9192,6 +9247,7 @@ async function sendReviewedPackChat(
     workspaceKind,
     binding: review.binding,
   });
+  queueChatHistoryBottom();
   renderChatPanel();
   packChatBusy = false;
   try {
@@ -9255,6 +9311,7 @@ async function sendReviewedPackChat(
     packChatRequestId = null;
     packChatRequestBinding = null;
     renderChatPanel();
+    void refreshCopilotUsage(true);
   }
 }
 
@@ -9282,6 +9339,7 @@ async function stopPackChatRequest(force = false): Promise<void> {
     packChatRequestId = null;
     packChatRequestBinding = null;
     renderChatPanel();
+    void refreshCopilotUsage(true);
   }
 }
 
@@ -10235,7 +10293,9 @@ function renderChatHistory(): void {
             : "parent"}`;
   const openedChat = chatHistory.dataset?.chatScrollContext !== scrollContext;
   if (chatHistory.dataset) chatHistory.dataset.chatScrollContext = scrollContext;
-  const scrollToEnd = openedChat || isChatAtBottom();
+  const forceScrollToEnd = chatHistory.dataset?.chatScrollToBottom === "true";
+  if (chatHistory.dataset) delete chatHistory.dataset.chatScrollToBottom;
+  const scrollToEnd = openedChat || forceScrollToEnd || isChatAtBottom();
   if (packScreen) {
     renderPackChatHistory(previousScrollTop, scrollToEnd);
     restoreActivityFocus(activityFocus);
@@ -13027,6 +13087,7 @@ async function sendWelcomeChatMessage(): Promise<void> {
   activeWelcomeRequest = { contextId, generation, messageId };
   welcomeRequestActive = true;
   welcomeRequestDetails = null;
+  queueChatHistoryBottom();
   setNotice("Sending your message to set up the project.");
   renderChatPanel();
   if (!(await persistWelcomeChatState())) {
@@ -13120,6 +13181,7 @@ async function sendWelcomeChatMessage(): Promise<void> {
       welcomeRequestActive = false;
       welcomeStopping = false;
       render();
+      void refreshCopilotUsage(true);
     }
   }
 }
@@ -13358,6 +13420,7 @@ async function sendSelectedTaskMessage(message: string): Promise<void> {
     if (deliveryError) throw new Error(deliveryError);
     chatMessageInput.value = "";
     composerValueBeforeInput = "";
+    queueChatHistoryBottom();
     if (chatState) {
       chatState.selectedConversationId = route.conversationId;
       chatState.recipientId = route.recipientId;
@@ -13477,6 +13540,7 @@ async function sendChatRequest(): Promise<void> {
   setNotice(isBatch
     ? `Sending one update to ${editionIds.length} ${editionIds.length === 1 ? "edition" : "editions"}…`
     : "Sending the message and saved story…");
+  queueChatHistoryBottom();
   activeChatMessageId = appendChatMessage("user", message, "pending", undefined, false, undefined, {
     sessionId,
     targetEditionIds,
@@ -16659,8 +16723,17 @@ function renderPackReferencePanel(page: HTMLElement): void {
 
 function renderContent(): void {
   const previousDirectorThread = content.querySelector<HTMLElement>(".director-thread");
-  const followDirectorThread = !previousDirectorThread ||
-    isScrollHostAtBottom(previousDirectorThread);
+  const previousDirectorThreadScrollTop = previousDirectorThread?.scrollTop ?? 0;
+  const followDirectorThread = forceDirectorThreadToBottom || !previousDirectorThread ||
+    shouldFollowScrollHostBottom(previousDirectorThread);
+  forceDirectorThreadToBottom = false;
+  parkFluentControlsBeforeReplace(content, chatComposerParking, [
+    composerSettings.host,
+    copilotUsageControl,
+    chatMicrophoneHost,
+    chatVoiceStatusRow,
+    chatVoiceReview,
+  ]);
   content.classList.remove("browser-focused");
   if (packScreen) {
     if (!packCreatorHost) {
@@ -16894,7 +16967,16 @@ function renderContent(): void {
     renderHomeInbox(content);
     const directorThread = content.querySelector<HTMLElement>(".director-thread");
     if (directorThread) {
-      requestAnimationFrame(() => followScrollHostBottom(directorThread, followDirectorThread));
+      restoreScrollHostPosition(
+        directorThread,
+        previousDirectorThreadScrollTop,
+        followDirectorThread,
+      );
+      requestAnimationFrame(() => restoreScrollHostPosition(
+        directorThread,
+        previousDirectorThreadScrollTop,
+        followDirectorThread,
+      ));
     }
     return;
   }
@@ -17076,10 +17158,7 @@ function renderContent(): void {
       ? directorCreation.state
       : null;
     if (resolvedCreation) {
-      thread.append(
-        directorMessage("You", "", resolvedCreation.draft, true),
-        renderDirectorCreationState(resolvedCreation),
-      );
+      thread.append(renderDirectorCreationState(resolvedCreation));
     }
     if (!visibleEntries.length) {
       if (!directorCreation.state && !directorCreation.prepared) {
@@ -17099,9 +17178,13 @@ function renderContent(): void {
       }
     }
     if (directorCreation.state && !resolvedCreation) {
+      const sentAt = directorCreationSentAt(
+        directorCreation.state,
+        directorCreationSentTimes,
+      );
       thread.append(directorMessage(
         "You",
-        new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        new Date(sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         directorCreation.state.draft,
         true,
       ));
@@ -17164,6 +17247,7 @@ function renderContent(): void {
           !copilotReady || !selectedModelId) return;
       const text = directorDrafts.get(activeDraftKey).trim();
       if (!text) return;
+      forceDirectorThreadToBottom = true;
       const useCreation = directorUsesCreationRoute(text, ownerAvailable);
       if (useCreation) {
         directorSendPending = true;
@@ -17402,7 +17486,7 @@ function renderContent(): void {
       },
       onMenuOpenChange: (token, open) => setRendererOverlayOpen(token, open),
     });
-    controls.append(composerSettings.host, copilotUsageControl);
+    controls.append(composerSettings.host);
     if (targetHint?.target.kind === "project" &&
         project?.id === targetHint.target.projectId &&
         project.references.length) {
@@ -17460,12 +17544,13 @@ function renderContent(): void {
     const trailingControls = document.createElement("div");
     trailingControls.className = "chat-composer-trailing-controls";
     if (directorBusy) {
-      const progress = fluentChatProgress("Director is working");
-      progress.classList.add("director-composer-progress");
-      progress.setAttribute("role", "status");
-      trailingControls.append(progress);
+      const status = textElement("span", "Director is working", "visually-hidden");
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      trailingControls.append(status);
     }
-    trailingControls.append(chatMicrophone);
+    trailingControls.append(copilotUsageControl);
+    trailingControls.append(chatMicrophoneHost);
     const send = button("", () => {
       void submitPrepare();
     }, {
@@ -17681,6 +17766,7 @@ function renderContent(): void {
     const activity = directorTimelineActivityView(entry);
     const card = document.createElement("article");
     card.className = "director-message director-timeline-card";
+    card.dataset.directorRequestId = entry.requestId;
     const content = document.createElement("div");
     content.className = "director-message-content";
     const head = document.createElement("div");
@@ -17962,6 +18048,7 @@ function renderContent(): void {
         if (directorSendPending) return;
         directorSendPending = true;
         directorSendError = "";
+        forceDirectorThreadToBottom = true;
         const submittedKey = recipientDraftKey(prepared.target);
         const submittedText = prepared.message;
         renderContent();
@@ -18053,6 +18140,7 @@ function renderContent(): void {
           return;
         }
         if (action === "directorSendSetup" && !directorCreation.pending) {
+        forceDirectorThreadToBottom = true;
         const operation = directorCreation.send();
         renderContent();
         void operation.then((result) => {
@@ -18765,11 +18853,10 @@ function renderContent(): void {
       } else {
         item.append(row);
       }
-      const marker = textElement(
-        "span",
-        state === "needs-you" ? "!" : state === "completed" ? "✓" : "",
-        `session-status ${state}`,
-      );
+      // Use a plain span. Fluent Text sets display: inline, which stops the 12 px dot size.
+      const marker = document.createElement("span");
+      marker.className = `session-status ${state}`;
+      marker.textContent = state === "needs-you" ? "!" : state === "completed" ? "✓" : "";
       marker.setAttribute("aria-hidden", "true");
       const link = document.createElement("a");
       link.href = "#";
@@ -23560,6 +23647,7 @@ async function sendCurrentChatRequest(
         chatMessageInput.value = "";
         composerValueBeforeInput = "";
         packChatNotice = "Message sent to the task.";
+        queueChatHistoryBottom();
       } catch (error) {
         packChatNotice = rendererErrorText(error, "The message was not sent to the task.");
       }
@@ -23905,7 +23993,7 @@ function positionCopilotUsagePopover(): void {
   const control = copilotUsagePopover.parentElement;
   if (!control) return;
 
-  const panel = copilotUsagePopover.closest?.<HTMLElement>(".director-composer-inner, .chat-composer") ?? chatPanel;
+  const panel = copilotUsagePopover.closest?.<HTMLElement>(".director-thread-pane, .chat-panel") ?? chatPanel;
   const panelBounds = panel.getBoundingClientRect();
   const buttonBounds = copilotUsageButton.getBoundingClientRect();
   const controlBounds = control.getBoundingClientRect();
@@ -24222,7 +24310,8 @@ async function startChatDictation(
 ): Promise<void> {
   if (!localVoiceController || voiceSetupAttemptPending) return;
   if (chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
-      welcomeRequestActive || welcomeStopping || welcomeChatLoading || directorSendPending) {
+      welcomeRequestActive || welcomeStopping ||
+      (isProjectChatComposer() && welcomeChatLoading) || directorSendPending) {
     if (allowDownload) {
       voiceModelInstallMessage = "Wait for the current chat operation to finish, then download the speech model.";
       renderChatPanel();
@@ -24240,7 +24329,14 @@ async function startChatDictation(
   voiceSetupAttemptPending = true;
   renderChatPanel();
   try {
-    const snapshot = gestureSnapshot ?? voiceComposerPort.snapshot();
+    const current = voiceComposerPort.snapshot();
+    // A gesture snapshot from another composer makes the controller cancel at once.
+    const snapshot = gestureSnapshot &&
+      gestureSnapshot.projectId === current.projectId &&
+      gestureSnapshot.contextId === current.contextId &&
+      gestureSnapshot.editionIds.join("\n") === current.editionIds.join("\n")
+      ? gestureSnapshot
+      : current;
     if (snapshot.composing && !allowDownload) {
       setNotice("Finish composing the current text before starting dictation.", true);
       return;

@@ -149,6 +149,104 @@ function makeControl(options: {
   };
 }
 
+test("shared browser logs CDP target changes without page URLs", async () => {
+  const page = makePage("https://approved.test/page?token=secret");
+  const cdp = Object.assign(new EventEmitter(), {
+    send: async () => {},
+  });
+  const browser = Object.assign(makeBrowser([page.page]).browser, {
+    newBrowserCDPSession: async () => cdp,
+  });
+  const events: Array<Record<string, unknown>> = [];
+  const owner = { kind: "pack" as const, id: "cdp-diagnostics", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser,
+    onConnectionEvent: (event) => events.push(event),
+  });
+  await control.share(browserId, true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  cdp.emit("Target.targetCreated", {
+    targetInfo: {
+      targetId: "target-safe",
+      type: "page",
+      url: "https://approved.test/icons?credential=sensitive",
+    },
+  });
+  cdp.emit("Target.targetInfoChanged", {
+    targetInfo: {
+      targetId: "target-safe",
+      type: "page",
+      url: "https://approved.test/next?token=sensitive",
+    },
+  });
+  cdp.emit("Target.targetDestroyed", { targetId: "target-safe" });
+  cdp.emit("Inspector.detached", {
+    reason: "target closed: https://approved.test/path?token=secret",
+  });
+  cdp.emit("Target.detachedFromTarget", {
+    sessionId: "session-42/part",
+    reason: "target replaced",
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events.map((event) => event.event), [
+    "target-created",
+    "target-info-changed",
+    "target-destroyed",
+    "inspector-detached",
+    "inspector-detached",
+  ]);
+  assert.ok(events.every((event) => event.browserId === browserId));
+  assert.ok(events.slice(0, 3).every((event) => event.targetId === "target-safe"));
+  assert.ok(events.slice(0, 3).every((event) => event.origin === "https://approved.test"));
+  assert.equal(events.at(-2)?.detachedReason, "target_closed");
+  assert.equal(events.at(-1)?.detachedReason, "target_replaced");
+  assert.equal(events.at(-1)?.sessionId, "session-42_part");
+  assert.equal(JSON.stringify(events).includes("sensitive"), false);
+  assert.equal(JSON.stringify(events).includes("token="), false);
+  await control.stop();
+});
+
+test("CDP target observation reports setup failure and allows a clean retry", async () => {
+  const page = makePage("https://approved.test/");
+  const events: Array<Record<string, unknown>> = [];
+  const failed = Object.assign(new EventEmitter(), {
+    send: async () => { throw new Error("raw internal CDP detail"); },
+    detach: async () => { throw new Error("raw cleanup detail"); },
+  });
+  const recovered = Object.assign(new EventEmitter(), {
+    send: async () => {},
+  });
+  const sessions = [failed, recovered];
+  const browser = Object.assign(makeBrowser([page.page]).browser, {
+    newBrowserCDPSession: async () => sessions.shift()!,
+  });
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => browser,
+    onConnectionEvent: (event) => events.push(event),
+  });
+  await control.share(browserId, true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events.map((event) => event.event), [
+    "target-observe-failed",
+    "target-observe-cleanup-failed",
+  ]);
+  assert.equal(JSON.stringify(events).includes("raw internal CDP detail"), false);
+  assert.equal(JSON.stringify(events).includes("raw cleanup detail"), false);
+  await control["observeCdpTargets"](browser, browserId);
+  assert.equal(sessions.length, 0);
+  assert.equal(failed.listenerCount("Target.targetCreated"), 0);
+  assert.equal(failed.listenerCount("Target.targetDestroyed"), 0);
+  assert.equal(failed.listenerCount("Target.targetInfoChanged"), 0);
+  assert.equal(failed.listenerCount("Inspector.detached"), 0);
+  assert.equal(failed.listenerCount("Target.detachedFromTarget"), 0);
+  await control.stop();
+});
+
 test("browser tools are absent until the author shares a valid single web page", async () => {
   const page = makePage();
   const browser = makeBrowser([page.page]);
@@ -188,6 +286,7 @@ test("Pack agent switches independent native browser targets and preserves page 
       if (id === active) active = browserId;
     },
   });
+
   const closingDuringClose: boolean[] = [];
   await control.attachTarget({ browserId, port: 43210 }, true);
   const tools = control.packTools(owner);
@@ -225,6 +324,28 @@ test("Pack agent switches independent native browser targets and preserves page 
   assert.equal(control.state().browserId, browserId);
   assert.deepEqual(closingDuringClose, [true], "closing an agent tab does not read as the shared browser closing");
   assert.equal(control.isClosingTarget(secondBrowserId), false);
+});
+
+test("attached browser connection drop is diagnosed without clearing the native owner", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const browser = makeBrowser([makePage("https://attached.test/").page]).browser;
+  const target = { browserId, port: 43210 };
+  let closeTargetCalls = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    connect: async () => browser,
+    onStateChanged: () => {},
+    onConnectionEvent: (event) => events.push(event),
+    closeTarget: async () => { closeTargetCalls += 1; },
+  });
+  await control.attachTarget(target, false);
+  (browser as unknown as EventEmitter).emit("disconnected");
+  assert.equal(control.state().sharing, true);
+  assert.equal(control.state().browserId, browserId);
+  assert.equal(closeTargetCalls, 0);
+  assert.deepEqual(events.map((event) => event.event), ["connection-closed"]);
+  assert.equal(events[0]?.connectionConnected, false);
+  await control.stop();
 });
 
 test("Pack open tab lazily creates an owner-bound browser and rejects non-http targets", async () => {
@@ -5983,7 +6104,10 @@ test("a failed category discovery returns the shared page to its start, and a co
 type PageEvaluate = (...args: unknown[]) => Promise<unknown>;
 
 // Discovers Compute and Storage from the Storage page, so acquisition must click Compute first.
-async function discoveredCategoryInventory(t: import("node:test").TestContext) {
+async function discoveredCategoryInventory(
+  t: import("node:test").TestContext,
+  recovery: false | "reconnect" | "deny" | "abort" | "owner-swap" = false,
+) {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
@@ -5991,26 +6115,121 @@ async function discoveredCategoryInventory(t: import("node:test").TestContext) {
     compute: ["Virtual Machines", "Batch"],
     storage: ["Blob Storage"],
   };
-  await page.route("https://example.test/**", (route) => {
-    const category = new URL(route.request().url()).pathname.split("/").at(-1)!;
-    const tiles = (iconsByCategory[category] ?? []).map((name, index) =>
-      `<li><button data-icon-id="${category}-${index}" aria-label="${name}">` +
-      `<svg width="24" height="24"><rect width="${10 + index}" height="${category.length}"/></svg></button></li>`).join("");
-    return route.fulfill({
-      contentType: "text/html",
-      body: `
-        <nav>
-          <a href="/browse/azure-icons/compute">Compute</a>
-          <a href="/browse/azure-icons/storage">Storage</a>
-        </nav>
-        <main id="main"><h1>${category}</h1><ul>${tiles}</ul></main>
-      `,
+  const routeSite = async (target: Page) => {
+    await target.route("https://example.test/**", (route) => {
+      const category = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      const tiles = (iconsByCategory[category] ?? []).map((name, index) =>
+        `<li><button data-icon-id="${category}-${index}" aria-label="${name}">` +
+        `<svg width="24" height="24"><rect width="${10 + index}" height="${category.length}"/></svg></button></li>`).join("");
+      return route.fulfill({
+        contentType: "text/html",
+        body: `
+          <nav>
+            <a href="/browse/azure-icons/compute">Compute</a>
+            <a href="/browse/azure-icons/storage">Storage</a>
+          </nav>
+          <main id="main"><h1>${category}</h1><ul>${tiles}</ul></main>
+        `,
+      });
     });
-  });
-  await page.route("https://elsewhere.test/**", (route) =>
-    route.fulfill({ contentType: "text/html", body: "<main>Elsewhere</main>" }));
+    await target.route("https://elsewhere.test/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<main>Elsewhere</main>" }));
+  };
+  await routeSite(page);
   await page.goto("https://example.test/browse/azure-icons/storage");
-  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  const originalEvaluate = page.evaluate.bind(page) as unknown as PageEvaluate;
+  const pages = [page];
+  const originalIsClosed = page.isClosed.bind(page);
+  const originalUrl = page.url.bind(page);
+  let stalePlaywrightPage = false;
+  let reconnectUrl: string | null = null;
+  const connectionEvents: string[] = [];
+  const connectionEventDetails: Array<Record<string, unknown>> = [];
+  let owner = { kind: "pack" as const, id: "workspace-recovery", generation: 1 };
+  let connectCount = 0;
+  let openTargetCount = 0;
+  let closeTargetCount = 0;
+  let reconnectNavigationCount = 0;
+  const reconnectStarted = deferred<void>();
+  const reconnectRelease = deferred<void>();
+  let reconnectBrowser: ReturnType<typeof makeBrowser> | null = null;
+  let sentinelAtReconnect: unknown;
+  let activeBrowserId: string | null = browserId;
+  const control = new BrowserAgentControl({
+    getTarget: (selectedBrowserId?: string) =>
+      selectedBrowserId === browserId || (!selectedBrowserId && activeBrowserId)
+        ? { browserId, port: 43210 }
+        : null,
+    ...(recovery ? { getOwnerToken: () => owner } : {}),
+    onStateChanged: () => undefined,
+    connect: async () => {
+      connectCount += 1;
+      if (connectCount > 1) {
+        reconnectStarted.resolve();
+        if (recovery === "abort" || recovery === "owner-swap") {
+          await reconnectRelease.promise;
+        }
+        stalePlaywrightPage = false;
+        reconnectUrl = recovery === "deny" ? "https://redirected.test/login" : null;
+        if (recovery === "reconnect") {
+          sentinelAtReconnect = await originalEvaluate(() =>
+            (globalThis as Record<string, unknown>).__samePageSentinel);
+        }
+      }
+      if (recovery === "reconnect" || recovery === "abort" || recovery === "owner-swap" ||
+          recovery === "deny") {
+        page.isClosed = () => stalePlaywrightPage || originalIsClosed();
+        page.url = () => reconnectUrl ?? originalUrl();
+        const goto = page.goto.bind(page);
+        page.goto = (async (...args) => {
+          if (connectCount > 1) reconnectNavigationCount += 1;
+          return goto(...args);
+        }) as typeof page.goto;
+      }
+      const cdp = Object.assign(new EventEmitter(), {
+        send: async (method: string) => {
+          if (method === "Target.setDiscoverTargets") {
+            cdp.emit("Target.targetCreated", {
+              targetInfo: {
+                targetId: "same-native-target",
+                type: "page",
+                url: pages[0]?.url() ?? "",
+              },
+            });
+          }
+          if (method === "Target.getTargets") {
+            return {
+              targetInfos: pages.map((candidate) => ({
+                targetId: "same-native-target",
+                type: "page",
+                url: candidate.url(),
+              })),
+            };
+          }
+          return {};
+        },
+        detach: async () => {},
+      });
+      reconnectBrowser = makeBrowser(pages);
+      return Object.assign(reconnectBrowser.browser, {
+        newBrowserCDPSession: async () => cdp,
+      });
+    },
+    onConnectionEvent: (details) => {
+      connectionEvents.push(details.event);
+      connectionEventDetails.push(details);
+    },
+    ...(recovery ? {
+      openTarget: async () => {
+        openTargetCount += 1;
+        throw new Error("Recovery must not open a new native browser.");
+      },
+      closeTarget: async () => {
+        closeTargetCount += 1;
+      },
+      requestOriginApproval: async () => recovery !== "deny",
+    } : {}),
+  });
   await control.share(browserId, true);
   const inventory = await control.discoverIconInventory(browserId, {
     containerSelector: "#main",
@@ -6021,11 +6240,42 @@ async function discoveredCategoryInventory(t: import("node:test").TestContext) {
   return {
     page,
     control,
-    acquire: () => control.acquireIconInventory(browserId, {
+    connectionEvents,
+    connectionEventDetails,
+    reconnectStarted: reconnectStarted.promise,
+    releaseReconnect: () => reconnectRelease.resolve(),
+    swapOwner: () => {
+      owner = { ...owner, generation: owner.generation + 1 };
+    },
+    get reconnectBrowserCloseCount() { return reconnectBrowser?.closeCount ?? 0; },
+    get sentinelAtReconnect() { return sentinelAtReconnect; },
+    setActiveBrowserId(value: string | null) { activeBrowserId = value; },
+    get connectCount() { return connectCount; },
+    get openTargetCount() { return openTargetCount; },
+    get closeTargetCount() { return closeTargetCount; },
+    get reconnectNavigationCount() { return reconnectNavigationCount; },
+    // Closes the shared page and puts a new page on the same address, as a target swap does.
+    async replacePage(): Promise<void> {
+      const replacement = await realBrowser.newPage();
+      await routeSite(replacement);
+      await replacement.goto(page.url());
+      pages.splice(0, pages.length, replacement);
+      await page.close();
+    },
+    async closePageWithoutReplacement(): Promise<void> {
+      if (recovery) {
+        stalePlaywrightPage = true;
+        (page as unknown as EventEmitter).emit("close");
+      } else {
+        pages.splice(0, pages.length);
+        await page.close();
+      }
+    },
+    acquire: (signal?: AbortSignal) => control.acquireIconInventory(browserId, {
       pageUrl: inventory.pageUrl,
       inventoryHash: inventory.inventoryHash,
       expectedCount: inventory.totalCount,
-    }),
+    }, signal ? { signal } : undefined),
     interceptEvaluate(handler: (args: unknown[], evaluate: PageEvaluate) => Promise<unknown>) {
       page.evaluate = ((...args: unknown[]) => handler(args, evaluate)) as unknown as Page["evaluate"];
     },
@@ -6073,6 +6323,163 @@ test("icon acquisition fails without a restart when a page read fails for anothe
   });
   await assert.rejects(shared.acquire(), { message: "Synthetic page failure" });
   assert.equal(extractionReads, 1);
+  await shared.control.stop();
+});
+
+test("icon acquisition finds the shared page again when the page closes during a read", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (closes === 0 && readsArgument(args, "entries")) {
+      closes += 1;
+      await shared.replacePage();
+    }
+    return evaluate(...args);
+  });
+  const assets = await shared.acquire();
+  assert.equal(closes, 1);
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
+  assert.ok(shared.connectionEvents.includes("page-closed"));
+  assert.ok(shared.connectionEvents.includes("page-recovered"));
+  await shared.control.stop();
+});
+
+test("icon acquisition reconnects the same native browser when a closed page has no replacement", async (t) => {
+  const shared = await discoveredCategoryInventory(t, "reconnect");
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (closes === 0 && readsArgument(args, "entries")) {
+      closes += 1;
+      await evaluate(() => {
+        (globalThis as Record<string, unknown>).__samePageSentinel = "preserved";
+      });
+      await shared.closePageWithoutReplacement();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+  const assets = await shared.acquire();
+  assert.equal(closes, 1);
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
+  assert.equal(shared.connectCount, 2);
+  assert.equal(shared.openTargetCount, 0);
+  assert.equal(shared.closeTargetCount, 0);
+  assert.equal(shared.reconnectNavigationCount, 0);
+  assert.equal(shared.sentinelAtReconnect, "preserved");
+  assert.ok(shared.connectionEvents.includes("page-recovered"));
+  const pageClosed = shared.connectionEventDetails.find((event) => event.event === "page-closed");
+  assert.equal(pageClosed?.browserId, browserId);
+  assert.equal(pageClosed?.targetId, "same-native-target");
+  assert.equal(pageClosed?.connectionConnected, true);
+  assert.equal(pageClosed?.extractionStep, "icon-extraction");
+  await shared.control.stop();
+});
+
+test("saved inventory reconnects a retained native target when no browser is active", async (t) => {
+  const shared = await discoveredCategoryInventory(t, "reconnect");
+  shared.setActiveBrowserId(null);
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (closes === 0 && readsArgument(args, "entries")) {
+      closes += 1;
+      await shared.closePageWithoutReplacement();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+  const assets = await shared.acquire();
+  assert.equal(closes, 1);
+  assert.deepEqual(assets.map((asset) => asset.name), ["Virtual Machines", "Batch", "Blob Storage"]);
+  assert.equal(shared.connectCount, 2);
+  assert.equal(shared.openTargetCount, 0);
+  assert.equal(shared.closeTargetCount, 0);
+  assert.equal(shared.reconnectNavigationCount, 0);
+  assert.equal(shared.control.state().browserId, browserId);
+  await shared.control.stop();
+});
+
+test("icon acquisition preserves an origin denial during no-page recovery", async (t) => {
+  const shared = await discoveredCategoryInventory(t, "deny");
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (closes === 0 && readsArgument(args, "entries")) {
+      closes += 1;
+      await shared.closePageWithoutReplacement();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+  await assert.rejects(
+    shared.acquire(),
+    /The user did not approve access to https:\/\/redirected\.test/u,
+  );
+  assert.equal(closes, 1);
+  assert.equal(shared.openTargetCount, 0);
+  assert.equal(shared.closeTargetCount, 0);
+  await shared.control.stop();
+});
+
+test("icon reconnect aborts and detaches the acquired client without changing browser state", async (t) => {
+  const shared = await discoveredCategoryInventory(t, "abort");
+  const controller = new AbortController();
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (readsArgument(args, "entries")) {
+      await shared.closePageWithoutReplacement();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+  const acquiring = shared.acquire(controller.signal);
+  await shared.reconnectStarted;
+  controller.abort();
+  shared.releaseReconnect();
+  await assert.rejects(acquiring, /Icon acquisition was cancelled/u);
+  assert.equal(shared.reconnectBrowserCloseCount, 1);
+  assert.equal(shared.openTargetCount, 0);
+  assert.equal(shared.closeTargetCount, 0);
+  assert.equal(shared.control.state().sharing, true);
+  assert.equal(shared.control.state().browserId, browserId);
+  await shared.control.stop();
+});
+
+test("icon reconnect does not resurrect a stale owner generation", async (t) => {
+  const shared = await discoveredCategoryInventory(t, "owner-swap");
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (readsArgument(args, "entries")) {
+      await shared.closePageWithoutReplacement();
+      throw new Error("Target page, context or browser has been closed");
+    }
+    return evaluate(...args);
+  });
+  const acquiring = shared.acquire();
+  await shared.reconnectStarted;
+  shared.swapOwner();
+  shared.releaseReconnect();
+  await assert.rejects(acquiring, /browser workspace owner changed/u);
+  assert.equal(shared.reconnectBrowserCloseCount, 1);
+  assert.equal(shared.openTargetCount, 0);
+  assert.equal(shared.closeTargetCount, 0);
+  assert.equal(shared.control.state().sharing, true);
+  assert.equal(shared.control.state().browserId, browserId);
+  await shared.control.stop();
+});
+
+test("icon acquisition fails cleanly when a closed page cannot be reopened", async (t) => {
+  const shared = await discoveredCategoryInventory(t);
+  let closes = 0;
+  shared.interceptEvaluate(async (args, evaluate) => {
+    if (closes === 0 && readsArgument(args, "entries")) {
+      closes += 1;
+      await shared.closePageWithoutReplacement();
+    }
+    return evaluate(...args);
+  });
+  await assert.rejects(
+    shared.acquire(),
+    /The shared browser page closed and could not be recovered/u,
+  );
+  assert.equal(closes, 1);
+  assert.equal(shared.control.state().sharing, true);
   await shared.control.stop();
 });
 

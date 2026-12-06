@@ -131,9 +131,24 @@ export interface ReferenceBrowserWindow extends BrowserWindow {
 }
 
 export interface ReferenceBrowserDiagnostic {
-  phase: "open" | "init" | "load" | "capture" | "input-gate";
+  phase: "open" | "init" | "load" | "capture" | "input-gate" | "layout" | "process";
   step: string;
   hresult: string | null;
+  browserId?: string;
+  origin?: string | null;
+  shouldShow?: boolean;
+  keepBackgroundViewport?: boolean;
+  boundsX?: number;
+  boundsY?: number;
+  boundsWidth?: number;
+  boundsHeight?: number;
+  visible?: boolean;
+  navigationId?: string;
+  navigationKind?: "main" | "frame";
+  isErrorPage?: boolean;
+  processFailedKind?: number;
+  processFailedReason?: number;
+  processFailedExitCode?: number;
   cancelledUriScheme?: string;
   mimePrefix?: string;
   webErrorStatus?: number;
@@ -1091,7 +1106,10 @@ export class ReferenceBrowserController {
           });
         });
       });
-      session.host.onDiagnostic((diagnostic) => this.reportDiagnostic(diagnostic));
+      session.host.onDiagnostic((diagnostic) => this.reportDiagnostic({
+        ...diagnostic,
+        browserId: session.browserId,
+      }));
 
       openStep = "init";
       await withDeadline(session.host.init(), operationDeadlineMs, "Browser initialization timed out.");
@@ -2584,6 +2602,18 @@ export class ReferenceBrowserController {
     const effectiveScaleFactor = keepBackgroundViewport
       ? (session.scaleFactor ?? scaleFactor)
       : scaleFactor;
+    this.reportDiagnostic({
+      phase: "layout",
+      step: "apply-layout",
+      hresult: null,
+      browserId: session.browserId,
+      shouldShow,
+      keepBackgroundViewport,
+      boundsX: effectiveBounds.x,
+      boundsY: effectiveBounds.y,
+      boundsWidth: effectiveBounds.width,
+      boundsHeight: effectiveBounds.height,
+    });
     const isUnloaded = () => {
       const state = host.state();
       return state.ready && !state.loaded && !state.processFailed && state.inputGateReady;
@@ -2634,6 +2664,19 @@ export class ReferenceBrowserController {
     session.captureBounds = { x: 0, y: 0, width: effectiveBounds.width, height: effectiveBounds.height };
     session.scaleFactor = effectiveScaleFactor;
     session.visible = shouldShow;
+    this.reportDiagnostic({
+      phase: "layout",
+      step: "visibility-applied",
+      hresult: null,
+      browserId: session.browserId,
+      shouldShow,
+      keepBackgroundViewport,
+      boundsX: effectiveBounds.x,
+      boundsY: effectiveBounds.y,
+      boundsWidth: effectiveBounds.width,
+      boundsHeight: effectiveBounds.height,
+      visible: session.visible,
+    });
     this.options.onCursorOverlayLayoutChanged?.(session.window, session.browserId);
     if (shouldShow && session.driverPausedForOverlay && session.driver &&
         session.controlState === "agent") {

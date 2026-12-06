@@ -97,7 +97,7 @@ export function renderDirectorDecisionCard(
     for (const action of decision.actions) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `button choice${action.tone === "positive" ? " button-primary" : ""}`;
+      btn.className = `button choice${action.tone === "positive" ? " button-primary" : " button-quiet"}`;
       btn.dataset.decisionAction = action.id;
 
       btn.append(textEl("strong", action.label));
@@ -131,7 +131,7 @@ export function renderDirectorDecisionCard(
   );
   const linkBtn = document.createElement("button");
   linkBtn.type = "button";
-  linkBtn.className = "button button-quiet";
+  linkBtn.className = "button decision-chat-link";
   linkBtn.textContent = origin ? "Decision inbox" : "Open original chat →";
   linkBtn.addEventListener("click", () => {
     if (origin) actions.openInbox();

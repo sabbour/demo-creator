@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { chromium } from "playwright-core";
 import * as ts from "typescript";
 import {
   finalizePackChatActivity,
@@ -34,12 +36,22 @@ type RendererApi = {
   sendCurrentChatRequest: () => Promise<void>;
   sendWelcomeChatMessage: () => Promise<void>;
   stopWelcomeChatRequest: () => Promise<void>;
+  queueChatHistoryBottom: () => void;
   receiveWelcomeChatStream: (event: import("../src/shared/chat-stream.js").ChatStreamEvent) => void;
   receiveWelcomeChatRequestStarted: (request: { contextId: string; requestId: string }) => void;
   updateWelcomeChatStreamNode: () => void;
   updatePackChatStreamNode: () => void;
   isScrollHostAtBottom: (host: { scrollHeight: number; scrollTop: number; clientHeight: number }, threshold?: number) => boolean;
+  shouldFollowScrollHostBottom: (
+    host: { scrollHeight: number; scrollTop: number; clientHeight: number; dataset: Record<string, string> },
+    threshold?: number,
+  ) => boolean;
   followScrollHostBottom: (host: { scrollHeight: number; scrollTop: number }, follow: boolean) => void;
+  restoreScrollHostPosition: (
+    host: { scrollHeight: number; scrollTop: number },
+    previousScrollTop: number,
+    follow: boolean,
+  ) => void;
   reconcileChatNodes: (nodes: unknown[]) => void;
   attachWelcomeCompletedActivity: (messageId: string, node: unknown) => void;
   updateWelcomeMessageOutcome: (...args: unknown[]) => void;
@@ -61,6 +73,7 @@ function loadFunctions(source: string, names: string[], context: TestContext): R
   context.rendererErrorText ??= rendererErrorText;
   context.refreshConversationRecords ??= async () => {};
   context.refreshLibraryConversationItems ??= async () => {};
+  context.queueChatHistoryBottom ??= () => {};
   context.welcomeCompletedActivity ??= new Map();
   context.welcomeRenderedMessageNodes ??= new Map();
   context.welcomeChatStream ??= null;
@@ -1128,7 +1141,12 @@ test("Welcome transcript quiets during request and restores after terminal outco
 
 test("Pack and Welcome delta updates follow the bottom without moving a scrolled-up reader", () => {
   for (const welcome of [false, true]) {
-    const history = { scrollTop: 80, scrollHeight: 200, clientHeight: 100 };
+    const history = {
+      scrollTop: 80,
+      scrollHeight: 200,
+      clientHeight: 100,
+      dataset: {} as Record<string, string>,
+    };
     const body = {
       dataset: {} as Record<string, string>,
       parentElement: null as unknown,
@@ -1161,6 +1179,7 @@ test("Pack and Welcome delta updates follow the bottom without moving a scrolled
     const update = loadFunctions(rendererSource, [
       name,
       "isChatAtBottom",
+      "shouldFollowScrollHostBottom",
       "followChatBottom",
       "isScrollHostAtBottom",
       "followScrollHostBottom",
@@ -1179,9 +1198,16 @@ test("Pack and Welcome delta updates follow the bottom without moving a scrolled
 test("Chat scroll helpers pin an opened or near-bottom transcript but preserve a reader above it", () => {
   const api = loadFunctions(rendererSource, [
     "isScrollHostAtBottom",
+    "shouldFollowScrollHostBottom",
     "followScrollHostBottom",
+    "restoreScrollHostPosition",
   ], {});
-  const history = { scrollTop: 0, scrollHeight: 300, clientHeight: 100 };
+  const history = {
+    scrollTop: 0,
+    scrollHeight: 300,
+    clientHeight: 100,
+    dataset: {} as Record<string, string>,
+  };
   assert.equal(api.isScrollHostAtBottom(history, 40), false);
   history.scrollTop = 165;
   assert.equal(api.isScrollHostAtBottom(history, 40), true);
@@ -1190,6 +1216,224 @@ test("Chat scroll helpers pin an opened or near-bottom transcript but preserve a
   history.scrollTop = 20;
   api.followScrollHostBottom(history, false);
   assert.equal(history.scrollTop, 20);
+  api.restoreScrollHostPosition(history, 35, false);
+  assert.equal(history.scrollTop, 35);
+  api.restoreScrollHostPosition(history, 35, true);
+  assert.equal(history.scrollTop, 300);
+  history.scrollTop = 190;
+  assert.equal(api.shouldFollowScrollHostBottom(history, 40), false);
+  assert.equal(history.dataset.chatScrollUserUp, "true");
+});
+
+test("Chat rerenders keep a scrolled-up reader at the same position", () => {
+  const history = {
+    scrollTop: 35,
+    scrollHeight: 500,
+    clientHeight: 100,
+    dataset: { chatScrollContext: "pack:workspace" } as Record<string, string>,
+  };
+  const api = loadFunctions(rendererSource, [
+    "renderChatHistory",
+    "shouldFollowScrollHostBottom",
+    "isScrollHostAtBottom",
+    "isChatAtBottom",
+    "followChatBottom",
+  ], {
+    document: { activeElement: null },
+    chatHistory: history,
+    packScreen: true,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace" },
+    renderPackChatHistory(_previousScrollTop: number, follow: boolean) {
+      history.scrollTop = follow ? history.scrollHeight : _previousScrollTop;
+    },
+  });
+  api.renderChatHistory();
+  assert.equal(history.scrollTop, 35);
+});
+
+test("a fresh send queues bottom-follow for the next chat rerender", () => {
+  const history = {
+    scrollTop: 35,
+    scrollHeight: 500,
+    clientHeight: 100,
+    dataset: { chatScrollContext: "pack:workspace" } as Record<string, string>,
+  };
+  const api = loadFunctions(rendererSource, [
+    "queueChatHistoryBottom",
+    "renderChatHistory",
+    "shouldFollowScrollHostBottom",
+    "isScrollHostAtBottom",
+    "isChatAtBottom",
+    "followChatBottom",
+  ], {
+    document: { activeElement: null },
+    chatHistory: history,
+    packScreen: true,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace" },
+    renderPackChatHistory(_previousScrollTop: number, follow: boolean) {
+      history.scrollTop = follow ? history.scrollHeight : _previousScrollTop;
+    },
+  });
+
+  history.scrollTop = 35;
+  api.queueChatHistoryBottom();
+  assert.equal(history.dataset.chatScrollToBottom, "true");
+  api.renderChatHistory();
+  assert.equal(history.scrollTop, history.scrollHeight);
+  assert.equal(history.dataset.chatScrollToBottom, undefined);
+});
+
+test("real Chromium scroll hosts preserve Pack and Director reader position", async (t) => {
+  const edge = path.join(
+    process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+    "Microsoft", "Edge", "Application", "msedge.exe",
+  );
+  if (process.platform !== "win32" || !(await access(edge).then(() => true, () => false))) {
+    t.skip("Microsoft Edge is not available.");
+    return;
+  }
+  const helperNames = new Set([
+    "isScrollHostAtBottom",
+    "shouldFollowScrollHostBottom",
+    "restoreScrollHostPosition",
+  ]);
+  const sourceFile = ts.createSourceFile(
+    "index.ts",
+    rendererSource,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const helperCode = ts.transpileModule(
+    sourceFile.statements
+      .filter((node) =>
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        helperNames.has(node.name.text))
+      .map((node) => node.getText())
+      .join("\n"),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.None,
+      },
+    },
+  ).outputText;
+  const html = `<!doctype html>
+<style>
+  * { box-sizing: border-box; }
+  body { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 0; }
+  .pack { height: 520px; display: flex; min-height: 0; flex-direction: column; }
+  .chat-history {
+    display: flex; min-height: 88px; flex: 1; flex-direction: column;
+    gap: 16px; overflow: auto; overflow-anchor: auto; padding: 16px;
+  }
+  .director { height: 520px; display: grid; grid-template-rows: 64px minmax(0, 1fr) 80px; }
+  .director-thread {
+    display: flex; min-height: 0; flex: 1; flex-direction: column;
+    gap: 19px; overflow: auto; overflow-anchor: auto; padding: 16px 20px;
+  }
+  .card { min-height: 72px; flex: none; }
+</style>
+<div class="pack"><div id="pack" class="chat-history"></div></div>
+<div class="director"><header></header><div id="director" class="director-thread"></div><footer></footer></div>
+<script>
+  ${helperCode}
+  function cards(count) {
+    return Array.from({ length: count }, (_, index) => {
+      const card = document.createElement("article");
+      card.className = "card";
+      card.textContent = "Card " + index;
+      return card;
+    });
+  }
+  for (const host of ["pack", "director"].map((id) => document.getElementById(id))) {
+    host.replaceChildren(...cards(80));
+    restoreScrollHostPosition(host, host.scrollHeight, true);
+  }
+  window.hostMetrics = (id) => {
+    const host = document.getElementById(id);
+    return {
+      scrollTop: host.scrollTop,
+      maxScrollTop: host.scrollHeight - host.clientHeight,
+      clientHeight: host.clientHeight,
+    };
+  };
+  window.rerenderHost = (id) => {
+    const host = document.getElementById(id);
+    const previousScrollTop = host.scrollTop;
+    const follow = shouldFollowScrollHostBottom(host);
+    host.replaceChildren(...cards(81));
+    restoreScrollHostPosition(host, previousScrollTop, follow);
+    return {
+      scrollTop: host.scrollTop,
+      follow,
+      overflowY: getComputedStyle(host).overflowY,
+    };
+  };
+  window.queueAndRerender = (id) => {
+    const host = document.getElementById(id);
+    host.dataset.chatScrollToBottom = "true";
+    delete host.dataset.chatScrollUserUp;
+    const follow = host.dataset.chatScrollToBottom === "true";
+    delete host.dataset.chatScrollToBottom;
+    host.replaceChildren(...cards(82));
+    restoreScrollHostPosition(host, host.scrollTop, follow);
+    return Math.abs(host.scrollTop - (host.scrollHeight - host.clientHeight)) <= 1;
+  };
+</script>`;
+  const profile = path.resolve("test", "artifacts", `chat-scroll-${randomUUID()}`);
+  await mkdir(path.dirname(profile), { recursive: true });
+  await mkdir(profile);
+  let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
+  try {
+    browser = await chromium.launchPersistentContext(profile, {
+      executablePath: edge,
+      headless: true,
+      env: { ...process.env, TEMP: profile, TMP: profile },
+      args: [
+        "--disable-background-networking", "--disable-component-update", "--disable-sync",
+        "--no-first-run", "--no-default-browser-check",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+      ],
+    });
+    const page = browser.pages()[0] ?? await browser.newPage();
+    await page.setViewportSize({ width: 1200, height: 700 });
+    await page.setContent(html);
+    for (const id of ["pack", "director"] as const) {
+      const quotedId = JSON.stringify(id);
+      const before = await page.evaluate(
+        `window.hostMetrics(${quotedId})`,
+      ) as { scrollTop: number; maxScrollTop: number; clientHeight: number };
+      const box = await page.locator(`#${id}`).boundingBox();
+      assert.ok(box);
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.wheel(0, -24);
+      await page.waitForFunction(
+        `window.hostMetrics(${quotedId}).scrollTop < ${before.scrollTop} - 1`,
+      );
+      const afterWheel = await page.evaluate(
+        `window.hostMetrics(${quotedId})`,
+      ) as { scrollTop: number; maxScrollTop: number };
+      const wheelDelta = before.scrollTop - afterWheel.scrollTop;
+      const rerender = await page.evaluate(
+        `window.rerenderHost(${quotedId})`,
+      ) as { scrollTop: number; follow: boolean; overflowY: string };
+      const send = await page.evaluate(
+        `window.queueAndRerender(${quotedId})`,
+      ) as boolean;
+
+      assert.ok(before.maxScrollTop > before.clientHeight);
+      assert.ok(wheelDelta > 1, `Native wheel delta was ${wheelDelta}px (${before.scrollTop} → ${afterWheel.scrollTop}).`);
+      assert.ok(wheelDelta <= 40, `Native wheel moved ${wheelDelta}px, expected within 40px.`);
+      assert.equal(rerender.follow, false);
+      assert.equal(rerender.scrollTop, afterWheel.scrollTop);
+      assert.equal(rerender.overflowY, "auto");
+      assert.equal(send, true);
+    }
+  } finally {
+    await browser?.close();
+    await rm(profile, { recursive: true, force: true });
+  }
 });
 
 test("A failed Welcome save keeps local metadata and enables retry", async () => {

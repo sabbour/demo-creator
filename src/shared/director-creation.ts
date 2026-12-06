@@ -140,6 +140,7 @@ export interface DirectorCreationState {
   confirmationRevision: number | null;
   mode: DirectorCreationMode;
   modelId: string;
+  createdAt?: string;
   draft: string;
   proposal: DirectorCreationProposal | null;
   details: DirectorCreationNeedsDetails | null;
@@ -252,6 +253,7 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
     confirmationRevision: z.number().int().nonnegative().nullable(),
     mode: directorCreationModeSchema,
     modelId: z.string().min(1),
+    createdAt: z.string().datetime().optional(),
     draft: z.string().max(16_384),
     proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]).nullable(),
     details: directorCreationNeedsDetailsSchema.nullable(),

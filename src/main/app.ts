@@ -1113,6 +1113,23 @@ const referenceBrowser = new ReferenceBrowserController({
   onSessionClosed: (details) => {
     void copilot.recordLifecycle("reference-browser-closed", details).catch(() => undefined);
   },
+  onDiagnostic: (diagnostic) => {
+    const details: Record<string, string | number | boolean | null> = {};
+    for (const [key, value] of Object.entries(diagnostic)) {
+      if (typeof value === "string" || typeof value === "number" ||
+          typeof value === "boolean" || value === null) {
+        details[key] = value;
+      }
+    }
+    void copilot.recordLifecycle(`reference-browser-${diagnostic.phase}`, details)
+      .catch(() => {
+        try {
+          console.error("[reference-browser] diagnostic-record-failed");
+        } catch {
+          // Diagnostic logging must not interrupt browser work.
+        }
+      });
+  },
 });
 registerReferenceBrowserIpc({
   ipcMain,
@@ -1727,7 +1744,8 @@ function createWindow(): void {
   });
   browserAgentControl = new BrowserAgentControl({
     onCursorEvent: (event) => agentCursorOverlays.get(window.id)?.show(event),
-    getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
+    getTarget: (selectedBrowserId) =>
+      referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow, selectedBrowserId),
     getTargetUrl: (browserId) =>
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
     isTargetVisible: (browserId) =>
@@ -1739,6 +1757,9 @@ function createWindow(): void {
     getRequestSignal: () => copilot.currentRequestSignal(),
     onStopped: (details) => {
       void copilot.recordLifecycle("browser-share-stopped", details).catch(() => undefined);
+    },
+    onConnectionEvent: ({ event, ...details }) => {
+      void copilot.recordLifecycle(`browser-${event}`, details).catch(() => undefined);
     },
     inventoryDirectory: (owner) =>
       owner.id.startsWith("icon-workspace-")
@@ -2258,7 +2279,7 @@ const directorCreation = new DirectorCreationService({
         nextAction.target.kind !== "pack" || !nextAction.target.workspaceId) {
       return;
     }
-    await directorSend.startConfirmedCreation({
+    void directorSend.startConfirmedCreation({
       startKey: `${state.attemptId}:${state.proposalRevision}:icon-import`,
       target: {
         kind: "pack",
@@ -2273,6 +2294,10 @@ const directorCreation = new DirectorCreationService({
       modelId: state.modelId,
       mode: state.mode,
       disclosedFirstTurn: nextAction.requestText,
+    }).catch(async (error: unknown) => {
+      await copilot.recordLifecycle("director-confirmed-pack-start-failed", {
+        error: error instanceof Error ? error.message : "Confirmed Pack start failed.",
+      }).catch(() => {});
     });
   },
   createProject: (event, project, attempt) =>

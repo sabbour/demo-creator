@@ -143,7 +143,7 @@ export function directorVisibleTimelineEntries(
   entries: readonly DirectorTimelineEntry[],
   creation: DirectorCreationState | null,
 ): DirectorTimelineEntry[] {
-  if (!creation) return [...entries];
+  if (!creation || creation.status === "created") return [...entries];
   const creationMessages = new Set([
     creation.draft.trim(),
     creation.result?.nextAction?.requestText.trim() ?? "",
@@ -248,6 +248,18 @@ export function directorCreationKind(
     if (/\bpack\b.*\b(create|make|set up|start)\b/iu.test(message)) return "pack";
     return null;
   }
+
+export function directorCreationSentAt(
+    state: DirectorCreationState,
+    observed: Map<string, string>,
+    now = new Date().toISOString(),
+): string {
+    const existing = observed.get(state.attemptId);
+    if (existing) return existing;
+    const sentAt = state.createdAt ?? now;
+    observed.set(state.attemptId, sentAt);
+    return sentAt;
+}
 
 export function directorCreationIsInformation(message: string): boolean {
   return /\b(how|what|where|when|why|can i)\b.*\b(create|make|set up|new)\b.*\b(project|pack)\b/iu.test(message) ||

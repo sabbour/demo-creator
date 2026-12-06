@@ -1564,13 +1564,21 @@ export class DirectorSendService {
   }
 
   snapshot(): DirectorTimelineSnapshot {
-    const entries = structuredClone(this.entries).map((entry) => {
+    const entries = structuredClone(this.entries);
+    const activePackRequests = new Map<string, string>();
+    for (const entry of entries) {
+      if (entry.ownerKind === "pack" &&
+          ["checking", "queued", "running", "needs-you"].includes(entry.status)) {
+        activePackRequests.set(entry.ownerId, entry.requestId);
+      }
+    }
+    const projected = entries.map((entry) => {
       if (entry.ownerKind !== "pack") return entry;
       const approval = this.options.pendingBrowserApproval?.({
         ownerId: entry.ownerId,
         ownerKind: entry.ownerKind,
       });
-      return approval
+      return approval && activePackRequests.get(entry.ownerId) === entry.requestId
         ? {
             ...entry,
             blockerMessage: `Waiting for your approval to open ${approval.origin}. Open the Decision inbox.`,
@@ -1579,7 +1587,7 @@ export class DirectorSendService {
     });
     return {
       revision: this.revision,
-      entries,
+      entries: projected,
       queue: structuredClone(this.persistedQueue),
     };
   }

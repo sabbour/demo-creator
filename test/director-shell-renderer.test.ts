@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { access, mkdir, rm } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+import { chromium } from "playwright-core";
 import * as ts from "typescript";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -30,6 +35,7 @@ import {
   insertDirectorVoiceText,
   prepareDirectorComposerMessage,
   DirectorCreationController,
+  directorCreationSentAt,
   directorUsesCreationRoute,
   directorTimelineActivityView,
   directorTimelineMessageUpdates,
@@ -104,6 +110,11 @@ test("Director creation hides the matching persisted echo from its timeline", ()
     result: undefined,
   } as unknown as DirectorCreationState;
   assert.deepEqual(directorVisibleTimelineEntries([entry], creation), []);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], {
+    ...creation,
+    status: "created",
+    result: { kind: "pack", ownerId: "pack-1", workspaceId: "workspace-1", warnings: [] },
+  }), [entry]);
   assert.deepEqual(directorVisibleTimelineEntries([{
     ...entry,
     startKey: "different-attempt:1:icon-import",
@@ -322,6 +333,22 @@ test("Director creation stays available without a target and restores attempts",
     }, async () => undefined);
     await controller.restore();
     assert.equal(controller.state?.attemptId, restored.attemptId);
+});
+
+test("Director creation timestamps remain fixed for the creation attempt", () => {
+  const sentTimes = new Map<string, string>();
+  const state = {
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    createdAt: "2026-12-04T21:46:00.000Z",
+  } as DirectorCreationState;
+  assert.equal(
+    directorCreationSentAt(state, sentTimes, "2026-12-04T21:50:00.000Z"),
+    "2026-12-04T21:46:00.000Z",
+  );
+  assert.equal(
+    directorCreationSentAt(state, sentTimes, "2026-12-04T21:53:00.000Z"),
+    "2026-12-04T21:46:00.000Z",
+  );
 });
 
 test("Director creation edit, confirm, Stop, and setup errors use one attempt", async () => {
@@ -637,10 +664,11 @@ test("Director A2UI actions render once and use safe Markdown text", () => {
     assert.match(source, /classList\.toggle\("a2ui-button-busy", busy\)/);
 });
 
-test("Director composer groups progress and action buttons at the right edge", () => {
+test("Director composer keeps usage before the microphone without a duplicate busy spinner", () => {
     const source = readFileSync("src/renderer/index.ts", "utf8");
     const css = readFileSync("src/renderer/styles.css", "utf8");
-    assert.match(source, /classList\.add\("director-composer-progress"\)[\s\S]*trailingControls\.append\(progress\)[\s\S]*trailingControls\.append\(chatMicrophone\)[\s\S]*trailingControls\.append\(send\)[\s\S]*controls\.append\(trailingControls\)/);
+    assert.match(source, /textElement\("span", "Director is working", "visually-hidden"\)[\s\S]*trailingControls\.append\(status\)[\s\S]*trailingControls\.append\(copilotUsageControl\)[\s\S]*trailingControls\.append\(chatMicrophoneHost\)[\s\S]*trailingControls\.append\(send\)[\s\S]*controls\.append\(trailingControls\)/);
+    assert.doesNotMatch(source, /trailingControls\.append\(fluentChatProgress\("Director is working"\)\)/);
     assert.match(css, /\.chat-composer-trailing-controls \{[^}]*margin-left: auto;/s);
     assert.match(css, /\.chat-composer-trailing-controls \{[^}]*gap: var\(--size40\);/s);
 });
@@ -663,7 +691,105 @@ test("Director creation details and hierarchy use the prototype layouts", () => 
     assert.match(css, /\.session-tree,/);
     assert.match(css, /\.session-row-copy \{[^}]*gap: var\(--size80\);/s);
     assert.match(css, /\.session-disclosure\.fui-Button svg \{[^}]*width: var\(--size120\);/s);
+    assert.match(css, /\.session-status \{[^}]*min-width: var\(--tree-marker\);[^}]*min-height: var\(--tree-marker\);[^}]*aspect-ratio: 1;/s);
     assert.match(css, /\.session-branches > li::before/);
+});
+
+test("Director hierarchy status markers render as 12 pixel round dots in Chromium", async (t) => {
+    const edge = path.join(
+        process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+        "Microsoft", "Edge", "Application", "msedge.exe",
+    );
+    if (process.platform !== "win32" || !(await access(edge).then(() => true, () => false))) {
+        t.skip("Microsoft Edge is not available.");
+        return;
+    }
+    const source = readFileSync("src/renderer/index.ts", "utf8");
+    const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+    const functionText = (name: string): string => {
+        const declaration = parsed.statements.find((statement) =>
+            ts.isFunctionDeclaration(statement) && statement.name?.text === name);
+        assert.ok(declaration, `Expected function ${name}.`);
+        return declaration.getText(parsed);
+    };
+    let nodeText = "";
+    const visit = (current: ts.Node): void => {
+        if (ts.isVariableStatement(current) && /^\s*const node = \(/.test(current.getText(parsed)) &&
+            current.getText(parsed).includes('"session-row"')) {
+            nodeText = current.getText(parsed);
+            return;
+        }
+        ts.forEachChild(current, visit);
+    };
+    visit(parsed);
+    assert.ok(nodeText, "Expected the production hierarchy node renderer.");
+    const fluentPath = JSON.stringify(path.resolve("src", "renderer", "fluent.ts"));
+    const bundle = await build({
+        stdin: {
+            contents: `import { fluentBadge, fluentButton, fluentText, installFluentProvider, updateFluentButton } from ${fluentPath};
+                import type { FluentIconName } from ${fluentPath};
+                type DirectorWorkState = string;
+                const run = (action: () => unknown) => { void action(); };
+                const directorStateLabel = (state: string) => state;
+                ${functionText("button")}
+                ${functionText("textElement")}
+                export function renderHierarchy(root: HTMLElement): void {
+                    installFluentProvider(root);
+                    const tree = document.createElement("ul");
+                    tree.className = "session-tree";
+                    ${nodeText}
+                    tree.append(node("Project chat", "running", () => {}, [
+                        node("Child request", "completed", () => {}),
+                    ]));
+                    root.append(tree);
+                }`,
+            resolveDir: process.cwd(),
+            loader: "ts",
+        },
+        bundle: true, write: false, platform: "browser", format: "iife", globalName: "HierarchyFixture",
+    });
+    const profile = path.resolve("test", "artifacts", `director-hierarchy-${randomUUID()}`);
+    await mkdir(profile, { recursive: true });
+    try {
+        const browser = await chromium.launchPersistentContext(profile, {
+            executablePath: edge, headless: true,
+            env: { ...process.env, TEMP: profile, TMP: profile },
+            args: [
+                "--disable-background-networking", "--disable-component-update", "--disable-sync",
+                "--no-first-run", "--no-default-browser-check", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+            ],
+        });
+        try {
+            const page = browser.pages()[0] ?? await browser.newPage();
+            await page.setContent('<div id="root" class="wide session-hierarchy" style="width: 600px"></div>');
+            await page.addStyleTag({ content: readFileSync("src/renderer/styles.css", "utf8") });
+            await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+            const markers = await page.evaluate(async () => {
+                const fixture = (window as unknown as {
+                    HierarchyFixture: { renderHierarchy(root: HTMLElement): void };
+                }).HierarchyFixture;
+                fixture.renderHierarchy(document.getElementById("root")!);
+                await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                return Array.from(document.querySelectorAll<HTMLElement>(".session-row")).map((row) => {
+                    const marker = Array.from(row.querySelectorAll<HTMLElement>(".session-status"))
+                        .find((element) => element.getBoundingClientRect().width > 0)!;
+                    const rect = marker.getBoundingClientRect();
+                    const style = getComputedStyle(marker);
+                    return { width: rect.width, height: rect.height, radius: style.borderTopLeftRadius, display: style.display, className: marker.className };
+                });
+            });
+            assert.equal(markers.length, 2);
+            for (const marker of markers) {
+                assert.ok(Math.abs(marker.width - 12) <= 0.5, `marker width was ${marker.width}: ${JSON.stringify(marker)}`);
+                assert.ok(Math.abs(marker.height - 12) <= 0.5, `marker height was ${marker.height}`);
+                assert.match(marker.radius, /^(50%|[6-9](\.\d+)?px|\d{2,}px)$/);
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await rm(profile, { recursive: true, force: true });
+    }
 });
 
 test("Director creation terminology no longer uses Welcome in the renderer UI", () => {
@@ -757,10 +883,12 @@ test("Director preparation voice assertions", () => {
   assert.match(source, /contextId: `director:\$\{directorVoiceDraftKey\}`/);
   assert.match(source, /insertDirectorVoiceText\(\s*directorMessageInput,\s*directorDrafts,\s*directorVoiceDraftKey/);
   assert.match(source, /onDirectorInvalidated\(\(\) => \{\s*void refreshDirectorProjection\(\);\s*void refreshLibraryConversationItems\(\)/);
-  const settingsIndex = source.indexOf("controls.append(composerSettings.host, copilotUsageControl)");
+  const settingsIndex = source.indexOf("controls.append(composerSettings.host)");
   const attachmentsIndex = source.indexOf("controls.append(attachmentMenu)", settingsIndex);
-  const usageIndex = source.indexOf("trailingControls.append(chatMicrophone)", attachmentsIndex);
-  assert.ok(settingsIndex >= 0 && attachmentsIndex > settingsIndex && usageIndex > attachmentsIndex);
+  const usageIndex = source.indexOf("trailingControls.append(copilotUsageControl)", attachmentsIndex);
+  const microphoneIndex = source.indexOf("trailingControls.append(chatMicrophoneHost)", usageIndex);
+  assert.ok(settingsIndex >= 0 && attachmentsIndex > settingsIndex && usageIndex > attachmentsIndex &&
+    microphoneIndex > usageIndex);
   assert.match(readFileSync("src/renderer/composer-settings.ts", "utf8"), /icon: h\(ProviderIcon, \{ modelId: item\.id \}\)/);
 });
 
@@ -873,6 +1001,7 @@ test("Director presents stream activity with the Pack Chat treatment", () => {
   );
 
   const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /card\.dataset\.directorRequestId = entry\.requestId/);
   assert.match(source, /const activity = directorTimelineActivityView\(entry\)[\s\S]*fluentPackChatActivity\(activity\)/);
   assert.match(source, /for \(const update of directorTimelineMessageUpdates\(entry\)\)/);
 });
@@ -1175,12 +1304,15 @@ test("Project, Pack, and Director composer controls share aligned hit areas", ()
   assert.match(css, /\.director-composer-controls \.director-send \{[^}]*width: var\(--size320\);[\s\S]*height: var\(--size320\);/s);
   assert.match(source, /id="chat-microphone"/);
   assert.match(source, /id="chat-send"/);
-  assert.match(source, /<div class="chat-composer-trailing-controls">[\s\S]*id="chat-microphone"[\s\S]*id="chat-send"/);
-  assert.match(source, /trailingControls\.append\(chatMicrophone\)[\s\S]*trailingControls\.append\(send\)/);
+  assert.match(source, /<div class="chat-composer-trailing-controls">[\s\S]*class="copilot-usage-control"[\s\S]*id="chat-microphone"[\s\S]*id="chat-send"/);
+  assert.match(source, /chatComposerTrailingControls\.append\(\s*copilotUsageControl,\s*chatMicrophoneHost,\s*chatSendButtonHost,\s*\)/);
+  assert.match(source, /trailingControls\.append\(copilotUsageControl\)[\s\S]*trailingControls\.append\(chatMicrophoneHost\)[\s\S]*trailingControls\.append\(send\)/);
+  assert.doesNotMatch(source, /chatMicrophone\.before\(copilotUsageControl\)/);
   assert.match(css, /#chat-microphone\[data-voice-action\] \{[^}]*border-radius: var\(--borderRadiusCircular\)/s);
-  assert.match(source, /chatComposerTrailingControls\.append\(chatMicrophone, chatSendButton\)/);
+  assert.match(source, /chatComposerTrailingControls\.append\(\s*copilotUsageControl,\s*chatMicrophoneHost,\s*chatSendButtonHost,\s*\)/);
   assert.match(css, /\.chat-composer-trailing-controls > \.fluent-react-root > \.fui-FluentProvider,[\s\S]*width: var\(--size320\);[\s\S]*height: var\(--size320\);/);
-  assert.match(source, /const followDirectorThread = !previousDirectorThread \|\|\s*isScrollHostAtBottom\(previousDirectorThread\)/);
-  assert.match(source, /requestAnimationFrame\(\(\) => followScrollHostBottom\(directorThread, followDirectorThread\)\)/);
+  assert.match(source, /const previousDirectorThreadScrollTop = previousDirectorThread\?\.scrollTop \?\? 0/);
+  assert.match(source, /const followDirectorThread = forceDirectorThreadToBottom \|\| !previousDirectorThread \|\|\s*shouldFollowScrollHostBottom\(previousDirectorThread\)/);
+  assert.match(source, /restoreScrollHostPosition\(\s*directorThread,\s*previousDirectorThreadScrollTop,\s*followDirectorThread,\s*\)[\s\S]*requestAnimationFrame\(\(\) => restoreScrollHostPosition\(\s*directorThread,\s*previousDirectorThreadScrollTop,\s*followDirectorThread,\s*\)\)/);
   assert.match(source, /className: "button button-primary icon-button director-send"/);
 });

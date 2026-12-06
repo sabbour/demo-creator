@@ -173,7 +173,7 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
   handle(packCreatorIpcChannels.intakeCreate, 1, (window, args) =>
     options.workspaces.createPackWorkspaceFromIntake(window, args[0]));
   handle(packCreatorIpcChannels.libraryChatCurrent, 0, (window) =>
-    options.workspaces.currentPackLibraryChat(window) ?? options.workspaces.bindPackLibrary(window));
+    options.workspaces.viewPackLibraryChat(window));
   handle(packCreatorIpcChannels.libraryChatSaveDraft, 1, (window, args) =>
     options.workspaces.savePackLibraryChatDraft(window, args[0]));
   handle(packCreatorIpcChannels.libraryChatPrepare, 1, (window, args) =>

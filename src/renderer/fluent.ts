@@ -329,6 +329,14 @@ function createFluentNode(
   return { host, mounted: mountFluentRoot(host, renderNode) };
 }
 
+export function parkFluentControlsBeforeReplace(
+  owner: HTMLElement,
+  parking: HTMLElement,
+  controls: readonly HTMLElement[],
+): void {
+  parking.append(...controls.filter((control) => owner.contains(control)));
+}
+
 function installThemeStyles(): void {
   let styles = document.querySelector<HTMLStyleElement>("#fui-theme-tokens");
   if (!styles) {

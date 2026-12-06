@@ -1358,6 +1358,61 @@ test("Pack browser can hand control to the agent and remains navigable", async (
   assert.equal(navigated.navigationStatus, "loaded");
 });
 
+test("Pack view-switch hide preserves the same browser and page without close or navigation", async (t) => {
+  const diagnostics: ReferenceBrowserDiagnostic[] = [];
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  h.controller["options"].onDiagnostic = (diagnostic) => diagnostics.push(diagnostic);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.navigateReference(h.window, opened.browserId, "https://same.test/source?secret=omit");
+  h.host.visiblePageText = "same-page-state";
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 4, y: 5, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  const identity = await h.controller.stateV3(h.window, opened.browserId);
+  const nativeIdentity = await h.host.fixtureDebugIdentity();
+  const nativePageRevision = h.host.nativePageRevision;
+  h.host.nativeCalls.length = 0;
+
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0,
+  });
+  assert.equal(h.host.closed, false);
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(h.host.bounds, { x: 4, y: 5, width: 80, height: 50 });
+  assert.equal(h.host.uri, "https://same.test/source?secret=omit");
+  assert.equal(h.host.visiblePageText, "same-page-state");
+
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 4, y: 5, width: 80, height: 50, sequence: 3, overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, true);
+  assert.equal(h.host.closed, false);
+  assert.equal(h.host.uri, "https://same.test/source?secret=omit");
+  assert.equal(h.host.visiblePageText, "same-page-state");
+  assert.equal(h.host.nativePageRevision, nativePageRevision);
+  assert.deepEqual(await h.host.fixtureDebugIdentity(), nativeIdentity);
+  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).browserId, identity.browserId);
+  assert.equal(h.host.nativeCalls.includes("close"), false);
+  assert.equal(h.host.nativeCalls.includes("navigateReferenceUrl"), false);
+  assert.equal(h.host.nativeCalls.includes("reloadReference"), false);
+  assert.equal(h.host.nativeCalls.includes("loadReferenceUrl"), false);
+  assert.ok(diagnostics.some((event) =>
+    event.phase === "layout" &&
+    event.step === "apply-layout" &&
+    event.browserId === opened.browserId &&
+    event.keepBackgroundViewport === true &&
+    event.boundsWidth === 80 &&
+    event.boundsHeight === 50));
+  assert.ok(diagnostics.every((event) => event.origin === undefined));
+  assert.ok(diagnostics.every((event) => !JSON.stringify(event).includes("?secret")));
+});
+
 test("late Pack layout follows the live owned browser in the same window", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const first = await h.controller.openOwned(h.window, {
@@ -5550,7 +5605,10 @@ test("native diagnostics reach only the main-process observer", async () => {
   result.host.diagnostic?.(event);
   result.host.diagnostic?.(inputGateEvent);
 
-  assert.deepEqual(diagnostics, [event, inputGateEvent]);
+  assert.deepEqual(diagnostics, [
+    { ...event, browserId },
+    { ...inputGateEvent, browserId },
+  ]);
   assert.match(harness, /cancelledUriScheme[\s\S]*mimePrefix[\s\S]*webErrorStatus[\s\S]*httpStatus/);
   assert.doesNotMatch(harness, /foreignChildMatchesBrowserProcess/);
   assert.match(harness, /expectedWidth[\s\S]*expectedHeight[\s\S]*pngWidth[\s\S]*pngHeight[\s\S]*scaleFactor/);
@@ -5825,6 +5883,15 @@ test("native browsing accepts author websites and provides fixed page-read metho
   assert.match(source, /AddWebResourceRequestedFilter/);
   assert.match(source, /add_NavigationStarting/);
   assert.match(source, /add_FrameNavigationStarting/);
+  assert.match(source, /add_ContentLoading/);
+  assert.match(source, /remove_ContentLoading/);
+  assert.match(source, /navigation-starting[\s\S]*navigationId/);
+  assert.match(source, /content-loading[\s\S]*navigationId[\s\S]*isErrorPage/);
+  assert.match(source, /event\.Set\("processFailedKind"/);
+  assert.match(source, /event\.Set\("processFailedReason"/);
+  assert.match(source, /args->get_ProcessFailedKind/);
+  assert.match(source, /extended->get_Reason/);
+  assert.match(source, /extended->get_ExitCode/);
   assert.match(source, /add_NewWindowRequested/);
   assert.match(source, /CreateWebResourceResponse/);
   assert.match(source, /add_DownloadStarting/);

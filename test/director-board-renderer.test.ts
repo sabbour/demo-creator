@@ -290,7 +290,7 @@ test("renders Project work from Director when the explicit queue is empty", (t) 
   }));
   assert.equal(
     root.walk().filter((item) => item.textContent === "No work in this lane.").length,
-    2,
+    3,
   );
   assert.ok(root.findText("Collect release assets"));
   assert.ok(root.findText("Draft captions"));
@@ -349,4 +349,17 @@ test("puts Needs you work in its own lane and keeps failed work out of Done", (t
     node.className === "lane" && node.findText("Done") !== undefined);
   assert.equal(done?.findText("Build the icon Pack"), undefined);
   assert.ok(root.findText("Build the icon Pack"));
+});
+
+test("renders failed board tickets in the Failed lane instead of Queue", (t) => {
+  installDocument(t);
+  const failed = ticket("Broken Pack", "project-a", { runState: "failed" });
+  const root = fixture(renderDirectorBoardQueue(board([failed], []), actions()));
+  const failedLane = root.walk().find((node) =>
+    node.className === "lane" && node.findText("Failed") !== undefined &&
+    node.findText("Broken Pack") !== undefined);
+  const queueLane = root.walk().find((node) =>
+    node.className === "lane" && node.textContent.startsWith("Queue"));
+  assert.ok(failedLane);
+  assert.equal(queueLane?.findText("Broken Pack"), undefined);
 });

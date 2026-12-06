@@ -48,6 +48,71 @@ test("Director Pack entries show a pending browser approval blocker", async () =
       }, {} as never);
     },
   });
+
+  test("Director browser approval blocker belongs only to the active Pack run", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "director-approval-runs-"));
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeIconPackOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Icons",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      pendingBrowserApproval: () => ({ origin: "https://iconcloud.design" }),
+      runCoordinationTurn: async (turn) => {
+        const state = turn.tools.find((tool) => tool.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((tool) => tool.name === "director_coordinate_request")!;
+        const snapshot = await state.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!({
+          snapshotRevision: snapshot.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+    try {
+      const send = async (message: string) => {
+        const prepared = await service.prepareSend({
+          target: {
+            kind: "pack",
+            packId: "icon-workspace-1",
+            lifecycle: "draft",
+            workspaceId: "icon-workspace-1",
+          },
+          message,
+          modelId: "model",
+        });
+        return service.send({
+          prepareId: prepared.prepareId,
+          expectedRequestId: prepared.requestId,
+        });
+      };
+      const oldRun = await send("Old run");
+      await service.recordOwnerEvent({
+        requestId: oldRun.requestId,
+        ownerId: "icon-workspace-1",
+        ownerEpoch: "icon-workspace-1:0",
+        eventRevision: 1,
+        state: "failed",
+        statusLabel: "Failed",
+        message: "Old failure details",
+      });
+      const newRun = await send("New run");
+      const entries = (await service.load()).entries;
+      const oldEntry = entries.find((entry) => entry.requestId === oldRun.requestId);
+      const newEntry = entries.find((entry) => entry.requestId === newRun.requestId);
+      assert.equal(oldEntry?.blockerMessage, undefined);
+      assert.equal(oldEntry?.assistantUpdates.at(-1)?.message, "Old failure details");
+      assert.match(newEntry?.blockerMessage ?? "", /Waiting for your approval/u);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   try {
     const prepared = await service.prepareSend({
       target: {

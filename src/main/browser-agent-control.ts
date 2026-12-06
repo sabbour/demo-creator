@@ -8,7 +8,7 @@ import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import type { Tool, ToolInvocation } from "@github/copilot-sdk";
-import type { Browser, ElementHandle, Locator, Page } from "playwright-core";
+import type { Browser, CDPSession, ElementHandle, Locator, Page } from "playwright-core";
 import { parse as parsePublicSuffix } from "tldts";
 import {
   browserViewportPresets,
@@ -65,7 +65,7 @@ export type { BrowserOwnerToken } from "./browser-owner-adapters.js";
 
 export interface BrowserAgentControlOptions {
   /** Returns the open browser in this window that the agent can control, if any. */
-  getTarget(): BrowserAgentTarget | null;
+  getTarget(browserId?: string): BrowserAgentTarget | null;
   getTargetUrl?(browserId: string): string | null;
   isTargetVisible?(browserId: string): boolean;
   onStateChanged(state: BrowserAgentState): void;
@@ -83,6 +83,31 @@ export interface BrowserAgentControlOptions {
   getRequestSignal?(): AbortSignal | undefined;
   /** Receives the reason and call path when sharing stops, for diagnostics. */
   onStopped?(details: { reason: string; callPath: string }): void;
+  /** Receives page and connection closes that do not stop sharing, for diagnostics. */
+  onConnectionEvent?(details: {
+    event:
+      | "page-closed"
+      | "connection-closed"
+      | "page-recovered"
+      | "target-created"
+      | "connection-cleanup-failed"
+      | "target-destroyed"
+      | "target-info-changed"
+      | "target-observe-failed"
+      | "target-observe-cleanup-failed"
+      | "target-replaced"
+      | "inspector-detached";
+    reason: string;
+    callPath: string;
+    browserId: string | null;
+    targetId?: string;
+    targetType?: string;
+    origin?: string | null;
+    sessionId?: string;
+    connectionConnected?: boolean;
+    extractionStep?: string | null;
+    detachedReason?: string;
+  }): void;
   onViewportChanged?(browserId: string, viewport?: { width: number; height: number }): Promise<void>;
   isSessionBackgroundEligible?(browserId: string): boolean;
   onActivityChanged?(): void;
@@ -413,6 +438,17 @@ export class BrowserOriginApprovalTimeoutError extends Error {
     this.host = host;
   }
 }
+
+class SharedBrowserPageUnavailableError extends Error {
+  constructor() {
+    super(
+      "The shared browser page closed and could not be recovered. " +
+      "Reopen the source page and retry the Pack.",
+    );
+    this.name = "SharedBrowserPageUnavailableError";
+  }
+}
+
 const hiddenViewportMessage = "The shared browser is hidden, so it cannot draw a viewport image. " +
   "Use browser_snapshot to read the page instead.";
 const settledQuietPeriodMs = 1500;
@@ -592,6 +628,12 @@ export class BrowserAgentControl {
   private readonly promotedScopeAliases = new Map<string, string>();
   private readonly observedAssetPages = new WeakSet<Page>();
   private readonly observedNavigationPages = new WeakSet<Page>();
+  private readonly cdpTargetSessions = new WeakMap<Browser, CDPSession>();
+  private readonly cdpTargetObservations = new WeakMap<Browser, Promise<CDPSession | null>>();
+  private readonly cdpTargetInfo = new WeakMap<Browser, Map<string, {
+    targetType: string;
+    origin: string | null;
+  }>>();
   private readonly lastObservedUrlByPage = new WeakMap<Page, string>();
   private readonly packApprovalStore: PackSiteApprovalStore | null;
   private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
@@ -603,6 +645,7 @@ export class BrowserAgentControl {
   private readonly visibleBrowserActions = new Set<number>();
   private liveActivity: (DirectorBrowserActivity & { address: string; generation: number }) | null = null;
   private activeToolInvocationSignal: AbortSignal | undefined;
+  private extractionStep: string | null = null;
 
   constructor(private readonly options: BrowserAgentControlOptions) {
     const approvalsPath = options.packApprovalsFilePath ??
@@ -717,7 +760,7 @@ export class BrowserAgentControl {
       await this.stop();
       return this.state();
     }
-    const target = this.options.getTarget();
+    const target = this.options.getTarget(browserId);
     if (!target || target.browserId !== browserId || !Number.isInteger(target.port) ||
         target.port < 1 || target.port > 65535) {
       throw new Error("Open a website in the browser before you share it with the agent.");
@@ -742,16 +785,15 @@ export class BrowserAgentControl {
       throw new Error("The agent could not connect to the browser.");
     }
     if (generation !== this.generation || this.options.getTarget()?.browserId !== browserId) {
-      await this.closeConnection(browser);
+      await this.closeConnection(browser, "The share request is no longer current.");
       throw new Error("This browser sharing request is no longer current.");
     }
     this.browser = browser;
     this.browserId = browserId;
+    void this.observeCdpTargets(browser, browserId);
+    this.observeConnection(browser, browserId, true);
     this.error = null;
     this.activeTabId = null;
-    browser.on("disconnected", () => {
-      if (this.browser === browser) void this.stop("The browser closed.");
-    });
     try {
       const current = this.currentPage(generation, browserId);
       this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
@@ -1046,6 +1088,7 @@ export class BrowserAgentControl {
     isCurrent: () => boolean = () => true,
   ): Promise<BrowserAgentState> {
     let browser = this.connections.get(target.browserId);
+    if (browser && !browser.isConnected()) browser = undefined;
     if (!browser) {
       browser = await (this.options.connect ?? connectOverCdp)(
         `http://127.0.0.1:${target.port}`,
@@ -1055,13 +1098,15 @@ export class BrowserAgentControl {
     if (!isCurrent()) {
       if (!this.logicalTabs.size) {
         this.connections.delete(target.browserId);
-        await this.closeConnection(browser!);
+        await this.closeConnection(browser!, "The attached tab request is no longer current.");
       }
       await target.cancel?.();
       throw new Error("The browser request was stopped.");
     }
     this.browser = browser;
     this.browserId = target.browserId;
+    void this.observeCdpTargets(browser, target.browserId);
+    this.observeConnection(browser, target.browserId, false);
     this.error = null;
     const current = this.currentPage(this.generation, target.browserId);
     const existing = [...this.logicalTabs].find(([id, tab]) =>
@@ -2781,6 +2826,7 @@ export class BrowserAgentControl {
       onProgress?: (acquired: number, total: number) => void;
     },
   ): Promise<PackBrowserIconInventoryAssetV2[]> {
+    this.extractionStep = "inventory-start";
     const owner = this.options.getOwnerToken?.() ?? null;
     const scopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
     let stored = this.discoveredInventory;
@@ -2797,7 +2843,11 @@ export class BrowserAgentControl {
         stored.generation !== this.generation)) {
       if (owner) {
         await this.ensureOriginApproved(stored.rootOrigin, owner);
-        if (!this.tabExists(stored.tabId, stored.browserId) && this.options.openTarget) {
+        const existingTarget = this.options.getTarget(stored.browserId);
+        if (!this.tabExists(stored.tabId, stored.browserId) &&
+            existingTarget?.browserId === stored.browserId) {
+          await this.recoverClosedInventoryPage(stored, options?.signal);
+        } else if (!this.tabExists(stored.tabId, stored.browserId) && this.options.openTarget) {
           const checkInventoryOpenedOrigin = this.openedOriginCheck(owner, stored.startUrl);
           const opened = await this.options.openTarget(
             stored.startUrl,
@@ -2844,15 +2894,16 @@ export class BrowserAgentControl {
         this.discoveredInventoriesByScope.set(scopeKey, stored);
       }
     }
-    const activeGeneration = this.generation;
-    const activeBrowserId = browserId || this.browserId;
+    let activeGeneration = this.generation;
+    let activeBrowserId: string | null = browserId || this.browserId;
     if (!stored || stored.generation !== activeGeneration || !activeBrowserId ||
         stored.browserId !== activeBrowserId ||
         stored.inventoryHash !== request.inventoryHash || stored.startUrl !== request.pageUrl) {
       throw new Error("The approved icon inventory is stale or no longer matches the shared page.");
     }
+    let currentBrowserId = activeBrowserId;
     if (!this.tabExists(stored.tabId, stored.browserId)) {
-      const currentTabs = this.pages(activeGeneration, activeBrowserId);
+      const currentTabs = this.pages(activeGeneration, currentBrowserId);
       const replacement = currentTabs.find((page) => page.url() === stored.startAddress);
       if (!replacement) throw new Error("The approved icon inventory tab is no longer open.");
       this.tabIds.set(replacement, stored.tabId);
@@ -2920,7 +2971,7 @@ export class BrowserAgentControl {
             (parsed.origin === stored.rootOrigin || isSameApprovedSite(stored.startUrl, address));
         },
         generation: activeGeneration,
-        browserId: activeBrowserId,
+        browserId: currentBrowserId,
         tabId: stored.tabId,
         startAddress: stored.startAddress,
         deadline,
@@ -2942,9 +2993,9 @@ export class BrowserAgentControl {
     const iconSelector = stored.gridSelector
       ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
       : "img, svg";
-    const settleInput = {
+    let settleInput = {
       generation: activeGeneration,
-      browserId: activeBrowserId,
+      browserId: currentBrowserId,
       tabId: stored.tabId,
       deadline,
       signal: options?.signal,
@@ -2961,13 +3012,13 @@ export class BrowserAgentControl {
           !isAllowedInventoryPage(address)) {
         throw new Error("The target page is outside the permitted origins.");
       }
-      const current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+      const current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
       await abortable(
         current.page.goto(address, { timeout: actionTimeoutMs * 3 }),
         options?.signal,
         "Icon acquisition was cancelled.",
       );
-      const afterNav = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+      const afterNav = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
       if (!isAllowedInventoryPage(afterNav.address)) {
         throw new Error("Navigation redirected outside the permitted origin.");
       }
@@ -2980,6 +3031,7 @@ export class BrowserAgentControl {
     };
 
     for (const targetIndex of [...byTarget.keys()].sort((left, right) => left - right)) {
+      this.extractionStep = "category-replay";
       const pageItems = byTarget.get(targetIndex)!;
       const target = stored.targets[targetIndex];
       const [categoryItem] = pageItems;
@@ -2990,8 +3042,8 @@ export class BrowserAgentControl {
         try {
           if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
           if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-          this.assertCurrentShare(activeGeneration, activeBrowserId);
-          let current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+          this.assertCurrentShare(activeGeneration, currentBrowserId);
+          let current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
           if (!isAllowedInventoryPage(current.address)) {
             throw new Error("The shared page left the permitted origin.");
           }
@@ -3009,7 +3061,7 @@ export class BrowserAgentControl {
           if (!atStartAddress &&
               (!categoryItem?.categorySelector || target.pageNumber > 1)) {
             await navigateReplayPage(stored.startAddress);
-            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+            current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
           }
 
           if (categoryItem?.categorySelector) {
@@ -3017,11 +3069,11 @@ export class BrowserAgentControl {
               .nth(categoryItem.categoryIndex);
             if (await category.count() !== 1) {
               await navigateReplayPage(target.internalPageAddress);
-              current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+              current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
               category = current.page.locator(categoryItem.categorySelector).nth(categoryItem.categoryIndex);
               if (await category.count() !== 1 && current.address !== stored.startAddress) {
                 await navigateReplayPage(stored.startAddress);
-                current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+                current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
                 category = current.page.locator(categoryItem.categorySelector)
                   .nth(categoryItem.categoryIndex);
               }
@@ -3067,7 +3119,7 @@ export class BrowserAgentControl {
             let next = current.page.locator(stored.nextPageSelector).first();
             if (await next.count() !== 1) {
               await navigateReplayPage(stepTarget.internalPageAddress);
-              current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+              current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
               continue;
             }
             const beforeNext = await this.iconGridSnapshot(
@@ -3081,10 +3133,11 @@ export class BrowserAgentControl {
               previousFingerprint: beforeNext.fingerprint,
               click: () => this.clickWithCursor(next, actionTimeoutMs),
             });
-            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+            current = this.currentPage(activeGeneration, currentBrowserId, stored.tabId);
           }
 
-          const extractionPage = this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page;
+          this.extractionStep = "grid-reset";
+          const extractionPage = this.currentPage(activeGeneration, currentBrowserId, stored.tabId).page;
           await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
             const targets = new Set<Element>();
             const roots = [
@@ -3115,9 +3168,10 @@ export class BrowserAgentControl {
             40,
           );
           for (let pass = 0; pass <= maxScrollSteps && unresolved.size; pass++) {
+            this.extractionStep = "icon-extraction";
             if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
             if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-            this.assertCurrentShare(activeGeneration, activeBrowserId);
+            this.assertCurrentShare(activeGeneration, currentBrowserId);
             const batch = [...unresolved.values()];
             const extracted = await extractionPage.evaluate(async ({ entries, iconSelector }) => {
               type Inspected = {
@@ -3556,11 +3610,42 @@ export class BrowserAgentControl {
           results.push(...pageItems.map((item) => targetResults.get(item.stableId)!));
           break;
         } catch (error) {
-          if (!isNavigationContextError(error) || navigationRestarts >= iconTargetNavigationRestartLimit) {
+          const pageClosed = isPageClosedError(error);
+          if ((!isNavigationContextError(error) && !pageClosed) ||
+              navigationRestarts >= iconTargetNavigationRestartLimit) {
             throw error;
           }
+          if (pageClosed) {
+            this.extractionStep = "waiting-for-same-browser-page";
+            try {
+              await this.waitForReplacementPage(
+                activeGeneration,
+                currentBrowserId,
+                stored.tabId,
+                Math.max(1, Math.min(actionTimeoutMs * 2, deadline - Date.now())),
+                options?.signal,
+              );
+            } catch (replacementError) {
+              if (!isPageClosedError(replacementError)) throw replacementError;
+              const recovered = await this.recoverClosedInventoryPage(stored, options?.signal);
+              activeGeneration = recovered.generation;
+              currentBrowserId = recovered.browserId;
+              settleInput = {
+                generation: activeGeneration,
+                browserId: currentBrowserId,
+                tabId: recovered.tabId,
+                deadline,
+                signal: options?.signal,
+              };
+            }
+            this.reportConnectionEvent(
+              "page-recovered",
+              "Icon acquisition found the shared page again after it closed.",
+            );
+            continue;
+          }
           await abortable(
-            this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page
+            this.currentPage(activeGeneration, currentBrowserId, stored.tabId).page
               .waitForLoadState("load", { timeout: Math.max(1, Math.min(actionTimeoutMs, deadline - Date.now())) })
               .catch(() => undefined),
             options?.signal,
@@ -3570,10 +3655,11 @@ export class BrowserAgentControl {
       }
     }
 
-    this.assertCurrentShare(activeGeneration, activeBrowserId);
+    this.assertCurrentShare(activeGeneration, currentBrowserId);
     if (results.length !== request.expectedCount) {
       throw new Error("The acquired icon count did not match the approved inventory.");
     }
+    this.extractionStep = null;
     return results;
   }
 
@@ -4687,7 +4773,7 @@ export class BrowserAgentControl {
     this.emit();
     await this.clearIconCandidates();
     if (browser && !connections.includes(browser)) connections.push(browser);
-    await Promise.all(connections.map((connection) => this.closeConnection(connection)));
+    await Promise.all(connections.map((connection) => this.closeConnection(connection, reason ?? "Sharing stopped.")));
   }
 
   private async clearIconCandidates(): Promise<void> {
@@ -4700,7 +4786,217 @@ export class BrowserAgentControl {
     }));
   }
 
-  private async closeConnection(browser: Browser): Promise<void> {
+  private readonly observedConnections = new WeakSet<Browser>();
+
+  private observeConnection(
+    browser: Browser,
+    browserId: string,
+    stopOnDisconnect: boolean,
+  ): void {
+    if (this.observedConnections.has(browser)) return;
+    this.observedConnections.add(browser);
+    browser.on("disconnected", () => {
+      this.reportConnectionEvent(
+        "connection-closed",
+        "The Playwright connection disconnected.",
+        { browserId, connectionConnected: false, extractionStep: this.extractionStep },
+      );
+      if (this.connections.get(browserId) === browser) this.connections.delete(browserId);
+      if (stopOnDisconnect && this.browser === browser) {
+        void this.stop("The browser connection closed.");
+      }
+    });
+  }
+
+  private reportConnectionEvent(
+    event:
+      | "page-closed"
+      | "connection-closed"
+      | "page-recovered"
+      | "target-created"
+      | "connection-cleanup-failed"
+      | "target-destroyed"
+      | "target-info-changed"
+      | "target-observe-failed"
+      | "target-observe-cleanup-failed"
+      | "target-replaced"
+      | "inspector-detached",
+    reason: string,
+    details: {
+      browserId?: string | null;
+      targetId?: string;
+      targetType?: string;
+      origin?: string | null;
+      sessionId?: string;
+      connectionConnected?: boolean;
+      extractionStep?: string | null;
+      detachedReason?: string;
+    } = {},
+  ): void {
+    try {
+      this.options.onConnectionEvent?.({
+        event,
+        reason,
+        callPath: callPathOf(new Error().stack),
+        browserId: details.browserId ?? this.browserId,
+        ...details,
+      });
+    } catch {
+      // Diagnostics never block browser work.
+    }
+  }
+
+  private observeCdpTargets(browser: Browser, browserId: string): Promise<CDPSession | null> {
+    const existing = this.cdpTargetObservations.get(browser);
+    if (existing) return existing;
+    const observation = this.openCdpTargetObservation(browser, browserId);
+    this.cdpTargetObservations.set(browser, observation);
+    return observation;
+  }
+
+  private async openCdpTargetObservation(
+    browser: Browser,
+    browserId: string,
+  ): Promise<CDPSession | null> {
+    if (typeof (browser as Browser & {
+      newBrowserCDPSession?: () => Promise<CDPSession>;
+    }).newBrowserCDPSession !== "function") {
+      return null;
+    }
+    let cdp: CDPSession | null = null;
+    try {
+      cdp = await (browser as Browser & {
+        newBrowserCDPSession(): Promise<CDPSession>;
+      }).newBrowserCDPSession();
+      this.cdpTargetSessions.set(browser, cdp);
+      const targets = new Map<string, { targetType: string; origin: string | null }>();
+      this.cdpTargetInfo.set(browser, targets);
+      const recordTarget = (
+        event: string,
+        targetInfo: { targetId?: string; type?: string; url?: string },
+      ) => {
+        const targetId = typeof targetInfo.targetId === "string" ? targetInfo.targetId : "";
+        if (!targetId) return;
+        const targetType = typeof targetInfo.type === "string" ? targetInfo.type : "unknown";
+        const candidateOrigin = targetInfo.url ? safeOrigin(targetInfo.url) : null;
+        const origin = this.diagnosticTargetOrigin(candidateOrigin);
+        targets.set(targetId, { targetType, origin });
+        this.reportConnectionEvent(
+          event as "target-created" | "target-info-changed",
+          event === "target-created" ? "CDP target created." : "CDP target information changed.",
+          { browserId, targetId, targetType, origin },
+        );
+      };
+      const onTargetCreated = (payload: { targetInfo: {
+        targetId?: string; type?: string; url?: string;
+      } }) => recordTarget("target-created", payload.targetInfo);
+      const onTargetInfoChanged = (payload: { targetInfo: {
+        targetId?: string; type?: string; url?: string;
+      } }) => recordTarget("target-info-changed", payload.targetInfo);
+      const onTargetDestroyed = (payload: { targetId?: string }) => {
+        if (!payload.targetId) return;
+        const known = targets.get(payload.targetId);
+        this.reportConnectionEvent(
+          "target-destroyed",
+          "CDP target destroyed.",
+          {
+            browserId,
+            targetId: payload.targetId,
+            ...(known ? { targetType: known.targetType, origin: known.origin } : {}),
+          },
+        );
+        targets.delete(payload.targetId);
+      };
+      const onInspectorDetached = (payload: { reason?: string }) => {
+        this.reportConnectionEvent(
+          "inspector-detached",
+          "The browser inspector detached.",
+          {
+            browserId,
+            connectionConnected: browser.isConnected(),
+            extractionStep: this.extractionStep,
+            detachedReason: safeInspectorDetachReason(payload.reason),
+          },
+        );
+      };
+      const onTargetDetached = (payload: {
+        targetId?: string;
+        sessionId?: string;
+        reason?: string;
+      }) => {
+        this.reportConnectionEvent(
+          "inspector-detached",
+          "A CDP inspector session detached from its target.",
+          {
+            browserId,
+            ...(payload.targetId ? { targetId: payload.targetId } : {}),
+            ...(payload.sessionId ? { sessionId: safeDiagnosticId(payload.sessionId) } : {}),
+            connectionConnected: browser.isConnected(),
+            extractionStep: this.extractionStep,
+            detachedReason: safeInspectorDetachReason(payload.reason),
+          },
+        );
+      };
+      cdp.on("Target.targetCreated", onTargetCreated);
+      cdp.on("Target.targetInfoChanged", onTargetInfoChanged);
+      cdp.on("Target.targetDestroyed", onTargetDestroyed);
+      cdp.on("Inspector.detached", onInspectorDetached);
+      cdp.on("Target.detachedFromTarget", onTargetDetached);
+      try {
+        await cdp.send("Target.setDiscoverTargets", { discover: true });
+        return cdp;
+      } catch {
+        cdp.removeListener("Target.targetCreated", onTargetCreated);
+        cdp.removeListener("Target.targetInfoChanged", onTargetInfoChanged);
+        cdp.removeListener("Target.targetDestroyed", onTargetDestroyed);
+        cdp.removeListener("Inspector.detached", onInspectorDetached);
+        cdp.removeListener("Target.detachedFromTarget", onTargetDetached);
+        this.cdpTargetSessions.delete(browser);
+        this.cdpTargetInfo.delete(browser);
+        this.cdpTargetObservations.delete(browser);
+        this.reportConnectionEvent(
+          "target-observe-failed",
+          "CDP target observation could not be registered.",
+          { browserId },
+        );
+        try {
+          await cdp.detach();
+        } catch {
+          this.reportConnectionEvent(
+            "target-observe-cleanup-failed",
+            "CDP target observation cleanup failed.",
+            { browserId },
+          );
+        }
+        return null;
+      }
+    } catch {
+      this.cdpTargetSessions.delete(browser);
+      this.cdpTargetInfo.delete(browser);
+      this.cdpTargetObservations.delete(browser);
+      this.reportConnectionEvent(
+        "target-observe-failed",
+        "CDP target observation could not be opened.",
+        { browserId },
+      );
+      return null;
+    }
+  }
+
+  private diagnosticTargetOrigin(origin: string | null): string | null {
+    if (!origin) return null;
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (owner?.kind !== "pack") return null;
+    const approved = this.approvedSetForSession(owner);
+    if (approved.has(origin) || [...approved].some((candidate) =>
+        isSameApprovedSite(candidate, origin))) {
+      return origin;
+    }
+    return null;
+  }
+
+  private async closeConnection(browser: Browser, reason = "requested"): Promise<void> {
+    this.reportConnectionEvent("connection-closed", reason);
     // On a CDP connection this disconnects Playwright; the author's browser stays open.
     try {
       await browser.close();
@@ -4971,7 +5267,7 @@ export class BrowserAgentControl {
             assertOwner();
             const connection = this.connections.get(selected.browserId);
             this.connections.delete(selected.browserId);
-            if (connection) await this.closeConnection(connection);
+            if (connection) await this.closeConnection(connection, "The agent closed a tab.");
           }
           this.logicalTabs.delete(requested);
           const remaining = [...this.logicalTabs.entries()][0];
@@ -5829,7 +6125,7 @@ export class BrowserAgentControl {
 
   private pages(generation: number, browserId: string): Page[] {
     this.assertCurrentShare(generation, browserId);
-    const target = this.options.getTarget();
+    const target = this.options.getTarget(browserId);
     if (!target || target.browserId !== browserId) {
       void this.stop("The shared browser is no longer open.");
       throw new Error("The author is not sharing a browser page.");
@@ -5863,7 +6159,8 @@ export class BrowserAgentControl {
         ? pages.find((candidate) => this.tabId(candidate) === requestedTabId)
         : pages.find((candidate) => this.tabId(candidate) === this.activeTabId) ?? pages[0]!;
     if (!page && requestedTabId && logical) {
-      const replacement = pages.find((candidate) => candidate.url() === logical.address);
+      const replacement = pages.find((candidate) => candidate.url() === logical.address) ??
+        this.sameSiteReplacement(pages, logical.address);
       if (replacement) {
         this.tabIds.set(replacement, requestedTabId);
         page = replacement;
@@ -5880,6 +6177,199 @@ export class BrowserAgentControl {
       throw new Error("Only an http or https page without embedded credentials can be shared.");
     }
     return { page, address };
+  }
+
+  /**
+   * Finds the page that replaced a closed tab page. The browser host can swap the page target,
+   * and the tab's recorded address can be older than the page address. Only one candidate on
+   * the same origin is accepted.
+   */
+  private sameSiteReplacement(pages: Page[], address: string): Page | undefined {
+    let origin: string;
+    try {
+      origin = new URL(address).origin;
+    } catch {
+      return undefined;
+    }
+    const candidates = pages.filter((candidate) => {
+      // Page lookups give every page an ID, so only a page that holds another open tab is excluded.
+      const candidateTabId = this.tabIds.get(candidate);
+      if (candidateTabId && this.logicalTabs.has(candidateTabId)) return false;
+      try {
+        return new URL(candidate.url()).origin === origin;
+      } catch {
+        return false;
+      }
+    });
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
+  private async waitForReplacementPage(
+    generation: number,
+    browserId: string,
+    tabId: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const stopAt = Date.now() + timeoutMs;
+    for (;;) {
+      throwIfAborted(signal, "Icon acquisition was cancelled.");
+      this.assertCurrentShare(generation, browserId);
+      try {
+        const current = this.currentPage(generation, browserId, tabId);
+        this.observePackNavigation(current.page);
+        await current.page.waitForLoadState("load", {
+          timeout: Math.max(1, stopAt - Date.now()),
+        }).catch(() => undefined);
+        return;
+      } catch (error) {
+        if (!isPageClosedError(error) || Date.now() >= stopAt ||
+            !this.pages(generation, browserId).length) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  private async recoverClosedInventoryPage(
+    stored: StoredDiscoveredInventory,
+    signal: AbortSignal | undefined,
+  ): Promise<{ generation: number; browserId: string; tabId: string }> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    const startingGeneration = this.generation;
+    const startingBrowserId = this.browserId;
+    if (!owner || owner.kind !== "pack") {
+      throw new SharedBrowserPageUnavailableError();
+    }
+    const assertRecoveryCurrent = () => {
+      throwIfAborted(signal, "Icon acquisition was cancelled.");
+      if (this.generation !== startingGeneration ||
+          this.browserId !== startingBrowserId ||
+          !sameBrowserOwner(owner, this.options.getOwnerToken?.() ?? null) ||
+          this.options.getTarget(stored.browserId)?.browserId !== stored.browserId) {
+        throw new Error("The browser workspace owner changed.");
+      }
+    };
+    throwIfAborted(signal, "Icon acquisition was cancelled.");
+    const target = this.options.getTarget(stored.browserId);
+    if (!target || target.browserId !== stored.browserId ||
+        !Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+      throw new SharedBrowserPageUnavailableError();
+    }
+    const previousBrowser = this.browser;
+    const previousConnection = this.connections.get(stored.browserId);
+    const expectedTargetIds = previousBrowser
+      ? [...(this.cdpTargetInfo.get(previousBrowser)?.entries() ?? [])]
+          .filter(([, info]) => info.targetType === "page")
+          .map(([targetId]) => targetId)
+      : [];
+    this.extractionStep = "reconnecting-existing-browser";
+    let reconnected: Browser | null = null;
+    let committed = false;
+    try {
+      reconnected = await (this.options.connect ?? connectOverCdp)(
+        `http://127.0.0.1:${target.port}`,
+      );
+      assertRecoveryCurrent();
+      const cdp = await this.observeCdpTargets(reconnected, stored.browserId);
+      assertRecoveryCurrent();
+      this.observeConnection(reconnected, stored.browserId, false);
+      let survivingTargetIds: string[] = [];
+      if (cdp) {
+        const result = await cdp.send("Target.getTargets") as {
+          targetInfos?: Array<{ targetId?: string; type?: string; url?: string }>;
+        };
+        survivingTargetIds = (result.targetInfos ?? [])
+          .filter((targetInfo) => targetInfo.type === "page" && targetInfo.targetId)
+          .map((targetInfo) => targetInfo.targetId!);
+      }
+      assertRecoveryCurrent();
+      const sameOriginalTarget = !cdp || expectedTargetIds.length === 0 ||
+        expectedTargetIds.some((targetId) => survivingTargetIds.includes(targetId));
+      const survivingPages = reconnected.contexts().flatMap((context) => context.pages())
+        .filter((page) => !page.isClosed());
+      if (!survivingPages.length) throw new SharedBrowserPageUnavailableError();
+      if (sameOriginalTarget && survivingPages.length === 1 &&
+          !this.tabIds.has(survivingPages[0]!)) {
+        this.tabIds.set(survivingPages[0]!, stored.tabId);
+      }
+      const page = survivingPages.find((candidate) =>
+        this.tabIds.get(candidate) === stored.tabId) ??
+        survivingPages.find((candidate) => candidate.url() === stored.startAddress) ??
+        this.sameSiteReplacement(survivingPages, stored.startAddress);
+      if (!page) throw new Error("The requested browser tab is no longer open.");
+      const address = page.url();
+      const parsed = new URL(address);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+          parsed.username || parsed.password) {
+        throw new Error("Only an http or https page without embedded credentials can be shared.");
+      }
+      const current = { page, address };
+      this.tabIds.set(page, stored.tabId);
+      this.observePackNavigation(page);
+      assertRecoveryCurrent();
+      if (!sameOriginalTarget) {
+        this.reportConnectionEvent(
+          "target-replaced",
+          "The surviving page uses a replacement target in the same native browser.",
+          {
+            browserId: stored.browserId,
+            connectionConnected: reconnected.isConnected(),
+            extractionStep: this.extractionStep,
+          },
+        );
+      }
+      await this.ensureOriginApproved(current.address, owner);
+      assertRecoveryCurrent();
+      if (!isSameApprovedSite(stored.startUrl, current.address)) {
+        throw new Error("The recovered shared browser page opened outside the approved site.");
+      }
+      assertRecoveryCurrent();
+      this.browser = reconnected;
+      this.browserId = stored.browserId;
+      this.connections.set(stored.browserId, reconnected);
+      committed = true;
+      if (previousBrowser && previousBrowser !== reconnected) {
+        void previousBrowser.close().catch(() => {
+          this.reportConnectionEvent(
+            "connection-cleanup-failed",
+            "The previous Playwright connection could not be detached.",
+            { browserId: stored.browserId },
+          );
+        });
+      }
+      stored.generation = this.generation;
+      stored.owner = { id: owner.id, generation: owner.generation };
+      this.discoveredInventory = stored;
+      const scopeKey = this.packScopeKeyForOwner(owner);
+      if (scopeKey) this.discoveredInventoriesByScope.set(scopeKey, stored);
+      return {
+        generation: stored.generation,
+        browserId: stored.browserId,
+        tabId: stored.tabId,
+      };
+    } catch (error) {
+      if (!reconnected) {
+        assertRecoveryCurrent();
+        throw new SharedBrowserPageUnavailableError();
+      }
+      if (!committed && this.browser === reconnected) this.browser = previousBrowser;
+      if (!committed && this.browserId === stored.browserId) {
+        this.browserId = startingBrowserId;
+      }
+      if (this.connections.get(stored.browserId) === reconnected) {
+        if (previousConnection) this.connections.set(stored.browserId, previousConnection);
+        else this.connections.delete(stored.browserId);
+      }
+      try { await reconnected.close(); }
+      catch {
+        this.reportConnectionEvent("connection-cleanup-failed",
+          "The failed reconnect could not be detached.", { browserId: stored.browserId });
+      }
+      if (signal?.aborted) throwIfAborted(signal, "Icon acquisition was cancelled.");
+      throw error;
+    } finally {
+      this.extractionStep = null;
+    }
   }
 
   private tabId(page: Page): string {
@@ -6470,6 +6960,27 @@ export class BrowserAgentControl {
     this.lastObservedUrlByPage.set(page, currentUrl);
     if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return;
     this.observedNavigationPages.add(page);
+    page.on("close", () => {
+      const tabId = this.tabIds.get(page);
+      const logical = tabId ? this.logicalTabs.get(tabId) : undefined;
+      const browserId = logical?.browserId ?? this.browserId;
+      const connection = browserId ? this.connections.get(browserId) ?? this.browser : null;
+      const targetIds = connection
+        ? [...(this.cdpTargetInfo.get(connection)?.entries() ?? [])]
+            .filter(([, info]) => info.targetType === "page")
+            .map(([targetId]) => targetId)
+        : [];
+      this.reportConnectionEvent(
+        "page-closed",
+        `The page ${tabId ?? "without a tab"} closed.`,
+        {
+          browserId,
+          ...(targetIds.length === 1 ? { targetId: targetIds[0] } : {}),
+          connectionConnected: connection?.isConnected() ?? false,
+          extractionStep: this.extractionStep,
+        },
+      );
+    });
     const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
     page.on("framenavigated", (frame: unknown) => {
       if (mainFrame && frame !== mainFrame) return;
@@ -6913,7 +7424,7 @@ export class BrowserAgentControl {
       await this.closeOwnTarget(activeTab.browserId, expectedOwner).catch(() => undefined);
       const connection = this.connections.get(activeTab.browserId);
       this.connections.delete(activeTab.browserId);
-      if (connection) await this.closeConnection(connection);
+      if (connection) await this.closeConnection(connection, "An agent-opened tab left the approved origins.");
       this.logicalTabs.delete(closingTabId);
       const remaining = [...this.logicalTabs.entries()][0];
       if (remaining) {
@@ -6966,7 +7477,7 @@ export class BrowserAgentControl {
       this.browserId = null;
       const conn = this.connections.get(openedTarget.browserId);
       this.connections.delete(openedTarget.browserId);
-      if (conn) await this.closeConnection(conn);
+      if (conn) await this.closeConnection(conn, "An unapproved tab was cleaned up.");
       await openedTarget.cancel?.().catch(() => undefined);
       if (!openedTarget.reused && owner) {
         await this.options.closeTarget?.(openedTarget.browserId, owner).catch(() => undefined);
@@ -6980,7 +7491,7 @@ export class BrowserAgentControl {
     if (openedTarget.browserId !== previousBrowserId) {
       const conn = this.connections.get(openedTarget.browserId);
       this.connections.delete(openedTarget.browserId);
-      if (conn) await this.closeConnection(conn);
+      if (conn) await this.closeConnection(conn, "An unapproved tab was cleaned up.");
     }
     this.browser = previousBrowser;
     this.browserId = previousBrowserId;
@@ -7410,10 +7921,28 @@ export function safeOrigin(address: string): string | null {
         !url.hostname || url.username || url.password) {
       return null;
     }
+
     return url.origin;
   } catch {
     return null;
   }
+}
+
+function safeInspectorDetachReason(value: unknown): string {
+  if (typeof value !== "string") return "unknown";
+  const lower = value.toLocaleLowerCase();
+  if (lower.includes("target") && lower.includes("close")) return "target_closed";
+  if (lower.includes("render") && lower.includes("gone")) return "renderer_gone";
+  if (lower.includes("replac")) return "target_replaced";
+  if (lower.includes("cancel")) return "cancelled";
+  const safe = value.replace(/[\u0000-\u001f\u007f]/gu, "").trim();
+  if (!safe || /(?:https?:|[/?#@=])/u.test(safe)) return "unclassified";
+  return safe.replace(/[^a-z0-9_. -]/giu, "").trim().slice(0, 120) || "unclassified";
+}
+
+function safeDiagnosticId(value: unknown): string {
+  if (typeof value !== "string") return "unknown";
+  return value.replace(/[^a-z0-9_-]+/giu, "_").replace(/^_+|_+$/gu, "").slice(0, 128) || "unknown";
 }
 
 function scopeOwnerId(scopeKey: string): string {
@@ -7790,6 +8319,12 @@ function throwIfAborted(signal: AbortSignal | undefined, message: string): void 
 
 function isNavigationContextError(error: unknown): boolean {
   return error instanceof Error && /Execution context was destroyed/u.test(error.message);
+}
+
+function isPageClosedError(error: unknown): boolean {
+  return error instanceof Error &&
+    /Target page, context or browser has been closed|Target closed|Page closed|The requested browser tab is no longer open|The shared browser has no page/u
+      .test(error.message);
 }
 
 function settledTargetKey(
