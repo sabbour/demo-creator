@@ -230,7 +230,10 @@ import {
   type DirectorDecisionRecord,
 } from "../shared/director-decisions.js";
 import type { ActivePackChatRequestV1 } from "../shared/pack-chat.js";
-import { shouldAdoptActivePackChatRequest } from "./pack-chat-request.js";
+import {
+  shouldAdoptActivePackChatRequest,
+  shouldCollapsePackChatFailure,
+} from "./pack-chat-request.js";
 import {
   createFluentDropdown,
   createFluentMentionList,
@@ -9843,13 +9846,57 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   const failedBuild = iconSnapshot?.creationTask?.status === "failed";
   const failedAssistant = [...messages].reverse().find((message) =>
     message.role === "assistant" && message.status === "failed");
+  const creationTaskFailedAt = iconSnapshot?.creationTask?.updatedAt
+    ? Date.parse(iconSnapshot.creationTask.updatedAt)
+    : Number.NEGATIVE_INFINITY;
+  const newestFailedBuildAssistant = failedAssistant &&
+    Date.parse(failedAssistant.createdAt) >= creationTaskFailedAt
+    ? failedAssistant
+    : null;
+  const buildFailureAt = newestFailedBuildAssistant
+    ? Date.parse(newestFailedBuildAssistant.createdAt)
+    : creationTaskFailedAt;
+  const laterAcceptedUser = messages.some((message) =>
+    message.role === "user" && Date.parse(message.createdAt) > buildFailureAt);
+  const buildFailureHasActiveApproval = Boolean(
+    newestFailedBuildAssistant?.choice &&
+    (newestFailedBuildAssistant.choice.status === "pending" ||
+      newestFailedBuildAssistant.choice.status === "resolving"),
+  );
   const failedBuildCause = failedBuild
-    ? snapshot?.creationTask?.message ??
-      failedAssistant?.text ??
+    ? newestFailedBuildAssistant?.text ??
+      snapshot?.creationTask?.message ??
       "The Pack build stopped before the icons were added."
     : iconSnapshot && failedAssistant
       ? failedAssistant.text
       : "";
+  const failureOwnerId = snapshot?.workspaceId ?? intake?.intakeId ?? "pack-library";
+  const buildFailureCollapsed = Boolean(failedBuildCause) && !buildFailureHasActiveApproval &&
+    (laterAcceptedUser ||
+    shouldCollapsePackChatFailure(
+      failureOwnerId,
+      failureOwnerId,
+      messages,
+      newestFailedBuildAssistant
+        ? {
+            messageId: newestFailedBuildAssistant.messageId,
+            requestId: newestFailedBuildAssistant.requestId,
+            createdAt: newestFailedBuildAssistant.createdAt,
+          }
+        : failedBuild
+        ? {
+            createdAt: iconSnapshot?.creationTask?.updatedAt ?? "",
+          }
+        : failedAssistant
+        ? {
+            messageId: failedAssistant.messageId,
+            requestId: failedAssistant.requestId,
+            createdAt: failedAssistant.createdAt,
+          }
+        : {
+            createdAt: iconSnapshot?.creationTask?.updatedAt ?? "",
+          },
+    ));
   if (taskTranscript) {
     // The selected task replaces the parent transcript.
   } else if (!snapshot && !intake && !messages.length) {
@@ -9914,14 +9961,59 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     packChatActivityWidget = null;
   }
   let originApprovalsAdded = false;
+  const failureCard = (): HTMLDetailsElement => {
+    const failure = document.createElement("details");
+    failure.className = "pack-chat-failure-card";
+    failure.open = !buildFailureCollapsed;
+    if (!buildFailureCollapsed) failure.setAttribute("role", "alert");
+    failure.append(
+      textElement("summary", buildFailureCollapsed
+        ? "Previous Pack build failure"
+        : "The Pack build stopped"),
+      textElement("p", rendererErrorText(failedBuildCause, "The Pack build stopped before the icons were added.")),
+      button("Try again", () => void run(() => snapshot
+        ? preparePackChatMessage("Try the icon download again.")
+        : preparePackIntakeMessage("Try the download again.")), {
+        className: "button button-primary",
+        disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
+      }),
+    );
+    return failure;
+  };
+  let buildFailureAdded = false;
   for (const entry of taskTranscript ? [] : messages) {
-    if (failedBuildCause && entry === failedAssistant) continue;
+    if (failedBuildCause && !failedAssistant && !buildFailureAdded &&
+        entry.role === "user" && Date.parse(entry.createdAt) > buildFailureAt) {
+      nodes.push(failureCard());
+      buildFailureAdded = true;
+    }
+    const failureCollapsed = entry.role === "assistant" &&
+      (entry.status === "failed" || entry.status === "stopped") &&
+      (!entry.choice ||
+        (entry.choice.status !== "pending" && entry.choice.status !== "resolving")) &&
+      shouldCollapsePackChatFailure(
+        failureOwnerId,
+        failureOwnerId,
+        messages,
+        {
+          messageId: entry.messageId,
+          requestId: entry.requestId,
+          createdAt: entry.createdAt,
+        },
+      );
+    if (failedBuildCause && !taskTranscript && entry === failedAssistant) {
+      nodes.push(failureCard());
+      buildFailureAdded = true;
+      continue;
+    }
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
     if (entry.status === "failed") item.classList.add("chat-message-failed");
+    if (failureCollapsed) item.classList.add("chat-message-failed-collapsed");
     item.setAttribute("aria-label", entry.role === "user" ? "Pack Chat message" : "Pack Chat response");
     const body = document.createElement("div");
     body.className = "chat-message-body";
+    let collapsedFailure: HTMLDetailsElement | null = null;
     if (entry.role === "user") {
       body.append(textElement("p", entry.text, "chat-message-text"));
     } else {
@@ -9931,8 +10023,17 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           (packChatActivityState.tools.length > 0 || Boolean(packChatActivityState.intent))) {
         body.append(packChatActivityWidget.host);
       }
-      body.append(renderChatMarkdown(entry.text, (url) =>
-        run(() => window.demoCreator.openExternalLink(url))));
+      if (failureCollapsed) {
+        collapsedFailure = document.createElement("details");
+        collapsedFailure.className = "pack-chat-collapsed-failure";
+        collapsedFailure.append(textElement("summary", "Previous Pack response failed"));
+        collapsedFailure.append(renderChatMarkdown(entry.text, (url) =>
+          run(() => window.demoCreator.openExternalLink(url))));
+        body.append(collapsedFailure);
+      } else {
+        body.append(renderChatMarkdown(entry.text, (url) =>
+          run(() => window.demoCreator.openExternalLink(url))));
+      }
       if (!snapshot && intake && "a2uiSurface" in entry && entry.a2uiSurface) {
         body.append(renderPackIntakeA2UISurface(entry.a2uiSurface as PackIntakeA2UISurfaceV1));
       }
@@ -9993,9 +10094,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
             ariaLabel: "Retry failed Pack Chat message",
           }),
         );
-        body.append(status);
+        (collapsedFailure ?? body).append(status);
       } else {
-        body.append(textElement("span",
+        (collapsedFailure ?? body).append(textElement("span",
           entry.status === "sending" ? "Sending"
             : entry.status === "stopped" ? "Stopped" : "Failed",
           "chat-message-outcome"));
@@ -10020,7 +10121,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           className: "button button-primary",
           disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
         }));
-        body.append(reallowBar);
+        (collapsedFailure ?? body).append(reallowBar);
       }
     }
     for (const changeSet of entry.role === "assistant"
@@ -10049,21 +10150,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   if (!originApprovalsAdded && !taskTranscript) {
     nodes.push(...originApprovals);
   }
-  if (failedBuildCause && !taskTranscript) {
-    const failure = document.createElement("section");
-    failure.className = "pack-chat-failure-card";
-    failure.setAttribute("role", "alert");
-    failure.append(
-      textElement("h3", "The Pack build stopped"),
-      textElement("p", rendererErrorText(failedBuildCause, "The Pack build stopped before the icons were added.")),
-      button("Try again", () => void run(() => snapshot
-        ? preparePackChatMessage("Try the icon download again.")
-        : preparePackIntakeMessage("Try the download again.")), {
-        className: "button button-primary",
-        disabled: packChatBusy || packChatRequestActive || packIntakeRequestActive,
-      }),
-    );
-    nodes.push(failure);
+  if (failedBuildCause && !taskTranscript && !buildFailureAdded) {
+    nodes.push(failureCard());
   }
   if ((packChatRequestActive || packIntakeRequestActive) && !taskTranscript) {
     if (packChatStreamNode?.requestId === activeRequestId) {

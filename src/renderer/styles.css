@@ -2067,25 +2067,31 @@ summary:focus-visible {
 }
 
 .pack-chat-failure-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--size80);
   padding: var(--size120);
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusMedium);
   background: var(--colorStatusDangerBackground1);
 }
 
-.pack-chat-failure-card h3,
 .pack-chat-failure-card p {
   margin: 0;
 }
 
-.pack-chat-failure-card h3 {
+.pack-chat-failure-card summary {
   color: var(--colorStatusDangerForeground1);
   font-size: var(--fontSizeBody);
+  font-weight: var(--fontWeightSemibold);
   line-height: var(--lineHeightBody);
+  cursor: pointer;
+}
+
+.pack-chat-failure-card:not([open]) summary {
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-failure-card > p,
+.pack-chat-failure-card > button {
+  margin-top: var(--size80);
 }
 
 .pack-chat-failure-card p {
@@ -2322,6 +2328,22 @@ summary:focus-visible {
   border-radius: var(--borderRadiusMedium);
   background: var(--colorStatusDangerBackground1);
   padding: var(--size80);
+}
+
+.chat-message-failed.chat-message-failed-collapsed .chat-message-body {
+  background: transparent;
+  padding: 0;
+}
+
+.pack-chat-collapsed-failure {
+  padding: var(--size80);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+}
+
+.pack-chat-collapsed-failure > summary {
+  color: var(--colorNeutralForeground2);
+  cursor: pointer;
 }
 
 .pack-chat-failure-status {

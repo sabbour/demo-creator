@@ -231,6 +231,12 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
     packageContentHash: candidateSnapshot.candidate!.packageContentHash!,
   });
   assert.equal(accepted.contentHash, candidateSnapshot.candidate!.packageContentHash);
+  const acceptedSnapshot = context.service.currentSnapshot(window);
+  assert.equal(acceptedSnapshot?.creationTask?.status, "completed");
+  assert.equal(acceptedSnapshot?.creationTask?.pauseReason, null);
+  await context.service.close(window, binding(acceptedSnapshot!));
+  const reopened = await context.service.load(window, acceptedSnapshot!.workspaceId);
+  assert.equal(reopened?.creationTask?.status, "completed");
   const loaded = await context.library.loadIconCollection(accepted.packId, accepted.version);
   assert.ok(loaded);
   assert.equal(loaded.record.contentHash, accepted.contentHash);

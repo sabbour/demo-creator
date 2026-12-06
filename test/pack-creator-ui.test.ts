@@ -40,6 +40,7 @@ import {
   packPreviewStatusText,
 } from "../src/renderer/pack-preview.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
+import { shouldCollapsePackChatFailure } from "../src/renderer/pack-chat-request.js";
 
 test("renderer source does not create CSP-blocked inline style attributes", async () => {
   const pending = ["src/renderer"];
@@ -1155,6 +1156,131 @@ test("Pack renderer mounts child task list and selected transcript in Pack histo
   assert.match(code, /taskTranscript \? \[\] : messages/u);
 });
 
+test("accepted Pack retry collapses its previous failure only for the same owner", () => {
+  const messages = [{
+    messageId: "message-old",
+    requestId: "request-old",
+    role: "assistant" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:00:00.000Z",
+  }, {
+    messageId: "message-retry",
+    requestId: "request-retry",
+    role: "user" as const,
+    status: "sending" as const,
+    createdAt: "2026-12-05T20:01:00.000Z",
+  }];
+  const failure = {
+    messageId: "message-old",
+    requestId: "request-old",
+    createdAt: "2026-12-05T20:00:00.000Z",
+  };
+
+  assert.equal(shouldCollapsePackChatFailure(
+    "pack-azure", "pack-azure", messages, failure,
+  ), true);
+  assert.equal(shouldCollapsePackChatFailure(
+    "pack-azure", "pack-other", messages, failure,
+  ), false);
+});
+
+test("Pack retry preparation and failed admission leave the previous failure actionable", () => {
+  const oldFailure = [{
+    messageId: "message-old",
+    requestId: "request-old",
+    role: "assistant" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:00:00.000Z",
+  }];
+  const failure = {
+    messageId: "message-old",
+    requestId: "request-old",
+    createdAt: "2026-12-05T20:00:00.000Z",
+  };
+
+  assert.equal(shouldCollapsePackChatFailure(
+    "pack-azure", "pack-azure", oldFailure, failure,
+  ), false);
+  assert.equal(shouldCollapsePackChatFailure(
+    "pack-azure", "pack-azure", oldFailure.map((message) => ({
+      ...message,
+      status: message.status,
+    })), failure,
+  ), false);
+});
+
+test("a new Pack failure with repeated text stays expanded", () => {
+  const messages = [{
+    messageId: "message-old",
+    requestId: "request-old",
+    role: "assistant" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:00:00.000Z",
+  }, {
+    messageId: "message-retry",
+    requestId: "request-retry",
+    role: "user" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:01:00.000Z",
+  }, {
+    messageId: "message-new-failure",
+    requestId: "request-retry",
+    role: "assistant" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:01:01.000Z",
+  }];
+
+  assert.equal(shouldCollapsePackChatFailure("pack-azure", "pack-azure", messages, {
+    messageId: "message-old",
+    requestId: "request-old",
+    createdAt: "2026-12-05T20:00:00.000Z",
+  }), true);
+  assert.equal(shouldCollapsePackChatFailure("pack-azure", "pack-azure", messages, {
+    messageId: "message-new-failure",
+    requestId: "request-retry",
+    createdAt: "2026-12-05T20:01:01.000Z",
+  }), false);
+});
+
+test("persisted Pack history collapses a failure after a completed retry", () => {
+  const messages = [{
+    messageId: "message-old-user",
+    requestId: "request-old",
+    role: "user" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:00:00.000Z",
+  }, {
+    messageId: "message-old",
+    requestId: "request-old",
+    role: "assistant" as const,
+    status: "failed" as const,
+    createdAt: "2026-12-05T20:00:01.000Z",
+  }, {
+    messageId: "message-retry",
+    requestId: "request-retry",
+    role: "user" as const,
+    status: "complete" as const,
+    createdAt: "2026-12-05T20:01:00.000Z",
+  }, {
+    messageId: "message-success",
+    requestId: "request-retry",
+    role: "assistant" as const,
+    status: "complete" as const,
+    createdAt: "2026-12-05T20:01:01.000Z",
+  }];
+
+  assert.equal(shouldCollapsePackChatFailure(
+    "pack-azure",
+    "pack-azure",
+    messages,
+    {
+      messageId: "message-old",
+      requestId: "request-old",
+      createdAt: "2026-12-05T20:00:01.000Z",
+    },
+  ), true);
+});
+
 function makePackIntake(
   intakeId: string,
   productName = "",
@@ -2025,16 +2151,18 @@ test("validated icon candidate can be accepted from the contact sheet", async (t
     validation: [],
   };
   let acceptedHash = "";
+  const acceptedRecord = {
+    schemaVersion: 1 as const,
+    packId: "product-icon-accept",
+    version: "1.0.0",
+    contentHash: "b".repeat(64),
+  } as Awaited<ReturnType<PackCreatorOptions["api"]["acceptPackIconCollection"]>>;
   const mounted = createMounted({
     getPackIconCollection: async () => snapshot,
+    listAcceptedPacks: async () => acceptedHash ? [acceptedRecord] : [],
     acceptPackIconCollection: async (request) => {
       acceptedHash = request.packageContentHash;
-      return {
-        schemaVersion: 1,
-        packId: "product-icon-accept",
-        version: "1.0.0",
-        contentHash: request.packageContentHash,
-      } as Awaited<ReturnType<PackCreatorOptions["api"]["acceptPackIconCollection"]>>;
+      return acceptedRecord;
     },
   });
   t.after(mounted.dispose);
@@ -2045,6 +2173,51 @@ test("validated icon candidate can be accepted from the contact sheet", async (t
 
   assert.equal(acceptedHash, "b".repeat(64));
   assert.match(mounted.root.textContent, /Icon Pack version accepted into the library/u);
+  assert.match(mounted.root.textContent, /Accepted version 1\.0\.0/u);
+  assert.equal(mounted.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Accept Pack"), false);
+});
+
+test("a matching accepted icon version opens with an accepted state", async (t) => {
+  const snapshot = makeIconSnapshot("icon-contact-sheet-accepted");
+  addIconAssets(snapshot, 1);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-accepted",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash: "b".repeat(64),
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-accepted",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-accepted", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-accepted"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    listAcceptedPacks: async () => [{
+      schemaVersion: 1,
+      packId: "product-icon-accepted",
+      version: "1.0.0",
+      contentHash: "b".repeat(64),
+    } as Awaited<ReturnType<PackCreatorOptions["api"]["listAcceptedPacks"]>>[number]],
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Accepted version 1\.0\.0/u);
+  assert.equal(mounted.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Accept Pack"), false);
 });
 
 test("a failed automatic packaged icon preview shows its error once and does not retry", async (t) => {
@@ -3537,6 +3710,26 @@ test("closing an untouched workspace asks for a Save, Discard, or Stay decision"
   findButton(mounted.root, "Stay").click();
   assert.equal(await decision, false);
   mounted.dispose();
+});
+
+test("opening a workspace cancels a pending exit decision and allows the next prompt", async (t) => {
+  const snapshot = makeSnapshot("workspace-close-reopen", 2, null);
+  const mounted = createMounted({ getPackWorkspace: async () => snapshot });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const firstDecision = mounted.dispose.openList();
+  assert.match(mounted.root.textContent, /Save changes before leaving\?/);
+
+  mounted.dispose.openWorkspace({ ...snapshot });
+  assert.equal(await firstDecision, false);
+  assert.doesNotMatch(mounted.root.textContent, /Save changes before leaving\?/);
+
+  mounted.emit({ ...snapshot, revision: snapshot.revision + 1 }, false);
+  const secondDecision = mounted.dispose.openList();
+  assert.match(mounted.root.textContent, /Save changes before leaving\?/);
+  findButton(mounted.root, "Stay").click();
+  assert.equal(await secondDecision, false);
 });
 
 test("a save event marks the workspace saved, and the app then exits without a prompt", async () => {

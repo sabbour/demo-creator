@@ -1057,6 +1057,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function resetWorkspaceEphemeralState(): void {
+    clearPendingExitDecision();
     resetIconEphemeralState();
     for (const key of packChatCanvasDrafts.keys()) packChatCanvasDrafts.delete(key);
     packChatCanvasSaves.clear();
@@ -1072,7 +1073,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     sendDisclosure = null;
     sendApprovalChecked = false;
     acceptancePreview = null;
-    closeConfirmation = false;
   }
 
   function intakeCanvasConflicts(
@@ -2040,6 +2040,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
+  function clearPendingExitDecision(): void {
+    closeConfirmation = false;
+    const resolve = resolveExitDecision;
+    resolveExitDecision = null;
+    exitDecision = null;
+    resolve?.(false);
+  }
+
   function finishExitDecision(allow: boolean): void {
     closeConfirmation = false;
     const resolve = resolveExitDecision;
@@ -2205,7 +2213,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       JSON.stringify(snapshot.brief) === JSON.stringify(active.brief)
       ? "saved"
       : persisted === "saved" ? "unsaved" : persisted;
-    closeConfirmation = false;
+    clearPendingExitDecision();
     closedWorkspaceIds.delete(active.workspaceId);
     void refreshEvidence();
   }
@@ -3022,8 +3030,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (record.contentHash !== packageContentHash) {
         throw new Error("The accepted icon Pack hash does not match the reviewed version.");
       }
+      acceptedPackRecords = [
+        ...acceptedPackRecords.filter((accepted) =>
+          accepted.packId !== record.packId ||
+          accepted.version !== record.version ||
+          accepted.contentHash !== record.contentHash),
+        { ...record, kind: "icons" },
+      ];
       setNotice("Icon Pack version accepted into the library.");
-      void refreshAcceptedLibrary();
+      void refreshAcceptedLibrary().catch(() => undefined);
       options.onPackLibraryChange?.("accepted");
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
@@ -4406,7 +4421,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     actions.append(status);
     actions.append(deletePackControl(snapshot.workspaceId, snapshot.brief.product.name));
     appendPackDeleteConfirmation(header, snapshot.workspaceId);
-    if (snapshot.candidate?.status === "validated-candidate" &&
+    const acceptedCandidate = snapshot.candidate
+      ? acceptedPackRecords.find((record) =>
+        record.packId === snapshot.candidate!.output.identity.packId &&
+        record.version === snapshot.candidate!.output.identity.version &&
+        record.contentHash === snapshot.candidate!.packageContentHash)
+      : null;
+    if (acceptedCandidate) {
+      const accepted = node(
+        "span",
+        `Accepted version ${acceptedCandidate.version}`,
+        "pack-sheet-status is-accepted",
+      );
+      accepted.setAttribute("role", "status");
+      actions.append(accepted);
+    } else if (snapshot.candidate?.status === "validated-candidate" &&
         snapshot.candidate.packageContentHash) {
       actions.append(actionButton("Accept Pack", () => {
         void acceptIconCollection();
@@ -6608,7 +6637,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       iconMode = false;
       createOpen = false;
       selectedKind = null;
-      closeConfirmation = false;
+      clearPendingExitDecision();
       void refreshIconDrafts();
     } catch (error) {
       if (mounted && iconGeneration === token) setNotice(errorText(error), true);
@@ -6661,7 +6690,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       sendDisclosure = null;
       sendApprovalChecked = false;
       disclosureHasUnsupportedEvidence = false;
-      closeConfirmation = false;
+      clearPendingExitDecision();
       setNotice("");
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
@@ -6868,7 +6897,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     busy = "";
     createOpen = false;
     selectedKind = null;
-    closeConfirmation = false;
+    clearPendingExitDecision();
     render();
   };
   dispose.flushCanvasEdits = flushCanvasEdits;

@@ -1713,6 +1713,23 @@ export class PackIconCollectionWorkspaceService {
       new Date().toISOString(),
     );
     this.assertCurrent(window, workspace, request.binding);
+    const task = workspace.snapshot.creationTask;
+    if (task?.status === "paused" && task.pauseReason === "candidate-review") {
+      const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...workspace.snapshot,
+        revision: workspace.snapshot.revision + 1,
+        creationTask: {
+          ...task,
+          sequence: task.sequence + 1,
+          status: "completed",
+          stage: "review",
+          pauseReason: null,
+          message: `Accepted icon Pack version ${record.version}.`,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      await this.saveAndPublish(window, { ...workspace, snapshot });
+    }
     return record;
   }
 
