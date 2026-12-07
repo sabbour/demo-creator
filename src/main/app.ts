@@ -3852,8 +3852,9 @@ if (hasSingleInstanceLock) {
     shutdownFlushing = true;
     void runBoundedAppShutdown({
       cleanup: async () => {
+        const canClose = await flushForClose(null);
+        if (!canClose) return false;
         const results = await Promise.allSettled([
-          flushForClose(null),
           foundryVoiceAdapter.shutdown(),
           referenceBrowser.dispose(),
           copilot.stop(),
@@ -3864,8 +3865,7 @@ if (hasSingleInstanceLock) {
         for (const error of cleanupErrors) {
           console.error("Application cleanup failed during shutdown:", error);
         }
-        const [saveResult, voiceResult] = results;
-        if (saveResult?.status === "fulfilled" && saveResult.value === false) return false;
+        const [voiceResult] = results;
         if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors);
         if (voiceResult?.status !== "fulfilled" || voiceResult.value !== true) {
           throw new Error("The local speech process did not stop.");

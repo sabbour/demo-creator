@@ -294,7 +294,8 @@ async function createPackHarness(options: {
     decodeImage: () => ({ width: 24, height: 24 }),
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.removeEntry ? { removeEntry: options.removeEntry } : {}),
-    fileDownloadSandbox: options.fileDownloadSandbox ?? {
+    hostDownloadForTests: !options.iconHopTransport,
+    fileDownloadSandbox: options.fileDownloadSandbox ?? (options.iconHopTransport ? {
       async download(input) {
         if (!options.iconHopTransport) {
           throw new Error("The sandbox test requires a controlled icon transport.");
@@ -334,7 +335,7 @@ async function createPackHarness(options: {
           };
         }
         throw new Error("The sandbox redirect limit was exceeded.");
-      },
+      } : undefined),
     },
     resolveWorkspaceContext: (win) => {
       if (win !== window) return null;

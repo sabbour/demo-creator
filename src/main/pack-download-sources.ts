@@ -309,6 +309,7 @@ export interface PackDownloadSourceServiceOptions {
   decodeImage(bytes: Uint8Array): { width: number; height: number } | null;
   removeEntry?(targetPath: string): Promise<void>;
   fileDownloadSandbox?: FileDownloadSandbox;
+  hostDownloadForTests?: boolean;
   limits?: Partial<{
     maxZipBytes: number;
     maxStandaloneIconBytes: number;
@@ -1416,6 +1417,64 @@ export class PackDownloadSourceService {
       const displayName = safeDownloadDisplayName(parsedTarget.href, args.format);
 
       if (!this.options.fileDownloadSandbox) {
+        if (this.options.hostDownloadForTests) {
+          const transport = this.options.browserHost.getDownloadTransportOptions?.(window) ?? {};
+          const result = await this.downloadWithRedirects({
+            initialUrl: matchedLink.matchedUrl,
+            referringProtocol: new URL(pageCtx.pageUrl).protocol,
+            permittedOrigins,
+            maxFileBytes,
+            state,
+            format: args.format,
+            displayName,
+            destinationPath: tempPath,
+            signal,
+            dnsLookup: transport.dnsLookup,
+            iconHopTransport: transport.iconHopTransport,
+            createConnection: transport.createConnection,
+            onProgress: () => {},
+            isOriginPermitted: (origin, url) =>
+              permittedOrigins.has(origin) ||
+              this.options.browserHost.isPackDownloadOriginPermitted(
+                window, pageCtx.scopeKey, matchedLink.matchedUrl, url),
+            approveRedirectOrigin: async (origin, hostname) => {
+              await this.ensureOriginApprovedForPackDownload({
+                window, scopeKey: pageCtx.scopeKey, origin, hostname,
+                tabId: args.tabId, pageCtx, context, signal,
+                staleErrorCode: "CANCELLED",
+                staleMessage: "The Pack workspace changed during download.",
+              });
+              approvedRedirectOrigins.add(origin);
+            },
+            assertStillCurrent: () => {},
+          });
+          const downloadedBytes = await readFile(tempPath);
+          if (downloadedBytes.byteLength !== result.sizeBytes ||
+              sha256Hex(downloadedBytes) !== result.sha256 ||
+              !hasValidFormatSignature(downloadedBytes, args.format)) {
+            throw new PackDownloadSourceError("FILE_TYPE_UNSUPPORTED", "The downloaded file is invalid.");
+          }
+          const finalParsed = new URL(result.finalUrl);
+          await rename(tempPath, finalPath);
+          const record: DownloadedSourceFile = {
+            fileId, workspaceId: context.workspaceId, ownerGeneration: context.ownerGeneration,
+            requestId: context.requestId, shareGeneration: pageCtx.generation,
+            browserId: pageCtx.browserId, tabId: args.tabId, scopeKey: pageCtx.scopeKey,
+            pageUrl: pageCtx.pageUrl, sanitizedPageUrl: sanitizeProvenanceUrl(pageCtx.pageUrl),
+            pageOrigin: pageCtx.origin, targetOrigin, targetUrl: matchedLink.matchedUrl,
+            finalUrl: result.finalUrl, sanitizedFinalUrl: sanitizeProvenanceUrl(result.finalUrl),
+            finalOrigin: finalParsed.origin, selector: matchedLink.selector, format: args.format,
+            name: safeDownloadDisplayName(result.finalUrl, args.format), sizeBytes: result.sizeBytes,
+            sha256: result.sha256, scratchFilePath: finalPath,
+          };
+          state.topLevelDownloads.set(fileId, record);
+          state.committedScratchBytes += result.sizeBytes;
+          return {
+            ok: true, fileId, name: record.name, format: args.format,
+            sizeBytes: record.sizeBytes,
+            downloadedFiles: this.summarizePackHandles(state).downloadedFiles,
+          };
+        }
         throw new PackDownloadSourceError(
           "DOWNLOAD_FAILED",
           "The sandbox file download worker is unavailable.",
