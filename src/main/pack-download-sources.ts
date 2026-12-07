@@ -2392,6 +2392,7 @@ export class PackDownloadSourceService {
             throw new PackDownloadSourceError("STALE_HANDLE", "The downloaded file is no longer intact in scratch.");
           }
           const archiveId = this.mintId("archive");
+          const archiveFormat = topLevelFile.format;
           const treeBudget = createArchiveTreeBudget();
           const indexOptions = {
             archiveId,
@@ -2405,7 +2406,35 @@ export class PackDownloadSourceService {
               if (toolCallId) context.onToolProgress?.(toolCallId, checked, ARCHIVE_LIMITS.maxTreeEntries);
             },
           };
-          const index = topLevelFile.format === "tgz"
+          const sandboxIndex = this.options.fileDownloadSandbox?.inspectArchive;
+          const index = sandboxIndex
+            ? await (async () => {
+                const inspected = await sandboxIndex.call(this.options.fileDownloadSandbox, {
+                  sourcePath: topLevelFile.scratchFilePath,
+                  format: archiveFormat,
+                  signal,
+                });
+                const entries = inspected.entries.map((entry) => ({
+                  ...entry,
+                  normalizedSegments: [...entry.normalizedSegments],
+                  folderSegments: [...entry.folderSegments],
+                }));
+                return {
+                  archiveId,
+                  format: topLevelFile.format,
+                  depth: 1,
+                  scratchFilePath: topLevelFile.scratchFilePath,
+                  treeBudget: {
+                    entriesUsed: inspected.entriesUsed,
+                    declaredExpandedBytesUsed: inspected.declaredExpandedBytesUsed,
+                    streamedBytesUsed: inspected.streamedBytesUsed,
+                  },
+                  entries,
+                  entriesById: new Map(entries.map((entry) => [entry.entryId, entry])),
+                  entriesByPath: new Map(entries.map((entry) => [entry.path, entry])),
+                } satisfies IndexedZipArchive;
+              })()
+            : archiveFormat === "tgz"
             ? await indexTgzArchive(indexOptions)
             : await indexZipArchive(indexOptions);
           archive = {
@@ -2470,13 +2499,27 @@ export class PackDownloadSourceService {
           const childArchiveId = this.mintId("archive");
           const extractedPath = path.join(state.scratchDir, `${childArchiveId}.zip`);
           try {
-            await extractSingleZipMemberToScratch(parentArchive.index, member, extractedPath, {
-              signal,
-              onChunkBytes: (delta) => {
-                this.assertScratchBudgetAvailable(state, delta);
-                state.inFlightScratchBytes += delta;
-              },
-            });
+            if (this.options.fileDownloadSandbox?.extractArchiveEntries) {
+              const extracted = await this.options.fileDownloadSandbox.extractArchiveEntries({
+                sourcePath: parentArchive.sourceFile.scratchFilePath,
+                format: parentArchive.sourceFile.format as "zip" | "tgz",
+                paths: [member.path],
+                signal,
+              });
+              const bytes = extracted[0]?.bytes;
+              if (!bytes || extracted.length !== 1 || bytes.byteLength !== member.sizeBytes) {
+                throw new PackDownloadSourceError("ARCHIVE_INVALID", "The sandbox archive output is invalid.");
+              }
+              await writeFile(extractedPath, bytes, { flag: "wx", mode: 0o600 });
+            } else {
+              await extractSingleZipMemberToScratch(parentArchive.index, member, extractedPath, {
+                signal,
+                onChunkBytes: (delta) => {
+                  this.assertScratchBudgetAvailable(state, delta);
+                  state.inFlightScratchBytes += delta;
+                },
+              });
+            }
           } finally {
             state.inFlightScratchBytes = 0;
           }
@@ -2513,6 +2556,9 @@ export class PackDownloadSourceService {
         }
       } else {
         throw new PackDownloadSourceError("STALE_HANDLE", "The file or archive handle is missing or expired.");
+      }
+      if (!archive) {
+        throw new PackDownloadSourceError("STALE_HANDLE", "The archive is no longer available.");
       }
 
       const matching = normalizedPrefix.length
@@ -3135,7 +3181,34 @@ export class PackDownloadSourceService {
       const extracted = new Array<(typeof validatedItems)[number] | undefined>(plan.entries.length);
       const skippedEntryIndexes = new Set<number>();
       let checkedCount = 0;
-      await readArchiveEntriesBytes(archive.index, targets, {
+      if (this.options.fileDownloadSandbox?.extractArchiveEntries) {
+        const output = await this.options.fileDownloadSandbox.extractArchiveEntries({
+          sourcePath: plan.sourceFile.scratchFilePath,
+          format: plan.sourceFile.format as "zip" | "tgz",
+          paths: targets.map((entry) => entry.path),
+          signal,
+        });
+        const byPath = new Map(output.map((item) => [item.path, item.bytes]));
+        for (const target of targets) {
+          const bytes = byPath.get(target.path);
+          if (!bytes || bytes.byteLength !== target.sizeBytes) {
+            throw new PackDownloadSourceError("ARCHIVE_INVALID", "The sandbox archive output is invalid.");
+          }
+          const matched = plannedByPath.get(target.path)!;
+          this.validateIconBytesOrThrow(Buffer.from(bytes), matched.planEntry.format,
+            matched.planEntry.mime, matched.planEntry.name, target.path, plan.sourceFile.sanitizedFinalUrl);
+          extracted[matched.index] = {
+            name: matched.planEntry.name,
+            ...(matched.planEntry.category ? { category: matched.planEntry.category } : {}),
+            keywords: matched.planEntry.keywords,
+            sourceName: matched.planEntry.sourceName,
+            sourceUrl: plan.sourceFile.sanitizedFinalUrl,
+            selector: plan.sourceFile.selector,
+            mime: matched.planEntry.mime,
+            bytes: new Uint8Array(bytes),
+          };
+        }
+      } else await readArchiveEntriesBytes(archive.index, targets, {
         signal,
         onEntry: async (target, bytes) => {
           if (signal.aborted) {

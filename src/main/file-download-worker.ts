@@ -7,6 +7,14 @@ import https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  createArchiveTreeBudget,
+  indexTgzArchive,
+  indexZipArchive,
+  readArchiveEntriesBytes,
+} from "./archive-reader.js";
 
 type Request = {
   url: string;
@@ -16,14 +24,65 @@ type Request = {
 };
 
 const mode = process.argv[2];
-if (mode !== "download") {
+if (mode !== "download" && mode !== "inspect-archive" && mode !== "extract-archive") {
   process.stderr.write("The fixed file sandbox command is invalid.\n");
   process.exitCode = 1;
 } else {
-  void main().catch((error: unknown) => {
+  void (mode === "download" ? main() : archiveMain(mode)).catch((error: unknown) => {
     write({ kind: "failure", message: error instanceof Error ? error.message : "The sandbox download failed." });
     process.exitCode = 1;
   });
+}
+
+async function archiveMain(action: "inspect-archive" | "extract-archive"): Promise<void> {
+  const request = await readLine<{
+    format: "zip" | "tgz";
+    paths?: string[];
+    limits?: {
+      maxZipDownloadBytes?: number;
+      maxTreeEntries?: number;
+      maxTreeExpandedBytes?: number;
+      maxEntryExpandedBytes?: number;
+      maxExpansionRatio?: number;
+      maxArchiveLevels?: number;
+    };
+  }>();
+  const filePath = path.join(process.cwd(), "source.bin");
+  const index = request.format === "tgz"
+    ? await indexTgzArchive({
+      archiveId: "archive", filePath, depth: 1, treeBudget: createArchiveTreeBudget(),
+      mintEntryId: (() => { let id = 0; return () => `entry-${++id}`; })(),
+      ...(request.limits ? { limits: request.limits } : {}),
+    })
+    : await indexZipArchive({
+      archiveId: "archive", filePath, depth: 1, treeBudget: createArchiveTreeBudget(),
+      mintEntryId: (() => { let id = 0; return () => `entry-${++id}`; })(),
+      ...(request.limits ? { limits: request.limits } : {}),
+    });
+  if (action === "inspect-archive") {
+    write({ kind: "result", archive: {
+      entries: index.entries,
+      entriesUsed: index.treeBudget.entriesUsed,
+      declaredExpandedBytesUsed: index.treeBudget.declaredExpandedBytesUsed,
+      streamedBytesUsed: index.treeBudget.streamedBytesUsed,
+    } });
+    return;
+  }
+  const selected = (request.paths ?? []).map((entryPath) => {
+    const entry = index.entriesByPath.get(entryPath);
+    if (!entry) throw new Error("A selected archive path does not exist.");
+    return entry;
+  });
+  const outputs: Array<{ path: string; file: string; sizeBytes: number }> = [];
+  await readArchiveEntriesBytes(index, selected, {
+    onEntry: async (entry, bytes) => {
+      const file = `output-${outputs.length}.bin`;
+      await writeFile(path.join(process.cwd(), file), bytes, { flag: "wx", mode: 0o600 });
+      outputs.push({ path: entry.path, file, sizeBytes: bytes.byteLength });
+    },
+  });
+  await writeFile(path.join(process.cwd(), "manifest.json"), JSON.stringify(outputs), { mode: 0o600 });
+  write({ kind: "result", archive: { outputCount: outputs.length } });
 }
 
 async function main(): Promise<void> {
