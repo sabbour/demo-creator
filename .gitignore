@@ -79,3 +79,12 @@ Thumbs.db
 # Squad: local config (machine-specific, never commit)
 .squad/config.json
 test/fixtures/reference-browser/pack-ref-*/
+# Test and review scratch output
+/.pack-exchange-gh-case-*/
+/.pack-subresource-*/
+/.sidebar-baseline-*/
+/.sidebar-review-diff.txt
+/release-*/
+/test-artifacts/
+test/fixtures/reference-browser/ipc-project-check/
+test/fixtures/reference-browser/pack-browser-*/
