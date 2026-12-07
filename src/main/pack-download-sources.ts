@@ -2421,7 +2421,7 @@ export class PackDownloadSourceService {
                 }));
                 return {
                   archiveId,
-                  format: topLevelFile.format,
+                  format: archiveFormat,
                   depth: 1,
                   scratchFilePath: topLevelFile.scratchFilePath,
                   treeBudget: {
@@ -2437,7 +2437,7 @@ export class PackDownloadSourceService {
             : archiveFormat === "tgz"
             ? await indexTgzArchive(indexOptions)
             : await indexZipArchive(indexOptions);
-          archive = {
+          const openedArchive: OpenedArchiveRecord = {
             archiveId,
             sourceFile: topLevelFile,
             parentArchiveId: null,
@@ -2446,7 +2446,8 @@ export class PackDownloadSourceService {
             sizeOnDiskBytes: topLevelFile.sizeBytes,
             embeddedByEntryId: new Map(),
           };
-          state.archives.set(archiveId, archive);
+          archive = openedArchive;
+          state.archives.set(archiveId, openedArchive);
         }
       } else if (parentArchive) {
         if (!args.entryId) {
