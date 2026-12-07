@@ -1934,6 +1934,28 @@
   text-align: center;
 }
 
+.pack-icon-pager {
+  display: flex;
+  align-items: center;
+  gap: var(--size80);
+  justify-content: center;
+  padding: var(--size120) 0;
+}
+
+.pack-icon-pager h2 {
+  margin: 0 var(--size80) 0 0;
+  font-size: var(--fontSizeBody);
+}
+
+.pack-icon-category-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
 @container (max-width: 520px) {
   .pack-contact-sheet {
     padding-right: var(--size120);

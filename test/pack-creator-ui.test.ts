@@ -591,6 +591,9 @@ function createMounted(options: {
   registerExitGuard?: PackCreatorOptions["registerExitGuard"];
   savePackCandidate?: PackCreatorOptions["api"]["savePackCandidate"];
   getPackIconCollection?: PackCreatorOptions["api"]["getPackIconCollection"];
+  pagePackIconCollection?: PackCreatorOptions["api"]["pagePackIconCollection"];
+  removePackIconAssets?: PackCreatorOptions["api"]["removePackIconAssets"];
+  restorePackIconAssets?: PackCreatorOptions["api"]["restorePackIconAssets"];
   loadPackIconCollection?: PackCreatorOptions["api"]["loadPackIconCollection"];
   addPackIconFiles?: PackCreatorOptions["api"]["addPackIconFiles"];
   previewPackIcon?: PackCreatorOptions["api"]["previewPackIcon"];
@@ -630,6 +633,76 @@ function createMounted(options: {
     updatePackChatFromCanvas: options.updatePackChatFromCanvas ?? (async (request) =>
       makePackChatState(request.binding.workspaceId)),
     getPackIconCollection: options.getPackIconCollection ?? (async () => null),
+    pagePackIconCollection: options.pagePackIconCollection ?? (async (request) => {
+      const snapshot = await (options.getPackIconCollection ?? (async () => null))();
+      const assets = "assets" in (snapshot ?? {}) && Array.isArray((snapshot as { assets?: unknown[] }).assets)
+        ? (snapshot as PackIconCollectionWorkspaceSnapshotV2).assets
+        : [];
+      const list = request.list;
+      const selected = list !== "removed";
+      const query = (request.query ?? "").trim().toLowerCase();
+      const rows = assets.filter((asset) =>
+        asset.selected === selected &&
+        (!request.category || request.category === "All categories" ||
+          (asset.category ?? "Other") === request.category) &&
+        (!query || `${asset.name} ${asset.category ?? ""} ${asset.sourceName ?? ""}`.toLowerCase().includes(query)));
+      const categories = new Map<string, number>();
+      for (const asset of assets.filter((asset) => asset.selected)) {
+        const category = asset.category ?? "Other";
+        categories.set(category, (categories.get(category) ?? 0) + 1);
+      }
+      const page = Math.min(request.page, Math.max(1, Math.ceil(rows.length / 64)));
+      const pageRows = rows.slice((page - 1) * 64, page * 64).map((asset) => ({
+        assetId: asset.assetId,
+        name: asset.name,
+        displayName: asset.name.replace(/\.[^.]+$/u, ""),
+        category: asset.category ?? "Other",
+        imageHash: asset.receipt.sha256,
+        mime: asset.mime,
+        selected: asset.selected,
+      }));
+      return {
+        workspaceId: snapshot?.workspaceId ?? request.binding.workspaceId,
+        revision: snapshot?.revision ?? request.binding.expectedWorkspaceRevision,
+        list,
+        page,
+        pageCount: Math.max(1, Math.ceil(rows.length / 64)),
+        total: rows.length,
+        pageStart: rows.length ? (page - 1) * 64 + 1 : 0,
+        pageEnd: Math.min(rows.length, page * 64),
+        rows: pageRows,
+        safetyRows: list === "safety" ? [] : [],
+        categories: [...categories].map(([name, count]) => ({ name, count })),
+        validMarkedAssetIds: request.markedAssetIds?.filter((id) =>
+          assets.some((asset) => asset.assetId === id && asset.selected)) ?? [],
+      };
+    }),
+    removePackIconAssets: options.removePackIconAssets ?? (async (request) => {
+      if (!options.selectPackIconAssets) throw new Error("No icon selection is configured for this test.");
+      const snapshot = await (options.getPackIconCollection ?? (async () => null))();
+      if (!snapshot || !("assets" in snapshot)) throw new Error("No icon Pack is configured for this test.");
+      return options.selectPackIconAssets({
+        ...request,
+        assetIds: snapshot.assets.filter((asset) =>
+          asset.selected && !request.assetIds.includes(asset.assetId)).map((asset) => asset.assetId),
+      });
+    }),
+    restorePackIconAssets: options.restorePackIconAssets ?? (async (request) => {
+      if (!options.selectPackIconAssets) throw new Error("No icon selection is configured for this test.");
+      const snapshot = await (options.getPackIconCollection ?? (async () => null))();
+      if (!snapshot || !("assets" in snapshot)) throw new Error("No icon Pack is configured for this test.");
+      return options.selectPackIconAssets({
+        ...request,
+        assetIds: [
+          ...snapshot.assets.filter((asset) => asset.selected).map((asset) => asset.assetId),
+          ...request.assetIds,
+        ],
+      });
+    }),
+    pagePackIconSafety: async () => ({
+      packId: "icons", version: "1.0.0", contentHash: "a".repeat(64),
+      page: 1, pageCount: 1, total: 0, pageStart: 0, pageEnd: 0, rows: [],
+    }),
     listPackIconCollectionDrafts: options.listPackIconCollectionDrafts ?? (async () => []),
     deletePack: options.deletePack ?? (async () => true),
     closePackIconCollection: async () => true,
@@ -2004,7 +2077,8 @@ test("workspace switch resets icon state and thumbnail cache stays bounded", asy
   search.value = "Compute";
   search.dispatch("input");
   assert.equal(findByFocus(mounted.root, "icon-search")?.value, "Compute");
-  assert.match(mounted.root.textContent, /Compute.*2/u);
+  await flushPromises();
+  assert.equal(mounted.root.textContent.includes("Compute"), true);
   const tile = mounted.root.descendants().find((element) => element.getAttribute("role") === "checkbox")!;
   tile.dispatch("keydown", { key: " " });
   assert.equal(tile.getAttribute("aria-checked"), "true");
@@ -2335,9 +2409,11 @@ test("failed icon thumbnails show a Fluent image-off placeholder", async (t) => 
 test("every mounted icon tile loads its thumbnail even when the scroll host clips it", async (t) => {
   const snapshot = makeIconSnapshot("icon-thumbnail-preload");
   addIconAssets(snapshot, 3);
-  // Chromium reports no intersection for mounted rows that the scroll host clips.
   rendererContext.IntersectionObserver = class {
-    observe() {}
+    constructor(private readonly callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
     unobserve() {}
     disconnect() {}
   };
@@ -2354,6 +2430,39 @@ test("every mounted icon tile loads its thumbnail even when the scroll host clip
   assert.equal(images.length, 3);
   assert.ok(images.every((image) =>
     String((image as unknown as { src?: string }).src).startsWith("data:image/png;base64,")));
+});
+
+test("icon paging keeps selection across pages and limits thumbnail requests to four", async (t) => {
+  const snapshot = makeIconSnapshot("icon-paging-selection");
+  addIconAssets(snapshot, 130);
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const pending: Array<() => void> = [];
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    previewPackIcon: async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => pending.push(resolve));
+      return { handleId: "preview" } as never;
+    },
+    readPackIconPreview: async () => {
+      inFlight--;
+      return { mime: "image/png", bytes: new Uint8Array([1]) };
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  const tiles = mounted.root.descendants()
+    .filter((element) => element.getAttribute("role") === "checkbox");
+  tiles[0]!.dispatch("keydown", { key: " " });
+  findByFocus(mounted.root, "icon-page-next")!.click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /65–128 of 130 icons/u);
+  assert.match(mounted.root.textContent, /1 selected/u);
+  assert.equal(maxInFlight, 4);
+  while (pending.length) pending.shift()!();
+  await flushPromises();
 });
 
 test("icon contact sheet uses a full-pane 112px track grid at 1100px", async () => {
@@ -2379,13 +2488,8 @@ test("a 10,000-icon contact sheet renders a window and can focus the last icon",
     .filter((element) => element.getAttribute("role") === "checkbox");
   assert.ok(tiles.length < 300, `Rendered ${tiles.length} tiles.`);
   assert.ok(tiles.length > 20, `Rendered only ${tiles.length} visible tiles.`);
-  assert.equal(tiles[0]?.getAttribute("aria-setsize"), "10000");
-  tiles[0]!.dispatch("keydown", { key: "End" });
-  const focused = mounted.root.descendants().find((element) =>
-    element.dataset.assetId === "asset-workbench-9999");
-  assert.ok(focused);
-  assert.equal(activeDocument.activeElement, focused);
-  assert.equal(focused.getAttribute("aria-posinset"), "10000");
+  assert.equal(tiles[0]?.getAttribute("aria-setsize"), "64");
+  assert.match(mounted.root.textContent, /1–64 of 10,000 icons/u);
   assert.ok(mounted.root.descendants()
     .filter((element) => element.getAttribute("role") === "checkbox").length < 300);
 });
@@ -2423,8 +2527,7 @@ test("icon contact sheet keeps its scroll position and keyboard focus across vir
   const renderedIds = root.descendants()
     .filter((element) => element.getAttribute("role") === "checkbox")
     .map((element) => element.dataset.assetId);
-  assert.equal(renderedIds.includes("asset-workbench-0"), false);
-  assert.ok(renderedIds.includes("asset-workbench-1320"), `Rendered ${renderedIds.join(", ")}.`);
+  assert.equal(renderedIds.includes("asset-workbench-0"), true);
   assert.ok(root.contains(activeDocument.activeElement), "Keyboard focus left the icon contact sheet.");
 });
 
@@ -3219,10 +3322,13 @@ test("accepted component and icon rows route clicks from trusted metadata", asyn
       iconLoads++;
       return {
         record: { ...iconRecord, packId, version },
-        manifest: createPackIconCollectionManifestV2(packId, version),
-        manifestYaml: "",
-        files: [],
-      } as Awaited<ReturnType<PackCreatorOptions["api"]["loadAcceptedPackIconCollection"]>>;
+        manifest: {
+          ...createPackIconCollectionManifestV2(packId, version),
+          assetCount: createPackIconCollectionManifestV2(packId, version).assets.length,
+        },
+        contentHash: iconRecord.contentHash,
+        skippedAssetCount: 0,
+      };
     },
   });
   await flushPromises();

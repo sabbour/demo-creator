@@ -160,6 +160,92 @@ export const packIconCollectionWorkspaceSnapshotSchemaV2 = z.strictObject({
 });
 export type PackIconCollectionWorkspaceSnapshotV2 = z.infer<typeof packIconCollectionWorkspaceSnapshotSchemaV2>;
 
+export const packIconCollectionPageSizeV2 = 64;
+
+export interface PackIconCollectionBrowserSnapshotV2
+  extends Omit<PackIconCollectionWorkspaceSnapshotV2, "assets" | "findings"> {
+  assets: never[];
+  findings: never[];
+  assetCount: number;
+  activeAssetCount: number;
+  removedAssetCount: number;
+  skippedAssetCount: number;
+  lastRemovedAssetId: string | null;
+  inventoryHash: string;
+}
+
+export const packIconCollectionPageRequestSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  list: z.enum(["active", "removed", "safety"]),
+  page: z.number().int().positive(),
+  query: z.string().max(256).optional(),
+  category: z.string().max(120).optional(),
+  markedAssetIds: z.array(packIdSchema).max(packLimitsIconCollectionV2.assets).optional(),
+});
+export type PackIconCollectionPageRequestV2 =
+  z.infer<typeof packIconCollectionPageRequestSchemaV2>;
+
+export const packIconCollectionSafetyPageRequestSchemaV2 = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+  page: z.number().int().positive(),
+});
+export type PackIconCollectionSafetyPageRequestV2 =
+  z.infer<typeof packIconCollectionSafetyPageRequestSchemaV2>;
+
+export interface PackIconCollectionPageRowV2 {
+  assetId: string;
+  name: string;
+  displayName: string;
+  category: string;
+  imageHash: string;
+  mime: PackIconWorkspaceAssetV2["mime"];
+  selected: boolean;
+}
+
+export interface PackIconCollectionSafetyRowV2 {
+  id: string;
+  name: string;
+  reason: string;
+}
+
+export interface PackIconCollectionPageV2 {
+  workspaceId: string;
+  revision: number;
+  list: "active" | "removed" | "safety";
+  page: number;
+  pageCount: number;
+  total: number;
+  pageStart: number;
+  pageEnd: number;
+  rows: PackIconCollectionPageRowV2[];
+  safetyRows: PackIconCollectionSafetyRowV2[];
+  categories: Array<{ name: string; count: number }>;
+  validMarkedAssetIds: string[];
+}
+
+export interface PackIconCollectionSafetyPageV2 {
+  packId: string;
+  version: string;
+  contentHash: string;
+  page: number;
+  pageCount: number;
+  total: number;
+  pageStart: number;
+  pageEnd: number;
+  rows: PackIconCollectionSafetyRowV2[];
+}
+
+export interface PackIconCollectionAcceptedSummaryV2 {
+  record: import("./packs.js").PackLibraryRecordV1;
+  manifest: Omit<import("./packs.js").PackManifestV2IconCollection, "assets" | "files"> & {
+    assetCount: number;
+  };
+  contentHash: string;
+  skippedAssetCount: number;
+}
+
 export const packIconCollectionFileSelectionSchemaV2 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   sourceLabel: packTextSchema,
@@ -206,6 +292,15 @@ export const packIconCollectionSelectionSchemaV2 = z.strictObject({
   path: ["assetIds"],
 });
 export type PackIconCollectionSelectionV2 = z.infer<typeof packIconCollectionSelectionSchemaV2>;
+
+export const packIconCollectionChangeSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  assetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets),
+}).refine((value) => new Set(value.assetIds).size === value.assetIds.length, {
+  message: "Icon names must be unique.",
+  path: ["assetIds"],
+});
+export type PackIconCollectionChangeV2 = z.infer<typeof packIconCollectionChangeSchemaV2>;
 
 export const packIconCollectionBrowserAssetRequestSchemaV2 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,

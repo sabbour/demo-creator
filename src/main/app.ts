@@ -60,6 +60,7 @@ import {
   packChatBinding,
 } from "./pack-creator-workspace.js";
 import { PackDownloadSourceService } from "./pack-download-sources.js";
+import { MxcFileDownloadSandbox } from "./file-download-sandbox.js";
 import {
   PackIconCollectionWorkspaceService,
   iconPackIdFromProductName,
@@ -75,6 +76,7 @@ import { packExchangeIpcChannels } from "../shared/pack-exchange.js";
 import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ipc.js";
+import { runBoundedAppShutdown } from "./app-shutdown.js";
 import { MxcPackBuildWorkerService } from "./pack-build-worker.js";
 import { verifyPackBuildWorkerArtifacts } from "./pack-build-worker-artifacts.js";
 import { PackLibraryStore } from "./pack-library-store.js";
@@ -855,6 +857,19 @@ const packDownloadSources = new PackDownloadSourceService({
       return null;
     }
   },
+  fileDownloadSandbox: new MxcFileDownloadSandbox({
+    getRuntimePaths: () => {
+      const appPath = app.getAppPath();
+      const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
+      return {
+        appRuntimePaths: [root, appPath, path.dirname(process.execPath)],
+        executablePath: process.execPath,
+        tempDirectory: path.join(app.getPath("userData"), "file-download-sandbox"),
+        systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
+        workerScriptPath: path.join(root, "dist", "main", "file-download-worker.js"),
+      };
+    },
+  }),
 });
 packWorkspaces = new PackCreatorWorkspaceService({
   store: packStore,
@@ -1056,7 +1071,10 @@ packIconCollections = new PackIconCollectionWorkspaceService({
     packWorkspaces.handleIconCollectionSnapshot(window, snapshot);
     invalidateDirector();
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send(packIconCollectionIpcChannels.changed, snapshot);
+      window.webContents.send(
+        packIconCollectionIpcChannels.changed,
+        packIconCollections.toBrowserSnapshot(snapshot),
+      );
     }
   },
 });
@@ -2666,6 +2684,11 @@ const directorIpc = registerDirectorIpc({
   listPendingDecisions: async () =>
     (await directorDecisions.list(mainWindow ?? undefined)).decisions,
   copilotStatus: () => copilot.status(),
+  onProjectionReady: (projection) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(directorIpcChannels.projectionReady, projection);
+    }
+  },
   onInvalidate: (revision) => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send(directorIpcChannels.invalidated, revision);
@@ -3827,28 +3850,44 @@ if (hasSingleInstanceLock) {
     if (quitRequested && closeRequested) return;
     if (shutdownFlushing) return;
     shutdownFlushing = true;
-    void flushForClose(null).then(async (canClose) => {
-      if (!canClose) { quitRequested = false; return; }
-      if (!await foundryVoiceAdapter.shutdown()) {
+    void runBoundedAppShutdown({
+      cleanup: async () => {
+        const results = await Promise.allSettled([
+          flushForClose(null),
+          foundryVoiceAdapter.shutdown(),
+          referenceBrowser.dispose(),
+          copilot.stop(),
+          packPreviewHost.close("closed"),
+        ]);
+        const cleanupErrors = results.flatMap((result) =>
+          result.status === "rejected" ? [result.reason] : []);
+        for (const error of cleanupErrors) {
+          console.error("Application cleanup failed during shutdown:", error);
+        }
+        const [saveResult, voiceResult] = results;
+        if (saveResult?.status === "fulfilled" && saveResult.value === false) return false;
+        if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors);
+        if (voiceResult?.status !== "fulfilled" || voiceResult.value !== true) {
+          throw new Error("The local speech process did not stop.");
+        }
+        return true;
+      },
+      quit: () => {
+        closing = true;
+        app.quit();
+      },
+      cancel: () => {
         quitRequested = false;
         if (!mainWindow || mainWindow.isDestroyed()) createWindow();
-        else {
-          await dialog.showMessageBox(mainWindow, {
-            type: "error",
-            title: "Speech process still running",
-            message: "The local speech process did not stop. Keep the application open and try again."
-          });
-        }
-        return;
-      }
-      closing = true;
-      await referenceBrowser.dispose().catch((error: unknown) =>
-        console.error("Reference browser cleanup failed during shutdown:", error)
-      );
-      await copilot.stop().catch((error: unknown) => console.error("Copilot cleanup failed during shutdown:", error));
-      app.quit();
-    }).catch((error: unknown) => console.error("Could not flush the project during shutdown:", error))
-      .finally(() => { shutdownFlushing = false; });
+      },
+      forceExit: () => {
+        closing = true;
+        app.exit(0);
+      },
+      onCleanupError: (error) => {
+        console.error("Application shutdown failed:", error);
+      },
+    }).finally(() => { shutdownFlushing = false; });
   });
   app.on("window-all-closed", () => {
     if (electronSmoke && !smokeFinished) {

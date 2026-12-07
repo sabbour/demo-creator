@@ -236,13 +236,33 @@ test("renderer opens Pack rows directly and applies shared 14 pixel chat text", 
   );
 });
 
-test("startup keeps the Director shell visible and updates elapsed labels quietly", () => {
+test("startup keeps the Director shell visible and moves progress into a temporary main panel", () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
+  const css = readFileSync("src/renderer/styles.css", "utf8");
   assert.doesNotMatch(source, /directorLoading && !directorProjection/);
   assert.match(source, /if \(directorDestination === "chief-director"\) \{\s+page\.append\(renderDirectorWelcome\(\)\)/);
   assert.match(source, /status\.setAttribute\("aria-live", "off"\)/);
   assert.match(source, /announceStartupState\("Saved work loaded\."\)/);
   assert.match(source, /setInterval\(updateStartupElapsedStatuses, 1000\)/);
+  assert.match(source, /function startupProgressPanel\(\): HTMLElement \| null \{\s+if \(!startupSourcesPending\(\)\) return null;/);
+  assert.match(
+    source,
+    /const startupPanel = startupProgressPanel\(\);\s+if \(startupPanel\) layout\.append\(startupPanel\);/,
+  );
+  assert.match(source, /layout\.append\(threadPane, glance\)/);
+  assert.doesNotMatch(source, /glance\.append\(startupSourceStatuses/);
+  assert.doesNotMatch(
+    source,
+    /packsList\.append\([\s\S]*startupSourceStatus\("Pack drafts"/,
+  );
+  assert.match(
+    css,
+    /\.startup-progress-panel \{[^}]*grid-column: 1 \/ -1;/,
+  );
+  assert.match(
+    css,
+    /\.director-welcome:has\(> \.startup-progress-panel\) \{\s+grid-template-rows: auto minmax\(0, 1fr\);/,
+  );
 });
 
 test("Director opens the exact Pack owner represented by each sidebar row", async () => {

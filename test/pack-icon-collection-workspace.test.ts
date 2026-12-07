@@ -152,6 +152,76 @@ test("icon workspace close preserves a replacement opened while task cleanup wai
     intendedContents: "Original icons.",
     references: [],
   });
+
+  test("icon page requests filter before paging, clamp bounds, and reject stale revisions", async (t) => {
+    const context = await setup();
+    t.after(() => rm(context.root, { recursive: true, force: true }));
+    const created = await context.service.create(window, {
+      schemaVersion: 2,
+      productName: "Paged Icons",
+      version: "1.0.0",
+      intendedContents: "Paged icons.",
+      references: [],
+    });
+    const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...created,
+      revision: created.revision + 1,
+      assets: Array.from({ length: 70 }, (_, index) => ({
+        assetId: `icon-page-${index}`,
+        name: index < 65 ? `Compute ${index}.svg` : `Other ${index}.svg`,
+        sourceId: "source-page",
+        stableId: `Compute/icon-${index}`,
+        category: index < 65 ? "Compute" : "Other",
+        mime: "image/svg+xml",
+        selected: true,
+        safety: { status: "passing", reason: null },
+        receipt: {
+          schemaVersion: 2,
+          evidenceId: `evidence-page-${index}`,
+          sourceId: "source-page",
+          assetId: `icon-page-${index}`,
+          representation: "icon",
+          filePath: `icons/original/icon-page-${index}.svg`,
+          byteCount: svg.byteLength,
+          sha256: createHash("sha256").update(svg).digest("hex"),
+          locator: { kind: "opaque", value: "Page source" },
+          recordedAt: "2026-12-06T00:00:00.000Z",
+          redaction: "not-required",
+          review: "reviewed",
+          supplyPurposes: ["local-review", "pack-asset"],
+          provenance: { kind: "source-file", sourceRevisionHash: createHash("sha256").update(svg).digest("hex") },
+        },
+      })),
+      sources: [{ sourceId: "source-page", name: "Page source", locator: { kind: "opaque", value: "Page source" } }],
+    });
+    context.service["open"].set(window, {
+      snapshot,
+      assets: snapshot.assets.map((asset) => ({ assetId: asset.assetId, original: svg, license: null })),
+      draftPackage: null,
+    });
+    context.service["byId"].set(snapshot.workspaceId, {
+      window,
+      workspace: context.service["open"].get(window)!,
+    });
+    const page = context.service.page(window, {
+      binding: binding(snapshot),
+      list: "active",
+      page: 2,
+      query: "  compute ",
+      category: "Compute",
+    });
+    assert.equal(page.page, 2);
+    assert.equal(page.total, 65);
+    assert.equal(page.rows.length, 1);
+    assert.equal(context.service.page(window, {
+      binding: binding(snapshot), list: "active", page: 999, query: "Compute",
+    }).page, 2);
+    assert.throws(() => context.service.page(window, {
+      binding: { ...binding(snapshot), expectedWorkspaceRevision: snapshot.revision - 1 },
+      list: "active",
+      page: 1,
+    }), /workspace changed/);
+  });
   let release!: () => void;
   const completion = new Promise<void>((resolve) => { release = resolve; });
   const controller = new AbortController();
@@ -196,7 +266,7 @@ test("loading the Pack that is already open in the window republishes it instead
   });
   const loaded = await service.load(window, created.workspaceId);
   assert.equal(loaded?.workspaceId, created.workspaceId);
-  await assert.rejects(() => service.load(window, "icon-workspace-other"));
+  assert.equal(await service.load(window, "icon-workspace-other"), null);
 });
 
 async function waitForTask(

@@ -4404,6 +4404,42 @@ summary:focus-visible {
   grid-template-rows: 100%;
 }
 
+.director-welcome:has(> .startup-progress-panel) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.startup-progress-panel {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--size120);
+  padding: var(--size120) var(--size200);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground1);
+}
+
+.startup-progress-panel h2 {
+  margin: 0;
+  font-size: var(--fontSizeBase300);
+  line-height: var(--lineHeightBase300);
+}
+
+.startup-source-statuses {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: var(--size40) var(--size120);
+}
+
+.startup-progress-status {
+  margin: 0;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+}
+
 .director-coverage-notice {
   position: absolute;
   right: 20px;

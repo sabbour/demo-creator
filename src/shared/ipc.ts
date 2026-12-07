@@ -186,18 +186,23 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onPackPreviewSettingsChanged(listener: (status: import("./pack-preview-settings.js").PackPreviewSettingsStatusV1) => void): () => void;
   setPackPreviewLayout(layout: import("./pack-preview-layout.js").PackPreviewLayoutV1): Promise<void>;
   createPackWorkspace(intake: import("./pack-creator.js").PackWorkspaceIntakeV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
-  createPackIconCollection(intake: import("./pack-icon-collection.js").PackIconCollectionIntakeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  loadPackIconCollection(workspaceId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
-  getPackIconCollection(): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
+  createPackIconCollection(intake: import("./pack-icon-collection.js").PackIconCollectionIntakeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  loadPackIconCollection(workspaceId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
+  getPackIconCollection(): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
+  pagePackIconCollection(request: import("./pack-icon-collection.js").PackIconCollectionPageRequestV2): Promise<import("./pack-icon-collection.js").PackIconCollectionPageV2>;
+  removePackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionChangeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  restorePackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionChangeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  pagePackIconSafety(request: import("./pack-icon-collection.js").PackIconCollectionSafetyPageRequestV2): Promise<import("./pack-icon-collection.js").PackIconCollectionSafetyPageV2>;
   listPackIconCollectionDrafts(): Promise<import("./pack-icon-collection.js").PackIconCollectionDraftListItemV2[]>;
   closePackIconCollection(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<boolean>;
-  addPackIconFiles(request: import("./pack-icon-collection.js").PackIconCollectionFileSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  selectPackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  addPackIconFiles(request: import("./pack-icon-collection.js").PackIconCollectionFileSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  selectPackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   discoverPackIconBrowserInventory(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<{
     pageUrl: string;
     inventoryHash: string;
     totalCount: number;
-    items: Array<{
+    itemCount: number;
+    items?: Array<{
       stableId: string;
       name: string;
       selector: string;
@@ -205,20 +210,15 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
       pageUrl: string;
     }>;
   }>;
-  startPackIconCreationTask(request: import("./pack-icon-collection.js").PackIconCollectionCreateCandidateV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
-  stopPackIconCreationTask(binding: import("./pack-creator.js").PackWorkspaceBindingV1, taskId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  startPackIconCreationTask(request: import("./pack-icon-collection.js").PackIconCollectionCreateCandidateV2): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  stopPackIconCreationTask(binding: import("./pack-creator.js").PackWorkspaceBindingV1, taskId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2>;
   previewPackIcon(request: import("./pack-icon-collection.js").PackIconPreviewRequestV2): Promise<import("./pack-icon-collection.js").PackIconPreviewHandleV2>;
   readPackIconPreview(request: import("./pack-icon-collection.js").PackIconPreviewHandleReadV2 & {
     binding: import("./pack-creator.js").PackWorkspaceBindingV1;
   }): Promise<{ mime: string; bytes: Uint8Array }>;
   acceptPackIconCollection(request: import("./pack-icon-collection.js").PackIconCollectionLibraryAcceptanceV2): Promise<import("./packs.js").PackLibraryRecordV1>;
-  loadAcceptedPackIconCollection(packId: string, version: string): Promise<{
-    record: import("./packs.js").PackLibraryRecordV1;
-    manifest: import("./packs.js").PackManifestV2IconCollection;
-    manifestYaml: string;
-    files: Array<{ path: string; bytes: Uint8Array }>;
-  } | null>;
-  onPackIconCollectionChanged(listener: (snapshot: import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2) => void): () => void;
+  loadAcceptedPackIconCollection(packId: string, version: string): Promise<import("./pack-icon-collection.js").PackIconCollectionAcceptedSummaryV2 | null>;
+  onPackIconCollectionChanged(listener: (snapshot: import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2) => void): () => void;
   loadPackWorkspace(workspaceId: string): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   getPackWorkspace(): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   sendPackCreatorCommand(command: import("./pack-creator.js").PackCreatorCommandV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
@@ -319,7 +319,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   createPackWorkspaceFromIntake(
     request: import("./pack-intake.js").PackIntakeCreateRequestV1,
   ): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 |
-    import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+    import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   getPackLibraryChat(): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
   savePackLibraryChatDraft(draft: string): Promise<import("./pack-library-chat.js").PackLibraryChatStateV1>;
   preparePackLibraryChat(
@@ -417,6 +417,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   ): Promise<import("./conversation.js").ConversationListResult>;
   onConversationRecordsChanged(listener: () => void): () => void;
   loadDirectorProjection(): Promise<import("./director.js").DirectorProjection>;
+  onDirectorProjectionReady(
+    listener: (projection: import("./director.js").DirectorProjection) => void,
+  ): () => void;
   listDirectorBoard(retry?: boolean): Promise<import("./director-board.js").DirectorBoardSnapshot>;
   enqueueDirectorTicket(
     request: import("./director-board.js").DirectorBoardEnqueueRequest,

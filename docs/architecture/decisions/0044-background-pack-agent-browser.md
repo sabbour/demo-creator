@@ -60,6 +60,7 @@ blocks, URL, redirect, frame and download checks, and **Stop**.
 
 ## Related decisions
 
+- [ADR 0045](./0045-sandbox-file-downloads-and-archive-extraction.md) defines sandboxed downloads. Background browsing does not grant download authority.
 - [ADR 0020: Place the shared browser in the workspace](./0020-shared-browser-workspace-pane.md)
   governs the visible pane.
 - [ADR 0027: Reuse the browser session and canvas](./0027-reusable-browser-session-and-canvas.md)

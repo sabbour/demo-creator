@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const directorIpcChannels = {
   load: "director:load",
+  projectionReady: "director:projection-ready",
   invalidated: "director:invalidated",
   prepareSend: "director:prepare-send",
   send: "director:send",
@@ -192,7 +193,31 @@ export function acceptDirectorProjection(
   current: DirectorProjection | null,
   incoming: DirectorProjection,
 ): DirectorProjection {
-  return !current || incoming.revision > current.revision ? incoming : current;
+  return !current || incoming.revision >= current.revision ? incoming : current;
+}
+
+export function mergeDirectorProjection(
+  current: DirectorProjection | null,
+  incoming: DirectorProjection,
+): DirectorProjection {
+  if (!current || incoming.revision > current.revision) return incoming;
+  if (incoming.revision < current.revision) return current;
+  const incomingSources = new Set(incoming.coverage.map((item) => item.source));
+  return {
+    revision: incoming.revision,
+    coverage: [
+      ...current.coverage.filter((item) => !incomingSources.has(item.source)),
+      ...incoming.coverage,
+    ],
+    owners: [
+      ...current.owners.filter((owner) => !incomingSources.has(owner.source)),
+      ...incoming.owners,
+    ],
+    work: [
+      ...current.work.filter((row) => !incomingSources.has(row.source)),
+      ...incoming.work,
+    ],
+  };
 }
 
 export function expireDirectorProjection(

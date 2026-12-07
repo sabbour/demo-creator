@@ -271,6 +271,9 @@ requirements keep their IDs and still apply.
 
 ### Pack Exchange in the library (Accepted)
 
+For the proposed sandbox boundary on GitHub file and repository object
+transfers, see [App-managed file downloads](./sandboxed-pack-agent-tools.md#app-managed-file-downloads-proposed).
+
 **Status:** Accepted on 2026-11-27. **Acceptance:** Planned. The
 [Pack Exchange contract](./product-pack-format.md#pack-exchange-accepted)
 defines ZIP and GitHub exchange, validation, version conflicts, and limits.
@@ -2275,13 +2278,14 @@ safety failures.
   and enable it when `sourceLabel` contains non-whitespace text and no
   blocking action is running. During browser acquisition, show the browser
   task status in place of file-upload steps.
-- **Gallery.** Use a visual thumbnail grid with category filter chips, live
+- **Gallery.** Use a visual thumbnail grid with category filters, live
   search, and keyboard-accessible named selection. Derive readable names
-  from source metadata or filenames. Reconcile snapshot, progress, and
-  filter changes in place. Preserve keyboard focus, text selection, and
-  scroll position across updates.
+  from source metadata or filenames. Reconcile progress updates in place
+  without moving focus, the search caret, or the scroll position. See
+  [Large Icon Packs in the Pack Browser](#large-icon-packs-in-the-pack-browser)
+  for paging and filter behavior.
 - **Inspector.** Open a collapsible right-side **Inspector** for the selected
-  icon. Show safe `<img>` cue previews at 16 px, 24 px, and 32 px, an
+  icon. Show safe `<img>` cue previews at 16 px, 24 px, and 32 px. Show
   the packaged icon and its source site and page URL. Collapse the
   Inspector when no icon is active.
 
@@ -2295,6 +2299,91 @@ Missing, changed, or incompatible assets block the affected use with
 **Choose another icon** or **Restore exact version**. Do not silently use the
 latest version or a look-alike. A component Pack's existing fixture/control
 mapping remains unchanged.
+
+###### Large Icon Packs in the Pack Browser
+
+**Status:** Proposed. **Acceptance criteria:** Planned.
+
+Keep the Pack Browser usable at the
+[32,000-icon capacity](./product-pack-format.md#icon-only-collection-extension).
+The draft gallery mounts a moving window of tiles, but the renderer still
+receives the full icon inventory and processes it on scroll and search.
+The Removed tray mounts every removed icon when expanded. Opening an
+accepted Icon Pack sends its manifest and package files to the renderer,
+even though the view shows a summary. See the
+[gallery renderer](../../src/renderer/pack-creator.ts) and the
+[Pack interfaces](../../src/shared/ipc.ts).
+
+- **Page in the main process.** Open the draft gallery on page 1. **Previous**
+  and **Next** replace the current page with up to 64 icons; they do not append
+  tiles or fetch ahead. Disable navigation in a direction with no results.
+  The Removed tray has its own 64-item pages and loads names and per-icon
+  **Undo** controls when expanded. Keep the tray's existing **Undo** action
+  available when collapsed, independent of its pages. The accepted Pack
+  view remains a summary; it
+  requests only display metadata and counts for the exact version. Show
+  skipped-icon names and reasons in pages of 64 when the author opens the
+  safety details in either view.
+- **Search the complete active inventory.** In the main process, trim the
+  query and match it as a case-insensitive substring of the source name,
+  display name, or category. Combine search with the selected category.
+  Each category heading can select that category. Keep the selected category
+  and **All categories** available beside search, even on an empty page.
+  Use the current category derivation rules. Sort by category and display
+  name, with the stable asset ID as a tie-breaker. A category can span pages.
+  Its heading count covers all matches in that category, not just the current
+  page. Reset to page 1 when the query or category changes. While a search
+  request runs, keep only the latest pending query. Show a distinct empty
+  state for a filter with no matches.
+- **Bound gallery data at the process boundary.** The read-only page request
+  uses Electron inter-process communication (IPC). It identifies the current
+  window-bound draft and revision (or the exact Pack ID, version, and content
+  hash for saved safety details), list, page, and applicable filters. Return
+  the resolved page, total matches, and at most 64 rows. For gallery rows,
+  send stable IDs and length-limited display fields, not source receipts or
+  image bytes. For a page past the end, return the last valid page; an empty
+  list returns page 1 with zero results. Send counts and status in draft
+  open, update, and action responses that feed this view, not full icon or
+  per-icon finding arrays. Refresh the current page for inventory changes.
+  Update progress alone without replacing or refetching the page. Validate
+  the window, draft revision, and request fields before reading any rows.
+  Keep full inventories and files in the existing main-process store and
+  build path. No Pack format change.
+- **Load gallery thumbnails on demand.** Use `IntersectionObserver` with the
+  actual gallery scroll container to request a thumbnail when its tile enters
+  view. Use the existing main-owned, revision-bound preview handles. Limit
+  thumbnail requests to four in flight, from handle creation through byte
+  read. Reuse a loaded thumbnail on the current page while the icon's
+  image content is unchanged. Release image data when replacing the page,
+  changing Packs, or invalidating the icon's image content. Drop queued work
+  for tiles that leave view. Ignore late reads from a replaced page, stale
+  revision, or different Pack.
+  Show a placeholder and keep the icon name and controls usable if a thumbnail
+  fails. Load Inspector previews and source details for the inspected icon
+  on demand through the same draft binding.
+- **Keep focus and report results.** Use named keyboard controls for the
+  pager and icon actions. Keep focus on the activated pager control while the
+  request runs and after the page arrives. If that control becomes disabled
+  on the first or last page, move focus to the results heading. Keep focus
+  and the caret in search while results change. For a background refresh,
+  keep the focused icon action if its icon is still on the page; otherwise
+  focus the results heading. Show and announce each completed result range
+  in a polite screen-reader status, such as “65–128 of 32,000 icons” or
+  “No matching icons.” Announce page errors and offer **Retry** for the
+  failed request. After a successful retry, return focus to the invoking
+  control if enabled, or to the results heading. Preserve the last page for
+  a failed navigation request
+  and never present an old query's page as the new query's result. Ignore
+  replies that no longer match the open Pack, revision, or requested view.
+- **Keep selection by icon ID.** Keep marked icons across pages and filters
+  in the same draft, including when their tiles are not visible. The selection
+  bar shows the total marked count and states that **Remove** acts on all
+  marked icons. **Clear** clears all marks. A successful removal clears the
+  affected marks and refreshes the visible counts and pages. On another
+  inventory change, reconcile marks against the current active IDs without
+  fetching the inventory into the renderer. Opening another Pack clears
+  the marks. Main validates the draft binding and icon IDs before changing
+  the inventory.
 
 <a id="full-library-intake-from-a-shared-browser-page-proposed"></a>
 
@@ -2811,7 +2900,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-38 keeps creation in one stoppable task. | Follow automatic authoring, build, preview, and save. Stop during each stage and reject late results. With browsing disabled, build without browser evidence IDs. | Planned |
 | PACK-39 puts a gallery beside Pack Chat. | Select components and 100%/125% profiles. Check fixture and reset behavior. Switch during preview and reject stale results after cleanup. Edit through Chat and show the result after build. Keep Pack messages separate and support keyboard use at 720 CSS pixels and 200% zoom. | Planned |
 | PACK-40 reopens saved Packs from one list. | Open a ready Pack from the list. Leave during build and reject late writes after the owner changes. Preserve saved work, prior library bytes, and unsent text. | Planned |
-| PACK-40 switches Packs without stale loads or blocking icon rendering. | Select two Pack sidebar rows in quick succession. Verify the newest selection opens, a loading state appears, old load results cannot replace it, and the icon grid remains virtualized. | Planned |
+| PACK-40 switches Packs without stale loads. | Select two Pack sidebar rows in quick succession. Verify a loading state appears and only the newest selection opens. | Planned |
 | PACK-40 shows one leave decision across the Pack workspace. | Activate **Packs** from Editor, **Sources and evidence**, and Browser. With unsaved work, check Save, Discard, and Stay. With a saved active task, check that the decision names task stop, not unsaved changes. With a clean idle draft, check direct return after cleanup. Verify Stay keeps the current tab, section, and draft and restores focus. Check that failed save or cleanup keeps the workspace open and that the browser viewport does not cover the decision. | Planned |
 | PACK-40 keeps repeated close requests available after a workspace update. | Start a close request, then open or refresh a Pack workspace before the author answers. Verify the pending request resolves as Stay, the prompt closes, and a later window close shows a new decision. | Planned |
 | PACK-41 retains capture privacy and correct source binding. | Add a URL, capture its current surface, and reopen it. Reject failed frames and stale or foreign owners. Disclose reviewed and redacted bytes before Send. | Planned |
@@ -2824,6 +2913,11 @@ late result after Stop, owner replacement, or window close.
 | PACK-43 builds one 1,466-icon Pack from a shared page. | Give the agent the library URL and approve the site once. Use a controlled page with 1,466 tile IDs, including repeated SVG payloads and icons outside the initial view. Reopen the ready Pack offline with the saved site decision and every selected icon's site and page URL. | Planned |
 | PACK-43 splits the IconCloud Fluent UI System Icons into two collections. | Discover the IconCloud variants separately. Verify 8,547 Regular and 8,672 Filled source icons account for all 17,219 entries, with each collection under the accepted 10,000-icon limit. Reconcile imported counts with named safety exclusions. The [download-based Fluent check](./sandboxed-pack-agent-tools.md#acceptance-and-validation) covers the proposed single-Pack workflow. | Planned |
 | PACK-43 omits unsafe SVGs and keeps the safe icons. | Build with a safe SVG, one with active content, and one with an external reference. Verify that the safe icon saves, neither unsafe icon enters the gallery or package, and the reopened check report names both failures and their reasons. Repeat without any safe icons and verify that the build fails and preserves the last saved version. | Planned |
+| Large Icon Packs keep the displayed lists and page transfers bounded. | Open a 32,000-icon draft. Capture renderer messages on open and inventory update; neither carries the full inventory or per-icon findings. Check pages 1, 2, and 500. Verify at most 64 mounted icon tiles and 64 metadata rows per response, with no inline image bytes or prefetch. Send a progress-only update and verify there is no page request. Expand Removed and safety details with more than 64 entries each and apply the same row limit. Open the exact accepted version and verify the summary does not transfer package files. | Planned |
+| Search and category filters apply before paging. | Search from a later page for a mixed-case name found outside that page. Verify page 1, full match counts, the combined category filter, and a distinct zero-match state. Page across a category with more than 64 results and duplicate display names; verify stable order, accurate category counts, and no duplicates or omissions. | Planned |
+| Visible tiles load safe thumbnails on demand. | Use a viewport that clips most of a page. Verify that offscreen tiles make no requests until they enter view and at most four thumbnail requests are in flight. Fail a read and check the named tile and placeholder. Change pages while reads are pending; verify that late bytes never appear on the new page. | Planned |
+| Paging works with a keyboard and screen reader. | Use search and the pager without a pointer. Verify search focus and caret, focus on the pager after a middle-page load, focus on the results heading at the last page, and announced ranges and empty results. Fail a page request, retry it by keyboard, and verify focus returns to the enabled pager or results heading. | Planned |
+| Selection spans pages without stale writes or views. | Mark icons on two pages, hide one with a filter, and verify the total and bulk removal include both. Undo one in Removed. Remove the only icon from the final page of a 65-result filter and verify the view returns to page 1. Delay responses across a query change and a Pack switch; verify the renderer ignores them and Main rejects a stale mutation. | Planned |
 | PACK-43 rediscovers a browser source on retry. | Fail a download, change the controlled source inventory, then choose **Try again**. Verify that discovery runs before another download and acquisition binds to the fresh inventory under the current site decision. | Planned |
 | PACK-43 preserves saved work when intake loses its binding. | Exercise duplicate, missing, or changed entries, an unrelated site, share loss, revoked site access, and a stopped batch. Preserve the last saved draft and accepted version. | Planned |
 | PACK-45 carries the task through build after one inline site approval. | Approve the site during setup. Continue into the workspace, acquire assets, build, save, and open the preview. Preserve history and unsent text through handoff. | Planned |

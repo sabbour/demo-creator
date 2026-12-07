@@ -62,8 +62,13 @@ function harness(onChanged?: () => void) {
     stopCreationTask: (...args: unknown[]) => { calls.push({ name: "iconStopTask", args }); return "icon-task-stopped"; },
     preview: (...args: unknown[]) => { calls.push({ name: "iconPreview", args }); return "icon-preview"; },
     readPreview: (...args: unknown[]) => { calls.push({ name: "iconReadPreview", args }); return "icon-preview-read"; },
+    page: (...args: unknown[]) => { calls.push({ name: "iconPage", args }); return "icon-page"; },
+    removeAssets: (...args: unknown[]) => { calls.push({ name: "iconRemoveAssets", args }); return "icon-removed"; },
+    restoreAssets: (...args: unknown[]) => { calls.push({ name: "iconRestoreAssets", args }); return "icon-restored"; },
+    safetyPage: (...args: unknown[]) => { calls.push({ name: "iconSafetyPage", args }); return "icon-safety-page"; },
     acceptLibrary: (...args: unknown[]) => { calls.push({ name: "iconAcceptLibrary", args }); return "icon-accepted"; },
     loadAcceptedPack: (...args: unknown[]) => { calls.push({ name: "iconLoadAccepted", args }); return "icon-accepted-loaded"; },
+    loadAcceptedSummary: (...args: unknown[]) => { calls.push({ name: "iconLoadAccepted", args }); return "icon-accepted-loaded"; },
   } as unknown as PackIconCollectionWorkspaceService;
   const options: PackCreatorIpcOptions = {
     ipcMain: {
@@ -88,6 +93,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     ...Object.values(packCreatorIpcChannels).filter((channel) =>
       channel !== packCreatorIpcChannels.changed &&
       channel !== packCreatorIpcChannels.intakeChanged &&
+      channel !== packCreatorIpcChannels.chatActiveRequestChanged &&
       channel !== packCreatorIpcChannels.chatToolStatusChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
@@ -248,6 +254,22 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "icon-workspace-1" }, handleId: "handle-1" },
   ), "icon-preview-read");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.page)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, list: "active", page: 1 },
+  ), "icon-page");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.removeAssets)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, assetIds: ["asset-1"] },
+  ), "icon-removed");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.restoreAssets)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, assetIds: ["asset-1"] },
+  ), "icon-restored");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.safetyPage)!(
+    "trusted",
+    { packId: "icon-pack", version: "1.0.0", contentHash: "a".repeat(64), page: 1 },
+  ), "icon-safety-page");
   assert.equal(await handlers.get(packIconCollectionIpcChannels.acceptLibrary)!(
     "trusted",
     { binding: { workspaceId: "icon-workspace-1" }, packageContentHash: "a".repeat(64) },
@@ -269,7 +291,8 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose",
     "releaseIconCollectionOwner", "iconAddFiles",
     "iconSelectAssets", "iconStartTask", "iconStopTask", "iconPreview",
-    "iconReadPreview", "iconAcceptLibrary", "iconLoadAccepted",
+    "iconReadPreview", "iconPage", "iconRemoveAssets", "iconRestoreAssets",
+    "iconSafetyPage", "iconAcceptLibrary", "iconLoadAccepted",
   ]);
   assert.deepEqual(calls[4]?.args, [window, owner]);
   assert.deepEqual(calls.find(({ name }) => name === "startPackIntake")?.args, [

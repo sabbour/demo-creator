@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   packIconCollectionBriefSchemaV2,
   packIconCollectionBriefUpdateSchemaV2,
+  packIconCollectionChangeSchemaV2,
   packIconCollectionBrowserAssetRequestSchemaV2,
   packIconCollectionBrowserInventoryRequestSchemaV2,
   packIconCollectionCreateCandidateSchemaV2,
@@ -15,10 +16,17 @@ import {
   packIconPreviewHandleReadSchemaV2,
   packIconPreviewHandleSchemaV2,
   packIconPreviewRequestSchemaV2,
+  packIconCollectionPageRequestSchemaV2,
+  packIconCollectionSafetyPageRequestSchemaV2,
+  packIconCollectionPageSizeV2,
   normalizePackIconDiscoveredInventoryV2,
   type PackIconCollectionDraftPackageV2,
   type PackIconCollectionWorkspaceSnapshotV2,
   type PackIconPreviewHandleV2,
+  type PackIconCollectionBrowserSnapshotV2,
+  type PackIconCollectionPageV2,
+  type PackIconCollectionSafetyPageV2,
+  type PackIconCollectionAcceptedSummaryV2,
 } from "../shared/pack-icon-collection.js";
 import { packWorkspaceBindingSchemaV1, type PackWorkspaceBindingV1 } from "../shared/pack-creator.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
@@ -132,6 +140,31 @@ export interface PackIconCollectionWorkspaceOptions {
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const maxIconFileBytes = packLimitsIconCollectionV2.fileBytes;
 const maxWorkspaceAssetCount = packLimitsIconCollectionV2.assets;
+
+function iconDisplayName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+  return asset.name
+    .replace(/\.[a-z0-9]+$/iu, "")
+    .replace(/[-_]+/gu, " ")
+    .replace(/([a-z])([A-Z])/gu, "$1 $2")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function iconCategoryName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+  const explicit = asset.category?.trim();
+  if (explicit) return explicit;
+  const raw = asset.stableId || asset.receipt.filePath || asset.name;
+  const segments = raw.split(/[\\/]/u).filter(Boolean);
+  const file = segments.at(-1)?.replace(/\.[a-z0-9]+$/iu, "") || "";
+  const parent = segments.length > 1 ? segments.at(-2) : "";
+  const candidate = parent || file.match(/^(.+?)[\s_-]*\d+$/u)?.[1] || file;
+  return candidate.replace(/[\s_-]*\d+$/u, "").replace(/[-_]+/gu, " ").trim() || "Other";
+}
+
+function iconInventoryHash(snapshot: PackIconCollectionWorkspaceSnapshotV2): string {
+  return sha256(new TextEncoder().encode(snapshot.assets.map((asset) =>
+    `${asset.assetId}:${asset.selected ? 1 : 0}:${asset.receipt.sha256}`).join("\n")));
+}
 
 function derivedId(prefix: string, value: string): string {
   const slug = value.normalize("NFKD")
@@ -603,6 +636,31 @@ export class PackIconCollectionWorkspaceService {
 
   currentSnapshot(window: ReferenceBrowserWindow): PackIconCollectionWorkspaceSnapshotV2 | null {
     return this.open.get(window)?.snapshot ?? null;
+  }
+
+  browserSnapshot(
+    window: ReferenceBrowserWindow,
+  ): PackIconCollectionBrowserSnapshotV2 | null {
+    const snapshot = this.open.get(window)?.snapshot;
+    return snapshot ? this.toBrowserSnapshot(snapshot) : null;
+  }
+
+  toBrowserSnapshot(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  ): PackIconCollectionBrowserSnapshotV2 {
+    const activeAssetCount = snapshot.assets.filter((asset) => asset.selected).length;
+    return {
+      ...snapshot,
+      assets: [],
+      findings: [],
+      assetCount: snapshot.assets.length,
+      activeAssetCount,
+      removedAssetCount: snapshot.assets.length - activeAssetCount,
+      skippedAssetCount: snapshot.findings.filter((finding) =>
+        finding.message.startsWith("Skipped unsafe SVG ")).length,
+      lastRemovedAssetId: [...snapshot.assets].reverse().find((asset) => !asset.selected)?.assetId ?? null,
+      inventoryHash: iconInventoryHash(snapshot),
+    };
   }
 
   releaseWindow(window: ReferenceBrowserWindow): void {
@@ -1481,6 +1539,115 @@ export class PackIconCollectionWorkspaceService {
     return next;
   }
 
+  async removeAssets(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const request = packIconCollectionChangeSchemaV2.parse(requestValue);
+    const workspace = this.requireWorkspace(window, request.binding);
+    const removed = new Set(request.assetIds);
+    for (const assetId of removed) {
+      const asset = workspace.snapshot.assets.find((item) => item.assetId === assetId);
+      if (!asset || !asset.selected) throw new Error("The selected icon inventory changed. Refresh it and try again.");
+    }
+    return this.selectAssets(window, {
+      binding: request.binding,
+      assetIds: workspace.snapshot.assets
+        .filter((asset) => asset.selected && !removed.has(asset.assetId))
+        .map((asset) => asset.assetId),
+    });
+  }
+
+  async restoreAssets(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const request = packIconCollectionChangeSchemaV2.parse(requestValue);
+    const workspace = this.requireWorkspace(window, request.binding);
+    const restored = new Set(request.assetIds);
+    for (const assetId of restored) {
+      const asset = workspace.snapshot.assets.find((item) => item.assetId === assetId);
+      if (!asset || asset.selected) throw new Error("The removed icon inventory changed. Refresh it and try again.");
+    }
+    return this.selectAssets(window, {
+      binding: request.binding,
+      assetIds: [
+        ...workspace.snapshot.assets.filter((asset) => asset.selected).map((asset) => asset.assetId),
+        ...restored,
+      ],
+    });
+  }
+
+  page(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): PackIconCollectionPageV2 {
+    const request = packIconCollectionPageRequestSchemaV2.parse(requestValue);
+    const workspace = this.requireWorkspace(window, request.binding);
+    const query = (request.query ?? "").trim().toLocaleLowerCase();
+    const selected = request.list !== "removed";
+    const source = request.list === "safety"
+      ? []
+      : workspace.snapshot.assets.filter((asset) => asset.selected === selected);
+    const safety = workspace.snapshot.findings
+      .filter((finding) => finding.message.startsWith("Skipped unsafe SVG "))
+      .map((finding, index) => ({
+        id: finding.assetId ?? `safety-${index}`,
+        name: finding.message.match(/Skipped unsafe SVG "([^"]+)"/u)?.[1] ?? "Skipped icon",
+        reason: finding.message,
+      }));
+    const categories = new Map<string, number>();
+    const filtered = source.filter((asset) => {
+      const category = iconCategoryName(asset);
+      const matchesQuery = !query ||
+        [asset.sourceName, asset.name, iconDisplayName(asset), category]
+          .some((value) => value?.toLocaleLowerCase().includes(query));
+      const matchesCategory = !request.category ||
+        request.category === "All categories" ||
+        category === request.category;
+      return matchesQuery && matchesCategory;
+    }).sort((left, right) =>
+      iconCategoryName(left).localeCompare(iconCategoryName(right)) ||
+      iconDisplayName(left).localeCompare(iconDisplayName(right)) ||
+      left.assetId.localeCompare(right.assetId));
+    for (const asset of source) {
+      const category = iconCategoryName(asset);
+      const matchesQuery = !query ||
+        [asset.sourceName, asset.name, iconDisplayName(asset), category]
+          .some((value) => value?.toLocaleLowerCase().includes(query));
+      if (matchesQuery) categories.set(category, (categories.get(category) ?? 0) + 1);
+    }
+    const total = request.list === "safety" ? safety.length : filtered.length;
+    const pageCount = Math.max(1, Math.ceil(total / packIconCollectionPageSizeV2));
+    const page = Math.min(request.page, pageCount);
+    const offset = (page - 1) * packIconCollectionPageSizeV2;
+    const rows = request.list === "safety"
+      ? []
+      : filtered.slice(offset, offset + packIconCollectionPageSizeV2).map((asset) => ({
+        assetId: asset.assetId,
+        name: asset.name,
+        displayName: iconDisplayName(asset),
+        category: iconCategoryName(asset),
+        imageHash: asset.receipt.sha256,
+        mime: asset.mime,
+        selected: asset.selected,
+      }));
+    return {
+      workspaceId: workspace.snapshot.workspaceId,
+      revision: workspace.snapshot.revision,
+      list: request.list,
+      page,
+      pageCount,
+      total,
+      pageStart: total ? offset + 1 : 0,
+      pageEnd: request.list === "safety"
+        ? Math.min(total, offset + packIconCollectionPageSizeV2)
+        : Math.min(total, offset + rows.length),
+      rows,
+      safetyRows: request.list === "safety"
+        ? safety.slice(offset, offset + packIconCollectionPageSizeV2)
+        : [],
+      categories: [...categories].map(([name, count]) => ({ name, count }))
+        .sort((left, right) => left.name.localeCompare(right.name)),
+      validMarkedAssetIds: (request.markedAssetIds ?? []).filter((assetId) =>
+        workspace.snapshot.assets.some((asset) => asset.assetId === assetId && asset.selected)),
+    };
+  }
+
   async startCreationTask(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIconCollectionCreateCandidateSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
@@ -1744,6 +1911,66 @@ export class PackIconCollectionWorkspaceService {
     const packId = packIdSchema.parse(packIdValue);
     const version = packVersionSchema.parse(versionValue);
     return this.options.library.loadIconCollection(packId, version);
+  }
+
+  async loadAcceptedSummary(packIdValue: unknown, versionValue: unknown): Promise<PackIconCollectionAcceptedSummaryV2 | null> {
+    const packId = packIdSchema.parse(packIdValue);
+    const version = packVersionSchema.parse(versionValue);
+    const loaded = await this.options.library.loadIconCollection(packId, version);
+    if (!loaded) return null;
+    const safety = loaded.files.find((file) => file.path === "checks/asset-safety.json");
+    let skippedAssetCount = 0;
+    if (safety) {
+      try {
+        const entries = JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{ result?: string }>;
+        skippedAssetCount = entries.filter((entry) => entry.result === "skipped").length;
+      } catch {
+        throw new Error("The accepted icon Pack safety evidence is invalid.");
+      }
+    }
+    const { assets, files: _files, ...manifest } = loaded.manifest;
+    return {
+      record: loaded.record,
+      manifest: { ...manifest, assetCount: assets.length },
+      contentHash: loaded.record.contentHash,
+      skippedAssetCount,
+    };
+  }
+
+  async safetyPage(requestValue: unknown): Promise<PackIconCollectionSafetyPageV2> {
+    const request = packIconCollectionSafetyPageRequestSchemaV2.parse(requestValue);
+    const loaded = await this.options.library.loadIconCollection(request.packId, request.version);
+    if (!loaded || loaded.record.contentHash !== request.contentHash) {
+      throw new Error("The accepted icon Pack changed. Open it again.");
+    }
+    const safety = loaded.files.find((file) => file.path === "checks/asset-safety.json");
+    if (!safety) throw new Error("The accepted icon Pack safety details are unavailable.");
+    const entries = JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{
+      asset?: string;
+      name?: string;
+      reason?: string;
+      result?: string;
+    }>;
+    const rows = entries.filter((entry) => entry.result === "skipped" && entry.reason)
+      .map((entry, index) => ({
+        id: entry.asset ?? `safety-${index}`,
+        name: entry.name ?? "Skipped icon",
+        reason: entry.reason!,
+      }));
+    const pageCount = Math.max(1, Math.ceil(rows.length / packIconCollectionPageSizeV2));
+    const page = Math.min(request.page, pageCount);
+    const offset = (page - 1) * packIconCollectionPageSizeV2;
+    return {
+      packId: request.packId,
+      version: request.version,
+      contentHash: request.contentHash,
+      page,
+      pageCount,
+      total: rows.length,
+      pageStart: rows.length ? offset + 1 : 0,
+      pageEnd: Math.min(rows.length, offset + packIconCollectionPageSizeV2),
+      rows: rows.slice(offset, offset + packIconCollectionPageSizeV2),
+    };
   }
 
   private async runCreationTask(

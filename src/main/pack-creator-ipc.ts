@@ -28,6 +28,8 @@ const readOnlyPackIpcChannels = new Set<string>([
   packCreatorIpcChannels.chatActiveRequest,
   packCreatorIpcChannels.intakeCurrent,
   iconChannels.current,
+  iconChannels.page,
+  iconChannels.safetyPage,
   iconChannels.listDrafts,
   iconChannels.loadAccepted,
 ]);
@@ -62,6 +64,9 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       try {
         const result = await operation(window as ReferenceBrowserWindow, args);
         if (!isPackRead(channel)) options.onChanged?.();
+        if (options.iconCollections && isIconCollectionSnapshot(result)) {
+          return options.iconCollections.toBrowserSnapshot(result);
+        }
         return result;
       } catch (error) {
         throw plainPackFieldError(error);
@@ -204,8 +209,17 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       options.iconCollections!.addFiles(window, args[0]));
     handle(iconChannels.selectAssets, 1, (window, args) =>
       options.iconCollections!.selectAssets(window, args[0]));
+    handle(iconChannels.removeAssets, 1, (window, args) =>
+      options.iconCollections!.removeAssets(window, args[0]));
+    handle(iconChannels.restoreAssets, 1, (window, args) =>
+      options.iconCollections!.restoreAssets(window, args[0]));
     handle(iconChannels.discoverBrowserInventory, 1, (window, args) =>
-      options.iconCollections!.discoverBrowserInventory(window, args[0]));
+      options.iconCollections!.discoverBrowserInventory(window, args[0]).then((result) => ({
+        pageUrl: result.pageUrl,
+        inventoryHash: result.inventoryHash,
+        totalCount: result.totalCount,
+        itemCount: result.items.length,
+      })));
     handle(iconChannels.startTask, 1, (window, args) =>
       options.iconCollections!.startCreationTask(window, args[0]));
     handle(iconChannels.stopTask, 2, (window, args) =>
@@ -214,10 +228,20 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       options.iconCollections!.preview(window, args[0]));
     handle(iconChannels.readPreview, 1, (window, args) =>
       options.iconCollections!.readPreview(window, args[0]));
+    handle(iconChannels.page, 1, (window, args) =>
+      options.iconCollections!.page(window, args[0]));
+    handle(iconChannels.safetyPage, 1, (_window, args) =>
+      options.iconCollections!.safetyPage(args[0]));
     handle(iconChannels.acceptLibrary, 1, (window, args) =>
       options.iconCollections!.acceptLibrary(window, args[0]));
     handle(iconChannels.loadAccepted, 2, (_window, args) =>
-      options.iconCollections!.loadAcceptedPack(args[0], args[1]));
+      options.iconCollections!.loadAcceptedSummary(args[0], args[1]));
+  }
+
+  function isIconCollectionSnapshot(value: unknown): value is import("../shared/pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 {
+    return typeof value === "object" && value !== null &&
+      "kind" in value && value.kind === "icon-collection" &&
+      "workspaceId" in value;
   }
 
   function isPackRead(channel: string): boolean {

@@ -54,6 +54,7 @@ export interface DirectorIpcOptions {
     readonly DirectorDecisionRecord[];
   copilotStatus(): CopilotStatus;
   onInvalidate(revision: number): void;
+  onProjectionReady?(projection: DirectorProjection): void;
   now?: () => number;
   coverageTtlMs?: number;
 }
@@ -78,13 +79,52 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
 
   const load = async (): Promise<DirectorProjection> => {
     const resultRevision = ++revision;
-    const timeline = await Promise.resolve(options.listDirectorTimeline?.() ?? []).catch(() => []);
+    const timelineValue = options.listDirectorTimeline?.() ?? [];
+    const timelinePromise = Promise.resolve(timelineValue).catch(() => []);
+    const readyTimeline = Array.isArray(timelineValue) ? timelineValue : null;
+    const timeline: readonly DirectorTimelineEntry[] = [];
+    const publish = (
+      loaded: Awaited<ReturnType<typeof loadProjects>> | Awaited<ReturnType<typeof loadPacks>>,
+    ) => {
+      options.onProjectionReady?.({
+        revision: resultRevision,
+        coverage: [coverageWithExpiry(
+          loaded.coverage,
+          options.now?.() ?? Date.now(),
+          options.coverageTtlMs ?? 30_000,
+        )],
+        owners: loaded.owners,
+        work: loaded.work,
+      });
+    };
+    const projectsPromise = loadProjects(options, timeline).then((loaded) => {
+      publish(loaded);
+      return loaded;
+    });
+    const packsPromise = loadPacks(options, timeline).then((loaded) => {
+      publish(loaded);
+      return loaded;
+    });
     const [projects, packs, decisions] = await Promise.all([
-      loadProjects(options, timeline),
-      loadPacks(options, timeline),
+      projectsPromise,
+      packsPromise,
       Promise.resolve(options.listPendingDecisions?.() ?? []).catch(() => []),
     ]);
     addPendingDecisions(projects, packs, decisions);
+    if (readyTimeline) addTimelineEntries(projects, packs, readyTimeline);
+    void Promise.all([projectsPromise, packsPromise, timelinePromise]).then((
+      [timelineProjects, timelinePacks, loadedTimeline],
+    ) => {
+      if (!loadedTimeline.length) return;
+      addTimelineEntries(timelineProjects, timelinePacks, loadedTimeline);
+      options.onProjectionReady?.({
+        revision: resultRevision,
+        coverage: [timelineProjects.coverage, timelinePacks.coverage].map((item) =>
+          coverageWithExpiry(item, options.now?.() ?? Date.now(), options.coverageTtlMs ?? 30_000)),
+        owners: [...timelineProjects.owners, ...timelinePacks.owners],
+        work: [...timelineProjects.work, ...timelinePacks.work],
+      });
+    });
     const now = options.now?.() ?? Date.now();
     const coverage = [projects.coverage, packs.coverage].map((item) =>
       coverageWithExpiry(item, now, options.coverageTtlMs ?? 30_000));
@@ -101,6 +141,44 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
   });
 
   return { invalidate, load };
+}
+
+function addTimelineEntries(
+  projects: { owners: DirectorOwner[]; work: DirectorWorkRow[] },
+  packs: { owners: DirectorOwner[]; work: DirectorWorkRow[] },
+  timeline: readonly DirectorTimelineEntry[],
+): void {
+  for (const entry of timeline) {
+    const target = entry.ownerKind === "pack" ? packs : projects;
+    let owner = target.owners.find((item) => item.id === entry.ownerId);
+    if (!owner) {
+      owner = {
+        id: entry.ownerId,
+        kind: entry.ownerKind,
+        label: entry.ownerLabel,
+        routeKey: entry.routeKey,
+        source: entry.ownerKind === "pack" ? "packs" : "projects",
+        lifecycle: entry.ownerKind === "pack" ? "draft" : "closed",
+        state: timelineWorkState(entry),
+        availability: "current",
+        lastUpdatedAt: entry.updatedAt,
+        ...(entry.ownerKind === "project"
+          ? { ownerEpoch: `${entry.ownerId}:timeline`, editions: [] }
+          : {}),
+      };
+      target.owners.push(owner);
+    }
+    const row = directorTimelineWorkRow(entry);
+    const placeholderIndex = target.work.findIndex((item) =>
+      item.ownerId === entry.ownerId && item.id.endsWith(":workspace"));
+    if (placeholderIndex >= 0) target.work.splice(placeholderIndex, 1);
+    if (!target.work.some((item) => item.id === row.id)) target.work.push(row);
+    if (owner.state !== "needs-you" &&
+        ["running", "needs-review", "failed", "interrupted"].includes(row.state)) {
+      owner.state = row.state;
+    }
+    if (entry.updatedAt > owner.lastUpdatedAt) owner.lastUpdatedAt = entry.updatedAt;
+  }
 }
 
 function addPendingDecisions(
@@ -171,16 +249,17 @@ async function loadProjects(
   try {
     const recent = await options.listRecentProjects();
     if (recent.error) reasons.push(recent.error);
-    for (const entry of recent.entries) {
+    const resolved = await Promise.all(recent.entries.map(async (entry) => {
       const context = open && sameIdentity(open.filePath, entry.projectFilePath)
         ? open
         : await options.resolveProject(entry).catch((error: unknown) => {
           reasons.push(safeReason(error));
           return null;
         });
-      if (context && !candidates.has(context.project.id)) {
-        candidates.set(context.project.id, entry);
-      }
+      return { entry, context };
+    }));
+    for (const { entry, context } of resolved) {
+      if (context && !candidates.has(context.project.id)) candidates.set(context.project.id, entry);
     }
   } catch (error) {
     reasons.push(safeReason(error));
@@ -189,11 +268,21 @@ async function loadProjects(
   const owners: DirectorOwner[] = [];
   const work: DirectorWorkRow[] = [];
   const liveActivity = options.getPackBrowserActivity?.() ?? null;
-  for (const [projectId, entry] of candidates) {
+  const contexts = await Promise.all([...candidates].map(async ([projectId, entry]) => {
     try {
       const context = open?.project.id === projectId
         ? open
         : await options.resolveProject(entry);
+      return { projectId, context, entry };
+    } catch (error) {
+      reasons.push(safeReason(error));
+      return null;
+    }
+  }));
+  await Promise.all(contexts.map(async (candidate) => {
+    if (!candidate) return;
+    const { projectId, context } = candidate;
+    try {
       await options.agentTasks.refresh(context).catch((error: unknown) => {
         reasons.push(safeReason(error));
       });
@@ -202,7 +291,7 @@ async function loadProjects(
       const unfinished = records.filter(isVerifiedUnfinishedProjectRecord);
       const ownerTimeline = timeline.filter((entry) =>
         entry.ownerKind === "project" && entry.ownerId === projectId);
-      if (!isOpen && unfinished.length === 0 && ownerTimeline.length === 0) continue;
+      if (!isOpen && unfinished.length === 0 && ownerTimeline.length === 0) return;
       const visible = isOpen ? records : unfinished;
       const state = explicitOffline(options.copilotStatus())
         ? "offline"
@@ -238,7 +327,7 @@ async function loadProjects(
     } catch (error) {
       reasons.push(safeReason(error));
     }
-  }
+  }));
   const availability = explicitOffline(options.copilotStatus()) ? "offline" : "current";
   return {
     coverage: sourceCoverage("projects", reasons, availability),

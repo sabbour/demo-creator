@@ -83,6 +83,7 @@
       "dist/main/pack-build-worker.js",
       "dist/main/package.json",
       "dist/main/pack-build-worker.manifest.json",
+      "dist/main/file-download-worker.js",
       "dist/main/pack-runtime/**/*",
       "dist/renderer/pack-preview-bootstrap.js",
       "dist/preload/pack-preview.cjs",

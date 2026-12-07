@@ -24,6 +24,10 @@ and [Linked-file icon sources](#linked-file-icon-sources).
 See [ADR 0029](../architecture/decisions/0029-bounded-tools-for-download-based-icon-sources.md)
 and [Download-based icon sources](#download-based-icon-sources).
 
+**App-managed file downloads and archive extraction amendment:** Accepted.
+**Acceptance:** Planned. See [ADR 0045](../architecture/decisions/0045-sandbox-file-downloads-and-archive-extraction.md)
+and [App-managed file downloads](#app-managed-file-downloads-proposed).
+
 **Large icon libraries and npm archives amendment:** Proposed.
 **Acceptance:** Planned. See [Download-based icon sources](#download-based-icon-sources)
 and [Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed).
@@ -608,6 +612,9 @@ decision before another download.
 
 ### Linked-file icon sources
 
+For the proposed replacement of host transfer and acquisition probe steps,
+see [App-managed file downloads](#app-managed-file-downloads-proposed).
+
 **Product direction:** Accepted. **Acceptance:** Planned.
 
 Some sources list icon files as links, for example a file or folder listing,
@@ -682,7 +689,65 @@ turn queued a download, main runs that download instead. In the Pack stage,
 tool-availability line to each task's instructions that names the tools the
 task text mentions but the task does not have.
 
+### App-managed file downloads (Proposed)
+
+This amendment applies across Demo Creator, not just to Packs. It changes
+where the app retrieves file bytes and opens archives. It takes precedence
+over host transfer, archive reader, and browser acquisition probe steps in
+the earlier icon source contracts below. The Pack tools, source evidence,
+and import rules stay in place.
+
+1. **Authorize the job.** Electron main applies the feature's existing
+   approval rules. The sandbox asks Main before contacting each new
+   origin, including redirect destinations. Main checks the current owner,
+   source, and permission before each new origin and rechecks permission
+   before import. The worker applies the feature's address safety checks
+   before sending a request. For Packs, verify a public address, pin the
+   connection to it, and block protocol downgrades. Main applies the existing
+   [redirect guidance](#tool-contracts) and per-site approval rules. A
+   permitted origin can proceed without another prompt. A saved denial,
+   rejected approval, unsafe destination, or stale binding stops the
+   request before contact. **Allow all** changes the approval decision,
+   not the sandbox or safety checks. Pause the transfer timer while
+   waiting for author approval.
+2. **Retrieve and extract in the sandbox.** Run file transfers in the
+   dedicated MXC worker, not the browser, Main, or the offline workspace
+   tools. Treat a probe that loads a linked file to learn its byte host as
+   a file transfer. Keep normal page rendering and passive evidence from
+   approved page loads separate. Open, index, and extract archives in
+   the sandbox, including local ZIP imports. Keep the
+   [Pack limits](#limits-and-scratch-lifecycle) and each other feature's
+   existing size, time, integrity, and format checks. Enforce limits as
+   data arrives or expands, before an output exceeds its budget.
+3. **Validate and import.** Main assigns each job a private scratch
+   directory outside the feature's store. The worker exposes bounded
+   results from its designated output area. Main checks that the worker
+   and its child processes can no longer modify that output before reading
+   it. Reject paths outside the job output area, links, junctions,
+   unexpected files, and size or type mismatches.
+   Apply existing integrity and content checks before import, including
+   SVG safety checks and raster validation for icons. Main never downloads
+   the file or parses the source archive. Keep accepted content in the
+   feature's existing store, not in sandbox scratch.
+4. **Stop and clean up.** If isolation is unavailable, block the operation
+   without a host fallback. If the job is denied, cancelled, fails, or
+   becomes stale, stop the worker and leave committed content unchanged.
+   Do not expose or reuse partial output. Invalidate affected handles.
+   Remove output after import or when its bound request ends. Clean stale
+   output on startup. If the process tree does not stop or cleanup fails,
+   report cleanup pending. Do not import from or reuse output marked
+   for cleanup. A cleanup failure after a valid import does not undo
+   the committed result.
+
+The shared boundary covers [Project reference images](./demo-authoring-pipeline.md),
+[Pack Exchange](./product-packs.md#pack-exchange-in-the-library-accepted),
+and voice files. Ordinary page loading, metadata-only requests, browser
+capture, and downloads in an external browser keep their current paths.
+
 ### Download-based icon sources
+
+For the proposed replacement of Main's file transfer, archive reader, and
+scratch ownership, see [App-managed file downloads](#app-managed-file-downloads-proposed).
 
 An icon site can publish original icons in a downloadable file instead of
 showing a grid or listing individual icons. Grid and linked-file discovery
@@ -930,9 +995,9 @@ unchanged. A successful import does not build or accept the Pack.
 | Resource | Limit and enforcement |
 | --- | --- |
 | Network | 5 redirects. Stop with `TIMEOUT` after 10 seconds without a response or additional body data while the request is active. Reset the timer when body data arrives. Downloads have no total elapsed-time limit. **Stop** still cancels the transfer. Require an identity-encoded HTTP response. Check the declared length before writing and count actual bytes as they arrive, even without `Content-Length`. |
-| Download and scratch storage | 256 MiB per ZIP or `.tgz` and 32 MiB per standalone icon. MiB means 1,048,576 bytes. Cap scratch at 512 MiB per Pack and 1 GiB across all Packs, including incomplete writes and staged icons, with up to 4 top-level downloads and 1 active fetch, archive operation, or import per Pack (concurrent calls serialize in a 60-second queue before returning `BUSY`). Charge staged bytes before writing. Reject over-budget operations rather than evicting a file during use. |
+| Download and scratch storage | 512 MiB per ZIP or `.tgz` and 32 MiB per standalone icon. MiB means 1,048,576 bytes. Wait up to 120 seconds for the first response, then require data every 10 seconds while the transfer is active. Cap scratch at 1 GiB per Pack and 2 GiB across all Packs, including incomplete writes and staged icons, with up to 4 top-level downloads and 1 active fetch, archive operation, or import per Pack (concurrent calls serialize in a 60-second queue before returning `BUSY`). Charge staged bytes before writing. Reject over-budget operations rather than evicting a file during use. |
 | Archive entry count | At most 200,000 entries across the top-level archive and its opened descendants. Count every entry before filtering, including directories, non-icon files, and tar metadata records. An entry limit failure returns `ARCHIVE_LIMIT`, not a partial index. |
-| Archive expansion | Keep 256 MiB expanded bytes across a top-level archive and its opened descendants, and 32 MiB expanded bytes per entry. Check declared sizes and actual output. For ZIP, keep the 200:1 expanded-to-compressed limit per entry and per archive; a nonempty entry with zero compressed bytes fails. For `.tgz`, enforce 200:1 for the whole gzip stream, because tar members have no separate compressed sizes. Count all output, including tar headers, padding, and skipped files. Enforce these bounds during each streaming pass. Do not reset the tree budget for each embedded ZIP. |
+| Archive expansion | Keep 1 GiB expanded bytes across a top-level archive and its opened descendants, and 32 MiB expanded bytes per entry. Check declared sizes and actual output. For ZIP, keep the 200:1 expanded-to-compressed limit per entry and per archive; a nonempty entry with zero compressed bytes fails. For `.tgz`, enforce 200:1 for the whole gzip stream, because tar members have no separate compressed sizes. Count all output, including tar headers, padding, and skipped files. Enforce these bounds during each streaming pass. Do not reset the tree budget for each embedded ZIP. |
 | Nesting and paths | 2 archive levels for ZIP: a downloaded ZIP and its embedded ZIP files. Refuse to open any deeper ZIP. Allow at most 16 directory levels and 240 characters per relative path. Reject absolute, drive, or network paths; `.` or `..` segments; backslashes; Windows device names and invalid characters; trailing dots or spaces; and paths that collide after case folding and Unicode normalization. Reject file-directory conflicts, symbolic links, hard links, devices, and other special entries. |
 | Tool input and output | Return at most 64 entries per list page and 16 categories per plan summary, with the highest counts first. Allow at most 256 exact entry IDs or paths, or 32 entries per prefix, glob, or variant-folder list. A rule-based plan can select up to the collection limit without sending one ID per icon. |
 | Inventory | Use the proposed [Icon Pack capacity](./product-pack-format.md#icon-pack-capacity-proposed). Count icons and bytes already in the draft. |
@@ -1146,6 +1211,9 @@ Windows tests cover OS enforcement.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| File transfer and archive handling run only in the sandbox. | Trace Pack archive, linked icon, reference image, and Pack Exchange transfers, plus local ZIP extraction. Apply the same check to pinned voice downloads before enabling that path. Check that network file reads and archive indexing and extraction run in the sandbox. Make MXC unavailable and check that the operation stops without opening a host connection or archive reader. | Planned |
+| Main approves each new download origin before the worker connects. | Use two controlled origins. Redirect to the second and hold the approval. Check that it receives no request until Main permits it. Deny, revoke, or cancel the job before the next connection and check that no request reaches the blocked origin. Repeat with a permitted origin and with **Allow all**. | Planned |
+| Main imports only validated sandbox output and cleans up failed jobs. | Supply valid output, a link or escaped path, a mismatched type, oversized data, and an unsafe SVG. Check that only output allowed by the existing import rules enters the feature's store. Stop a partial job and simulate cleanup failure and restart. Check that Main does not reuse the output or its handles and that cleanup retries. | Planned |
 | An authorized Pack run browses while Browser is hidden. | In the packaged Windows app, start a Pack run from Chief Director and stay in **Decision inbox**. Verify that `browser_open_tab` and a subsequent page action succeed without a view change. Use **Open browser** from **Active work**, hide the pane during another action, and reopen it. Verify the same run, session, page, and history, with no reload, repeated action, or lost share. | Planned |
 | Active work shows current, safe browser activity. | Navigate between approved fixture pages. Verify the owning row updates and the old thumbnail clears. Supply an eligible snapshot, then repeat with capture unavailable; verify the row still reports browsing without an image. Reject stale, foreign-owner, unapproved and signed-in image updates and a stale **Open browser** action. | Planned |
 | Background browsing preserves access and author controls. | While Browser is hidden, deny a new site and test blocked URLs, redirects, frames, downloads, and credential fields. Verify no protected action or data is returned. Test a signed-in author target with **Allow all** both off and on; verify no background action and no automatic view switch. Verify **Take over** requires a visible pane and drains agent input before manual input starts. Use **Stop** from **Active work** while hidden and verify that no further browser action is admitted. | Planned |

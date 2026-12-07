@@ -5599,7 +5599,7 @@ export class BrowserAgentControl {
             return JSON.stringify({ candidates, note: "Selectors identify a possible acquisition proposal. No bytes were downloaded." });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_discover_icon_inventory",
-        "Discover up to 10,000 icons without downloading bytes. With the default source, the host collects visible IMG and SVG icons across categories, scrolling, and pagination. With source linkedFiles, the host collects icon files that the page links to, such as a file or folder listing, and can follow subfolders. The host records source evidence, assigns unique Pack names, and reports duplicate counts and count gaps. Use the returned inventory for the one pack_download_icons call.",
+        "Discover up to 32,000 icons without downloading bytes. With the default source, the host collects visible IMG and SVG icons across categories, scrolling, and pagination. With source linkedFiles, the host collects icon files that the page links to, such as a file or folder listing, and can follow subfolders. The host records source evidence, assigns unique Pack names, and reports duplicate counts and count gaps. Use the returned inventory for the one pack_download_icons call.",
         {
           tabId,
           source: {
@@ -8127,6 +8127,7 @@ export function isSameApprovedSite(requestedUrl: string, landedUrl: string): boo
         left.username || left.password || right.username || right.password) {
       return false;
     }
+
     if (left.protocol === "https:" && right.protocol === "http:") return false;
     if (left.port !== right.port) return false;
     if ((left.port !== "" || right.port !== "") && left.protocol !== right.protocol) {

@@ -679,7 +679,8 @@ function createHarness(): {
     "openSidebarPackChat", "startNewPackFromSidebar",
     "refreshLibraryConversationItems", "refreshPackWorkspaceInventory", "refreshPackIconInventory",
     "refreshAcceptedPackInventory", "renderSidebarPreservingFocus",
-    "startupElapsedText", "sidebarPackNavigationReady", "startupWaitStatus",
+    "startupElapsedText", "sidebarPackNavigationReady", "startupWaitStatus", "startupSourceStatus",
+    "startupSourcesPending", "startupSourceStatuses",
     "stableSidebarProjectOrder", "projectPathIdentity", "refreshRecentProjects",
     "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
     "bindProjectTreeKeyboard", "focusParentTreeControl",
@@ -689,6 +690,58 @@ function createHarness(): {
     "updatePlanReviewControls", "markReviewed", "clearCueDrag", "moveAction",
     "moveActionToIndex", "clearActionDrag", "removeCue", "removeAction", "changed"
   ]);
+  Object.assign(context, {
+    forceDirectorThreadToBottom: false,
+    syncSidebarCollapseMode() {},
+    queueChatHistoryBottom() {},
+    parkFluentControlsBeforeReplace() {},
+    chatComposerParking: new FixtureElement("div", document),
+    composerSettings: {
+      host: new FixtureElement("div", document),
+      update() {},
+    },
+    copilotUsageControl: new FixtureElement("div", document),
+    chatMicrophoneHost: new FixtureElement("div", document),
+    chatVoiceStatusRow: new FixtureElement("div", document),
+    chatVoiceReview: new FixtureElement("div", document),
+    directorLoadError: "",
+    directorLoading: false,
+    directorSelectedWorkerAttemptId: null,
+    directorWorkers: { plans: [], attempts: [], approvals: [] },
+    directorTimeline: { revision: 0, entries: [], queue: [] },
+    buildDirectorTargetOptions: () => [],
+    directorSelectedTargetKey: null,
+    directorSelectedTargetKeyForDraft: () => null,
+    directorDrafts: { get: () => "", set() {} },
+    directorVisibleTimelineEntries: () => [],
+    directorCreation: { state: null, prepared: null, pending: false },
+    directorPreparedSend: null,
+    directorCreationRouteMessage: "",
+    directorCreationResultMessage: "",
+    directorSendPending: false,
+    directorSendError: "",
+    directorComposerComposing: false,
+    checkingCopilot: false,
+    copilotReady: true,
+    modelChoices: [],
+    selectedModelId: "",
+    selectedReasoningEffort: "",
+    localVoiceController: null,
+    packBrowserAllSitesEnabled: false,
+    directorExecutionMode: "agent",
+    resizeDirectorComposer() {},
+    selectComposerModel() {},
+    selectComposerEffort() {},
+    getPackSlashCommandSuggestions: () => [],
+    renderCopilotUsage() {},
+    renderVoiceControllerUi() {},
+    restoreScrollHostPosition() {},
+    renderChatMarkdown: (value: string) => {
+      const host = new FixtureElement("div", document);
+      host.textContent = value;
+      return host;
+    },
+  });
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter(statement => {
     if (ts.isFunctionDeclaration(statement) && statement.name) return names.has(statement.name.text);
@@ -1526,16 +1579,18 @@ test("Pack rows render when accepted inventory is ready but stay gated for draft
   assert.equal(openedWorkspace, "workspace-azure");
 });
 
-test("Pack sidebar shows one first-load line and stays quiet when listed Packs reload", () => {
+test("Pack sidebar shows one first-load line per source and stays quiet when listed Packs reload", () => {
   const harness = createHarness();
   const packText = () => harness.sidebar.querySelector("#sidebar-pack-flyout")?.textContent ?? "";
   harness.context.libraryConversationLoading = true;
   harness.context.libraryIconLoading = true;
   harness.context.libraryAcceptedLoading = true;
   harness.api.renderSidebar();
-  assert.equal(packText().match(/Loading/gu)?.length, 1);
-  assert.match(packText(), /Loading Packs…/u);
-  assert.doesNotMatch(packText(), /elapsed/u);
+  assert.equal(packText().match(/Loading/gu)?.length, 3);
+  assert.match(packText(), /Loading Pack drafts…/u);
+  assert.match(packText(), /Loading icon Packs…/u);
+  assert.match(packText(), /Loading accepted Packs…/u);
+  assert.match(packText(), /elapsed/u);
 
   harness.context.libraryAcceptedItems = [{
     packId: "pack-azure",

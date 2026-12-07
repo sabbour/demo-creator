@@ -72,6 +72,7 @@ checks.
 
 ## Related decisions
 
+- [ADR 0045](./0045-sandbox-file-downloads-and-archive-extraction.md) defines a separate download and archive worker. Workspace tools stay offline, and Main validates worker output.
 - [ADR 0010: Electron and Copilot SDK](0010-m1-electron-and-copilot-sdk.md) establishes the app runtime.
 - [ADR 0014: Authenticated reference capture](0014-authenticated-reference-capture.md) establishes authenticated browser capture.
 - [ADR 0016: Local portable permission policy](0016-local-portable-permission-policy.md) establishes scoped permissions and sandbox probes.

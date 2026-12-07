@@ -135,8 +135,8 @@ import {
 import type { StagedImageAnnotations } from "../shared/image-annotations.js";
 import type { AutosaveState } from "../shared/autosave.js";
 import {
-  acceptDirectorProjection,
   expireDirectorProjection,
+  mergeDirectorProjection,
   type DirectorPreparedSend,
   type DirectorProjection,
   type DirectorOwner,
@@ -418,6 +418,21 @@ function renderChatRecipient(): void {
                 "The Pack Chat recipient could not be changed.",
               );
               renderChatPanel();
+            });
+            window.demoCreator.onDirectorProjectionReady((projection) => {
+              directorProjection = mergeDirectorProjection(
+                directorProjection,
+                expireDirectorProjection(projection),
+              );
+              if (projection.coverage.length) {
+                const sources = new Set(directorProjection.coverage.map((item) => item.source));
+                if (sources.has("projects") && sources.has("packs")) {
+                  directorLoading = false;
+                  directorLoadSucceeded = true;
+                  recordStartupSourceTiming("director", directorLoadStartedAt, "ready");
+                }
+              }
+              if (isHomeDestination()) renderContent();
             });
         },
         { className: "button button-quiet chat-recipient-action" },
@@ -1176,6 +1191,83 @@ function startupWaitStatus(label: string, startedAt: number, className = "startu
   return status;
 }
 
+function startupSourceStatuses(className: string): HTMLElement {
+  const statuses = document.createElement("div");
+  statuses.className = "startup-source-statuses";
+  statuses.append(
+    startupSourceStatus(
+      "saved work",
+      directorLoading,
+      directorLoadSucceeded,
+      directorLoadStartedAt,
+      className,
+    ),
+    startupSourceStatus(
+      "current draft",
+      libraryConversationLoading,
+      libraryConversationLoadSucceeded,
+      libraryConversationLoadStartedAt,
+      className,
+    ),
+    startupSourceStatus(
+      "accepted Packs",
+      libraryAcceptedLoading,
+      libraryAcceptedLoadSucceeded,
+      libraryAcceptedLoadStartedAt,
+      className,
+    ),
+    startupSourceStatus(
+      "icons",
+      libraryIconLoading,
+      libraryIconLoadSucceeded,
+      libraryIconLoadStartedAt,
+      className,
+    ),
+    startupSourceStatus(
+      "recent projects",
+      recentProjectsLoading,
+      !recentProjectsError,
+      recentProjectsLoadStartedAt,
+      className,
+    ),
+  );
+  return statuses;
+}
+
+function startupSourcesPending(): boolean {
+  return directorLoading ||
+    libraryConversationLoading ||
+    libraryAcceptedLoading ||
+    libraryIconLoading ||
+    recentProjectsLoading;
+}
+
+function startupProgressPanel(): HTMLElement | null {
+  if (!startupSourcesPending()) return null;
+  const panel = document.createElement("section");
+  panel.className = "startup-progress-panel";
+  panel.setAttribute("aria-label", "Startup progress");
+  panel.setAttribute("aria-busy", "true");
+  panel.append(
+    textElement("h2", "Loading saved work"),
+    startupSourceStatuses("startup-progress-status"),
+  );
+  return panel;
+}
+
+function startupSourceStatus(
+  label: string,
+  loading: boolean,
+  succeeded: boolean,
+  startedAt: number,
+  className: string,
+): HTMLElement {
+  if (loading) return startupWaitStatus(`Loading ${label}…`, startedAt, className);
+  const status = textElement("p", succeeded ? `${label} ready` : `${label} unavailable`, className);
+  status.dataset.startupSource = label;
+  return status;
+}
+
 function updateStartupElapsedStatuses(): void {
   for (const status of Array.from(
     document.querySelectorAll<HTMLElement>("[data-startup-waiting]"),
@@ -1243,7 +1335,7 @@ async function refreshDirectorProjection(): Promise<void> {
   try {
     const incoming = expireDirectorProjection(await window.demoCreator.loadDirectorProjection());
     if (generation !== directorLoadGeneration) return;
-    directorProjection = acceptDirectorProjection(directorProjection, incoming);
+    directorProjection = mergeDirectorProjection(directorProjection, incoming);
     directorLoadSucceeded = true;
     if (incoming.owners.length || incoming.work.length) recordStartupFirstData();
     setNotice("");
@@ -2088,6 +2180,7 @@ async function refreshPackWorkspaceInventory(): Promise<void> {
     if (generation === packWorkspaceInventoryGeneration) {
       libraryConversationLoading = false;
       renderSidebarPreservingFocus();
+      if (isHomeDestination()) renderContent();
     }
   }
 }
@@ -2118,6 +2211,7 @@ async function refreshPackIconInventory(): Promise<void> {
     if (generation === packIconInventoryGeneration) {
       libraryIconLoading = false;
       renderSidebarPreservingFocus();
+      if (isHomeDestination()) renderContent();
     }
   }
 }
@@ -2148,6 +2242,7 @@ async function refreshAcceptedPackInventory(): Promise<void> {
     if (generation === acceptedPackInventoryGeneration) {
       libraryAcceptedLoading = false;
       renderSidebarPreservingFocus();
+      if (isHomeDestination()) renderContent();
     }
   }
 }
@@ -4042,6 +4137,7 @@ let chatPanelWidth = 480;
 let chatPanelHeight = 320;
 let recentProjects: RecentProject[] = [];
 let recentProjectsLoading = true;
+let recentProjectsLoadStartedAt = performance.now();
 let recentProjectsError: string | null = null;
 let settingsProjectFilePath: string | null = null;
 let settingsProjectState: ProjectSettingsState | null = null;
@@ -15964,7 +16060,6 @@ function renderSidebar(): void {
   });
   const packInventoryLoading = libraryConversationLoading || libraryIconLoading ||
     libraryAcceptedLoading;
-  // A reload of rows that are already shown stays silent.
   if (packInventoryLoading && !packRows.length) {
     packsList.append(textElement("p", "Loading Packs…", "sidebar-empty"));
   } else if (!packRows.length && !libraryConversationLoading && !libraryIconLoading &&
@@ -16021,8 +16116,13 @@ function renderSidebar(): void {
   sidebar.append(projectList);
   const entries = recentProjects.filter(entry => !isActiveProjectPath(entry.projectFilePath));
   for (const entry of entries) projectList.append(recentProjectTreeRow(entry));
-  if (recentProjectsLoading || recentProjectsError) projectList.append(textElement("p",
-    recentProjectsLoading ? "Loading projects…" : recentProjectsError!, "sidebar-empty"));
+  if (recentProjectsLoading || recentProjectsError) {
+    projectList.append(textElement(
+      "p",
+      recentProjectsLoading ? "Loading projects…" : recentProjectsError!,
+      "sidebar-empty",
+    ));
+  }
   if (!project) {
     if (!recentProjects.length && !recentProjectsLoading) projectList.append(textElement("p", "No projects yet.", "sidebar-empty"));
     renderSettingsFooter();
@@ -17315,6 +17415,8 @@ function renderContent(): void {
     const page = document.createElement("div");
     page.className = "page director-page";
     const destination = directorNavigation.find((item) => item.id === directorDestination)!;
+    const startupPanel = startupProgressPanel();
+    if (startupPanel && directorDestination !== "chief-director") page.append(startupPanel);
     if (directorLoadError) {
       const errors = document.createElement("div");
       errors.className = "director-load-error";
@@ -17334,13 +17436,6 @@ function renderContent(): void {
         textElement("p", directorDestinationDescription(directorDestination)),
       );
       page.append(header);
-      if (directorLoading) {
-        page.append(startupWaitStatus(
-          "Loading saved work…",
-          directorLoadStartedAt,
-          "director-empty",
-        ));
-      }
       if (directorDestination === "active-work") page.append(renderDirectorActiveWork());
       else if (directorDestination === "decision-inbox") page.append(renderDirectorDecisions());
       else if (directorDestination === "task-board") page.append(renderDirectorBoard());
@@ -17453,6 +17548,8 @@ function renderContent(): void {
     if (child) return renderDirectorWorkerChildSession(child);
     const layout = document.createElement("div");
     layout.className = "director-welcome director-mock-split";
+    const startupPanel = startupProgressPanel();
+    if (startupPanel) layout.append(startupPanel);
 
     const targetOptions = buildDirectorTargetOptions(directorProjection);
     // Only an explicit @-reference sets a target hint. The main process Director chooses the owner.
@@ -17927,13 +18024,6 @@ function renderContent(): void {
       textElement("p", "Projects and Library Packs"),
     );
     glance.append(glanceHead);
-    if (directorLoading) {
-      glance.append(startupWaitStatus(
-        "Loading saved work…",
-        directorLoadStartedAt,
-        "director-startup-status",
-      ));
-    }
     if (directorProjection) {
       glance.append(
         directorSection("Recent sessions", renderDirectorRecentSessions()),
@@ -24107,6 +24197,10 @@ async function withProjectTransition(action: () => Promise<void>): Promise<void>
 }
 
 async function refreshRecentProjects(): Promise<RecentProjectsResult> {
+  recentProjectsLoading = true;
+  recentProjectsLoadStartedAt = performance.now();
+  if (isHomeDestination()) renderContent();
+  renderSidebar();
   try {
     const result = await window.demoCreator.getRecentProjects();
     recentProjects = stableSidebarProjectOrder(recentProjects, result.entries);

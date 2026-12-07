@@ -42,7 +42,7 @@ import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStat
 import { packPreviewLayoutChannel, packPreviewLayoutSchemaV1 } from "../shared/pack-preview-layout.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackIntakeStateV1 } from "../shared/pack-intake.js";
-import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
+import type { PackIconCollectionBrowserSnapshotV2 } from "../shared/pack-icon-collection.js";
 import {
   sdkCanvasNavigationAckChannel,
   sdkCanvasNavigationChannel,
@@ -123,6 +123,10 @@ const api: DesktopApi = {
   loadPackIconCollection: (id) => ipcRenderer.invoke(iconPackChannels.load, id),
   getPackIconCollection: () => ipcRenderer.invoke(iconPackChannels.current),
   listPackIconCollectionDrafts: () => ipcRenderer.invoke(iconPackChannels.listDrafts),
+  pagePackIconCollection: (request) => ipcRenderer.invoke(iconPackChannels.page, request),
+  removePackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.removeAssets, request),
+  restorePackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.restoreAssets, request),
+  pagePackIconSafety: (request) => ipcRenderer.invoke(iconPackChannels.safetyPage, request),
   closePackIconCollection: (binding) => ipcRenderer.invoke(iconPackChannels.close, binding),
   addPackIconFiles: (request) => ipcRenderer.invoke(iconPackChannels.addFiles, request),
   selectPackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.selectAssets, request),
@@ -137,7 +141,7 @@ const api: DesktopApi = {
   loadAcceptedPackIconCollection: (id, version) =>
     ipcRenderer.invoke(iconPackChannels.loadAccepted, id, version),
   onPackIconCollectionChanged: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackIconCollectionWorkspaceSnapshotV2) => listener(snapshot);
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackIconCollectionBrowserSnapshotV2) => listener(snapshot);
     ipcRenderer.on(iconPackChannels.changed, handler);
     return () => ipcRenderer.removeListener(iconPackChannels.changed, handler);
   },
@@ -428,6 +432,12 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener("conversation:records-changed", handler);
   },
   loadDirectorProjection: () => ipcRenderer.invoke(directorIpcChannels.load),
+  onDirectorProjectionReady: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, projection: import("../shared/director.js").DirectorProjection) =>
+      listener(projection);
+    ipcRenderer.on(directorIpcChannels.projectionReady, handler);
+    return () => ipcRenderer.removeListener(directorIpcChannels.projectionReady, handler);
+  },
   listDirectorBoard: (retry?: boolean) =>
     ipcRenderer.invoke(directorBoardIpcChannels.list, retry),
   enqueueDirectorTicket: (request) =>

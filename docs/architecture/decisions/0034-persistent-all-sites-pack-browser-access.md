@@ -120,6 +120,7 @@ and [Product Packs](../../specs/product-packs.md#simplified-pack-flow).
 
 ## Related decisions
 
+- [ADR 0045](./0045-sandbox-file-downloads-and-archive-extraction.md) keeps **Tool permissions → Allow all** decisions in Main for sandboxed downloads.
 - [ADR 0016: Local portable permission policy](./0016-local-portable-permission-policy.md)
   continues to govern `PermissionService` capabilities separately.
 - [ADR 0019: Main-owned live browser control](./0019-main-owned-live-browser-control.md)

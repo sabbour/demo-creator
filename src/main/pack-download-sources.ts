@@ -29,6 +29,7 @@ import {
   safeOrigin,
 } from "./browser-agent-control.js";
 import { rasterDimensions } from "./raster-image.js";
+import type { FileDownloadSandbox } from "./file-download-sandbox.js";
 import type { ReferenceBrowserWindow } from "./reference-browser.js";
 import {
   renderSafeSvg,
@@ -38,13 +39,14 @@ import {
 } from "./safe-media.js";
 
 export const DOWNLOAD_SOURCE_LIMITS = Object.freeze({
-  maxZipBytes: 256 * 1024 * 1024,
+  maxZipBytes: 512 * 1024 * 1024,
   maxStandaloneIconBytes: 32 * 1024 * 1024,
-  maxPackScratchBytes: 512 * 1024 * 1024,
-  maxGlobalScratchBytes: 1024 * 1024 * 1024,
+  maxPackScratchBytes: 1024 * 1024 * 1024,
+  maxGlobalScratchBytes: 2 * 1024 * 1024 * 1024,
   maxTopLevelDownloads: 4,
   maxRedirects: 5,
   inactivityTimeoutMs: 10_000,
+  firstResponseTimeoutMs: 120_000,
   operationQueueTimeoutMs: 60_000,
   maxPlanExactEntryIds: 256,
   maxPlanRuleItems: 32,
@@ -306,12 +308,14 @@ export interface PackDownloadSourceServiceOptions {
   resolveWorkspaceContext(window: ReferenceBrowserWindow): PackDownloadWorkspaceContext | null;
   decodeImage(bytes: Uint8Array): { width: number; height: number } | null;
   removeEntry?(targetPath: string): Promise<void>;
+  fileDownloadSandbox?: FileDownloadSandbox;
   limits?: Partial<{
     maxZipBytes: number;
     maxStandaloneIconBytes: number;
     maxPackScratchBytes: number;
     maxGlobalScratchBytes: number;
     inactivityTimeoutMs: number;
+    firstResponseTimeoutMs: number;
     operationQueueTimeoutMs: number;
   }>;
 }
@@ -329,6 +333,7 @@ interface DownloadedSourceFile {
   readonly sanitizedPageUrl: string;
   readonly pageOrigin: string;
   readonly targetOrigin: string;
+  readonly targetUrl: string;
   readonly finalUrl: string;
   readonly sanitizedFinalUrl: string;
   readonly finalOrigin: string;
@@ -376,7 +381,9 @@ interface ImportPlanRecord {
   readonly pageUrl: string;
   readonly pageOrigin: string;
   readonly targetOrigin: string;
+  readonly targetUrl: string;
   readonly finalOrigin: string;
+  readonly finalUrl: string;
   readonly sourceId: string;
   readonly sourceKind: "archive" | "file";
   readonly sourceFile: DownloadedSourceFile;
@@ -715,6 +722,7 @@ export class PackDownloadSourceService {
     maxPackScratchBytes: number;
     maxGlobalScratchBytes: number;
     inactivityTimeoutMs: number;
+    firstResponseTimeoutMs: number;
     operationQueueTimeoutMs: number;
   };
   private readonly statesByPack = new Map<string, PackScratchState>();
@@ -730,7 +738,7 @@ export class PackDownloadSourceService {
       maxPackScratchBytes: options.limits?.maxPackScratchBytes ?? DOWNLOAD_SOURCE_LIMITS.maxPackScratchBytes,
       maxGlobalScratchBytes: options.limits?.maxGlobalScratchBytes ?? DOWNLOAD_SOURCE_LIMITS.maxGlobalScratchBytes,
       inactivityTimeoutMs: options.limits?.inactivityTimeoutMs ?? DOWNLOAD_SOURCE_LIMITS.inactivityTimeoutMs,
-      totalDownloadTimeoutMs: options.limits?.totalDownloadTimeoutMs ?? DOWNLOAD_SOURCE_LIMITS.totalDownloadTimeoutMs,
+      firstResponseTimeoutMs: options.limits?.firstResponseTimeoutMs ?? DOWNLOAD_SOURCE_LIMITS.firstResponseTimeoutMs,
       operationQueueTimeoutMs: options.limits?.operationQueueTimeoutMs ?? DOWNLOAD_SOURCE_LIMITS.operationQueueTimeoutMs,
     };
   }
@@ -747,14 +755,14 @@ export class PackDownloadSourceService {
     if (this.scratchBytesUsed(state) + additionalBytes > this.limits.maxPackScratchBytes) {
       throw new PackDownloadSourceError(
         "SCRATCH_LIMIT",
-        "This Pack has reached the 512 MiB scratch storage limit.",
+        "This Pack has reached the 1 GiB scratch storage limit.",
         { limitBytes: this.limits.maxPackScratchBytes },
       );
     }
     if (this.globalScratchBytesUsed() + additionalBytes > this.limits.maxGlobalScratchBytes) {
       throw new PackDownloadSourceError(
         "SCRATCH_LIMIT",
-        "Download scratch has reached the 1 GiB global storage limit across all Packs.",
+        "Download scratch has reached the 2 GiB global storage limit across all Packs.",
         { limitBytes: this.limits.maxGlobalScratchBytes },
       );
     }
@@ -1151,7 +1159,7 @@ export class PackDownloadSourceService {
 
   private assertBoundSiteApprovalsCurrent(
     window: ReferenceBrowserWindow,
-    bound: { scopeKey: string; pageOrigin: string; targetOrigin: string; finalOrigin: string; tabId: string; browserId: string; shareGeneration: number; pageUrl: string },
+    bound: { scopeKey: string; pageOrigin: string; targetOrigin: string; targetUrl: string; finalOrigin: string; finalUrl: string; tabId: string; browserId: string; shareGeneration: number; pageUrl: string },
   ): void {
     let pageCtx: PackDownloadPageContext;
     try {
@@ -1182,8 +1190,8 @@ export class PackDownloadSourceService {
     if (!this.options.browserHost.isPackDownloadOriginPermitted(
       window,
       bound.scopeKey,
-      bound.pageOrigin,
-      bound.targetOrigin,
+      bound.pageUrl,
+      bound.targetUrl,
     )) {
       throw new PackDownloadSourceError("SOURCE_NOT_APPROVED", "The download site is no longer allowed for this Pack.", {
         host: new URL(bound.targetOrigin).hostname,
@@ -1198,8 +1206,8 @@ export class PackDownloadSourceService {
       if (!this.options.browserHost.isPackDownloadOriginPermitted(
         window,
         bound.scopeKey,
-        bound.pageOrigin,
-        bound.finalOrigin,
+        bound.targetUrl,
+        bound.finalUrl,
       )) {
         throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download host is no longer permitted for this Pack.", {
           host: new URL(bound.finalOrigin).hostname,
@@ -1405,55 +1413,44 @@ export class PackDownloadSourceService {
       const fileId = this.mintId("file");
       const tempPath = path.join(state.scratchDir, `${fileId}.part`);
       const finalPath = path.join(state.scratchDir, `${fileId}.bin`);
-      const transport = this.options.browserHost.getDownloadTransportOptions?.(window) ?? {};
       const displayName = safeDownloadDisplayName(parsedTarget.href, args.format);
 
-      const result = await this.downloadWithRedirects({
-        initialUrl: matchedLink.matchedUrl,
-        referringProtocol: new URL(pageCtx.pageUrl).protocol,
-        permittedOrigins,
-        maxFileBytes,
-        state,
+      if (!this.options.fileDownloadSandbox) {
+        throw new PackDownloadSourceError(
+          "DOWNLOAD_FAILED",
+          "The sandbox file download worker is unavailable.",
+        );
+      }
+      context.onStatusMessage?.(`Downloading ${displayName} in the sandbox.`, "running");
+      const result = await this.options.fileDownloadSandbox.download({
+        url: matchedLink.matchedUrl,
         format: args.format,
-        displayName,
+        maxBytes: maxFileBytes,
         destinationPath: tempPath,
         signal,
-        dnsLookup: transport.dnsLookup,
-        iconHopTransport: transport.iconHopTransport,
-        createConnection: transport.createConnection,
-        onProgress: (receivedBytes, totalBytes) => {
-          const msg = totalBytes !== null
-            ? `Downloading ${displayName}: ${formatMiB(receivedBytes)} of ${formatMiB(totalBytes)} MiB.`
-            : `Downloading ${displayName}: ${formatMiB(receivedBytes)} MiB received.`;
-          context.onStatusMessage?.(msg, "running");
-          if (toolCallId && totalBytes !== null && totalBytes > 0) {
-            context.onToolProgress?.(toolCallId, Math.min(receivedBytes, totalBytes), totalBytes);
+        authorizeOrigin: async (request) => {
+          const originPermitted = permittedOrigins.has(request.origin) ||
+            this.options.browserHost.isPackDownloadOriginPermitted(
+              window,
+              pageCtx.scopeKey,
+              matchedLink.matchedUrl,
+              request.url,
+            );
+          if (!originPermitted) {
+            await this.ensureOriginApprovedForPackDownload({
+              window,
+              scopeKey: pageCtx.scopeKey,
+              origin: request.origin,
+              hostname: request.hostname,
+              tabId: args.tabId,
+              pageCtx,
+              context,
+              signal,
+              staleErrorCode: "CANCELLED",
+              staleMessage: "The Pack workspace changed during download.",
+            });
+            approvedRedirectOrigins.add(request.origin);
           }
-        },
-        isOriginPermitted: (origin: string) =>
-          permittedOrigins.has(origin) ||
-          this.options.browserHost.isPackDownloadOriginPermitted(
-            window,
-            pageCtx.scopeKey,
-            pageCtx.origin,
-            origin,
-          ),
-        approveRedirectOrigin: async (redirectOrigin: string, redirectHostname: string) => {
-          await this.ensureOriginApprovedForPackDownload({
-            window,
-            scopeKey: pageCtx.scopeKey,
-            origin: redirectOrigin,
-            hostname: redirectHostname,
-            tabId: args.tabId,
-            pageCtx,
-            context,
-            signal,
-            staleErrorCode: "CANCELLED",
-            staleMessage: "The Pack workspace changed during download.",
-          });
-          approvedRedirectOrigins.add(redirectOrigin);
-        },
-        assertStillCurrent: () => {
           const latest = this.options.resolveWorkspaceContext(window);
           if (!latest || latest.workspaceId !== context.workspaceId ||
               latest.ownerGeneration !== context.ownerGeneration) {
@@ -1463,7 +1460,9 @@ export class PackDownloadSourceService {
             scopeKey: pageCtx.scopeKey,
             pageOrigin: pageCtx.origin,
             targetOrigin,
+            targetUrl: matchedLink.matchedUrl,
             finalOrigin: targetOrigin,
+            finalUrl: matchedLink.matchedUrl,
             tabId: args.tabId,
             browserId: pageCtx.browserId,
             shareGeneration: pageCtx.generation,
@@ -1486,8 +1485,28 @@ export class PackDownloadSourceService {
               });
             }
           }
+          if (this.options.browserHost.isSiteDeniedForPack(window, pageCtx.scopeKey, request.origin) ||
+              (!permittedOrigins.has(request.origin) &&
+               !this.options.browserHost.isPackDownloadOriginPermitted(
+                 window, pageCtx.scopeKey, matchedLink.matchedUrl, request.url))) {
+            throw new PackDownloadSourceError("SITE_DENIED", "The download site is not allowed for this Pack.", {
+              host: request.hostname,
+            });
+          }
         },
       });
+      const downloadedBytes = await readFile(tempPath).catch(() => null);
+      if (!downloadedBytes ||
+          downloadedBytes.byteLength !== result.sizeBytes ||
+          sha256Hex(downloadedBytes) !== result.sha256 ||
+          downloadedBytes.byteLength > maxFileBytes ||
+          !hasValidFormatSignature(downloadedBytes, args.format)) {
+        await this.safeDeleteEntry(tempPath).catch(() => undefined);
+        throw new PackDownloadSourceError(
+          "FILE_TYPE_UNSUPPORTED",
+          "The sandbox returned invalid or unexpected file output.",
+        );
+      }
 
       const finalParsed = new URL(result.finalUrl);
       try {
@@ -1500,7 +1519,9 @@ export class PackDownloadSourceService {
           scopeKey: pageCtx.scopeKey,
           pageOrigin: pageCtx.origin,
           targetOrigin,
+          targetUrl: matchedLink.matchedUrl,
           finalOrigin: finalParsed.origin,
+          finalUrl: result.finalUrl,
           tabId: args.tabId,
           browserId: pageCtx.browserId,
           shareGeneration: pageCtx.generation,
@@ -1529,6 +1550,7 @@ export class PackDownloadSourceService {
         sanitizedPageUrl: sanitizeProvenanceUrl(pageCtx.pageUrl),
         pageOrigin: pageCtx.origin,
         targetOrigin,
+        targetUrl: matchedLink.matchedUrl,
         finalUrl: result.finalUrl,
         sanitizedFinalUrl: sanitizeProvenanceUrl(result.finalUrl),
         finalOrigin: finalParsed.origin,
@@ -1677,12 +1699,10 @@ export class PackDownloadSourceService {
     }>) | undefined;
     createConnection?: http.ClientRequestArgs["createConnection"];
     onProgress: (receivedBytes: number, totalBytes: number | null) => void;
-    isOriginPermitted?: (origin: string) => boolean;
+    isOriginPermitted?: (origin: string, url: string) => boolean;
     approveRedirectOrigin?: (origin: string, hostname: string) => Promise<void>;
     assertStillCurrent: () => void;
   }): Promise<{ finalUrl: string; sizeBytes: number; sha256: string }> {
-    const startMs = Date.now();
-    let pausedApprovalMs = 0;
     let currentUrl = params.initialUrl;
     let sawHttps = params.referringProtocol === "https:";
     const lookupFn = params.dnsLookup ?? ((hostname, opts) => dns.lookup(hostname, opts));
@@ -1692,12 +1712,6 @@ export class PackDownloadSourceService {
         throw new PackDownloadSourceError("CANCELLED", "Download stopped.");
       }
       params.assertStillCurrent();
-
-      const elapsed = Date.now() - startMs - pausedApprovalMs;
-      const remainingTotalMs = this.limits.totalDownloadTimeoutMs - elapsed;
-      if (remainingTotalMs <= 0) {
-        throw new PackDownloadSourceError("TIMEOUT", "The download exceeded the 120-second time limit.");
-      }
 
       let parsed: URL;
       try {
@@ -1716,7 +1730,7 @@ export class PackDownloadSourceService {
         });
       }
       const originPermitted = params.isOriginPermitted
-        ? params.isOriginPermitted(parsed.origin)
+        ? params.isOriginPermitted(parsed.origin, parsed.href)
         : params.permittedOrigins.has(parsed.origin);
       if (!originPermitted) {
         if (!params.approveRedirectOrigin) {
@@ -1724,18 +1738,13 @@ export class PackDownloadSourceService {
             host: parsed.hostname,
           });
         }
-        const approvalWaitStart = Date.now();
-        try {
-          await params.approveRedirectOrigin(parsed.origin, parsed.hostname);
-        } finally {
-          pausedApprovalMs += Date.now() - approvalWaitStart;
-        }
+        await params.approveRedirectOrigin(parsed.origin, parsed.hostname);
         if (params.signal.aborted) {
           throw new PackDownloadSourceError("CANCELLED", "Download stopped.");
         }
         params.assertStillCurrent();
         const permittedAfter = params.isOriginPermitted
-          ? params.isOriginPermitted(parsed.origin)
+          ? params.isOriginPermitted(parsed.origin, parsed.href)
           : params.permittedOrigins.has(parsed.origin);
         if (!permittedAfter) {
           throw new PackDownloadSourceError("REDIRECT_BLOCKED", "The download redirected outside the permitted sites.", {
@@ -1772,7 +1781,6 @@ export class PackDownloadSourceService {
             name: params.displayName,
             signal: params.signal,
           },
-          remainingTotalMs,
         );
         const normalizedHeaders: Record<string, string | undefined> = {};
         for (const [key, value] of Object.entries(hopResult.headers)) {
@@ -1805,7 +1813,7 @@ export class PackDownloadSourceService {
         if (body.byteLength > params.maxFileBytes) {
           throw new PackDownloadSourceError(
             "DOWNLOAD_TOO_LARGE",
-            `The download exceeds the ${params.format === "zip" ? "128 MiB" : "32 MiB"} limit.`,
+            `The download exceeds the ${isArchiveFormat(params.format) ? "512 MiB" : "32 MiB"} limit.`,
             { host: parsed.hostname, limitBytes: params.maxFileBytes },
           );
         }
@@ -1830,7 +1838,6 @@ export class PackDownloadSourceService {
         state: params.state,
         destinationPath: params.destinationPath,
         signal: params.signal,
-        remainingTotalMs,
         displayName: params.displayName,
         lookupFn,
         createConnection: params.createConnection,
@@ -1867,16 +1874,15 @@ export class PackDownloadSourceService {
   private async invokeTransportHopWithTimeout<T>(
     fn: (request: { url: URL; remainingBudget: number; name: string; signal?: AbortSignal | undefined }) => Promise<T>,
     request: { url: URL; remainingBudget: number; name: string; signal?: AbortSignal | undefined },
-    remainingTotalMs: number,
   ): Promise<T> {
-    const timeoutMs = Math.min(this.limits.inactivityTimeoutMs, remainingTotalMs);
+    const timeoutMs = this.limits.firstResponseTimeoutMs;
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
         fn(request),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
-            reject(new PackDownloadSourceError("TIMEOUT", "The download timed out.", {
+            reject(new PackDownloadSourceError("TIMEOUT",             "The server did not answer the download request.", {
               host: request.url.hostname,
             }));
           }, timeoutMs);
@@ -1915,7 +1921,7 @@ export class PackDownloadSourceService {
       if (!Number.isSafeInteger(declaredLength) || declaredLength > maxFileBytes) {
         throw new PackDownloadSourceError(
           "DOWNLOAD_TOO_LARGE",
-          `The download exceeds the ${format === "zip" ? "128 MiB" : "32 MiB"} limit.`,
+          `The download exceeds the ${isArchiveFormat(format) ? "512 MiB" : "32 MiB"} limit.`,
           { host: hostname, limitBytes: maxFileBytes },
         );
       }
@@ -1939,7 +1945,6 @@ export class PackDownloadSourceService {
     state: PackScratchState;
     destinationPath: string;
     signal: AbortSignal;
-    remainingTotalMs: number;
     displayName: string;
     lookupFn: (
       hostname: string,
@@ -1964,11 +1969,9 @@ export class PackDownloadSourceService {
       let lookupRejection: PackDownloadSourceError | null = null;
       let bytesWritten = 0;
       let inactivityTimer: NodeJS.Timeout | undefined;
-      let totalTimer: NodeJS.Timeout | undefined;
 
       const clearTimers = () => {
         if (inactivityTimer) clearTimeout(inactivityTimer);
-        if (totalTimer) clearTimeout(totalTimer);
       };
 
       const cleanupPartial = async () => {
@@ -2001,13 +2004,15 @@ export class PackDownloadSourceService {
         resolve(value);
       };
 
-      const resetInactivityTimer = () => {
+      const resetInactivityTimer = (firstResponse = false) => {
         if (inactivityTimer) clearTimeout(inactivityTimer);
         inactivityTimer = setTimeout(() => {
-          finishReject(new PackDownloadSourceError("TIMEOUT", "The download stopped sending data.", {
+          finishReject(new PackDownloadSourceError("TIMEOUT", firstResponse
+            ? "The server did not answer the download request."
+            : "The download stopped sending data.", {
             host: params.url.hostname,
           }));
-        }, this.limits.inactivityTimeoutMs);
+        }, firstResponse ? this.limits.firstResponseTimeoutMs : this.limits.inactivityTimeoutMs);
       };
 
       const onAbort = () => {
@@ -2015,12 +2020,7 @@ export class PackDownloadSourceService {
       };
 
       params.signal.addEventListener("abort", onAbort, { once: true });
-      totalTimer = setTimeout(() => {
-        finishReject(new PackDownloadSourceError("TIMEOUT", "The download exceeded the 120-second time limit.", {
-          host: params.url.hostname,
-        }));
-      }, params.remainingTotalMs);
-      resetInactivityTimer();
+      resetInactivityTimer(true);
 
       const customLookup: NonNullable<http.RequestOptions["lookup"]> = (
         hostname,
@@ -2145,7 +2145,7 @@ export class PackDownloadSourceService {
             if (bytesWritten + chunk.byteLength > params.maxFileBytes) {
               finishReject(new PackDownloadSourceError(
                 "DOWNLOAD_TOO_LARGE",
-                `The download exceeds the ${params.format === "zip" ? "128 MiB" : "32 MiB"} limit.`,
+                `The download exceeds the ${isArchiveFormat(params.format) ? "512 MiB" : "32 MiB"} limit.`,
                 { host: params.url.hostname, limitBytes: params.maxFileBytes },
               ));
               res.destroy();
@@ -2311,8 +2311,8 @@ export class PackDownloadSourceService {
           throw new PackDownloadSourceError("STALE_HANDLE", "The downloaded file handle is no longer current.");
         }
         this.assertBoundSiteApprovalsCurrent(window, topLevelFile);
-        if (topLevelFile.format !== "zip") {
-          throw new PackDownloadSourceError("FILE_TYPE_UNSUPPORTED", "Only ZIP downloads can be listed as archives.");
+        if (!isArchiveFormat(topLevelFile.format)) {
+          throw new PackDownloadSourceError("FILE_TYPE_UNSUPPORTED", "Only ZIP and .tgz downloads can be listed as archives.");
         }
         archive = [...state.archives.values()].find(
           (item) => item.sourceFile.fileId === topLevelFile.fileId && item.parentArchiveId === null,
@@ -2324,18 +2324,21 @@ export class PackDownloadSourceService {
           }
           const archiveId = this.mintId("archive");
           const treeBudget = createArchiveTreeBudget();
-          const index = await indexZipArchive({
+          const indexOptions = {
             archiveId,
             filePath: topLevelFile.scratchFilePath,
             depth: 1,
             treeBudget,
             mintEntryId: () => this.mintId("entry"),
             signal,
-            onProgress: (checked) => {
+            onProgress: (checked: number) => {
               context.onStatusMessage?.(`Checking the archive: ${checked} entries checked.`, "running");
               if (toolCallId) context.onToolProgress?.(toolCallId, checked, ARCHIVE_LIMITS.maxTreeEntries);
             },
-          });
+          };
+          const index = topLevelFile.format === "tgz"
+            ? await indexTgzArchive(indexOptions)
+            : await indexZipArchive(indexOptions);
           archive = {
             archiveId,
             sourceFile: topLevelFile,
@@ -2359,6 +2362,17 @@ export class PackDownloadSourceService {
           throw new PackDownloadSourceError("STALE_HANDLE", "The archive handle is no longer current.");
         }
         this.assertBoundSiteApprovalsCurrent(window, parentArchive.sourceFile);
+        if (parentArchive.index.format === "tgz") {
+          const targetEntry = parentArchive.index.entriesById.get(args.entryId);
+          throw new PackDownloadSourceError(
+            "ARCHIVE_DEPTH_LIMIT",
+            "Nested archives inside .tgz downloads cannot be opened.",
+            {
+              limit: 1,
+              ...(targetEntry ? { entryPath: targetEntry.path } : {}),
+            },
+          );
+        }
         if (parentArchive.index.depth >= ARCHIVE_LIMITS.maxArchiveLevels) {
           const targetEntry = parentArchive.index.entriesById.get(args.entryId);
           throw new PackDownloadSourceError(
@@ -2579,10 +2593,10 @@ export class PackDownloadSourceService {
         throw new PackDownloadSourceError("STALE_HANDLE", "The file handle is no longer current.");
       }
       this.assertBoundSiteApprovalsCurrent(window, standaloneFile);
-      if (standaloneFile.format === "zip") {
+      if (isArchiveFormat(standaloneFile.format)) {
         throw new PackDownloadSourceError(
           "INVALID_INPUT",
-          "List the ZIP archive with pack_list_archive_entries and pass its archiveId to plan.",
+          "List the archive with pack_list_archive_entries and pass its archiveId to plan.",
         );
       }
       if (selection !== undefined) {
@@ -2591,7 +2605,7 @@ export class PackDownloadSourceService {
       if (context.existingAssetCount + 1 > DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets) {
         throw new PackDownloadSourceError(
           "COLLECTION_LIMIT",
-          "Importing this icon would exceed the 10,000-icon collection limit.",
+          "Importing this icon would exceed the 32,000-icon collection limit.",
           { limit: DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets },
         );
       }
@@ -2803,7 +2817,7 @@ export class PackDownloadSourceService {
     if (context.existingAssetCount + selectedCandidates.length > DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets) {
       throw new PackDownloadSourceError(
         "COLLECTION_LIMIT",
-        "Importing these icons would exceed the 10,000-icon collection limit.",
+        "Importing these icons would exceed the 32,000-icon collection limit.",
         { limit: DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets },
       );
     }
@@ -2822,7 +2836,7 @@ export class PackDownloadSourceService {
       const displayName = linkedFileLabel(cand.entry.stem) || cand.entry.fileName;
       const category = cand.categoryPath.at(-1);
       const name = this.assignUniqueIconName(displayName, category ?? "Icons", usedNames);
-      const format = cand.entry.type as Exclude<DownloadSourceFormat, "zip">;
+      const format = cand.entry.type as Exclude<DownloadSourceFormat, "zip" | "tgz">;
       return {
         entryId: cand.entry.entryId,
         archivePath: cand.entry.path,
@@ -2910,7 +2924,9 @@ export class PackDownloadSourceService {
       pageUrl: params.sourceFile.pageUrl,
       pageOrigin: params.sourceFile.pageOrigin,
       targetOrigin: params.sourceFile.targetOrigin,
+      targetUrl: params.sourceFile.targetUrl,
       finalOrigin: params.sourceFile.finalOrigin,
+      finalUrl: params.sourceFile.finalUrl,
       sourceId: params.sourceId,
       sourceKind: params.sourceKind,
       sourceFile: params.sourceFile,
@@ -2969,7 +2985,7 @@ export class PackDownloadSourceService {
     if (context.existingAssetCount + plan.entries.length > DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets) {
       throw new PackDownloadSourceError(
         "COLLECTION_LIMIT",
-        "Importing these icons would exceed the 10,000-icon collection limit.",
+        "Importing these icons would exceed the 32,000-icon collection limit.",
         { limit: DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets },
       );
     }
@@ -3050,7 +3066,7 @@ export class PackDownloadSourceService {
       const extracted = new Array<(typeof validatedItems)[number] | undefined>(plan.entries.length);
       const skippedEntryIndexes = new Set<number>();
       let checkedCount = 0;
-      await readZipEntriesBytes(archive.index, targets, {
+      await readArchiveEntriesBytes(archive.index, targets, {
         signal,
         onEntry: async (target, bytes) => {
           if (signal.aborted) {
@@ -3143,7 +3159,7 @@ export class PackDownloadSourceService {
 
   private validateIconBytesOrThrow(
     bytes: Buffer,
-    format: Exclude<DownloadSourceFormat, "zip">,
+    format: Exclude<DownloadSourceFormat, "zip" | "tgz">,
     mime: IconMimeType,
     name: string,
     entryPath: string | undefined,
@@ -3248,7 +3264,7 @@ export class PackDownloadSourceService {
         {
           tabId: { type: "string", description: "Shared browser tab ID showing the approved page." },
           url: { type: "string", description: "Original HTTP or HTTPS download link URL on that page, not an unlinked redirect destination." },
-          format: { type: "string", enum: ["zip", "svg", "png", "webp", "jpeg"] },
+          format: { type: "string", enum: ["zip", "tgz", "svg", "png", "webp", "jpeg"] },
           requestLinkedSiteApproval: { type: "boolean", description: "Leave unset for a same-site link or redirect. Set true only when the approved page links directly to a separate publishing site." },
         },
         ["tabId", "url", "format"],

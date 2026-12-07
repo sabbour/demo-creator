@@ -28,11 +28,12 @@ import type {
 import {
   packRuntimeProfileV1,
   type PackLibraryRecordV1,
-  type PackManifestV2IconCollection,
   type PackCandidateOutputV1,
 } from "../shared/packs.js";
 import {
+  type PackIconCollectionBrowserSnapshotV2,
   type PackIconCollectionDraftListItemV2,
+  type PackIconCollectionPageV2,
   type PackIconCollectionWorkspaceSnapshotV2,
 } from "../shared/pack-icon-collection.js";
 import type { PackComponentRef } from "../shared/model.js";
@@ -48,6 +49,8 @@ import { fluentButton, fluentIcon, fluentStaticIcon } from "./fluent.js";
 import { createPackPreviewSettingsControl, renderPackPreview } from "./pack-preview.js";
 import { renderPackListPreview } from "./pack-list-preview.js";
 import { rendererErrorText as errorText } from "./renderer-error-text.js";
+
+export const PACK_ICON_THUMBNAIL_IN_FLIGHT_LIMIT = 4;
 
 export interface PackCreatorCopilotState extends CopilotStatus {
   selectedModelId: string;
@@ -446,7 +449,13 @@ export interface PackCreatorOptions {
     | "getPackLibraryAcceptanceData"
     | "acceptPackLibrary"
     | "referenceBrowser"
-  > & Partial<Pick<DesktopApi, "decidePackAgentEvidence">>;
+  > & Partial<Pick<DesktopApi,
+    "decidePackAgentEvidence" |
+    "pagePackIconCollection" |
+    "removePackIconAssets" |
+    "restorePackIconAssets" |
+    "pagePackIconSafety"
+  >>;
   packExchange?: DesktopApi["packExchange"];
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
@@ -466,11 +475,13 @@ export interface PackCreatorOptions {
   onAddPackIntakeReference?(request: PackIntakeReferenceRequestV1): Promise<PackIntakeStateV1>;
   onCreatePackIntake?(
     request: PackIntakeCreateRequestV1,
-  ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2>;
+  ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionBrowserSnapshotV2 |
+    PackIconCollectionWorkspaceSnapshotV2>;
   refreshCopilot(): Promise<void>;
   getDemoTarget(): PackDemoTarget | null;
   onWorkspaceChange?(
-    snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null,
+    snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionBrowserSnapshotV2 |
+      PackIconCollectionWorkspaceSnapshotV2 | null,
   ): void;
   beforeCloseWorkspace?(appExit?: boolean): Promise<void>;
   registerExitGuard?(guard: ((appExit?: boolean) => Promise<boolean>) | null): void;
@@ -570,13 +581,13 @@ export function packBuildStatusText(build: PackWorkspaceSnapshotV1["build"]): st
 }
 
 export function packIconWorkspaceStatus(
-  snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  snapshot: PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2,
   accepted: boolean,
   failedChatMessage: boolean,
 ): "Accepted" | "Failed" | "Ready" | "Building" | "Paused" | "Stopped" | "Not started" {
   if (accepted) return "Accepted";
   if (snapshot.creationTask?.status === "failed" || failedChatMessage) return "Failed";
-  if (snapshot.assets.length > 0) return "Ready";
+  if ("assetCount" in snapshot ? snapshot.assetCount > 0 : snapshot.assets.length > 0) return "Ready";
   if (snapshot.creationTask?.status === "running") return "Building";
   if (snapshot.creationTask?.status === "paused") return "Paused";
   if (snapshot.creationTask?.status === "stopped") return "Stopped";
@@ -744,7 +755,8 @@ export type PackCreatorDisposer = (() => void) & {
   activeAcceptedPack(): PackLibraryRecordV1 | null;
   requestDelete(id: string, name: string, usedByProjectCount?: number): void;
   requestDeleteCurrent(): void;
-  openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
+  openWorkspace(snapshot: PackWorkspaceSnapshotV1 |
+    PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
   openOverview(): void;
   showNotice(message: string, isError?: boolean): void;
@@ -793,7 +805,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     fields: Set<BriefCanvasField>;
     error: string;
   } | null = null;
-  let iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 | null = null;
+  let iconSnapshot: PackIconCollectionBrowserSnapshotV2 | null = null;
   let iconMode = false;
   let createOpen = false;
   let selectedKind: "components" | "icons" | null = null;
@@ -802,7 +814,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconCategory = "All";
   const iconMarkedAssetIds = new Set<string>();
   let iconRemovedTrayExpanded = false;
-  let iconVisibleLimit = 120;
+  let iconPageNumber = 1;
+  let iconPage: PackIconCollectionPageV2 | null = null;
+  let iconPageLoading = false;
+  let iconPageError = "";
+  const iconPageGenerations = { active: 0, removed: 0, safety: 0 };
+  let iconRemovedPageNumber = 1;
+  let iconRemovedPage: PackIconCollectionPageV2 | null = null;
+  let iconRemovedLoading = false;
+  let iconSafetyExpanded = false;
+  let iconSafetyPageNumber = 1;
+  let iconSafetyPage: PackIconCollectionPageV2 | null = null;
   let iconInspectedAssetId: string | null = null;
   let iconPreviewVariant: "original" | "packaged" = "original";
   let pendingPackagedPreview: {
@@ -816,15 +838,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   const iconThumbnailLimit = PACK_ICON_THUMBNAIL_CACHE_LIMIT;
   let iconThumbnailGeneration = 0;
   const iconMountedThumbnailKeys = new Set<string>();
-  const iconVirtualBoundScrollHosts = new WeakSet<HTMLElement>();
-  let iconVirtualScrollTop = 0;
-  let iconVirtualFocusAssetId: string | null = null;
-  const iconVirtualPositions = new Map<string, number>();
+  const iconThumbnailObserverTargets = new WeakMap<HTMLElement, string>();
+  let iconThumbnailObserver: IntersectionObserver | null = null;
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
   let iconDraftsLoading = false;
   let iconDraftsError = "";
   let iconPreview: { assetId: string; variant: "original" | "packaged"; dataUrl: string } | null = null;
   let acceptedIconPackDetails: NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
+  let acceptedIconSafetyPage: Awaited<ReturnType<DesktopApi["pagePackIconSafety"]>> | null = null;
+  let acceptedIconSafetyPageNumber = 1;
   let exchangeProgress: import("../shared/pack-exchange.js").PackExchangeProgressEvent | null = null;
   let exchangeOperationId: string | null = null;
   let exchangeBusy = false;
@@ -975,7 +997,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (element.textContent !== value) element.textContent = value;
   }
 
-  function normalizedIconReferences(snapshot: PackIconCollectionWorkspaceSnapshotV2): string[] {
+  function normalizedIconReferences(snapshot: PackIconCollectionBrowserSnapshotV2): string[] {
     const normalized = new Map<string, string>();
     for (const reference of snapshot.references) {
       try {
@@ -1008,7 +1030,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  function iconDisplayName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+  function iconDisplayName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number] |
+    PackIconCollectionPageV2["rows"][number]): string {
     return asset.name
       .replace(/\.[a-z0-9]+$/iu, "")
       .replace(/[-_]+/gu, " ")
@@ -1017,7 +1040,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       .trim();
   }
 
-  function iconCategoryName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+  function iconCategoryName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number] |
+    PackIconCollectionPageV2["rows"][number]): string {
+    if ("displayName" in asset) return asset.category;
     const explicit = "category" in asset && typeof (asset as { category?: unknown }).category === "string" ? (asset as { category: string }).category.trim() : "";
     if (explicit) return explicit;
     const raw = asset.stableId || asset.receipt.filePath || asset.name;
@@ -1038,29 +1063,34 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  function filteredIconAssets(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
-    const query = iconSearchQuery.trim().toLowerCase();
-    return snapshot.assets.filter((asset) =>
-      (iconCategory === "All" || iconCategoryName(asset) === iconCategory) &&
-      (!query || `${asset.name} ${iconDisplayName(asset)} ${iconCategoryName(asset)}`
-        .toLowerCase().includes(query)));
-  }
-
   function resetIconEphemeralState(): void {
     iconSearchQuery = "";
     iconCategory = "All";
     iconMarkedAssetIds.clear();
     iconRemovedTrayExpanded = false;
-    iconVisibleLimit = 120;
+    iconPageNumber = 1;
+    iconPage = null;
+    iconPageLoading = false;
+    iconPageError = "";
+    iconRemovedPageNumber = 1;
+    iconRemovedPage = null;
+    iconRemovedLoading = false;
+    iconSafetyExpanded = false;
+    iconSafetyPageNumber = 1;
+    iconSafetyPage = null;
+    iconThumbnailGeneration += 1;
     iconInspectedAssetId = null;
     iconPreviewVariant = "original";
     iconPreview = null;
     pendingPackagedPreview = null;
     iconThumbnailGeneration += 1;
-    iconVirtualScrollTop = 0;
-    iconVirtualFocusAssetId = null;
-    iconVirtualPositions.clear();
+    iconPageGenerations.active++;
+    iconPageGenerations.removed++;
+    iconPageGenerations.safety++;
+    iconThumbnailObserver?.disconnect();
+    iconThumbnailObserver = null;
     iconPreviewQueue.length = 0;
+    iconPreviewVisible.clear();
     iconMountedThumbnailKeys.clear();
     for (const url of iconThumbnailUrls.values()) {
       if (url.startsWith("blob:")) URL.revokeObjectURL(url);
@@ -1788,7 +1818,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     try {
       const state = await options.api.updatePackChatFromCanvas({
         binding: icon
-          ? iconWorkspaceBinding(snapshot as PackIconCollectionWorkspaceSnapshotV2)
+          ? iconWorkspaceBinding(snapshot as PackIconCollectionBrowserSnapshotV2)
           : packWorkspaceBinding(snapshot as PackWorkspaceSnapshotV1),
         summary: packChatCanvasSummary(key),
         change,
@@ -1931,7 +1961,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     return mounted && isCurrentPackWorkspaceOperation(token, iconGeneration, iconSnapshot?.workspaceId ?? null);
   }
 
-  function iconWorkspaceBinding(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
+  function iconWorkspaceBinding(snapshot: PackIconCollectionBrowserSnapshotV2) {
     return {
       workspaceId: snapshot.workspaceId,
       expectedWorkspaceRevision: snapshot.revision,
@@ -1943,7 +1973,26 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     };
   }
 
-  function installIconSnapshot(snapshot: PackIconCollectionWorkspaceSnapshotV2): void {
+  function installIconSnapshot(
+    snapshotValue: PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2,
+  ): void {
+    const inventoryChanged = !iconSnapshot ||
+      !("inventoryHash" in snapshotValue) ||
+      snapshotValue.inventoryHash !== iconSnapshot.inventoryHash;
+    const snapshot: PackIconCollectionBrowserSnapshotV2 = "assetCount" in snapshotValue
+      ? snapshotValue
+      : {
+        ...snapshotValue,
+        assets: [],
+        findings: [],
+        assetCount: snapshotValue.assets.length,
+        activeAssetCount: snapshotValue.assets.filter((asset) => asset.selected).length,
+        removedAssetCount: snapshotValue.assets.filter((asset) => !asset.selected).length,
+        skippedAssetCount: snapshotValue.findings.filter((finding) =>
+          finding.message.startsWith("Skipped unsafe SVG ")).length,
+        lastRemovedAssetId: [...snapshotValue.assets].reverse().find((asset) => !asset.selected)?.assetId ?? null,
+        inventoryHash: "",
+      };
     const previousPackageHash = iconSnapshot?.candidate?.packageContentHash ?? null;
     if (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId) {
       resetIconEphemeralState();
@@ -1967,28 +2016,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     createOpen = false;
     selectedKind = null;
     iconMode = true;
-    if (!snapshot.assets.some((asset) => asset.assetId === iconPreview?.assetId) ||
+    if (iconPage && !iconPage.rows.some((asset) => asset.assetId === iconPreview?.assetId) ||
         (iconPreview?.variant === "packaged" &&
           snapshot.candidate?.packageContentHash !== previousPackageHash)) {
       iconPreview = null;
     }
-    if (iconInspectedAssetId &&
-        !snapshot.assets.some((asset) => asset.assetId === iconInspectedAssetId)) {
+    if (iconInspectedAssetId && iconPage &&
+        !iconPage.rows.some((asset) => asset.assetId === iconInspectedAssetId)) {
       iconInspectedAssetId = null;
     }
     options.onWorkspaceChange?.(snapshot);
     const packageContentHash = snapshot.candidate?.packageContentHash ?? null;
     const packagedCandidate = Boolean(packageContentHash) &&
       packageContentHash !== previousPackageHash;
-    const inspectedPackagedAsset = snapshot.assets.find((asset) =>
+    const inspectedPackagedAsset = iconPage?.rows.find((asset) =>
       asset.assetId === iconInspectedAssetId &&
-      asset.selected &&
-      asset.safety.status === "passing"
+      asset.selected
     );
     const packagedAsset = packagedCandidate
       ? inspectedPackagedAsset ?? (!iconInspectedAssetId
-        ? snapshot.assets.find((asset) => asset.selected && asset.safety.status === "passing")
+        ? iconPage?.rows.find((asset) => asset.selected)
         : null)
+        ?? (!iconInspectedAssetId && snapshot.candidate?.output.selectedAssetIds.length
+          ? { assetId: snapshot.candidate.output.selectedAssetIds[0]! } as PackIconCollectionPageV2["rows"][number]
+          : null)
       : null;
     if (packagedAsset) {
       iconInspectedAssetId ??= packagedAsset.assetId;
@@ -2006,9 +2057,19 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
       }, 0);
     }
+    iconPageNumber = Math.min(iconPageNumber, iconPage?.pageCount ?? iconPageNumber);
+    if (inventoryChanged) {
+      iconPage = null;
+      void loadIconPages("active");
+      if (snapshot.removedAssetCount > 0) {
+        iconRemovedPage = null;
+        void loadIconPages("removed");
+      }
+    }
+    if (iconSafetyExpanded) void loadIconPages("safety");
   }
 
-  function receiveIconSnapshot(snapshot: PackIconCollectionWorkspaceSnapshotV2): void {
+  function receiveIconSnapshot(snapshot: PackIconCollectionBrowserSnapshotV2): void {
     if (!mounted) return;
     if (iconSnapshot) {
       if (iconSnapshot.workspaceId !== snapshot.workspaceId) return;
@@ -2590,7 +2651,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         sourceLabel: sourceChange.sourceLabel,
       });
       if (!iconOperationIsCurrent(token)) return;
-      if (updated.revision === previous.revision && updated.assets.length === previous.assets.length) {
+      if (updated.revision === previous.revision &&
+          ("assetCount" in updated ? updated.assetCount : updated.assets.length) === previous.assetCount) {
         setNotice("No files selected. The draft is unchanged.");
         return;
       }
@@ -2610,7 +2672,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function selectIconAssets(assetId: string, selected: boolean): Promise<void> {
     if (!iconSnapshot || busy) return;
-    const assetIds = new Set(iconSnapshot.assets.filter((asset) => asset.selected).map((asset) => asset.assetId));
+    const assetIds = new Set(iconPage?.validMarkedAssetIds ?? []);
     if (selected) assetIds.add(assetId);
     else assetIds.delete(assetId);
     const token = iconOperation();
@@ -2663,7 +2725,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function selectAllIconAssets(selected: boolean): Promise<void> {
     if (!iconSnapshot) return;
-    await selectIconAssetIds(iconSnapshot.assets.map((asset) => asset.assetId), selected);
+    await selectIconAssetIds(iconPage?.rows.map((asset) => asset.assetId) ?? [], selected);
   }
 
   async function updateIconInclusion(assetIds: string[], message: string): Promise<void> {
@@ -2692,21 +2754,56 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function removeIconAssets(assetIds: string[]): Promise<void> {
     if (!iconSnapshot || !assetIds.length) return;
+    if (!options.api.removePackIconAssets) return;
     const removed = new Set(assetIds);
-    const next = iconSnapshot.assets
-      .filter((asset) => asset.selected && !removed.has(asset.assetId))
-      .map((asset) => asset.assetId);
+    const snapshot = iconSnapshot;
     for (const assetId of removed) iconMarkedAssetIds.delete(assetId);
-    await updateIconInclusion(next, `${removed.size} icon${removed.size === 1 ? "" : "s"} moved to Removed.`);
+    const token = iconOperation();
+    busy = "Updating the Pack…";
+    render();
+    try {
+      const updated = await options.api.removePackIconAssets({
+        binding: iconWorkspaceBinding(snapshot),
+        assetIds: [...removed],
+      });
+      if (!iconOperationIsCurrent(token)) return;
+      installIconSnapshot(updated);
+      setNotice(`${removed.size} icon${removed.size === 1 ? "" : "s"} moved to Removed.`);
+      await loadIconPages("active");
+    } catch (error) {
+      if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (iconOperationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
   }
 
   async function restoreIconAssets(assetIds: string[]): Promise<void> {
     if (!iconSnapshot || !assetIds.length) return;
-    const next = new Set(
-      iconSnapshot.assets.filter((asset) => asset.selected).map((asset) => asset.assetId),
-    );
-    for (const assetId of assetIds) next.add(assetId);
-    await updateIconInclusion([...next], `${assetIds.length} icon${assetIds.length === 1 ? "" : "s"} restored.`);
+    if (!options.api.restorePackIconAssets) return;
+    const snapshot = iconSnapshot;
+    const token = iconOperation();
+    busy = "Updating the Pack…";
+    render();
+    try {
+      const updated = await options.api.restorePackIconAssets({
+        binding: iconWorkspaceBinding(snapshot),
+        assetIds,
+      });
+      if (!iconOperationIsCurrent(token)) return;
+      installIconSnapshot(updated);
+      setNotice(`${assetIds.length} icon${assetIds.length === 1 ? "" : "s"} restored.`);
+      await loadIconPages(iconRemovedTrayExpanded ? "removed" : "active");
+    } catch (error) {
+      if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (iconOperationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
   }
 
   function toggleMarkedIcon(assetId: string): void {
@@ -2723,9 +2820,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function moveIconTileFocus(
-    current: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    current: PackIconCollectionPageV2["rows"][number],
     key: string,
-    assets: PackIconCollectionWorkspaceSnapshotV2["assets"],
+    assets: PackIconCollectionPageV2["rows"],
     host: HTMLElement,
     columns: number,
   ): void {
@@ -2739,13 +2836,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       : columns;
     const target = assets[Math.max(0, Math.min(assets.length - 1, index + offset))];
     if (!target) return;
-    iconVirtualFocusAssetId = target.assetId;
-    iconVirtualScrollTop = Math.max(0, (iconVirtualPositions.get(target.assetId) ?? 0) - 120);
-    const scrollHost = host.parentElement?.classList.contains("pack-creator-host")
-      ? host.parentElement
-      : host;
-    scrollHost.scrollTop = iconVirtualScrollTop;
-    renderIconWorkspace(host);
     Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
       .find((element) => element.dataset.packFocus === `icon-tile:${target.assetId}`)
       ?.focus();
@@ -2762,7 +2852,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         binding: iconWorkspaceBinding(iconSnapshot),
       });
       if (!iconOperationIsCurrent(token)) return;
-      installIconSnapshot(updated);
+      installIconSnapshot(updated as PackIconCollectionBrowserSnapshotV2);
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2799,12 +2889,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   let iconPreviewQueueActive = 0;
-  const iconPreviewQueue: Array<() => Promise<void>> = [];
+  const iconPreviewQueue: Array<{
+    key: string;
+    run: () => Promise<void>;
+    cancel: () => void;
+  }> = [];
+  const iconPreviewVisible = new Set<string>();
   function runIconPreviewQueue(): void {
-    while (iconPreviewQueueActive < 8 && iconPreviewQueue.length) {
+    while (iconPreviewQueueActive < PACK_ICON_THUMBNAIL_IN_FLIGHT_LIMIT && iconPreviewQueue.length) {
       const task = iconPreviewQueue.shift()!;
+      if (!iconPreviewVisible.has(task.key)) continue;
       iconPreviewQueueActive++;
-      void task().finally(() => {
+      void task.run().finally(() => {
         iconPreviewQueueActive--;
         runIconPreviewQueue();
       });
@@ -2812,15 +2908,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function thumbnailKey(
-    snapshot: PackIconCollectionWorkspaceSnapshotV2,
-    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    snapshot: PackIconCollectionBrowserSnapshotV2,
+    asset: PackIconCollectionPageV2["rows"][number],
   ): string {
-    return `${snapshot.workspaceId}:${asset.assetId}:${asset.receipt.sha256}:${snapshot.candidate?.packageContentHash ?? ""}`;
+    return `${snapshot.workspaceId}:${asset.assetId}:${asset.imageHash}:${snapshot.candidate?.packageContentHash ?? ""}`;
   }
 
   function loadIconThumbnail(
-    snapshot: PackIconCollectionWorkspaceSnapshotV2,
-    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    snapshot: PackIconCollectionBrowserSnapshotV2,
+    asset: PackIconCollectionPageV2["rows"][number],
     image: HTMLImageElement,
   ): void {
     const key = thumbnailKey(snapshot, asset);
@@ -2840,12 +2936,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       });
       return;
     }
-    if (!asset.selected || asset.safety.status !== "passing") return;
+    if (!asset.selected) return;
     const generation = iconThumbnailGeneration;
+    const revision = snapshot.revision;
     const request = new Promise<string>((resolve, reject) => {
-      iconPreviewQueue.push(async () => {
+      iconPreviewQueue.push({ key, cancel: () => reject(new Error("The icon tile left view.")), run: async () => {
         try {
           if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              iconSnapshot.revision !== revision ||
               generation !== iconThumbnailGeneration) {
             throw new Error("The icon Pack workspace changed.");
           }
@@ -2857,6 +2955,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             pixelRatio: 2,
           });
           if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              iconSnapshot.revision !== revision ||
               generation !== iconThumbnailGeneration) {
             throw new Error("The icon Pack workspace changed.");
           }
@@ -2866,6 +2965,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           });
           const url = `data:${result.mime};base64,${bytesToBase64(result.bytes)}`;
           if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              iconSnapshot.revision !== revision ||
               generation !== iconThumbnailGeneration) throw new Error("The icon Pack workspace changed.");
           const evicted = [...iconThumbnailUrls.entries()]
             .find(([candidate]) => !iconMountedThumbnailKeys.has(candidate))?.[0];
@@ -2886,7 +2986,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         } catch (error) {
           reject(error);
         }
-      });
+      }});
       runIconPreviewQueue();
     });
     iconThumbnailRequests.set(key, request);
@@ -2909,9 +3009,75 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (fallback) fallback.hidden = false;
   }
 
+  function hostScrollContainer(element: HTMLElement): Element | null {
+    if (typeof element.closest === "function") {
+      return element.closest<HTMLElement>(".pack-creator-host") ?? null;
+    }
+    let parent = element.parentElement;
+    while (parent) {
+      if (parent.classList.contains("pack-creator-host")) return parent;
+      parent = parent.parentElement;
+    }
+    return null;
+  }
+
+  function rowsHeight(count: number, columns: number, rowHeight: number): number {
+    return Math.ceil(count / columns) * rowHeight;
+  }
+
+  async function loadIconPages(list: "active" | "removed" | "safety"): Promise<void> {
+    const snapshot = iconSnapshot;
+    if (!snapshot || !options.api.pagePackIconCollection) return;
+    const token = ++iconPageGenerations[list];
+    const page = list === "removed"
+      ? iconRemovedPageNumber
+      : list === "safety"
+        ? iconSafetyPageNumber
+        : iconPageNumber;
+    if (list === "active") iconPageLoading = true;
+    if (list === "removed") iconRemovedLoading = true;
+    iconPageError = "";
+    render();
+    try {
+      const result = await options.api.pagePackIconCollection({
+        binding: iconWorkspaceBinding(snapshot),
+        list,
+        page,
+        query: iconSearchQuery,
+        category: iconCategory === "All" ? "All categories" : iconCategory,
+        markedAssetIds: [...iconMarkedAssetIds],
+      });
+      if (token !== iconPageGenerations[list] || !iconSnapshot ||
+          iconSnapshot.workspaceId !== snapshot.workspaceId ||
+          iconSnapshot.revision !== snapshot.revision) return;
+      for (const marked of [...iconMarkedAssetIds]) {
+        if (!result.validMarkedAssetIds.includes(marked)) iconMarkedAssetIds.delete(marked);
+      }
+      if (list === "active") {
+        iconPage = result;
+        iconPageNumber = result.page;
+      } else if (list === "removed") {
+        iconRemovedPage = result;
+        iconRemovedPageNumber = result.page;
+      } else {
+        iconSafetyPage = result;
+        iconSafetyPageNumber = result.page;
+      }
+    } catch (error) {
+      if (token !== iconPageGenerations[list]) return;
+      iconPageError = errorText(error);
+    } finally {
+      if (token === iconPageGenerations[list]) {
+        if (list === "active") iconPageLoading = false;
+        if (list === "removed") iconRemovedLoading = false;
+        render();
+      }
+    }
+  }
+
   function requestIconThumbnailForElement(
-    snapshot: PackIconCollectionWorkspaceSnapshotV2,
-    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    snapshot: PackIconCollectionBrowserSnapshotV2,
+    asset: PackIconCollectionPageV2["rows"][number],
     host: HTMLElement,
   ): void {
     const image = node("img");
@@ -2926,7 +3092,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const render = iconThumbnailRequests.get(key) ?? new Promise<string>((resolve, reject) => {
-      iconPreviewQueue.push(async () => {
+      iconPreviewQueue.push({ key, cancel: () => reject(new Error("The icon tile left view.")), run: async () => {
         try {
           const handle = await options.api.previewPackIcon({
             binding: iconWorkspaceBinding(iconSnapshot!),
@@ -2945,7 +3111,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         } catch (error) {
           reject(error);
         }
-      });
+      }});
       runIconPreviewQueue();
     });
     void render.then((url) => {
@@ -2957,20 +3123,51 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function requestIconThumbnail(
-    snapshot: PackIconCollectionWorkspaceSnapshotV2,
-    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    snapshot: PackIconCollectionBrowserSnapshotV2,
+    asset: PackIconCollectionPageV2["rows"][number],
     image: HTMLImageElement,
   ): void {
-    // The virtual window already limits the mounted tiles, so each one loads now. A window
-    // visibility observer never fired for mounted rows that the scroll host clipped.
-    iconMountedThumbnailKeys.add(thumbnailKey(snapshot, asset));
-    loadIconThumbnail(snapshot, asset, image);
+    const key = thumbnailKey(snapshot, asset);
+    iconMountedThumbnailKeys.add(key);
+    if (typeof IntersectionObserver !== "function") iconPreviewVisible.add(key);
+    iconThumbnailObserverTargets.set(image, key);
+    if (typeof IntersectionObserver !== "function") {
+      loadIconThumbnail(snapshot, asset, image);
+      return;
+    }
+    if (!iconThumbnailObserver) {
+      iconThumbnailObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const target = entry.target as HTMLImageElement;
+          const targetKey = iconThumbnailObserverTargets.get(target);
+          if (!targetKey) continue;
+          if (entry.isIntersecting) {
+            iconPreviewVisible.add(targetKey);
+            const assetKey = target.dataset.assetId;
+            const row = iconPage?.rows.find((item) => item.assetId === assetKey) ??
+              iconRemovedPage?.rows.find((item) => item.assetId === assetKey);
+            if (row && iconSnapshot) loadIconThumbnail(iconSnapshot, row, target);
+          } else {
+            iconPreviewVisible.delete(targetKey);
+            for (let index = iconPreviewQueue.length - 1; index >= 0; index--) {
+              if (iconPreviewQueue[index]?.key === targetKey) {
+                const [removed] = iconPreviewQueue.splice(index, 1);
+                removed?.cancel();
+              }
+            }
+          }
+        }
+      }, { root: hostScrollContainer(image) });
+    }
+    image.dataset.assetId = asset.assetId;
+    iconThumbnailObserver.observe(image);
   }
 
   async function previewIcon(assetId: string, variant: "original" | "packaged"): Promise<void> {
     if (!iconSnapshot || busy) return;
-    const asset = iconSnapshot.assets.find((item) => item.assetId === assetId);
-    if (!asset || !asset.selected || asset.safety.status !== "passing") {
+    const asset = iconPage?.rows.find((item) => item.assetId === assetId);
+    if ((!asset || !asset.selected) &&
+        !(variant === "packaged" && iconSnapshot.candidate?.output.selectedAssetIds.includes(assetId))) {
       if (pendingPackagedPreview?.assetId === assetId) pendingPackagedPreview = null;
       setNotice("Select a safe icon before opening its preview.", true);
       render();
@@ -3451,6 +3648,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         iconSnapshot = null;
         acceptedPackDetails = null;
         acceptedIconPackDetails = null;
+        acceptedIconSafetyPage = null;
+        acceptedIconSafetyPageNumber = 1;
         void options.onPackDeleted?.();
       }
       setNotice(`${target.name} was deleted.`);
@@ -4387,10 +4586,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     // Keep keyboard scrolling (PageDown, arrows) working when the virtual window replaces the focused tile.
     if (focusKey && !host.contains(document.activeElement)) {
-      const next = Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
-        .find((element) => element.dataset.packFocus === focusKey) ??
+      const matching = Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+        .find((element) => element.dataset.packFocus === focusKey);
+      const next = matching && !("disabled" in matching && matching.disabled)
+        ? matching
+        : undefined;
+      const fallback =
+        host.querySelector<HTMLElement>("[data-pack-focus='icon-results-heading']") ??
         host.querySelector<HTMLElement>(".pack-contact-sheet-canvas");
-      next?.focus({ preventScroll: true });
+      (next ?? fallback)?.focus({ preventScroll: true });
     }
   }
 
@@ -4399,6 +4603,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!snapshot) return;
     host.className = "pack-creator pack-contact-sheet";
     host.replaceChildren();
+    if (!iconPage && !iconPageLoading && !iconPageError) {
+      void loadIconPages("active");
+    }
+    iconThumbnailObserver?.disconnect();
+    iconThumbnailObserver = null;
+    iconPreviewVisible.clear();
+    iconMountedThumbnailKeys.clear();
     const directionContract = document.createComment?.(
       "THESIS: The Pack is a contact sheet checked at a glance; it refuses the form-and-panel workbench. " +
       "OWN-WORLD: Fluent 2 light tokens, neutral grounds, hairline strokes, brand blue #0f6cbd only for selection, focus, and the primary action, with Segoe UI Variable. " +
@@ -4408,12 +4619,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     );
     if (directionContract) host.append(directionContract);
 
-    const activeAssets = snapshot.assets.filter((asset) => asset.selected);
-    const removedAssets = snapshot.assets.filter((asset) => !asset.selected);
-    const activeIds = new Set(activeAssets.map((asset) => asset.assetId));
-    for (const assetId of iconMarkedAssetIds) {
-      if (!activeIds.has(assetId)) iconMarkedAssetIds.delete(assetId);
-    }
+    const activeCount = snapshot.activeAssetCount;
+    const removedCount = snapshot.removedAssetCount;
+    const page = iconPage;
+    const removedPage = iconRemovedPage;
     const header = node("header", undefined, "pack-sheet-header");
     const identity = node("div", undefined, "pack-sheet-identity");
     identity.append(node("h1", snapshot.brief.product.name));
@@ -4424,7 +4633,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } catch {
       sourceSite = sourceSiteValue;
     }
-    identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeAssets.length.toLocaleString()} icons`, "pack-muted"));
+    identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeCount.toLocaleString()} icons`, "pack-muted"));
     const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
       .reverse()
       .find((message) => message.role === "assistant" && message.status === "failed");
@@ -4491,19 +4700,47 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       message.setAttribute("role", state === "Failed" || noticeIsError ? "alert" : "status");
       host.append(message);
     }
-    const skippedFindings = snapshot.findings.filter(
-      (finding) => finding.message.startsWith("Skipped unsafe SVG "),
-    );
-    if (skippedFindings.length) {
+    if (snapshot.skippedAssetCount) {
       const skippedSection = node("section", undefined, "pack-sheet-skipped-icons");
       skippedSection.setAttribute("aria-label", "Skipped unsafe SVG icons");
-      skippedSection.append(node("h2", `Skipped icons (${skippedFindings.length})`));
-      const list = node("ul");
-      for (const finding of skippedFindings) list.append(node("li", finding.message));
-      skippedSection.append(list);
+      skippedSection.append(node("h2", `Skipped icons (${snapshot.skippedAssetCount})`));
+      const toggle = actionButton(      iconSafetyExpanded ? "Hide details" : "Show details", () => {
+        iconSafetyExpanded = !iconSafetyExpanded;
+        if (iconSafetyExpanded) void loadIconPages("safety");
+        else renderIconWorkspace(host);
+      }, { focusKey: "toggle-icon-safety" });
+      skippedSection.append(toggle);
+      if (iconSafetyExpanded) {
+        const list = node("ul");
+        for (const finding of iconSafetyPage?.safetyRows ?? []) list.append(node("li", finding.reason));
+        skippedSection.append(list);
+        const pager = node("nav", undefined, "pack-icon-pager");
+        pager.setAttribute("aria-label", "Skipped icon detail pages");
+        const previousSafety = node("button", "Previous");
+        previousSafety.type = "button";
+        previousSafety.disabled = !iconSafetyPage || iconSafetyPage.page <= 1;
+        previousSafety.addEventListener("click", () => {
+          iconSafetyPageNumber = Math.max(1, (iconSafetyPage?.page ?? 1) - 1);
+          void loadIconPages("safety");
+        });
+        const nextSafety = node("button", "Next");
+        nextSafety.type = "button";
+        nextSafety.disabled = !iconSafetyPage || iconSafetyPage.page >= iconSafetyPage.pageCount;
+        nextSafety.addEventListener("click", () => {
+          iconSafetyPageNumber = (iconSafetyPage?.page ?? 1) + 1;
+          void loadIconPages("safety");
+        });
+        pager.append(previousSafety, node(
+          "span",
+          iconSafetyPage
+            ? `${iconSafetyPage.pageStart}–${iconSafetyPage.pageEnd} of ${iconSafetyPage.total} skipped icons`
+            : "Loading details…",
+        ), nextSafety);
+        skippedSection.append(pager);
+      }
       host.append(skippedSection);
     }
-    if (state !== "Ready" && activeAssets.length === 0) return;
+    if (state !== "Ready" && activeCount === 0) return;
 
     const filterBar = node("div", undefined, "pack-sheet-filter-bar");
     const filter = document.createElement("input");
@@ -4515,23 +4752,42 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     filter.addEventListener("input", () => {
       const start = filter.selectionStart;
       iconSearchQuery = filter.value;
-      renderIconWorkspace(host);
+      iconPageNumber = 1;
+      iconPage = null;
+      void loadIconPages("active");
       const next = host.querySelector<HTMLInputElement>("[data-pack-focus='icon-search']");
       next?.focus();
       if (start !== null) next?.setSelectionRange(start, start);
     });
-    filterBar.append(filter);
+    const categorySelect = document.createElement("select");
+    categorySelect.setAttribute("aria-label", "Icon category");
+    for (const category of ["All categories", ...(page?.categories.map((item) => item.name) ?? [])]) {
+      const option = document.createElement("option");
+      option.value = category;
+      option.textContent = category === "All categories"
+        ? category
+        : `${category} (${page?.categories.find((item) => item.name === category)?.count ?? 0})`;
+      categorySelect.append(option);
+    }
+    categorySelect.value = iconCategory === "All" ? "All categories" : iconCategory;
+    categorySelect.addEventListener("change", () => {
+      iconCategory = categorySelect.value === "All categories" ? "All" : categorySelect.value;
+      iconPageNumber = 1;
+      iconPage = null;
+      void loadIconPages("active");
+    });
+    filterBar.append(filter, categorySelect);
     host.append(filterBar);
 
-    const categories = new Map<string, typeof activeAssets>();
-    for (const asset of filteredIconAssets({ ...snapshot, assets: activeAssets })) {
+    const categories = new Map<string, NonNullable<typeof page>["rows"]>();
+    for (const asset of page?.rows ?? []) {
       const category = iconCategoryName(asset);
       const list = categories.get(category) ?? [];
       list.push(asset);
       categories.set(category, list);
     }
     const sortedCategories = [...categories].sort(([left], [right]) => left.localeCompare(right));
-    const allVisibleAssets = sortedCategories.flatMap(([, assets]) => assets);
+    const allVisibleAssets = page?.rows ?? [];
     const canvas = node("main", undefined, "pack-contact-sheet-canvas");
     canvas.tabIndex = -1;
     canvas.dataset.packFocus = "icon-canvas";
@@ -4539,31 +4795,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const scrollHost = host.parentElement?.classList.contains("pack-creator-host")
       ? host.parentElement
       : host;
-    if (!iconVirtualBoundScrollHosts.has(scrollHost)) {
-      iconVirtualBoundScrollHosts.add(scrollHost);
-      let scheduled = false;
-      scrollHost.addEventListener("scroll", () => {
-        iconVirtualScrollTop = scrollHost.scrollTop;
-        if (scheduled) return;
-        scheduled = true;
-        const renderWindow = () => {
-          scheduled = false;
-          if (iconSnapshot?.workspaceId === snapshot.workspaceId) renderIconWorkspace(host);
-        };
-        if (typeof requestAnimationFrame === "function") requestAnimationFrame(renderWindow);
-        else renderWindow();
-      });
-    }
-    iconVirtualScrollTop = scrollHost.scrollTop || iconVirtualScrollTop;
     const availableWidth = Math.max(112, (host.clientWidth || scrollHost.clientWidth || 1052) - 48);
     const columns = Math.max(1, Math.floor((availableWidth + 8) / 120));
     const rowHeight = 120;
     const viewportHeight = scrollHost.clientHeight || 720;
-    const viewportStart = Math.max(0, iconVirtualScrollTop - rowHeight * 2);
-    const viewportEnd = iconVirtualScrollTop + viewportHeight + rowHeight * 2;
+    const viewportStart = 0;
+    const viewportEnd = Math.max(viewportHeight, rowsHeight(allVisibleAssets.length, columns, rowHeight));
     const headingHeight = 48;
     const sectionGap = 12;
-    iconVirtualPositions.clear();
     iconMountedThumbnailKeys.clear();
     let categoryTop = 0;
     let priorEnd = 0;
@@ -4572,10 +4811,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const gridHeight = rows * rowHeight + 24;
       const categoryEnd = categoryTop + headingHeight + gridHeight;
       for (let index = 0; index < assets.length; index++) {
-        iconVirtualPositions.set(
-          assets[index]!.assetId,
-          categoryTop + headingHeight + Math.floor(index / columns) * rowHeight,
-        );
       }
       if (categoryEnd >= viewportStart && categoryTop <= viewportEnd) {
         if (categoryTop > priorEnd) {
@@ -4584,8 +4819,19 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           canvas.append(spacer);
         }
         const section = node("section", undefined, "pack-icon-section");
-        const heading = node("h2", undefined, "pack-icon-category-heading");
-        heading.append(node("span", category), node("span", String(assets.length), "pack-icon-category-count"));
+          const heading = node("h2", undefined, "pack-icon-category-heading");
+          const categoryButton = node("button", category, "pack-icon-category-button");
+          categoryButton.type = "button";
+          categoryButton.addEventListener("click", () => {
+            iconCategory = category;
+            iconPageNumber = 1;
+            void loadIconPages("active");
+          });
+          heading.append(categoryButton, node(
+            "span",
+            String(page?.categories.find((item) => item.name === category)?.count ?? assets.length),
+            "pack-icon-category-count",
+          ));
         heading.id = `pack-category-${category.replace(/[^a-z0-9]+/giu, "-").toLowerCase()}`;
         section.setAttribute("aria-labelledby", heading.id);
         const grid = node("div", undefined, "pack-contact-sheet-grid is-virtualized");
@@ -4673,6 +4919,47 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       canvas.append(node("p", iconSearchQuery ? "No icons match this filter." : "No icons are in this Pack.", "pack-sheet-empty"));
     }
     host.append(canvas);
+    const activePager = node("nav", undefined, "pack-icon-pager");
+    activePager.setAttribute("aria-label", "Icon pages");
+    const resultHeading = node("h2", page
+      ? page.total
+        ? `${page.pageStart}–${page.pageEnd} of ${page.total.toLocaleString()} icons`
+        : iconSearchQuery || iconCategory !== "All"
+          ? "No matching icons."
+          : "No icons are in this Pack."
+      : "Loading icons…", "pack-icon-results-heading");
+    resultHeading.tabIndex = -1;
+    resultHeading.dataset.packFocus = "icon-results-heading";
+    resultHeading.setAttribute("role", "status");
+    resultHeading.setAttribute("aria-live", "polite");
+    activePager.append(resultHeading);
+    const previous = node("button", "Previous");
+    previous.type = "button";
+    previous.disabled = !page || page.page <= 1;
+    previous.dataset.packFocus = "icon-page-previous";
+    previous.addEventListener("click", () => {
+      if (iconPageLoading) return;
+      iconPageNumber = Math.max(1, (page?.page ?? 1) - 1);
+      void loadIconPages("active");
+    });
+    const next = node("button", "Next");
+    next.type = "button";
+    next.disabled = !page || page.page >= page.pageCount;
+    next.dataset.packFocus = "icon-page-next";
+    next.addEventListener("click", () => {
+      if (iconPageLoading) return;
+      iconPageNumber = (page?.page ?? 1) + 1;
+      void loadIconPages("active");
+    });
+    activePager.append(previous, next);
+    if (iconPageError) {
+      const error = node("p", iconPageError, "pack-notice-error");
+      error.setAttribute("role", "alert");
+      activePager.append(error, actionButton("Retry", () => { void loadIconPages("active"); }, {
+        focusKey: "retry-icon-page",
+      }));
+    }
+    host.append(activePager);
 
     if (iconMarkedAssetIds.size) {
       const selection = node("div", undefined, "pack-icon-selection-bar");
@@ -4689,13 +4976,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       host.append(selection);
     }
 
-    if (removedAssets.length === 0) return;
+    if (removedCount === 0) return;
     const removed = node("section", undefined,
       `pack-removed-tray${iconRemovedTrayExpanded ? " is-expanded" : ""}`);
     const pill = node("div", undefined, "pack-removed-pill");
     const toggle = node(
       "button",
-      iconRemovedTrayExpanded ? "Removed" : `Removed (${removedAssets.length})`,
+      iconRemovedTrayExpanded ? "Removed" : `Removed (${removedCount})`,
       "pack-removed-toggle",
     );
     toggle.type = "button";
@@ -4703,17 +4990,20 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     toggle.setAttribute("aria-expanded", String(iconRemovedTrayExpanded));
     toggle.addEventListener("click", () => {
       iconRemovedTrayExpanded = !iconRemovedTrayExpanded;
+      if (iconRemovedTrayExpanded) void loadIconPages("removed");
       renderIconWorkspace(host);
     });
     const undo = node("button", "Undo", "pack-removed-undo");
     undo.type = "button";
     undo.disabled = Boolean(busy);
     undo.dataset.packFocus = "undo-last-icon";
-    undo.addEventListener("click", () => { void restoreIconAssets([removedAssets.at(-1)!.assetId]); });
+    undo.addEventListener("click", () => {
+      if (snapshot.lastRemovedAssetId) void restoreIconAssets([snapshot.lastRemovedAssetId]);
+    });
     pill.append(toggle, node("span", "·"), undo);
     removed.append(pill);
     if (iconRemovedTrayExpanded) {
-      const heading = node("h2", `Removed (${removedAssets.length})`, "pack-removed-heading");
+      const heading = node("h2", `Removed (${removedCount})`, "pack-removed-heading");
       const collapse = node("button", undefined, "pack-removed-collapse");
       collapse.type = "button";
       collapse.setAttribute("aria-label", "Collapse Removed");
@@ -4724,7 +5014,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       });
       removed.append(heading, collapse);
       const list = node("div", undefined, "pack-removed-list");
-      for (const asset of removedAssets) {
+      for (const asset of removedPage?.rows ?? []) {
         const chip = node("span", undefined, "pack-removed-chip");
         const thumbnail = node("span", undefined, "pack-removed-thumbnail");
         const cached = iconThumbnailUrls.get(thumbnailKey(snapshot, asset));
@@ -4743,6 +5033,35 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         list.append(chip);
       }
       removed.append(list);
+      const removedPager = node("nav", undefined, "pack-icon-pager");
+      removedPager.setAttribute("aria-label", "Removed icon pages");
+      const previousRemoved = node("button", "Previous");
+      previousRemoved.type = "button";
+      previousRemoved.disabled = iconRemovedLoading || !removedPage || removedPage.page <= 1;
+      previousRemoved.dataset.packFocus = "removed-page-previous";
+      previousRemoved.addEventListener("click", () => {
+        iconRemovedPageNumber = Math.max(1, (removedPage?.page ?? 1) - 1);
+        void loadIconPages("removed");
+      });
+      const nextRemoved = node("button", "Next");
+      nextRemoved.type = "button";
+      nextRemoved.disabled = iconRemovedLoading || !removedPage ||
+        removedPage.page >= removedPage.pageCount;
+      nextRemoved.dataset.packFocus = "removed-page-next";
+      nextRemoved.addEventListener("click", () => {
+        iconRemovedPageNumber = (removedPage?.page ?? 1) + 1;
+        void loadIconPages("removed");
+      });
+      removedPager.append(
+        previousRemoved,
+        node("span", removedPage
+          ? removedPage.total
+            ? `${removedPage.pageStart}–${removedPage.pageEnd} of ${removedPage.total} removed icons`
+            : "No removed icons"
+          : "Loading removed icons…"),
+        nextRemoved,
+      );
+      removed.append(removedPager);
     }
     host.append(removed);
   }
@@ -6391,11 +6710,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       section.append(components);
     }
     if (iconPack) {
-      const manifest: PackManifestV2IconCollection = iconPack.manifest;
+      const manifest = iconPack.manifest;
       section.append(node("h3", `${manifest.identity.name} · version ${manifest.identity.version}`));
       section.append(node(
         "p",
-        `${manifest.identity.product.name} · ${manifest.assets.length} icons`,
+        `${manifest.identity.product.name} · ${(manifest.assetCount ?? 0).toLocaleString()} icons`,
         "pack-panel-hint",
       ));
       section.append(node(
@@ -6407,16 +6726,42 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       for (const check of manifest.validation) {
         checks.append(node("li", `${check.check}: ${check.status}`));
       }
-      const safety = iconPack.files.find((file) => file.path === "checks/asset-safety.json");
-      if (safety) {
-        const skipped = (JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{
-          result?: string;
-          reason?: string;
-        }>).filter((entry) => entry.result === "skipped" && entry.reason);
-        if (skipped.length) {
-          checks.append(node("li", `Skipped unsafe SVG icons: ${skipped.length}`));
-          for (const entry of skipped) checks.append(node("li", entry.reason!));
-        }
+      if (iconPack.skippedAssetCount) {
+        checks.append(node("li", `Skipped unsafe SVG icons: ${iconPack.skippedAssetCount}`));
+        const details = actionButton("Show safety details", async () => {
+          if (!options.api.pagePackIconSafety) return;
+          const page = await options.api.pagePackIconSafety({
+            packId: iconPack.record.packId,
+            version: iconPack.record.version,
+            contentHash: iconPack.contentHash,
+                page: acceptedIconSafetyPageNumber,
+          });
+              acceptedIconSafetyPage = page;
+              for (const row of page.rows) checks.append(node("li", row.reason));
+              if (page.pageCount > 1) {
+                const pager = node("nav", undefined, "pack-icon-pager");
+                pager.setAttribute("aria-label", "Accepted icon safety detail pages");
+                const previous = node("button", "Previous");
+                previous.type = "button";
+                previous.disabled = page.page <= 1;
+                previous.addEventListener("click", () => {
+                  acceptedIconSafetyPageNumber = page.page - 1;
+                  checks.replaceChildren();
+                  details.click();
+                });
+                const next = node("button", "Next");
+                next.type = "button";
+                next.disabled = page.page >= page.pageCount;
+                next.addEventListener("click", () => {
+                  acceptedIconSafetyPageNumber = page.page + 1;
+                  checks.replaceChildren();
+                  details.click();
+                });
+                pager.append(previous, node("span", `${page.pageStart}–${page.pageEnd} of ${page.total}`), next);
+                checks.append(pager);
+              }
+        }, { focusKey: "accepted-icon-safety-details" });
+        checks.append(details);
       }
       section.append(checks);
       const dependentList = node("ul", undefined, "pack-icon-checks");
@@ -6746,7 +7091,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   const unsubscribe = options.api.onPackWorkspaceChanged(receiveSnapshot);
-  const unsubscribeIcon = options.api.onPackIconCollectionChanged(receiveIconSnapshot);
+  const unsubscribeIcon = options.api.onPackIconCollectionChanged((snapshot) =>
+    receiveIconSnapshot(snapshot as PackIconCollectionBrowserSnapshotV2));
   options.registerExitGuard?.(requestExitWorkspace);
   void refreshDrafts();
   void refreshIconDrafts();
@@ -6894,7 +7240,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     iconMode = intake.kind === "icons";
     render();
   };
-  dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2) => {
+  dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 |
+    PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2) => {
     generation += 1;
     iconGeneration += 1;
     if (

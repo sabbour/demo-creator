@@ -441,6 +441,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0042](./decisions/0042-director-worker-sessions.md) | Run Project and Pack workers in isolated Director sessions. Director handles Library functions directly. | Accepted; acceptance Planned |
 | [ADR 0043](./decisions/0043-prototype-workspace-owner.md) | Keep Prototypes in their Project and run the Prototype agent as a native Project child task. | Accepted; acceptance Planned |
 | [ADR 0044](./decisions/0044-background-pack-agent-browser.md) | Keep eligible Pack agent browsing active when the Browser pane is hidden. Show the live session in **Active work**. | Proposed; acceptance Planned |
+| [ADR 0045](./decisions/0045-sandbox-file-downloads-and-archive-extraction.md) | Run app-managed file downloads and archive extraction in a sandbox. Main owns approval and imports validated output. | Accepted; acceptance Planned |
 
 ## 10. Quality Requirements
 

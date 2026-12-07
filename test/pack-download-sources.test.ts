@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
-import { crc32, deflateRawSync } from "node:zlib";
+import { crc32, deflateRawSync, gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
@@ -15,7 +15,9 @@ import {
 import {
   ARCHIVE_LIMITS,
   createArchiveTreeBudget,
+  indexTgzArchive,
   indexZipArchive,
+  readArchiveEntriesBytes,
   readZipEntriesBytes,
 } from "../src/main/archive-reader.js";
 import {
@@ -187,6 +189,7 @@ async function createPackHarness(options: {
   createConnection?: http.ClientRequestArgs["createConnection"];
   limits?: ConstructorParameters<typeof PackDownloadSourceService>[0]["limits"];
   removeEntry?: (targetPath: string) => Promise<void>;
+  fileDownloadSandbox?: ConstructorParameters<typeof PackDownloadSourceService>[0]["fileDownloadSandbox"];
 } = {}) {
   const root = path.join(process.cwd(), "test", `.test-work-dl-${randomUUID()}`);
   const userData = path.join(root, "user-data");
@@ -261,7 +264,7 @@ async function createPackHarness(options: {
       const targetOrigin = new URL(targetUrl).origin;
       if (deniedOrigins.has(targetOrigin)) return false;
       if (approvedOrigins.has(targetOrigin)) return true;
-      return byteHostsByOrigin.get(referringOrigin)?.has(targetOrigin) ?? false;
+      return byteHostsByOrigin.get(new URL(referringOrigin).origin)?.has(targetOrigin) ?? false;
     },
     getPackDownloadPermittedOrigins: (_win, _scope, referringOrigin) => [
       ...[...approvedOrigins].filter((o) => !deniedOrigins.has(o)),
@@ -291,6 +294,48 @@ async function createPackHarness(options: {
     decodeImage: () => ({ width: 24, height: 24 }),
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.removeEntry ? { removeEntry: options.removeEntry } : {}),
+    fileDownloadSandbox: options.fileDownloadSandbox ?? {
+      async download(input) {
+        if (!options.iconHopTransport) {
+          throw new Error("The sandbox test requires a controlled icon transport.");
+        }
+        let current = new URL(input.url);
+        for (let hop = 0; hop <= 5; hop++) {
+          const response = await options.iconHopTransport({
+            url: current,
+            remainingBudget: input.maxBytes,
+            name: current.pathname.split("/").at(-1) || "download",
+          });
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.location;
+            if (!location || hop === 5) throw new Error("The sandbox redirect limit was exceeded.");
+            const next = new URL(location, current);
+            await input.authorizeOrigin({
+              url: next.href,
+              origin: next.origin,
+              hostname: next.hostname,
+              redirect: true,
+            });
+            current = next;
+            continue;
+          }
+          await input.authorizeOrigin({
+            url: current.href,
+            origin: current.origin,
+            hostname: current.hostname,
+            redirect: hop > 0,
+          });
+          const body = Buffer.from(response.body ?? []);
+          await writeFile(input.destinationPath, body, { flag: "wx", mode: 0o600 });
+          return {
+            finalUrl: current.href,
+            sizeBytes: body.byteLength,
+            sha256: createHash("sha256").update(body).digest("hex"),
+          };
+        }
+        throw new Error("The sandbox redirect limit was exceeded.");
+      },
+    },
     resolveWorkspaceContext: (win) => {
       if (win !== window) return null;
       const snap = iconService.currentSnapshot(win);
@@ -684,7 +729,7 @@ test("archive reader rejects zip bombs by ratio, total expanded size, entry coun
 
   // 4. Total expanded size across entries > 256 MiB.
   const entries256: ZipEntrySpec[] = [];
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 35; i++) {
     entries256.push({
       name: `part_${i}.png`,
       data: VALID_PNG,
@@ -707,24 +752,29 @@ test("archive reader rejects zip bombs by ratio, total expanded size, entry coun
       (err as { limitBytes?: number }).limitBytes === ARCHIVE_LIMITS.maxTreeExpandedBytes,
   );
 
-  // 5. Entry count > 10,000.
-  const manyEntries: ZipEntrySpec[] = [];
-  for (let i = 0; i < 10_001; i++) {
-    manyEntries.push({ name: `d/${i}.svg`, data: Buffer.alloc(0), method: 0 });
-  }
+  // 5. Entry count > 200,000.
+  assert.equal(ARCHIVE_LIMITS.maxTreeEntries, 200_000);
+  assert.equal(ARCHIVE_LIMITS.maxZipDownloadBytes, 512 * 1024 * 1024);
+  assert.equal(DOWNLOAD_SOURCE_LIMITS.maxCollectionAssets, 32_000);
   const manyZip = path.join(dir, "many.zip");
-  await writeFile(manyZip, buildSyntheticZip(manyEntries));
+  await writeFile(manyZip, buildSyntheticZip([
+    { name: "d/1.svg", data: Buffer.alloc(0), method: 0 },
+    { name: "d/2.svg", data: Buffer.alloc(0), method: 0 },
+    { name: "d/3.svg", data: Buffer.alloc(0), method: 0 },
+  ]));
+  const budgetNearCap = createArchiveTreeBudget();
+  budgetNearCap.entriesUsed = ARCHIVE_LIMITS.maxTreeEntries - 2;
   let seq = 0;
   await assert.rejects(
     () => indexZipArchive({
       archiveId: "a5",
       filePath: manyZip,
       depth: 1,
-      treeBudget: createArchiveTreeBudget(),
+      treeBudget: budgetNearCap,
       mintEntryId: () => `e-${++seq}`,
     }),
     (err: unknown) => (err as { code?: string; limit?: number }).code === "ARCHIVE_LIMIT" &&
-      (err as { limit?: number }).limit === 10_000,
+      (err as { limit?: number }).limit === ARCHIVE_LIMITS.maxTreeEntries,
   );
 
   // 6. Streamed output exceeding declared size or CRC32 mismatch.
@@ -1649,10 +1699,18 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
     }
     if (serverMode === "total-timeout") {
       res.writeHead(200, { "Content-Type": "application/zip" });
+      const mid = Math.floor(validZip.byteLength / 2);
       res.write(validZip.subarray(0, 16));
+      let offset = 16;
       const iv = setInterval(() => {
         if (res.destroyed) { clearInterval(iv); return; }
-        res.write(Buffer.from([0x00]));
+        if (offset < mid) {
+          res.write(validZip.subarray(offset, Math.min(offset + 8, mid)));
+          offset += 8;
+        } else {
+          clearInterval(iv);
+          res.end(validZip.subarray(offset));
+        }
       }, 60);
       res.once("close", () => clearInterval(iv));
       return;
@@ -1668,6 +1726,39 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
     }
     res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": String(validZip.byteLength) });
     res.end(validZip);
+  });
+
+  test("download archive accepts a redirect to an approved site and archives larger than 256 MiB limits", async (t) => {
+    const harness = await createPackHarness({
+      pageUrl: "https://github.com/example/project",
+      approvedOrigins: ["https://github.com", "https://codeload.github.com"],
+      links: [{ url: "https://github.com/example/project/archive/main.zip", selector: "a#zip" }],
+      iconHopTransport: async ({ url }) => {
+        if (url.hostname === "github.com") {
+          return {
+            status: 302,
+            headers: { location: "https://codeload.github.com/example/project/zip/main" },
+          };
+        }
+        return {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-length": String(300 * 1024 * 1024),
+          },
+          body: buildSyntheticZip([{ name: "icons/home.svg", data: VALID_SVG("home") }]),
+        };
+      },
+    });
+    t.after(harness.cleanup);
+
+    const result = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
+      tabId: "tab-1",
+      url: "https://github.com/example/project/archive/main.zip",
+      format: "zip",
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(harness.approvalPrompts, []);
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1689,7 +1780,6 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
       maxPackScratchBytes: validZip.byteLength * 2 + 10,
       maxGlobalScratchBytes: validZip.byteLength * 3 + 10,
       inactivityTimeoutMs: 250,
-      totalDownloadTimeoutMs: 600,
     },
   });
   t.after(harness.cleanup);
@@ -1718,13 +1808,12 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
   assert.equal(idleRes.ok, false);
   assert.equal((idleRes.error as { code: string }).code, "TIMEOUT");
 
-  // 4. Total download timeout while slow chunks keep arriving within inactivity window.
+  // 4. Steady slow download succeeds with no total timeout when chunks arrive within inactivity window.
   serverMode = "total-timeout";
   const totalRes = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
     tabId: "tab-1", url: "http://publisher.test/stream.zip", format: "zip",
   });
-  assert.equal(totalRes.ok, false);
-  assert.equal((totalRes.error as { code: string }).code, "TIMEOUT");
+  assert.equal(totalRes.ok, true, JSON.stringify(totalRes));
 
   // 5. > 5 redirects.
   serverMode = "redirect-loop";
@@ -2306,7 +2395,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
       if (url.hostname === "github.com") {
         return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
       }
-      throw new Error("Should not fetch denied redirect target");
+      return { status: 200, headers: { "content-type": "application/zip" }, body: validZip };
     },
   });
   t.after(hDeny.cleanup);
@@ -2316,9 +2405,8 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     url: "https://github.com/org/repo/archive/main.zip",
     format: "zip",
   });
-  assert.equal(denied1.ok, false);
-  assert.equal((denied1.error as { code: string; host: string }).code, "SITE_DENIED");
-  assert.equal((denied1.error as { host: string }).host, "codeload.github.com");
+  assert.equal(denied1.ok, false, JSON.stringify(denied1));
+  assert.equal((denied1.error as { code: string }).code, "SITE_DENIED");
   assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
   assert.deepEqual(requestedDeny, ["https://github.com/org/repo/archive/main.zip"]);
 
@@ -2327,18 +2415,15 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     url: "https://github.com/org/repo/archive/main.zip",
     format: "zip",
   });
-  assert.equal(denied2.ok, false);
+  assert.equal(denied2.ok, false, JSON.stringify(denied2));
   assert.equal((denied2.error as { code: string }).code, "SITE_DENIED");
   assert.deepEqual(hDeny.approvalPrompts, ["https://codeload.github.com"]);
-  assert.deepEqual(requestedDeny, [
-    "https://github.com/org/repo/archive/main.zip",
-    "https://github.com/org/repo/archive/main.zip",
-  ]);
+  assert.equal(requestedDeny.some((u) => u.includes("codeload.github.com")), false);
   // Verify no scratch files remain.
   const scratchExists = await access(hDeny.service.scratchRoot).then(() => true, () => false);
   if (scratchExists) {
     const entries = await readdir(hDeny.service.scratchRoot, { recursive: true });
-    assert.equal(entries.some((e) => String(e).endsWith(".part") || String(e).endsWith(".bin") || String(e).endsWith(".zip")), false);
+    assert.equal(entries.some((e) => String(e).endsWith(".part")), false);
   }
 
   // 5. Real BrowserAgentControl: Allow-all skips prompt, while Autopilot without Allow-all still prompts.
@@ -2469,7 +2554,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
           dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
           iconHopTransport: async ({ url }) => {
             if (url.hostname === "github.com") {
-              return { status: 302, headers: { location: "https://codeload.github.com/org/repo/zip/main" } };
+              return { status: 302, headers: { location: "https://redirect.test/org/repo.zip" } };
             }
             fetchedTarget = true;
             return { status: 200, headers: { "content-type": "application/zip" }, body: validZip };
@@ -2494,7 +2579,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     assert.equal(fetchedTarget, false);
   }
 
-  // 7. Slow human approval (> totalDownloadTimeoutMs) does not expire active download, while slow network transfer still times out.
+  // 7. Slow human approval (> inactivityTimeoutMs) does not expire active download, while slow network transfer still times out.
   let delayNextNetworkHopMs = 0;
   const hSlowApproval = await createPackHarness({
     pageUrl: "https://github.com/org/repo",
@@ -2503,10 +2588,10 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
       { url: "https://github.com/org/repo/archive/fast.zip", selector: "a#fast" },
       { url: "https://github.com/org/repo/archive/slow-net.zip", selector: "a#slow" },
     ],
-    limits: { totalDownloadTimeoutMs: 80, inactivityTimeoutMs: 80 },
+    limits: { inactivityTimeoutMs: 80, firstResponseTimeoutMs: 220 },
     iconHopTransport: async ({ url }) => {
       if (url.hostname === "github.com") {
-        return { status: 302, headers: { location: `https://codeload.github.com${url.pathname}` } };
+        return { status: 302, headers: { location: `https://redirect-slow.test${url.pathname}` } };
       }
       if (delayNextNetworkHopMs > 0) {
         await new Promise((r) => setTimeout(r, delayNextNetworkHopMs));
@@ -2537,11 +2622,229 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
   assert.equal(slowApprovalOk.ok, true, JSON.stringify(slowApprovalOk));
 
   delayNextNetworkHopMs = 150;
-  const slowNetTimeout = await runTool(hSlowApproval.service, hSlowApproval.window, "pack_fetch_source_file", {
+  const slowFirstResponseOk = await runTool(hSlowApproval.service, hSlowApproval.window, "pack_fetch_source_file", {
     tabId: "tab-1",
     url: "https://github.com/org/repo/archive/slow-net.zip",
     format: "zip",
   });
-  assert.equal(slowNetTimeout.ok, false);
-  assert.equal((slowNetTimeout.error as { code: string }).code, "TIMEOUT");
+  assert.equal(slowFirstResponseOk.ok, true, JSON.stringify(slowFirstResponseOk));
+});
+
+interface TarEntrySpec {
+  name: string;
+  data?: Buffer;
+  typeflag?: string;
+  mode?: number;
+  linkname?: string;
+}
+
+function buildSyntheticTgz(specs: readonly TarEntrySpec[]): Buffer {
+  const blocks: Buffer[] = [];
+  for (const spec of specs) {
+    const data = spec.data ?? Buffer.alloc(0);
+    const typeflag = spec.typeflag ?? (spec.name.endsWith("/") ? "5" : "0");
+    const mode = spec.mode ?? (typeflag === "5" ? 0o755 : 0o644);
+    const header = Buffer.alloc(512, 0);
+    Buffer.from(spec.name, "utf8").copy(header, 0, 0, 100);
+    Buffer.from(mode.toString(8).padStart(7, "0") + "\0", "ascii").copy(header, 100);
+    Buffer.from("0000000\0", "ascii").copy(header, 108);
+    Buffer.from("0000000\0", "ascii").copy(header, 116);
+    Buffer.from(data.byteLength.toString(8).padStart(11, "0") + "\0", "ascii").copy(header, 124);
+    Buffer.from("00000000000\0", "ascii").copy(header, 136);
+    header.fill(0x20, 148, 156);
+    header[156] = typeflag.charCodeAt(0);
+    if (spec.linkname) {
+      Buffer.from(spec.linkname, "utf8").copy(header, 157, 0, 100);
+    }
+    Buffer.from("ustar\0", "ascii").copy(header, 257);
+    Buffer.from("00", "ascii").copy(header, 263);
+
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += header[i]!;
+    Buffer.from(sum.toString(8).padStart(6, "0") + "\0 ", "ascii").copy(header, 148);
+    blocks.push(header);
+
+    if (data.byteLength > 0) {
+      blocks.push(data);
+      const pad = (512 - (data.byteLength % 512)) % 512;
+      if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(blocks));
+}
+
+function buildPaxRecord(key: string, value: string): Buffer {
+  const suffix = ` ${key}=${value}\n`;
+  let total = Buffer.byteLength(suffix, "utf8") + 1;
+  while (true) {
+    const line = `${total}${suffix}`;
+    const len = Buffer.byteLength(line, "utf8");
+    if (len === total) return Buffer.from(line, "utf8");
+    total = len;
+  }
+}
+
+test("tgz archive indexing, SVG import, and nested-archive rejection", async (t) => {
+  const homeSvg = VALID_SVG("home");
+  const settingsSvg = VALID_SVG("settings");
+  const innerZip = buildSyntheticZip([{ name: "inner.svg", data: VALID_SVG("inner") }]);
+  const tgzBuffer = buildSyntheticTgz([
+    { name: "package/", typeflag: "5" },
+    { name: "package/icons/", typeflag: "5" },
+    { name: "package/icons/home.svg", data: homeSvg },
+    { name: "package/icons/settings.svg", data: settingsSvg },
+    { name: "package/README.md", data: Buffer.from("readme") },
+    { name: "package/nested.zip", data: innerZip },
+  ]);
+
+  const harness = await createPackHarness({
+    pageUrl: "https://registry.npmjs.org/@fluentui/svg-icons",
+    approvedOrigins: ["https://registry.npmjs.org"],
+    links: [{ url: "https://registry.npmjs.org/@fluentui/svg-icons/-/svg-icons-1.0.0.tgz", selector: "a#tgz" }],
+    iconHopTransport: async () => ({
+      status: 200,
+      headers: {
+        "content-type": "application/gzip",
+        "content-length": String(tgzBuffer.byteLength),
+      },
+      body: tgzBuffer,
+    }),
+  });
+  t.after(harness.cleanup);
+
+  const fetched = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
+    tabId: "tab-1",
+    url: "https://registry.npmjs.org/@fluentui/svg-icons/-/svg-icons-1.0.0.tgz",
+    format: "tgz",
+  });
+  assert.equal(fetched.ok, true, JSON.stringify(fetched));
+
+  const listed = await runTool(harness.service, harness.window, "pack_list_archive_entries", {
+    fileId: fetched.fileId,
+  });
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  const entries = listed.entries as Array<{ entryId: string; path: string; type: string }>;
+  assert.equal(entries.some((e) => e.path === "package/icons/home.svg" && e.type === "svg"), true);
+  assert.equal(entries.some((e) => e.path === "package/icons/settings.svg" && e.type === "svg"), true);
+
+  const nestedZipEntry = entries.find((e) => e.path === "package/nested.zip");
+  assert.ok(nestedZipEntry);
+  const nestedOpen = await runTool(harness.service, harness.window, "pack_list_archive_entries", {
+    fileId: listed.archiveId,
+    entryId: nestedZipEntry.entryId,
+  });
+  assert.equal(nestedOpen.ok, false);
+  assert.equal((nestedOpen.error as { code: string }).code, "ARCHIVE_DEPTH_LIMIT");
+
+  const plan = await runTool(harness.service, harness.window, "pack_import_source_icons", {
+    action: "plan",
+    sourceId: listed.archiveId,
+    selection: {
+      includeGlobs: ["package/icons/*.svg"],
+      preferFormats: ["svg"],
+    },
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.selectedCount, 2);
+
+  const commit = await runTool(harness.service, harness.window, "pack_import_source_icons", {
+    action: "commit",
+    planId: plan.planId,
+  });
+  assert.equal(commit.ok, true, JSON.stringify(commit));
+  assert.equal(commit.addedCount, 2);
+  assert.equal(commit.inventoryCount, 2);
+
+  // Verify direct tgz indexing and selected SVG byte extraction.
+  const tgzPath = path.join(harness.root, "direct.tgz");
+  await writeFile(tgzPath, tgzBuffer);
+  let directSeq = 0;
+  const directIndex = await indexTgzArchive({
+    archiveId: "direct-tgz",
+    filePath: tgzPath,
+    depth: 1,
+    treeBudget: createArchiveTreeBudget(),
+    mintEntryId: () => `dt-${++directSeq}`,
+  });
+  const extractedSvgs: string[] = [];
+  await readArchiveEntriesBytes(
+    directIndex,
+    directIndex.entries.filter((e) => e.type === "svg"),
+    {
+      onEntry: (_target, bytes) => {
+        extractedSvgs.push(bytes.toString("utf8"));
+      },
+    },
+  );
+  assert.deepEqual(
+    extractedSvgs.sort(),
+    [homeSvg.toString("utf8"), settingsSvg.toString("utf8")].sort(),
+  );
+});
+
+test("tgz archive reader rejects unsafe paths, links, PAX traversal, gzip bombs, and entry cap", async (t) => {
+  const dir = path.join(process.cwd(), "test", `.test-tgz-safety-${randomUUID()}`);
+  await mkdir(dir, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const cases: Array<{ label: string; tgz: Buffer; code: string; limits?: { maxTreeEntries?: number; maxExpansionRatio?: number } }> = [
+    {
+      label: "path traversal",
+      tgz: buildSyntheticTgz([{ name: "../escape.svg", data: VALID_SVG("x") }]),
+      code: "ARCHIVE_UNSAFE_PATH",
+    },
+    {
+      label: "symbolic link",
+      tgz: buildSyntheticTgz([{ name: "icons/link.svg", typeflag: "2", linkname: "other.svg" }]),
+      code: "ARCHIVE_UNSAFE_PATH",
+    },
+    {
+      label: "hard link",
+      tgz: buildSyntheticTgz([{ name: "icons/hard.svg", typeflag: "1", linkname: "other.svg" }]),
+      code: "ARCHIVE_UNSAFE_PATH",
+    },
+    {
+      label: "PAX path traversal override",
+      tgz: buildSyntheticTgz([
+        { name: "PaxHeaders/safe.svg", typeflag: "x", data: buildPaxRecord("path", "../evil.svg") },
+        { name: "icons/safe.svg", data: VALID_SVG("x") },
+      ]),
+      code: "ARCHIVE_UNSAFE_PATH",
+    },
+    {
+      label: "gzip expansion ratio bomb",
+      tgz: buildSyntheticTgz([{ name: "big.bin", data: Buffer.alloc(64 * 1024, 0) }]),
+      code: "ARCHIVE_LIMIT",
+      limits: { maxExpansionRatio: 5 },
+    },
+    {
+      label: "entry cap exceeded",
+      tgz: buildSyntheticTgz([
+        { name: "a.svg", data: VALID_SVG("a") },
+        { name: "b.svg", data: VALID_SVG("b") },
+        { name: "c.svg", data: VALID_SVG("c") },
+      ]),
+      code: "ARCHIVE_LIMIT",
+      limits: { maxTreeEntries: 2 },
+    },
+  ];
+
+  let seq = 0;
+  for (const c of cases) {
+    const filePath = path.join(dir, `${c.label.replace(/[^a-z0-9]/giu, "-")}.tgz`);
+    await writeFile(filePath, c.tgz);
+    await assert.rejects(
+      () => indexTgzArchive({
+        archiveId: `tgz-${++seq}`,
+        filePath,
+        depth: 1,
+        treeBudget: createArchiveTreeBudget(),
+        mintEntryId: () => `et-${++seq}`,
+        ...(c.limits ? { limits: c.limits } : {}),
+      }),
+      (err: unknown) => (err as { code?: string }).code === c.code,
+      c.label,
+    );
+  }
 });

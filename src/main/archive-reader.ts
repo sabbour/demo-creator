@@ -7,10 +7,10 @@ import { crc32, createGunzip } from "node:zlib";
 import { open, type Entry, type ZipFile } from "yauzl";
 
 export const ARCHIVE_LIMITS = Object.freeze({
-  maxZipDownloadBytes: 256 * 1024 * 1024,
+  maxZipDownloadBytes: 512 * 1024 * 1024,
   maxIconFileBytes: 32 * 1024 * 1024,
   maxTreeEntries: 200_000,
-  maxTreeExpandedBytes: 256 * 1024 * 1024,
+  maxTreeExpandedBytes: 1024 * 1024 * 1024,
   maxEntryExpandedBytes: 32 * 1024 * 1024,
   maxExpansionRatio: 200,
   maxArchiveLevels: 2,
@@ -1335,7 +1335,7 @@ export async function indexTgzArchive(options: {
           if (header.typeflag === "g") {
             globalPax = { ...globalPax, ...pax };
           } else {
-            nextPax = { ...nextPax, ...pax };
+            nextPax = { ...(nextPax ?? {}), ...pax };
           }
         }
         continue;
@@ -1581,7 +1581,7 @@ export async function readTgzEntriesBytes(
           if (header.typeflag === "g") {
             globalPax = { ...globalPax, ...pax };
           } else {
-            nextPax = { ...nextPax, ...pax };
+            nextPax = { ...(nextPax ?? {}), ...pax };
           }
         }
         continue;

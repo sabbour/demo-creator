@@ -66,6 +66,7 @@ defines the contracts, limits, and acceptance tests.
 
 ## Related decisions
 
+- [ADR 0045](./0045-sandbox-file-downloads-and-archive-extraction.md) moves file transfer and archive handling out of Main while keeping these bounded tools.
 - [ADR 0021](./0021-icon-only-pack-collections.md): icon-only collections.
 - [ADR 0022](./0022-mxc-sandboxed-pack-agent-tools.md): offline workspace tools.
 - [ADR 0024](./0024-agent-led-pack-creation-and-single-source-approval.md):

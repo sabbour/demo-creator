@@ -165,10 +165,19 @@ await build({
   external: ["esbuild", "@resvg/resvg-js"],
   outfile: "dist/main/pack-build-worker.js"
 });
+await build({
+  entryPoints: ["src/main/file-download-worker.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  outfile: "dist/main/file-download-worker.js"
+});
 if (process.platform === "win32") {
   const runtimeArtifacts = await buildPackRuntime(root, output);
   const workerArtifacts = [
     "dist/main/pack-build-worker.js",
+    "dist/main/file-download-worker.js",
     "dist/main/package.json",
     "node_modules/@esbuild/win32-x64/esbuild.exe",
     ...runtimeArtifacts,

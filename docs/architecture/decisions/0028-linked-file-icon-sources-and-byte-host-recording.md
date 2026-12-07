@@ -81,6 +81,7 @@ The behavior is in
 
 ## Related decisions
 
+- [ADR 0045](./0045-sandbox-file-downloads-and-archive-extraction.md) moves linked-file transfers and acquisition probes to a sandbox. Main retains source-bound approval.
 - [ADR 0021](./0021-icon-only-pack-collections.md): icon-only Pack collections.
 - [ADR 0024](./0024-agent-led-pack-creation-and-single-source-approval.md):
   agent-led Pack creation and one approval per site.

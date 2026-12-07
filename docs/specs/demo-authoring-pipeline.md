@@ -1052,6 +1052,8 @@ storage, evidence, and outbound-content rules still apply.
   image only as a temporary thumbnail source, up to 8 MiB; retain only the
   thumbnail, up to 1 MiB. Allow HTTPS by default; allow HTTP only after an
   explicit author choice and warning.
+  For the proposed sandbox boundary on direct-image and thumbnail file
+  transfers, see [App-managed file downloads](./sandboxed-pack-agent-tools.md#app-managed-file-downloads-proposed).
   Reject credential-bearing URLs. Resolve DNS before each request, pin the
   approved public address, and block loopback, private, link-local, reserved,
   and metadata-service addresses. Recheck scheme, host, and address after
