@@ -38,7 +38,6 @@ async function main(): Promise<void> {
     if (sawHttps && current.protocol === "http:") {
       throw new Error("The sandbox download attempted an HTTPS downgrade.");
     }
-    const address = await resolvePublicAddress(current.hostname);
     write({
       kind: "origin",
       request: {
@@ -50,6 +49,7 @@ async function main(): Promise<void> {
     });
     const decision = await readLine<{ approved: boolean }>();
     if (!decision.approved) throw Object.assign(new Error("The download origin was not approved."), { code: "SOURCE_NOT_APPROVED" });
+    const address = await resolvePublicAddress(current.hostname);
     if (current.protocol === "https:") sawHttps = true;
     const response = await fetchHop(current, address, request, hop === 5);
     if (response.location) {
@@ -134,7 +134,7 @@ async function fetchHop(
         await pipeline(res, limit, createWriteStream(part, { flags: "wx", mode: 0o600 }));
         await rename(part, request.outputPath);
         const header = String(res.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
-        if (!validResponse(request.format, header, part)) throw new Error("The downloaded file type is not supported.");
+        if (!validResponse(request.format, header)) throw new Error("The downloaded file type is not supported.");
         resolve({ sizeBytes: size, sha256: hash.digest("hex") });
       } catch (error) {
         reject(error);
@@ -146,7 +146,7 @@ async function fetchHop(
   });
 }
 
-function validResponse(format: Request["format"], contentType: string, _path: string): boolean {
+function validResponse(format: Request["format"], contentType: string): boolean {
   if (format === "zip") return ["application/zip", "application/x-zip-compressed", "application/octet-stream"].includes(contentType);
   if (format === "tgz") return ["application/gzip", "application/x-gzip", "application/octet-stream"].includes(contentType);
   return contentType === (format === "svg" ? "image/svg+xml"

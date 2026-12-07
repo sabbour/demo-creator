@@ -294,49 +294,8 @@ async function createPackHarness(options: {
     decodeImage: () => ({ width: 24, height: 24 }),
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.removeEntry ? { removeEntry: options.removeEntry } : {}),
-    hostDownloadForTests: !options.iconHopTransport,
-    fileDownloadSandbox: options.fileDownloadSandbox ?? (options.iconHopTransport ? {
-      async download(input) {
-        if (!options.iconHopTransport) {
-          throw new Error("The sandbox test requires a controlled icon transport.");
-        }
-        let current = new URL(input.url);
-        await input.authorizeOrigin({
-          url: current.href,
-          origin: current.origin,
-          hostname: current.hostname,
-          redirect: false,
-        });
-        for (let hop = 0; hop <= 5; hop++) {
-          const response = await options.iconHopTransport({
-            url: current,
-            remainingBudget: input.maxBytes,
-            name: current.pathname.split("/").at(-1) || "download",
-          });
-          if (response.status >= 300 && response.status < 400) {
-            const location = response.headers.location;
-            if (!location || hop === 5) throw new Error("The sandbox redirect limit was exceeded.");
-            const next = new URL(location, current);
-            await input.authorizeOrigin({
-              url: next.href,
-              origin: next.origin,
-              hostname: next.hostname,
-              redirect: true,
-            });
-            current = next;
-            continue;
-          }
-          const body = Buffer.from(response.body ?? []);
-          await writeFile(input.destinationPath, body, { flag: "wx", mode: 0o600 });
-          return {
-            finalUrl: current.href,
-            sizeBytes: body.byteLength,
-            sha256: createHash("sha256").update(body).digest("hex"),
-          };
-        }
-        throw new Error("The sandbox redirect limit was exceeded.");
-      } : undefined),
-    },
+    hostDownloadForTests: options.fileDownloadSandbox === undefined,
+    ...(options.fileDownloadSandbox ? { fileDownloadSandbox: options.fileDownloadSandbox } : {}),
     resolveWorkspaceContext: (win) => {
       if (win !== window) return null;
       const snap = iconService.currentSnapshot(win);
@@ -429,6 +388,46 @@ async function runTool(
   const obj = raw as { textResultForLlm: string; resultType: string };
   return JSON.parse(obj.textResultForLlm) as { ok: boolean; [key: string]: unknown };
 }
+
+test("sandbox output boundary rejects wrong type, size, and integrity before import", async (t) => {
+  let calls = 0;
+  const validZip = buildSyntheticZip([{ name: "a.svg", data: VALID_SVG("a") }]);
+  const makeHarness = async (mode: "wrong-type" | "oversized" | "wrong-hash") => createPackHarness({
+    links: [{ url: "https://publisher.test/icons.zip", selector: "a#zip" }],
+    fileDownloadSandbox: {
+      async download(input) {
+        calls++;
+        const bytes = mode === "wrong-type"
+          ? Buffer.from("<html>not a zip</html>")
+          : mode === "oversized"
+            ? Buffer.alloc(20, 1)
+            : validZip;
+        await writeFile(input.destinationPath, bytes, { flag: "wx", mode: 0o600 });
+        return {
+          finalUrl: input.url,
+          sizeBytes: mode === "oversized" ? 1 : bytes.byteLength,
+          sha256: mode === "wrong-hash"
+            ? "0".repeat(64)
+            : createHash("sha256").update(bytes).digest("hex"),
+        };
+      },
+    },
+    limits: { maxZipBytes: 10 },
+  });
+
+  for (const mode of ["wrong-type", "oversized", "wrong-hash"] as const) {
+    const harness = await makeHarness(mode);
+    t.after(harness.cleanup);
+    const result = await runTool(harness.service, harness.window, "pack_fetch_source_file", {
+      tabId: "tab-1",
+      url: "https://publisher.test/icons.zip",
+      format: "zip",
+    });
+    assert.equal(result.ok, false);
+    assert.equal((result.error as { code: string }).code, "FILE_TYPE_UNSUPPORTED");
+  }
+  assert.equal(calls, 3);
+});
 
 test("nested ZIP with SVG+PNG variants in folders yields one variant per icon, exact names/categories, and rejects level 3", async (t) => {
   const innerZip = buildSyntheticZip([
@@ -1869,6 +1868,7 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
   });
   const sharedService = new PackDownloadSourceService({
     userDataDirectory: harness.userData,
+    hostDownloadForTests: true,
     limits: {
       maxZipBytes: validZip.byteLength + 32,
       maxPackScratchBytes: validZip.byteLength * 2 + 10,
@@ -1951,6 +1951,7 @@ test("enforces COLLECTION_LIMIT when existing plus planned icons exceed 10,000 i
 
   const service = new PackDownloadSourceService({
     userDataDirectory: root,
+    hostDownloadForTests: true,
     browserHost: {
       getPackDownloadPageContext: (_w, tabId) => ({
         browserId: "b", generation: 1, tabId,
@@ -2454,6 +2455,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     control.approveOrigin("https://github.com", owner);
     const svc = new PackDownloadSourceService({
       userDataDirectory: rootCtrl,
+      hostDownloadForTests: true,
       decodeImage: () => ({ width: 24, height: 24 }),
       resolveWorkspaceContext: () => ({
         workspaceId: owner.id,
@@ -2524,6 +2526,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
 
     const svc = new PackDownloadSourceService({
       userDataDirectory: rootWait,
+      hostDownloadForTests: true,
       decodeImage: () => ({ width: 24, height: 24 }),
       resolveWorkspaceContext: () => ({
         workspaceId: "ws-wait",

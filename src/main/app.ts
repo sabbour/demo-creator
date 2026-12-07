@@ -76,7 +76,7 @@ import { packExchangeIpcChannels } from "../shared/pack-exchange.js";
 import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ipc.js";
-import { runBoundedAppShutdown } from "./app-shutdown.js";
+import { runAppShutdown } from "./app-shutdown.js";
 import { MxcPackBuildWorkerService } from "./pack-build-worker.js";
 import { verifyPackBuildWorkerArtifacts } from "./pack-build-worker-artifacts.js";
 import { PackLibraryStore } from "./pack-library-store.js";
@@ -3850,10 +3850,9 @@ if (hasSingleInstanceLock) {
     if (quitRequested && closeRequested) return;
     if (shutdownFlushing) return;
     shutdownFlushing = true;
-    void runBoundedAppShutdown({
+    void runAppShutdown({
+      save: () => flushForClose(null),
       cleanup: async () => {
-        const canClose = await flushForClose(null);
-        if (!canClose) return false;
         const results = await Promise.allSettled([
           foundryVoiceAdapter.shutdown(),
           referenceBrowser.dispose(),
@@ -3886,6 +3885,9 @@ if (hasSingleInstanceLock) {
       },
       onCleanupError: (error) => {
         console.error("Application shutdown failed:", error);
+      },
+      onSaveError: (error) => {
+        console.error("Could not flush the project during shutdown:", error);
       },
     }).finally(() => { shutdownFlushing = false; });
   });

@@ -9,6 +9,27 @@ export interface BoundedAppShutdownOptions {
   onCleanupError?(error: unknown): void;
 }
 
+export interface AppShutdownOptions extends BoundedAppShutdownOptions {
+  save(): Promise<boolean>;
+  onSaveError?(error: unknown): void;
+}
+
+export async function runAppShutdown(options: AppShutdownOptions): Promise<AppShutdownResult> {
+  let canClose: boolean;
+  try {
+    canClose = await options.save();
+  } catch (error) {
+    options.onSaveError?.(error);
+    options.cancel?.();
+    return "cancelled";
+  }
+  if (!canClose) {
+    options.cancel?.();
+    return "cancelled";
+  }
+  return runBoundedAppShutdown(options);
+}
+
 export async function runBoundedAppShutdown(
   options: BoundedAppShutdownOptions,
 ): Promise<AppShutdownResult> {

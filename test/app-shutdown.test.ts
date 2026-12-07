@@ -1,6 +1,43 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runBoundedAppShutdown } from "../src/main/app-shutdown.js";
+import { runAppShutdown, runBoundedAppShutdown } from "../src/main/app-shutdown.js";
+
+test("slow saves are not timed out before hung process cleanup is force-exited", async () => {
+  let releaseSave!: (canClose: boolean) => void;
+  let forceExits = 0;
+  const save = new Promise<boolean>((resolve) => { releaseSave = resolve; });
+  const shutdown = runAppShutdown({
+    save: () => save,
+    cleanup: () => new Promise<boolean>(() => undefined),
+    quit: () => assert.fail("Hung cleanup must not quit normally."),
+    cancel: () => assert.fail("A completed save must not cancel shutdown."),
+    forceExit: () => { forceExits++; },
+    timeoutMs: 10,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(forceExits, 0, "The save must be allowed to outlive the cleanup timeout.");
+  releaseSave(true);
+  assert.equal(await shutdown, "forced");
+  assert.equal(forceExits, 1);
+});
+
+test("save errors cancel shutdown without force-exit or process cleanup", async () => {
+  let cancels = 0;
+  let cleanups = 0;
+  const errors: unknown[] = [];
+  const result = await runAppShutdown({
+    save: async () => { throw new Error("save failed"); },
+    cleanup: async () => { cleanups++; return true; },
+    quit: () => assert.fail("A failed save must not quit."),
+    cancel: () => { cancels++; },
+    forceExit: () => assert.fail("A failed save must not force-exit."),
+    onSaveError: (error) => errors.push(error),
+  });
+  assert.equal(result, "cancelled");
+  assert.equal(cancels, 1);
+  assert.equal(cleanups, 0);
+  assert.equal(errors.length, 1);
+});
 
 test("bounded app shutdown force-exits when cleanup hangs", async () => {
   let quits = 0;

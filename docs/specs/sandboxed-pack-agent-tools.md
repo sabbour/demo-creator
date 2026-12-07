@@ -739,9 +739,10 @@ and import rules stay in place.
    for cleanup. A cleanup failure after a valid import does not undo
    the committed result.
 
-The shared boundary covers [Project reference images](./demo-authoring-pipeline.md),
-[Pack Exchange](./product-packs.md#pack-exchange-in-the-library-accepted),
-and voice files. Ordinary page loading, metadata-only requests, browser
+The shared boundary covers [Project reference images](./demo-authoring-pipeline.md)
+and [Pack Exchange](./product-packs.md#pack-exchange-in-the-library-accepted).
+It does not change voice download or voice archive extraction code in this
+implementation. Ordinary page loading, metadata-only requests, browser
 capture, and downloads in an external browser keep their current paths.
 
 ### Download-based icon sources
