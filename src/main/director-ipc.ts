@@ -31,6 +31,7 @@ export interface DirectorPackInventory {
   version?: string;
   iconCount?: number;
   built?: boolean;
+  statusMessage?: string;
 }
 
 interface RecentEntry {
@@ -432,6 +433,8 @@ async function loadPacks(
         packBinding: packBinding(item),
       })),
     ];
+    const progressRow = rows.find((row) => row.state === "running") ?? rows[0];
+    if (progressRow && item.statusMessage) progressRow.progressMessage = item.statusMessage;
     const resolvedRows: DirectorWorkRow[] = rows.length ? rows : [{
         id: `pack:${owner.id}:workspace`,
         ownerId: owner.id,
@@ -475,6 +478,7 @@ function projectWorkRow(projectId: string, record: ConversationRecord): Director
     routeKey: `project:${projectId}:conversation:${record.id}`,
     label: record.label,
     ...(record.description ? { description: record.description } : {}),
+    ...(record.description ? { progressMessage: record.description } : {}),
   };
 }
 
@@ -492,6 +496,8 @@ function packWorkRow(item: DirectorPackInventory, record: ConversationRecord): D
     routeKey: `pack:${item.ownerId}:conversation:${record.id}`,
     label: record.label,
     ...(record.description ? { description: record.description } : {}),
+    ...(record.description ? { progressMessage: record.description } : {}),
+    ...(item.statusMessage ? { progressMessage: item.statusMessage } : {}),
   };
 }
 

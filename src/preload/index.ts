@@ -23,12 +23,19 @@ import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import {
+  appAlertSettingsSchema,
+  appAlertSettingsStatusSchema,
   appSettingsChannels,
   chatModelPreferenceResultSchema,
   packBrowserAllSitesSettingSchema,
   packBrowserAllSitesStatusSchema,
   requestDiagnosticsSettingSchema
 } from "../shared/app-settings.js";
+import {
+  agentAlertChannels,
+  agentAlertNavigationSchema,
+  agentAlertPopupRequestSchema,
+} from "../shared/agent-alerts.js";
 import { chatStreamChannel, chatStreamEventSchema, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
@@ -62,6 +69,24 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  getAgentAlerts: async () => appAlertSettingsStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getAlerts)),
+  setAgentAlerts: async (settings) => appAlertSettingsStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.setAlerts, appAlertSettingsSchema.parse(settings))),
+  onAgentAlertsChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) =>
+      listener(appAlertSettingsStatusSchema.parse(value));
+    ipcRenderer.on(appSettingsChannels.alertsChanged, handler);
+    return () => ipcRenderer.removeListener(appSettingsChannels.alertsChanged, handler);
+  },
+  showAgentAlert: (request) =>
+    ipcRenderer.invoke(agentAlertChannels.show, agentAlertPopupRequestSchema.parse(request)),
+  onAgentAlertClicked: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) =>
+      listener(agentAlertNavigationSchema.parse(value));
+    ipcRenderer.on(agentAlertChannels.clicked, handler);
+    return () => ipcRenderer.removeListener(agentAlertChannels.clicked, handler);
+  },
   m2ProjectPacks: {
     inspect: (expectedVersion) =>
       ipcRenderer.invoke(projectIpcChannels.projectPackInspect, expectedVersion),

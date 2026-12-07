@@ -1579,6 +1579,34 @@ test("Pack rows render when accepted inventory is ready but stay gated for draft
   assert.equal(openedWorkspace, "workspace-azure");
 });
 
+test("active Pack remains navigable while unrelated inventories refresh", async () => {
+  const harness = createHarness();
+  harness.context.packScreen = true;
+  harness.context.packChatWorkspaceSnapshot = {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "workspace-live",
+  };
+  harness.context.libraryConversationLoadSucceeded = false;
+  harness.context.libraryIconLoadSucceeded = false;
+  harness.context.libraryAcceptedLoadSucceeded = false;
+  const row = {
+    key: "pack:pack-live",
+    packId: "pack-live",
+    name: "Live icons",
+    drafts: [{
+      kind: "icon",
+      item: {
+        workspaceId: "workspace-live",
+        status: "draft",
+      },
+    }],
+    accepted: [],
+  };
+  assert.equal(harness.api.sidebarPackNavigationReady(row), true);
+  assert.equal(harness.context.packScreen, true);
+});
+
 test("Pack sidebar shows one first-load line per source and stays quiet when listed Packs reload", () => {
   const harness = createHarness();
   const packText = () => harness.sidebar.querySelector("#sidebar-pack-flyout")?.textContent ?? "";

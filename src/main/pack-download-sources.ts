@@ -1329,6 +1329,10 @@ export class PackDownloadSourceService {
         });
       }
 
+      initialContext.onStatusMessage?.(
+        `Resolving the approved download link for ${safeDownloadDisplayName(parsedTarget.href, args.format)}.`,
+        "running",
+      );
       const matchedLink = await this.options.browserHost.findPackDownloadLink(
         window,
         args.tabId,
@@ -1443,6 +1447,12 @@ export class PackDownloadSourceService {
                 tabId: args.tabId, pageCtx, context, signal,
                 staleErrorCode: "CANCELLED",
                 staleMessage: "The Pack workspace changed during download.",
+              }).catch((error) => {
+                initialContext.onStatusMessage?.(
+                  `Download failed: ${error instanceof Error ? error.message : "The download did not complete."}`,
+                  "failed",
+                );
+                throw error;
               });
               approvedRedirectOrigins.add(origin);
             },
@@ -1487,6 +1497,18 @@ export class PackDownloadSourceService {
         maxBytes: maxFileBytes,
         destinationPath: tempPath,
         signal,
+        onProgress: (progress) => {
+          if (progress.phase === "approval") {
+            context.onStatusMessage?.(`Waiting for download approval for ${displayName}.`, "running");
+          } else if (progress.phase === "starting") {
+            context.onStatusMessage?.(`Starting the sandbox for ${displayName}.`, "running");
+          } else if (progress.phase === "downloading") {
+            const amount = progress.totalBytes !== undefined && progress.percent !== undefined
+              ? `${progress.bytes ?? 0} of ${progress.totalBytes} bytes (${progress.percent}%)`
+              : `${progress.bytes ?? 0} bytes`;
+            context.onStatusMessage?.(`Downloading ${displayName}: ${amount}.`, "running");
+          }
+        },
         authorizeOrigin: async (request) => {
           const parsedRequest = new URL(request.url);
           if (!isAllowedPublicReferenceUrl(request.url) ||
@@ -1564,6 +1586,7 @@ export class PackDownloadSourceService {
           }
         },
       });
+      context.onStatusMessage?.(`Downloaded ${displayName}. Checking the file.`, "running");
       const downloadedBytes = await readFile(tempPath).catch(() => null);
       if (!downloadedBytes ||
           downloadedBytes.byteLength !== result.sizeBytes ||

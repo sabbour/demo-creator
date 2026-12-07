@@ -233,3 +233,28 @@ test("voice settings persist the microphone, shortcut, push-to-talk, and selecte
     assert.deepEqual(await new AppSettingsStore(directory).getVoicePreferences(), preferences);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("agent alert switches default on and persist independently across older settings", async () => {
+  for (const raw of [null, '{"schemaVersion":1,"copilot":{"modelId":"old","reasoningEffort":""}}', '{"schemaVersion":2}']) {
+    const directory = await fixture();
+    try {
+      if (raw) await writeFile(path.join(directory, "app-settings.json"), raw);
+      const store = new AppSettingsStore(directory);
+      const defaults = {
+        decisionChime: true,
+        decisionPopup: true,
+        completionChime: true,
+        completionPopup: true,
+      };
+      assert.deepEqual(await store.getAlerts(), defaults);
+      await store.setAlerts({ ...defaults, decisionPopup: false, completionChime: false });
+      assert.deepEqual(await new AppSettingsStore(directory).getAlerts(), {
+        ...defaults,
+        decisionPopup: false,
+        completionChime: false,
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+});

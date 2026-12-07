@@ -563,6 +563,55 @@ test("icon Pack creation stops on the current workspace binding", async (t) => {
   assert.equal(stopped.candidate, null);
 });
 
+test("stopping a Pack Chat download aborts the run and allows library navigation", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const reviewed = await createReviewedDraft(context.service);
+  const controller = new AbortController();
+  const started = await context.service.startPackChatDownloadTask(
+    window,
+    binding(reviewed.reviewed),
+    "Downloading 1 icon.",
+    controller,
+  );
+  controller.signal.addEventListener("abort", () => {}, { once: true });
+  const stopped = await context.service.stopCreationTask(
+    window,
+    binding(started),
+    started.creationTask!.taskId,
+  );
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(stopped.creationTask?.status, "stopped");
+});
+
+test("loading a persisted running icon task settles it as stopped", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const running = {
+    ...reviewed,
+    creationTask: {
+      schemaVersion: 1 as const,
+      taskId: "task-restart",
+      sequence: 0,
+      binding: binding(reviewed),
+      status: "running" as const,
+      stage: "preparing-icons" as const,
+      pauseReason: null,
+      message: "Downloading icons.",
+      updatedAt: "2026-12-07T00:00:00.000Z",
+      lastSaved: null,
+    },
+  };
+  const stored = await context.store.load(reviewed.workspaceId);
+  assert.ok(stored);
+  await context.store.save({ ...stored, snapshot: running });
+  await context.service.close(window);
+  const loaded = await context.service.load(window, reviewed.workspaceId);
+  assert.equal(loaded?.creationTask?.status, "stopped");
+  assert.equal(loaded?.creationTask?.message, "The icon Pack task stopped when Demo Creator closed.");
+});
+
 test("the same icon brief is a no-op", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));

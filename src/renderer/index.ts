@@ -15,6 +15,12 @@ import type {
   ConversationTranscript,
 } from "../shared/conversation.js";
 import type { ChatModelPreference } from "../shared/app-settings.js";
+import type { AppAlertSettings, AppAlertSettingsStatus } from "../shared/app-settings.js";
+import type { AgentAlertNavigation } from "../shared/agent-alerts.js";
+import {
+  AgentAlertCoordinator,
+  playAgentAlertSound,
+} from "./agent-alerts.js";
 import {
   browserPageArea,
   fitBrowserViewport,
@@ -220,6 +226,7 @@ import type {
 import {
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
+  directorDecisionChatOrder,
   directorDecisionOwnerLabel,
   type DirectorDecisionRendererActions,
 } from "./director-decisions.js";
@@ -1319,6 +1326,11 @@ function sidebarPackNavigationReady(row: SidebarPackRow): boolean {
   if (row.packId === null && row.drafts.some((draft) => draft.kind === "setup")) {
     return libraryConversationLoadSucceeded;
   }
+  if (packChatWorkspaceSnapshot &&
+      row.drafts.some((draft) => draft.item.workspaceId ===
+        packChatWorkspaceSnapshot?.workspaceId)) {
+    return true;
+  }
   return libraryConversationLoadSucceeded &&
     libraryIconLoadSucceeded &&
     libraryAcceptedLoadSucceeded;
@@ -1350,6 +1362,7 @@ async function refreshDirectorProjection(): Promise<void> {
     announceStartupState("Saved work did not load.");
     recordStartupSourceTiming("director", startedAt, "failed");
   } finally {
+    directorDecisionAlertsArmed = true;
     if (generation === directorLoadGeneration) {
       directorLoading = false;
       if (isHomeDestination()) renderContent();
@@ -1468,7 +1481,22 @@ async function refreshDirectorDecisions(): Promise<void> {
   directorDecisionsLoading = true;
   directorDecisionsRefreshQueued = false;
   try {
+    const previousIds = new Set(
+      (directorDecisions?.decisions ?? [])
+        .filter(isDirectorDecisionPending)
+        .map((item) => item.id),
+    );
     directorDecisions = await window.demoCreator.listDirectorDecisions();
+    for (const decision of directorDecisions.decisions) {
+      if (!isDirectorDecisionPending(decision) || previousIds.has(decision.id)) continue;
+      if (directorDecisionAlertsArmed) await agentAlertCoordinator.emit({
+        kind: "decision",
+        id: `${decision.id}:${decision.revision}`,
+        title: `Decision needed · ${directorDecisionDisplayOwnerLabel(decision)}`,
+        body: decision.question,
+        navigation: { kind: "decision", decisionId: decision.id },
+      });
+    }
   } catch (error) {
     directorDecisions = {
       decisions: directorDecisions?.decisions ?? [],
@@ -1894,6 +1922,7 @@ async function refreshConversationRecords(
   const activeAriaLabel = activeElement?.getAttribute("aria-label") ?? "";
   conversationRecordsLoading = true;
   try {
+    const previousRecords = new Map(conversationRecords.map((record) => [record.id, record]));
     const result: ConversationListResult = await window.demoCreator
       .listConversationRecords(request);
     if (request?.ownerType === "project") {
@@ -1923,6 +1952,28 @@ async function refreshConversationRecords(
       conversationRecords = result.records;
       conversationRecordErrors = result.errors;
     }
+    if (conversationRecordsAlertBaselineReady) {
+      for (const record of conversationRecords) {
+        const previous = previousRecords.get(record.id);
+        if (!previous || (previous.status === record.status &&
+            previous.taskState === record.taskState)) continue;
+        if (record.status !== "completed" && record.status !== "interrupted" &&
+            record.taskState !== "failed" && record.taskState !== "cancelled") continue;
+        const succeeded = record.taskState === "completed" ||
+          record.status === "completed" && record.taskState !== "failed";
+        void agentAlertCoordinator.emit({
+          kind: "completion",
+          id: `conversation:${record.id}:${record.taskState ?? record.status}:${record.updatedAt}`,
+          title: `${succeeded ? "Agent finished" : "Agent failed"} · ${record.ownerLabel}`,
+          body: succeeded ? "The run completed." : "The agent did not complete.",
+          navigation: {
+            kind: "workspace",
+            ownerType: record.ownerType === "project" ? "project" : "pack",
+            ownerId: record.ownerId,
+          },
+        });
+      }
+    }
   } catch (error) {
     conversationRecordErrors = [{
       ownerType: request?.ownerType ?? "recent",
@@ -1934,6 +1985,7 @@ async function refreshConversationRecords(
     }];
   } finally {
     conversationRecordsLoading = false;
+    conversationRecordsAlertBaselineReady = true;
     conversationRecordsError = conversationRecordErrors.map((error) =>
       `${error.ownerLabel}: ${safeConversationError(error.message)}`).join(" ");
     if (selectedProjectConversation) {
@@ -2640,7 +2692,17 @@ const diagnosticsRow = settingsRow(
 diagnosticsRow.controls.append(mustGet<HTMLElement>("#settings-request-diagnostics-control"));
 diagnosticsRow.copy.append(mustGet<HTMLElement>("#settings-request-diagnostics-status"));
 diagnosticsSection.append(diagnosticsRow.element);
-settingsCopilotResults.replaceChildren(copilotConnection, diagnosticsSection);
+const alertsSection = settingsSection(
+  "Agent alerts",
+  "App-wide. Each sound and desktop notification saves separately.",
+);
+const alertsControlHost = document.createElement("div");
+alertsControlHost.id = "settings-agent-alerts";
+const alertsStatus = document.createElement("p");
+alertsStatus.className = "settings-status";
+alertsStatus.setAttribute("role", "status");
+alertsSection.append(alertsControlHost, alertsStatus);
+settingsCopilotResults.replaceChildren(copilotConnection, diagnosticsSection, alertsSection);
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
@@ -2886,8 +2948,10 @@ let selectedProjectBoardLoading = false;
 let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
+let directorDecisionAlertsArmed = false;
 let directorDecisionsRefreshQueued = false;
 let directorTimeline: DirectorTimelineSnapshot | null = null;
+let directorTimelineAlertBaselineReady = false;
 let directorWorkers: DirectorWorkerSnapshot = { plans: [], attempts: [], approvals: [] };
 let directorSelectedWorkerAttemptId: string | null = null;
 const directorDrafts = new DirectorDraftStore();
@@ -3017,6 +3081,7 @@ let conversationRecordsLoading = false;
 let conversationRecordsError = "";
 let conversationRecordErrors: ConversationListError[] = [];
 let conversationRecordsRefreshQueued = false;
+let conversationRecordsAlertBaselineReady = false;
 let selectedProjectConversation: ConversationRecord | null = null;
 let selectedProjectTranscript: ConversationTranscript | null = null;
 let selectedProjectTranscriptError = "";
@@ -17499,6 +17564,9 @@ function renderContent(): void {
           fluentIconContainerElement(owner?.kind === "pack" ? "folder" : "document", "nav-icon"),
           fluentTextElement("strong", ownerLabel, "director-row-owner"),
           fluentTextElement("span", directorStateLabel(row.state), "director-row-status"),
+          ...(row.progressMessage ? [
+            fluentTextElement("span", row.progressMessage, "director-row-progress"),
+          ] : []),
           fluentIconContainerElement("arrow-right", "director-row-icon"),
         ] });
         list.append(item);
@@ -17517,6 +17585,9 @@ function renderContent(): void {
         fluentIconContainerElement("folder", "nav-icon"),
         fluentTextElement("strong", ownerLabel, "director-row-owner"),
         fluentTextElement("span", `${directorStateLabel(row.state)} · ${pageSummary}`, "director-row-status"),
+        ...(row.progressMessage ? [
+          fluentTextElement("span", row.progressMessage, "director-row-progress"),
+        ] : []),
       ] });
       if (activity.thumbnailDataUrl) {
         const thumb = document.createElement("img");
@@ -17601,13 +17672,6 @@ function renderContent(): void {
         thread.append(renderDirectorTimelineStatusCard(entry));
       }
     }
-    for (const decision of directorDecisions?.decisions ?? []) {
-      thread.append(renderDirectorDecisionCard(
-        decision,
-        directorDecisionActions(),
-        true,
-      ));
-    }
     if (directorCreation.state && !resolvedCreation) {
       const sentAt = directorCreationSentAt(
         directorCreation.state,
@@ -17668,6 +17732,15 @@ function renderContent(): void {
           });
         },
       }));
+    }
+    for (const decision of directorDecisionChatOrder(
+      directorDecisions?.decisions ?? [],
+    )) {
+      thread.append(renderDirectorDecisionCard(
+        decision,
+        directorDecisionActions(),
+        true,
+      ));
     }
 
     const composer = document.createElement("form");
@@ -25268,11 +25341,33 @@ window.demoCreator.onDirectorInvalidated(() => {
   if (directorDestination === "task-board") void refreshDirectorBoard();
 });
 window.demoCreator.onDirectorTimelineChanged?.((snapshot) => {
+  const previousEntries = new Map(
+    (directorTimeline?.entries ?? []).map((entry) => [entry.requestId, entry]),
+  );
   const terminalChanged = directorTimelineTerminalChanged(directorTimeline, snapshot);
   directorTimeline = snapshot;
+  if (terminalChanged) directorTimelineAlertBaselineReady = true;
   if (terminalChanged) {
     directorSendPending = false;
     void refreshCopilotUsage(true);
+  }
+  for (const entry of snapshot.entries) {
+    if (entry.status !== "completed" && entry.status !== "failed") continue;
+    const previous = previousEntries.get(entry.requestId);
+    if (!directorTimelineAlertBaselineReady || previous?.status === entry.status) continue;
+    void agentAlertCoordinator.emit({
+      kind: "completion",
+      id: `${entry.requestId}:${entry.status}:${entry.updatedAt}`,
+      title: `${entry.status === "completed" ? "Agent finished" : "Agent failed"} · ${entry.ownerLabel}`,
+      body: entry.status === "completed"
+        ? "The run completed."
+        : entry.assistantUpdates.at(-1)?.message ?? "The run did not complete.",
+      navigation: {
+        kind: "workspace",
+        ownerType: entry.ownerKind,
+        ownerId: entry.ownerId,
+      },
+    });
   }
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
@@ -25282,6 +25377,7 @@ window.demoCreator.onDirectorWorkersChanged?.((snapshot) => {
 });
 void window.demoCreator.loadDirectorTimeline?.().then((snapshot) => {
   directorTimeline = snapshot;
+  directorTimelineAlertBaselineReady = true;
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 void window.demoCreator.loadDirectorWorkers?.().then((snapshot) => {
@@ -25289,6 +25385,7 @@ void window.demoCreator.loadDirectorWorkers?.().then((snapshot) => {
   if (isHomeDestination() && directorDestination === "chief-director") renderContent();
 });
 window.demoCreator.onDirectorDecisionsChanged?.(() => {
+  directorDecisionAlertsArmed = true;
   void refreshDirectorDecisions();
 });
 
@@ -25435,6 +25532,7 @@ void window.demoCreator.getWindowState()
   .catch((error: unknown) => setNotice(rendererErrorText(error), true));
 
 void initializeRequestDiagnosticsSetting();
+void initializeAgentAlerts();
 welcomeChatLoadPromise = Promise.resolve();
 homeSelected = true;
 directorDestination = "chief-director";
@@ -25491,7 +25589,69 @@ async function saveRequestDiagnosticsSetting(checkbox: HTMLInputElement, status:
     checkbox.disabled = false;
     if (restoreFocus && document.activeElement === document.body) checkbox.focus();
   }
+
 }
+
+const agentAlertCoordinator = new AgentAlertCoordinator({
+    play: playAgentAlertSound,
+    popup: (request) => window.demoCreator.showAgentAlert(request),
+    reportError: (message) => setNotice(message, true),
+  });
+let agentAlertSettings: AppAlertSettingsStatus | null = null;
+
+function renderAgentAlertSettings(status: AppAlertSettingsStatus): void {
+    agentAlertSettings = status;
+    void agentAlertCoordinator.updateSettings(status.settings);
+    alertsStatus.textContent = status.storageError ??
+      (!status.notificationsSupported ? "Desktop notifications are unavailable on this platform. Sound settings still apply." : "");
+    alertsControlHost.replaceChildren();
+    const options: Array<[keyof AppAlertSettings, string]> = [
+      ["decisionChime", "Play a sound for a new decision"],
+      ["decisionPopup", "Show a desktop notification for a new decision"],
+      ["completionChime", "Play a sound when an agent finishes"],
+      ["completionPopup", "Show a desktop notification when an agent finishes"],
+    ];
+    for (const [key, label] of options) {
+      const field = fluentCheckbox(label, status.settings[key]);
+      const input = field.querySelector<HTMLInputElement>("input")!;
+      input.disabled = Boolean(status.storageError);
+      input.addEventListener("change", () => {
+        const previous = structuredClone(status.settings);
+        const next = { ...previous, [key]: input.checked };
+        input.disabled = true;
+        void window.demoCreator.setAgentAlerts(next).then((saved) => {
+          renderAgentAlertSettings(saved);
+        }).catch(() => {
+          input.checked = previous[key];
+          alertsStatus.textContent = "Agent alert settings could not be saved. Try again.";
+        }).finally(() => { input.disabled = false; });
+      });
+      alertsControlHost.append(field);
+}
+  }
+
+async function initializeAgentAlerts(): Promise<void> {
+    try {
+      renderAgentAlertSettings(await window.demoCreator.getAgentAlerts());
+    } catch {
+      alertsStatus.textContent = "Agent alert settings could not be loaded.";
+}
+  }
+
+window.demoCreator.onAgentAlertsChanged(renderAgentAlertSettings);
+window.demoCreator.onAgentAlertClicked((navigation: AgentAlertNavigation) => {
+    if (navigation.kind === "decision") {
+      void selectDirectorDestination("decision-inbox").then(() => {
+        document.querySelector<HTMLElement>(`[data-decision-id="${
+          navigation.decisionId.replace(/[\\"]/gu, "\\$&")
+        }"]`)?.focus();
+      });
+      return;
+    }
+    const owner = directorProjection?.owners.find((item) =>
+      item.kind === navigation.ownerType && item.id === navigation.ownerId);
+    if (owner) void openDirectorOwner(owner);
+});
 
 function imageCapabilityDescription(model?: ModelChoice): string[] {
   if (!model) return [];

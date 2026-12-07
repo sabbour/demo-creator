@@ -1,13 +1,16 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import {
+  appAlertSettingsSchema,
+  appAlertSettingsStatusSchema,
   appSettingsChannels,
   chatModelPreferenceSchema,
   packBrowserAllSitesSettingSchema,
   requestDiagnosticsSettingSchema,
+  type AppAlertSettingsStatus,
   type PackBrowserAllSitesStatus
 } from "../shared/app-settings.js";
 import { voicePreferencesSchema } from "../shared/voice.js";
-import type { AppSettingsStore } from "./app-settings-store.js";
+import { appSettingsReadErrorMessage, type AppSettingsStore } from "./app-settings-store.js";
 
 export function registerAppSettingsIpc(
   ipc: Pick<IpcMain, "handle" | "removeHandler">,
@@ -15,7 +18,9 @@ export function registerAppSettingsIpc(
   settings: AppSettingsStore,
   isModelAvailable: (model: string) => boolean,
   isEffortAvailable: (model: string, effort: string) => boolean,
-  onPackBrowserAllSitesChanged?: (status: PackBrowserAllSitesStatus) => void
+  onPackBrowserAllSitesChanged?: (status: PackBrowserAllSitesStatus) => void,
+  notificationsSupported: () => boolean = () => false,
+  onAlertsChanged?: (status: AppAlertSettingsStatus) => void,
 ): () => void {
   ipc.handle(appSettingsChannels.getRequestDiagnostics, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -26,6 +31,41 @@ export function registerAppSettingsIpc(
     requireTrustedWindow(event);
     if (args.length !== 1) throw new Error("Request diagnostics settings need one boolean.");
     await settings.setRequestDiagnostics(requestDiagnosticsSettingSchema.parse(args[0]));
+  });
+  ipc.handle(appSettingsChannels.getAlerts, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length) throw new Error("Alert settings do not accept a payload.");
+    try {
+      return appAlertSettingsStatusSchema.parse({
+        settings: await settings.getAlerts(),
+        storageError: null,
+        notificationsSupported: notificationsSupported(),
+      });
+    } catch {
+      return appAlertSettingsStatusSchema.parse({
+        settings: { ...await settings.getAlerts().catch(() => ({
+          decisionChime: true,
+          decisionPopup: true,
+          completionChime: true,
+          completionPopup: true,
+        })) },
+        storageError: appSettingsReadErrorMessage,
+        notificationsSupported: notificationsSupported(),
+      });
+    }
+  });
+  ipc.handle(appSettingsChannels.setAlerts, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length !== 1) throw new Error("Alert settings need one settings object.");
+    const value = appAlertSettingsSchema.parse(args[0]);
+    await settings.setAlerts(value);
+    const status = appAlertSettingsStatusSchema.parse({
+      settings: await settings.getAlerts(),
+      storageError: null,
+      notificationsSupported: notificationsSupported(),
+    });
+    onAlertsChanged?.(status);
+    return status;
   });
   ipc.handle(appSettingsChannels.getChatModel, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
@@ -81,5 +121,7 @@ export function registerAppSettingsIpc(
     ipc.removeHandler(appSettingsChannels.setVoicePreferences);
     ipc.removeHandler(appSettingsChannels.getPackBrowserAllSites);
     ipc.removeHandler(appSettingsChannels.setPackBrowserAllSites);
+    ipc.removeHandler(appSettingsChannels.getAlerts);
+    ipc.removeHandler(appSettingsChannels.setAlerts);
   };
 }

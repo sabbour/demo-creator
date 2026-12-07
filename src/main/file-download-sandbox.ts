@@ -21,6 +21,14 @@ export interface SandboxDownloadInput {
   readonly destinationPath: string;
   readonly signal: AbortSignal;
   authorizeOrigin(request: SandboxOriginApprovalRequest): Promise<void>;
+  onProgress?(progress: SandboxDownloadProgress): void;
+}
+
+export interface SandboxDownloadProgress {
+  phase: "starting" | "approval" | "downloading" | "indexing" | "extracting" | "complete";
+  bytes?: number;
+  totalBytes?: number;
+  percent?: number;
 }
 
 export interface SandboxDownloadResult {
@@ -72,6 +80,7 @@ export interface MxcFileDownloadSandboxOptions {
 
 type WorkerMessage =
   | { kind: "origin"; request: SandboxOriginApprovalRequest }
+  | { kind: "progress"; progress: SandboxDownloadProgress }
   | { kind: "result"; result: SandboxDownloadResult }
   | { kind: "failure"; message: string; code?: string };
 
@@ -126,6 +135,7 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
     let approvalFailure: unknown;
     let lease: Awaited<ReturnType<MxcProcessIsolation["launch"]>> | undefined;
     try {
+      input.onProgress?.({ phase: "starting" });
       lease = await isolation.launch(command, input.signal);
       if (!lease.standardInput || !lease.standardOutput) {
         throw new Error("The file download sandbox did not provide its required pipes.");
@@ -154,6 +164,7 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
           if (!line) continue;
           const message = JSON.parse(line) as WorkerMessage;
           if (message.kind === "origin") {
+            input.onProgress?.({ phase: "approval" });
             let approved = false;
             try {
               await input.authorizeOrigin(message.request);
@@ -165,6 +176,9 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
             lease.standardInput.write(`${JSON.stringify({ approved })}\n`);
           } else if (message.kind === "result") {
             result = message.result;
+            input.onProgress?.({ phase: "complete", bytes: result.sizeBytes, totalBytes: result.sizeBytes, percent: 100 });
+          } else if (message.kind === "progress") {
+            input.onProgress?.(message.progress);
           } else {
             failure = Object.assign(new Error(message.message), { code: message.code });
           }

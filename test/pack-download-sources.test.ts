@@ -369,6 +369,43 @@ async function createPackHarness(options: {
   };
 }
 
+test("sandbox download progress distinguishes link resolution, starting, bytes, and completion", async () => {
+  const bytes = Buffer.concat([Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.alloc(18)]);
+  const h = await createPackHarness({
+    links: [{ url: "https://publisher.test/source.zip", selector: "a" }],
+    fileDownloadSandbox: {
+      async download(input) {
+        input.onProgress?.({ phase: "starting" });
+        input.onProgress?.({ phase: "approval" });
+        input.onProgress?.({ phase: "downloading", bytes: 10, totalBytes: 20, percent: 50 });
+        input.onProgress?.({ phase: "complete", bytes: bytes.length, totalBytes: bytes.length, percent: 100 });
+        await writeFile(input.destinationPath, bytes);
+        return {
+          finalUrl: input.url,
+          sizeBytes: bytes.length,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        };
+      },
+    },
+  });
+  try {
+    await h.service.fetchSourceFile(h.window, {
+      url: "https://publisher.test/source.zip",
+      format: "zip",
+      tabId: "tab-1",
+      requestLinkedSiteApproval: false,
+    });
+    assert.match(h.statusMessages.join("\n"), /Resolving the approved download link/u);
+    assert.match(h.statusMessages.join("\n"), /Starting the sandbox/u);
+    assert.match(h.statusMessages.join("\n"), /Waiting for download approval/u);
+    assert.match(h.statusMessages.join("\n"), /10 of 20 bytes \(50%\)/u);
+    assert.match(h.statusMessages.join("\n"), /Checking the file/u);
+    assert.doesNotMatch(h.statusMessages.join("\n"), /100 of 100 bytes/u);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 async function runTool(
   service: PackDownloadSourceService,
   window: ReferenceBrowserWindow,

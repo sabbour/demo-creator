@@ -18,7 +18,12 @@ import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./reso
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
 import type { PermissionGrant } from "./permissions.js";
 import type { SandboxStatus } from "./sandbox-status.js";
-import type { ChatModelPreferenceResult, PackBrowserAllSitesStatus } from "./app-settings.js";
+import type {
+  AppAlertSettings,
+  AppAlertSettingsStatus,
+  ChatModelPreferenceResult,
+  PackBrowserAllSitesStatus,
+} from "./app-settings.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
 import type {
   SdkCanvasNavigationHandler,
@@ -175,6 +180,11 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  getAgentAlerts(): Promise<AppAlertSettingsStatus>;
+  setAgentAlerts(settings: AppAlertSettings): Promise<AppAlertSettingsStatus>;
+  onAgentAlertsChanged(listener: (status: AppAlertSettingsStatus) => void): () => void;
+  showAgentAlert(request: import("./agent-alerts.js").AgentAlertPopupRequest): Promise<void>;
+  onAgentAlertClicked(listener: (navigation: import("./agent-alerts.js").AgentAlertNavigation) => void): () => void;
   importPack(): Promise<import("./pack-workspace-ipc.js").PackImportResult>;
   packExchange: import("./pack-exchange.js").PackExchangeApi;
   m2ProjectPacks: ProjectPackApi;

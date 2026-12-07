@@ -1610,11 +1610,16 @@ export class PackCreatorWorkspaceService {
     signal?: AbortSignal,
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     this.activeIconDownloads.set(window, (this.activeIconDownloads.get(window) ?? 0) + 1);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) controller.abort();
     try {
       let current = await service.startPackChatDownloadTask(
         window,
         iconWorkspaceBinding(snapshot),
         "Downloading and checking the icon library.",
+        controller,
       );
       if (current.discoveredInventory?.inventoryHash !== download.inventoryHash ||
           current.assets.length + current.findings.filter((finding) =>
@@ -1625,22 +1630,24 @@ export class PackCreatorWorkspaceService {
           pageUrl: download.pageUrl,
           inventoryHash: download.inventoryHash,
           expectedCount: download.expectedCount,
-        }, signal ? { signal } : undefined);
+        }, { signal: controller.signal });
         current = await service.setDiscoveredInventory(window, download.inventory);
       }
-      return await service.buildForAgent(window, iconWorkspaceBinding(current), signal);
+      return await service.buildForAgent(window, iconWorkspaceBinding(current), controller.signal);
     } catch (error) {
       const task = service.currentSnapshot(window)?.creationTask;
       await service.settlePackChatDownloadTask(
         window,
         task?.status === "failed" ? task.message : copilotErrorMessage(error),
-        signal?.aborted ? "stopped" : "failed",
+        controller.signal.aborted ? "stopped" : "failed",
       );
       throw error;
     } finally {
+      signal?.removeEventListener("abort", cancel);
       const remaining = (this.activeIconDownloads.get(window) ?? 1) - 1;
       if (remaining > 0) this.activeIconDownloads.set(window, remaining);
       else this.activeIconDownloads.delete(window);
+      service.finishPackChatDownloadTask(window);
     }
   }
 
@@ -6102,6 +6109,7 @@ export class PackCreatorWorkspaceService {
                 ? "needs-you"
                 : "idle",
         updatedAt: snapshot?.creationTask?.updatedAt ?? new Date(0).toISOString(),
+        ...(snapshot?.creationTask?.message ? { statusMessage: snapshot.creationTask.message } : {}),
         ...(item.candidate ? {
           candidateId: item.candidate.candidateId,
           candidateRevision: item.candidate.revision,
@@ -6144,6 +6152,7 @@ export class PackCreatorWorkspaceService {
                   ? "completed"
                   : "idle",
         updatedAt: item.creationTaskUpdatedAt ?? new Date(0).toISOString(),
+        ...(item.creationTaskMessage ? { statusMessage: item.creationTaskMessage } : {}),
         iconCount: item.iconCount ?? 0,
         built: item.creationTaskStatus === "completed" && (item.iconCount ?? 0) > 0,
       });

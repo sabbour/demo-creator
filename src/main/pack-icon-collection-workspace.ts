@@ -85,6 +85,8 @@ interface ActiveIconTask {
   taskId: string;
   controller: AbortController;
   completion: Promise<void>;
+  kind?: "build" | "chat-download";
+  resolveCompletion?: () => void;
   onToolStatus?: PackChatToolWorkerStatusListenerV1;
   onExecutionStarted?: () => void;
 }
@@ -589,6 +591,21 @@ export class PackIconCollectionWorkspaceService {
     }
     const loaded = await this.options.store.load(workspaceId);
     if (!loaded) return null;
+    if (loaded.snapshot.creationTask?.status === "running") {
+      loaded.snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...loaded.snapshot,
+        creationTask: {
+          ...loaded.snapshot.creationTask,
+          sequence: loaded.snapshot.creationTask.sequence + 1,
+          status: "stopped",
+          stage: "review",
+          pauseReason: null,
+          message: "The icon Pack task stopped when Demo Creator closed.",
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      await this.options.store.save(loaded);
+    }
     const workspace: OpenIconWorkspace = loaded;
     this.validateWorkspace(workspace);
     const inventory = workspace.snapshot.discoveredInventory ??
@@ -1652,8 +1669,15 @@ export class PackIconCollectionWorkspaceService {
     const request = packIconCollectionCreateCandidateSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
     const previousTask = workspace.snapshot.creationTask;
-    if (previousTask?.status === "running" && this.tasks.get(window)?.taskId === previousTask.taskId) {
+    const previousActive = this.tasks.get(window);
+    if (previousTask?.status === "running" &&
+        previousActive?.taskId === previousTask.taskId &&
+        previousActive.kind === "build") {
       throw new Error("Stop the current icon Pack task before starting another.");
+    }
+    if (previousActive?.kind === "chat-download") {
+      previousActive.resolveCompletion?.();
+      this.tasks.delete(window);
     }
     if (!workspace.snapshot.assets.some((asset) => asset.selected)) {
       throw new Error("Select at least one original icon before creating the Pack.");
@@ -1662,7 +1686,12 @@ export class PackIconCollectionWorkspaceService {
       ? previousTask.taskId
       : `task-${randomUUID()}`;
     const controller = new AbortController();
-    const active: ActiveIconTask = { taskId, controller, completion: Promise.resolve() };
+    const active: ActiveIconTask = {
+      taskId,
+      controller,
+      completion: Promise.resolve(),
+      kind: "build",
+    };
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       creationTask: {
@@ -1729,15 +1758,28 @@ export class PackIconCollectionWorkspaceService {
     window: ReferenceBrowserWindow,
     bindingValue: unknown,
     message: string,
+    controller = new AbortController(),
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const workspace = this.requireWorkspace(window, bindingValue);
     if (this.tasks.has(window)) {
       throw new Error("Wait for the current icon Pack task to finish.");
     }
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
+    const active: ActiveIconTask = {
+      taskId: `task-${randomUUID()}`,
+      controller,
+      completion,
+      kind: "chat-download",
+      resolveCompletion: () => {
+        resolveCompletion();
+      },
+    };
     const previous = workspace.snapshot.creationTask;
     const taskId = previous?.status === "running"
       ? previous.taskId
-      : `task-${randomUUID()}`;
+      : active.taskId;
+    active.taskId = taskId;
     const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       creationTask: {
@@ -1753,7 +1795,14 @@ export class PackIconCollectionWorkspaceService {
         lastSaved: null,
       },
     });
-    await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    this.tasks.set(window, active);
+    try {
+      await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    } catch (error) {
+      if (this.tasks.get(window) === active) this.tasks.delete(window);
+      active.resolveCompletion?.();
+      throw error;
+    }
     return next;
   }
 
@@ -1781,7 +1830,18 @@ export class PackIconCollectionWorkspaceService {
       },
     });
     await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    const active = this.tasks.get(window);
+    if (active?.kind === "chat-download" && next.creationTask &&
+        active.taskId === next.creationTask.taskId) {
+    }
     return next;
+  }
+
+  finishPackChatDownloadTask(window: ReferenceBrowserWindow): void {
+    const active = this.tasks.get(window);
+    if (active?.kind !== "chat-download") return;
+    this.tasks.delete(window);
+    active.resolveCompletion?.();
   }
 
   async stopCreationTask(
@@ -1792,12 +1852,40 @@ export class PackIconCollectionWorkspaceService {
     const taskId = packIdSchema.parse(taskIdValue);
     const workspace = this.requireWorkspace(window, bindingValue);
     const active = this.tasks.get(window);
-    if (!active || active.taskId !== taskId || !workspace.snapshot.creationTask ||
+    if (!workspace.snapshot.creationTask ||
         workspace.snapshot.creationTask.taskId !== taskId) {
       throw new Error("The icon Pack task changed before it could stop.");
     }
+    if (!active || active.taskId !== taskId) {
+      const stopped = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...workspace.snapshot,
+        creationTask: {
+          ...workspace.snapshot.creationTask,
+          sequence: workspace.snapshot.creationTask.sequence + 1,
+          status: "stopped",
+          stage: "review",
+          pauseReason: null,
+          message: "The icon Pack task stopped.",
+          updatedAt: new Date().toISOString(),
+        },
+      });
+      await this.saveAndPublish(window, { ...workspace, snapshot: stopped });
+      return stopped;
+    }
     active.controller.abort();
+    if (active.kind === "chat-download") active.resolveCompletion?.();
     await active.completion;
+    if (this.tasks.get(window) === active) {
+      this.tasks.delete(window);
+    }
+    if (active.kind === "chat-download") {
+      const stopped = await this.settlePackChatDownloadTask(
+        window,
+        "The icon Pack task stopped.",
+        "stopped",
+      );
+      if (stopped) return stopped;
+    }
     return this.open.get(window)?.snapshot ?? workspace.snapshot;
   }
 

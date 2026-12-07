@@ -390,6 +390,7 @@ export class PackIconCollectionStore {
           ...(snapshot.creationTask?.updatedAt ? {
             creationTaskStatus: snapshot.creationTask.status,
             creationTaskUpdatedAt: snapshot.creationTask.updatedAt,
+            creationTaskMessage: snapshot.creationTask.message,
           } : {}),
           ...(previewIcons.length ? { previewIcons } : {}),
         });

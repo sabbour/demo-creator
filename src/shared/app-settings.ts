@@ -9,11 +9,33 @@ export const appSettingsChannels = {
   setVoicePreferences: "app-settings:set-voice-preferences",
   getPackBrowserAllSites: "app-settings:get-pack-browser-all-sites",
   setPackBrowserAllSites: "app-settings:set-pack-browser-all-sites",
-  packBrowserAllSitesChanged: "app-settings:pack-browser-all-sites-changed"
+  packBrowserAllSitesChanged: "app-settings:pack-browser-all-sites-changed",
+  getAlerts: "app-settings:get-alerts",
+  setAlerts: "app-settings:set-alerts",
+  alertsChanged: "app-settings:alerts-changed",
 } as const;
 
 export const requestDiagnosticsSettingSchema = z.boolean();
 export const packBrowserAllSitesSettingSchema = z.boolean();
+export const appAlertSettingsSchema = z.object({
+  decisionChime: z.boolean(),
+  decisionPopup: z.boolean(),
+  completionChime: z.boolean(),
+  completionPopup: z.boolean(),
+}).strict();
+export type AppAlertSettings = z.infer<typeof appAlertSettingsSchema>;
+export const defaultAppAlertSettings: AppAlertSettings = {
+  decisionChime: true,
+  decisionPopup: true,
+  completionChime: true,
+  completionPopup: true,
+};
+export const appAlertSettingsStatusSchema = z.object({
+  settings: appAlertSettingsSchema,
+  storageError: z.string().nullable(),
+  notificationsSupported: z.boolean(),
+}).strict();
+export type AppAlertSettingsStatus = z.infer<typeof appAlertSettingsStatusSchema>;
 
 export const packBrowserAllSitesStatusSchema = z.object({
   enabled: z.boolean(),

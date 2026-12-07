@@ -2952,6 +2952,29 @@ covers the first load of the Chief Director overview and the Packs sidebar.
   result or loading status. The Packs sidebar keeps its own results and
   retries. They continue when the author leaves or returns to Chief Director.
   Keep the existing Pack inventory and navigation rules in CHAT-65 and CHAT-91.
+- **CHAT-97 — Alert for decisions and final agent outcomes.** Provide four
+  independent app-wide settings, all enabled by default: decision sound,
+  decision desktop popup, completion sound, and completion desktop popup.
+  Trigger each alert once for a newly observed pending decision or a final run
+  outcome. Streaming messages, inventory refreshes, startup hydration, and a
+  decision wait do not trigger alerts. Decision and completion sounds must be
+  recognizably different. A popup names the owner and opens its decision or
+  workspace. If desktop notifications or audio are unavailable, report the
+  failure in the existing notice path.
+- **CHAT-98 — Keep live Pack work visible during inventory refresh.** A Pack
+  workspace or chat that is already active can reopen and show its live
+  browser while unrelated Pack inventories refresh. First-load rows still wait
+  for enough inventory data to choose the correct draft or accepted version.
+  Reopening an active Pack preserves the browser, run, edits, and approval
+  state. It does not start another run or bypass an origin approval.
+- **CHAT-99 — Show truthful sandbox download progress.** Pack Chat and
+  Director active work show the current host-observed stage: waiting for
+  approval, starting the sandbox, downloading bytes, checking or extracting
+  files, complete, or failed. Byte totals and percentages appear only when the
+  worker reports a total. A missing page download link is an explicit link
+  resolution failure, not sandbox activity. Stop aborts a running icon
+  download and releases its navigation lock. A running task found after a
+  restart settles as stopped instead of remaining permanently running.
 
 ##### Shared decision inbox
 
@@ -5298,6 +5321,7 @@ Failure and recovery checks remain Planned.
 | --- | --- | --- |
 | The startup view and ready data do not wait for unrelated results (CHAT-96). | Launch the packaged Windows app with saved work and Packs. Hold the Director result and one Pack source. Check that the heading and overview layout appear on the first render, Settings opens by keyboard, and ready Pack rows appear. Check both waiting labels and elapsed wait time, with no percentage, finish estimate, or invented stage. Release the Director result first and check that saved work appears while the Pack source still waits. Check that the screen reader announces status changes without moving focus or reading every tick. Repeat with empty results; each area stays in a waiting state until all its sources succeed. | Planned |
 | A visible Pack row waits for the correct destination (CHAT-96). | Return accepted inventory before the matching saved draft. Check that one Pack row appears immediately but mouse and keyboard activation cannot select or open a destination, including Chat. Return the draft and check that the same row opens the saved draft, not the accepted version. Repeat with a successful empty draft result and check that the row opens the newest accepted version. | Planned |
+| An active Pack stays visible during unrelated inventory refresh (CHAT-98). | Start a Pack run with a shared browser. Refresh component, icon, and accepted inventories. Open the active Pack from the sidebar and Director. Verify the same browser, run, draft, edits, and approved origin remain active. Verify a first-load Pack row still waits for complete destination data. | Planned |
 | Startup failures and stalls have a safe retry (CHAT-96). | In each area, test a failed load and a load held past the startup wait limit. Check that the affected area names the missing data and offers Retry while ready data stays visible. In separate runs, deliver the old response while Retry is pending and after Retry succeeds. Check that only the retry response updates data or status. Leave Chief Director during its retry and check that completion does not move the author back. Re-enter and check that Director shows the current result. For a Packs retry, leave Director and check that rows stay visible and the retry completes in the sidebar. Return and check that the sidebar does not reload. Check that retry starts no saved run and that a previously failed run appears as failed work, not a startup error. | Planned |
 | Startup timings measure what the author waits for (CHAT-96). | Launch the packaged Windows app with representative saved work and Packs. Measure from app launch to the first usable view: the overview and sidebar are visible and Settings is available. Measure from launch to the first saved work item or Pack row on screen. Record which area shows data first and the duration of each startup source. | Planned |
 
@@ -5327,6 +5351,8 @@ Failure and recovery checks remain Planned.
 | Plan confirmation starts the disclosed owner session (CHAT-95). | Propose work for a verified existing owner with a different owner selected. Verify the review names the intended owner, agent and exact input. Decline or change the reviewed input and assert no session starts from that review. Confirm the current review twice and assert one SDK session with the selected owner profile and reviewed first turn, without a separate Send. | Planned |
 | Director tracks and controls individual sessions (CHAT-95). | Hold one owner busy, confirm work for it, and confirm independent work for another owner. Verify Queued and Running appear at the same time. Release the blocker, then have the owner request input and finish. Assert Director shows Running, Needs input and Done from owner events even with the monitor model offline. Open the exact session, stop a separate queued and running request, and verify no other work stops or sends again. | Planned |
 | A start failure stays visible (CHAT-95). | Create a Pack, then fail SDK session creation. Verify Director shows the created Pack, Failed with the cause, and no success status for the import. Interrupt after dispatch but before acknowledgment and verify recovery does not repeat the turn. Restart with queued work and assert no new owner turn. | Planned |
+| Decisions and final outcomes alert once and honor independent switches (CHAT-97). | Save each combination of four switches. Deliver duplicate decisions, streaming events, inventory refreshes, and startup history. Then deliver terminal success and failure for Director, Project, and Pack runs. Verify one correct chime and popup per enabled switch, distinct sounds, owner text, click navigation, and an explicit unavailable-platform message. | Planned |
+| Sandbox progress is observed and stoppable (CHAT-99). | Exercise approval wait, sandbox start, byte progress with and without a known total, archive checking, terminal success, and explicit failure. Verify Pack Chat and Director show the same stage. Fail shared-page link resolution and verify no sandbox stage starts. Stop a chat-started icon download and verify it aborts, settles as stopped, and Director or Library navigation succeeds. Restart with a persisted running task and verify it loads as stopped. | Planned |
 
 ### Resource Chat acceptance (Planned)
 

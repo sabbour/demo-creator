@@ -20,6 +20,19 @@ export interface DirectorDecisionRendererActions {
   ): void;
 }
 
+export function directorDecisionChatOrder(
+  decisions: readonly DirectorDecisionRecord[],
+): DirectorDecisionRecord[] {
+  return decisions
+    .map((decision, index) => ({ decision, index }))
+    .sort((left, right) => {
+      const created = Date.parse(left.decision.createdAt) - Date.parse(right.decision.createdAt);
+      if (created) return created;
+      return right.index - left.index;
+    })
+    .map(({ decision }) => decision);
+}
+
 export function directorDecisionOwnerLabel(
   decision: DirectorDecisionRecord,
   displayName?: string,

@@ -170,6 +170,7 @@ async function fetchHop(
         return;
       }
       const declared = Number(res.headers["content-length"] ?? 0);
+      const totalBytes = Number.isFinite(declared) && declared > 0 ? declared : undefined;
       if (Number.isFinite(declared) && declared > request.maxBytes) {
         res.resume();
         reject(new Error("The sandbox download exceeds its byte limit."));
@@ -186,6 +187,7 @@ async function fetchHop(
             return;
           }
           hash.update(chunk);
+          writeProgress(size, totalBytes);
           callback(null, chunk);
         },
       });
@@ -240,6 +242,24 @@ function isPublicAddress(address: string): boolean {
 
 function write(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+let lastProgressAt = 0;
+function writeProgress(bytes: number, totalBytes?: number): void {
+  const now = Date.now();
+  if (now - lastProgressAt < 100 && (totalBytes === undefined || bytes < totalBytes)) return;
+  lastProgressAt = now;
+  write({
+    kind: "progress",
+    progress: {
+      phase: "downloading",
+      bytes,
+      ...(totalBytes === undefined ? {} : {
+        totalBytes,
+        percent: Math.min(100, Math.floor(bytes * 100 / totalBytes)),
+      }),
+    },
+  });
 }
 
 let input = Buffer.alloc(0);

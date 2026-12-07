@@ -13,11 +13,50 @@ import {
   type ProjectStoreQuestionChange,
 } from "../src/main/project-questions.js";
 import {
+  directorDecisionChatOrder,
   directorDecisionOwnerLabel,
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
 } from "../src/renderer/director-decisions.js";
 import type { DirectorDecisionRecord } from "../src/shared/director-decisions.js";
+
+test("Chief Director decisions stay in chronological request order after reload", () => {
+  const old = {
+    id: "browser-approval:old",
+    createdAt: "2026-12-01T10:00:00.000Z",
+  } as DirectorDecisionRecord;
+  const middle = {
+    id: "browser-approval:middle",
+    createdAt: "2026-12-01T10:01:00.000Z",
+  } as DirectorDecisionRecord;
+  const newest = {
+    id: "browser-approval:newest",
+    createdAt: "2026-12-01T10:02:00.000Z",
+  } as DirectorDecisionRecord;
+  const reloadOrder = [newest, middle, old];
+
+  assert.deepEqual(
+    directorDecisionChatOrder(reloadOrder).map((decision) => decision.id),
+    [old.id, middle.id, newest.id],
+  );
+  assert.deepEqual(reloadOrder.map((decision) => decision.id), [
+    newest.id,
+    middle.id,
+    old.id,
+  ]);
+});
+
+test("Chief Director keeps multiple decisions in request order at equal timestamps", () => {
+  const decisions = [
+    { id: "second", createdAt: "2026-12-01T10:00:00.000Z" },
+    { id: "first", createdAt: "2026-12-01T10:00:00.000Z" },
+  ] as DirectorDecisionRecord[];
+
+  assert.deepEqual(
+    directorDecisionChatOrder(decisions).map((decision) => decision.id),
+    ["first", "second"],
+  );
+});
 
 function fakeWindow(): BrowserWindow {
   return {

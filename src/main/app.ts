@@ -8,6 +8,7 @@ import {
   dialog,
   ipcMain,
   nativeImage,
+  Notification,
   protocol,
   screen,
   session,
@@ -189,6 +190,8 @@ import { autosaveIpcChannels } from "../shared/autosave.js";
 import { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
 import { appSettingsChannels } from "../shared/app-settings.js";
+import { agentAlertChannels } from "../shared/agent-alerts.js";
+import { registerAgentAlerts } from "./agent-alerts.js";
 import { AppSettingsStore } from "./app-settings-store.js";
 import { registerAppSettingsIpc } from "./app-settings-ipc.js";
 import {
@@ -468,8 +471,20 @@ registerAppSettingsIpc(
         candidate.webContents.send(appSettingsChannels.packBrowserAllSitesChanged, status);
       }
     }
-  }
+  },
+  () => Notification.isSupported(),
+  (status) => {
+    for (const candidate of BrowserWindow.getAllWindows()) {
+      if (!candidate.isDestroyed()) {
+        candidate.webContents.send(appSettingsChannels.alertsChanged, status);
+      }
+    }
+  },
 );
+registerAgentAlerts({
+  ipcMain,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+});
 void appSettingsStore.getPackBrowserAllSites().catch(() => undefined);
 const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
   electronSmoke ? undefined : new LinkMetadataService(new SafeLinkFetcher(

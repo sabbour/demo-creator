@@ -5104,6 +5104,15 @@ summary:focus-visible {
   font-size: var(--fontSizeBase200);
 }
 
+.director-row-progress {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .director-row-icon {
   margin-left: var(--size40);
 }

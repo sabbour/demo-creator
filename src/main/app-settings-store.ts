@@ -3,10 +3,13 @@ import { lstatSync, readFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import {
+  appAlertSettingsSchema,
   chatModelPreferenceSchema,
+  defaultAppAlertSettings,
   packBrowserAllSitesSettingSchema,
   requestDiagnosticsSettingSchema,
   type ChatModelPreference,
+  type AppAlertSettings,
   type PackBrowserAllSitesStatus
 } from "../shared/app-settings.js";
 import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
@@ -30,6 +33,7 @@ interface DocumentV2 {
   packPreview?: unknown;
   showRequestDiagnostics?: boolean;
   packBrowserAllSites?: boolean;
+  alerts?: unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,10 +52,11 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
   if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
   const allowed = raw.schemaVersion === 1
     ? ["schemaVersion", "copilot"]
-    : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics", "packBrowserAllSites"];
+    : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics", "packBrowserAllSites", "alerts"];
   if (Object.keys(raw).some(key => !allowed.includes(key)) ||
       (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
       (raw.packBrowserAllSites !== undefined && typeof raw.packBrowserAllSites !== "boolean") ||
+      (raw.alerts !== undefined && !appAlertSettingsSchema.safeParse(raw.alerts).success) ||
       (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
       (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
       (raw.projects !== undefined && (!isRecord(raw.projects) ||
@@ -67,6 +72,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
     ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
     ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
     ...(typeof raw.packBrowserAllSites === "boolean" ? { packBrowserAllSites: raw.packBrowserAllSites } : {}),
+    ...(raw.alerts === undefined ? {} : { alerts: raw.alerts }),
     ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
   };
 }
@@ -218,6 +224,17 @@ export class AppSettingsStore {
   setRequestDiagnostics(enabled: boolean): Promise<void> {
     const validated = requestDiagnosticsSettingSchema.parse(enabled);
     return this.update(document => { document.showRequestDiagnostics = validated; });
+  }
+
+  async getAlerts(): Promise<AppAlertSettings> {
+    await this.ensureLoaded();
+    const parsed = appAlertSettingsSchema.safeParse(this.document.alerts);
+    return parsed.success ? structuredClone(parsed.data) : structuredClone(defaultAppAlertSettings);
+  }
+
+  setAlerts(value: unknown): Promise<void> {
+    const validated = appAlertSettingsSchema.parse(value);
+    return this.update(document => { document.alerts = validated; });
   }
 
   isPackBrowserAllSitesEnabledSync(): boolean {

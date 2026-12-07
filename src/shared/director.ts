@@ -167,6 +167,7 @@ export interface DirectorWorkRow {
   routeKey: string;
   label?: string;
   description?: string;
+  progressMessage?: string;
 }
 
 export interface DirectorSourceCoverage {
