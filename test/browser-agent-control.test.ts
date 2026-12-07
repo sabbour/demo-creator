@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -5150,8 +5151,7 @@ test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards,
     goto: async () => {},
   }) as unknown as Page;
 
-  const userData = path.join(process.cwd(), `.pack-subresource-filter-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const userData = await fs.mkdtemp(path.join(os.tmpdir(), "pack-subresource-filter-"));
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const subControl = new BrowserAgentControl({
@@ -5594,8 +5594,7 @@ test("observePageSubresources records the final host of a main-frame image redir
     return route.abort();
   });
   answerRedirectTargets(page, ["redirect-bytes.test", "frame-bytes.test"]);
-  const userData = path.join(process.cwd(), `.pack-subresource-redirect-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const userData = await fs.mkdtemp(path.join(os.tmpdir(), "pack-subresource-redirect-"));
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const owner = { kind: "pack" as const, id: "ws-redirect", generation: 1, packScopeKey: "pack:ws-redirect" };
   const control = new BrowserAgentControl({
@@ -5816,8 +5815,7 @@ test("observePageSubresources requires completed asset responses from same-origi
     return route.abort();
   });
 
-  const userData = path.join(process.cwd(), `.pack-subresource-hardening-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const userData = await fs.mkdtemp(path.join(os.tmpdir(), "pack-subresource-hardening-"));
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const owner = {

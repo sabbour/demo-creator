@@ -1,7 +1,9 @@
 const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 require("tsx/cjs");
 const popupOnly = process.argv.includes("--popup-only");
@@ -9,8 +11,35 @@ const { app, BrowserWindow, dialog, ipcMain, nativeImage } = require("electron")
 const { ProjectStore } = require("../../src/main/project-store.ts");
 const { sampleProject } = require("../helpers.ts");
 
-const root = path.resolve("test/fixtures/reference-browser/ipc-project-check", String(process.pid));
-fs.mkdirSync(root, { recursive: true });
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "demo-creator-ipc-project-check-"));
+app.once("quit", () => {
+  const cleanup = spawn(process.execPath, [
+    "-e",
+    `const fs = require("node:fs");
+const root = process.argv[1];
+const parentPid = Number(process.argv[2]);
+const remove = () => {
+  try {
+    process.kill(parentPid, 0);
+    setTimeout(remove, 50);
+    return;
+  }
+  catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+};
+remove();`,
+    root,
+    String(process.pid),
+  ], {
+    detached: true,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  cleanup.unref();
+});
 fs.mkdirSync(path.join(root, "user-data"));
 fs.mkdirSync(path.join(root, "session-data"));
 app.setPath("userData", path.join(root, "user-data"));

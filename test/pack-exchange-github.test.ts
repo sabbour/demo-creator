@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -707,8 +708,7 @@ test("GitHub import rejects submodules, executable mode, and access denial witho
 });
 
 test("GitHub publish rejects case-colliding Pack IDs and missing starting branches", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-gh-case-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "pack-exchange-gh-case-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const remoteRepo = path.join(root, "remote.git");

@@ -213,10 +213,10 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
     const result = await this.runArchiveWorker(
       "extract-archive", input.sourcePath, input.format, input.signal, input.paths,
     );
-    return Promise.all(result.outputs.map(async (item: { path: string; hostPath: string }) => ({
+    return result.outputs.map((item: { path: string; bytes: Uint8Array }) => ({
       path: item.path,
-      bytes: new Uint8Array(await readFile(item.hostPath)),
-    })));
+      bytes: item.bytes,
+    }));
   }
 
   private async runArchiveWorker(
@@ -276,13 +276,16 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
       if (action === "inspect-archive") return message;
       const manifest = JSON.parse(await readFile(path.join(scratch, "manifest.json"), "utf8")) as
         Array<{ path: string; file: string; sizeBytes: number }>;
+      const outputs = await Promise.all(manifest.map(async (item) => {
+        const bytes = await readFile(path.join(scratch, item.file));
+        if (bytes.byteLength !== item.sizeBytes) {
+          throw new Error("The archive sandbox output size is invalid.");
+        }
+        return { path: item.path, bytes: new Uint8Array(bytes) };
+      }));
       return {
         ...message,
-        outputs: manifest.map((item) => ({
-          path: item.path,
-          hostPath: path.join(scratch, item.file),
-          sizeBytes: item.sizeBytes,
-        })),
+        outputs,
       };
     } finally {
       if (lease && !(await lease.terminateAndWait())) {
