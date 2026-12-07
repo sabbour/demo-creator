@@ -300,6 +300,12 @@ async function createPackHarness(options: {
           throw new Error("The sandbox test requires a controlled icon transport.");
         }
         let current = new URL(input.url);
+        await input.authorizeOrigin({
+          url: current.href,
+          origin: current.origin,
+          hostname: current.hostname,
+          redirect: false,
+        });
         for (let hop = 0; hop <= 5; hop++) {
           const response = await options.iconHopTransport({
             url: current,
@@ -319,12 +325,6 @@ async function createPackHarness(options: {
             current = next;
             continue;
           }
-          await input.authorizeOrigin({
-            url: current.href,
-            origin: current.origin,
-            hostname: current.hostname,
-            redirect: hop > 0,
-          });
           const body = Buffer.from(response.body ?? []);
           await writeFile(input.destinationPath, body, { flag: "wx", mode: 0o600 });
           return {

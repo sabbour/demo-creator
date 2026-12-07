@@ -1429,6 +1429,16 @@ export class PackDownloadSourceService {
         destinationPath: tempPath,
         signal,
         authorizeOrigin: async (request) => {
+          const parsedRequest = new URL(request.url);
+          if (!isAllowedPublicReferenceUrl(request.url) ||
+              isPrivateOrLoopbackHost(parsedRequest.hostname) ||
+              (new URL(pageCtx.pageUrl).protocol === "https:" && parsedRequest.protocol === "http:")) {
+            throw new PackDownloadSourceError(
+              "REDIRECT_BLOCKED",
+              "The download left permitted public hosts.",
+              { host: request.hostname },
+            );
+          }
           const originPermitted = permittedOrigins.has(request.origin) ||
             this.options.browserHost.isPackDownloadOriginPermitted(
               window,
