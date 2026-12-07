@@ -2392,7 +2392,7 @@ export class PackDownloadSourceService {
             throw new PackDownloadSourceError("STALE_HANDLE", "The downloaded file is no longer intact in scratch.");
           }
           const archiveId = this.mintId("archive");
-          const archiveFormat = topLevelFile.format;
+          const archiveFormat = topLevelFile.format as "zip" | "tgz";
           const treeBudget = createArchiveTreeBudget();
           const indexOptions = {
             archiveId,
