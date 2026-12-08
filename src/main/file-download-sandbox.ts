@@ -147,6 +147,41 @@ async function writePipeLine(
   });
 }
 
+export interface ArchiveOutputManifestItem {
+  readonly path: string;
+  readonly file: string;
+  readonly sizeBytes: number;
+}
+
+// Electron's runtime limits open files to about 8,000. A full icon
+// repository extracts more than 20,000 files, so read them in a fixed window.
+export const ARCHIVE_OUTPUT_READ_CONCURRENCY = 64;
+
+export async function readArchiveOutputs(
+  directory: string,
+  manifest: readonly ArchiveOutputManifestItem[],
+  readOutputFile: (filePath: string) => Promise<Uint8Array> = readFile,
+): Promise<Array<{ path: string; bytes: Uint8Array }>> {
+  const outputs = new Array<{ path: string; bytes: Uint8Array }>(manifest.length);
+  let next = 0;
+  const readNext = async (): Promise<void> => {
+    while (next < manifest.length) {
+      const index = next++;
+      const item = manifest[index]!;
+      const bytes = await readOutputFile(path.join(directory, item.file));
+      if (bytes.byteLength !== item.sizeBytes) {
+        throw new Error("The archive sandbox output size is invalid.");
+      }
+      outputs[index] = { path: item.path, bytes: new Uint8Array(bytes) };
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(ARCHIVE_OUTPUT_READ_CONCURRENCY, manifest.length) },
+    () => readNext(),
+  ));
+  return outputs;
+}
+
 type WorkerMessage =
   | { kind: "started"; operationId?: string }
   | { kind: "origin"; request: SandboxOriginApprovalRequest }
@@ -512,14 +547,8 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
       }
       if (action === "inspect-archive") return resultMessage;
       const manifest = JSON.parse(await readFile(path.join(scratch, "manifest.json"), "utf8")) as
-        Array<{ path: string; file: string; sizeBytes: number }>;
-      const outputs = await Promise.all(manifest.map(async (item) => {
-        const bytes = await readFile(path.join(scratch, item.file));
-        if (bytes.byteLength !== item.sizeBytes) {
-          throw new Error("The archive sandbox output size is invalid.");
-        }
-        return { path: item.path, bytes: new Uint8Array(bytes) };
-      }));
+        ArchiveOutputManifestItem[];
+      const outputs = await readArchiveOutputs(scratch, manifest);
       return {
         ...resultMessage,
         outputs,
