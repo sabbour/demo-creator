@@ -2871,6 +2871,11 @@ Keep the approved layout: the Director conversation and composer sit beside
 sessions as shortcuts to their owning workspaces. When the list is empty,
 show **No recent sessions.**
 
+**Clear recent sessions — Proposed.** Provide a **Clear recent sessions**
+action that removes the current shortcuts from this list and keeps Projects,
+Packs, work, and conversations. Keep the list clear after restart. Show an
+owner again when it has a new update.
+
 **Quick-start examples and rotating prompt suggestions — Accepted.** Show
 generated examples under **Quick starts** on both first-run and returning
 visits. The rotating preview offers an editable starting prompt for a new
@@ -3339,6 +3344,9 @@ to define `/clear` for Welcome Chat and Story Chat.
       updates
     - Pending decisions
     - All child sessions and worker attempts
+    Hide an old unknown record when current, complete source evidence confirms
+    that its owner no longer exists. Keep the work record and any pending
+    Project approval.
   - **Keep durable work.** The reset does not change, remove, or reorder
     Task board tickets, Active work, queued work, decisions, Packs,
     Projects, approvals, or saved creation attempts.

@@ -321,6 +321,67 @@ test("Director Home preserves recent ordering", () => {
   ]);
 });
 
+test("cleared recent shortcuts stay hidden until the owner has a new update", () => {
+  const owners = [
+    { id: "same", kind: "pack", lastUpdatedAt: "2026-01-01T00:00:00.000Z" },
+    { id: "same", kind: "project", lastUpdatedAt: "2026-01-01T00:00:00.000Z" },
+    { id: "other", kind: "pack", lastUpdatedAt: "2026-01-02T00:00:00.000Z" },
+  ] as DirectorProjection["owners"];
+  const cleared = JSON.parse(JSON.stringify([owners[0], owners[2]]));
+  assert.deepEqual(directorRecentOwners(owners, 6, cleared), [owners[1]]);
+  const updated = { ...owners[0]!, lastUpdatedAt: "2026-01-03T00:00:00.000Z" };
+  assert.deepEqual(directorRecentOwners([updated, ...owners.slice(1)], 6, cleared), [
+    updated,
+    owners[1],
+  ]);
+});
+
+test("cleared unknown work is hidden only when its owner is confirmed missing", () => {
+  const resetAt = "2026-12-02T00:00:00.000Z";
+  const entry: DirectorTimelineEntry = {
+    id: "orphan",
+    requestId: "orphan",
+    ownerId: "missing",
+    ownerKind: "pack",
+    ownerLabel: "Missing Pack",
+    routeKey: "pack:missing",
+    target: { kind: "pack", packId: "missing", lifecycle: "draft" },
+    userMessage: "",
+    status: "unknown",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    assistantUpdates: [],
+  };
+  const projection: DirectorProjection = {
+    revision: 1,
+    owners: [],
+    work: [],
+    coverage: [{
+      source: "packs",
+      complete: true,
+      availability: "current",
+      observedAt: "2026-12-02T00:00:00.000Z",
+      expiresAt: "2026-12-03T00:00:00.000Z",
+    }],
+  };
+  const now = Date.parse("2026-12-02T12:00:00.000Z");
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, projection, now), []);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, null, now), [entry]);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, {
+    ...projection,
+    coverage: [{ ...projection.coverage[0]!, complete: false }],
+  }, now), [entry]);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, projection,
+    Date.parse("2026-12-04T00:00:00.000Z")), [entry]);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, {
+    ...projection,
+    owners: [{ id: "missing", kind: "pack" } as DirectorProjection["owners"][number]],
+  }, now), [entry]);
+  assert.deepEqual(directorVisibleTimelineEntries([{
+    ...entry, updatedAt: "2026-12-02T01:00:00.000Z",
+  }], null, resetAt, projection, now).length, 1);
+});
+
 test("Director active work keeps Needs you separate from idle work", () => {
   const projection = {
     revision: 1,

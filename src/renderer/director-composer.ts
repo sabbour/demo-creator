@@ -172,9 +172,22 @@ export function directorVisibleTimelineEntries(
   entries: readonly DirectorTimelineEntry[],
   creation: DirectorCreationState | null,
   resetAt: string | null = null,
+  projection: DirectorProjection | null = null,
+  now = Date.now(),
 ): DirectorTimelineEntry[] {
   const current = resetAt
-    ? entries.filter((entry) => directorEntryVisibleAfterReset(entry, resetAt))
+    ? entries.filter((entry) => {
+      if (!directorEntryVisibleAfterReset(entry, resetAt)) return false;
+      const source = entry.ownerKind === "pack" ? "packs" : "projects";
+      const coverage = projection?.coverage.find((item) => item.source === source);
+      const missingOwner = coverage?.complete && coverage.availability === "current" &&
+        Date.parse(coverage.expiresAt) > now &&
+        !projection?.owners.some((owner) =>
+          owner.kind === entry.ownerKind && owner.id === entry.ownerId);
+      return !(entry.status === "unknown" && missingOwner && !entry.projectCandidate &&
+        Date.parse(entry.updatedAt) <= Date.parse(resetAt) &&
+        entry.assistantUpdates.length === 0);
+    })
     : [...entries];
   if (!creation || creation.status === "created") return current;
   const creationMessages = new Set([

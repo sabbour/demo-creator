@@ -217,7 +217,7 @@ import {
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
-import { directorRecentOwners } from "./director-home.js";
+import { directorRecentOwners, type ClearedRecentOwner } from "./director-home.js";
 import {
   acceptDirectorBoardSnapshot,
   directorBoardActionKey,
@@ -2984,6 +2984,8 @@ let homeSelected = false;
 let welcomeSetupOpen = false;
 let directorDestination: DirectorDestination = "chief-director";
 let directorProjection: DirectorProjection | null = null;
+const DIRECTOR_CLEARED_RECENT_KEY = "director-cleared-recent-owners";
+let directorClearedRecent: ClearedRecentOwner[] | null = null;
 let directorLoadGeneration = 0;
 let directorLoading = false;
 let directorLoadSucceeded = false;
@@ -17753,6 +17755,7 @@ function renderContent(): void {
       entries,
       directorCreation.state,
       directorTimeline?.conversation.resetAt ?? null,
+      directorProjection,
     );
     const creation = directorTimeline?.conversation.resetAt &&
         (!directorCreation.state?.createdAt ||
@@ -19137,15 +19140,46 @@ function renderContent(): void {
   }
 
   function renderDirectorRecentSessions(): HTMLElement {
+    if (directorClearedRecent === null) {
+      try {
+        const saved: unknown = JSON.parse(localStorage.getItem(DIRECTOR_CLEARED_RECENT_KEY) ?? "[]");
+        if (!Array.isArray(saved) || !saved.every((item: unknown) =>
+          item !== null && typeof item === "object" &&
+          "id" in item && typeof item.id === "string" &&
+          "kind" in item && (item.kind === "project" || item.kind === "pack") &&
+          "lastUpdatedAt" in item && typeof item.lastUpdatedAt === "string")) {
+          throw new Error("Invalid recent session settings.");
+        }
+        directorClearedRecent = saved;
+      } catch (error) {
+        directorClearedRecent = [];
+        setNotice(rendererErrorText(error, "Could not load cleared recent sessions."), true);
+      }
+    }
+    const container = document.createElement("div");
     const list = document.createElement("div");
     list.className = "director-session-list";
-    const owners = directorRecentOwners(directorProjection?.owners ?? []);
+    const owners = directorRecentOwners(directorProjection?.owners ?? [], 6, directorClearedRecent);
     if (!owners.length) {
       list.classList.add("director-session-empty");
       list.append(textElement("p", "No recent sessions.", "director-plain-empty"));
-      return list;
+      container.append(list);
+      return container;
     }
 
+    const clear = button("Clear recent sessions", () => {
+      const cleared = (directorProjection?.owners ?? []).map(({ id, kind, lastUpdatedAt }) => ({
+        id, kind, lastUpdatedAt,
+      }));
+      try {
+        localStorage.setItem(DIRECTOR_CLEARED_RECENT_KEY, JSON.stringify(cleared));
+        directorClearedRecent = cleared;
+        renderContent();
+        setNotice("Recent sessions cleared. Work was kept.");
+      } catch (error) {
+        setNotice(rendererErrorText(error, "Could not clear recent sessions."), true);
+      }
+    }, { className: "button button-quiet" });
     for (const owner of owners) {
       const ownerLabel = directorDisplayOwnerLabel(owner);
       const row = button("", () => {
@@ -19167,7 +19201,8 @@ function renderContent(): void {
       ] });
       list.append(row);
     }
-    return list;
+    container.append(clear, list);
+    return container;
   }
 
   function renderDirectorFollowWork(): HTMLElement {
