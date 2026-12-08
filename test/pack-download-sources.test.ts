@@ -198,6 +198,14 @@ async function createPackHarness(options: {
   const store = new PackIconCollectionStore(userData);
   const library = new PackLibraryStore(userData);
   const statusMessages: string[] = [];
+  const toolStatuses: Array<{ requestId: string; toolCallId: string; message: string }> = [];
+  const toolProgress: Array<{
+    toolCallId: string;
+    completed: number;
+    total?: number;
+    unit?: "bytes";
+  }> = [];
+  const toolContexts: Array<{ requestId: string; toolCallId: string; executionContext: string }> = [];
 
   const iconService = new PackIconCollectionWorkspaceService({
     store,
@@ -311,6 +319,21 @@ async function createPackHarness(options: {
         signal: abortController.signal,
         onStatusMessage: (msg) => {
           statusMessages.push(msg);
+          iconService.publishDownloadStatus(win, msg);
+        },
+        onToolStatus: (reqId, toolCallId, message) => {
+          toolStatuses.push({ requestId: reqId, toolCallId, message });
+        },
+        onToolProgress: (toolCallId, completed, total, unit) => {
+          toolProgress.push({
+            toolCallId,
+            completed,
+            ...(total === undefined ? {} : { total }),
+            ...(unit ? { unit } : {}),
+          });
+        },
+        onToolExecutionContext: (reqId, toolCallId, executionContext) => {
+          toolContexts.push({ requestId: reqId, toolCallId, executionContext });
         },
         importIcons: async (items, pageUrl, sourceLabel, signal, skipped) => {
           const current = iconService.currentSnapshot(win)!;
@@ -347,6 +370,9 @@ async function createPackHarness(options: {
     byteHostsByOrigin,
     approvalPrompts,
     statusMessages,
+    toolStatuses,
+    toolProgress,
+    toolContexts,
     links,
     signal: abortController.signal,
     abort: () => abortController.abort(),
@@ -398,9 +424,88 @@ test("sandbox download progress distinguishes link resolution, starting, bytes, 
     assert.match(h.statusMessages.join("\n"), /Resolving the approved download link/u);
     assert.match(h.statusMessages.join("\n"), /Starting the sandbox/u);
     assert.match(h.statusMessages.join("\n"), /Waiting for download approval/u);
-    assert.match(h.statusMessages.join("\n"), /10 of 20 bytes \(50%\)/u);
+    assert.match(h.statusMessages.join("\n"), /10 bytes of 20 bytes/u);
     assert.match(h.statusMessages.join("\n"), /Checking the file/u);
     assert.doesNotMatch(h.statusMessages.join("\n"), /100 of 100 bytes/u);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("pack_fetch_source_file wires request-bound tool-status and sandbox badge while keeping creationTask running across failure, retry, and file completion", async () => {
+  const bytes = Buffer.concat([Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.alloc(18)]);
+  let shouldFail = true;
+  const h = await createPackHarness({
+    links: [{ url: "https://publisher.test/source.zip", selector: "a" }],
+    fileDownloadSandbox: {
+      async download(input) {
+        input.onProgress?.({ phase: "starting" });
+        if (shouldFail) {
+          throw Object.assign(new Error("The download origin was not approved."), { code: "SOURCE_NOT_APPROVED" });
+        }
+        // Before worker acknowledgment, no sandbox context has been emitted.
+        assert.equal(h.toolContexts.length, 0);
+        input.onExecutionStarted?.();
+        input.onProgress?.({ phase: "approval" });
+        input.onProgress?.({ phase: "downloading", bytes: 512 });
+        await writeFile(input.destinationPath, bytes);
+        return {
+          finalUrl: input.url,
+          sizeBytes: bytes.length,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        };
+      },
+    },
+  });
+  try {
+    // 1. Failed tool call returns failure to the LLM while keeping overall creationTask running for retry.
+    const tool = h.service.toolsForWindow(h.window).find((t) => t.name === "pack_fetch_source_file")!;
+    const raw = await tool.handler!({
+      url: "https://publisher.test/source.zip",
+      format: "zip",
+      tabId: "tab-1",
+    }, {
+      sessionId: "s1",
+      toolCallId: "call-dl-fail",
+      toolName: "pack_fetch_source_file",
+      arguments: {},
+    });
+    const parsed = JSON.parse((raw as { textResultForLlm: string }).textResultForLlm) as {
+      ok: boolean;
+      error: { code: string; message: string };
+    };
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.error.code, "SOURCE_NOT_APPROVED");
+    assert.equal(parsed.error.message, "The download origin was not approved.");
+    assert.equal(h.toolContexts.length, 0);
+    assert.equal(h.iconService.currentSnapshot(h.window)?.creationTask?.status, "running");
+
+    // 2. Retry succeeds and keeps creationTask running for subsequent extraction/build work.
+    shouldFail = false;
+    h.toolStatuses.length = 0;
+    await h.service.fetchSourceFile(h.window, {
+      url: "https://publisher.test/source.zip",
+      format: "zip",
+      tabId: "tab-1",
+      requestLinkedSiteApproval: false,
+    }, "call-dl-1");
+    assert.equal(h.toolContexts.length, 1);
+    assert.equal(h.toolContexts[0]?.toolCallId, "call-dl-1");
+    assert.equal(h.toolContexts[0]?.executionContext, "sandbox");
+    assert.match(h.toolContexts[0]?.requestId ?? "", /^req-/u);
+    assert.equal(h.toolStatuses.every((s) => s.requestId === h.toolContexts[0]?.requestId), true);
+    assert.deepEqual(h.toolStatuses.map((s) => s.message), [
+      "Resolving download link",
+      "Starting sandbox",
+      "Waiting for approval",
+      "Checking downloaded file",
+    ]);
+    assert.deepEqual(h.toolProgress, [{
+      toolCallId: "call-dl-1",
+      completed: 512,
+      unit: "bytes",
+    }]);
+    assert.equal(h.iconService.currentSnapshot(h.window)?.creationTask?.status, "running");
   } finally {
     await h.cleanup();
   }
@@ -850,7 +955,6 @@ test("archive reader rejects path traversal, absolute/backslash/drive paths, sym
     { label: "trailing dot", specs: [{ name: "dir./icon.svg", data: VALID_SVG("x") }], expectedCode: "ARCHIVE_UNSAFE_PATH" },
     { label: "path > 240 chars", specs: [{ name: `${"a".repeat(237)}.svg`, data: VALID_SVG("x") }], expectedCode: "ARCHIVE_UNSAFE_PATH" },
     { label: "depth > 16", specs: [{ name: `${Array.from({ length: 17 }, (_, i) => `d${i}`).join("/")}/a.svg`, data: VALID_SVG("x") }], expectedCode: "ARCHIVE_LIMIT" },
-    { label: "symlink", specs: [{ name: "link.svg", data: Buffer.from("target"), externalAttributes: 0xa000 << 16 }], expectedCode: "ARCHIVE_UNSAFE_PATH" },
     { label: "fifo special file", specs: [{ name: "pipe.svg", data: Buffer.alloc(0), externalAttributes: 0x1000 << 16 }], expectedCode: "ARCHIVE_INVALID" },
     { label: "encrypted", specs: [{ name: "secret.svg", data: VALID_SVG("x"), encrypted: true }], expectedCode: "ARCHIVE_ENCRYPTED" },
     { label: "unsupported compression", specs: [{ name: "comp.svg", data: VALID_SVG("x"), method: 99 }], expectedCode: "ARCHIVE_INVALID" },
@@ -896,6 +1000,31 @@ test("archive reader rejects path traversal, absolute/backslash/drive paths, sym
       `Expected ${item.expectedCode} for ${item.label}`,
     );
   }
+
+  const symlinkZipPath = path.join(dir, "symlink-and-svg.zip");
+  await writeFile(symlinkZipPath, buildSyntheticZip([
+    { name: "link.svg", data: Buffer.from("target"), externalAttributes: 0xa000 << 16 },
+    { name: "icons/home.svg", data: VALID_SVG("home") },
+  ]));
+  let symlinkSeq = 0;
+  const symlinkIndexed = await indexZipArchive({
+    archiveId: "arch-symlink",
+    filePath: symlinkZipPath,
+    depth: 1,
+    treeBudget: createArchiveTreeBudget(),
+    mintEntryId: () => `es-${++symlinkSeq}`,
+  });
+  assert.deepEqual(symlinkIndexed.entries.map((entry) => entry.path), ["icons/home.svg"]);
+  assert.equal(symlinkIndexed.treeBudget.entriesUsed, 2);
+  await assert.rejects(
+    () => readZipEntriesBytes(symlinkIndexed, [{
+      ...symlinkIndexed.entries[0]!,
+      path: "link.svg",
+      fileName: "link.svg",
+      sizeBytes: 6,
+    }], { onEntry: () => {} }),
+    (err: unknown) => (err as { code?: string }).code === "ARCHIVE_UNSAFE_PATH",
+  );
 });
 
 test("network policy enforces approvals, denies redirects to unpermitted/private hosts, enforces Option A grants, and blocks oversized/wrong downloads", async (t) => {
@@ -2836,16 +2965,6 @@ test("tgz archive reader rejects unsafe paths, links, PAX traversal, gzip bombs,
       code: "ARCHIVE_UNSAFE_PATH",
     },
     {
-      label: "symbolic link",
-      tgz: buildSyntheticTgz([{ name: "icons/link.svg", typeflag: "2", linkname: "other.svg" }]),
-      code: "ARCHIVE_UNSAFE_PATH",
-    },
-    {
-      label: "hard link",
-      tgz: buildSyntheticTgz([{ name: "icons/hard.svg", typeflag: "1", linkname: "other.svg" }]),
-      code: "ARCHIVE_UNSAFE_PATH",
-    },
-    {
       label: "PAX path traversal override",
       tgz: buildSyntheticTgz([
         { name: "PaxHeaders/safe.svg", typeflag: "x", data: buildPaxRecord("path", "../evil.svg") },
@@ -2888,4 +3007,35 @@ test("tgz archive reader rejects unsafe paths, links, PAX traversal, gzip bombs,
       c.label,
     );
   }
+
+  const linkTgzPath = path.join(dir, "links-and-svg.tgz");
+  const homeSvg = VALID_SVG("home");
+  await writeFile(linkTgzPath, buildSyntheticTgz([
+    { name: "icons/link.svg", typeflag: "2", linkname: "other.svg" },
+    { name: "icons/hard.svg", typeflag: "1", linkname: "other.svg" },
+    { name: "icons/home.svg", data: homeSvg },
+  ]));
+  const linkTgzIndexed = await indexTgzArchive({
+    archiveId: "tgz-links",
+    filePath: linkTgzPath,
+    depth: 1,
+    treeBudget: createArchiveTreeBudget(),
+    mintEntryId: () => `etl-${++seq}`,
+  });
+  assert.deepEqual(linkTgzIndexed.entries.map((entry) => entry.path), ["icons/home.svg"]);
+  assert.equal(linkTgzIndexed.treeBudget.entriesUsed, 3);
+  const extractedFromLinkTgz: Buffer[] = [];
+  await readArchiveEntriesBytes(linkTgzIndexed, linkTgzIndexed.entries, {
+    onEntry: (_entry, bytes) => { extractedFromLinkTgz.push(bytes); },
+  });
+  assert.deepEqual(extractedFromLinkTgz, [homeSvg]);
+  await assert.rejects(
+    () => readArchiveEntriesBytes(linkTgzIndexed, [{
+      ...linkTgzIndexed.entries[0]!,
+      path: "icons/link.svg",
+      fileName: "link.svg",
+      sizeBytes: 0,
+    }], { onEntry: () => {} }),
+    (err: unknown) => (err as { code?: string }).code === "ARCHIVE_UNSAFE_PATH",
+  );
 });

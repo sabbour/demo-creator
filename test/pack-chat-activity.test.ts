@@ -471,6 +471,41 @@ test("PackChatActivity renders a polite status live region and accessible collap
   assert.doesNotMatch(html, /— 0 of/u);
 });
 
+test("PackChatActivity renders truthful byte progress bars for known and unknown totals", () => {
+  const known = createPackChatActivityState("req-known", intakeScope);
+  const knownStart = applyPackChatActivityEvent(known, makeEvent(1, {
+    type: "tool-start", toolCallId: "download", label: "Downloading icon source",
+  }, { requestId: "req-known" }));
+  const knownProgress = applyPackChatActivityEvent(knownStart, makeEvent(2, {
+    type: "tool-progress",
+    toolCallId: "download",
+    completed: 79_535_717,
+    total: 104_857_600,
+    unit: "bytes",
+  }, { requestId: "req-known" }));
+  const knownMarkup = renderToStaticMarkup(
+    React.createElement(PackChatActivity, { state: knownProgress }),
+  );
+  assert.match(knownMarkup, /aria-label="Downloading icon source progress"/u);
+  assert.match(knownMarkup, /role="progressbar"/u);
+  assert.match(knownMarkup, /aria-valuenow=/u);
+  assert.match(knownMarkup, /76 MB of 100 MB/u);
+  assert.match(knownMarkup, />75%/u);
+
+  const unknownProgress = applyPackChatActivityEvent(knownStart, makeEvent(2, {
+    type: "tool-progress",
+    toolCallId: "download",
+    completed: 1_572_864,
+    unit: "bytes",
+  }, { requestId: "req-known" }));
+  const unknownMarkup = renderToStaticMarkup(
+    React.createElement(PackChatActivity, { state: unknownProgress }),
+  );
+  assert.match(unknownMarkup, /role="progressbar"/u);
+  assert.doesNotMatch(unknownMarkup, /aria-valuenow=/u);
+  assert.match(unknownMarkup, /1\.5 MB received/u);
+});
+
 test("Pack Chat tool status has accessible idle, running, and unavailable text", () => {
   for (const status of ["idle", "running", "unavailable"] as const) {
     const html = renderToStaticMarkup(
@@ -655,5 +690,75 @@ test("CopilotService.reportPackToolExecutionContext joins open calls by requestI
     { type: "tool-start", toolCallId: "call-1", label: "Building Pack" },
     { type: "tool-start", toolCallId: "call-1", label: "Building Pack", executionContext: "sandbox" },
     { type: "tool-complete", toolCallId: "call-1", success: true, executionContext: "sandbox" },
+  ]);
+});
+
+test("tool-status updates running tool progressMessage and summary without requiring a known total", () => {
+  const scope: PackChatActivityScope = {
+    kind: "intake",
+    intakeId: "intake-1",
+    intakeRevision: 1,
+  };
+  let state = createPackChatActivityState("req-1", scope);
+  state = applyPackChatActivityEvent(state, {
+    requestId: "req-1",
+    sequence: 1,
+    scope,
+    type: "tool-start",
+    toolCallId: "dl-1",
+    label: "Downloading icon source",
+  });
+  state = applyPackChatActivityEvent(state, {
+    requestId: "req-1",
+    sequence: 2,
+    scope,
+    type: "tool-status",
+    toolCallId: "dl-1",
+    message: "1024 bytes",
+  });
+  assert.equal(state.tools[0]?.progressMessage, "1024 bytes");
+  assert.equal(summarizePackChatActivity(state), "Downloading icon source: 1024 bytes");
+});
+
+test("CopilotService.reportPackToolStatus binds to requestId and ignores finished, mismatched, or late callbacks", async () => {
+  sessionHandlers.clear();
+  const { CopilotService } = await copilotModule;
+  const service = new CopilotService("unused-test-dir");
+  await service.check();
+  const updates: PackChatActivityUpdate[] = [];
+
+  const originalSend = FakeSdkSession.prototype.sendAndWait;
+  FakeSdkSession.prototype.sendAndWait = async () => {
+    emitSdkEvent("tool.execution_start", { data: { toolCallId: "dl-1", toolName: "pack_fetch_source_file" } });
+    // Mismatched requestId is ignored.
+    service.reportPackToolStatus("wrong-req", "dl-1", "512 bytes");
+    // Matching requestId and open toolCallId emits tool-status.
+    service.reportPackToolStatus("req-live", "dl-1", "512 bytes");
+    emitSdkEvent("tool.execution_complete", { data: { toolCallId: "dl-1", success: true } });
+    // Finished call is ignored.
+    service.reportPackToolStatus("req-live", "dl-1", "1024 bytes");
+    return { message: "Done.", changeSet: null, a2uiMessages: [] };
+  };
+  try {
+    await service.generatePackChatResponse(
+      "Download icons.",
+      "model-live",
+      [],
+      new AbortController().signal,
+      undefined,
+      (update) => updates.push(update),
+      undefined,
+      "req-live",
+    );
+    // Late callback after request completion is ignored.
+    service.reportPackToolStatus("req-live", "dl-1", "Late update");
+  } finally {
+    FakeSdkSession.prototype.sendAndWait = originalSend;
+  }
+
+  assert.deepEqual(updates, [
+    { type: "tool-start", toolCallId: "dl-1", label: "Downloading icon source" },
+    { type: "tool-status", toolCallId: "dl-1", message: "512 bytes" },
+    { type: "tool-complete", toolCallId: "dl-1", success: true },
   ]);
 });

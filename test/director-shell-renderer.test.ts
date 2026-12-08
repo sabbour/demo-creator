@@ -23,6 +23,7 @@ import { directorRecentOwners } from "../src/renderer/director-home.js";
 import {
   DirectorDraftStore,
   buildDirectorTargetOptions,
+  directorChatTimelineItems,
   directorRetryDraft,
   directorProjectCandidateCurrent,
   applyDirectorProjectCandidate,
@@ -188,6 +189,35 @@ test("Director creation hides the matching persisted echo from its timeline", ()
     ...entry,
     startKey: "different-attempt:1:icon-import",
   }], creation).length, 1);
+});
+
+test("Chief Director interleaves decisions with chat in chronological order", () => {
+  const entries = [
+    { requestId: "request-1", userMessage: "First", createdAt: "2026-12-01T10:00:00.000Z" },
+    { requestId: "request-2", userMessage: "Second", createdAt: "2026-12-01T10:03:00.000Z" },
+  ] as DirectorTimelineEntry[];
+  const decisions = [
+    { id: "decision-2", createdAt: "2026-12-01T10:02:00.000Z" },
+    { id: "decision-1", createdAt: "2026-12-01T10:01:00.000Z" },
+  ] as import("../src/shared/director-decisions.js").DirectorDecisionRecord[];
+
+  assert.deepEqual(directorChatTimelineItems(entries, decisions).map((item) =>
+    item.kind === "message" ? item.entry.requestId : item.decision.id
+  ), ["request-1", "decision-1", "decision-2", "request-2"]);
+  assert.deepEqual(decisions.map((decision) => decision.id), ["decision-2", "decision-1"]);
+});
+
+test("Chief Director keeps equal-time decisions in source request order", () => {
+  const decisions = [
+    { id: "decision-2", createdAt: "2026-12-01T10:00:00.000Z" },
+    { id: "decision-1", createdAt: "2026-12-01T10:00:00.000Z" },
+  ] as import("../src/shared/director-decisions.js").DirectorDecisionRecord[];
+
+  assert.deepEqual(
+    directorChatTimelineItems([], decisions).map((item) =>
+      item.kind === "decision" ? item.decision.id : ""),
+    ["decision-1", "decision-2"],
+  );
 });
 
 test("Director Home preserves recent ordering", () => {
@@ -373,6 +403,23 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
   assert.deepEqual(acceptedRecords, [{ version: "1.0.0" }]);
   assert.equal(refreshCalls, 0);
   assert.deepEqual(notices, []);
+  context.window.demoCreator.loadPackWorkspace = async () => ({ workspaceId: "different-workspace" });
+  await open({
+    kind: "pack",
+    lifecycle: "draft",
+    id: "component-workspace",
+    label: "Component",
+    routeKey: "pack:component-workspace",
+  });
+  assert.deepEqual(opened, [
+    "intake:fluent-intake",
+    "workspace:component-workspace",
+    "workspace:icon-workspace",
+  ]);
+  assert.match(
+    [...context.packSidebarNavigationErrors.values()].at(-1) ?? "",
+    /different Pack session/u,
+  );
 });
 
 test("Director preparation receives the selected model and voice inserts into the owner draft", async () => {
@@ -411,6 +458,9 @@ test("Director creation stays available without a target and restores attempts",
     assert.equal(directorUsesCreationRoute("start the pack review", true), false);
     assert.equal(directorUsesCreationRoute("Create a new Pack for Azure icons", true), true);
     assert.equal(directorUsesCreationRoute("set up an icon pack", true), true);
+    const resume = "Resume the existing Fluent UI System Icons Pack from https://github.com/microsoft/fluentui-system-icons and include all icons. Do not create another Pack.";
+    assert.equal(directorUsesCreationRoute(resume, true), false);
+    assert.equal(directorUsesCreationRoute(resume, false), false);
     assert.equal(directorUsesCreationRoute("How do I create a Project?", true), true);
 
     const restored = {
@@ -1207,12 +1257,67 @@ test("Chief summarizes Pack status while full Pack activity keeps its tool timel
 
   const source = readFileSync("src/renderer/index.ts", "utf8");
   assert.match(source, /card\.dataset\.directorRequestId = entry\.requestId/);
-  assert.match(source, /if \(activity && entry\.ownerKind !== "pack"\) \{\s+content\.append\(fluentPackChatActivity\(activity\)\.host\);/u);
-  assert.match(source, /entry\.ownerKind === "pack"\s+\? directorChiefPackSummaryUpdates\(entry\)/u);
+  assert.match(source, /if \(activity\) \{\s+content\.append\(fluentPackChatActivity\(activity\)\.host\);/u);
+  assert.match(source, /activity && \["checking", "queued", "running", "needs-you"\]\.includes\(entry\.status\)/u);
   assert.deepEqual(
     directorChiefPackSummaryUpdates(entry).map((update) => update.statusLabel),
     ["Completed"],
   );
+});
+
+test("Chief Director enriches a sandbox tool row without duplicating progress", () => {
+  const entry = {
+    requestId: "request-1",
+    ownerKind: "pack",
+    status: "running",
+    assistantUpdates: [
+      { id: "tool-1", revision: 1, statusLabel: "Tool", message: "Download icon archive",
+        toolCallId: "download-1", createdAt: "" },
+      { id: "context-1", revision: 2, statusLabel: "Tool", message: "Download icon archive",
+        toolCallId: "download-1", executionContext: "sandbox", createdAt: "" },
+      { id: "progress-1", revision: 3, statusLabel: "Progress", message: "Downloading bytes",
+        toolCallId: "download-1", createdAt: "" },
+    ],
+  } as DirectorTimelineEntry;
+
+  const activity = directorTimelineActivityView(entry);
+  assert.deepEqual(activity?.tools, [{
+    toolCallId: "download-1",
+    label: "Download icon archive",
+    status: "running",
+    executionContext: "sandbox",
+    progressMessage: "Downloading bytes",
+  }]);
+  const markup = renderToStaticMarkup(React.createElement(PackChatActivity, {
+    state: activity!,
+  }));
+  assert.match(markup, /Sandbox/);
+  assert.match(markup, /Downloading bytes/);
+});
+
+test("Chief Director keeps sandbox context when a running tool stops or fails", () => {
+  const base = {
+    requestId: "request-1",
+    ownerKind: "pack",
+    assistantUpdates: [
+      { id: "tool-1", revision: 1, statusLabel: "Tool", message: "Download icon archive",
+        toolCallId: "download-1", executionContext: "sandbox", createdAt: "" },
+    ],
+  } as DirectorTimelineEntry;
+
+  const stopped = directorTimelineActivityView({
+    ...base,
+    status: "interrupted",
+  });
+  const failed = directorTimelineActivityView({
+    ...base,
+    status: "failed",
+  });
+
+  assert.equal(stopped?.tools[0]?.executionContext, "sandbox");
+  assert.equal(stopped?.tools[0]?.status, "stopped");
+  assert.equal(failed?.tools[0]?.executionContext, "sandbox");
+  assert.equal(failed?.tools[0]?.status, "failed");
 });
 
 test("Director running rows use explicit Fluent spacing", () => {

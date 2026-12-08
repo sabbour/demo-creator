@@ -34,9 +34,40 @@ import {
   resolveAgentRuntimeDirectory,
   type AgentTaskName,
 } from "./agent-runtime.js";
+import { formatPackChatBytes } from "../shared/pack-chat-activity.js";
 
 const DIRECTOR_SEND_FILE = "director-send-state.json";
 const MAX_TIMELINE_ENTRIES = 80;
+const MAX_TIMELINE_UPDATES = 40;
+
+function appendDirectorTimelineUpdate(
+  updates: DirectorTimelineEntry["assistantUpdates"],
+  update: DirectorTimelineUpdate,
+): DirectorTimelineEntry["assistantUpdates"] {
+  const next = [...updates];
+  if (update.toolCallId &&
+      (update.statusLabel === "Tool" || update.statusLabel === "Progress")) {
+    const existingIndex = next.findIndex((item) =>
+      item.statusLabel === update.statusLabel &&
+      item.toolCallId === update.toolCallId);
+    if (existingIndex >= 0) {
+      const existing = next[existingIndex]!;
+      const executionContext = update.executionContext ?? existing.executionContext;
+      next[existingIndex] = {
+        ...existing,
+        ...update,
+        ...(executionContext ? { executionContext } : {}),
+      };
+      return next.length > MAX_TIMELINE_UPDATES
+        ? next.slice(-MAX_TIMELINE_UPDATES)
+        : next;
+    }
+  }
+  next.push(update);
+  return next.length > MAX_TIMELINE_UPDATES
+    ? next.slice(-MAX_TIMELINE_UPDATES)
+    : next;
+}
 
 export function directorTimelineMaterialKey(snapshot: DirectorTimelineSnapshot): string {
   return snapshot.entries.map((entry) =>
@@ -97,7 +128,12 @@ export function directorOwnerStreamEvent(
     : event.type === "cancelled" ? "Request stopped."
     : event.type === "intent" ? event.intent
     : event.type === "tool-start" ? event.label
-    : event.type === "tool-progress" ? `${event.completed} of ${event.total}`
+    : event.type === "tool-progress" ? event.unit === "bytes"
+      ? event.total === undefined
+        ? `${formatPackChatBytes(event.completed)} received`
+        : `${formatPackChatBytes(event.completed)} of ${formatPackChatBytes(event.total)}`
+      : event.total === undefined ? `${event.completed}` : `${event.completed} of ${event.total}`
+    : event.type === "tool-status" ? event.message
     : event.type === "tool-complete" ? (event.success ? "Tool completed." : event.reason ?? "Tool failed.")
     : event.type === "skill-invoked" ? `Used ${event.skillName}`
     : undefined;
@@ -115,13 +151,21 @@ export function directorOwnerStreamEvent(
       : event.type === "cancelled" ? "interrupted"
       : "running",
     statusLabel: event.type === "tool-start" ? "Tool"
-      : event.type === "tool-progress" ? "Progress"
+      : event.type === "tool-progress" || event.type === "tool-status" ? "Progress"
       : event.type === "tool-complete" ? "Tool complete"
       : event.type === "skill-invoked" ? "Skill"
       : event.type === "complete" ? "Completed"
       : "Reply",
     ...("toolCallId" in event ? { toolCallId: event.toolCallId } : {}),
     ...(event.type === "tool-complete" ? { toolSuccess: event.success } : {}),
+    ...(event.type === "tool-progress" ? {
+      progressCompleted: event.completed,
+      ...(event.total === undefined ? {} : { progressTotal: event.total }),
+      ...(event.unit ? { progressUnit: event.unit } : {}),
+    } : {}),
+    ...("executionContext" in event && event.executionContext
+      ? { executionContext: event.executionContext }
+      : {}),
     ...(message ? { message } : {}),
   };
 }
@@ -140,6 +184,10 @@ export interface DirectorOwnerEvent {
   message?: string;
   toolCallId?: string;
   toolSuccess?: boolean;
+  executionContext?: import("../shared/chat-stream.js").ChatToolExecutionContext;
+  progressCompleted?: number;
+  progressTotal?: number;
+  progressUnit?: "bytes";
   nextStep?: string;
 }
 
@@ -1054,29 +1102,42 @@ export class DirectorSendService {
           if (existingReply?.statusLabel === "Reply") {
             if (event.state !== "running") {
               entry.assistantUpdates = entry.assistantUpdates.filter((update) =>
-                update === existingReply || update.statusLabel !== "Reply");
+                update.statusLabel !== "Reply");
             }
             existingReply.revision = event.eventRevision;
             existingReply.message = event.state === "running"
               ? `${existingReply.message}${event.message}`.slice(-16_384)
               : event.message.slice(-16_384);
             existingReply.statusLabel = event.statusLabel ?? existingReply.statusLabel;
+            if (event.executionContext) existingReply.executionContext = event.executionContext;
             existingReply.createdAt = this.nowIso();
+            if (event.state !== "running") {
+              entry.assistantUpdates = appendDirectorTimelineUpdate(
+                entry.assistantUpdates,
+                existingReply,
+              );
+            }
           } else {
             if (event.state !== "running") {
               entry.assistantUpdates = entry.assistantUpdates.filter((update) =>
                 update.statusLabel !== "Reply");
             }
-            entry.assistantUpdates = [...entry.assistantUpdates, {
+            entry.assistantUpdates = appendDirectorTimelineUpdate(entry.assistantUpdates, {
               id: randomUUID(),
               revision: event.eventRevision,
               statusLabel: event.statusLabel ?? "Progress",
               message: event.message.slice(-16_384),
               ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
               ...(typeof event.toolSuccess === "boolean" ? { toolSuccess: event.toolSuccess } : {}),
+              ...(event.executionContext ? { executionContext: event.executionContext } : {}),
+              ...(event.progressCompleted !== undefined
+                ? { progressCompleted: event.progressCompleted }
+                : {}),
+              ...(event.progressTotal !== undefined ? { progressTotal: event.progressTotal } : {}),
+              ...(event.progressUnit ? { progressUnit: event.progressUnit } : {}),
               ...(event.nextStep ? { nextStep: event.nextStep } : {}),
               createdAt: this.nowIso(),
-            }].slice(-40);
+            });
           }
           entry.updatedAt = this.nowIso();
         }
@@ -1838,10 +1899,35 @@ export function chooseDirectorTarget(
     if (hinted) return hinted.target;
   }
   const text = message.toLowerCase();
-  const named = ready.find((item) =>
-    item.label.trim().length > 0 && text.includes(item.label.trim().toLowerCase()));
-  if (named) return named.target;
+  const named = ready.filter((item) =>
+    item.label.trim().length > 0 &&
+    text.includes(directorTargetMatchLabel(item.label)));
+  if (named.length > 1 &&
+      new Set(named.map((item) => JSON.stringify(item.target))).size > 1) {
+    const shortest = Math.min(...named.map((item) => item.label.trim().length));
+    const shortestMatches = named.filter((item) => item.label.trim().length === shortest);
+    if (shortestMatches.length === 1) return shortestMatches[0]!.target;
+    throw new Error(
+      `The message matches multiple owners: ${named.map((item) => item.label).join(", ")}. Select one owner explicitly.`,
+    );
+  }
+  if (named[0]) return named[0].target;
+  if (directorMessageNamesExistingPack(message)) {
+    throw new Error(
+      "The existing Pack named in this message is unavailable. Open that Pack or select its exact owner before sending.",
+    );
+  }
   return (ready.find((item) => item.target.kind === "project") ?? ready[0])?.target ?? null;
+}
+
+function directorTargetMatchLabel(label: string): string {
+  return label.trim().toLocaleLowerCase("en-US").replace(/\s+\(pack draft\)$/u, "");
+}
+
+function directorMessageNamesExistingPack(message: string): boolean {
+  const text = message.toLocaleLowerCase("en-US");
+  return /\b(resume|continue|reopen|open|use)\b[\s\S]*\b(?:existing\s+)?pack\b/iu.test(text) ||
+    /\b(?:do not|don't|dont|never)\s+(?:create|make|set up|start)\b[\s\S]*\bpack\b/iu.test(text);
 }
 
 function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {

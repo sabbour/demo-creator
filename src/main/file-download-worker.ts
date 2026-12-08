@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
 import { createWriteStream } from "node:fs";
-import { rename } from "node:fs/promises";
+import { rename, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
-import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   createArchiveTreeBudget,
@@ -17,25 +16,90 @@ import {
 } from "./archive-reader.js";
 
 type Request = {
+  operationId?: string;
   url: string;
   format: "zip" | "tgz" | "svg" | "png" | "webp" | "jpeg";
   maxBytes: number;
   outputPath: string;
 };
 
+let input = Buffer.alloc(0);
+const lines: string[] = [];
+const waiters: Array<{ resolve: (value: string) => void; reject: (error: Error) => void }> = [];
+let stdinEnded = false;
+let lastProgressAt = 0;
+
+function handleStdinClosed(): void {
+  if (stdinEnded) return;
+  stdinEnded = true;
+  const trailing = input.toString("utf8").replace(/\r$/, "");
+  input = Buffer.alloc(0);
+  if (trailing) {
+    const waiter = waiters.shift();
+    if (waiter) waiter.resolve(trailing);
+    else lines.push(trailing);
+  }
+  while (waiters.length > 0) {
+    waiters.shift()!.reject(new Error("The sandbox input stream closed unexpectedly."));
+  }
+}
+
+process.stdin.on("data", (chunk: Buffer) => {
+  input = Buffer.concat([input, chunk]);
+  for (;;) {
+    const end = input.indexOf("\n");
+    if (end < 0) break;
+    const line = input.subarray(0, end).toString("utf8").replace(/\r$/, "");
+    input = input.subarray(end + 1);
+    const waiter = waiters.shift();
+    if (waiter) waiter.resolve(line);
+    else lines.push(line);
+  }
+});
+process.stdin.on("end", handleStdinClosed);
+process.stdin.on("close", handleStdinClosed);
+process.stdin.on("error", handleStdinClosed);
+
 const mode = process.argv[2];
 if (mode !== "download" && mode !== "inspect-archive" && mode !== "extract-archive") {
   process.stderr.write("The fixed file sandbox command is invalid.\n");
   process.exitCode = 1;
 } else {
-  void (mode === "download" ? main() : archiveMain(mode)).catch((error: unknown) => {
-    write({ kind: "failure", message: error instanceof Error ? error.message : "The sandbox download failed." });
-    process.exitCode = 1;
-  });
+  void (mode === "download" ? main() : archiveMain(mode))
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "The sandbox download failed.";
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code
+        : undefined;
+      const entryPath = error && typeof error === "object" && "entryPath" in error && typeof error.entryPath === "string"
+        ? error.entryPath
+        : undefined;
+      const limit = error && typeof error === "object" && "limit" in error && typeof error.limit === "number"
+        ? error.limit
+        : undefined;
+      const limitBytes = error && typeof error === "object" && "limitBytes" in error && typeof error.limitBytes === "number"
+        ? error.limitBytes
+        : undefined;
+      write({
+        kind: "failure",
+        message,
+        ...(code ? { code } : {}),
+        ...(entryPath ? { entryPath } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(limitBytes !== undefined ? { limitBytes } : {}),
+      });
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      process.stdin.pause();
+      process.stdin.unref();
+      process.stdin.destroy();
+    });
 }
 
 async function archiveMain(action: "inspect-archive" | "extract-archive"): Promise<void> {
   const request = await readLine<{
+    operationId?: string;
     format: "zip" | "tgz";
     paths?: string[];
     limits?: {
@@ -47,6 +111,16 @@ async function archiveMain(action: "inspect-archive" | "extract-archive"): Promi
       maxArchiveLevels?: number;
     };
   }>();
+  if (request.format !== "zip" && request.format !== "tgz") {
+    throw Object.assign(new Error("The archive format is invalid."), { code: "INVALID_INPUT" });
+  }
+  if (action === "extract-archive" && !Array.isArray(request.paths)) {
+    throw Object.assign(new Error("The archive extraction paths are invalid."), { code: "INVALID_INPUT" });
+  }
+  write({
+    kind: "started",
+    ...(typeof request.operationId === "string" && request.operationId ? { operationId: request.operationId } : {}),
+  });
   const filePath = path.join(process.cwd(), "source.bin");
   const index = request.format === "tgz"
     ? await indexTgzArchive({
@@ -87,15 +161,26 @@ async function archiveMain(action: "inspect-archive" | "extract-archive"): Promi
 
 async function main(): Promise<void> {
   const request = await readLine<Request>();
+  if (!request || typeof request.url !== "string" || typeof request.outputPath !== "string" ||
+      !Number.isFinite(request.maxBytes) || request.maxBytes <= 0) {
+    throw Object.assign(new Error("The sandbox download request is invalid."), { code: "INVALID_INPUT" });
+  }
   let current = new URL(request.url);
+  if (!["http:", "https:"].includes(current.protocol) || current.username || current.password) {
+    throw Object.assign(new Error("The sandbox download URL is invalid."), { code: "INVALID_INPUT" });
+  }
+  write({
+    kind: "started",
+    ...(typeof request.operationId === "string" && request.operationId ? { operationId: request.operationId } : {}),
+  });
   let sawHttps = false;
   let redirect = false;
   for (let hop = 0; hop <= 5; hop++) {
     if (!["http:", "https:"].includes(current.protocol) || current.username || current.password) {
-      throw new Error("The sandbox download URL is invalid.");
+      throw Object.assign(new Error("The sandbox download URL is invalid."), { code: "INVALID_INPUT" });
     }
     if (sawHttps && current.protocol === "http:") {
-      throw new Error("The sandbox download attempted an HTTPS downgrade.");
+      throw Object.assign(new Error("The sandbox download attempted an HTTPS downgrade."), { code: "REDIRECT_BLOCKED" });
     }
     write({
       kind: "origin",
@@ -126,7 +211,7 @@ async function main(): Promise<void> {
     });
     return;
   }
-  throw new Error("The sandbox download exceeded the redirect limit.");
+  throw Object.assign(new Error("The sandbox download exceeded the redirect limit."), { code: "REDIRECT_BLOCKED" });
 }
 
 async function fetchHop(
@@ -153,7 +238,7 @@ async function fetchHop(
       if ([301, 302, 303, 307, 308].includes(status)) {
         res.resume();
         if (rejectRedirect || !res.headers.location) {
-          reject(new Error("The sandbox download exceeded the redirect limit."));
+          reject(Object.assign(new Error("The sandbox download exceeded the redirect limit."), { code: "REDIRECT_BLOCKED" }));
           return;
         }
         resolve({ location: res.headers.location, sizeBytes: 0, sha256: "" });
@@ -161,19 +246,19 @@ async function fetchHop(
       }
       if (status < 200 || status >= 300) {
         res.resume();
-        reject(new Error(`The sandbox download failed with HTTP ${status}.`));
+        reject(Object.assign(new Error(`The sandbox download failed with HTTP ${status}.`), { code: "DOWNLOAD_FAILED" }));
         return;
       }
       if (res.headers["content-encoding"] && res.headers["content-encoding"] !== "identity") {
         res.resume();
-        reject(new Error("Compressed HTTP transfer encodings are not supported."));
+        reject(Object.assign(new Error("Compressed HTTP transfer encodings are not supported."), { code: "FILE_TYPE_UNSUPPORTED" }));
         return;
       }
       const declared = Number(res.headers["content-length"] ?? 0);
       const totalBytes = Number.isFinite(declared) && declared > 0 ? declared : undefined;
       if (Number.isFinite(declared) && declared > request.maxBytes) {
         res.resume();
-        reject(new Error("The sandbox download exceeds its byte limit."));
+        reject(Object.assign(new Error("The sandbox download exceeds its byte limit."), { code: "DOWNLOAD_TOO_LARGE" }));
         return;
       }
       const hash = createHash("sha256");
@@ -183,7 +268,7 @@ async function fetchHop(
         transform(chunk: Buffer, _encoding, callback) {
           size += chunk.byteLength;
           if (size > request.maxBytes) {
-            callback(new Error("The sandbox download exceeds its byte limit."));
+            callback(Object.assign(new Error("The sandbox download exceeds its byte limit."), { code: "DOWNLOAD_TOO_LARGE" }));
             return;
           }
           hash.update(chunk);
@@ -193,15 +278,18 @@ async function fetchHop(
       });
       try {
         await pipeline(res, limit, createWriteStream(part, { flags: "wx", mode: 0o600 }));
-        await rename(part, request.outputPath);
         const header = String(res.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
-        if (!validResponse(request.format, header)) throw new Error("The downloaded file type is not supported.");
+        if (!validResponse(request.format, header)) {
+          throw Object.assign(new Error("The downloaded file type is not supported."), { code: "FILE_TYPE_UNSUPPORTED" });
+        }
+        await rename(part, request.outputPath);
         resolve({ sizeBytes: size, sha256: hash.digest("hex") });
       } catch (error) {
+        await rm(part, { force: true }).catch(() => undefined);
         reject(error);
       }
     });
-    req.setTimeout(120_000, () => req.destroy(new Error("The sandbox download timed out.")));
+    req.setTimeout(120_000, () => req.destroy(Object.assign(new Error("The sandbox download timed out."), { code: "TIMEOUT" })));
     req.once("error", reject);
     req.end();
   });
@@ -220,7 +308,7 @@ async function resolvePublicAddress(hostname: string): Promise<{ address: string
     ? [{ address: hostname, family: literal }]
     : await dns.lookup(hostname, { all: true, verbatim: true });
   if (!values.length || values.some((value) => !isPublicAddress(value.address))) {
-    throw new Error("The sandbox download host did not resolve to a public address.");
+    throw Object.assign(new Error("The sandbox download host did not resolve to a public address."), { code: "REDIRECT_BLOCKED" });
   }
   return values[0]!;
 }
@@ -244,7 +332,6 @@ function write(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-let lastProgressAt = 0;
 function writeProgress(bytes: number, totalBytes?: number): void {
   const now = Date.now();
   if (now - lastProgressAt < 100 && (totalBytes === undefined || bytes < totalBytes)) return;
@@ -262,28 +349,13 @@ function writeProgress(bytes: number, totalBytes?: number): void {
   });
 }
 
-let input = Buffer.alloc(0);
-const waiters: Array<(value: string) => void> = [];
-process.stdin.on("data", (chunk: Buffer) => {
-  input = Buffer.concat([input, chunk]);
-  for (;;) {
-    const end = input.indexOf("\n");
-    if (end < 0) break;
-    waiters.shift()?.(input.subarray(0, end).toString("utf8"));
-    input = input.subarray(end + 1);
-  }
-});
-
 async function readLine<T>(): Promise<T> {
-  const line = await new Promise<string>((resolve) => {
-    const end = input.indexOf("\n");
-    if (end >= 0) {
-      const line = input.subarray(0, end).toString("utf8");
-      input = input.subarray(end + 1);
-      resolve(line);
-    } else {
-      waiters.push(resolve);
-    }
-  });
+  const line = lines.length > 0
+    ? lines.shift()!
+    : stdinEnded
+      ? (() => { throw new Error("The sandbox input stream closed unexpectedly."); })()
+      : await new Promise<string>((resolve, reject) => {
+          waiters.push({ resolve, reject });
+        });
   return JSON.parse(line) as T;
 }

@@ -1544,13 +1544,13 @@ test("Pack rows render when accepted inventory is ready but stay gated for draft
 
   const earlyRow = harness.api.sidebarPackRows()[0];
   assert.equal(earlyRow?.name, "Microsoft Azure");
-  assert.equal(harness.api.sidebarPackNavigationReady(earlyRow), false);
+  assert.equal(harness.api.sidebarPackNavigationReady(earlyRow), true);
   harness.api.renderSidebar();
   const earlyButton = findInTree(harness.sidebar, (node) =>
     node.getAttribute("data-sidebar-focus-key") === "pack:pack-azure:open");
-  assert.equal(earlyButton?.disabled, true);
+  assert.equal(earlyButton?.disabled, false);
   earlyButton?.click();
-  assert.equal(harness.context.packScreen, false);
+  assert.equal(harness.context.packScreen, true);
 
   resolveWorkspaces([{
     kind: "draft",

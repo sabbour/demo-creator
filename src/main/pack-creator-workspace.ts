@@ -1396,7 +1396,8 @@ export interface PackCreatorWorkspaceOptions {
     request: ActivePackChatRequestV1 | null,
   ): void;
   onChatStream?(event: ChatStreamEvent): void;
-  onToolProgress?(toolCallId: string, completed: number, total: number): void;
+  onToolProgress?(toolCallId: string, completed: number, total?: number, unit?: "bytes"): void;
+  onToolStatus?(requestId: string, toolCallId: string, message: string): void;
   onToolExecutionContext?(
     requestId: string,
     toolCallId: string,
@@ -4521,8 +4522,23 @@ export class PackCreatorWorkspaceService {
       },
       ...(this.options.onToolProgress
         ? {
-            onToolProgress: (toolCallId: string, completed: number, total: number) =>
-              this.options.onToolProgress?.(toolCallId, completed, total),
+            onToolProgress: (toolCallId: string, completed: number, total?: number, unit?: "bytes") =>
+              this.options.onToolProgress?.(toolCallId, completed, total, unit),
+          }
+        : {}),
+      ...(this.options.onToolStatus
+        ? {
+            onToolStatus: (requestId: string, toolCallId: string, message: string) =>
+              this.options.onToolStatus?.(requestId, toolCallId, message),
+          }
+        : {}),
+      ...(this.options.onToolExecutionContext
+        ? {
+            onToolExecutionContext: (
+              requestId: string,
+              toolCallId: string,
+              executionContext: ChatToolExecutionContext,
+            ) => this.options.onToolExecutionContext?.(requestId, toolCallId, executionContext),
           }
         : {}),
       importIcons: async (items, pageUrl, sourceLabel, signal, skipped) =>

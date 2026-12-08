@@ -165,6 +165,7 @@ import {
   directorProjectCandidateCurrent,
   directorProjectActionBlocker,
   directorTimelineTerminalChanged,
+  directorChatTimelineItems,
   directorTimelineBrowserRow,
   directorChiefPackSummaryUpdates,
   directorVisibleTimelineEntries,
@@ -226,7 +227,6 @@ import type {
 import {
   renderDirectorDecisionCard,
   renderDirectorDecisionInbox,
-  directorDecisionChatOrder,
   directorDecisionOwnerLabel,
   type DirectorDecisionRendererActions,
 } from "./director-decisions.js";
@@ -1242,10 +1242,10 @@ function startupSourceStatuses(className: string): HTMLElement {
 }
 
 function startupSourcesPending(): boolean {
-  return directorLoading ||
-    libraryConversationLoading ||
-    libraryAcceptedLoading ||
-    libraryIconLoading ||
+  return directorLoading && !directorLoadSucceeded ||
+    libraryConversationLoading && !libraryConversationLoadSucceeded ||
+    libraryAcceptedLoading && !libraryAcceptedLoadSucceeded ||
+    libraryIconLoading && !libraryIconLoadSucceeded ||
     recentProjectsLoading;
 }
 
@@ -1323,6 +1323,7 @@ function recordStartupFirstData(): void {
 }
 
 function sidebarPackNavigationReady(row: SidebarPackRow): boolean {
+  if (row.knownDirectorDraft) return true;
   if (row.packId === null && row.drafts.some((draft) => draft.kind === "setup")) {
     return libraryConversationLoadSucceeded;
   }
@@ -1331,9 +1332,13 @@ function sidebarPackNavigationReady(row: SidebarPackRow): boolean {
         packChatWorkspaceSnapshot?.workspaceId)) {
     return true;
   }
-  return libraryConversationLoadSucceeded &&
-    libraryIconLoadSucceeded &&
-    libraryAcceptedLoadSucceeded;
+  if (row.drafts.length > 0) {
+    return (!row.drafts.some((draft) => draft.kind !== "icon") ||
+        libraryConversationLoadSucceeded) &&
+      (!row.drafts.some((draft) => draft.kind === "icon") ||
+        libraryIconLoadSucceeded);
+  }
+  return libraryAcceptedLoadSucceeded;
 }
 
 async function refreshDirectorProjection(): Promise<void> {
@@ -1680,6 +1685,42 @@ async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
       ? rows.find((item) => item.packId === owner.id)
       : rows.find((item) => item.drafts.some((draft) =>
         draft.item.workspaceId === owner.id));
+    if (!row && owner.lifecycle === "draft") {
+      const workspaceId = owner.id;
+      const icon = owner.agentBinding?.taskName === "pack-icons-chat" ||
+        typeof owner.packIconCount === "number";
+      const rowFromOwner: SidebarPackRow = {
+        key: `pack:${owner.id}`,
+        packId: owner.id,
+        name: owner.label,
+        drafts: icon ? [{
+          kind: "icon",
+          item: {
+            kind: "icon-collection",
+            workspaceId,
+            status: "draft",
+            name: owner.label,
+            candidateName: owner.label,
+            revision: owner.draftRevision ?? 0,
+          } as unknown as PackIconCollectionDraftListItemV2,
+        }] : [{
+          kind: "component",
+          item: {
+            kind: "draft",
+            workspaceId,
+            revision: owner.draftRevision ?? 0,
+            name: owner.label,
+            packId: owner.id,
+            brief: {},
+            candidate: null,
+          } as Extract<PackWorkspaceListItemV1, { kind: "draft" }>,
+        }],
+        accepted: [],
+        knownDirectorDraft: true,
+      };
+      await openSidebarPack(rowFromOwner, false, workspaceId);
+      return;
+    }
     if (row) await openSidebarPack(
       row,
       false,
@@ -2210,7 +2251,6 @@ async function refreshPackWorkspaceInventory(): Promise<void> {
   const generation = ++packWorkspaceInventoryGeneration;
   const startedAt = performance.now();
   libraryConversationLoading = true;
-  libraryConversationLoadSucceeded = false;
   libraryConversationLoadStartedAt = startedAt;
   libraryConversationError = "";
   renderSidebarPreservingFocus();
@@ -2241,7 +2281,6 @@ async function refreshPackIconInventory(): Promise<void> {
   const generation = ++packIconInventoryGeneration;
   const startedAt = performance.now();
   libraryIconLoading = true;
-  libraryIconLoadSucceeded = false;
   libraryIconLoadStartedAt = startedAt;
   libraryIconError = "";
   renderSidebarPreservingFocus();
@@ -2272,7 +2311,6 @@ async function refreshAcceptedPackInventory(): Promise<void> {
   const generation = ++acceptedPackInventoryGeneration;
   const startedAt = performance.now();
   libraryAcceptedLoading = true;
-  libraryAcceptedLoadSucceeded = false;
   libraryAcceptedLoadStartedAt = startedAt;
   libraryAcceptedError = "";
   renderSidebarPreservingFocus();
@@ -2311,6 +2349,7 @@ type SidebarPackRow = {
   drafts: SidebarPackDraft[];
   accepted: typeof libraryAcceptedItems;
   previewIcons?: PackIconCollectionDraftListItemV2["previewIcons"];
+  knownDirectorDraft?: boolean;
 };
 
 function sidebarPackRows(): SidebarPackRow[] {
@@ -2502,8 +2541,12 @@ async function openSidebarPack(
           ? undefined
           : row.drafts.find((draft) => draft.item.workspaceId === workspaceId);
       if (firstDraft?.kind === "setup") {
-        packIntakeState = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
+        const intake = await window.demoCreator.openPackIntake(firstDraft.item.intakeId);
         if (navigationGeneration !== packSidebarNavigationGeneration) return false;
+        if (intake.intakeId !== firstDraft.item.intakeId) {
+          throw new Error("A different Pack session was loaded.");
+        }
+        packIntakeState = intake;
         packChatWorkspaceSnapshot = null;
         bindPackConversationWorkspace(null);
         disposePackCreator?.openIntake();
@@ -2512,12 +2555,18 @@ async function openSidebarPack(
         const snapshot = await window.demoCreator.loadPackWorkspace(firstDraft.item.workspaceId);
         if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         if (!snapshot) throw new Error("The Pack draft could not be loaded.");
+        if (snapshot.workspaceId !== firstDraft.item.workspaceId) {
+          throw new Error("A different Pack session was loaded.");
+        }
         await updatePackWorkspace(snapshot);
         disposePackCreator?.openWorkspace(snapshot);
       } else if (firstDraft?.kind === "icon" && firstDraft.item.status === "draft") {
         const snapshot = await window.demoCreator.loadPackIconCollection(firstDraft.item.workspaceId);
         if (navigationGeneration !== packSidebarNavigationGeneration) return false;
         if (!snapshot) throw new Error("The icon Pack draft could not be loaded.");
+        if (snapshot.workspaceId !== firstDraft.item.workspaceId) {
+          throw new Error("A different Pack session was loaded.");
+        }
         await updateIconPackChat(snapshot);
         disposePackCreator?.openWorkspace(snapshot);
       } else if (firstDraft) {
@@ -17655,21 +17704,33 @@ function renderContent(): void {
     if (resolvedCreation) {
       thread.append(renderDirectorCreationState(resolvedCreation));
     }
-    if (!visibleEntries.length) {
+    const timelineItems = directorChatTimelineItems(
+      visibleEntries,
+      directorDecisions?.decisions ?? [],
+    );
+    if (!timelineItems.length) {
       if (!directorCreation.state && !directorCreation.prepared) {
         thread.append(directorMessage("Chief Director", "", directorSummaryText(), false));
       }
     } else {
-      for (const entry of visibleEntries) {
-        thread.append(
-          directorMessage(
-            "You",
-            new Date(entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            entry.userMessage,
+      for (const item of timelineItems) {
+        if (item.kind === "decision") {
+          thread.append(renderDirectorDecisionCard(
+            item.decision,
+            directorDecisionActions(),
             true,
-          ),
-        );
-        thread.append(renderDirectorTimelineStatusCard(entry));
+          ));
+        } else {
+          thread.append(
+            directorMessage(
+              "You",
+              new Date(item.entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+              item.entry.userMessage,
+              true,
+            ),
+          );
+          thread.append(renderDirectorTimelineStatusCard(item.entry));
+        }
       }
     }
     if (directorCreation.state && !resolvedCreation) {
@@ -17733,16 +17794,6 @@ function renderContent(): void {
         },
       }));
     }
-    for (const decision of directorDecisionChatOrder(
-      directorDecisions?.decisions ?? [],
-    )) {
-      thread.append(renderDirectorDecisionCard(
-        decision,
-        directorDecisionActions(),
-        true,
-      ));
-    }
-
     const composer = document.createElement("form");
     composer.className = "director-composer";
     composer.setAttribute("aria-label", "Chief Director composer");
@@ -18301,11 +18352,13 @@ function renderContent(): void {
       content.append(review);
     }
 
-    if (activity && entry.ownerKind !== "pack") {
+    if (activity) {
       content.append(fluentPackChatActivity(activity).host);
     }
     const summaryUpdates = entry.ownerKind === "pack"
-      ? directorChiefPackSummaryUpdates(entry)
+      ? activity && ["checking", "queued", "running", "needs-you"].includes(entry.status)
+        ? []
+        : directorChiefPackSummaryUpdates(entry)
       : directorTimelineMessageUpdates(entry);
     for (const update of summaryUpdates) {
       const updateRow = document.createElement("section");
@@ -18324,7 +18377,19 @@ function renderContent(): void {
       if (update.nextStep) {
         updateRow.append(textElement("p", `Next: ${update.nextStep}`, "director-progress-next"));
       }
-      content.append(updateRow);
+      const supersededFailure = entry.status === "failed" &&
+        (directorTimeline?.entries ?? []).some((later) =>
+          later.requestId !== entry.requestId &&
+          later.ownerId === entry.ownerId &&
+          Date.parse(later.createdAt) > Date.parse(entry.createdAt));
+      if (supersededFailure) {
+        const details = document.createElement("details");
+        details.className = "pack-chat-collapsed-failure";
+        details.append(textElement("summary", "Earlier attempt failed"), updateRow);
+        content.append(details);
+      } else {
+        content.append(updateRow);
+      }
     }
     if (entry.projectCandidate) {
       const candidate = entry.projectCandidate;

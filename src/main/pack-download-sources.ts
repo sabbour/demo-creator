@@ -62,6 +62,18 @@ function isArchiveFormat(format: DownloadSourceFormat): format is "zip" | "tgz" 
   return format === "zip" || format === "tgz";
 }
 
+function formatDownloadBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let unit = units[0]!;
+  for (let index = 1; index < units.length && value >= 1024; index++) {
+    value /= 1024;
+    unit = units[index]!;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1).replace(/\.0$/u, "")} ${unit}`;
+}
+
 export type PackDownloadSourceErrorCode =
   | "SOURCE_NOT_APPROVED"
   | "SITE_DENIED"
@@ -121,6 +133,33 @@ export class PackDownloadSourceError extends Error {
     this.conflictingPaths = details?.conflictingPaths?.slice(0, 16);
     this.unsafeSvg = details?.unsafeSvg === true;
   }
+}
+
+const SANDBOX_ERROR_CODES = new Set<PackDownloadSourceErrorCode>([
+  "SOURCE_NOT_APPROVED",
+  "SITE_DENIED",
+  "REDIRECT_BLOCKED",
+  "DOWNLOAD_FAILED",
+  "TIMEOUT",
+  "DOWNLOAD_TOO_LARGE",
+  "FILE_TYPE_UNSUPPORTED",
+  "INVALID_INPUT",
+  "CANCELLED",
+]);
+
+function coerceSandboxDownloadError(error: unknown, signal: AbortSignal): PackDownloadSourceError {
+  if (error instanceof PackDownloadSourceError) return error;
+  if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+    return new PackDownloadSourceError("CANCELLED", "Download stopped.");
+  }
+  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" &&
+      SANDBOX_ERROR_CODES.has(error.code as PackDownloadSourceErrorCode)
+    ? (error.code as PackDownloadSourceErrorCode)
+    : "DOWNLOAD_FAILED";
+  const message = error instanceof Error && error.message
+    ? error.message
+    : "The sandbox download failed.";
+  return new PackDownloadSourceError(code, message);
 }
 
 function isUnsafeSvgImportError(error: unknown): error is PackDownloadSourceError {
@@ -283,7 +322,13 @@ export interface PackDownloadWorkspaceContext {
   existingAssetNames: ReadonlySet<string>;
   signal?: AbortSignal;
   onStatusMessage?(message: string, status?: "running" | "completed" | "failed" | "stopped"): void;
-  onToolProgress?(toolCallId: string, completed: number, total: number): void;
+  onToolProgress?(toolCallId: string, completed: number, total?: number, unit?: "bytes"): void;
+  onToolStatus?(requestId: string, toolCallId: string, message: string): void;
+  onToolExecutionContext?(
+    requestId: string,
+    toolCallId: string,
+    executionContext: "sandbox",
+  ): void;
   importIcons(
     items: ReadonlyArray<{
       name: string;
@@ -1333,6 +1378,7 @@ export class PackDownloadSourceService {
         `Resolving the approved download link for ${safeDownloadDisplayName(parsedTarget.href, args.format)}.`,
         "running",
       );
+      if (toolCallId) initialContext.onToolStatus?.(initialContext.requestId, toolCallId, "Resolving download link");
       const matchedLink = await this.options.browserHost.findPackDownloadLink(
         window,
         args.tabId,
@@ -1491,25 +1537,43 @@ export class PackDownloadSourceService {
         );
       }
       context.onStatusMessage?.(`Downloading ${displayName} in the sandbox.`, "running");
-      const result = await this.options.fileDownloadSandbox.download({
-        url: matchedLink.matchedUrl,
-        format: args.format,
-        maxBytes: maxFileBytes,
-        destinationPath: tempPath,
-        signal,
-        onProgress: (progress) => {
-          if (progress.phase === "approval") {
-            context.onStatusMessage?.(`Waiting for download approval for ${displayName}.`, "running");
-          } else if (progress.phase === "starting") {
-            context.onStatusMessage?.(`Starting the sandbox for ${displayName}.`, "running");
-          } else if (progress.phase === "downloading") {
-            const amount = progress.totalBytes !== undefined && progress.percent !== undefined
-              ? `${progress.bytes ?? 0} of ${progress.totalBytes} bytes (${progress.percent}%)`
-              : `${progress.bytes ?? 0} bytes`;
-            context.onStatusMessage?.(`Downloading ${displayName}: ${amount}.`, "running");
-          }
-        },
-        authorizeOrigin: async (request) => {
+      let result: Awaited<ReturnType<NonNullable<typeof this.options.fileDownloadSandbox>["download"]>>;
+      try {
+        result = await this.options.fileDownloadSandbox.download({
+          url: matchedLink.matchedUrl,
+          format: args.format,
+          maxBytes: maxFileBytes,
+          destinationPath: tempPath,
+          signal,
+          onExecutionStarted: () => {
+            if (toolCallId) {
+              context.onToolExecutionContext?.(context.requestId, toolCallId, "sandbox");
+            }
+          },
+          onProgress: (progress) => {
+            if (progress.phase === "approval") {
+              context.onStatusMessage?.(`Waiting for download approval for ${displayName}.`, "running");
+              if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Waiting for approval");
+            } else if (progress.phase === "starting") {
+              context.onStatusMessage?.(`Starting the sandbox for ${displayName}.`, "running");
+              if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Starting sandbox");
+            } else if (progress.phase === "downloading") {
+              const amount = formatDownloadBytes(progress.bytes ?? 0) +
+                (progress.totalBytes === undefined
+                  ? " received"
+                  : ` of ${formatDownloadBytes(progress.totalBytes)}`);
+              context.onStatusMessage?.(`Downloading ${displayName}: ${amount}.`, "running");
+              if (toolCallId) {
+                context.onToolProgress?.(
+                  toolCallId,
+                  progress.bytes ?? 0,
+                  progress.totalBytes,
+                  "bytes",
+                );
+              }
+            }
+          },
+          authorizeOrigin: async (request) => {
           const parsedRequest = new URL(request.url);
           if (!isAllowedPublicReferenceUrl(request.url) ||
               isPrivateOrLoopbackHost(parsedRequest.hostname) ||
@@ -1585,8 +1649,12 @@ export class PackDownloadSourceService {
             });
           }
         },
-      });
+        });
+      } catch (error) {
+        throw coerceSandboxDownloadError(error, signal);
+      }
       context.onStatusMessage?.(`Downloaded ${displayName}. Checking the file.`, "running");
+      if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Checking downloaded file");
       const downloadedBytes = await readFile(tempPath).catch(() => null);
       if (!downloadedBytes ||
           downloadedBytes.byteLength !== result.sizeBytes ||
@@ -2432,10 +2500,16 @@ export class PackDownloadSourceService {
           const sandboxIndex = this.options.fileDownloadSandbox?.inspectArchive;
           const index = sandboxIndex
             ? await (async () => {
+                if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Checking archive");
                 const inspected = await sandboxIndex.call(this.options.fileDownloadSandbox, {
                   sourcePath: topLevelFile.scratchFilePath,
                   format: archiveFormat,
                   signal,
+                  onExecutionStarted: () => {
+                    if (toolCallId) {
+                      context.onToolExecutionContext?.(context.requestId, toolCallId, "sandbox");
+                    }
+                  },
                 });
                 const entries = inspected.entries.map((entry) => ({
                   ...entry,
@@ -2524,11 +2598,17 @@ export class PackDownloadSourceService {
           const extractedPath = path.join(state.scratchDir, `${childArchiveId}.zip`);
           try {
             if (this.options.fileDownloadSandbox?.extractArchiveEntries) {
+              if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Extracting nested archive");
               const extracted = await this.options.fileDownloadSandbox.extractArchiveEntries({
                 sourcePath: parentArchive.sourceFile.scratchFilePath,
                 format: parentArchive.sourceFile.format as "zip" | "tgz",
                 paths: [member.path],
                 signal,
+                onExecutionStarted: () => {
+                  if (toolCallId) {
+                    context.onToolExecutionContext?.(context.requestId, toolCallId, "sandbox");
+                  }
+                },
               });
               const bytes = extracted[0]?.bytes;
               if (!bytes || extracted.length !== 1 || bytes.byteLength !== member.sizeBytes) {
@@ -3206,11 +3286,17 @@ export class PackDownloadSourceService {
       const skippedEntryIndexes = new Set<number>();
       let checkedCount = 0;
       if (this.options.fileDownloadSandbox?.extractArchiveEntries) {
+        if (toolCallId) context.onToolStatus?.(context.requestId, toolCallId, "Extracting icons");
         const output = await this.options.fileDownloadSandbox.extractArchiveEntries({
           sourcePath: plan.sourceFile.scratchFilePath,
           format: plan.sourceFile.format as "zip" | "tgz",
           paths: targets.map((entry) => entry.path),
           signal,
+          onExecutionStarted: () => {
+            if (toolCallId) {
+              context.onToolExecutionContext?.(context.requestId, toolCallId, "sandbox");
+            }
+          },
         });
         const byPath = new Map(output.map((item) => [item.path, item.bytes]));
         for (const target of targets) {

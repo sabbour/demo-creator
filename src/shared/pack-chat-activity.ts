@@ -91,7 +91,7 @@ export function packChatToolFailureReason(toolName: unknown, failure: unknown): 
 export function extractStructuredPackChatToolProgress(
   toolName: unknown,
   structuredContent: unknown,
-): { completed: number; total: number } | undefined {
+): { completed: number; total?: number; unit?: "bytes" } | undefined {
   if (!isKnownPackChatHostTool(toolName)) return undefined;
   if (!structuredContent || typeof structuredContent !== "object" || Array.isArray(structuredContent)) {
     return undefined;
@@ -99,6 +99,18 @@ export function extractStructuredPackChatToolProgress(
   const record = structuredContent as Record<string, unknown>;
   const completed = record.completed;
   const total = record.total;
+  if (toolName === "pack_fetch_source_file" &&
+      typeof completed === "number" &&
+      Number.isInteger(completed) &&
+      completed >= 0 &&
+      (total === undefined || typeof total === "number" && Number.isInteger(total) &&
+        total > 0 && completed <= total)) {
+    return {
+      completed,
+      ...(total === undefined ? {} : { total }),
+      unit: "bytes",
+    };
+  }
   if (
     typeof completed !== "number" ||
     typeof total !== "number" ||
@@ -179,7 +191,13 @@ export const packChatActivityPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-progress"),
     toolCallId: boundedToolCallIdSchema,
     completed: z.number().int().nonnegative(),
-    total: z.number().int().positive(),
+    total: z.number().int().positive().optional(),
+    unit: z.literal("bytes").optional(),
+  }),
+  z.strictObject({
+    type: z.literal("tool-status"),
+    toolCallId: boundedToolCallIdSchema,
+    message: boundedActivityTextSchema,
   }),
   z.strictObject({
     type: z.literal("tool-complete"),
@@ -201,7 +219,8 @@ export type PackChatActivityPayload = z.infer<typeof packChatActivityPayloadSche
 export type PackChatActivityUpdate =
   | { type: "intent"; intent: string }
   | { type: "tool-start"; toolCallId: string; label: string; executionContext?: ChatToolExecutionContext }
-  | { type: "tool-progress"; toolCallId: string; completed: number; total: number }
+  | { type: "tool-progress"; toolCallId: string; completed: number; total?: number; unit?: "bytes" }
+  | { type: "tool-status"; toolCallId: string; message: string }
   | { type: "tool-complete"; toolCallId: string; success: boolean; reason?: string; executionContext?: ChatToolExecutionContext }
   | { type: "skill-invoked"; skillName: string };
 
@@ -221,6 +240,9 @@ export interface PackChatActivityToolItem {
   status: "running" | "complete" | "failed" | "stopped" | "unknown";
   executionContext?: ChatToolExecutionContext;
   progressMessage?: string;
+  progressCompleted?: number;
+  progressTotal?: number;
+  progressUnit?: "bytes";
   /** Short reason that a host tool returned for a failed call. */
   failureReason?: string;
 }
@@ -369,11 +391,37 @@ export function applyPackChatActivityEvent(
     }
     case "tool-progress": {
       const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
-      if (!toolCallId || event.completed > event.total) return base;
-      const message = `${event.completed} of ${event.total}`;
+      if (!toolCallId ||
+          event.total !== undefined && event.completed > event.total) return base;
+      const message = event.unit === "bytes"
+        ? event.total === undefined
+          ? `${formatPackChatBytes(event.completed)} received`
+          : `${formatPackChatBytes(event.completed)} of ${formatPackChatBytes(event.total)}`
+        : event.total === undefined
+          ? `${event.completed}`
+          : `${event.completed} of ${event.total}`;
       let changed = false;
       const tools = base.tools.map((tool) => {
         if (tool.toolCallId !== toolCallId || tool.status !== "running") return tool;
+        changed = true;
+        return {
+          ...tool,
+          progressMessage: message,
+          progressCompleted: event.completed,
+          ...(event.total === undefined ? {} : { progressTotal: event.total }),
+          ...(event.unit ? { progressUnit: event.unit } : {}),
+        };
+      });
+      return changed ? { ...base, tools } : base;
+    }
+    case "tool-status": {
+      const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
+      const message = sanitizePackChatActivityText(event.message);
+      if (!toolCallId || !message) return base;
+      let changed = false;
+      const tools = base.tools.map((tool) => {
+        if (tool.toolCallId !== toolCallId || tool.status !== "running") return tool;
+        if (tool.progressMessage === message) return tool;
         changed = true;
         return { ...tool, progressMessage: message };
       });
@@ -414,6 +462,20 @@ export function applyPackChatActivityEvent(
     case "cancelled":
       return finalizePackChatActivity(base, "stopped");
   }
+}
+
+export function formatPackChatBytes(bytes: number): string {
+  const value = Math.max(0, bytes);
+  if (value < 1024) return `${value} bytes`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = value / 1024;
+  let unit = units[0]!;
+  for (let index = 1; index < units.length && size >= 1024; index++) {
+    size /= 1024;
+    unit = units[index]!;
+  }
+  const digits = size >= 10 ? 0 : 1;
+  return `${size.toFixed(digits).replace(/\.0$/u, "")} ${unit}`;
 }
 
 export function summarizePackChatActivity(state: PackChatActivityViewState): string {

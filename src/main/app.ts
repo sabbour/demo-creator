@@ -1012,8 +1012,10 @@ packWorkspaces = new PackCreatorWorkspaceService({
     }
   },
   onChatStream: forwardDirectorOwnerStream,
-  onToolProgress: (toolCallId, completed, total) =>
-    copilot.reportBrowserToolProgress(toolCallId, completed, total),
+  onToolProgress: (toolCallId, completed, total, unit) =>
+    copilot.reportBrowserToolProgress(toolCallId, completed, total, unit),
+  onToolStatus: (requestId, toolCallId, message) =>
+    copilot.reportPackToolStatus(requestId, toolCallId, message),
   onToolExecutionContext: (requestId, toolCallId, executionContext) =>
     copilot.reportPackToolExecutionContext(requestId, toolCallId, executionContext),
   onIntakeSnapshot: (window, state) => {

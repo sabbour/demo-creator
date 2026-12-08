@@ -1,5 +1,5 @@
 import React, { type ReactElement } from "react";
-import { Button, Spinner } from "@fluentui/react-components";
+import { Button, ProgressBar, Spinner } from "@fluentui/react-components";
 import {
   CheckmarkRegular,
   ChevronDownRegular,
@@ -145,7 +145,31 @@ export function PackChatActivity({ state }: { state: PackChatActivityViewState }
                       ? h("span", { className: "pack-chat-activity-tool-outcome" }, "Result unavailable")
                       : null,
                     tool.progressMessage
-                      ? h("span", { className: "pack-chat-activity-tool-progress" }, tool.progressMessage)
+                      ? h(
+                          "div",
+                          { className: "pack-chat-activity-tool-progress" },
+                          tool.status === "running" && tool.progressCompleted !== undefined
+                            ? h(ProgressBar, {
+                                ...(tool.progressTotal !== undefined
+                                  ? { value: tool.progressCompleted / tool.progressTotal }
+                                  : {}),
+                                "aria-label": `${tool.label} progress`,
+                              })
+                            : null,
+                          h("span", {}, tool.progressMessage),
+                          tool.status === "running" && tool.progressTotal !== undefined
+                            ? h(
+                                "span",
+                                {
+                                  className: "pack-chat-activity-tool-percent",
+                                  "aria-hidden": true,
+                                },
+                                `${Math.min(100, Math.floor(
+                                  tool.progressCompleted! * 100 / tool.progressTotal,
+                                ))}%`,
+                              )
+                            : null,
+                        )
                       : null,
                     tool.status === "failed" && tool.failureReason
                       ? h("span", { className: "pack-chat-activity-tool-reason" }, tool.failureReason)

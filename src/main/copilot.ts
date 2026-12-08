@@ -466,6 +466,7 @@ export class CopilotService {
   private activePackToolContext?: {
     requestId: string | undefined;
     reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
+    reportStatus(toolCallId: string, message: string): void;
   };
   private readonly packTaskSessions = new Map<string, {
     session: DraftSession;
@@ -586,7 +587,8 @@ export class CopilotService {
                       type: "tool-progress",
                       toolCallId,
                       completed: progress.completed,
-                      total: progress.total,
+                      ...(progress.total === undefined ? {} : { total: progress.total }),
+                      ...(progress.unit ? { unit: progress.unit } : {}),
                     });
                   }
                 }),
@@ -729,14 +731,34 @@ export class CopilotService {
     return this.activeRequestController?.signal;
   }
 
-  reportBrowserToolProgress(toolCallId: string, completed: number, total: number): void {
+  reportBrowserToolProgress(
+    toolCallId: string,
+    completed: number,
+    total?: number,
+    unit?: "bytes",
+  ): void {
     const safeToolCallId = sanitizePackChatToolCallId(toolCallId);
     if (!safeToolCallId || !this.activeRequestUsesBrowserTools ||
-        !Number.isInteger(completed) || !Number.isInteger(total) ||
-        completed < 0 || total <= 0 || completed > total) {
+        !Number.isInteger(completed) ||
+        (total !== undefined && (!Number.isInteger(total) || total <= 0 || completed > total)) ||
+        completed < 0) {
       return;
     }
-    this.activePackActivity?.({ type: "tool-progress", toolCallId: safeToolCallId, completed, total });
+    this.activePackActivity?.({
+      type: "tool-progress",
+      toolCallId: safeToolCallId,
+      completed,
+      ...(total === undefined ? {} : { total }),
+      ...(unit ? { unit } : {}),
+    });
+  }
+
+  reportPackToolStatus(requestId: string, toolCallId: string, message: string): void {
+    const safeToolCallId = sanitizePackChatToolCallId(toolCallId);
+    const safeMessage = sanitizePackChatActivityText(message);
+    const active = this.activePackToolContext;
+    if (!safeToolCallId || !safeMessage || !active || active.requestId !== requestId) return;
+    active.reportStatus(safeToolCallId, safeMessage);
   }
 
   reportPackToolExecutionContext(
@@ -2546,6 +2568,7 @@ export class CopilotService {
     let requestPackToolContext: {
       requestId: string | undefined;
       reportExecutionContext(toolCallId: string, executionContext: ChatToolExecutionContext): void;
+      reportStatus(toolCallId: string, message: string): void;
     } | undefined;
     let acceptingDeltas = true;
     const logging = { pending: false };
@@ -2708,6 +2731,11 @@ export class CopilotService {
               return;
             }
             confirmedContexts.set(toolCallId, executionContext);
+          },
+          reportStatus: (toolCallId, message) => {
+            if (!acceptingDeltas || this.abortRequested || finishedCalls.has(toolCallId)) return;
+            if (!openCalls.has(toolCallId)) return;
+            onPackActivity?.({ type: "tool-status", toolCallId, message });
           },
         };
         this.activePackToolContext = requestPackToolContext;

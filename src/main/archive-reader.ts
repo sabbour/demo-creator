@@ -307,6 +307,11 @@ async function openYauzlZip(filePath: string, maxFileBytes: number): Promise<Zip
   });
 }
 
+function isZipSymbolicLinkEntry(entry: Entry): boolean {
+  const unixMode = (entry.externalFileAttributes >>> 16) & 0xf000;
+  return unixMode === 0xa000 || (entry.externalFileAttributes & 0x400) !== 0;
+}
+
 function assertEntryMetadataAllowed(
   entry: Entry,
   validated: ValidatedEntryPath,
@@ -320,7 +325,7 @@ function assertEntryMetadataAllowed(
   }
 
   const unixMode = (entry.externalFileAttributes >>> 16) & 0xf000;
-  if (unixMode === 0xa000 || (entry.externalFileAttributes & 0x400) !== 0) {
+  if (isZipSymbolicLinkEntry(entry)) {
     throw new ArchiveReaderError("ARCHIVE_UNSAFE_PATH", "Symbolic links are not allowed in archives.", {
       entryPath: safePath,
     });
@@ -420,6 +425,7 @@ export async function indexZipArchive(options: {
   const fileKeys = new Set<string>();
   const dirKeys = new Set<string>();
   const impliedDirKeys = new Set<string>();
+  let entriesSeen = 0;
   let archiveDeclaredExpanded = 0;
   let archiveDeclaredCompressed = 0;
 
@@ -453,12 +459,31 @@ export async function indexZipArchive(options: {
           if (options.signal?.aborted) {
             throw new ArchiveReaderError("CANCELLED", "Archive inspection stopped.");
           }
-          if (options.treeBudget.entriesUsed + pendingEntries.length + 1 > limits.maxTreeEntries) {
+          entriesSeen++;
+          if (options.treeBudget.entriesUsed + entriesSeen > limits.maxTreeEntries) {
             throw new ArchiveReaderError(
               "ARCHIVE_LIMIT",
               `The archive exceeds the ${limits.maxTreeEntries.toLocaleString("en-US")}-entry limit.`,
               { limit: limits.maxTreeEntries },
             );
+          }
+
+          if (isZipSymbolicLinkEntry(entry)) {
+            archiveDeclaredExpanded += entry.uncompressedSize;
+            archiveDeclaredCompressed += entry.compressedSize;
+            if (options.treeBudget.declaredExpandedBytesUsed + archiveDeclaredExpanded >
+                limits.maxTreeExpandedBytes) {
+              throw new ArchiveReaderError(
+                "ARCHIVE_LIMIT",
+                `The archive exceeds the ${Math.round(limits.maxTreeExpandedBytes / (1024 * 1024))} MiB expanded byte limit.`,
+                { limitBytes: limits.maxTreeExpandedBytes },
+              );
+            }
+            if (entriesSeen === 1 || entriesSeen % 200 === 0) {
+              options.onProgress?.(entriesSeen);
+            }
+            zip.readEntry();
+            return;
           }
 
           const rawName = typeof entry.fileName === "string"
@@ -520,8 +545,8 @@ export async function indexZipArchive(options: {
           }
 
           pendingEntries.push({ validated, entry });
-          if (pendingEntries.length === 1 || pendingEntries.length % 200 === 0) {
-            options.onProgress?.(pendingEntries.length);
+          if (entriesSeen === 1 || entriesSeen % 200 === 0) {
+            options.onProgress?.(entriesSeen);
           }
           zip.readEntry();
         } catch (error) {
@@ -536,7 +561,7 @@ export async function indexZipArchive(options: {
     zip.close();
   }
 
-  if (pendingEntries.length !== zip.entryCount) {
+  if (entriesSeen !== zip.entryCount) {
     throw new ArchiveReaderError("ARCHIVE_INVALID", "The ZIP central directory entry count is inconsistent.");
   }
   if (archiveDeclaredExpanded > 0 &&
@@ -554,9 +579,9 @@ export async function indexZipArchive(options: {
     }
   }
 
-  options.treeBudget.entriesUsed += pendingEntries.length;
+  options.treeBudget.entriesUsed += entriesSeen;
   options.treeBudget.declaredExpandedBytesUsed += archiveDeclaredExpanded;
-  options.onProgress?.(pendingEntries.length);
+  options.onProgress?.(entriesSeen);
 
   pendingEntries.sort((left, right) =>
     left.validated.path < right.validated.path ? -1 : left.validated.path > right.validated.path ? 1 : 0);
@@ -1347,24 +1372,26 @@ export async function indexTgzArchive(options: {
       nextPax = null;
       gnuLongName = null;
 
-      if (header.typeflag === "1" || header.typeflag === "2") {
-        throw new ArchiveReaderError(
-          "ARCHIVE_UNSAFE_PATH",
-          "Symbolic links and hard links are not allowed in archives.",
-          { entryPath: safeErrorEntryPath(effectivePathRaw) },
-        );
+      if (header.typeflag === "1" || header.typeflag === "2" || hasLinkpath) {
+        // Skip symbolic links and hard links during indexing; never list or extract them.
+        if (effectiveSize > 0) {
+          if (effectiveSize > limits.maxEntryExpandedBytes) {
+            throw new ArchiveReaderError(
+              "ARCHIVE_LIMIT",
+              `An archive entry exceeds the ${Math.round(limits.maxEntryExpandedBytes / (1024 * 1024))} MiB expanded size limit.`,
+              { entryPath: safeErrorEntryPath(effectivePathRaw), limitBytes: limits.maxEntryExpandedBytes },
+            );
+          }
+          await reader.skipExact(effectiveSize);
+          const padBytes = (TAR_BLOCK_SIZE - (effectiveSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+          await reader.skipExact(padBytes);
+        }
+        continue;
       }
       if (header.typeflag !== "0" && header.typeflag !== "5") {
         throw new ArchiveReaderError(
           "ARCHIVE_INVALID",
           "Special files and unsupported tar entries are not allowed in archives.",
-          { entryPath: safeErrorEntryPath(effectivePathRaw) },
-        );
-      }
-      if (hasLinkpath) {
-        throw new ArchiveReaderError(
-          "ARCHIVE_UNSAFE_PATH",
-          "Links are not allowed in archives.",
           { entryPath: safeErrorEntryPath(effectivePathRaw) },
         );
       }
@@ -1594,7 +1621,25 @@ export async function readTgzEntriesBytes(
       gnuLongName = null;
 
       if (header.typeflag === "1" || header.typeflag === "2" || hasLinkpath) {
-        throw new ArchiveReaderError("ARCHIVE_UNSAFE_PATH", "Links are not allowed in archives.");
+        const linkPath = safeErrorEntryPath(effectivePathRaw);
+        if (targetsByPath.has(effectivePathRaw) || targetsByPath.has(linkPath)) {
+          throw new ArchiveReaderError("ARCHIVE_UNSAFE_PATH", "Links are not allowed in archives.", {
+            entryPath: linkPath,
+          });
+        }
+        if (effectiveSize > 0) {
+          if (effectiveSize > limits.maxEntryExpandedBytes) {
+            throw new ArchiveReaderError(
+              "ARCHIVE_LIMIT",
+              `An archive entry exceeds the ${Math.round(limits.maxEntryExpandedBytes / (1024 * 1024))} MiB expanded size limit.`,
+              { entryPath: linkPath, limitBytes: limits.maxEntryExpandedBytes },
+            );
+          }
+          await reader.skipExact(effectiveSize);
+          const padBytes = (TAR_BLOCK_SIZE - (effectiveSize % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+          await reader.skipExact(padBytes);
+        }
+        continue;
       }
       if (header.typeflag !== "0" && header.typeflag !== "5") {
         throw new ArchiveReaderError("ARCHIVE_INVALID", "Special files are not allowed in archives.");

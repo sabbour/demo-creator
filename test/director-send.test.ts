@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   DirectorSendService,
   directorOwnerStreamEvent,
@@ -16,6 +18,12 @@ import {
   type DraftClient,
   type DraftSession,
 } from "../src/main/copilot.js";
+import type {
+  ChatStreamEvent,
+  ChatStreamPayload,
+  ChatTaskBinding,
+} from "../src/shared/chat-stream.js";
+import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
 
 test("Director resolves icon inventory to the icon Pack agent", () => {
   assert.equal(directorPackTaskName("icons"), "pack-icons-chat");
@@ -266,6 +274,7 @@ test("Director tool calls can use Copilot while a Director turn is active", asyn
 });
 import {
   buildDirectorTargetOptions,
+  directorTimelineActivityView,
   DirectorDraftStore,
   shouldSendOnComposerKeydown,
 } from "../src/renderer/director-composer.js";
@@ -853,6 +862,229 @@ test("Director stream adapter coalesces interleaved reply and tool updates", asy
   ]);
 });
 
+test("Director stream adapter preserves validated sandbox context by tool call", () => {
+  const owner = { ownerId: "pack-1", ownerEpoch: "pack-1:1" };
+  const binding: ChatTaskBinding = {
+    kind: "pack-workspace",
+    workspaceKind: "icons",
+    binding: {
+      workspaceId: "pack-1",
+      expectedWorkspaceRevision: 1,
+      requestId: null,
+      candidateId: null,
+      expectedCandidateRevision: null,
+      candidateHash: null,
+      browserEpoch: null,
+    },
+  };
+  const startEvent: ChatStreamEvent = {
+    agent: "Pack",
+    requestId: "owner-request",
+    sequence: 1,
+    binding,
+    type: "tool-start",
+    toolCallId: "download-1",
+    label: "Download icons",
+    executionContext: "sandbox",
+  };
+  const completeEvent: ChatStreamEvent = {
+    agent: "Pack",
+    requestId: "owner-request",
+    sequence: 2,
+    binding,
+    type: "tool-complete",
+    toolCallId: "download-1",
+    success: true,
+    executionContext: "sandbox",
+  };
+  const started = directorOwnerStreamEvent(owner, "director-request", startEvent);
+  const completed = directorOwnerStreamEvent(owner, "director-request", completeEvent);
+
+  assert.equal(started?.executionContext, "sandbox");
+  assert.equal(completed?.executionContext, "sandbox");
+  assert.equal(started?.toolCallId, completed?.toolCallId);
+});
+
+test("Director stream adapter preserves tool status text without a byte total", () => {
+  const event: ChatStreamEvent = {
+    agent: "Pack",
+    requestId: "owner-request",
+    sequence: 1,
+    binding: {
+      kind: "pack-workspace",
+      workspaceKind: "icons",
+      binding: {
+        workspaceId: "pack-1",
+        expectedWorkspaceRevision: 1,
+        requestId: null,
+        candidateId: null,
+        expectedCandidateRevision: null,
+        candidateHash: null,
+        browserEpoch: null,
+      },
+    },
+    type: "tool-status",
+    toolCallId: "download-1",
+    message: "Downloading bytes",
+  };
+  const update = directorOwnerStreamEvent(
+    { ownerId: "pack-1", ownerEpoch: "pack-1:1" },
+    "director-request",
+    event,
+  );
+
+  assert.deepEqual(update && {
+    statusLabel: update.statusLabel,
+    message: update.message,
+    toolCallId: update.toolCallId,
+  }, {
+    statusLabel: "Progress",
+    message: "Downloading bytes",
+    toolCallId: "download-1",
+  });
+});
+
+test("Director retains active tools and renders progress after more than 40 owner events", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-bounded-activity-"));
+  try {
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeIconPackOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Icons",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async (turn) => {
+        const state = turn.tools.find((tool) => tool.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((tool) =>
+          tool.name === "director_coordinate_request")!;
+        const snapshot = await state.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!({
+          snapshotRevision: snapshot.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+    const prepared = await service.prepareSend({
+      target: {
+        kind: "pack",
+        packId: "icon-workspace-1",
+        lifecycle: "draft",
+        workspaceId: "icon-workspace-1",
+      },
+      message: "Download icons",
+      modelId: "gpt-6.2-sol",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    const owner = { ownerId: "icon-workspace-1", ownerEpoch: "icon-workspace-1:0" };
+    const binding: ChatTaskBinding = {
+      kind: "pack-workspace",
+      workspaceKind: "icons",
+      binding: {
+        workspaceId: "icon-workspace-1",
+        expectedWorkspaceRevision: 0,
+        requestId: null,
+        candidateId: null,
+        expectedCandidateRevision: null,
+        candidateHash: null,
+        browserEpoch: null,
+      },
+    };
+    let sequence = 1;
+    const emit = async (payload: ChatStreamPayload): Promise<void> => {
+      const event: ChatStreamEvent = {
+        agent: "Pack",
+        requestId: "owner-request",
+        sequence: sequence++,
+        binding,
+        ...payload,
+      };
+      const ownerEvent = directorOwnerStreamEvent(owner, prepared.requestId, event);
+      assert.ok(ownerEvent);
+      await service.recordOwnerEvent(ownerEvent);
+    };
+
+    await emit({ type: "delta", delta: "Downloading " });
+    await emit({
+      type: "tool-start",
+      toolCallId: "download",
+      label: "Download icon archive",
+      executionContext: "sandbox",
+    });
+    await emit({
+      type: "tool-start",
+      toolCallId: "validate",
+      label: "Validate archive",
+      executionContext: "sandbox",
+    });
+    for (let index = 1; index <= 50; index += 1) {
+      if (index % 2 === 0) {
+        await emit({
+          type: "tool-status",
+          toolCallId: "download",
+          message: `Downloading bytes ${index}`,
+        });
+      } else {
+        await emit({
+          type: "tool-progress",
+          toolCallId: "download",
+          completed: index,
+          total: 50,
+        });
+      }
+    }
+    await emit({
+      type: "tool-status",
+      toolCallId: "validate",
+      message: "Checking archive files",
+    });
+
+    const runningEntry = (await service.load()).entries.at(-1)!;
+    assert.ok(runningEntry.assistantUpdates.length <= 40);
+    const runningActivity = directorTimelineActivityView(runningEntry);
+    assert.deepEqual(runningActivity?.tools.map((tool) => ({
+      toolCallId: tool.toolCallId,
+      executionContext: tool.executionContext,
+      progressMessage: tool.progressMessage,
+    })), [
+      {
+        toolCallId: "download",
+        executionContext: "sandbox",
+        progressMessage: "Downloading bytes 50",
+      },
+      {
+        toolCallId: "validate",
+        executionContext: "sandbox",
+        progressMessage: "Checking archive files",
+      },
+    ]);
+    const runningMarkup = renderToStaticMarkup(React.createElement(PackChatActivity, {
+      state: runningActivity!,
+    }));
+    assert.match(runningMarkup, /Download icon archive/);
+    assert.match(runningMarkup, /Sandbox/);
+    assert.match(runningMarkup, /Downloading bytes 50/);
+    assert.match(runningMarkup, /Validate archive/);
+
+    await emit({ type: "complete", message: "Downloaded icons." });
+    const completedEntry = (await service.load()).entries.at(-1)!;
+    assert.equal(completedEntry.assistantUpdates.at(-1)?.statusLabel, "Completed");
+    assert.equal(completedEntry.assistantUpdates.at(-1)?.message, "Downloaded icons.");
+    assert.equal(directorTimelineActivityView(completedEntry)?.tools[0]?.executionContext, "sandbox");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("Director stream adapter maps an owner stream error to failed", () => {
   const update = directorOwnerStreamEvent(
     { ownerId: "pack-1", ownerEpoch: "pack-1:1" },
@@ -986,6 +1218,29 @@ test("chooseDirectorTarget orders hint, named label, open Project, first Pack", 
   assert.equal(chooseDirectorTarget(candidates, "hello"), project);
   assert.equal(chooseDirectorTarget(candidates.filter((c) => c.target !== project), "hello"), packA);
   assert.equal(chooseDirectorTarget(candidates.map((c) => ({ ...c, ready: false })), "hello"), null);
+});
+
+test("chooseDirectorTarget resumes the original Pack instead of a derived duplicate identity", () => {
+  const original = {
+    kind: "pack" as const,
+    packId: "fluent-original",
+    lifecycle: "draft" as const,
+  };
+  const duplicate = {
+    kind: "pack" as const,
+    packId: "fluent-copy",
+    lifecycle: "draft" as const,
+  };
+  const message = "Resume the existing Fluent UI System Icons Pack from https://github.com/microsoft/fluentui-system-icons and include all icons. Do not create another Pack.";
+  assert.equal(chooseDirectorTarget([
+    { target: original, label: "Fluent UI System Icons", ready: true },
+    { target: duplicate, label: "Fluent UI System Icons Pack 1.0.0", ready: true },
+  ], message), original);
+  assert.throws(() => chooseDirectorTarget([
+    { target: original, label: "Fluent UI System Icons", ready: true },
+    { target: duplicate, label: "Fluent UI System Icons", ready: true },
+  ], message), /multiple owners/u);
+  assert.throws(() => chooseDirectorTarget([], message), /unavailable/u);
 });
 
 test("Director prepares an untargeted send with the target chosen in main", async () => {

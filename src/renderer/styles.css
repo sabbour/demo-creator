@@ -2487,6 +2487,20 @@ summary:focus-visible {
 
 .pack-chat-activity-tool-progress {
   grid-column: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--size40) var(--size80);
+  min-width: 0;
+}
+
+.pack-chat-activity-tool-progress .fui-ProgressBar {
+  grid-column: 1 / -1;
+}
+
+.pack-chat-activity-tool-percent {
+  justify-self: end;
+  color: var(--colorNeutralForeground3);
 }
 
 .pack-chat-activity-tool-outcome {

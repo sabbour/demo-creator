@@ -1,4 +1,5 @@
 import type { ConversationRecord } from "./conversation.js";
+import type { ChatToolExecutionContext } from "./chat-stream.js";
 import { z } from "zod";
 
 export const directorIpcChannels = {
@@ -349,6 +350,10 @@ export interface DirectorTimelineUpdate {
   message: string;
   toolCallId?: string;
   toolSuccess?: boolean;
+  executionContext?: ChatToolExecutionContext;
+  progressCompleted?: number;
+  progressTotal?: number;
+  progressUnit?: "bytes";
   nextStep?: string;
   decisionId?: string;
   createdAt: string;

@@ -20,6 +20,7 @@ import type {
   DirectorWorkerProposal,
   DirectorWorkerSnapshot,
 } from "../shared/director-workers.js";
+import type { DirectorDecisionRecord } from "../shared/director-decisions.js";
 import {
   sanitizePackChatActivityText,
   type PackChatActivityViewState,
@@ -162,6 +163,38 @@ export function directorVisibleTimelineEntries(
     !entry.startKey?.includes(creation.attemptId));
 }
 
+export type DirectorChatTimelineItem =
+  | { kind: "message"; createdAt: string; entry: DirectorTimelineEntry }
+  | { kind: "decision"; createdAt: string; decision: DirectorDecisionRecord };
+
+export function directorChatTimelineItems(
+  entries: readonly DirectorTimelineEntry[],
+  decisions: readonly DirectorDecisionRecord[],
+): DirectorChatTimelineItem[] {
+  const chronologicalDecisions = decisions
+    .map((decision, index) => ({ decision, index }))
+    .sort((left, right) =>
+      Date.parse(left.decision.createdAt) - Date.parse(right.decision.createdAt) ||
+      right.index - left.index)
+    .map(({ decision }) => decision);
+  return [
+    ...entries.map((entry): DirectorChatTimelineItem => ({
+      kind: "message",
+      createdAt: entry.createdAt,
+      entry,
+    })),
+    ...chronologicalDecisions.map((decision): DirectorChatTimelineItem => ({
+      kind: "decision",
+      createdAt: decision.createdAt,
+      decision,
+    })),
+  ].sort((left, right) => {
+    const byCreated = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+    if (byCreated) return byCreated;
+    return left.kind === right.kind ? 0 : left.kind === "message" ? -1 : 1;
+  });
+}
+
 export interface DirectorCandidateRetirementState<TResult> {
   mutationComplete: boolean;
   result?: TResult;
@@ -279,6 +312,7 @@ export function directorExplicitCreationKind(
   message: string,
 ): DirectorCreationKind | null {
   if (directorCreationIsInformation(message)) return null;
+  if (directorRequestsExistingPack(message)) return null;
   const normalized = message.toLocaleLowerCase();
   if (
     /\b(create|make|set up|start|build)\s+(a|an|another)?\s*new\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized) ||
@@ -297,10 +331,19 @@ export function directorUsesCreationRoute(
     message: string,
     selectedTargetExists: boolean,
   ): boolean {
+    if (directorRequestsExistingPack(message)) return false;
     return !selectedTargetExists ||
       directorExplicitCreationKind(message) !== null ||
       directorCreationIsInformation(message);
   }
+
+export function directorRequestsExistingPack(message: string): boolean {
+  const text = message.toLocaleLowerCase("en-US");
+  const referencesExisting = /\b(resume|continue|reopen|open|use)\b[\s\S]*\b(?:existing\s+)?pack\b/iu.test(text) ||
+    /\bexisting\b[\s\S]*\bpack\b/iu.test(text);
+  const forbidsCreation = /\b(?:do not|don't|dont|never)\s+(?:create|make|set up|start)\b[\s\S]*\bpack\b/iu.test(text);
+  return referencesExisting || forbidsCreation;
+}
 
 export interface DirectorCreationControllerApi {
     load(): Promise<DirectorCreationState[]>;
@@ -641,16 +684,29 @@ export function directorTimelineActivityView(
   const latestReport = reports.at(-1);
   for (const update of entry.assistantUpdates) {
     if (update.statusLabel === "Tool") {
-      tools.push({
-        toolCallId: update.toolCallId ?? update.id,
-        label: update.message,
-        status: "running",
-      });
+      const toolCallId = update.toolCallId ?? update.id;
+      const existing = tools.find((tool) => tool.toolCallId === toolCallId);
+      if (existing) {
+        existing.label = update.message;
+        if (update.executionContext) existing.executionContext = update.executionContext;
+      } else {
+        tools.push({
+          toolCallId,
+          label: update.message,
+          status: "running",
+          ...(update.executionContext ? { executionContext: update.executionContext } : {}),
+        });
+      }
     } else if (update.statusLabel === "Progress") {
       const active = update.toolCallId
         ? tools.find((tool) => tool.toolCallId === update.toolCallId && tool.status === "running")
         : [...tools].reverse().find((tool) => tool.status === "running");
       if (active) active.progressMessage = update.message;
+      if (active && update.progressCompleted !== undefined) {
+        active.progressCompleted = update.progressCompleted;
+        if (update.progressTotal !== undefined) active.progressTotal = update.progressTotal;
+        if (update.progressUnit) active.progressUnit = update.progressUnit;
+      }
     } else if (update.statusLabel === "Tool complete") {
       const active = update.toolCallId
         ? tools.find((tool) => tool.toolCallId === update.toolCallId && tool.status === "running")
@@ -659,6 +715,7 @@ export function directorTimelineActivityView(
         const failed = update.toolSuccess === false ||
           (typeof update.toolSuccess !== "boolean" && /\b(fail|error)\b/iu.test(update.message));
         active.status = failed ? "failed" : "complete";
+        if (update.executionContext) active.executionContext = update.executionContext;
         if (failed) active.failureReason = update.message;
         delete active.progressMessage;
       }
@@ -713,7 +770,12 @@ export function directorTimelineActivityView(
     ...(skills.length ? { skills } : {}),
     tools: tools.map((tool) =>
       tool.status === "running" && status !== "running"
-        ? { toolCallId: tool.toolCallId, label: tool.label, status: terminalToolStatus }
+        ? {
+            toolCallId: tool.toolCallId,
+            label: tool.label,
+            status: terminalToolStatus,
+            ...(tool.executionContext ? { executionContext: tool.executionContext } : {}),
+          }
         : tool),
   };
 }

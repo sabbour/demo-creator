@@ -52,7 +52,13 @@ export const chatStreamPayloadSchema = z.discriminatedUnion("type", [
     type: z.literal("tool-progress"),
     toolCallId: z.string().min(1).max(128),
     completed: z.number().int().nonnegative(),
-    total: z.number().int().positive(),
+    total: z.number().int().positive().optional(),
+    unit: z.literal("bytes").optional(),
+  }),
+  z.strictObject({
+    type: z.literal("tool-status"),
+    toolCallId: z.string().min(1).max(128),
+    message: z.string().min(1).max(160),
   }),
   z.strictObject({
     type: z.literal("tool-complete"),
