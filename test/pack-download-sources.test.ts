@@ -190,6 +190,7 @@ async function createPackHarness(options: {
   limits?: ConstructorParameters<typeof PackDownloadSourceService>[0]["limits"];
   removeEntry?: (targetPath: string) => Promise<void>;
   fileDownloadSandbox?: ConstructorParameters<typeof PackDownloadSourceService>[0]["fileDownloadSandbox"];
+  decodeImage?: (bytes: Uint8Array) => { width: number; height: number } | null;
 } = {}) {
   const root = path.join(process.cwd(), "test", `.test-work-dl-${randomUUID()}`);
   const userData = path.join(root, "user-data");
@@ -211,7 +212,7 @@ async function createPackHarness(options: {
     store,
     library,
     chooseSourceFiles: async () => [],
-    decodeImage: () => ({ width: 24, height: 24 }),
+    decodeImage: options.decodeImage ?? (() => ({ width: 24, height: 24 })),
     onSnapshot: () => {},
   });
 
@@ -299,7 +300,7 @@ async function createPackHarness(options: {
   const service = new PackDownloadSourceService({
     userDataDirectory: userData,
     browserHost,
-    decodeImage: () => ({ width: 24, height: 24 }),
+    decodeImage: options.decodeImage ?? (() => ({ width: 24, height: 24 })),
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.removeEntry ? { removeEntry: options.removeEntry } : {}),
     hostDownloadForTests: options.fileDownloadSandbox === undefined,
@@ -1297,6 +1298,7 @@ test("Download only on explicit tool call: BrowserAgentControl does not record b
 });
 
 test("unsafe archive SVG is skipped by name while valid icons import; stale handles and revocation are rejected", async (t) => {
+  let decodedRasters = 0;
   const mixedZip = buildSyntheticZip([
     { name: "icons/good.svg", data: VALID_SVG("good") },
     { name: "icons/evil.svg", data: SCRIPT_SVG },
@@ -1305,6 +1307,28 @@ test("unsafe archive SVG is skipped by name while valid icons import; stale hand
 
   const harness = await createPackHarness({
     links: [{ url: "https://publisher.test/mixed.zip", selector: "a#mixed" }],
+    fileDownloadSandbox: {
+      async download(input) {
+        await writeFile(input.destinationPath, mixedZip, { flag: "wx", mode: 0o600 });
+        return {
+          finalUrl: input.url,
+          sizeBytes: mixedZip.byteLength,
+          sha256: createHash("sha256").update(mixedZip).digest("hex"),
+        };
+      },
+      async extractArchiveEntries(input) {
+        const paths = new Set(input.paths);
+        return [
+          { path: "icons/good.svg", bytes: new Uint8Array(VALID_SVG("good")) },
+          { path: "icons/evil.svg", bytes: new Uint8Array(SCRIPT_SVG) },
+          { path: "icons/fake.png", bytes: new Uint8Array(Buffer.from("not-a-png")) },
+        ].filter((item) => paths.has(item.path));
+      },
+    },
+    decodeImage: () => {
+      decodedRasters++;
+      return { width: 24, height: 24 };
+    },
     iconHopTransport: async () => ({
       status: 200,
       headers: { "content-type": "application/zip", "content-length": String(mixedZip.byteLength) },
@@ -1342,6 +1366,7 @@ test("unsafe archive SVG is skipped by name while valid icons import; stale hand
   assert.equal(badCommit.ok, true);
   assert.equal(badCommit.addedCount, 1);
   assert.equal(badCommit.skippedCount, 1);
+  assert.equal(decodedRasters, 1, "the valid SVG is rasterized once and the unsafe SVG is rejected first");
   assert.match(
     (badCommit.skippedIcons as Array<{ name: string; source: string }>)[0]!.name,
     /evil/iu,

@@ -339,6 +339,7 @@ export interface PackDownloadWorkspaceContext {
       selector: string;
       mime: IconMimeType;
       bytes: Uint8Array;
+      validatedSvg?: { sha256: string; width: number; height: number };
     }>,
     pageUrl: string,
     sourceLabel: string,
@@ -3231,16 +3232,18 @@ export class PackDownloadSourceService {
       selector: string;
       mime: IconMimeType;
       bytes: Uint8Array;
+      validatedSvg?: { sha256: string; width: number; height: number };
     }> = [];
     const skippedIcons: Array<{ name: string; source: string; reason: string }> = [];
 
     const total = plan.entries.length;
     if (plan.sourceKind === "file") {
       const entry = plan.entries[0]!;
+      let validatedSvg: { sha256: string; width: number; height: number } | undefined;
       context.onStatusMessage?.(`Checking icon 1 of ${total}.`, "running");
       if (toolCallId) context.onToolProgress?.(toolCallId, 1, total);
       try {
-        this.validateIconBytesOrThrow(
+        validatedSvg = this.validateIconBytesOrThrow(
           topFileBytes,
           entry.format,
           entry.mime,
@@ -3266,6 +3269,7 @@ export class PackDownloadSourceService {
           selector: plan.sourceFile.selector,
           mime: entry.mime,
           bytes: new Uint8Array(topFileBytes),
+          ...(validatedSvg ? { validatedSvg } : {}),
         });
       }
     } else {
@@ -3305,18 +3309,35 @@ export class PackDownloadSourceService {
             throw new PackDownloadSourceError("ARCHIVE_INVALID", "The sandbox archive output is invalid.");
           }
           const matched = plannedByPath.get(target.path)!;
-          this.validateIconBytesOrThrow(Buffer.from(bytes), matched.planEntry.format,
-            matched.planEntry.mime, matched.planEntry.name, target.path, plan.sourceFile.sanitizedFinalUrl);
-          extracted[matched.index] = {
-            name: matched.planEntry.name,
-            ...(matched.planEntry.category ? { category: matched.planEntry.category } : {}),
-            keywords: matched.planEntry.keywords,
-            sourceName: matched.planEntry.sourceName,
-            sourceUrl: plan.sourceFile.sanitizedFinalUrl,
-            selector: plan.sourceFile.selector,
-            mime: matched.planEntry.mime,
-            bytes: new Uint8Array(bytes),
-          };
+          try {
+            const validatedSvg = this.validateIconBytesOrThrow(
+              Buffer.from(bytes),
+              matched.planEntry.format,
+              matched.planEntry.mime,
+              matched.planEntry.name,
+              target.path,
+              plan.sourceFile.sanitizedFinalUrl,
+            );
+            extracted[matched.index] = {
+              name: matched.planEntry.name,
+              ...(matched.planEntry.category ? { category: matched.planEntry.category } : {}),
+              keywords: matched.planEntry.keywords,
+              sourceName: matched.planEntry.sourceName,
+              sourceUrl: plan.sourceFile.sanitizedFinalUrl,
+              selector: plan.sourceFile.selector,
+              mime: matched.planEntry.mime,
+              bytes: new Uint8Array(bytes),
+              ...(validatedSvg ? { validatedSvg } : {}),
+            };
+          } catch (error) {
+            if (!isUnsafeSvgImportError(error)) throw error;
+            skippedIcons.push({
+              name: matched.planEntry.name,
+              source: `${plan.sourceFile.sanitizedFinalUrl}#${target.path}`,
+              reason: error.message,
+            });
+            skippedEntryIndexes.add(matched.index);
+          }
         }
       } else await readArchiveEntriesBytes(archive.index, targets, {
         signal,
@@ -3335,8 +3356,9 @@ export class PackDownloadSourceService {
             context.onStatusMessage?.(`Checking icon ${checkedCount} of ${total}.`, "running");
             if (toolCallId) context.onToolProgress?.(toolCallId, checkedCount, total);
           }
+          let validatedSvg: { sha256: string; width: number; height: number } | undefined;
           try {
-            this.validateIconBytesOrThrow(
+            validatedSvg = this.validateIconBytesOrThrow(
               bytes,
               matched.planEntry.format,
               matched.planEntry.mime,
@@ -3363,6 +3385,7 @@ export class PackDownloadSourceService {
             selector: plan.sourceFile.selector,
             mime: matched.planEntry.mime,
             bytes: new Uint8Array(bytes),
+            ...(validatedSvg ? { validatedSvg } : {}),
           };
         },
       });
@@ -3416,7 +3439,7 @@ export class PackDownloadSourceService {
     name: string,
     entryPath: string | undefined,
     source: string,
-  ): void {
+  ): { sha256: string; width: number; height: number } | undefined {
     const details = entryPath ? { entryPath } : undefined;
     if (!bytes.byteLength || bytes.byteLength > DOWNLOAD_SOURCE_LIMITS.maxStandaloneIconBytes) {
       throw new PackDownloadSourceError(
@@ -3436,11 +3459,11 @@ export class PackDownloadSourceService {
       try {
         safeSvgRenderer(bytes);
         transformSafeSvgIds(bytes, `probe-${sha256Hex(bytes).slice(0, 12)}`);
-        const png = renderSafeSvg(bytes);
-        const decoded = this.options.decodeImage(new Uint8Array(png));
+        const decoded = this.options.decodeImage(new Uint8Array(renderSafeSvg(bytes)));
         if (!decoded || decoded.width < 1 || decoded.height < 1) {
           throw new Error("Could not decode rendered SVG.");
         }
+        return { sha256: sha256Hex(bytes), width: decoded.width, height: decoded.height };
       } catch (error) {
         if (error instanceof UnsafeSvgContentError) {
           throw new PackDownloadSourceError(
@@ -3457,7 +3480,6 @@ export class PackDownloadSourceService {
           details,
         );
       }
-      return;
     }
 
     try {
@@ -3476,6 +3498,7 @@ export class PackDownloadSourceService {
         details,
       );
     }
+    return undefined;
   }
 
   toolsForWindow(window: ReferenceBrowserWindow): Tool[] {

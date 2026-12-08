@@ -1357,6 +1357,7 @@ export class PackIconCollectionWorkspaceService {
         selector: string;
         mime: PackBrowserIconAssetV1["mime"];
         bytes: Uint8Array;
+        validatedSvg?: { sha256: string; width: number; height: number };
       }>;
       skipped?: ReadonlyArray<{ name: string; source: string; reason: string }>;
     },
@@ -1406,20 +1407,26 @@ export class PackIconCollectionWorkspaceService {
     for (const item of request.items) {
       if (signal?.aborted) throw new Error("Icon import was stopped.");
       const original = new Uint8Array(item.bytes);
-      try {
-        this.assertSafeIcon(original, item.mime, item.name, item.sourceUrl ?? request.pageUrl);
-      } catch (error) {
-        if (!(error instanceof UnsafeSvgContentError)) throw error;
-        skipped.push(skippedUnsafeSvgFinding(item.name, item.sourceUrl ?? request.pageUrl, error));
-        continue;
+      const digest = sha256(original);
+      const validatedSvg = item.mime === "image/svg+xml" && item.validatedSvg?.sha256 === digest
+        ? item.validatedSvg
+        : undefined;
+      if (!validatedSvg) {
+        try {
+          this.assertSafeIcon(original, item.mime, item.name, item.sourceUrl ?? request.pageUrl);
+        } catch (error) {
+          if (!(error instanceof UnsafeSvgContentError)) throw error;
+          skipped.push(skippedUnsafeSvgFinding(item.name, item.sourceUrl ?? request.pageUrl, error));
+          continue;
+        }
       }
       incomingBytes += original.byteLength;
       if (existingBytes + incomingBytes > packLimitsIconCollectionV2.aggregateBytes) {
         throw new Error("The selected icons exceed the 256 MiB collection byte limit.");
       }
-      const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
-        ? renderSafeSvg(Buffer.from(original))
-        : original));
+      const decoded = validatedSvg ?? this.options.decodeImage(new Uint8Array(
+        item.mime === "image/svg+xml" ? renderSafeSvg(Buffer.from(original)) : original,
+      ));
       if (!decoded || decoded.width < 1 || decoded.height < 1) {
         throw new Error(`The icon "${item.name}" could not be decoded.`);
       }
@@ -1427,7 +1434,6 @@ export class PackIconCollectionWorkspaceService {
       const extension = item.mime === "image/svg+xml" ? "svg"
         : item.mime === "image/png" ? "png"
         : item.mime === "image/webp" ? "webp" : "jpg";
-      const digest = sha256(original);
       const receipt = packIconSourceFileEvidenceReceiptSchemaV2.parse({
         schemaVersion: 2,
         evidenceId: `evidence-${randomUUID()}`,
