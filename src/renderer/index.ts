@@ -3050,6 +3050,7 @@ let m1dTextRangesValue = "";
 let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
+let m1dBrowserOperationPromise: Promise<void> | null = null;
 let m1dBrowserPaneOpen = false;
 let m1dBrowserTabActive = false;
 let canvasTabSelectionSequence = 0;
@@ -16524,7 +16525,7 @@ async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<
     m1dBrowserAgentState.browserId === preserveLiveBrowserId
   );
   if (!preservingLiveBrowser && m1dReferenceBrowserState) {
-    await closeM1dReferenceBrowser();
+    await closeM1dReferenceBrowser(true);
     if (m1dReferenceBrowserState) throw new Error("Close the browser before opening the Pack workspace.");
   }
 
@@ -16630,7 +16631,7 @@ async function closePackWorkspace(appExit = false): Promise<boolean> {
     await flushPackChatDraft();
     await m1dBrowserOpening;
     if (m1dReferenceBrowserState) {
-      await closeM1dReferenceBrowser(appExit);
+      await closeM1dReferenceBrowser(true);
       if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
     }
   }
@@ -17256,6 +17257,8 @@ function renderContent(): void {
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
         packExchange: window.demoCreator.packExchange,
+        onPackIconAcceptanceProgress: (listener) =>
+          window.demoCreator.onPackIconAcceptanceProgress(listener),
         getPackIntakeState: () => packIntakeState,
         getPackChatState: () => packChatState,
         isPackChatActive: () => packChatRequestActive,
@@ -17420,7 +17423,7 @@ function renderContent(): void {
           await flushPackChatDraft();
           await m1dBrowserOpening;
           if ((appExit || !liveAgentBrowserId()) && m1dReferenceBrowserState) {
-            await closeM1dReferenceBrowser(appExit);
+            await closeM1dReferenceBrowser(true);
           } else {
             m1dBrowserPaneOpen = false;
             m1dBrowserTabActive = false;
@@ -21039,13 +21042,21 @@ function markM1dPageReviewDirty(): void {
 async function closeM1dPopup(browserId: string, generation: string | undefined): Promise<void> {
   if (!generation || m1dBrowserOperationPending) return;
   m1dBrowserOperationPending = true;
+  const operation = (async () => {
+    try {
+      await window.demoCreator.referenceBrowser.closePopup(browserId, generation);
+    } catch (error) {
+      m1dBrowserNotice = rendererErrorText(error, "The sign-in window could not close.");
+    } finally {
+      m1dBrowserOperationPending = false;
+      render();
+    }
+  })();
+  m1dBrowserOperationPromise = operation;
   try {
-    await window.demoCreator.referenceBrowser.closePopup(browserId, generation);
-  } catch (error) {
-    m1dBrowserNotice = rendererErrorText(error, "The sign-in window could not close.");
+    await operation;
   } finally {
-    m1dBrowserOperationPending = false;
-    render();
+    if (m1dBrowserOperationPromise === operation) m1dBrowserOperationPromise = null;
   }
 }
 
@@ -21224,20 +21235,35 @@ function clearM1dPageData(): void {
   m1dReviewImageUrl = null;
 }
 
-async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void> {
-  if (m1dBrowserOperationPending) return;
+async function runM1dBrowserOperation(
+  action: () => Promise<void>,
+  waitForPending = false,
+): Promise<void> {
+  while (m1dBrowserOperationPending) {
+    const pendingOperation = m1dBrowserOperationPromise ?? m1dBrowserOpening;
+    if (!waitForPending || !pendingOperation) return;
+    await pendingOperation;
+  }
   m1dBrowserOperationPending = true;
   m1dBrowserNotice = "";
   updateM1dReferenceBrowserPanel();
   if (!packScreen) renderChatPanel();
+  const operation = (async () => {
+    try {
+      await action();
+    } catch (error) {
+      m1dBrowserNotice = rendererErrorText(error);
+    } finally {
+      m1dBrowserOperationPending = false;
+      if (packScreen) updateM1dReferenceBrowserPanel();
+      else render();
+    }
+  })();
+  m1dBrowserOperationPromise = operation;
   try {
-    await action();
-  } catch (error) {
-    m1dBrowserNotice = rendererErrorText(error);
+    await operation;
   } finally {
-    m1dBrowserOperationPending = false;
-    if (packScreen) updateM1dReferenceBrowserPanel();
-    else render();
+    if (m1dBrowserOperationPromise === operation) m1dBrowserOperationPromise = null;
   }
 }
 
@@ -21769,7 +21795,7 @@ async function closeM1dReferenceBrowser(explicit = false): Promise<void> {
       m1dBrowserPaneOpen = Boolean(packScreen && packChatWorkspaceSnapshot);
     }
     render();
-  });
+  }, explicit);
   if (!m1dBrowserPaneOpen && !m1dReferenceBrowserState) {
     const canvasTab = typeof canvasTabs !== "undefined"
       ? canvasTabs.querySelector<HTMLElement>('[role="tab"]')

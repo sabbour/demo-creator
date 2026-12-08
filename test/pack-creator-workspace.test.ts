@@ -7,7 +7,10 @@ import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
 import type { GetAuthStatusResponse, ModelInfo, SessionConfig, Tool } from "@github/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
-import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import {
+  BrowserAgentControl,
+  type PackBrowserIconInventorySummaryV2,
+} from "../src/main/browser-agent-control.js";
 import { strictResponseSchema } from "../src/main/strict-response-schema.js";
 import { makeTestDirectory } from "./helpers.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
@@ -17,6 +20,7 @@ import {
   type PackChatStateV1,
 } from "../src/shared/pack-chat.js";
 import {
+  normalizePackIconDiscoveredInventoryV2,
   packIconCollectionWorkspaceSnapshotSchemaV2,
   type PackIconCollectionWorkspaceSnapshotV2,
 } from "../src/shared/pack-icon-collection.js";
@@ -2235,7 +2239,24 @@ test("Pack Chat load preserves an auto-promoted intake reply until its build fin
     currentSnapshot: (window: ReferenceBrowserWindow) =>
       window === harness.window ? iconSnapshot : null,
     setDiscoveredInventory: async () => iconSnapshot,
-    startPackChatDownloadTask: async () => iconSnapshot,
+    startPackChatDownloadTask: async () => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        creationTask: {
+          schemaVersion: 1,
+          taskId: "task-intake-download",
+          sequence: 0,
+          binding: iconWorkspaceBindingForTest(iconSnapshot),
+          status: "running",
+          stage: "preparing-icons",
+          pauseReason: null,
+          message: "Downloading icons.",
+          updatedAt: new Date().toISOString(),
+          lastSaved: null,
+        },
+      };
+      return iconSnapshot;
+    },
     finishPackChatDownloadTask: () => {},
     addBrowserInventory: async () => iconSnapshot,
     settlePackChatDownloadTask: async () => iconSnapshot,
@@ -3185,8 +3206,6 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     decodeImage: () => ({ width: 32, height: 32 }),
     onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
   });
-  iconService.buildForAgent = async (window) =>
-    iconService.currentSnapshot(window)!;
   const generateIntake: NonNullable<PackCreatorModel["generatePackIntakeResponse"]> =
     (prompt, modelId, signal, context) =>
       copilot.generatePackIntakeResponse(prompt, modelId, signal, context);
@@ -3406,7 +3425,12 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   assert.deepEqual(acquireProposed.changeSets, []);
   assert.equal(acquireProposed.messages.some((message) => message.choice), false);
   assert.equal(approvalPrompts, 1);
-  assert.equal(JSON.parse(String(toolResults[1])).status, "downloaded_and_built");
+  assert.equal(JSON.parse(String(toolResults[1])).status, "download_started");
+  await waitForIconSnapshot(
+    iconService, harness.window,
+    (snapshot) => snapshot?.assets.length === 1 &&
+      snapshot.candidate?.status === "validated-candidate",
+  );
   let snapshot = iconService.currentSnapshot(harness.window)!;
   assert.equal(snapshot.assets.length, 1);
   const asset = snapshot.assets[0]!;
@@ -3417,17 +3441,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   snapshot = iconService.currentSnapshot(harness.window)!;
   assert.equal(snapshot.assets[0]?.receipt.review, "reviewed");
   assert.deepEqual(snapshot.assets[0]?.receipt.supplyPurposes, ["local-review", "pack-asset"]);
-  await control.stop();
 
-  const started = await invoke(packIconCollectionIpcChannels.startTask, {
-    binding: workspaceBinding(),
-  }) as PackIconCollectionWorkspaceSnapshotV2;
-  for (let attempt = 0; attempt < 100; attempt++) {
-    snapshot = iconService.currentSnapshot(harness.window)!;
-    if (snapshot.creationTask?.taskId === started.creationTask?.taskId &&
-        snapshot.creationTask?.status !== "running") break;
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
   assert.equal(snapshot.creationTask?.status, "paused", snapshot.creationTask?.message);
   assert.equal(snapshot.candidate?.status, "validated-candidate");
   assert.deepEqual(snapshot.candidate?.validation.map((item) => item.status), [
@@ -3457,6 +3471,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   );
   assert.equal((await library.listRecords()).some((record) =>
     record.packId === accepted.packId && record.version === accepted.version), true);
+  await control.stop();
 
   const genericFiles = [
     "src/main/browser-agent-control.ts",
@@ -3604,6 +3619,20 @@ function makeIconChatSnapshot(): PackIconCollectionWorkspaceSnapshotV2 {
     creationTask: null,
     findings: [],
   });
+}
+
+async function waitForIconSnapshot(
+  service: Pick<PackIconCollectionWorkspaceService, "currentSnapshot">,
+  window: ReferenceBrowserWindow,
+  predicate: (snapshot: PackIconCollectionWorkspaceSnapshotV2 | null) => boolean,
+): Promise<PackIconCollectionWorkspaceSnapshotV2 | null> {
+  const deadline = Date.now() + 35_000;
+  do {
+    const snapshot = service.currentSnapshot(window);
+    if (predicate(snapshot)) return snapshot;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+  return service.currentSnapshot(window);
 }
 
 function makeCaptureRequest(snapshot: PackWorkspaceSnapshotV1, browserId: string, referenceId = "source-main") {
@@ -4060,6 +4089,10 @@ test("failed first icon download persists and retry clears the failure and runs 
     assert.equal(snapshot.creationTask?.message, failure.error);
     assert.ok(snapshot.creationTask?.updatedAt);
     assert.equal((await store.load(snapshot.workspaceId))?.snapshot.creationTask?.status, "failed");
+    if (failure.name !== "identity") {
+      assert.equal(snapshot.assets.length, 1);
+      assert.equal((await store.load(snapshot.workspaceId))?.assets.length, 1);
+    }
 
     await iconService.close(harness.window, iconWorkspaceBindingForTest(snapshot));
     const reloaded = await iconService.load(harness.window, snapshot.workspaceId);
@@ -4076,6 +4109,12 @@ test("failed first icon download persists and retry clears the failure and runs 
       binding: iconWorkspaceBindingForTest(reloaded!),
       reviewId: retryReview.reviewId,
     });
+    await waitForIconSnapshot(
+      iconService,
+      harness.window,
+      (snapshot) => snapshot?.creationTask?.status === "paused" &&
+        buildAttempts >= (failure.name === "build" ? 2 : 1),
+    );
     const runningOrCompleted = iconService.currentSnapshot(harness.window)?.creationTask;
     assert.notEqual(runningOrCompleted?.status, "failed");
     assert.equal(attempts >= (failure.name === "identity" ? 2 : 1), true);
@@ -6762,7 +6801,7 @@ test("pending browser capture bytes have a fixed aggregate memory limit", async 
 });
 
 test("browser icon acquisition uses Pack Chat download tool and rejects denied, stale, invalid, or replayed requests", async () => {
-  const iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 = {
+  let iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 = {
     ...makeIconChatSnapshot(),
     assets: [],
   };
@@ -6817,7 +6856,24 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
     });
   iconService = {
     currentSnapshot: (window: ReferenceBrowserWindow) => window === harness.window ? iconSnapshot : null,
-    startPackChatDownloadTask: async () => iconSnapshot,
+    startPackChatDownloadTask: async () => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        creationTask: {
+          schemaVersion: 1,
+          taskId: "task-chat-download",
+          sequence: 0,
+          binding: iconWorkspaceBindingForTest(iconSnapshot),
+          status: "running",
+          stage: "preparing-icons",
+          pauseReason: null,
+          message: "Downloading icons.",
+          updatedAt: new Date().toISOString(),
+          lastSaved: null,
+        },
+      };
+      return iconSnapshot;
+    },
     finishPackChatDownloadTask: () => {},
     addBrowserInventory: async (_window: ReferenceBrowserWindow, requestValue: unknown) => {
       const request = requestValue as { inventoryHash: string; expectedCount: number };
@@ -6829,9 +6885,37 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
       iconSnapshot.assets = [makeIconChatSnapshot().assets[0]!];
       return iconSnapshot;
     },
-    setDiscoveredInventory: async (_window: ReferenceBrowserWindow) => iconSnapshot,
+    setDiscoveredInventory: async (_window: ReferenceBrowserWindow, value: PackBrowserIconInventorySummaryV2) => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        discoveredInventory: normalizePackIconDiscoveredInventoryV2(value),
+      };
+      return iconSnapshot;
+    },
     settlePackChatDownloadTask: async () => iconSnapshot,
-    buildForAgent: async (_window: ReferenceBrowserWindow) => iconSnapshot,
+    buildForAgent: async (_window: ReferenceBrowserWindow) => {
+      iconSnapshot = {
+        ...iconSnapshot,
+        creationTask: iconSnapshot.creationTask ? {
+          ...iconSnapshot.creationTask,
+          sequence: iconSnapshot.creationTask.sequence + 1,
+          status: "paused",
+          stage: "review",
+          pauseReason: "candidate-review",
+          updatedAt: new Date().toISOString(),
+        } : null,
+        candidate: {
+          candidateId: "candidate-replayed-download",
+          revision: 0,
+          contentHash: "c".repeat(64),
+          status: "validated-candidate",
+          packageContentHash: "c".repeat(64),
+          validation: [],
+          assets: [],
+        } as unknown as PackIconCollectionWorkspaceSnapshotV2["candidate"],
+      };
+      return iconSnapshot;
+    },
   } as unknown as PackIconCollectionWorkspaceService;
   const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
   const unregister = registerPackCreatorIpc({
@@ -6853,9 +6937,9 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
       workspaceId: iconSnapshot.workspaceId,
       expectedWorkspaceRevision: iconSnapshot.revision,
       requestId: null,
-      candidateId: null,
-      expectedCandidateRevision: null,
-      candidateHash: null,
+      candidateId: iconSnapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: iconSnapshot.candidate?.revision ?? null,
+      candidateHash: iconSnapshot.candidate?.contentHash ?? null,
       browserEpoch: null,
     });
     const download = async (hash: string) => {
@@ -6904,7 +6988,12 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
     const validDownload = typeof modelDownload === "string"
       ? JSON.parse(modelDownload)
       : modelDownload as { status: string };
-    assert.equal(validDownload.status, "downloaded_and_built");
+    assert.equal(validDownload.status, "download_started");
+    await waitForIconSnapshot(
+      iconService, harness.window,
+      (snapshot) => snapshot?.assets.length === 1 &&
+        snapshot.candidate?.status === "validated-candidate",
+    );
     assert.equal(acquiredCalls, 1);
     assert.equal(iconSnapshot.assets.length, 1);
 
@@ -6917,12 +7006,15 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
       binding: binding(),
       reviewId: replayReview.reviewId,
     });
-    const replay = modelDownload as {
-      resultType: string; textResultForLlm: string;
+    const replay = JSON.parse(String(modelDownload)) as {
+      status: string;
+      built: boolean;
+      acquiredCount: number;
     };
-    assert.equal(replay.resultType, "failure");
-    assert.match(replay.textResultForLlm, /already in this Pack/u);
-    assert.equal(acquiredCalls, 2);
+    assert.equal(replay.status, "download_complete");
+    assert.equal(replay.built, true);
+    assert.equal(replay.acquiredCount, 1);
+    assert.equal(acquiredCalls, 1);
 
     const chat = await invoke(packCreatorIpcChannels.chatLoad, binding()) as PackChatStateV1;
     assert.deepEqual(chat.changeSets, []);
@@ -6938,7 +7030,7 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
   }
 });
 
-test("a closed shared page settles Pack Chat and its activity as a terminal failure", async () => {
+test("a closed shared page settles the host icon task as a terminal failure", async () => {
   let iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 = {
     ...makeIconChatSnapshot(),
     assets: [],
@@ -7040,18 +7132,18 @@ test("a closed shared page settles Pack Chat and its activity as a terminal fail
     binding,
     reviewId: review.reviewId,
   });
-  assert.deepEqual(toolResult, {
-    textResultForLlm:
-      "The shared browser page closed and could not be recovered. Reopen the source page and retry the Pack.",
-    resultType: "failure",
-  });
-  assert.equal(state.messages.at(-1)?.status, "failed");
-  assert.match(state.messages.at(-1)?.text ?? "", /could not be recovered/u);
-  assert.equal(iconSnapshot.creationTask?.status, "failed");
   assert.equal(
-    harness.activityEvents.filter((event) => event.requestId === review.reviewId).at(-1)?.type,
-    "error",
+    JSON.parse(String(toolResult)).status,
+    "download_started",
   );
+  const failed = await waitForIconSnapshot(
+    iconService, harness.window,
+    (snapshot) => snapshot?.creationTask?.status === "failed",
+  );
+  assert.equal(state.messages.at(-1)?.status, "failed");
+  assert.equal(failed?.creationTask?.status, "failed");
+  assert.match(failed?.creationTask?.message ?? "", /could not be recovered/u);
+  assert.equal(iconSnapshot.creationTask?.status, "failed");
   harness.destroy();
 });
 
@@ -7180,8 +7272,13 @@ test("Pack Chat proposes and accepts compact 1,466-icon acquire-browser-inventor
     resultType?: string;
   };
   assert.equal(downloadResult.resultType, undefined, downloadResult.textResultForLlm);
-  assert.equal(JSON.parse(String(downloaded)).status, "downloaded_and_built");
+  assert.equal(JSON.parse(String(downloaded)).status, "download_started");
   assert.equal(approvalPrompts, 1);
+  await waitForIconSnapshot(
+    iconService, harness.window,
+    (snapshot) => snapshot?.assets.length === totalIcons &&
+      snapshot.discoveredInventory?.inventoryHash === inventoryHash,
+  );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, totalIcons);
   harness.destroy();
 });
@@ -7461,7 +7558,7 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
         toolName: "pack_download_icons",
         arguments: { inventoryHash: discovered.inventoryHash },
       });
-      assert.equal(JSON.parse(result as string).status, "downloaded_and_built");
+      assert.equal(JSON.parse(result as string).status, "download_started");
       return {
         message: "Downloaded and built the discovered Azure icons.",
         changeSet: null,
@@ -7544,6 +7641,9 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
   assert.deepEqual(validProposed.changeSets, []);
   assert.equal(validProposed.messages.some((message) => message.choice), false);
   assert.equal(approvalPrompts, 1);
+  await waitForIconSnapshot(
+    iconService, harness.window, (snapshot) => snapshot?.assets.length === totalIcons,
+  );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, totalIcons);
 
   const saved = await store.load(created.workspaceId);
@@ -8465,6 +8565,10 @@ async function inventoryDownloadHarness(
       started: ReturnType<typeof deferred<void>>;
       release: ReturnType<typeof deferred<void>>;
     };
+    acquireGate?: {
+      started: ReturnType<typeof deferred<void>>;
+      release: ReturnType<typeof deferred<void>>;
+    };
   },
 ) {
   const directory = await makeTestDirectory();
@@ -8499,6 +8603,10 @@ async function inventoryDownloadHarness(
     chooseSourceFiles: async () => [],
     acquireBrowserInventory: async () => {
       if (options.acquireError) throw new Error(options.acquireError);
+      if (options.acquireGate) {
+        options.acquireGate.started.resolve();
+        await options.acquireGate.release.promise;
+      }
       return [{
       stableId: "icon-one",
       name: "Icon One",
@@ -8930,8 +9038,13 @@ test("a newer Pack owner survives a queued intake cleanup in flight", async (t) 
 });
 
 test("pack_download_icons in the Pack stage after a scope handoff downloads instead of queueing", async (t) => {
+  const acquireGate = {
+    started: deferred<void>(),
+    release: deferred<void>(),
+  };
   const { harness, iconService, send, packStageCalls } = await inventoryDownloadHarness(t, {
     inventoryForKey: (scopeKey) => !scopeKey?.startsWith("intake:"),
+    acquireGate,
     setupAgent: async (h) => {
       await setScope(h);
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -8940,9 +9053,29 @@ test("pack_download_icons in the Pack stage after a scope handoff downloads inst
     packStage: async (h) => downloadIcons(h, "b".repeat(64)),
   });
   await send;
+  await acquireGate.started.promise;
   assert.equal(packStageCalls.length, 1);
-  assert.equal(JSON.parse(packStageCalls[0] as string).status, "downloaded_and_built");
+  const started = JSON.parse(packStageCalls[0] as string) as {
+    status: string;
+    taskId: string;
+    expectedCount: number;
+    acquiredCount: number;
+  };
+  assert.equal(started.status, "download_started");
+  assert.ok(started.taskId);
+  assert.equal(started.expectedCount, 1);
+  assert.equal(started.acquiredCount, 0);
+  assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
+  assert.equal(iconService.currentSnapshot(harness.window)?.creationTask?.status, "running");
+  acquireGate.release.resolve();
+  await waitForIconSnapshot(
+    iconService, harness.window, (snapshot) => snapshot?.assets.length === 1,
+  );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 1);
+  const persisted = await iconService["options"].store.load(
+    iconService.currentSnapshot(harness.window)!.workspaceId,
+  );
+  assert.equal(persisted?.assets.length, 1);
 });
 
 test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cleanup, and fresh read-only capture requires observed open signal", async (t) => {

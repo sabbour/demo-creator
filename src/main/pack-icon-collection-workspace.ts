@@ -1958,7 +1958,11 @@ export class PackIconCollectionWorkspaceService {
     return result;
   }
 
-  async acceptLibrary(window: ReferenceBrowserWindow, requestValue: unknown) {
+  async acceptLibrary(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+    onProgress?: (progress: import("../shared/pack-icon-collection-ipc.js").PackIconCollectionAcceptanceProgress) => void,
+  ) {
     const request = packIconCollectionLibraryAcceptanceSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
     const candidate = workspace.snapshot.candidate;
@@ -1972,6 +1976,12 @@ export class PackIconCollectionWorkspaceService {
       request.packageContentHash,
       "local-author",
       new Date().toISOString(),
+      undefined,
+      (progress) => onProgress?.({
+        ...progress,
+        workspaceId: workspace.snapshot.workspaceId,
+        packageContentHash: request.packageContentHash,
+      }),
     );
     this.assertCurrent(window, workspace, request.binding);
     const task = workspace.snapshot.creationTask;

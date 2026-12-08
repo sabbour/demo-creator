@@ -22,6 +22,7 @@ import {
   draftInstructions,
   descriptionChatInstructions,
   generatedChatBatchResponseSchema,
+  isPendingOriginApprovalError,
   runtimeEnvironment,
 } from "../src/main/copilot.js";
 import {
@@ -3961,7 +3962,7 @@ test("Icon Pack Chat origin approval waits past 120s without racing openTarget a
   }
 });
 
-test("Icon Pack Chat aborts with PendingOriginApprovalError on approval timeout and SDK 1800s tool timeout", async () => {
+test("Icon Pack Chat aborts with PendingOriginApprovalError on approval timeout", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const copilot = new CopilotService(directory.path, () => fake);
@@ -3998,6 +3999,52 @@ test("Icon Pack Chat aborts with PendingOriginApprovalError on approval timeout 
       /Waiting for you to allow iconcloud\.design\. Allow access and retry\./u,
     );
     assert.equal(toolTimeoutEvents, 0);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a generic external tool timeout does not cancel Icon Pack Chat as site access", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  let emitToolCall: ((call: Parameters<Parameters<NonNullable<DraftSession["onToolCall"]>>[0]>[0]) => void) | undefined;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => Object.assign(await createSession(config), {
+    onToolCall: (listener: NonNullable<typeof emitToolCall>) => {
+      emitToolCall = listener;
+      return () => { emitToolCall = undefined; };
+    },
+  });
+  fake.sendStarted = () => emitToolCall?.({
+    toolName: "pack_download_icons",
+    durationMs: 1_800_551,
+    success: false,
+    error: "External tool request '[redacted]' received no response within 1800 seconds. The tool may still be running, so verify its effect rather than assuming it did nothing.",
+    resultChars: 0,
+  });
+  const copilot = new CopilotService(directory.path, () => fake);
+  let timeoutEvents = 0;
+  copilot.setPackToolTimeoutListener(() => { timeoutEvents += 1; });
+  copilot.setBrowserToolsProvider(() => [{
+    name: "pack_download_icons",
+    description: "Download icons.",
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "ok",
+  }]);
+  try {
+    await copilot.check();
+    const response = await copilot.generateIconPackChatResponse(
+      "Collect the complete icon library.",
+      "model-live",
+      new AbortController().signal,
+    );
+    assert.equal((response as { message: string }).message, "Icon Pack Chat response.");
+    assert.equal(timeoutEvents, 0);
+    assert.equal(fake.abortCount, 0);
+    assert.equal(isPendingOriginApprovalError(
+      new Error("External tool request '[redacted]' received no response within 1800 seconds."),
+    ), false);
   } finally {
     await copilot.stop();
     await directory.cleanup();

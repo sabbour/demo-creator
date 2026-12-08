@@ -39,6 +39,8 @@ class MemoryFileSystem implements PackLibraryFileSystem {
   readonly readPaths = new Set<string>();
   failNextRecordRename = false;
   private extraOnNextManifestWrite: string | null = null;
+  private tamperedWrite: { path: string; bytes: Buffer } | null = null;
+  private symlinkOnNextManifestWrite: string | null = null;
 
   addSymlink(link: string, target?: string): void {
     this.symlinks.set(path.resolve(link), target ? path.resolve(target) : null);
@@ -46,6 +48,14 @@ class MemoryFileSystem implements PackLibraryFileSystem {
 
   addExtraOnNextManifestWrite(relativePath: string): void {
     this.extraOnNextManifestWrite = relativePath;
+  }
+
+  tamperNextWrite(relativePath: string, bytes: Uint8Array): void {
+    this.tamperedWrite = { path: relativePath, bytes: Buffer.from(bytes) };
+  }
+
+  addSymlinkOnNextManifestWrite(relativePath: string): void {
+    this.symlinkOnNextManifestWrite = relativePath;
   }
 
   seedFile(file: string, data: Uint8Array): void {
@@ -132,11 +142,21 @@ class MemoryFileSystem implements PackLibraryFileSystem {
     const key = path.resolve(file);
     if (this.files.has(key)) throw Object.assign(new Error("File exists."), { code: "EEXIST" });
     if (!this.directories.has(path.dirname(key))) throw new Error("Parent directory is missing.");
-    this.files.set(key, Buffer.from(data));
+    if (this.tamperedWrite && key.endsWith(this.tamperedWrite.path.replaceAll("/", path.sep))) {
+      this.files.set(key, this.tamperedWrite.bytes);
+      this.tamperedWrite = null;
+    } else {
+      this.files.set(key, Buffer.from(data));
+    }
     if (path.basename(key) === "manifest.yaml" && this.extraOnNextManifestWrite) {
       const extraPath = path.join(path.dirname(key), ...this.extraOnNextManifestWrite.split("/"));
       this.extraOnNextManifestWrite = null;
       this.seedFile(extraPath, Buffer.from("unexpected staging file"));
+    }
+    if (path.basename(key) === "manifest.yaml" && this.symlinkOnNextManifestWrite) {
+      const linkPath = path.join(path.dirname(key), ...this.symlinkOnNextManifestWrite.split("/"));
+      this.symlinkOnNextManifestWrite = null;
+      this.addSymlink(linkPath);
     }
   }
 
@@ -192,6 +212,122 @@ test("refuses to enumerate a Pack library record directory through a symbolic li
   const library = new PackLibraryStore(root, fileSystem);
 
   await assert.rejects(library.listRecords(), /not a regular directory/i);
+});
+
+test("icon Pack acceptance reports ordered progress and rejects staged tampering and links", async () => {
+  const manifest = createPackIconCollectionManifestV2("progress-icons", "1.0.0");
+  const draft = {
+    manifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    manifest.files,
+    sha256,
+  );
+  const root = "C:\\pack-library-progress-test-root";
+  const progress: string[] = [];
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  fileSystem.tamperNextWrite("icons/original.png", Buffer.from("tampered"));
+
+  await assert.rejects(library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+    undefined,
+    (event) => progress.push(event.stage),
+  ), /changed|verify/i);
+
+  const cleanFileSystem = new MemoryFileSystem();
+  const cleanLibrary = new PackLibraryStore(root, cleanFileSystem);
+  await cleanLibrary.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+    undefined,
+    (event) => progress.push(event.stage),
+  );
+  const stages = progress.filter((stage, index) => stage !== progress[index - 1]);
+  assert.deepEqual(stages, ["checking", "writing", "verifying", "checking", "writing", "verifying", "saving"]);
+
+  const linkedFileSystem = new MemoryFileSystem();
+  linkedFileSystem.addSymlinkOnNextManifestWrite("escape");
+  const linkedLibrary = new PackLibraryStore(`${root}-linked`, linkedFileSystem);
+  await assert.rejects(linkedLibrary.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+  ), /link|reparse|inventory|unsafe/i);
+});
+
+test("icon Pack acceptance preserves existing-record and incomplete-package errors", async (t) => {
+  const root = path.join(process.cwd(), `.pack-icon-existing-errors-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const manifest = createPackIconCollectionManifestV2("existing-error-icons", "1.0.0");
+  const draft = {
+    manifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    manifest.files,
+    sha256,
+  );
+  const library = new PackLibraryStore(root);
+  await library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+  );
+  const key = sha256(new TextEncoder().encode(JSON.stringify([manifest.identity.packId, manifest.identity.version])));
+  const recordPath = path.join(root, "pack-library", "records", `${key}.json`);
+  const record = JSON.parse(await fs.readFile(recordPath, "utf8"));
+  record.contentHash = "f".repeat(64);
+  await fs.writeFile(recordPath, JSON.stringify(record));
+  await assert.rejects(
+    library.acceptIconCollection(
+      draft,
+      contentHash,
+      "local-author",
+      "2026-12-08T00:00:00.000Z",
+    ),
+    /A different Pack version is already accepted/u,
+  );
+
+  await fs.rm(recordPath);
+  await fs.writeFile(
+    path.join(root, "pack-library", "packages", key, "icons", "original.png"),
+    Buffer.alloc(draft.files[0]!.bytes.byteLength, 1),
+  );
+  await assert.rejects(
+    library.acceptIconCollection(
+      draft,
+      contentHash,
+      "local-author",
+      "2026-12-08T00:00:00.000Z",
+    ),
+    /An incomplete icon Pack package already uses this version/u,
+  );
 });
 
 async function makeExecutableFixture(): Promise<{

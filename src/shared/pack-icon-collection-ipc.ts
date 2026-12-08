@@ -16,6 +16,18 @@ export const packIconCollectionIpcChannels = {
   restoreAssets: "pack-icon-collection:restore-assets",
   safetyPage: "pack-icon-collection:safety-page",
   acceptLibrary: "pack-icon-collection:accept-library",
+  acceptProgress: "pack-icon-collection:accept-progress",
   loadAccepted: "pack-icon-collection:load-accepted",
   changed: "pack-icon-collection:changed",
 } as const;
+
+export type PackIconCollectionAcceptanceStage = "checking" | "writing" | "verifying" | "saving";
+
+export interface PackIconCollectionAcceptanceProgress {
+  workspaceId: string;
+  packageContentHash: string;
+  stage: PackIconCollectionAcceptanceStage;
+  completed: number;
+  total: number;
+  message: string;
+}

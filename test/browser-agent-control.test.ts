@@ -1891,6 +1891,146 @@ test("large icon grid settle fingerprints stay compact", async (t) => {
   await control.stop();
 });
 
+test("viewport grid settling ignores offscreen icon mutations in a large grid", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 800, height: 120 } });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <style>
+        main { height: 5000px; }
+        #grid { display: grid; grid-template-columns: repeat(10, 40px); }
+        button { width: 40px; height: 40px; }
+      </style>
+      <main>
+        <section id="grid">${Array.from({ length: 5_400 }, (_, index) =>
+          `<button data-icon-id="${index}"><svg width="24" height="24"><path d="M0 0h${index % 9 + 1}v8z"/></svg></button>`
+        ).join("")}</section>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  await control.share(browserId, true);
+  const snapshotGrid = control as unknown as {
+    iconGridSnapshot(
+      page: Page,
+      iconSelector: string,
+      controlSelector: string | null,
+      viewportOnly?: boolean,
+    ): Promise<{ fingerprint: string; count: number }>;
+  };
+  assert.equal((await snapshotGrid.iconGridSnapshot(page, "#grid svg", null)).count, 5_400);
+  assert.ok((await snapshotGrid.iconGridSnapshot(page, "#grid svg", null, true)).count < 100);
+  const tabId = control.state().tabs?.[0]?.tabId;
+  assert.ok(tabId);
+  const fullBefore = await snapshotGrid.iconGridSnapshot(page, "#grid svg", null);
+  const viewportBefore = await snapshotGrid.iconGridSnapshot(page, "#grid svg", null, true);
+  await page.locator("#grid path").nth(200).evaluate((element) =>
+    element.setAttribute("d", "M0 0h19v8z"));
+  const fullAfter = await snapshotGrid.iconGridSnapshot(page, "#grid svg", null);
+  const viewportAfter = await snapshotGrid.iconGridSnapshot(page, "#grid svg", null, true);
+  assert.notEqual(fullAfter.fingerprint, fullBefore.fingerprint);
+  assert.equal(viewportAfter.fingerprint, viewportBefore.fingerprint);
+  const offscreenMutations = await page.evaluate(() => {
+    const icons = document.querySelectorAll("#grid path");
+    let mutation = 0;
+    const interval = window.setInterval(() => {
+      const icon = icons[Math.max(200, mutation % icons.length)];
+      icon?.setAttribute("d", `M0 0h${mutation++ % 20 + 1}v8z`);
+    }, 20);
+    return interval;
+  });
+  try {
+    const settled = await (control as unknown as {
+      waitForSettledIconGrid(input: {
+        page: Page;
+        iconSelector: string;
+        controlSelector: string | null;
+        generation: number;
+        browserId: string;
+        tabId: string;
+        deadline: number;
+        viewportOnly?: boolean;
+      }): Promise<{ count: number }>;
+    }).waitForSettledIconGrid({
+      page,
+      iconSelector: "#grid svg",
+      controlSelector: null,
+      generation: 1,
+      browserId,
+      tabId,
+      deadline: Date.now() + 1_500,
+      viewportOnly: true,
+    });
+    assert.ok(settled.count < 100);
+  } finally {
+    await page.evaluate((interval) => window.clearInterval(interval), offscreenMutations);
+  }
+  await control.stop();
+});
+
+test("icon grid readiness budget starts after setup and the browser action", async () => {
+  const realNow = Date.now;
+  let now = 0;
+  Date.now = () => now += 25;
+  const observation = {
+    supported: true,
+    fingerprint: "1:stable",
+    count: 1,
+    address: "https://example.test/icons",
+    controlIdentity: null,
+    observationId: "main",
+  };
+  const page = {
+    url: () => observation.address,
+    isClosed: () => false,
+    locator: () => ({
+      evaluateAll: async () => observation,
+      count: async () => 1,
+    }),
+    evaluate: async (_callback: unknown, argument?: unknown) => {
+      if (argument && typeof argument === "object" &&
+          "key" in argument && "selector" in argument) {
+        now += 9_500;
+      }
+      return 0;
+    },
+  } as unknown as Page;
+  const { control } = makeControl({ pages: [page] });
+  await control.share(browserId, true);
+  const tabId = control.state().tabs?.[0]?.tabId;
+  assert.ok(tabId);
+  try {
+    const settled = await (control as unknown as {
+      waitForSettledIconGrid(input: {
+        page: Page;
+        iconSelector: string;
+        controlSelector: string | null;
+        generation: number;
+        browserId: string;
+        tabId: string;
+        previousFingerprint: string;
+        click: () => Promise<void>;
+      }): Promise<{ fingerprint: string }>;
+    }).waitForSettledIconGrid({
+      page,
+      iconSelector: "#grid svg",
+      controlSelector: null,
+      generation: 1,
+      browserId,
+      tabId,
+      previousFingerprint: "0:old",
+      click: async () => { now += 750; },
+    });
+    assert.equal(settled.fingerprint, "1:stable");
+  } finally {
+    Date.now = realNow;
+    await control.stop();
+  }
+});
+
 test("icon discovery applies the 10,000 limit after deduplication", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());

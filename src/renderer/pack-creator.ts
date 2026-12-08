@@ -21,6 +21,7 @@ import type {
 } from "../shared/pack-intake.js";
 import type { PackChatStateV1, PackChatWorkspaceChangeV1 } from "../shared/pack-chat.js";
 import type { PackIconChatChangeV2 } from "../shared/pack-chat.js";
+import type { PackIconCollectionAcceptanceProgress } from "../shared/pack-icon-collection-ipc.js";
 import type {
   ConversationRecord,
   ConversationTranscript,
@@ -462,6 +463,9 @@ export interface PackCreatorOptions {
   getPackChatState?(): PackChatStateV1 | null;
   isPackChatActive?(): boolean;
   onPackChatStateChange?(state: PackChatStateV1): void;
+  onPackIconAcceptanceProgress?(
+    listener: (progress: PackIconCollectionAcceptanceProgress) => void,
+  ): () => void;
   onPackLibraryChange?(source: "component" | "icons" | "accepted" | "all"): void;
   onPackDeleted?(): void | Promise<void>;
   onAcceptedPackChange?(record: PackLibraryRecordV1 | null): void;
@@ -589,8 +593,10 @@ export function packIconWorkspaceStatus(
 ): "Accepted" | "Failed" | "Ready" | "Building" | "Working" | "Paused" | "Stopped" | "Not started" {
   if (accepted) return "Accepted";
   if (activeChat && snapshot.creationTask?.status !== "running") return "Working";
-  if (snapshot.creationTask?.status === "failed" || failedChatMessage) return "Failed";
   if (snapshot.creationTask?.status === "running") return "Building";
+  if (snapshot.candidate?.status === "validated-candidate" &&
+      snapshot.candidate.packageContentHash) return "Ready";
+  if (snapshot.creationTask?.status === "failed" || failedChatMessage) return "Failed";
   if ("assetCount" in snapshot ? snapshot.assetCount > 0 : snapshot.assets.length > 0) return "Ready";
   if (snapshot.creationTask?.status === "paused") return "Paused";
   if (snapshot.creationTask?.status === "stopped") return "Stopped";
@@ -916,6 +922,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let acceptedLibraryComponentId = "";
   let selectedComponentId = "";
   let selectedProfileId = "";
+  let iconAcceptance: {
+    token: PackWorkspaceOperation;
+    workspaceId: string;
+    packageContentHash: string;
+  } | null = null;
   let lastSuccessfulPreview: {
     candidateId: string;
     candidateRevision: number;
@@ -3232,6 +3243,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!snapshot || !candidate || candidate.status !== "validated-candidate" ||
         !packageContentHash || busy) return;
     const token = iconOperation();
+    iconAcceptance = {
+      token,
+      workspaceId: snapshot.workspaceId,
+      packageContentHash,
+    };
     busy = "Accepting this exact icon Pack version…";
     setNotice("");
     render();
@@ -3252,11 +3268,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         { ...record, kind: "icons" },
       ];
       setNotice("Icon Pack version accepted into the library.");
-      void refreshAcceptedLibrary().catch(() => undefined);
-      options.onPackLibraryChange?.("accepted");
+      if (options.onPackLibraryChange) options.onPackLibraryChange("accepted");
+      else void refreshAcceptedLibrary().catch(() => undefined);
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
+      if (iconAcceptance?.token === token) iconAcceptance = null;
       if (iconOperationIsCurrent(token)) {
         busy = "";
         render();
@@ -7109,6 +7126,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   const unsubscribe = options.api.onPackWorkspaceChanged(receiveSnapshot);
   const unsubscribeIcon = options.api.onPackIconCollectionChanged((snapshot) =>
     receiveIconSnapshot(snapshot as PackIconCollectionBrowserSnapshotV2));
+  const unsubscribeIconAcceptance = options.onPackIconAcceptanceProgress?.((progress) => {
+    const acceptance = iconAcceptance;
+    if (!acceptance ||
+        acceptance.workspaceId !== progress.workspaceId ||
+        acceptance.packageContentHash !== progress.packageContentHash ||
+        !iconOperationIsCurrent(acceptance.token)) return;
+    busy = progress.message;
+    render();
+  }) ?? (() => {});
   options.registerExitGuard?.(requestExitWorkspace);
   void refreshDrafts();
   void refreshIconDrafts();
@@ -7165,6 +7191,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     exitDecision = null;
     unsubscribe();
     unsubscribeIcon();
+    unsubscribeIconAcceptance();
     exchangeProgressUnsubscribe();
     previewSettingsControl.dispose();
     previewLayoutObserver?.disconnect();

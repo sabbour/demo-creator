@@ -233,7 +233,11 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     handle(iconChannels.safetyPage, 1, (_window, args) =>
       options.iconCollections!.safetyPage(args[0]));
     handle(iconChannels.acceptLibrary, 1, (window, args) =>
-      options.iconCollections!.acceptLibrary(window, args[0]));
+      options.iconCollections!.acceptLibrary(window, args[0], (progress) => {
+        if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+          window.webContents.send(iconChannels.acceptProgress, progress);
+        }
+      }));
     handle(iconChannels.loadAccepted, 2, (_window, args) =>
       options.iconCollections!.loadAcceptedSummary(args[0], args[1]));
   }
@@ -257,7 +261,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       }
     }
     for (const channel of Object.values(iconChannels)) {
-      if (channel !== iconChannels.changed) options.ipcMain.removeHandler(channel);
+      if (channel !== iconChannels.changed &&
+          channel !== iconChannels.acceptProgress) options.ipcMain.removeHandler(channel);
     }
   };
 }

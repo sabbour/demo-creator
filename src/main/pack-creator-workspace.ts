@@ -1470,6 +1470,10 @@ export class PackCreatorWorkspaceService {
   >();
   private readonly activePackChoiceRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChoiceRequest>();
   private readonly activeIconDownloads = new WeakMap<ReferenceBrowserWindow, number>();
+  private readonly activeIconDownloadJobs = new WeakMap<
+    ReferenceBrowserWindow,
+    { taskId: string; inventoryHash: string }
+  >();
   private readonly lastIconOwnerIds = new WeakMap<ReferenceBrowserWindow, string>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {
@@ -1597,6 +1601,84 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+  private async beginIconPackDownloadJob(
+    window: ReferenceBrowserWindow,
+    service: PackIconCollectionWorkspaceService,
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    download: {
+      sourceLabel: string;
+      pageUrl: string;
+      inventoryHash: string;
+      expectedCount: number;
+      inventory: PackBrowserIconInventorySummaryV2;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    taskId: string;
+    completion: Promise<PackIconCollectionWorkspaceSnapshotV2>;
+  }> {
+    this.activeIconDownloads.set(window, (this.activeIconDownloads.get(window) ?? 0) + 1);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) controller.abort();
+    let current: PackIconCollectionWorkspaceSnapshotV2;
+    try {
+      current = await service.startPackChatDownloadTask(
+        window,
+        iconWorkspaceBinding(snapshot),
+        "Downloading and checking the icon library.",
+        controller,
+      );
+    } catch (error) {
+      signal?.removeEventListener("abort", cancel);
+      const remaining = (this.activeIconDownloads.get(window) ?? 1) - 1;
+      if (remaining > 0) this.activeIconDownloads.set(window, remaining);
+      else this.activeIconDownloads.delete(window);
+      throw error;
+    }
+    const taskId = current.creationTask!.taskId;
+    this.activeIconDownloadJobs.set(window, {
+      taskId,
+      inventoryHash: download.inventoryHash,
+    });
+    const completion = (async () => {
+      try {
+        if (current.discoveredInventory?.inventoryHash !== download.inventoryHash ||
+            current.assets.length + current.findings.filter((finding) =>
+              finding.message.startsWith("Skipped unsafe SVG ")).length !== download.expectedCount) {
+          current = await service.addBrowserInventory(window, {
+            binding: iconWorkspaceBinding(current),
+            sourceLabel: download.sourceLabel,
+            pageUrl: download.pageUrl,
+            inventoryHash: download.inventoryHash,
+            expectedCount: download.expectedCount,
+          }, { signal: controller.signal });
+          current = await service.setDiscoveredInventory(window, download.inventory);
+        }
+        return await service.buildForAgent(window, iconWorkspaceBinding(current), controller.signal);
+      } catch (error) {
+        const task = service.currentSnapshot(window)?.creationTask;
+        await service.settlePackChatDownloadTask(
+          window,
+          task?.status === "failed" ? task.message : copilotErrorMessage(error),
+          controller.signal.aborted ? "stopped" : "failed",
+        );
+        throw error;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        const remaining = (this.activeIconDownloads.get(window) ?? 1) - 1;
+        if (remaining > 0) this.activeIconDownloads.set(window, remaining);
+        else this.activeIconDownloads.delete(window);
+        if (this.activeIconDownloadJobs.get(window)?.taskId === taskId) {
+          this.activeIconDownloadJobs.delete(window);
+        }
+        service.finishPackChatDownloadTask(window);
+      }
+    })();
+    return { taskId, completion };
+  }
+
   private async acquireAndBuildIconPack(
     window: ReferenceBrowserWindow,
     service: PackIconCollectionWorkspaceService,
@@ -1610,46 +1692,9 @@ export class PackCreatorWorkspaceService {
     },
     signal?: AbortSignal,
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
-    this.activeIconDownloads.set(window, (this.activeIconDownloads.get(window) ?? 0) + 1);
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal?.addEventListener("abort", cancel, { once: true });
-    if (signal?.aborted) controller.abort();
-    try {
-      let current = await service.startPackChatDownloadTask(
-        window,
-        iconWorkspaceBinding(snapshot),
-        "Downloading and checking the icon library.",
-        controller,
-      );
-      if (current.discoveredInventory?.inventoryHash !== download.inventoryHash ||
-          current.assets.length + current.findings.filter((finding) =>
-            finding.message.startsWith("Skipped unsafe SVG ")).length !== download.expectedCount) {
-        current = await service.addBrowserInventory(window, {
-          binding: iconWorkspaceBinding(current),
-          sourceLabel: download.sourceLabel,
-          pageUrl: download.pageUrl,
-          inventoryHash: download.inventoryHash,
-          expectedCount: download.expectedCount,
-        }, { signal: controller.signal });
-        current = await service.setDiscoveredInventory(window, download.inventory);
-      }
-      return await service.buildForAgent(window, iconWorkspaceBinding(current), controller.signal);
-    } catch (error) {
-      const task = service.currentSnapshot(window)?.creationTask;
-      await service.settlePackChatDownloadTask(
-        window,
-        task?.status === "failed" ? task.message : copilotErrorMessage(error),
-        controller.signal.aborted ? "stopped" : "failed",
-      );
-      throw error;
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-      const remaining = (this.activeIconDownloads.get(window) ?? 1) - 1;
-      if (remaining > 0) this.activeIconDownloads.set(window, remaining);
-      else this.activeIconDownloads.delete(window);
-      service.finishPackChatDownloadTask(window);
-    }
+    return (await this.beginIconPackDownloadJob(
+      window, service, snapshot, download, signal,
+    )).completion;
   }
 
   private hasActivePackRun(window: ReferenceBrowserWindow): boolean {
@@ -4675,7 +4720,35 @@ export class PackCreatorWorkspaceService {
           if (!activeChat || activeChat.workspace.kind !== "icons") {
             throw new Error("Request an icon download during an active Pack Chat turn.");
           }
-          return this.withActivePackToolWrite(window, async () => {
+          const existing = activeChat.workspace.service.currentSnapshot(window);
+          if (existing?.creationTask?.status === "running") {
+            const job = this.activeIconDownloadJobs.get(window);
+            if (!job || job.inventoryHash !== downloadInventory.inventoryHash) {
+              throw new Error("Wait for the current icon Pack download task before starting another inventory.");
+            }
+            return JSON.stringify({
+              status: "download_started",
+              taskId: job.taskId,
+              inventoryHash: downloadInventory.inventoryHash,
+              expectedCount: downloadInventory.totalCount,
+              acquiredCount: existing.intakeProgress?.acquired ?? existing.assets.length,
+              built: false,
+            });
+          }
+          if (existing?.discoveredInventory?.inventoryHash === downloadInventory.inventoryHash &&
+              existing.assets.length === downloadInventory.totalCount &&
+              existing.candidate?.status === "validated-candidate") {
+            return JSON.stringify({
+              status: "download_complete",
+              taskId: existing.creationTask?.taskId ?? null,
+              inventoryHash: downloadInventory.inventoryHash,
+              expectedCount: downloadInventory.totalCount,
+              acquiredCount: existing.assets.length,
+              built: true,
+              packageContentHash: existing.candidate.packageContentHash,
+            });
+          }
+          const taskId = await this.withActivePackToolWrite(window, async () => {
             activeChat.requestedDownload = { inventory: downloadInventory, change };
             const service = activeChat.workspace.kind === "icons"
               ? activeChat.workspace.service
@@ -4683,19 +4756,44 @@ export class PackCreatorWorkspaceService {
             if (!service) throw new Error("The icon Pack workspace changed.");
             const snapshot = service.currentSnapshot(window);
             if (!snapshot) throw new Error("The icon Pack workspace changed.");
-            const built = await this.acquireAndBuildIconPack(window, service, snapshot, {
+            const job = await this.beginIconPackDownloadJob(window, service, snapshot, {
               sourceLabel: change.sourceLabel,
               pageUrl: downloadInventory.pageUrl,
               inventoryHash: downloadInventory.inventoryHash,
               expectedCount: downloadInventory.totalCount,
               inventory: downloadInventory,
-            }, signal);
-            return JSON.stringify({
-              status: "downloaded_and_built",
-              acquiredCount: built.assets.length,
-              built: true,
-              packageContentHash: built.candidate?.packageContentHash ?? null,
             });
+            void job.completion.then(async (built) => {
+              if (activeChat.mode !== "autopilot" || !built.candidate?.packageContentHash) return;
+              try {
+                const record = await service.acceptLibrary(window, {
+                  binding: iconWorkspaceBinding(built),
+                  packageContentHash: built.candidate.packageContentHash,
+                });
+                await this.appendContinuationNote(
+                  window,
+                  built.workspaceId,
+                  activeChat.review.reviewId,
+                  `Autopilot accepted and saved icon Pack version ${record.version} to the Pack library.`,
+                );
+              } catch (error) {
+                await this.appendContinuationNote(
+                  window,
+                  built.workspaceId,
+                  activeChat.review.reviewId,
+                  `Autopilot built the icon Pack, but could not accept it automatically: ${copilotErrorMessage(error)}`,
+                );
+              }
+            }, () => undefined).catch(() => undefined);
+            return job.taskId;
+          });
+          return JSON.stringify({
+            status: "download_started",
+            taskId,
+            inventoryHash: downloadInventory.inventoryHash,
+            expectedCount: downloadInventory.totalCount,
+            acquiredCount: 0,
+            built: false,
           });
         },
       ),
@@ -7709,6 +7807,16 @@ export class PackCreatorWorkspaceService {
     }
     this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
     active.controller.abort();
+    if (active.workspace.kind === "icons" && active.requestedDownload) {
+      const snapshot = active.workspace.service.currentSnapshot(window);
+      if (snapshot?.creationTask?.status === "running") {
+        await active.workspace.service.stopCreationTask(
+          window,
+          iconWorkspaceBinding(snapshot),
+          snapshot.creationTask.taskId,
+        ).catch(() => undefined);
+      }
+    }
     if (active.completion) void active.completion.catch(() => undefined);
     if (this.activePackChatRequests.get(window) === active) {
       this.activePackChatRequests.delete(window);
@@ -9992,7 +10100,7 @@ export class PackCreatorWorkspaceService {
     if (active?.workspace.kind === "icons" &&
         active.review.binding.workspaceId === snapshot.workspaceId &&
         active.review.binding.expectedWorkspaceRevision !== snapshot.revision) {
-      if (active.selfCommitDepth) {
+      if (active.selfCommitDepth || this.activeIconDownloads.has(window)) {
         this.refreshActivePackChatBinding(window, { kind: "icons", service: active.workspace.service });
       } else {
         this.options.downloadSources?.cancelActiveForPack(snapshot.workspaceId);

@@ -229,6 +229,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   acceptPackIconCollection(request: import("./pack-icon-collection.js").PackIconCollectionLibraryAcceptanceV2): Promise<import("./packs.js").PackLibraryRecordV1>;
   loadAcceptedPackIconCollection(packId: string, version: string): Promise<import("./pack-icon-collection.js").PackIconCollectionAcceptedSummaryV2 | null>;
   onPackIconCollectionChanged(listener: (snapshot: import("./pack-icon-collection.js").PackIconCollectionBrowserSnapshotV2 | import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2) => void): () => void;
+  onPackIconAcceptanceProgress(listener: (progress: import("./pack-icon-collection-ipc.js").PackIconCollectionAcceptanceProgress) => void): () => void;
   loadPackWorkspace(workspaceId: string): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   getPackWorkspace(): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   sendPackCreatorCommand(command: import("./pack-creator.js").PackCreatorCommandV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;

@@ -67,6 +67,6 @@ Pack setup does not have the download-file tools. In Pack setup, fill the scope 
 
 The host acquires original SVG markup for inline SVG and downloads original SVG files for SVG image sources. Never replace an available SVG with a screenshot or raster. The host reuses the Pack's site approval or shows one inline “Allow for this Pack” card.
 
-Call `pack_download_icons` exactly once with the `inventoryHash` for the whole requested library, up to 10,000 icons. When intake returns `download_queued`, do not call any more tools. Return your final answer now with `changeSet: null`; the host downloads, builds, and shows the icons on the Editor canvas after it. Icon Pack workspace chat returns `downloaded_and_built` after acquisition and build, and must then return its final answer without more tools.
+Call `pack_download_icons` exactly once with the `inventoryHash` for the whole requested library, up to 10,000 icons. When intake returns `download_queued`, do not call any more tools. Return your final answer now with `changeSet: null`; the host downloads, builds, and shows the icons on the Editor canvas after it. Icon Pack workspace chat returns `download_started` with the host task ID and expected count. The host task continues after the tool call and Canvas reports its progress; return the final chat status without more tools.
 
 Do not create an acquisition choice card, ask the author to type “Approved,” call `pack_build`, or poll for download progress. Use the full library by default for an icon library URL.

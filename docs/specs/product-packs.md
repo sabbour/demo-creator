@@ -19,8 +19,12 @@ Acceptance is Planned.
    the Pack in Chat. Build and refine it in the Pack child session.
 2. Approve each new site once with **Allow for this Pack**.
 3. The agent finds the requested icons or components, downloads the assets,
-   and builds the Pack. Assets are usable as soon as download and safety
-   checks succeed.
+   and builds the Pack. For a full icon library, the download tool returns a
+   host task ID after the task starts. That host task continues independently
+   of the Copilot tool call, reports progress through Pack task state, and
+   saves the complete collected icon set before it builds the Pack. A build
+   failure keeps the collected, checked icons in the Pack draft for recovery.
+   Assets are usable as soon as download and safety checks succeed.
 4. The app saves the Pack automatically. In **Interactive** mode, explicit
    library acceptance, publishing, and rights declarations stay separate
    author actions; in **Autopilot** mode, a Pack that passes all host

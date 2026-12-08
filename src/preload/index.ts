@@ -170,6 +170,11 @@ const api: DesktopApi = {
     ipcRenderer.on(iconPackChannels.changed, handler);
     return () => ipcRenderer.removeListener(iconPackChannels.changed, handler);
   },
+  onPackIconAcceptanceProgress: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: import("../shared/pack-icon-collection-ipc.js").PackIconCollectionAcceptanceProgress) => listener(progress);
+    ipcRenderer.on(iconPackChannels.acceptProgress, handler);
+    return () => ipcRenderer.removeListener(iconPackChannels.acceptProgress, handler);
+  },
   loadPackWorkspace: (id) => ipcRenderer.invoke(packChannels.load, id),
   getPackWorkspace: () => ipcRenderer.invoke(packChannels.current),
   sendPackCreatorCommand: (command) => ipcRenderer.invoke(packChannels.command, command),

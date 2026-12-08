@@ -1477,7 +1477,7 @@ test("Pack navigation preserves a live shared browser and reserves close for the
   assert.match(source, /async function closePackWorkspace[\s\S]*if \(liveBrowserId\) \{[\s\S]*\} else if \(workspaceSnapshot/);
   assert.match(source, /Close browser"[\s\S]*closeM1dReferenceBrowser\(true\)/);
   assert.match(source, /async function closePackWorkspace[\s\S]*if \(appExit\)[\s\S]*closeM1dReferenceBrowser\(true\)/);
-  assert.match(source, /beforeCloseWorkspace[\s\S]*appExit \|\| !liveAgentBrowserId\(\)[\s\S]*closeM1dReferenceBrowser\(appExit\)/);
+  assert.match(source, /beforeCloseWorkspace[\s\S]*appExit \|\| !liveAgentBrowserId\(\)[\s\S]*closeM1dReferenceBrowser\(true\)/);
   assert.match(source, /openSidebarPack[\s\S]*liveBrowserIdForPackWorkspace[\s\S]*openPackWorkspaceAction\(preserveLiveBrowserId\)/);
   assert.match(source, /openConversationRecord[\s\S]*liveBrowserIdForPackWorkspace[\s\S]*openPackWorkspaceAction\(preserveLiveBrowserId/);
 });

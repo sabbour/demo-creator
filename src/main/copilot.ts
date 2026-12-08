@@ -2874,13 +2874,10 @@ export class CopilotService {
         void this.diagnostics.recordToolCall(runId, call, { taskName, modelId }).catch(() =>
           console.error(diagnosticLoggingNotices.failed)
         );
-        if (!call.success && this.activeRequestUsesBrowserTools &&
-            typeof call.error === "string" &&
-            /External tool request received no response within \d+ seconds/i.test(call.error)) {
+        if (!call.success &&
+            call.error === "The browser tool timed out waiting for site access. Allow access and retry.") {
           this.packToolTimeoutListener?.();
-          this.abortForPendingOriginApproval(
-            "The browser tool timed out waiting for site access. Allow access and retry.",
-          );
+          this.abortForPendingOriginApproval(call.error);
         }
       });
       if (agentMismatchError) {
@@ -3454,7 +3451,6 @@ export function isPendingOriginApprovalError(error: unknown): boolean {
   if (error instanceof PendingOriginApprovalError) return true;
   if (!(error instanceof Error)) return false;
   return /^Waiting for you to allow .+Allow access and retry\.$/iu.test(error.message) ||
-    /External tool request received no response within \d+ seconds/iu.test(error.message) ||
     error.message === "The browser tool timed out waiting for site access. Allow access and retry.";
 }
 

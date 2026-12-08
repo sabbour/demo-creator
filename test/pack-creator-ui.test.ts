@@ -605,6 +605,7 @@ function createMounted(options: {
   getPackChatState?: PackCreatorOptions["getPackChatState"];
   onPackChatStateChange?: PackCreatorOptions["onPackChatStateChange"];
   onPackLibraryChange?: PackCreatorOptions["onPackLibraryChange"];
+  onPackIconAcceptanceProgress?: PackCreatorOptions["onPackIconAcceptanceProgress"];
   onAcceptedPackChange?: PackCreatorOptions["onAcceptedPackChange"];
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
@@ -618,6 +619,8 @@ function createMounted(options: {
   let unsubscribeCount = 0;
   const commands: PackCreatorCommandV1[] = [];
   let iconChangeListener: ((snapshot: PackIconCollectionWorkspaceSnapshotV2) => void) | null = null;
+  let iconAcceptanceProgressListener:
+    Parameters<NonNullable<PackCreatorOptions["onPackIconAcceptanceProgress"]>>[0] | null = null;
   const api: PackCreatorOptions["api"] = {
     listPackDependencies: options.listPackDependencies ?? (async () => []),
     listPackDependents: async () => [],
@@ -860,6 +863,14 @@ function createMounted(options: {
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
     ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
     ...(options.onPackLibraryChange ? { onPackLibraryChange: options.onPackLibraryChange } : {}),
+    onPackIconAcceptanceProgress: (listener) => {
+      iconAcceptanceProgressListener = listener;
+      const unsubscribe = options.onPackIconAcceptanceProgress?.(listener);
+      return () => {
+        if (iconAcceptanceProgressListener === listener) iconAcceptanceProgressListener = null;
+        unsubscribe?.();
+      };
+    },
     ...(options.onPackDeleted ? { onPackDeleted: options.onPackDeleted } : {}),
     ...(options.onAcceptedPackChange ? { onAcceptedPackChange: options.onAcceptedPackChange } : {}),
     ...(options.onFocusPackChat ? { onFocusPackChat: options.onFocusPackChat } : {}),
@@ -902,6 +913,13 @@ function createMounted(options: {
     },
     emitIcon(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
       iconChangeListener?.(snapshot);
+    },
+    emitIconAcceptanceProgress(
+      progress: Parameters<
+        NonNullable<PackCreatorOptions["onPackIconAcceptanceProgress"]>
+      >[0] extends (value: infer T) => void ? T : never,
+    ) {
+      iconAcceptanceProgressListener?.(progress);
     },
   };
 }
@@ -2255,6 +2273,113 @@ test("validated icon candidate can be accepted from the contact sheet", async (t
     element.tagName === "button" && element.textContent === "Accept Pack"), false);
 });
 
+test("icon acceptance shows matching live progress and ignores other or late progress", async (t) => {
+  const snapshot = makeIconSnapshot("icon-contact-sheet-progress");
+  addIconAssets(snapshot, 1);
+  const packageContentHash = "b".repeat(64);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-progress",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash,
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-progress",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-progress", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-progress"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+  const acceptance = deferred<Awaited<
+    ReturnType<PackCreatorOptions["api"]["acceptPackIconCollection"]>
+  >>();
+  const record = {
+    schemaVersion: 1 as const,
+    packId: "product-icon-progress",
+    version: "1.0.0",
+    contentHash: packageContentHash,
+    status: "accepted" as const,
+    packageLocator: `pack-${"b".repeat(48)}`,
+    acceptance: {
+      actor: "local-author" as const,
+      authorId: "local-author",
+      acceptedAt: "2026-12-08T00:00:00.000Z",
+      contentHash: packageContentHash,
+    },
+    inspectedValidationHashes: [],
+  };
+  let listCalls = 0;
+  const libraryChanges: string[] = [];
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    listAcceptedPacks: async () => {
+      listCalls += 1;
+      return [];
+    },
+    acceptPackIconCollection: async () => acceptance.promise,
+    onPackLibraryChange: (source) => libraryChanges.push(source),
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  assert.equal(listCalls, 1);
+
+  findButton(mounted.root, "Accept Pack").click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Accepting this exact icon Pack version/u);
+
+  mounted.emitIconAcceptanceProgress({
+    workspaceId: "another-workspace",
+    packageContentHash,
+    stage: "checking",
+    completed: 1,
+    total: 4,
+    message: "Checking another Pack.",
+  });
+  mounted.emitIconAcceptanceProgress({
+    workspaceId: snapshot.workspaceId,
+    packageContentHash: "c".repeat(64),
+    stage: "writing",
+    completed: 2,
+    total: 4,
+    message: "Writing another version.",
+  });
+  assert.doesNotMatch(mounted.root.textContent, /Checking another Pack|Writing another version/u);
+
+  mounted.emitIconAcceptanceProgress({
+    workspaceId: snapshot.workspaceId,
+    packageContentHash,
+    stage: "verifying",
+    completed: 3,
+    total: 4,
+    message: "Verifying the accepted icon Pack.",
+  });
+  assert.match(mounted.root.textContent, /Verifying the accepted icon Pack/u);
+
+  acceptance.resolve(record);
+  await flushPromises();
+  assert.equal(listCalls, 1);
+  assert.deepEqual(libraryChanges, ["accepted"]);
+
+  mounted.emitIconAcceptanceProgress({
+    workspaceId: snapshot.workspaceId,
+    packageContentHash,
+    stage: "saving",
+    completed: 4,
+    total: 4,
+    message: "Late progress must be ignored.",
+  });
+  assert.doesNotMatch(mounted.root.textContent, /Late progress must be ignored/u);
+});
+
 test("a matching accepted icon version opens with an accepted state", async (t) => {
   const snapshot = makeIconSnapshot("icon-contact-sheet-accepted");
   addIconAssets(snapshot, 1);
@@ -2335,6 +2460,48 @@ test("an active icon Pack Chat shows Working before asset creation starts", () =
   snapshot.creationTask = null;
   assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, true), "Working");
   assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, false), "Not started");
+});
+
+test("a validated icon candidate is Ready despite an older failure unless work is active", () => {
+  const snapshot = makeIconSnapshot("icon-chat-candidate");
+  addIconAssets(snapshot, 1);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-ready",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash: "b".repeat(64),
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-ready",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-ready", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-ready"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, true), "Ready");
+  snapshot.creationTask = makeTask(makeSnapshot(snapshot.workspaceId, 1, null), {
+    taskId: "task-icon-building-new-candidate",
+    status: "running",
+    stage: "checking-icons",
+    message: "Building the next candidate.",
+  });
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, true, true), "Building");
+  snapshot.creationTask = { ...snapshot.creationTask, status: "failed" };
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, true, true), "Working");
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, true), "Ready");
+
+  snapshot.candidate = { ...snapshot.candidate, packageContentHash: null };
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, true), "Failed");
 });
 
 test("failed and stopped icon creation remain terminal until a new Pack Chat starts", () => {
@@ -4039,6 +4206,52 @@ test("a failed Pack Chat build no longer leaves the icon header in Building stat
   assert.equal(mounted.root.querySelector(".pack-sheet-overflow"), null);
 });
 
+test("an icon header offers a validated candidate as Ready after an older chat failure", async (t) => {
+  const snapshot = makeIconSnapshot("icon-workspace-ready-after-failure");
+  addIconAssets(snapshot, 1);
+  snapshot.candidate = {
+    candidateId: "candidate-icon-ready-after-failure",
+    revision: 1,
+    contentHash: "a".repeat(64),
+    packageContentHash: "b".repeat(64),
+    status: "validated-candidate",
+    output: {
+      schemaVersion: 2,
+      kind: "icon-collection",
+      identity: {
+        packId: "product-icon-ready-after-failure",
+        version: "1.0.0",
+        name: "Icon Collection",
+        product: { productId: "product-icon-ready-after-failure", name: "Icon Collection" },
+      },
+      components: [],
+      files: [],
+      selectedEvidenceIds: ["evidence-icon-ready-after-failure"],
+      selectedAssetIds: [snapshot.assets[0]!.assetId],
+    },
+    validation: [],
+  };
+  const chatState = makePackChatState(snapshot.workspaceId);
+  chatState.messages = [{
+    messageId: "message-old-failure",
+    requestId: "request-old-failure",
+    role: "assistant",
+    status: "failed",
+    text: "An earlier icon build failed.",
+    createdAt: "2026-11-25T12:00:00.000Z",
+  } as never];
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    getPackChatState: () => chatState,
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Ready/u);
+  assert.doesNotMatch(mounted.root.textContent, /Failed/u);
+  assert.ok(findButton(mounted.root, "Accept Pack"));
+});
+
 test("an empty icon workspace with no creation task is Not started", async (t) => {
   const mounted = createMounted({
     getPackIconCollection: async () => makeIconSnapshot("icon-workspace-not-started"),
@@ -4090,6 +4303,78 @@ test("workspace changes reach the reference view and close waits for browser cle
   assert.equal(closes, 1);
   assert.equal(changes.at(-1), null);
   mounted.dispose();
+});
+
+test("idle Pack exit explicitly closes a shared browser after a pending operation", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "runM1dBrowserOperation",
+    "closeM1dReferenceBrowser",
+  ]);
+  const declarations = file.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name && names.has(statement.name.text));
+  assert.equal(declarations.length, 2);
+  assert.match(
+    source,
+    /beforeCloseWorkspace[\s\S]*!liveAgentBrowserId\(\)[\s\S]*closeM1dReferenceBrowser\(true\)/u,
+  );
+
+  const closeCode = ts.transpileModule(
+    declarations.map((statement) => statement.getText()).join("\n"),
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const calls: boolean[] = [];
+  let pendingOperation = false;
+  const context = {
+    m1dReferenceBrowserState: { kind: "ready", browserId: "shared-browser" },
+    m1dBrowserAgentState: { sharing: true, browserId: "shared-browser" },
+    m1dBrowserOperationPending: pendingOperation,
+    m1dBrowserOperationPromise: pending,
+    m1dBrowserPaneOpen: true,
+    m1dBrowserTabActive: true,
+    m1dBrowserNotice: "",
+    m1dBrowserCleanup: { remember: () => {}, complete: () => {} },
+    updateM1dReferenceBrowserPanel: () => {},
+    updateM1dCleanupButton: () => {},
+    clearM1dPageData: () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    rendererErrorText: (error: unknown) => String(error),
+    packScreen: true,
+    packChatWorkspaceSnapshot: { workspaceId: "pack-idle" },
+    liveAgentBrowserId: () => null,
+    flushPackChatDraft: async () => {},
+    m1dBrowserOpening: null,
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          close: async (_browserId: string, explicit: boolean) => {
+            calls.push(explicit);
+            return { kind: "closed" };
+          },
+        },
+      },
+    },
+    canvasTabs: { querySelector: () => null },
+    canvasTitle: { tabIndex: 0, focus: () => {} },
+  };
+  const helpers = runInNewContext(
+    `${closeCode}; ({ closeM1dReferenceBrowser })`,
+    context,
+  ) as { closeM1dReferenceBrowser(explicit?: boolean): Promise<void> };
+
+  context.m1dBrowserOperationPending = true;
+  const closing = helpers.closeM1dReferenceBrowser(true);
+  await Promise.resolve();
+  assert.deepEqual(calls, []);
+  release();
+  context.m1dBrowserOperationPending = false;
+  await closing;
+  assert.deepEqual(calls, [true]);
+  assert.equal(context.m1dReferenceBrowserState, null);
 });
 
 test("failed browser cleanup keeps the workspace open", async () => {

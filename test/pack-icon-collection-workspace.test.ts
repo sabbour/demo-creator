@@ -296,11 +296,23 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
   const packagedPath = candidateSnapshot.candidate!.output.selectedAssetIds[0]!;
   assert.equal(packagedPath, assetId);
 
+  const progress: Array<{
+    workspaceId: string;
+    packageContentHash: string;
+    stage: string;
+  }> = [];
   const accepted = await context.service.acceptLibrary(window, {
     binding: binding(candidateSnapshot),
     packageContentHash: candidateSnapshot.candidate!.packageContentHash!,
-  });
+  }, (event) => progress.push(event));
   assert.equal(accepted.contentHash, candidateSnapshot.candidate!.packageContentHash);
+  assert.deepEqual(
+    progress.filter((event, index) => event.stage !== progress[index - 1]?.stage).map((event) => event.stage),
+    ["checking", "writing", "verifying", "saving"],
+  );
+  assert.ok(progress.every((event) =>
+    event.workspaceId === candidateSnapshot.workspaceId &&
+    event.packageContentHash === candidateSnapshot.candidate!.packageContentHash));
   const acceptedSnapshot = context.service.currentSnapshot(window);
   assert.equal(acceptedSnapshot?.creationTask?.status, "completed");
   assert.equal(acceptedSnapshot?.creationTask?.pauseReason, null);

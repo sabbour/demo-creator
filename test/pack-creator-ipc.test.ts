@@ -16,7 +16,14 @@ function harness(onChanged?: () => void) {
   const handlers = new Map<string, TestHandler>();
   const removed: string[] = [];
   const calls: Array<{ name: string; args: unknown[] }> = [];
-  const window = { isDestroyed: () => false } as unknown as ReferenceBrowserWindow;
+  const sent: Array<{ channel: string; value: unknown }> = [];
+  const window = {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, value: unknown) => sent.push({ channel, value }),
+    },
+  } as unknown as ReferenceBrowserWindow;
   const workspaces = {
     createSaved: (...args: unknown[]) => { calls.push({ name: "create", args }); return "created"; },
     load: (...args: unknown[]) => { calls.push({ name: "load", args }); return "loaded"; },
@@ -66,7 +73,12 @@ function harness(onChanged?: () => void) {
     removeAssets: (...args: unknown[]) => { calls.push({ name: "iconRemoveAssets", args }); return "icon-removed"; },
     restoreAssets: (...args: unknown[]) => { calls.push({ name: "iconRestoreAssets", args }); return "icon-restored"; },
     safetyPage: (...args: unknown[]) => { calls.push({ name: "iconSafetyPage", args }); return "icon-safety-page"; },
-    acceptLibrary: (...args: unknown[]) => { calls.push({ name: "iconAcceptLibrary", args }); return "icon-accepted"; },
+    acceptLibrary: (...args: unknown[]) => {
+      calls.push({ name: "iconAcceptLibrary", args });
+      const progress = args[2] as ((value: unknown) => void) | undefined;
+      progress?.({ stage: "checking", completed: 0, total: 1, message: "Checking icons..." });
+      return "icon-accepted";
+    },
     loadAcceptedPack: (...args: unknown[]) => { calls.push({ name: "iconLoadAccepted", args }); return "icon-accepted-loaded"; },
     loadAcceptedSummary: (...args: unknown[]) => { calls.push({ name: "iconLoadAccepted", args }); return "icon-accepted-loaded"; },
   } as unknown as PackIconCollectionWorkspaceService;
@@ -84,18 +96,20 @@ function harness(onChanged?: () => void) {
     ...(onChanged ? { onChanged } : {}),
   };
   const unregister = registerPackCreatorIpc(options);
-  return { handlers, removed, calls, window, unregister };
+  return { handlers, removed, calls, window, sent, unregister };
 }
 
 test("registers trusted Pack IPC calls with exact channel arguments", async () => {
-  const { handlers, calls, window, unregister, removed } = harness();
+  const { handlers, calls, window, sent, unregister, removed } = harness();
   assert.deepEqual([...handlers.keys()].sort(), [
     ...Object.values(packCreatorIpcChannels).filter((channel) =>
       channel !== packCreatorIpcChannels.changed &&
       channel !== packCreatorIpcChannels.intakeChanged &&
       channel !== packCreatorIpcChannels.chatActiveRequestChanged &&
       channel !== packCreatorIpcChannels.chatToolStatusChanged),
-    ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
+    ...Object.values(packIconCollectionIpcChannels).filter((channel) =>
+      channel !== packIconCollectionIpcChannels.changed &&
+      channel !== packIconCollectionIpcChannels.acceptProgress),
   ].sort());
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
     "trusted",
@@ -274,6 +288,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "icon-workspace-1" }, packageContentHash: "a".repeat(64) },
   ), "icon-accepted");
+  assert.deepEqual(sent, [{
+    channel: packIconCollectionIpcChannels.acceptProgress,
+    value: { stage: "checking", completed: 0, total: 1, message: "Checking icons..." },
+  }]);
   assert.equal(await handlers.get(packIconCollectionIpcChannels.loadAccepted)!(
     "trusted",
     "icon-pack",
@@ -310,7 +328,9 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
       channel !== packCreatorIpcChannels.changed &&
       channel !== packCreatorIpcChannels.intakeChanged &&
       channel !== packCreatorIpcChannels.chatToolStatusChanged),
-    ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
+    ...Object.values(packIconCollectionIpcChannels).filter((channel) =>
+      channel !== packIconCollectionIpcChannels.changed &&
+      channel !== packIconCollectionIpcChannels.acceptProgress),
   ].sort());
 });
 

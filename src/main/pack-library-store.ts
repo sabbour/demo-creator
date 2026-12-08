@@ -132,6 +132,13 @@ interface PackLibraryPackageContents {
   files: PackDraftPackageV1["files"];
 }
 
+export type PackIconCollectionAcceptanceInternalProgress = {
+  stage: "checking" | "writing" | "verifying" | "saving";
+  completed: number;
+  total: number;
+  message: string;
+};
+
 const nodeFileSystem: PackLibraryFileSystem = {
   mkdir: (directory, options) => mkdir(directory, options),
   readdir: async (directory) => readdir(directory, { withFileTypes: true }),
@@ -151,6 +158,33 @@ function hash(bytes: Uint8Array): string {
 
 function isMissing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function createProgressReporter(
+  stage: PackIconCollectionAcceptanceInternalProgress["stage"],
+  total: number,
+  label: string,
+  onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
+): (completed: number) => void {
+  let lastSentAt = -Infinity;
+  let lastCompleted = -1;
+  return (completed) => {
+    const now = Date.now();
+    if (completed !== 0 && completed !== total &&
+        (now - lastSentAt < 100 || completed === lastCompleted)) return;
+    lastSentAt = now;
+    lastCompleted = completed;
+    onProgress?.({
+      stage,
+      completed,
+      total,
+      message: `${label} (${completed.toLocaleString("en-US")} of ${total.toLocaleString("en-US")})...`,
+    });
+  };
 }
 
 async function renameWithWindowsRetry(
@@ -183,52 +217,69 @@ function validationHashes(manifest: PackManifestV1, sha256: PackSha256V1) {
   }));
 }
 
-function inspectIconDraft(
+async function inspectIconDraft(
   draft: PackIconCollectionDraftPackageV2,
   sha256: PackSha256V1,
-): { manifest: PackManifestV2IconCollection; contentHash: string } {
+  onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
+): Promise<{ manifest: PackManifestV2IconCollection; contentHash: string }> {
   const manifestBytes = new TextEncoder().encode(draft.manifestYaml);
   const parsed = parsePackManifestYamlForFormat(draft.manifestYaml, sha256);
   if (parsed.schemaVersion !== 2 || parsed.kind !== "icon-collection") {
     throw new Error("The Pack is not an icon collection.");
   }
   const manifest = validatePackManifestV2IconCollection(parsed, sha256);
+  const reportChecking = createProgressReporter("checking", manifest.assets.length, "Checking icons", onProgress);
+  reportChecking(0);
   if (JSON.stringify(manifest) !== JSON.stringify(draft.manifest)) {
     throw new Error("The icon Pack manifest changed during inspection.");
   }
   const files = new Map<string, Uint8Array>();
-  for (const file of draft.files) {
-    const filePath = packPathSchema.parse(file.path);
-    if (files.has(filePath)) throw new Error("The icon Pack contains a duplicate file.");
-    files.set(filePath, file.bytes);
+  for (let offset = 0; offset < draft.files.length; offset += 256) {
+    const chunk = draft.files.slice(offset, offset + 256);
+    for (const file of chunk) {
+      const filePath = packPathSchema.parse(file.path);
+      if (files.has(filePath)) throw new Error("The icon Pack contains a duplicate file.");
+      files.set(filePath, file.bytes);
+    }
+    await yieldToEventLoop();
   }
   if (files.size !== manifest.files.length) throw new Error("The icon Pack file inventory is incomplete.");
-  for (const file of manifest.files) {
-    const bytes = files.get(file.path);
-    if (!bytes || bytes.byteLength !== file.byteCount || sha256(bytes) !== file.sha256) {
-      throw new Error(`The icon Pack file "${file.path}" changed.`);
+  for (let offset = 0; offset < manifest.files.length; offset += 256) {
+    const chunk = manifest.files.slice(offset, offset + 256);
+    for (const file of chunk) {
+      const bytes = files.get(file.path);
+      if (!bytes || bytes.byteLength !== file.byteCount || sha256(bytes) !== file.sha256) {
+        throw new Error(`The icon Pack file "${file.path}" changed.`);
+      }
     }
+    await yieldToEventLoop();
   }
   const originalFiles = new Map(manifest.files
     .filter((file) => file.role === "icon-original")
     .map((file) => [file.path, files.get(file.path)!]));
   const inventory = new Map(manifest.files.map((file) => [file.path, file]));
   const receiptByEvidenceId = new Map(manifest.references.map((entry) => [entry.evidenceId, entry]));
-  for (const asset of manifest.assets) {
-    const receipt = receiptByEvidenceId.get(asset.evidenceId)!;
-    const original = originalFiles.get(receipt.filePath);
-    const packaged = files.get(asset.filePath);
-    const originalMetadata = inventory.get(receipt.filePath);
-    if (!original || !packaged) throw new Error("An icon Pack asset file is missing.");
-    if (originalMetadata?.mime === "image/svg+xml") {
-      const prefix = `icon-${sha256(new TextEncoder().encode(asset.assetId)).slice(0, 16)}`;
-      if (!Buffer.from(transformSafeSvgIds(Buffer.from(original), prefix)).equals(Buffer.from(packaged))) {
-        throw new Error(`The transformed SVG "${asset.filePath}" does not match its original.`);
+  for (let offset = 0; offset < manifest.assets.length; offset += 32) {
+    const chunk = manifest.assets.slice(offset, offset + 32);
+    for (const asset of chunk) {
+      const receipt = receiptByEvidenceId.get(asset.evidenceId)!;
+      const original = originalFiles.get(receipt.filePath);
+      const packaged = files.get(asset.filePath);
+      const originalMetadata = inventory.get(receipt.filePath);
+      if (!original || !packaged) throw new Error("An icon Pack asset file is missing.");
+      if (originalMetadata?.mime === "image/svg+xml") {
+        const prefix = `icon-${sha256(new TextEncoder().encode(asset.assetId)).slice(0, 16)}`;
+        if (!Buffer.from(transformSafeSvgIds(Buffer.from(original), prefix)).equals(Buffer.from(packaged))) {
+          throw new Error(`The transformed SVG "${asset.filePath}" does not match its original.`);
+        }
+      } else if (!Buffer.from(original).equals(Buffer.from(packaged))) {
+        throw new Error(`The packaged icon "${asset.filePath}" does not match its original.`);
       }
-    } else if (!Buffer.from(original).equals(Buffer.from(packaged))) {
-      throw new Error(`The packaged icon "${asset.filePath}" does not match its original.`);
     }
+    reportChecking(offset + chunk.length);
+    await yieldToEventLoop();
   }
+  reportChecking(manifest.assets.length);
   return {
     manifest,
     contentHash: computePackContentHashV2IconCollection(manifestBytes, manifest.files, sha256),
@@ -399,7 +450,7 @@ export class PackLibraryStore {
           (draft as PackDraftPackageV1).files,
         );
       } else {
-        const inspected = inspectIconDraft(draft as PackIconCollectionDraftPackageV2, this.sha256);
+        const inspected = await inspectIconDraft(draft as PackIconCollectionDraftPackageV2, this.sha256);
         contentHash = inspected.contentHash;
         inspectedValidationHashes = inspected.manifest.validation.map((validation) => ({
           validationId: validation.validationId,
@@ -485,7 +536,7 @@ export class PackLibraryStore {
           validatePackLibraryRecord(record, inspected, this.sha256);
         } else {
           const installed = await this.readIconPackage(packageDirectory);
-          const inspected = inspectIconDraft(installed, this.sha256);
+          const inspected = await inspectIconDraft(installed, this.sha256);
           validateIconLibraryRecord(record, inspected.manifest, inspected.contentHash, this.sha256);
         }
         await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(record), "utf8"), signal);
@@ -507,8 +558,9 @@ export class PackLibraryStore {
     authorId: string,
     acceptedAt: string,
     signal?: AbortSignal,
+    onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
   ): Promise<PackLibraryRecordV1> {
-    const inspected = inspectIconDraft(draft, this.sha256);
+    const inspected = await inspectIconDraft(draft, this.sha256, onProgress);
     if (inspected.contentHash !== expectedContentHash) {
       throw new Error("The icon Pack changed before library acceptance.");
     }
@@ -543,12 +595,12 @@ export class PackLibraryStore {
       const existingRecordBytes = await this.readRegularFile(recordPath);
       if (existingRecordBytes) {
         const existing = packLibraryRecordSchemaV1.parse(JSON.parse(existingRecordBytes.toString("utf8")));
-        const stored = await this.readIconPackage(packageDirectory);
-        const storedInspection = inspectIconDraft(stored, this.sha256);
-        validateIconLibraryRecord(existing, storedInspection.manifest, storedInspection.contentHash, this.sha256);
         if (existing.contentHash !== inspected.contentHash) {
           throw new Error("A different Pack version is already accepted.");
         }
+        await this.resolveRegularDirectory(packageDirectory);
+        await this.verifyStagedIconPackage(packageDirectory, draft);
+        validateIconLibraryRecord(existing, manifest, inspected.contentHash, this.sha256);
         return existing;
       }
 
@@ -557,20 +609,19 @@ export class PackLibraryStore {
       await this.ensureDirectory(this.stagingRoot);
       const existingPackage = await this.readIconPackageIfPresent(packageDirectory);
       if (existingPackage) {
-        const existingInspection = inspectIconDraft(existingPackage, this.sha256);
-        if (existingInspection.contentHash !== inspected.contentHash) {
+        await this.resolveRegularDirectory(packageDirectory);
+        try {
+          await this.verifyStagedIconPackage(packageDirectory, draft);
+        } catch {
           throw new Error("An incomplete icon Pack package already uses this version.");
         }
       } else {
         const stage = path.join(this.stagingRoot, `${key}-${randomUUID()}`);
         await this.ensureDirectory(stage);
         try {
-          await this.writeIconPackage(stage, draft, signal);
-          const staged = await this.readIconPackage(stage);
-          const stagedInspection = inspectIconDraft(staged, this.sha256);
-          if (stagedInspection.contentHash !== inspected.contentHash) {
-            throw new Error("The staged icon Pack did not verify.");
-          }
+          await this.resolveRegularDirectory(stage);
+          await this.writeIconPackage(stage, draft, signal, onProgress, true);
+          await this.verifyStagedIconPackage(stage, draft, signal, onProgress);
           if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
           await renameWithWindowsRetry(this.fileSystem, stage, packageDirectory);
         } catch (error) {
@@ -580,6 +631,12 @@ export class PackLibraryStore {
       }
 
       if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      onProgress?.({
+        stage: "saving",
+        completed: 0,
+        total: 1,
+        message: "Saving Pack to library...",
+      });
       await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(validatedRecord), "utf8"), signal);
       return validatedRecord;
     } finally {
@@ -598,7 +655,7 @@ export class PackLibraryStore {
       throw new Error("The accepted icon Pack identity is invalid.");
     }
     const stored = await this.readIconPackage(path.join(this.packageRoot, key));
-    const inspected = inspectIconDraft(stored, this.sha256);
+    const inspected = await inspectIconDraft(stored, this.sha256);
     const validated = validateIconLibraryRecord(record, inspected.manifest, inspected.contentHash, this.sha256);
     return { ...stored, manifest: inspected.manifest, record: validated };
   }
@@ -1398,8 +1455,21 @@ export class PackLibraryStore {
     directory: string,
     draft: PackIconCollectionDraftPackageV2,
     signal?: AbortSignal,
+    onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
+    skipReadBack = false,
   ): Promise<void> {
-    await this.writeRegularFile(path.join(directory, "manifest.yaml"), new TextEncoder().encode(draft.manifestYaml));
+    const total = draft.files.length + 1;
+    const reportWriting = createProgressReporter("writing", total, "Writing Pack files", onProgress);
+    reportWriting(0);
+    const manifestTarget = path.join(directory, "manifest.yaml");
+    this.assertTargetInside(path.resolve(directory), manifestTarget);
+    await this.writeRegularFile(
+      manifestTarget,
+      new TextEncoder().encode(draft.manifestYaml),
+      !skipReadBack,
+    );
+    let completed = 1;
+    reportWriting(completed);
     const directories = new Set<string>();
     for (const file of draft.files) {
       const filePath = packPathSchema.parse(file.path);
@@ -1414,9 +1484,80 @@ export class PackLibraryStore {
       await Promise.all(chunk.map(async (file) => {
         const filePath = packPathSchema.parse(file.path);
         const target = path.join(directory, ...filePath.split("/"));
-        await this.writeRegularFile(target, file.bytes);
+        this.assertTargetInside(path.resolve(directory), target);
+        await this.writeRegularFile(target, file.bytes, !skipReadBack);
       }));
+      completed += chunk.length;
+      reportWriting(completed);
+      await yieldToEventLoop();
     }
+  }
+
+  private async verifyStagedIconPackage(
+    directory: string,
+    draft: PackIconCollectionDraftPackageV2,
+    signal?: AbortSignal,
+    onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
+  ): Promise<void> {
+    const expected = new Map<string, Uint8Array>([
+      ["manifest.yaml", new TextEncoder().encode(draft.manifestYaml)],
+      ...draft.files.map((file) => [packPathSchema.parse(file.path), file.bytes] as const),
+    ]);
+    const directoryRoot = path.resolve(directory);
+    const total = expected.size;
+    const reportVerifying = createProgressReporter("verifying", total, "Verifying Pack files", onProgress);
+    reportVerifying(0);
+    const actual = await this.listRegularPackageFiles(directory);
+    if (actual.length !== total || actual.some((file) => !expected.has(file))) {
+      throw new Error("The staged icon Pack inventory did not verify.");
+    }
+    let completed = 0;
+    for (let offset = 0; offset < actual.length; offset += 32) {
+      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      const chunk = actual.slice(offset, offset + 32);
+      await Promise.all(chunk.map(async (relativePath) => {
+        const target = path.join(directory, ...relativePath.split("/"));
+        this.assertTargetInside(directoryRoot, target);
+        const info = await this.fileSystem.lstat(target);
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throw new Error("The staged icon Pack contains an unsafe file.");
+        }
+        const bytes = await this.fileSystem.readFile(target);
+        if (!Buffer.from(bytes).equals(Buffer.from(expected.get(relativePath)!))) {
+          throw new Error(`The staged icon Pack file "${relativePath}" changed.`);
+        }
+      }));
+      completed += chunk.length;
+      reportVerifying(completed);
+      await yieldToEventLoop();
+    }
+  }
+
+  private async listRegularPackageFiles(directory: string): Promise<string[]> {
+    const files: string[] = [];
+    const pending = [{ directory, relativePath: "" }];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const entry of await this.fileSystem.readdir(current.directory)) {
+        const relativePath = current.relativePath
+          ? `${current.relativePath}/${entry.name}`
+          : entry.name;
+        const target = path.join(current.directory, entry.name);
+        const info = await this.fileSystem.lstat(target);
+        if (entry.isSymbolicLink() || info.isSymbolicLink()) {
+          throw new Error("The staged icon Pack contains a link or reparse entry.");
+        }
+        if (entry.isDirectory() && info.isDirectory()) {
+          pending.push({ directory: target, relativePath });
+        } else if (entry.isFile() && info.isFile()) {
+          if (relativePath !== "manifest.yaml") packPathSchema.parse(relativePath);
+          files.push(relativePath);
+        } else {
+          throw new Error("The staged icon Pack contains an unsupported filesystem entry.");
+        }
+      }
+    }
+    return files;
   }
 
   private async readIconPackage(directory: string): Promise<PackIconCollectionDraftPackageV2> {
@@ -1544,10 +1685,43 @@ export class PackLibraryStore {
     return this.readPackage(directory, manifest.identity);
   }
 
-  private async writeRegularFile(target: string, bytes: Uint8Array): Promise<void> {
+  private async writeRegularFile(
+    target: string,
+    bytes: Uint8Array,
+    verifyReadBack = true,
+  ): Promise<void> {
     await this.fileSystem.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
-    const stored = await this.readRegularFile(target);
-    if (!stored?.equals(Buffer.from(bytes))) throw new Error("The Pack library file did not verify.");
+    if (verifyReadBack) {
+      const stored = await this.readRegularFile(target);
+      if (!stored?.equals(Buffer.from(bytes))) {
+        throw new Error("The Pack library file did not verify.");
+      }
+    }
+  }
+
+  private assertTargetInside(canonicalRoot: string, target: string): void {
+    const relative = path.relative(path.resolve(canonicalRoot), path.resolve(target));
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error("The Pack library file path is outside its staging root.");
+    }
+  }
+
+  private async resolveRegularDirectory(directory: string): Promise<void> {
+    if (!await this.isRegularDirectory(directory)) {
+      throw new Error("The Pack library staging path is not a regular directory.");
+    }
+    const canonicalRoot = await this.resolveLibraryRoot(false);
+    if (this.fileSystem.realpath && this.fileSystem.stat) {
+      const canonicalDirectory = await this.fileSystem.realpath(directory);
+      if (!isWithinCanonicalRoot(canonicalRoot, canonicalDirectory)) {
+        throw new Error("The Pack library staging path escapes its root.");
+      }
+      const info = await this.fileSystem.stat(canonicalDirectory);
+      if (!info.isDirectory()) {
+        throw new Error("The Pack library staging path is not a regular directory.");
+      }
+      return;
+    }
   }
 
   private async atomicWrite(target: string, bytes: Buffer, signal?: AbortSignal): Promise<void> {

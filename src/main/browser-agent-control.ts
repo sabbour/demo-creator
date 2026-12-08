@@ -1939,7 +1939,7 @@ export class BrowserAgentControl {
             (options?.expectedTotal !== undefined && items.length >= options.expectedTotal)) break;
         if (!options?.scrollToLoad) break;
         const beforeScrollFingerprint = (
-          await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector)
+          await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector, true)
         ).fingerprint;
         try {
           await page.evaluate((selector) => {
@@ -1966,7 +1966,7 @@ export class BrowserAgentControl {
         }
         const postScroll = await this.waitForSettledIconGrid({
           page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-          generation, browserId, tabId,
+          generation, browserId, tabId, viewportOnly: true,
         });
         let afterScrollCount = await page.locator(iconLocatorSelector).count();
         let afterScrollFingerprint = postScroll.fingerprint;
@@ -1979,7 +1979,7 @@ export class BrowserAgentControl {
           this.assertCurrentShare(generation, browserId);
           afterScrollCount = await page.locator(iconLocatorSelector).count();
           afterScrollFingerprint = (
-            await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector)
+            await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector, true)
           ).fingerprint;
         }
         if (afterScrollCount <= totalOnPage &&
@@ -1988,7 +1988,7 @@ export class BrowserAgentControl {
           ? postScroll
           : await this.waitForSettledIconGrid({
               page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
-              generation, browserId, tabId,
+              generation, browserId, tabId, viewportOnly: true,
             });
         replayTargets[targetIndex]!.postScrollFingerprints.push(
           settledAfterScroll.fingerprint,
@@ -3182,6 +3182,7 @@ export class BrowserAgentControl {
             page: extractionPage,
             iconSelector,
             controlSelector: categoryItem?.categorySelector ?? stored.categorySelector,
+            viewportOnly: true,
           });
 
           const failures = new Map<string, string>();
@@ -3745,6 +3746,7 @@ export class BrowserAgentControl {
               page: extractionPage,
               iconSelector,
               controlSelector: stored.categorySelector,
+              viewportOnly: true,
             });
           }
           if (unresolved.size) {
@@ -4586,6 +4588,7 @@ export class BrowserAgentControl {
     page: Page,
     iconSelector: string,
     controlSelector: string | null,
+    viewportOnly = false,
   ): Promise<IconGridObservation> {
     const observed = await page.locator(iconSelector).evaluateAll((elements, control) => {
       const hasMain = !control.includesContainer &&
@@ -4601,6 +4604,9 @@ export class BrowserAgentControl {
         const bounds = element.getBoundingClientRect();
         if (style.display === "none" || style.visibility === "hidden" ||
             bounds.width <= 0 || bounds.height <= 0) continue;
+        if (control.viewportOnly &&
+            (bounds.bottom <= 0 || bounds.right <= 0 ||
+              bounds.top >= window.innerHeight || bounds.left >= window.innerWidth)) continue;
         const tile = element.closest(
           'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
         );
@@ -4676,6 +4682,7 @@ export class BrowserAgentControl {
       gridSelector: iconSelector.includes(",")
         ? iconSelector.split(",")[0]!.replace(/\s+(img|svg)$/u, "")
         : null,
+      viewportOnly,
     }) as IconGridObservation | undefined;
     if (observed && typeof observed.fingerprint === "string") return observed;
     const fallback = await page.locator(iconSelector).evaluateAll((elements) => {
@@ -4762,20 +4769,18 @@ export class BrowserAgentControl {
     signal?: AbortSignal | undefined;
     previousFingerprint?: string;
     click?: () => Promise<void>;
+    viewportOnly?: boolean;
   }): Promise<IconGridObservation> {
-    const deadline = Math.min(
-      input.deadline ?? Date.now() + actionTimeoutMs,
-      Date.now() + actionTimeoutMs,
-    );
+    const outerDeadline = input.deadline ?? Number.POSITIVE_INFINITY;
     const before = await this.iconGridSnapshot(
-      input.page, input.iconSelector, input.controlSelector,
+      input.page, input.iconSelector, input.controlSelector, input.viewportOnly,
     );
     if (!before.supported) throw new Error("The shared page did not expose an icon grid.");
     let observer = "";
     try {
       if (typeof input.page.evaluate === "function") {
         const observerKey = `__dcGridObserver${Date.now()}_${Math.random()}`;
-        await input.page.evaluate(({ key, selector }) => {
+        await input.page.evaluate(({ key, selector, viewportOnly }) => {
           const state = { mutations: 0, replacements: 0 };
           const grid = selector ? document.querySelector(selector) : null;
           const root = grid ?? document.querySelector(
@@ -4787,7 +4792,21 @@ export class BrowserAgentControl {
             if (initialGrid && currentGrid && initialGrid !== currentGrid) {
               state.replacements++;
             }
-            if (records.some((record) => record.target === root || root.contains(record.target))) {
+            if (records.some((record) => {
+              if (!(record.target === root || root.contains(record.target))) return false;
+              if (!viewportOnly) return true;
+              const nodes = record.type === "childList"
+                ? Array.from(record.addedNodes)
+                : [record.target];
+              return nodes.some((node) => {
+                const element = node instanceof Element ? node : node.parentElement;
+                if (!element) return false;
+                const bounds = element.getBoundingClientRect();
+                return bounds.width > 0 && bounds.height > 0 &&
+                  bounds.bottom > 0 && bounds.right > 0 &&
+                  bounds.top < window.innerHeight && bounds.left < window.innerWidth;
+              });
+            })) {
               state.mutations++;
             }
           });
@@ -4808,6 +4827,7 @@ export class BrowserAgentControl {
           selector: input.iconSelector.includes(",")
             ? input.iconSelector.split(",")[0]!.replace(/\s+(img|svg)$/u, "")
             : null,
+          viewportOnly: input.viewportOnly ?? false,
         });
         observer = observerKey;
       }
@@ -4827,17 +4847,18 @@ export class BrowserAgentControl {
     if (input.click) {
       await input.click();
     }
+    const deadline = Math.min(outerDeadline, Date.now() + actionTimeoutMs);
     if (typeof input.page.evaluate !== "function") {
       await new Promise((resolve) => setTimeout(resolve, 250));
       const current = await this.iconGridSnapshot(
-        input.page, input.iconSelector, input.controlSelector,
+        input.page, input.iconSelector, input.controlSelector, input.viewportOnly,
       );
       return current;
     }
     if (!observer) {
       await new Promise((resolve) => setTimeout(resolve, 250));
       const current = await this.iconGridSnapshot(
-        input.page, input.iconSelector, input.controlSelector,
+        input.page, input.iconSelector, input.controlSelector, input.viewportOnly,
       );
       if (input.previousFingerprint !== undefined &&
           current.fingerprint === input.previousFingerprint) {
@@ -4858,7 +4879,7 @@ export class BrowserAgentControl {
         this.assertCurrentShare(input.generation, input.browserId);
         this.currentPage(input.generation, input.browserId, input.tabId);
         const current = await this.iconGridSnapshot(
-          input.page, input.iconSelector, input.controlSelector,
+          input.page, input.iconSelector, input.controlSelector, input.viewportOnly,
         );
         const mutationCount = observer ? await input.page.evaluate((key) =>
           ((globalThis as unknown as Record<string, {
@@ -4918,7 +4939,13 @@ export class BrowserAgentControl {
     } finally {
       await this.disconnectGridObserver(input.page, observer);
     }
-    throw new Error("The icon grid did not become ready before the browser action timed out.");
+    throw new Error(
+      "The icon grid did not become ready before the browser action timed out. " +
+      `stage=${this.extractionStep ?? (input.click ? "action" : "initial")} ` +
+      `icons=${last.count} busy=${Boolean(last.busy)} ` +
+      `mutations=${lastMutationCount - initialMutationCount} ` +
+      `replacements=${lastReplacementCount - initialReplacementCount}`,
+    );
   }
 
   private async disconnectGridObserver(page: Page, key: string): Promise<void> {
@@ -8500,7 +8527,9 @@ function isNavigationContextError(error: unknown): boolean {
 
 function isIconGridTimeoutError(error: unknown): boolean {
   return error instanceof Error &&
-    error.message === "The icon grid did not become ready before the browser action timed out.";
+    error.message.startsWith(
+      "The icon grid did not become ready before the browser action timed out.",
+    );
 }
 
 function isPageClosedError(error: unknown): boolean {
