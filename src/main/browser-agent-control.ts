@@ -3189,19 +3189,106 @@ export class BrowserAgentControl {
             (target.postScrollFingerprints?.length ?? 0) * 8 + 40,
             40,
           );
-          for (let pass = 0; pass <= maxScrollSteps && unresolved.size; pass++) {
+          // A virtualized grid can skip rows during a fast scroll. Sweep once more, slower, before failing.
+          let sweep = 0;
+          let scrollFraction = 0.85;
+          let sweepLimit = maxScrollSteps;
+          for (let pass = 0; pass <= sweepLimit && unresolved.size; pass++) {
             this.extractionStep = "icon-extraction";
             if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
             if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
             this.assertCurrentShare(activeGeneration, currentBrowserId);
             const pending = [...unresolved.values()];
+            let extractTargets = pending;
+            if (pending.length > packLimitsIconCollectionV2.acquisitionBatchSize * 2) {
+              const presentIds = new Set<string>();
+              for (let checkOffset = 0; checkOffset < pending.length; checkOffset += 2048) {
+                if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+                if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
+                this.assertCurrentShare(activeGeneration, currentBrowserId);
+                const checkChunk = pending.slice(checkOffset, checkOffset + 2048);
+                const matchedIds = await extractionPage.evaluate(({ checks, iconSelector }) => {
+                  const mountedKeys = new Set<string>();
+                  for (const element of Array.from(document.querySelectorAll(iconSelector))) {
+                    const candidateTile = element.closest(
+                      'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
+                    );
+                    const tile = candidateTile &&
+                      candidateTile.querySelectorAll("img, svg").length === 1
+                      ? candidateTile
+                      : null;
+                    const tileText = tile
+                      ? (tile.querySelector("figcaption")?.textContent ?? tile.textContent ?? "")
+                        .replace(/\s+/gu, " ")
+                        .trim()
+                      : "";
+                    const image = element instanceof HTMLImageElement ? element : null;
+                    const kind = element.namespaceURI === "http://www.w3.org/2000/svg" &&
+                      element.tagName.toLowerCase() === "svg"
+                      ? "svg"
+                      : image
+                        ? "image"
+                        : null;
+                    const name = (
+                      element.getAttribute("data-icon-name")?.trim() ||
+                      image?.alt?.trim() ||
+                      element.getAttribute("aria-label")?.trim() ||
+                      element.getAttribute("title")?.trim() ||
+                      tile?.getAttribute("data-icon-name")?.trim() ||
+                      tile?.getAttribute("aria-label")?.trim() ||
+                      tile?.getAttribute("title")?.trim() ||
+                      tileText
+                    ).slice(0, 120);
+                    const sourceId = (
+                      element.getAttribute("data-icon-id")?.trim() ||
+                      element.getAttribute("data-id")?.trim() ||
+                      element.id?.trim() ||
+                      tile?.getAttribute("data-icon-id")?.trim() ||
+                      tile?.getAttribute("data-id")?.trim() ||
+                      Array.from(tile?.attributes ?? []).find((attribute) =>
+                        attribute.name.startsWith("data-") && attribute.name.endsWith("id")
+                      )?.value?.trim() ||
+                      tile?.getAttribute("href")?.trim() ||
+                      tile?.id?.trim() ||
+                      (image ? (image.currentSrc || image.src) : "")
+                    ).slice(0, 256);
+                    mountedKeys.add(`${kind}\0${sourceId}\0${name}`);
+                  }
+                  const matched: string[] = [];
+                  for (const entry of checks) {
+                    try {
+                      if (document.querySelector(entry.selector) !== null ||
+                          mountedKeys.has(`${entry.kind}\0${entry.sourceId}\0${entry.sourceName}`)) {
+                        matched.push(entry.stableId);
+                      }
+                    } catch {
+                      matched.push(entry.stableId);
+                    }
+                  }
+                  return matched;
+                }, {
+                  checks: checkChunk.map((item) => ({
+                    stableId: item.stableId,
+                    selector: item.selector,
+                    sourceId: item.sourceId,
+                    sourceName: item.sourceIdentityName !== undefined
+                      ? item.sourceIdentityName
+                      : item.displayName,
+                    kind: item.kind,
+                  })),
+                  iconSelector,
+                });
+                for (const id of matchedIds) presentIds.add(id);
+              }
+              extractTargets = pending.filter((item) => presentIds.has(item.stableId));
+            }
             for (let batchOffset = 0;
-              batchOffset < pending.length;
+              batchOffset < extractTargets.length;
               batchOffset += packLimitsIconCollectionV2.acquisitionBatchSize) {
               if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
               if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
               this.assertCurrentShare(activeGeneration, currentBrowserId);
-              const batch = pending.slice(
+              const batch = extractTargets.slice(
                 batchOffset,
                 batchOffset + packLimitsIconCollectionV2.acquisitionBatchSize,
               );
@@ -3598,8 +3685,10 @@ export class BrowserAgentControl {
               }
             }
             options?.onProgress?.(results.length + targetResults.size, request.expectedCount);
-            if (!unresolved.size || pass === maxScrollSteps) break;
-            const advanced = await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
+            if (!unresolved.size) break;
+            const advanced = pass < sweepLimit && await extractionPage.evaluate((
+              { gridSelector, iconSelector, scrollFraction },
+            ) => {
               let changed = false;
               const targets = new Set<Element>();
               const roots = [
@@ -3618,16 +3707,39 @@ export class BrowserAgentControl {
                 const before = target.scrollTop;
                 target.scrollTop = Math.min(
                   target.scrollHeight - target.clientHeight,
-                  target.scrollTop + Math.max(Math.floor(target.clientHeight * 0.85), 1),
+                  target.scrollTop + Math.max(Math.floor(target.clientHeight * scrollFraction), 1),
                 );
                 changed ||= target.scrollTop !== before;
               }
               const windowBefore = window.scrollY;
-              window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.85), 1));
+              window.scrollBy(0, Math.max(Math.floor(window.innerHeight * scrollFraction), 1));
               changed ||= window.scrollY !== windowBefore;
               return changed;
-            }, { gridSelector: stored.gridSelector, iconSelector });
-            if (!advanced) break;
+            }, { gridSelector: stored.gridSelector, iconSelector, scrollFraction });
+            if (!advanced) {
+              if (sweep > 0) break;
+              sweep++;
+              scrollFraction = 0.4;
+              sweepLimit = maxScrollSteps * 3;
+              pass = -1;
+              await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
+                const targets = new Set<Element>();
+                const roots = [
+                  gridSelector ? document.querySelector(gridSelector) : null,
+                  document.querySelector('#main, main, [role="main"]'),
+                  iconSelector ? document.querySelector(iconSelector) : null,
+                ];
+                for (const root of roots) {
+                  let current = root;
+                  while (current && current !== document.documentElement) {
+                    if (current.scrollHeight > current.clientHeight) targets.add(current);
+                    current = current.parentElement;
+                  }
+                }
+                for (const target of targets) target.scrollTop = 0;
+                window.scrollTo(0, 0);
+              }, { gridSelector: stored.gridSelector, iconSelector });
+            }
             await this.waitForSettledIconGrid({
               ...settleInput,
               page: extractionPage,
@@ -3647,9 +3759,19 @@ export class BrowserAgentControl {
           break;
         } catch (error) {
           const pageClosed = isPageClosedError(error);
-          if ((!isNavigationContextError(error) && !pageClosed) ||
+          const gridTimeout = isIconGridTimeoutError(error);
+          if ((!isNavigationContextError(error) && !pageClosed && !gridTimeout) ||
               navigationRestarts >= iconTargetNavigationRestartLimit) {
             throw error;
+          }
+          if (gridTimeout) {
+            // A large library can stall one grid wait. Reload the category page and replay it.
+            try {
+              await navigateReplayPage(target.internalPageAddress);
+            } catch (reloadError) {
+              if (!isIconGridTimeoutError(reloadError)) throw reloadError;
+            }
+            continue;
           }
           if (pageClosed) {
             this.extractionStep = "waiting-for-same-browser-page";
@@ -4673,6 +4795,11 @@ export class BrowserAgentControl {
             childList: true,
             subtree: true,
             attributes: true,
+            // Style and class changes from animations or hover states do not change the icons.
+            attributeFilter: [
+              "src", "href", "aria-label", "data-icon-id", "aria-busy", "data-page", "id",
+              "aria-selected", "aria-current", "aria-pressed",
+            ],
             characterData: true,
           });
           (globalThis as unknown as Record<string, unknown>)[key] = { observer, state };
@@ -4721,6 +4848,7 @@ export class BrowserAgentControl {
 
     let last = before;
     let quietSince = Date.now();
+    let iconsStableSince = Date.now();
     let relevantMutationObserved = false;
     let lastMutationCount = initialMutationCount;
     let lastReplacementCount = initialReplacementCount;
@@ -4748,6 +4876,10 @@ export class BrowserAgentControl {
           replacementCount !== lastReplacementCount;
         relevantMutationObserved ||= gridMutated;
         if (changed) quietSince = Date.now();
+        if (current.fingerprint !== last.fingerprint ||
+            current.observationId !== last.observationId) {
+          iconsStableSince = Date.now();
+        }
         last = current;
         lastMutationCount = mutationCount;
         lastReplacementCount = replacementCount;
@@ -4772,6 +4904,12 @@ export class BrowserAgentControl {
         }
         if (!current.busy && activated &&
             Date.now() - quietSince >= requiredQuietMs) {
+          return current;
+        }
+        // Some pages never stop changing unrelated parts of the grid. Accept the grid when
+        // its icons stay the same for a longer period.
+        if (!current.busy && activated && contentChanged &&
+            Date.now() - iconsStableSince >= 2_000) {
           return current;
         }
         await new Promise((resolve) => setTimeout(resolve,
@@ -8358,6 +8496,11 @@ function throwIfAborted(signal: AbortSignal | undefined, message: string): void 
 
 function isNavigationContextError(error: unknown): boolean {
   return error instanceof Error && /Execution context was destroyed/u.test(error.message);
+}
+
+function isIconGridTimeoutError(error: unknown): boolean {
+  return error instanceof Error &&
+    error.message === "The icon grid did not become ready before the browser action timed out.";
 }
 
 function isPageClosedError(error: unknown): boolean {

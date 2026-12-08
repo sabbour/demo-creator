@@ -442,3 +442,86 @@ test("Director projection attaches live Pack browser activity to the owning runn
   assert.equal(otherRow?.browserActivity, undefined);
 });
 
+test("Director projection labels an active Pack workspace before a creation task exists", async () => {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+  registerDirectorIpc({
+    ipcMain: {
+      handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+        handlers.set(channel, handler),
+    } as never,
+    requireTrustedWindow: () => ({}),
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    getOpenProject: () => null,
+    resolveProject: async () => null as never,
+    metadata: { listConversations: async () => [] } as never,
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => {},
+      listPackConversations: async () => [],
+    } as never,
+    listPackInventory: async () => [{
+      ownerId: "icon-pack",
+      label: "Fluent UI System Icons",
+      lifecycle: "draft",
+      packKind: "icons",
+      revision: 1,
+      state: "running",
+      updatedAt: "2026-12-01T11:59:00.000Z",
+      statusMessage: "Pack agent working",
+      iconCount: 0,
+    }],
+    listPackOwners: async () => [],
+    copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+    onInvalidate: () => {},
+  });
+  const result = await handlers.get(directorIpcChannels.load)!(
+    {} as IpcMainInvokeEvent,
+  ) as DirectorProjection;
+  assert.equal(result.work[0]?.label, "Fluent UI System Icons");
+  assert.equal(result.work[0]?.description, "Pack agent working");
+  assert.equal(result.work[0]?.progressMessage, "Pack agent working");
+  assert.equal(result.work[0]?.state, "running");
+});
+
+for (const [state, expected] of [
+  ["completed", "completed"],
+  ["failed", "failed"],
+  ["interrupted", "interrupted"],
+] as const) {
+  test(`Director projection preserves terminal Pack inventory state ${state}`, async () => {
+    const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+    registerDirectorIpc({
+      ipcMain: {
+        handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+          handlers.set(channel, handler),
+      } as never,
+      requireTrustedWindow: () => ({}),
+      listRecentProjects: async () => ({ entries: [], error: null }),
+      getOpenProject: () => null,
+      resolveProject: async () => null as never,
+      metadata: { listConversations: async () => [] } as never,
+      agentTasks: {
+        refresh: async () => {},
+        refreshPack: async () => {},
+        listPackConversations: async () => [],
+      } as never,
+      listPackInventory: async () => [{
+        ownerId: "icon-pack",
+        label: "Fluent UI System Icons",
+        lifecycle: "draft",
+        packKind: "icons",
+        revision: 1,
+        state,
+        updatedAt: "2026-12-01T11:59:00.000Z",
+      }],
+      listPackOwners: async () => [],
+      copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+      onInvalidate: () => {},
+    });
+    const result = await handlers.get(directorIpcChannels.load)!(
+      {} as IpcMainInvokeEvent,
+    ) as DirectorProjection;
+    assert.equal(result.work[0]?.state, expected);
+  });
+}
+

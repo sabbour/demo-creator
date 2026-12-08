@@ -460,6 +460,7 @@ export interface PackCreatorOptions {
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
   getPackChatState?(): PackChatStateV1 | null;
+  isPackChatActive?(): boolean;
   onPackChatStateChange?(state: PackChatStateV1): void;
   onPackLibraryChange?(source: "component" | "icons" | "accepted" | "all"): void;
   onPackDeleted?(): void | Promise<void>;
@@ -584,11 +585,13 @@ export function packIconWorkspaceStatus(
   snapshot: PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2,
   accepted: boolean,
   failedChatMessage: boolean,
-): "Accepted" | "Failed" | "Ready" | "Building" | "Paused" | "Stopped" | "Not started" {
+  activeChat = false,
+): "Accepted" | "Failed" | "Ready" | "Building" | "Working" | "Paused" | "Stopped" | "Not started" {
   if (accepted) return "Accepted";
+  if (activeChat && snapshot.creationTask?.status !== "running") return "Working";
   if (snapshot.creationTask?.status === "failed" || failedChatMessage) return "Failed";
-  if ("assetCount" in snapshot ? snapshot.assetCount > 0 : snapshot.assets.length > 0) return "Ready";
   if (snapshot.creationTask?.status === "running") return "Building";
+  if ("assetCount" in snapshot ? snapshot.assetCount > 0 : snapshot.assets.length > 0) return "Ready";
   if (snapshot.creationTask?.status === "paused") return "Paused";
   if (snapshot.creationTask?.status === "stopped") return "Stopped";
   return "Not started";
@@ -4640,16 +4643,23 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       sourceSite = sourceSiteValue;
     }
     identity.append(node("p", `${snapshot.brief.version} · ${sourceSite} · ${activeCount.toLocaleString()} icons`, "pack-muted"));
-    const failedChatMessage = [...(options.getPackChatState?.()?.messages ?? [])]
+    const chatMessages = options.getPackChatState?.()?.messages ?? [];
+    const failedChatMessage = [...chatMessages]
       .reverse()
       .find((message) => message.role === "assistant" && message.status === "failed");
+    const activeChat = options.isPackChatActive?.() ?? false;
     const acceptedCandidate = snapshot.candidate
       ? acceptedPackRecords.find((record) =>
         record.packId === snapshot.candidate!.output.identity.packId &&
         record.version === snapshot.candidate!.output.identity.version &&
         record.contentHash === snapshot.candidate!.packageContentHash)
       : null;
-    const state = packIconWorkspaceStatus(snapshot, Boolean(acceptedCandidate), Boolean(failedChatMessage));
+    const state = packIconWorkspaceStatus(
+      snapshot,
+      Boolean(acceptedCandidate),
+      Boolean(failedChatMessage),
+      activeChat,
+    );
     const status = node(
       "span",
       state,

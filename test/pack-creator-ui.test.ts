@@ -1205,6 +1205,7 @@ test("Pack renderer sends the composer message to an explicitly selected child",
     packChatNotice: "",
     rendererErrorText: (error: unknown) => String(error),
     renderChatPanel: () => { renders += 1; },
+    queueChatHistoryBottom: () => {},
     mustGet: () => ({ id: "chat-send" }),
     window: { demoCreator: {} },
   };
@@ -1226,8 +1227,8 @@ test("Pack renderer mounts child task list and selected transcript in Pack histo
     statement.name?.text === "renderPackChatHistory");
   assert.ok(render);
   const code = render.getText(file);
-  assert.match(code, /renderPackTaskList\(packConversation\.state/u);
-  assert.match(code, /renderPackTaskTranscript\(packConversation\.state/u);
+  assert.match(code, /renderPackTaskList\(taskConversation\.state/u);
+  assert.match(code, /renderPackTaskTranscript\(taskConversation\.state/u);
   assert.match(code, /taskTranscript \? \[\] : messages/u);
 });
 
@@ -2326,6 +2327,29 @@ test("an accepted icon version overrides an older failed task and chat state", (
   });
   assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, true, true), "Accepted");
   assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false), "Failed");
+});
+
+test("an active icon Pack Chat shows Working before asset creation starts", () => {
+  const snapshot = makeIconSnapshot("icon-chat-working");
+  snapshot.assets = [];
+  snapshot.creationTask = null;
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, true), "Working");
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, false), "Not started");
+});
+
+test("failed and stopped icon creation remain terminal until a new Pack Chat starts", () => {
+  const snapshot = makeIconSnapshot("icon-chat-terminal");
+  snapshot.creationTask = makeTask(makeSnapshot(snapshot.workspaceId, 1, null), {
+    taskId: "task-icon-terminal",
+    status: "failed",
+    stage: "checking-icons",
+    message: "Acquisition failed.",
+  });
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, false), "Failed");
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, true), "Working");
+  snapshot.creationTask = { ...snapshot.creationTask, status: "stopped" };
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, true), "Working");
+  assert.equal(packCreatorUi.packIconWorkspaceStatus(snapshot, false, false, false), "Stopped");
 });
 
 test("a failed automatic packaged icon preview shows its error once and does not retry", async (t) => {
@@ -4167,7 +4191,7 @@ test("saved drafts open by name and keep a newer workspace event", async () => {
   assert.match(mounted.root.textContent, /Candidate draft saved\./);
   assert.doesNotMatch(mounted.root.textContent, /workspace-loaded/);
   void mounted.dispose.openList();
-  assert.match(mounted.root.textContent, /This revision is saved/);
+  assert.match(mounted.root.textContent, /Candidate draft saved\./);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });

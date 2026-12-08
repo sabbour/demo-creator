@@ -40,8 +40,8 @@ export const packLimitsIconCollectionV2 = Object.freeze({
   acquisitionConcurrency: 4,
   acquisitionItemTimeoutMs: 10_000,
   acquisitionBaseTimeoutMs: 30_000,
-  acquisitionPerIconTimeoutMs: 50,
-  acquisitionMaxTimeoutMs: 600_000,
+  acquisitionPerIconTimeoutMs: 500,
+  acquisitionMaxTimeoutMs: 5_400_000,
 });
 
 export function packIconAcquisitionTimeoutMs(iconCount: number): number {

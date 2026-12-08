@@ -405,6 +405,76 @@ test("Director inventory reports an active icon collection as running", async ()
   assert.equal(item?.updatedAt, "2026-12-01T11:59:00.000Z");
 });
 
+test("Director inventory reports an active Pack Chat before icon creation starts", async () => {
+  const modelStarted = deferred<void>();
+  const modelResult = deferred<{ message: string; changeSet: null }>();
+  const snapshot = makeIconChatSnapshot();
+  snapshot.assets = [];
+  let iconService: PackIconCollectionWorkspaceService;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => {
+      modelStarted.resolve();
+      return modelResult.promise;
+    },
+    () => iconService,
+  );
+  iconService = {
+    currentSnapshot: (window: ReferenceBrowserWindow) =>
+      window === harness.window ? snapshot : null,
+    list: async () => [{
+      workspaceId: snapshot.workspaceId,
+      name: snapshot.brief.product.name,
+      revision: snapshot.revision,
+      packId: null,
+      candidateName: null,
+      status: "draft",
+      iconCount: 0,
+    }],
+  } as unknown as PackIconCollectionWorkspaceService;
+  try {
+    harness.browserOwners.bind(
+      harness.window,
+      snapshot.workspaceId,
+      snapshot.revision,
+      realpathSync("."),
+    );
+    const binding = {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    };
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Build the full icon Pack.",
+      modelId: "model-live",
+    });
+    const sending = harness.service.sendPackChat(harness.window, {
+      binding,
+      reviewId: review.reviewId,
+    });
+    await modelStarted.promise;
+    const inventory = await harness.service.listDirectorInventory();
+    const item = inventory.find((entry) => entry.ownerId === snapshot.workspaceId);
+    assert.equal(item?.state, "running");
+    assert.equal(item?.statusMessage, "Pack agent working");
+    assert.equal(item?.iconCount, 0);
+    modelResult.resolve({ message: "No assets yet.", changeSet: null });
+    await sending;
+  } finally {
+    harness.destroy();
+  }
+});
+
 test("workspace routes candidate validation to the main service", async () => {
   const harness = createHarness(async () => null);
   const workspace = harness.service.create(harness.window, makeBrief());
@@ -2166,6 +2236,7 @@ test("Pack Chat load preserves an auto-promoted intake reply until its build fin
       window === harness.window ? iconSnapshot : null,
     setDiscoveredInventory: async () => iconSnapshot,
     startPackChatDownloadTask: async () => iconSnapshot,
+    finishPackChatDownloadTask: () => {},
     addBrowserInventory: async () => iconSnapshot,
     settlePackChatDownloadTask: async () => iconSnapshot,
     buildForAgent: async () => {
@@ -3368,7 +3439,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     binding: workspaceBinding(),
     packageContentHash: snapshot.candidate!.packageContentHash,
   }) as { packId: string; version: string; contentHash: string };
-  const loaded = await invoke(packIconCollectionIpcChannels.loadAccepted, accepted.packId, accepted.version) as {
+  const loaded = await library.loadIconCollection(accepted.packId, accepted.version) as {
     manifest: {
       references: Array<{ provenance: { kind: string; pageUrl?: string } }>;
       assets: Array<{ assetId: string }>;
@@ -3849,8 +3920,9 @@ test("failed first icon download persists and retry clears the failure and runs 
     unresolvedTargets: [],
     discoveredAt: "2026-11-24T12:00:00.000Z",
   };
-  const failures = [
+  const failures: Array<{ name: string; error: string; freshInventory?: boolean }> = [
     { name: "build", error: "The Pack build failed." },
+    { name: "fresh", error: "The Pack build failed.", freshInventory: true },
     {
       name: "identity",
       error: "The approved icon \"ABS Member\" failed extraction: Icon identity changed " +
@@ -3936,7 +4008,13 @@ test("failed first icon download persists and retry clears the failure and runs 
       },
       (workspaceId) => store.workspaceDirectory(workspaceId),
       undefined,
-      async (_window, hash) => !hash || hash === inventory.inventoryHash ? structuredClone(inventory) : null,
+      async (_window, hash) => !hash || hash === inventory.inventoryHash
+        ? {
+          ...structuredClone(inventory),
+          // An inventory discovered after the failure must not be discovered again.
+          discoveredAt: failure.freshInventory ? "2099-01-01T00:00:00.000Z" : inventory.discoveredAt,
+        }
+        : null,
       undefined,
       {
         isOriginApprovedForPack: () => true,
@@ -4002,7 +4080,7 @@ test("failed first icon download persists and retry clears the failure and runs 
     assert.notEqual(runningOrCompleted?.status, "failed");
     assert.equal(attempts >= (failure.name === "identity" ? 2 : 1), true);
     assert.equal(buildAttempts >= (failure.name === "build" ? 2 : 1), true);
-    assert.equal(rediscoveries, 1);
+    assert.equal(rediscoveries, failure.freshInventory ? 0 : 1);
   }
 });
 
@@ -6740,6 +6818,7 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
   iconService = {
     currentSnapshot: (window: ReferenceBrowserWindow) => window === harness.window ? iconSnapshot : null,
     startPackChatDownloadTask: async () => iconSnapshot,
+    finishPackChatDownloadTask: () => {},
     addBrowserInventory: async (_window: ReferenceBrowserWindow, requestValue: unknown) => {
       const request = requestValue as { inventoryHash: string; expectedCount: number };
       assert.equal(request.inventoryHash, inventory.inventoryHash);
@@ -6822,7 +6901,10 @@ test("browser icon acquisition uses Pack Chat download tool and rejects denied, 
       binding: binding(),
       reviewId: validReview.reviewId,
     });
-    assert.equal(JSON.parse(modelDownload as string).status, "downloaded_and_built");
+    const validDownload = typeof modelDownload === "string"
+      ? JSON.parse(modelDownload)
+      : modelDownload as { status: string };
+    assert.equal(validDownload.status, "downloaded_and_built");
     assert.equal(acquiredCalls, 1);
     assert.equal(iconSnapshot.assets.length, 1);
 
@@ -6923,6 +7005,7 @@ test("a closed shared page settles Pack Chat and its activity as a terminal fail
       };
       return iconSnapshot;
     },
+    finishPackChatDownloadTask: () => {},
     addBrowserInventory: async () => {
       throw new Error(
         "The shared browser page closed and could not be recovered. Reopen the source page and retry the Pack.",

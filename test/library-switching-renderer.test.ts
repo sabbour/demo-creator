@@ -20,6 +20,7 @@ function functionText(name: string): string {
 
 const code = ts.transpileModule([
   functionText("openLibraryConversation"),
+  functionText("liveAgentBrowserId"),
   functionText("leavePackForListAction"),
   functionText("leavePackForList"),
   functionText("runPackOperation"),
@@ -42,6 +43,11 @@ function createHarness() {
     packIntakeState: null as { intakeId: string } | null,
     packChatWorkspaceSnapshot: { workspaceId: "draft-a", revision: 1 } as
       { workspaceId: string; revision: number } | null,
+    packChatBusy: false,
+    packIntakeRequestActive: false,
+    packChatRequestActive: false,
+    m1dReferenceBrowserState: { browserId: "browser-a" },
+    m1dBrowserAgentState: { sharing: true, browserId: "browser-a" },
     packCreatorHost: null,
     document: {
       activeElement: { focus() { events.push("focus-trigger"); } },
@@ -49,6 +55,8 @@ function createHarness() {
     requestAnimationFrame: (callback: () => void) => callback(),
     openPackWorkspace: async () => { context.packScreen = true; },
     openPackWorkspaceAction: async () => { context.packScreen = true; },
+    liveBrowserIdForPackWorkspace: async () => null,
+    liveBrowserIdForPackIntake: async () => null,
     disposePackCreator: {
       openList: async () => { events.push("leave"); return true; },
       openIntake: () => { events.push("open-intake"); },
@@ -73,6 +81,7 @@ function createHarness() {
       context.packChatWorkspaceSnapshot = snapshot;
       context.packIntakeState = null;
     },
+    bindPackConversationWorkspace: () => {},
     render: () => {},
     renderChatPanel: () => {},
     rendererErrorText: (error: Error) => error.message,
@@ -119,6 +128,28 @@ test("Library switching closes the current Pack before loading another", async (
   assert.deepEqual(events, ["leave", "load-workspace:draft-b", "open-workspace:draft-b"]);
 });
 
+test("Library switching blocks only a shared browser used by an active Pack run", async () => {
+  const failed = createHarness();
+  failed.context.packChatWorkspaceSnapshot.creationTask = { status: "failed" };
+
+  await failed.context.openLibraryConversation(draftB);
+
+  assert.deepEqual(failed.events, [
+    "leave",
+    "load-workspace:draft-b",
+    "open-workspace:draft-b",
+  ]);
+
+  const running = createHarness();
+  running.context.packChatWorkspaceSnapshot.creationTask = { status: "running" };
+
+  await running.context.openLibraryConversation(draftB);
+
+  assert.deepEqual(running.events, ["notice"]);
+  assert.equal(running.context.packNotice,
+    "A Pack run is still using the browser. Stop the run or wait for it to finish.");
+});
+
 test("rapid Library selection performs one Pack load", async () => {
   const { context, events } = createHarness();
   let finishLeave!: () => void;
@@ -130,7 +161,7 @@ test("rapid Library selection performs one Pack load", async () => {
   };
 
   const first = context.openLibraryConversation(draftB);
-  await Promise.resolve();
+  while (!finishLeave) await Promise.resolve();
   const second = context.openLibraryConversation(draftB);
   finishLeave();
   await Promise.all([first, second]);

@@ -4634,8 +4634,11 @@ export class PackCreatorWorkspaceService {
           const existingIconTask = activeChat?.workspace.kind === "icons"
             ? activeChat.workspace.service.currentSnapshot(window)?.creationTask
             : null;
+          // An inventory found after the failed task already reflects the current page.
+          const inventoryIsFresh = Boolean(inventory && existingIconTask?.updatedAt &&
+            Date.parse(inventory.discoveredAt) > Date.parse(existingIconTask.updatedAt));
           if (existingIconTask && ["failed", "stopped"].includes(existingIconTask.status) &&
-              this.options.rediscoverIconInventory) {
+              !inventoryIsFresh && this.options.rediscoverIconInventory) {
             retryInventory = await this.options.rediscoverIconInventory(window, scopeKey);
             if (!retryInventory) throw new Error("The icon inventory could not be rediscovered. Share the current source page and retry discovery.");
           }
@@ -6069,10 +6072,13 @@ export class PackCreatorWorkspaceService {
     const icons = iconsResult.status === "fulfilled" ? iconsResult.value : [];
     const accepted = acceptedResult.status === "fulfilled" ? acceptedResult.value : [];
     const result = new Map<string, DirectorPackInventory>();
-    const activeChatOwnerIds = new Set(
-      [...this.activePackChatRequests.values()].map((active) =>
-        active.review.binding.workspaceId),
+    const activeChatsByOwnerId = new Map(
+      [...this.activePackChatRequests.values()].map((active) => [
+        active.review.binding.workspaceId,
+        active,
+      ]),
     );
+    const activeChatOwnerIds = new Set(activeChatsByOwnerId.keys());
     const unavailable = [workspacesResult, iconsResult, acceptedResult]
       .filter((item): item is PromiseRejectedResult => item.status === "rejected")
       .map((item) => item.reason instanceof Error ? item.reason.message : String(item.reason));
@@ -6097,7 +6103,10 @@ export class PackCreatorWorkspaceService {
           lifecycle: "intake",
           revision: item.revision,
           state: activeChatOwnerIds.has(item.workspaceId) ? "running" : "idle",
-          updatedAt: new Date(0).toISOString(),
+          updatedAt: activeChatsByOwnerId.get(item.workspaceId)?.startedAt ?? new Date(0).toISOString(),
+          ...(activeChatsByOwnerId.get(item.workspaceId)
+            ? { statusMessage: "Pack agent working" }
+            : {}),
         });
         continue;
       }
@@ -6124,8 +6133,11 @@ export class PackCreatorWorkspaceService {
                   snapshot?.build?.status === "failed"
                 ? "needs-you"
                 : "idle",
-        updatedAt: snapshot?.creationTask?.updatedAt ?? new Date(0).toISOString(),
-        ...(snapshot?.creationTask?.message ? { statusMessage: snapshot.creationTask.message } : {}),
+        updatedAt: activeChatsByOwnerId.get(item.workspaceId)?.startedAt ??
+          snapshot?.creationTask?.updatedAt ?? new Date(0).toISOString(),
+        ...(activeChatsByOwnerId.get(item.workspaceId)
+          ? { statusMessage: "Pack agent working" }
+          : snapshot?.creationTask?.message ? { statusMessage: snapshot.creationTask.message } : {}),
         ...(item.candidate ? {
           candidateId: item.candidate.candidateId,
           candidateRevision: item.candidate.revision,
@@ -6167,8 +6179,11 @@ export class PackCreatorWorkspaceService {
                 : item.creationTaskStatus === "completed" && (item.iconCount ?? 0) > 0
                   ? "completed"
                   : "idle",
-        updatedAt: item.creationTaskUpdatedAt ?? new Date(0).toISOString(),
-        ...(item.creationTaskMessage ? { statusMessage: item.creationTaskMessage } : {}),
+        updatedAt: activeChatsByOwnerId.get(item.workspaceId)?.startedAt ??
+          item.creationTaskUpdatedAt ?? new Date(0).toISOString(),
+        ...(activeChatsByOwnerId.get(item.workspaceId)
+          ? { statusMessage: "Pack agent working" }
+          : item.creationTaskMessage ? { statusMessage: item.creationTaskMessage } : {}),
         iconCount: item.iconCount ?? 0,
         built: item.creationTaskStatus === "completed" && (item.iconCount ?? 0) > 0,
       });

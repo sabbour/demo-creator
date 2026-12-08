@@ -28,16 +28,16 @@ export function packChatToolStatusAccessibleText(
 ): string {
   if (status === "running") return "Pack workspace tool running in MXC";
   if (status === "unavailable") return "Pack workspace tool unavailable";
-  return "No Pack workspace tool running";
+  return "No isolated Pack workspace tool running";
 }
 
 export function packChatToolStatusTooltip(
   status: PackChatToolStatusV1["status"],
 ): string {
   const state = status === "running"
-    ? "A Pack tool call is running in MXC."
+    ? "A Pack tool call is running in MXC. Chat, browser, and canvas remain on the host."
     : status === "unavailable"
       ? "The Pack tool call could not establish or confirm MXC isolation."
-      : "Pack tool calls run in MXC. No Pack workspace tool is running now.";
-  return `${state} Chat, browser, and canvas remain on the host.`;
+      : "Chat and browser work stays on the host. No isolated Pack workspace tool is running.";
+  return state;
 }

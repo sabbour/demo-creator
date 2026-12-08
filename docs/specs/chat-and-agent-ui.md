@@ -2944,14 +2944,14 @@ covers the first load of the Chief Director overview and the Packs sidebar.
   reselecting the open Pack. For a different Pack, open the first saved draft
   in Packs list order, or the newest accepted version if there is no draft.
   A saved setup row still opens that setup.
-- Show a separate status for each area that is waiting, such as **Loading
-  saved work…** in Chief Director and **Loading Packs…** in the sidebar.
-  Show elapsed wait time while the result is pending. Use a waiting indicator
-  without a percentage or a finish estimate. Change the status when a real
-  result arrives, not when a timer guesses that a step has finished.
-  Announce status changes to screen readers without moving focus or
-  announcing each timer update. Show an empty state only after all sources
-  for that area load successfully and return no items.
+- Show one compact **Loading workspace…** status in a reserved bottom area of
+  the sidebar while the first load is incomplete. Keep the area the same size
+  after startup so status changes do not add or remove a layout row. Do not
+  show a ready checklist, elapsed timers, percentages, or finish estimates.
+  Routine refreshes do not show startup status again after a successful load.
+  Announce the first load and real failures to screen readers without moving
+  focus or repeating successful routine refreshes. Show an empty state only
+  after all sources for that area load successfully and return no items.
 - If a source fails or reaches the startup wait limit, replace its waiting
   status with what did not load and a **Retry** action for that source.
   Keep usable results visible. Retry reloads data without starting or
@@ -3344,9 +3344,9 @@ to define `/clear` for Welcome Chat and Story Chat.
       updates
     - Pending decisions
     - All child sessions and worker attempts
-    Hide an old unknown record when current, complete source evidence confirms
-    that its owner no longer exists. Keep the work record and any pending
-    Project approval.
+    Hide an old unknown Pack record when current, complete Pack inventory
+    confirms that its workspace no longer exists. Keep the work record and
+    any pending Project approval.
   - **Keep durable work.** The reset does not change, remove, or reorder
     Task board tickets, Active work, queued work, decisions, Packs,
     Projects, approvals, or saved creation attempts.
@@ -3670,6 +3670,7 @@ See [ADR 0038](../architecture/decisions/0038-app-owned-working-file-snapshots.m
 | 1 — Work read view | Use two same-name Projects, a recent-only Project, a closed Project with verified unfinished work, and two Packs. Open the correct owner and child without fetching unrelated messages. Fail one source, expire another, disconnect a third, and deliver duplicate and late events. Healthy rows remain; expired evidence is Unknown, explicit disconnection is Offline, and coverage shows the missing source. Idle without a decision stays out of Needs you. | Planned |
 | 2 — Shell and navigation | Start on Chief Director with the agreed sidebar order and no Home. Open each Pack directly to its Canvas and Chat and preserve Project routes. With the compact rail, reach every main view and a task by keyboard; check Escape, Back, narrow layouts, focus and high contrast. Verify exact owner and recipient after each route change. A failed save during a switch retains the old owner, edits and focus with retry. Opening a pinned Pack while a newer build runs keeps the exact pin. Check 14 px and 1.5 line height in all chat contexts; zoom and verify wrapping and access to Send. | Planned |
 | Overview — Recent sessions | Open Chief Director with recent Projects and Packs. Find their shortcuts in **Work at a glance**, beside the Director conversation. Select each type and confirm that it opens the owning workspace. Open the overview with no recent sessions and look for **No recent sessions.** | Planned |
+| Overview — Clear recent sessions | Clear the shortcuts and restart the app. Verify that the list stays empty and that work, Projects, Packs, and conversations remain. Update an owner and verify its shortcut returns. | Planned |
 | Overview — Generated quick-start examples | Supply a known model response and open the overview on first-run and returning visits. Find all three categories under **Quick starts** alongside the existing actions. Inspect the request for generic category instructions and confirm that author content stays out of the request. | Planned |
 | Overview — Rotating prompt suggestions | Observe the type, hold, erase, and next sequence with unchanged drafts and transcripts. Use Tab and Enter or Space to pause, resume, advance, and select. Check visible focus and steady text on focus or hover. With a screen reader, hear the full prompt and category; hear the next prompt on request. With reduced motion, observe full text that stays in place until manual advance. | Planned |
 | Overview — Example selection | Select each category with an empty destination draft. Check that the matching setup chat opens with the full, editable prompt and focus in the composer. The chat starts a turn on **Send**. Repeat with a nonempty draft and a draft edited while setup loads. The draft stays intact and the author sees why. When a navigation guard blocks setup, the overview stays open and no draft receives the example. | Planned |
@@ -5385,11 +5386,11 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| The startup view and ready data do not wait for unrelated results (CHAT-96). | Launch the packaged Windows app with saved work and Packs. Hold the Director result and one Pack source. Check that the heading and overview layout appear on the first render, Settings opens by keyboard, and ready Pack rows appear. Check both waiting labels and elapsed wait time, with no percentage, finish estimate, or invented stage. Release the Director result first and check that saved work appears while the Pack source still waits. Check that the screen reader announces status changes without moving focus or reading every tick. Repeat with empty results; each area stays in a waiting state until all its sources succeed. | Planned |
+| The startup view and ready data do not wait for unrelated results (CHAT-96). | Launch the packaged Windows app with saved work and Packs. Hold the Director result and one Pack source. Check that the heading, overview layout, sidebar, and one compact bottom **Loading workspace…** status appear on the first render without moving content. Check that Settings opens by keyboard and ready Pack rows appear. Release the Director result first and check that saved work appears while the Pack source still waits. Complete startup, then refresh Director, recent Projects, and Pack inventory; verify that the startup status does not return. Check that the screen reader announces the first load and real failures without moving focus or announcing routine success. Repeat with empty results; each area waits until all its sources succeed. | Planned |
 | A visible Pack row waits for the correct destination (CHAT-96). | Return accepted inventory before the matching saved draft. Check that one Pack row appears immediately but mouse and keyboard activation cannot select or open a destination, including Chat. Return the draft and check that the same row opens the saved draft, not the accepted version. Repeat with a successful empty draft result and check that the row opens the newest accepted version. | Planned |
 | An active Pack stays visible during unrelated inventory refresh (CHAT-98). | Start a Pack run with a shared browser. Refresh component, icon, and accepted inventories. Open the active Pack from the sidebar and Director. Verify the same browser, run, draft, edits, and approved origin remain active. Verify a first-load Pack row still waits for complete destination data. | Planned |
 | Startup failures and stalls have a safe retry (CHAT-96). | In each area, test a failed load and a load held past the startup wait limit. Check that the affected area names the missing data and offers Retry while ready data stays visible. In separate runs, deliver the old response while Retry is pending and after Retry succeeds. Check that only the retry response updates data or status. Leave Chief Director during its retry and check that completion does not move the author back. Re-enter and check that Director shows the current result. For a Packs retry, leave Director and check that rows stay visible and the retry completes in the sidebar. Return and check that the sidebar does not reload. Check that retry starts no saved run and that a previously failed run appears as failed work, not a startup error. | Planned |
-| Startup timings measure what the author waits for (CHAT-96). | Launch the packaged Windows app with representative saved work and Packs. Measure from app launch to the first usable view: the overview and sidebar are visible and Settings is available. Measure from launch to the first saved work item or Pack row on screen. Record which area shows data first and the duration of each startup source. | Planned |
+| Startup timings measure what the author waits for (CHAT-96). | Launch the packaged Windows app with representative saved work and Packs. Measure from app launch to the first usable view: the overview and sidebar are visible and Settings is available. Measure from launch to the first saved work item or Pack row on screen. Record which area shows data first and the duration of each startup source without adding timers to the interface. | Planned |
 
 ### Director multi-worker acceptance
 
@@ -5426,6 +5427,7 @@ Failure and recovery checks remain Planned.
 | --- | --- | --- |
 | The reset asks for confirmation first (CHAT-100). | Select **Clear conversation**. Verify the confirmation dialog and that no model request starts. Select **Cancel** and verify that nothing changed. | Planned |
 | The reset clears the messages and survives restart (CHAT-100). | Exchange several Director messages, then confirm the reset. Verify that finished messages are gone. Restart the app and verify that they stay gone and that saved data has no old request text or assistant updates. | Planned |
+| The reset hides an orphaned unknown Pack record (CHAT-100). | Clear a conversation with an old unknown Pack record whose workspace is absent from complete, current Pack inventory. Verify that the card is hidden but the work record remains. With incomplete or expired evidence, verify that the card stays visible. | Planned |
 | The reset keeps durable work (CHAT-100). | Before the reset, create Task board tickets, queued and running work, decisions, Packs, Projects, and approvals. Confirm the reset and restart the app. Verify that nothing changed or moved. | Planned |
 | Running work stays connected and visible (CHAT-100). | Start owner sessions, then clear the conversation while they run. Verify that no session stops, that active records, pending decisions, and child sessions stay visible, and that later updates appear. | Planned |
 | Director rebuilds context from saved work state (CHAT-100). | After the reset, ask Director about current work. Verify that the turn gets the saved work context, active requests, and queue, and no summary of cleared messages. | Planned |

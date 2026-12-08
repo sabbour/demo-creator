@@ -517,6 +517,8 @@ test("Pack Chat tool status has accessible idle, running, and unavailable text",
     assert.ok(html.includes(packChatToolStatusTooltip(status)));
   }
   assert.match(packChatToolStatusTooltip("running"), /Chat, browser, and canvas remain on the host/u);
+  assert.match(packChatToolStatusAccessibleText("idle"), /No isolated Pack workspace tool/u);
+  assert.match(packChatToolStatusTooltip("idle"), /No isolated Pack workspace tool/u);
 });
 
 test("Pack Chat tool status ignores stale workspace and task updates", () => {

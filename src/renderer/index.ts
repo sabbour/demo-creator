@@ -217,7 +217,13 @@ import {
   directorStateLabel,
   type DirectorDestination,
 } from "./director-shell.js";
-import { directorRecentOwners, type ClearedRecentOwner } from "./director-home.js";
+import {
+  clearRecentOwners,
+  directorRecentOwners,
+  readClearedRecentOwners,
+  workspaceStartupStatus,
+  type ClearedRecentOwner,
+} from "./director-home.js";
 import {
   acceptDirectorBoardSnapshot,
   directorBoardActionKey,
@@ -431,21 +437,6 @@ function renderChatRecipient(): void {
                 "The Pack Chat recipient could not be changed.",
               );
               renderChatPanel();
-            });
-            window.demoCreator.onDirectorProjectionReady((projection) => {
-              directorProjection = mergeDirectorProjection(
-                directorProjection,
-                expireDirectorProjection(projection),
-              );
-              if (projection.coverage.length) {
-                const sources = new Set(directorProjection.coverage.map((item) => item.source));
-                if (sources.has("projects") && sources.has("packs")) {
-                  directorLoading = false;
-                  directorLoadSucceeded = true;
-                  recordStartupSourceTiming("director", directorLoadStartedAt, "ready");
-                }
-              }
-              if (isHomeDestination()) renderContent();
             });
         },
         { className: "button button-quiet chat-recipient-action" },
@@ -1191,111 +1182,49 @@ async function selectHomeDestination(): Promise<void> {
   await selectDirectorDestination("chief-director");
 }
 
-function startupElapsedText(label: string, startedAt: number, now = performance.now()): string {
-  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  return `${label} ${seconds}s elapsed`;
-}
-
-function startupWaitStatus(label: string, startedAt: number, className = "startup-wait-status"): HTMLElement {
-  const status = textElement("p", startupElapsedText(label, startedAt), className);
-  status.dataset.startupWaiting = label;
-  status.dataset.startupStartedAt = String(startedAt);
-  status.setAttribute("aria-live", "off");
-  return status;
-}
-
-function startupSourceStatuses(className: string): HTMLElement {
-  const statuses = document.createElement("div");
-  statuses.className = "startup-source-statuses";
-  statuses.append(
-    startupSourceStatus(
-      "saved work",
-      directorLoading,
-      directorLoadSucceeded,
-      directorLoadStartedAt,
-      className,
-    ),
-    startupSourceStatus(
-      "current draft",
-      libraryConversationLoading,
-      libraryConversationLoadSucceeded,
-      libraryConversationLoadStartedAt,
-      className,
-    ),
-    startupSourceStatus(
-      "accepted Packs",
-      libraryAcceptedLoading,
-      libraryAcceptedLoadSucceeded,
-      libraryAcceptedLoadStartedAt,
-      className,
-    ),
-    startupSourceStatus(
-      "icons",
-      libraryIconLoading,
-      libraryIconLoadSucceeded,
-      libraryIconLoadStartedAt,
-      className,
-    ),
-    startupSourceStatus(
-      "recent projects",
-      recentProjectsLoading,
-      !recentProjectsError,
-      recentProjectsLoadStartedAt,
-      className,
-    ),
-  );
-  return statuses;
-}
-
 function startupSourcesPending(): boolean {
-  return directorLoading && !directorLoadSucceeded ||
-    libraryConversationLoading && !libraryConversationLoadSucceeded ||
-    libraryAcceptedLoading && !libraryAcceptedLoadSucceeded ||
-    libraryIconLoading && !libraryIconLoadSucceeded ||
-    recentProjectsLoading;
+  return workspaceStartupStatus({
+    directorLoading,
+    directorLoadSucceeded,
+    packDraftsLoading: libraryConversationLoading,
+    packDraftsLoadSucceeded: libraryConversationLoadSucceeded,
+    iconsLoading: libraryIconLoading,
+    iconsLoadSucceeded: libraryIconLoadSucceeded,
+    acceptedPacksLoading: libraryAcceptedLoading,
+    acceptedPacksLoadSucceeded: libraryAcceptedLoadSucceeded,
+    recentProjectsLoading,
+    recentProjectsInitialLoadComplete,
+  }).length > 0;
 }
 
-function startupProgressPanel(): HTMLElement | null {
-  if (!startupSourcesPending()) return null;
+function startupProgressPanel(): HTMLElement {
   const panel = document.createElement("section");
   panel.className = "startup-progress-panel";
   panel.setAttribute("aria-label", "Startup progress");
-  panel.setAttribute("aria-busy", "true");
-  panel.append(
-    textElement("h2", "Loading saved work"),
-    startupSourceStatuses("startup-progress-status"),
-  );
+  const pending = startupSourcesPending();
+  panel.setAttribute("aria-busy", String(pending));
+  if (!pending) panel.setAttribute("aria-hidden", "true");
+  panel.append(textElement("p", workspaceStartupStatus({
+    directorLoading,
+    directorLoadSucceeded,
+    packDraftsLoading: libraryConversationLoading,
+    packDraftsLoadSucceeded: libraryConversationLoadSucceeded,
+    iconsLoading: libraryIconLoading,
+    iconsLoadSucceeded: libraryIconLoadSucceeded,
+    acceptedPacksLoading: libraryAcceptedLoading,
+    acceptedPacksLoadSucceeded: libraryAcceptedLoadSucceeded,
+    recentProjectsLoading,
+    recentProjectsInitialLoadComplete,
+  }), "startup-progress-status"));
   return panel;
 }
 
-function startupSourceStatus(
-  label: string,
-  loading: boolean,
-  succeeded: boolean,
-  startedAt: number,
-  className: string,
-): HTMLElement {
-  if (loading) return startupWaitStatus(`Loading ${label}…`, startedAt, className);
-  const status = textElement("p", succeeded ? `${label} ready` : `${label} unavailable`, className);
-  status.dataset.startupSource = label;
-  return status;
-}
-
-function updateStartupElapsedStatuses(): void {
-  for (const status of Array.from(
-    document.querySelectorAll<HTMLElement>("[data-startup-waiting]"),
-  )) {
-    const label = status.dataset.startupWaiting;
-    const startedAt = Number(status.dataset.startupStartedAt);
-    if (label && Number.isFinite(startedAt)) {
-      status.textContent = startupElapsedText(label, startedAt);
-    }
-  }
-}
-
 let startupAnnouncement: HTMLElement | null = null;
+let lastStartupAnnouncement = "";
 
 function announceStartupState(message: string): void {
+  if (message === lastStartupAnnouncement) return;
+  lastStartupAnnouncement = message;
   if (!startupAnnouncement) {
     startupAnnouncement = textElement("p", "", "visually-hidden");
     startupAnnouncement.setAttribute("role", "status");
@@ -1350,11 +1279,17 @@ function sidebarPackNavigationReady(row: SidebarPackRow): boolean {
 async function refreshDirectorProjection(): Promise<void> {
   const generation = ++directorLoadGeneration;
   const startedAt = performance.now();
+  const firstSuccessfulLoad = !directorLoadSucceeded;
+  const recovering = Boolean(directorLoadError);
+  const startupPendingBeforeLoad = startupSourcesPending();
   directorLoading = true;
-  directorLoadSucceeded = false;
+  const startupPendingDuringLoad = startupSourcesPending();
   directorLoadStartedAt = startedAt;
   directorLoadError = "";
   if (isHomeDestination()) renderContent();
+  if (startupPendingBeforeLoad !== startupPendingDuringLoad) {
+    renderSidebarPreservingFocus();
+  }
   try {
     const incoming = expireDirectorProjection(await window.demoCreator.loadDirectorProjection());
     if (generation !== directorLoadGeneration) return;
@@ -1362,7 +1297,8 @@ async function refreshDirectorProjection(): Promise<void> {
     directorLoadSucceeded = true;
     if (incoming.owners.length || incoming.work.length) recordStartupFirstData();
     setNotice("");
-    announceStartupState("Saved work loaded.");
+    if (firstSuccessfulLoad) announceStartupState("Workspace data loaded.");
+    else if (recovering) announceStartupState("Workspace data loaded again.");
     recordStartupSourceTiming("director", startedAt, "ready");
   } catch (error) {
     if (generation !== directorLoadGeneration) return;
@@ -1370,13 +1306,16 @@ async function refreshDirectorProjection(): Promise<void> {
       error,
       "Chief Director work could not be loaded.",
     );
-    announceStartupState("Saved work did not load.");
+    announceStartupState("Saved work could not load. Retry is available.");
     recordStartupSourceTiming("director", startedAt, "failed");
   } finally {
     directorDecisionAlertsArmed = true;
     if (generation === directorLoadGeneration) {
       directorLoading = false;
       if (isHomeDestination()) renderContent();
+      if (startupPendingDuringLoad !== startupSourcesPending()) {
+        renderSidebarPreservingFocus();
+      }
     }
   }
 }
@@ -1827,6 +1766,10 @@ async function openDirectorWorkBrowser(row: DirectorWorkRow): Promise<void> {
     return;
   }
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+  if (owner.kind === "pack" && !packChatRequestActive &&
+      packChatWorkspaceSnapshot?.workspaceId === owner.id) {
+    void refreshActivePackChatRequest();
+  }
   const selectedTab = m1dBrowserAgentState.tabs.find((tab) => tab.tabId === activity.tabId);
   if (selectedTab && !selectedTab.active) {
     try {
@@ -2256,8 +2199,9 @@ function renderSidebarPreservingFocus(): void {
 async function refreshPackWorkspaceInventory(): Promise<void> {
   const generation = ++packWorkspaceInventoryGeneration;
   const startedAt = performance.now();
+  const firstSuccessfulLoad = !libraryConversationLoadSucceeded;
+  const recovering = Boolean(libraryConversationError);
   libraryConversationLoading = true;
-  libraryConversationLoadStartedAt = startedAt;
   libraryConversationError = "";
   renderSidebarPreservingFocus();
   try {
@@ -2266,12 +2210,13 @@ async function refreshPackWorkspaceInventory(): Promise<void> {
     libraryConversationItems = items;
     libraryConversationLoadSucceeded = true;
     if (items.length) recordStartupFirstData();
-    announceStartupState("Saved Pack drafts loaded.");
+    if (firstSuccessfulLoad) announceStartupState("Pack drafts loaded.");
+    else if (recovering) announceStartupState("Pack drafts loaded again.");
     recordStartupSourceTiming("pack-drafts", startedAt, "ready");
   } catch (error) {
     if (generation === packWorkspaceInventoryGeneration) {
       libraryConversationError = rendererErrorText(error, "Saved Pack drafts could not be loaded.");
-      announceStartupState("Saved Pack drafts did not load.");
+      announceStartupState("Pack drafts could not load. Retry is available.");
       recordStartupSourceTiming("pack-drafts", startedAt, "failed");
     }
   } finally {
@@ -2286,8 +2231,9 @@ async function refreshPackWorkspaceInventory(): Promise<void> {
 async function refreshPackIconInventory(): Promise<void> {
   const generation = ++packIconInventoryGeneration;
   const startedAt = performance.now();
+  const firstSuccessfulLoad = !libraryIconLoadSucceeded;
+  const recovering = Boolean(libraryIconError);
   libraryIconLoading = true;
-  libraryIconLoadStartedAt = startedAt;
   libraryIconError = "";
   renderSidebarPreservingFocus();
   try {
@@ -2296,12 +2242,13 @@ async function refreshPackIconInventory(): Promise<void> {
     libraryIconItems = items;
     libraryIconLoadSucceeded = true;
     if (items.length) recordStartupFirstData();
-    announceStartupState("Saved icon Pack drafts loaded.");
+    if (firstSuccessfulLoad) announceStartupState("Icon Packs loaded.");
+    else if (recovering) announceStartupState("Icon Packs loaded again.");
     recordStartupSourceTiming("pack-icons", startedAt, "ready");
   } catch (error) {
     if (generation === packIconInventoryGeneration) {
       libraryIconError = rendererErrorText(error, "Saved icon Pack drafts could not be loaded.");
-      announceStartupState("Saved icon Pack drafts did not load.");
+      announceStartupState("Icon Packs could not load. Retry is available.");
       recordStartupSourceTiming("pack-icons", startedAt, "failed");
     }
   } finally {
@@ -2316,8 +2263,9 @@ async function refreshPackIconInventory(): Promise<void> {
 async function refreshAcceptedPackInventory(): Promise<void> {
   const generation = ++acceptedPackInventoryGeneration;
   const startedAt = performance.now();
+  const firstSuccessfulLoad = !libraryAcceptedLoadSucceeded;
+  const recovering = Boolean(libraryAcceptedError);
   libraryAcceptedLoading = true;
-  libraryAcceptedLoadStartedAt = startedAt;
   libraryAcceptedError = "";
   renderSidebarPreservingFocus();
   try {
@@ -2326,12 +2274,13 @@ async function refreshAcceptedPackInventory(): Promise<void> {
     libraryAcceptedItems = items;
     libraryAcceptedLoadSucceeded = true;
     if (items.length) recordStartupFirstData();
-    announceStartupState("Accepted Packs loaded.");
+    if (firstSuccessfulLoad) announceStartupState("Accepted Packs loaded.");
+    else if (recovering) announceStartupState("Accepted Packs loaded again.");
     recordStartupSourceTiming("accepted-packs", startedAt, "ready");
   } catch (error) {
     if (generation === acceptedPackInventoryGeneration) {
       libraryAcceptedError = rendererErrorText(error, "Accepted Packs could not be loaded.");
-      announceStartupState("Accepted Packs did not load.");
+      announceStartupState("Accepted Packs could not load. Retry is available.");
       recordStartupSourceTiming("accepted-packs", startedAt, "failed");
     }
   } finally {
@@ -2779,7 +2728,9 @@ function renderPackChatToolStatus(): void {
   const workspaceId = packChatWorkspaceSnapshot?.workspaceId ??
     packChatRequestBinding?.workspaceId ?? null;
   const taskId = packChatRequestId ?? packChatToolTaskId;
-  const status = selectPackChatToolStatus(packChatToolStatus, workspaceId, taskId);
+  const status = packChatRequestActive
+    ? selectPackChatToolStatus(packChatToolStatus, workspaceId, taskId)
+    : "idle";
   packChatToolStatusSlot.hidden = !packScreen || !packChatWorkspaceSnapshot;
   packChatToolStatusIndicator.update(status);
 }
@@ -2984,7 +2935,6 @@ let homeSelected = false;
 let welcomeSetupOpen = false;
 let directorDestination: DirectorDestination = "chief-director";
 let directorProjection: DirectorProjection | null = null;
-const DIRECTOR_CLEARED_RECENT_KEY = "director-cleared-recent-owners";
 let directorClearedRecent: ClearedRecentOwner[] | null = null;
 let directorLoadGeneration = 0;
 let directorLoading = false;
@@ -3123,7 +3073,6 @@ let packReferencePanel: HTMLElement | null = null;
 let libraryConversationItems: PackWorkspaceListItemV1[] = [];
 let libraryConversationLoading = false;
 let libraryConversationLoadSucceeded = false;
-let libraryConversationLoadStartedAt = 0;
 let libraryConversationError = "";
 let libraryConversationGeneration = 0;
 let packWorkspaceInventoryGeneration = 0;
@@ -3132,7 +3081,6 @@ let acceptedPackInventoryGeneration = 0;
 let libraryIconItems: PackIconCollectionDraftListItemV2[] = [];
 let libraryIconLoading = false;
 let libraryIconLoadSucceeded = false;
-let libraryIconLoadStartedAt = 0;
 let libraryIconError = "";
 let libraryAcceptedItems: Array<PackLibraryRecordV1 & {
   usedByProjectCount?: number;
@@ -3142,7 +3090,6 @@ let libraryAcceptedItems: Array<PackLibraryRecordV1 & {
 }> = [];
 let libraryAcceptedLoading = false;
 let libraryAcceptedLoadSucceeded = false;
-let libraryAcceptedLoadStartedAt = 0;
 let libraryAcceptedError = "";
 const packSidebarNavigationErrors = new Map<string, string>();
 let conversationRecords: ConversationRecord[] = [];
@@ -4271,7 +4218,7 @@ let chatPanelWidth = 480;
 let chatPanelHeight = 320;
 let recentProjects: RecentProject[] = [];
 let recentProjectsLoading = true;
-let recentProjectsLoadStartedAt = performance.now();
+let recentProjectsInitialLoadComplete = false;
 let recentProjectsError: string | null = null;
 let settingsProjectFilePath: string | null = null;
 let settingsProjectState: ProjectSettingsState | null = null;
@@ -9263,6 +9210,8 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
     settleAdoptedPackChatRequest();
     return;
   }
+  if (request && packChatActivityState?.requestId === request.requestId &&
+      packChatRequestActive) return;
   if (!shouldAdoptActivePackChatRequest(
     request,
     packChatWorkspaceSnapshot?.workspaceId ?? null,
@@ -14984,6 +14933,7 @@ async function undoChatBatchChange(): Promise<void> {
 function renderSettingsFooter(): void {
   const footer = document.createElement("div");
   footer.className = "sidebar-footer";
+  footer.append(startupProgressPanel());
   const settingsButton = button("Settings", () => openSettings(), {
     className: "nav-item settings-nav-button"
   });
@@ -16194,12 +16144,7 @@ function renderSidebar(): void {
     renderSidebar();
     void refreshAcceptedPackInventory();
   });
-  const packInventoryLoading = libraryConversationLoading || libraryIconLoading ||
-    libraryAcceptedLoading;
-  if (packInventoryLoading && !packRows.length) {
-    packsList.append(textElement("p", "Loading Packs…", "sidebar-empty"));
-  } else if (!packRows.length && !libraryConversationLoading && !libraryIconLoading &&
-      !libraryAcceptedLoading && !libraryConversationError && !libraryIconError &&
+  if (!packRows.length && !libraryConversationError && !libraryIconError &&
       !libraryAcceptedError && libraryConversationLoadSucceeded &&
       libraryIconLoadSucceeded && libraryAcceptedLoadSucceeded) {
     packsList.append(textElement("p", "No Packs yet.", "sidebar-empty"));
@@ -16252,15 +16197,14 @@ function renderSidebar(): void {
   sidebar.append(projectList);
   const entries = recentProjects.filter(entry => !isActiveProjectPath(entry.projectFilePath));
   for (const entry of entries) projectList.append(recentProjectTreeRow(entry));
-  if (recentProjectsLoading || recentProjectsError) {
-    projectList.append(textElement(
-      "p",
-      recentProjectsLoading ? "Loading projects…" : recentProjectsError!,
-      "sidebar-empty",
-    ));
+  if (recentProjectsError) {
+    projectList.append(textElement("p", recentProjectsError, "sidebar-empty"));
   }
   if (!project) {
-    if (!recentProjects.length && !recentProjectsLoading) projectList.append(textElement("p", "No projects yet.", "sidebar-empty"));
+    if (!recentProjects.length &&
+        (!recentProjectsLoading || recentProjectsInitialLoadComplete)) {
+      projectList.append(textElement("p", "No projects yet.", "sidebar-empty"));
+    }
     renderSettingsFooter();
     return;
   }
@@ -16542,7 +16486,9 @@ async function openPackWorkspace(): Promise<void> {
 
 function liveAgentBrowserId(): string | null {
   const browserId = m1dReferenceBrowserState?.browserId;
-  return browserId && m1dBrowserAgentState.sharing &&
+  const packRunActive = packChatBusy || packIntakeRequestActive || packChatRequestActive ||
+    packChatWorkspaceSnapshot?.creationTask?.status === "running";
+  return browserId && packRunActive && m1dBrowserAgentState.sharing &&
       m1dBrowserAgentState.browserId === browserId
     ? browserId
     : null;
@@ -17312,6 +17258,7 @@ function renderContent(): void {
         packExchange: window.demoCreator.packExchange,
         getPackIntakeState: () => packIntakeState,
         getPackChatState: () => packChatState,
+        isPackChatActive: () => packChatRequestActive,
         onPackChatStateChange: (state) => {
           replacePackChatState(state);
           renderChatPanel();
@@ -17553,8 +17500,6 @@ function renderContent(): void {
     const page = document.createElement("div");
     page.className = "page director-page";
     const destination = directorNavigation.find((item) => item.id === directorDestination)!;
-    const startupPanel = startupProgressPanel();
-    if (startupPanel && directorDestination !== "chief-director") page.append(startupPanel);
     if (directorLoadError) {
       const errors = document.createElement("div");
       errors.className = "director-load-error";
@@ -17692,9 +17637,6 @@ function renderContent(): void {
     if (child) return renderDirectorWorkerChildSession(child);
     const layout = document.createElement("div");
     layout.className = "director-welcome director-mock-split";
-    const startupPanel = startupProgressPanel();
-    if (startupPanel) layout.append(startupPanel);
-
     const targetOptions = buildDirectorTargetOptions(directorProjection);
     // Only an explicit @-reference sets a target hint. The main process Director chooses the owner.
     const targetHint = targetOptions.find((item) => item.key === directorSelectedTargetKey) ?? null;
@@ -19142,15 +19084,7 @@ function renderContent(): void {
   function renderDirectorRecentSessions(): HTMLElement {
     if (directorClearedRecent === null) {
       try {
-        const saved: unknown = JSON.parse(localStorage.getItem(DIRECTOR_CLEARED_RECENT_KEY) ?? "[]");
-        if (!Array.isArray(saved) || !saved.every((item: unknown) =>
-          item !== null && typeof item === "object" &&
-          "id" in item && typeof item.id === "string" &&
-          "kind" in item && (item.kind === "project" || item.kind === "pack") &&
-          "lastUpdatedAt" in item && typeof item.lastUpdatedAt === "string")) {
-          throw new Error("Invalid recent session settings.");
-        }
-        directorClearedRecent = saved;
+        directorClearedRecent = readClearedRecentOwners(localStorage);
       } catch (error) {
         directorClearedRecent = [];
         setNotice(rendererErrorText(error, "Could not load cleared recent sessions."), true);
@@ -19168,12 +19102,8 @@ function renderContent(): void {
     }
 
     const clear = button("Clear recent sessions", () => {
-      const cleared = (directorProjection?.owners ?? []).map(({ id, kind, lastUpdatedAt }) => ({
-        id, kind, lastUpdatedAt,
-      }));
       try {
-        localStorage.setItem(DIRECTOR_CLEARED_RECENT_KEY, JSON.stringify(cleared));
-        directorClearedRecent = cleared;
+        directorClearedRecent = clearRecentOwners(localStorage, directorProjection?.owners ?? []);
         renderContent();
         setNotice("Recent sessions cleared. Work was kept.");
       } catch (error) {
@@ -24494,7 +24424,6 @@ async function withProjectTransition(action: () => Promise<void>): Promise<void>
 
 async function refreshRecentProjects(): Promise<RecentProjectsResult> {
   recentProjectsLoading = true;
-  recentProjectsLoadStartedAt = performance.now();
   if (isHomeDestination()) renderContent();
   renderSidebar();
   try {
@@ -24506,6 +24435,8 @@ async function refreshRecentProjects(): Promise<RecentProjectsResult> {
     recentProjectsError =
       "Recent projects could not be loaded. The saved list was not changed. You can still create or open a project.";
     recentProjectsLoading = false;
+  } finally {
+    recentProjectsInitialLoadComplete = true;
   }
   if (!project) {
     renderContent();
@@ -25589,6 +25520,23 @@ sidebar.addEventListener("click", (event) => {
     closeSidebarFlyout(flyout);
   }
 });
+window.demoCreator.onDirectorProjectionReady((projection) => {
+  const startupPendingBefore = startupSourcesPending();
+  directorProjection = mergeDirectorProjection(
+    directorProjection,
+    expireDirectorProjection(projection),
+  );
+  if (projection.coverage.length) {
+    const sources = new Set(directorProjection.coverage.map((item) => item.source));
+    if (sources.has("projects") && sources.has("packs")) {
+      directorLoading = false;
+      directorLoadSucceeded = true;
+      recordStartupSourceTiming("director", directorLoadStartedAt, "ready");
+    }
+  }
+  if (isHomeDestination()) renderContent();
+  if (startupPendingBefore !== startupSourcesPending()) renderSidebarPreservingFocus();
+});
 window.demoCreator.onDirectorInvalidated(() => {
   void refreshDirectorProjection();
   void refreshLibraryConversationItems();
@@ -25791,6 +25739,7 @@ void initializeAgentAlerts();
 welcomeChatLoadPromise = Promise.resolve();
 homeSelected = true;
 directorDestination = "chief-director";
+announceStartupState("Loading workspace.");
 void refreshDirectorProjection();
 void refreshLibraryConversationItems();
 render();
@@ -25802,7 +25751,6 @@ requestAnimationFrame(() => {
     );
   }
 });
-setInterval(updateStartupElapsedStatuses, 1000);
 void refreshLocalVoiceSetupStatus();
 void refreshRecentProjects();
 void refreshConversationRecords();

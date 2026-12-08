@@ -446,6 +446,11 @@ async function loadPacks(
         state: owner.state,
         lastUpdatedAt: owner.lastUpdatedAt,
         routeKey: `pack:${owner.id}:workspace`,
+        label: item.label,
+        ...(item.statusMessage ? {
+          description: item.statusMessage,
+          progressMessage: item.statusMessage,
+        } : { description: "Pack agent task" }),
       } satisfies DirectorWorkRow];
     if (liveActivity && liveActivity.ownerId === owner.id) {
       const targetRow = resolvedRows.find((row) => row.state === "running") ?? resolvedRows[0];

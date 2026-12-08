@@ -19,7 +19,12 @@ import {
   directorRowCanPreserveBrowser,
   directorStateLabel,
 } from "../src/renderer/director-shell.js";
-import { directorRecentOwners } from "../src/renderer/director-home.js";
+import {
+  clearRecentOwners,
+  directorRecentOwners,
+  readClearedRecentOwners,
+  workspaceStartupStatus,
+} from "../src/renderer/director-home.js";
 import {
   DirectorDraftStore,
   buildDirectorTargetOptions,
@@ -327,13 +332,22 @@ test("cleared recent shortcuts stay hidden until the owner has a new update", ()
     { id: "same", kind: "project", lastUpdatedAt: "2026-01-01T00:00:00.000Z" },
     { id: "other", kind: "pack", lastUpdatedAt: "2026-01-02T00:00:00.000Z" },
   ] as DirectorProjection["owners"];
-  const cleared = JSON.parse(JSON.stringify([owners[0], owners[2]]));
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+  };
+  clearRecentOwners(storage, [owners[0]!, owners[2]!]);
+  const cleared = readClearedRecentOwners(storage);
   assert.deepEqual(directorRecentOwners(owners, 6, cleared), [owners[1]]);
   const updated = { ...owners[0]!, lastUpdatedAt: "2026-01-03T00:00:00.000Z" };
   assert.deepEqual(directorRecentOwners([updated, ...owners.slice(1)], 6, cleared), [
     updated,
     owners[1],
   ]);
+  assert.throws(() => clearRecentOwners({
+    setItem: () => { throw new Error("storage unavailable"); },
+  }, owners), /storage unavailable/);
 });
 
 test("cleared unknown work is hidden only when its owner is confirmed missing", () => {
@@ -366,6 +380,16 @@ test("cleared unknown work is hidden only when its owner is confirmed missing", 
   };
   const now = Date.parse("2026-12-02T12:00:00.000Z");
   assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, projection, now), []);
+  const projectEntry: DirectorTimelineEntry = {
+    ...entry,
+    ownerKind: "project",
+    target: { kind: "project", projectId: "missing", editionId: "edition" },
+  };
+  assert.deepEqual(
+    directorVisibleTimelineEntries([projectEntry], null, resetAt, projection, now),
+    [projectEntry],
+  );
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, null, projection, now), [entry]);
   assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, null, now), [entry]);
   assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, {
     ...projection,
@@ -415,33 +439,185 @@ test("renderer opens Pack rows directly and applies shared 14 pixel chat text", 
   );
 });
 
-test("startup keeps the Director shell visible and moves progress into a temporary main panel", () => {
+test("startup uses one reserved sidebar status and stays quiet after success", () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const css = readFileSync("src/renderer/styles.css", "utf8");
   assert.doesNotMatch(source, /directorLoading && !directorProjection/);
   assert.match(source, /if \(directorDestination === "chief-director"\) \{\s+page\.append\(renderDirectorWelcome\(\)\)/);
-  assert.match(source, /status\.setAttribute\("aria-live", "off"\)/);
-  assert.match(source, /announceStartupState\("Saved work loaded\."\)/);
-  assert.match(source, /setInterval\(updateStartupElapsedStatuses, 1000\)/);
-  assert.match(source, /function startupProgressPanel\(\): HTMLElement \| null \{\s+if \(!startupSourcesPending\(\)\) return null;/);
-  assert.match(
-    source,
-    /const startupPanel = startupProgressPanel\(\);\s+if \(startupPanel\) layout\.append\(startupPanel\);/,
-  );
+  assert.match(source, /footer\.append\(startupProgressPanel\(\)\)/);
+  assert.doesNotMatch(source, /layout\.append\(startupPanel\)/);
   assert.match(source, /layout\.append\(threadPane, glance\)/);
-  assert.doesNotMatch(source, /glance\.append\(startupSourceStatuses/);
-  assert.doesNotMatch(
-    source,
-    /packsList\.append\([\s\S]*startupSourceStatus\("Pack drafts"/,
+  assert.match(
+    css, /\.startup-progress-panel \{[^}]*height: 28px;[^}]*min-height: 28px;[^}]*max-height: 28px;[^}]*overflow: hidden;/,
   );
   assert.match(
     css,
-    /\.startup-progress-panel \{[^}]*grid-column: 1 \/ -1;/,
+    /\.workspace\.compact-rail \.startup-progress-status \{[^}]*visibility: hidden;[^}]*width: 0;/,
   );
-  assert.match(
-    css,
-    /\.director-welcome:has\(> \.startup-progress-panel\) \{\s+grid-template-rows: auto minmax\(0, 1fr\);/,
-  );
+  assert.doesNotMatch(css, /\.director-welcome:has\(> \.startup-progress-panel\)/);
+
+  const startup = {
+    directorLoading: true,
+    directorLoadSucceeded: false,
+    packDraftsLoading: true,
+    packDraftsLoadSucceeded: false,
+    iconsLoading: true,
+    iconsLoadSucceeded: false,
+    acceptedPacksLoading: true,
+    acceptedPacksLoadSucceeded: false,
+    recentProjectsLoading: true,
+    recentProjectsInitialLoadComplete: false,
+  };
+  assert.equal(workspaceStartupStatus(startup), "Loading workspace…");
+  Object.assign(startup, {
+    directorLoading: false,
+    directorLoadSucceeded: true,
+    packDraftsLoading: false,
+    packDraftsLoadSucceeded: true,
+    iconsLoading: false,
+    iconsLoadSucceeded: true,
+    acceptedPacksLoading: false,
+    acceptedPacksLoadSucceeded: true,
+    recentProjectsLoading: false,
+    recentProjectsInitialLoadComplete: true,
+  });
+  assert.equal(workspaceStartupStatus(startup), "");
+  Object.assign(startup, {
+    directorLoading: true,
+    packDraftsLoading: true,
+    iconsLoading: true,
+    acceptedPacksLoading: true,
+    recentProjectsLoading: true,
+  });
+  assert.equal(workspaceStartupStatus(startup), "");
+  Object.assign(startup, {
+    directorLoading: true,
+    directorLoadSucceeded: false,
+  });
+  assert.equal(workspaceStartupStatus(startup), "Loading workspace…");
+  startup.directorLoading = false;
+  assert.equal(workspaceStartupStatus(startup), "");
+});
+
+test("Director refresh keeps saved data and does not restart startup after success", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const refresh = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    statement.name?.text === "refreshDirectorProjection");
+  assert.ok(refresh);
+  const code = ts.transpileModule(refresh.getText(parsed), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const requests: Array<{
+    resolve: (value: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+  }> = [];
+  const announcements: string[] = [];
+  const startupStates: boolean[] = [];
+  const context = {
+    directorLoadGeneration: 0,
+    directorLoadStartedAt: 0,
+    directorLoading: false,
+    directorLoadSucceeded: false,
+    directorLoadError: "",
+    directorProjection: null as Record<string, unknown> | null,
+    directorDecisionAlertsArmed: false,
+    performance: { now: () => 100 },
+    isHomeDestination: () => true,
+    renderContent() {},
+    startupSourcesPending: () =>
+      context.directorLoading && !context.directorLoadSucceeded,
+    renderSidebarPreservingFocus: () => {
+      startupStates.push(context.startupSourcesPending());
+    },
+    window: {
+      demoCreator: {
+        loadDirectorProjection: () => new Promise<Record<string, unknown>>(
+          (resolve, reject) => requests.push({ resolve, reject }),
+        ),
+      },
+    },
+    expireDirectorProjection: (value: Record<string, unknown>) => value,
+    mergeDirectorProjection: (
+      previous: Record<string, unknown> | null,
+      incoming: Record<string, unknown>,
+    ) => ({ ...previous, ...incoming }),
+    recordStartupFirstData() {},
+    setNotice() {},
+    announceStartupState: (message: string) => { announcements.push(message); },
+    recordStartupSourceTiming() {},
+    rendererErrorText: (error: Error) => error.message,
+  };
+  const runRefresh = runInNewContext(`${code}\nrefreshDirectorProjection`, context) as
+    () => Promise<void>;
+
+  const initial = runRefresh();
+  assert.equal(context.directorLoading, true);
+  assert.equal(context.directorLoadSucceeded, false);
+  assert.deepEqual(startupStates, [true]);
+  requests[0]!.reject(new Error("initial failure"));
+  await initial;
+  assert.equal(context.directorLoadSucceeded, false);
+  assert.equal(context.directorLoadError, "initial failure");
+  assert.deepEqual(startupStates, [true, false]);
+
+  const retry = runRefresh();
+  assert.equal(context.directorLoading, true);
+  assert.equal(context.directorLoadSucceeded, false);
+  assert.deepEqual(startupStates, [true, false, true]);
+  requests[1]!.resolve({ owners: [{ id: "first" }], work: [] });
+  await retry;
+  assert.equal(context.directorLoadSucceeded, true);
+  assert.deepEqual(context.directorProjection, {
+    owners: [{ id: "first" }],
+    work: [],
+  });
+  assert.deepEqual(startupStates, [true, false, true, false]);
+  assert.deepEqual(announcements, [
+    "Saved work could not load. Retry is available.",
+    "Workspace data loaded.",
+  ]);
+
+  const routine = runRefresh();
+  assert.equal(context.directorLoading, true);
+  assert.equal(context.directorLoadSucceeded, true);
+  const retained = context.directorProjection;
+  requests[2]!.resolve({ owners: [{ id: "second" }], work: [] });
+  await routine;
+  assert.deepEqual(startupStates, [true, false, true, false]);
+  assert.equal(announcements.length, 2);
+  assert.equal(context.directorLoadSucceeded, true);
+
+  const failedRefresh = runRefresh();
+  requests[3]!.reject(new Error("offline"));
+  await failedRefresh;
+  assert.equal(context.directorLoadSucceeded, true);
+  assert.equal(context.directorLoadError, "offline");
+  assert.deepEqual(context.directorProjection, {
+    owners: [{ id: "second" }],
+    work: [],
+  });
+  assert.notEqual(context.directorProjection, retained);
+  assert.deepEqual(announcements, [
+    "Saved work could not load. Retry is available.",
+    "Workspace data loaded.",
+    "Saved work could not load. Retry is available.",
+  ]);
+
+  const recovered = runRefresh();
+  requests[4]!.resolve({ owners: [{ id: "recovered" }], work: [] });
+  await recovered;
+  assert.deepEqual(announcements, [
+    "Saved work could not load. Retry is available.",
+    "Workspace data loaded.",
+    "Saved work could not load. Retry is available.",
+    "Workspace data loaded again.",
+  ]);
+  const noOpRefresh = runRefresh();
+  requests[5]!.resolve({ owners: [{ id: "stable" }], work: [] });
+  await noOpRefresh;
+  assert.equal(announcements.length, 4);
 });
 
 test("Director opens the exact Pack owner represented by each sidebar row", async () => {

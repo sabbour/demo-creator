@@ -10,6 +10,7 @@ import { resetReviewState } from "../src/shared/drafts.js";
 import { comparePackVersionPrecedence } from "../src/shared/pack-validation.js";
 import { showHomeOnboarding } from "../src/renderer/conversation-model.js";
 import { validateReviewedPlan } from "../src/shared/validation.js";
+import { workspaceStartupStatus } from "../src/renderer/director-home.js";
 
 type Listener = (event: Record<string, unknown>) => void;
 
@@ -242,7 +243,7 @@ type TestApi = {
   refreshPackWorkspaceInventory(): Promise<void>;
   refreshLibraryConversationItems(): Promise<void>;
   renderSidebarPreservingFocus(): void;
-  startupElapsedText(label: string, startedAt: number, now?: number): string;
+  startupSourcesPending(): boolean;
   sidebarPackNavigationReady(row: Record<string, any>): boolean;
   openSidebarPackChat(row: Record<string, any>): Promise<void>;
   startNewPackFromSidebar(): Promise<void>;
@@ -441,17 +442,14 @@ function createHarness(): {
     libraryConversationItems: [],
     libraryConversationLoading: false,
     libraryConversationLoadSucceeded: true,
-    libraryConversationLoadStartedAt: 0,
     libraryConversationError: "",
     libraryIconItems: [],
     libraryIconLoading: false,
     libraryIconLoadSucceeded: true,
-    libraryIconLoadStartedAt: 0,
     libraryIconError: "",
     libraryAcceptedItems: [],
     libraryAcceptedLoading: false,
     libraryAcceptedLoadSucceeded: true,
-    libraryAcceptedLoadStartedAt: 0,
     libraryAcceptedError: "",
     directorDecisions: { decisions: [] },
     directorProjection: null,
@@ -509,6 +507,7 @@ function createHarness(): {
           : record.taskState === "running" ? "running" : record.status,
     recentProjects: [],
     recentProjectsLoading: false,
+    recentProjectsInitialLoadComplete: true,
     recentProjectsError: null,
     activeProjectFilePath: null,
     activeCanvas: null,
@@ -521,6 +520,7 @@ function createHarness(): {
     projectConflict: false,
     structuredClone,
     performance: { now: () => 1000 },
+    workspaceStartupStatus,
     announceStartupState() {},
     recordStartupFirstData() {},
     recordStartupSourceTiming() {},
@@ -679,8 +679,7 @@ function createHarness(): {
     "openSidebarPackChat", "startNewPackFromSidebar",
     "refreshLibraryConversationItems", "refreshPackWorkspaceInventory", "refreshPackIconInventory",
     "refreshAcceptedPackInventory", "renderSidebarPreservingFocus",
-    "startupElapsedText", "sidebarPackNavigationReady", "startupWaitStatus", "startupSourceStatus",
-    "startupSourcesPending", "startupSourceStatuses",
+    "startupProgressPanel", "sidebarPackNavigationReady", "startupSourcesPending",
     "stableSidebarProjectOrder", "projectPathIdentity", "refreshRecentProjects",
     "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
     "bindProjectTreeKeyboard", "focusParentTreeControl",
@@ -706,6 +705,7 @@ function createHarness(): {
     chatVoiceReview: new FixtureElement("div", document),
     directorLoadError: "",
     directorLoading: false,
+    directorLoadSucceeded: true,
     directorSelectedWorkerAttemptId: null,
     directorWorkers: { plans: [], attempts: [], approvals: [] },
     directorTimeline: { revision: 0, entries: [], queue: [] },
@@ -1607,18 +1607,23 @@ test("active Pack remains navigable while unrelated inventories refresh", async 
   assert.equal(harness.context.packScreen, true);
 });
 
-test("Pack sidebar shows one first-load line per source and stays quiet when listed Packs reload", () => {
+test("Pack sidebar uses one reserved startup status and stays quiet when listed Packs reload", () => {
   const harness = createHarness();
   const packText = () => harness.sidebar.querySelector("#sidebar-pack-flyout")?.textContent ?? "";
+  const startupText = () =>
+    harness.sidebar.querySelector(".startup-progress-panel")?.textContent ?? "";
+  harness.context.directorLoadSucceeded = false;
+  harness.context.directorLoading = true;
   harness.context.libraryConversationLoading = true;
   harness.context.libraryIconLoading = true;
   harness.context.libraryAcceptedLoading = true;
+  harness.context.libraryConversationLoadSucceeded = false;
+  harness.context.libraryIconLoadSucceeded = false;
+  harness.context.libraryAcceptedLoadSucceeded = false;
+  harness.context.recentProjectsInitialLoadComplete = false;
   harness.api.renderSidebar();
-  assert.equal(packText().match(/Loading/gu)?.length, 3);
-  assert.match(packText(), /Loading Pack drafts…/u);
-  assert.match(packText(), /Loading icon Packs…/u);
-  assert.match(packText(), /Loading accepted Packs…/u);
-  assert.match(packText(), /elapsed/u);
+  assert.equal(startupText(), "Loading workspace…");
+  assert.doesNotMatch(packText(), /Loading|elapsed/u);
 
   harness.context.libraryAcceptedItems = [{
     packId: "pack-azure",
@@ -1626,20 +1631,65 @@ test("Pack sidebar shows one first-load line per source and stays quiet when lis
     contentHash: "hash",
     name: "Azure",
   }];
+  harness.context.libraryAcceptedLoading = false;
+  harness.context.libraryAcceptedLoadSucceeded = true;
   harness.api.renderSidebar();
   assert.match(packText(), /Azure/u);
-  assert.doesNotMatch(packText(), /Loading|elapsed/u);
+  assert.equal(startupText(), "Loading workspace…");
+
+  Object.assign(harness.context, {
+    directorLoading: false,
+    directorLoadSucceeded: true,
+    libraryConversationLoading: true,
+    libraryConversationLoadSucceeded: true,
+    libraryIconLoading: true,
+    libraryIconLoadSucceeded: true,
+    libraryAcceptedLoading: true,
+    libraryAcceptedLoadSucceeded: true,
+    recentProjectsInitialLoadComplete: true,
+    recentProjectsLoading: true,
+  });
+  harness.api.renderSidebar();
+  assert.equal(startupText(), "");
+  assert.match(packText(), /Azure/u);
 });
 
-test("startup wait labels report elapsed time without a percentage or estimate", () => {
+test("recent Project refresh retains the list and does not show startup status again", async () => {
   const harness = createHarness();
-  assert.equal(
-    harness.api.startupElapsedText("Loading saved work…", 1000, 4950),
-    "Loading saved work… 3s elapsed",
+  harness.context.recentProjects = [{
+    name: "Existing project",
+    projectFilePath: "C:\\demos\\existing.demo.json",
+  }];
+  harness.api.renderSidebar();
+  let resolve: ((value: { entries: Array<Record<string, string>>; error: null }) => void) | null =
+    null;
+  harness.context.window.demoCreator.getRecentProjects = () =>
+    new Promise<{ entries: Array<Record<string, string>>; error: null }>((complete) => {
+      resolve = complete;
+    });
+
+  const refresh = harness.api.refreshRecentProjects();
+  const projectText = harness.sidebar.querySelector("#sidebar-project-flyout")?.textContent ?? "";
+  const startupText =
+    harness.sidebar.querySelector(".startup-progress-panel")?.textContent ?? "";
+  assert.match(projectText, /Existing project/u);
+  assert.doesNotMatch(projectText, /Loading projects/u);
+  assert.equal(startupText, "");
+  resolve!({
+    entries: [{
+      name: "Existing project",
+      projectFilePath: "C:\\demos\\existing.demo.json",
+    }],
+    error: null,
+  });
+  await refresh;
+  assert.match(
+    harness.sidebar.querySelector("#sidebar-project-flyout")?.textContent ?? "",
+    /Existing project/u,
   );
-  assert.doesNotMatch(
-    harness.api.startupElapsedText("Loading saved work…", 1000, 4950),
-    /%|remaining|estimate/iu,
+  assert.equal(
+    harness.sidebar.querySelector(".startup-progress-panel")?.textContent ?? "",
+    "",
   );
 });
 

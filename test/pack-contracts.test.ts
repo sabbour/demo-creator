@@ -369,21 +369,30 @@ test("icon collections support 10,000 assets with capacity-scaled discovery and 
   assert.equal(validatePackManifestV2IconCollection(scaled, packSha256).assets.length, 10_000);
   assert.equal(packManifestSchemaV2IconCollection.safeParse({
     ...scaled,
-    assets: [...scaled.assets, {
-      ...scaled.assets[0]!,
-      assetId: "icon-10000",
-      evidenceId: "evidence-10000",
-      filePath: "icons/original-10000.png",
-    }],
+    assets: Array.from({ length: packLimitsIconCollectionV2.assets + 1 }, (_, index) => ({
+      ...baseAsset,
+      assetId: `icon-${index}`,
+      evidenceId: `evidence-${index}`,
+      filePath: `icons/original-${index}.png`,
+    })),
   }).success, false);
   assert.ok(
     packLimitsIconCollectionV2.discoveryPageSize *
-      packLimitsIconCollectionV2.discoveryMaxPages >= 10_000,
+      packLimitsIconCollectionV2.discoveryMaxPages >= packLimitsIconCollectionV2.assets,
   );
   assert.ok(
     packIconAcquisitionTimeoutMs(10_000) > packIconAcquisitionTimeoutMs(1),
   );
-  assert.equal(packIconAcquisitionTimeoutMs(10_000), 530_000);
+  assert.equal(packIconAcquisitionTimeoutMs(6_600), 3_330_000);
+  assert.equal(packIconAcquisitionTimeoutMs(10_000), 5_030_000);
+  assert.equal(
+    packIconAcquisitionTimeoutMs(17_219),
+    packLimitsIconCollectionV2.acquisitionMaxTimeoutMs,
+  );
+  assert.equal(
+    packIconAcquisitionTimeoutMs(100_000),
+    packLimitsIconCollectionV2.acquisitionMaxTimeoutMs,
+  );
 });
 
 test("SDK JSON schema derives from shared Zod fields and rejects authority claims", () => {

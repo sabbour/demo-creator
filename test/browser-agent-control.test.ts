@@ -2333,6 +2333,57 @@ test("acquireIconInventory extracts virtualized scroll windows and duplicate ali
   await control.stop();
 });
 
+test("acquireIconInventory pre-filters off-screen icons on large virtualized grids (>64 items)", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid" style="height:100px;overflow:auto"><div id="rows" style="position:sticky;top:0"></div><div style="height:400px"></div></main>
+      <script>
+        const grid = document.querySelector("#grid");
+        const rows = document.querySelector("#rows");
+        const icons = Array.from({ length: 120 }, (_, i) => ({
+          id: "icon-" + i,
+          name: "Icon " + i,
+          shape: '<rect x="2" y="2" width="' + (4 + (i % 16)) + '" height="16"/>',
+        }));
+        const render = () => {
+          const step = grid.scrollTop > 0 ? 1 : 0;
+          const start = step * 60;
+          const visible = icons.slice(start, start + 60);
+          rows.innerHTML = visible.map((icon) =>
+              '<button style="display:block;height:3px;padding:0;border:0" data-icon-id="' + icon.id + '" aria-label="' + icon.name + '">' +
+              '<svg width="24" height="24">' + icon.shape + '</svg></button>'
+            ).join("");
+        };
+        grid.addEventListener("scroll", render);
+        render();
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    scrollToLoad: true,
+    expectedTotal: 120,
+  });
+  assert.equal(discovered.totalCount, 120);
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: 120,
+  });
+  assert.equal(acquired.length, 120);
+  assert.equal(new Set(acquired.map((item) => item.name)).size, 120);
+  await control.stop();
+});
+
 test("virtualized inline SVGs deduplicate overlaps and acquire by SVG content hash", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
@@ -2694,6 +2745,66 @@ test("category replay waits for icons after an immediate heading mutation", asyn
     ["first", "second"],
     JSON.stringify(discovered.unresolved),
   );
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(acquired.map((asset) => asset.stableId), ["first", "second"]);
+  await control.stop();
+});
+
+test("category replay settles while the grid keeps animating styles", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <nav>
+        <button data-category="first" aria-selected="true">First</button>
+        <button data-category="second">Second</button>
+      </nav>
+      <main>
+        <section id="grid">
+          <div id="spinner"></div>
+          <div id="tiles"></div>
+        </section>
+      </main>
+      <script>
+        let tick = 0;
+        setInterval(() => {
+          document.querySelector("#spinner").style.opacity = String(tick++ % 10 / 10);
+        }, 50);
+        const render = (category) => {
+          document.querySelector("#tiles").innerHTML =
+            '<button data-icon-id="' + category + '" aria-label="' + category + '">' +
+            '<svg width="24" height="24">' +
+            (category === "first" ? '<circle/>' : '<rect/>') +
+            '</svg></button>';
+        };
+        for (const button of document.querySelectorAll("[data-category]")) {
+          button.onclick = () => {
+            for (const item of document.querySelectorAll("[data-category]")) {
+              item.setAttribute("aria-selected", String(item === button));
+            }
+            setTimeout(() => render(button.dataset.category), 200);
+          };
+        }
+        render("first");
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    categorySelector: "[data-category]",
+    expectedTotal: 2,
+  });
   const acquired = await control.acquireIconInventory(browserId, {
     pageUrl: discovered.pageUrl,
     inventoryHash: discovered.inventoryHash,
