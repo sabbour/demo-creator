@@ -3179,9 +3179,9 @@ summary:focus-visible {
   min-width: 0;
   min-height: 26px;
   padding: 0 var(--size20) 0 var(--size80);
-  border: 1px solid var(--colorNeutralStroke2);
+  border: 1px solid var(--colorBrandStroke2);
   border-radius: var(--borderRadiusCircular);
-  background: var(--colorNeutralBackground2);
+  background: var(--colorBrandBackground2);
 }
 
 .chat-mention-unavailable {
@@ -3218,6 +3218,23 @@ summary:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.chat-mention-open {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--colorBrandForeground1);
+  cursor: pointer;
+  text-align: left;
+}
+
+.chat-mention-status {
+  flex: none;
+  color: var(--colorStatusDangerForeground1);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.chat-mention-icon { width: 14px; height: 14px; flex: 0 0 14px; }
 
 .chat-mention-name { overflow: hidden; text-overflow: ellipsis; }
 .chat-mention-version { color: var(--colorNeutralForeground3); flex: none; }
@@ -3312,6 +3329,8 @@ summary:focus-visible {
   min-width: 0;
   align-items: center;
   gap: var(--size100);
+  justify-content: flex-start;
+  text-align: left;
 }
 
 .chat-mention-option-icon {
@@ -3328,6 +3347,8 @@ summary:focus-visible {
   display: flex;
   min-width: 0;
   flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
 }
 
 .chat-mention-option-name {
@@ -4822,6 +4843,8 @@ summary:focus-visible {
   border: 1px solid var(--colorNeutralStroke1);
   border-radius: var(--borderRadiusMedium);
   background: var(--surface);
+  justify-items: stretch;
+  text-align: left;
 }
 
 .director-slash-picker[hidden] {
@@ -4832,7 +4855,55 @@ summary:focus-visible {
   justify-content: flex-start;
   width: 100%;
   font-size: 12px;
+  text-align: left;
 }
+
+.director-slash-picker > .fluent-button-host {
+  display: flex;
+  width: 100%;
+}
+
+.director-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size80);
+}
+
+.director-section-header h2 {
+  margin: 0;
+}
+
+.director-slash-picker .fui-Button.director-slash-option,
+.director-slash-picker .director-slash-option .fui-Button__content {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.director-mention-picker {
+  max-height: min(288px, 42vh);
+  overflow-y: auto;
+}
+
+.director-mention-option {
+  align-items: center;
+  gap: var(--size80);
+}
+
+.director-mention-copy,
+.director-mention-name,
+.director-mention-meta {
+  display: block;
+  min-width: 0;
+  text-align: left;
+}
+
+.director-mention-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.director-mention-meta { color: var(--colorNeutralForeground3); }
+.director-mention-icon { width: 18px; height: 18px; flex: 0 0 18px; }
+
+.director-mention-tokens { padding: 0 var(--size40); }
 
 .director-attachment-menu {
   position: relative;

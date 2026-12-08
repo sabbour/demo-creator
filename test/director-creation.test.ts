@@ -37,6 +37,7 @@ async function harness(
       cause: string;
       error: string;
     }) => Promise<void>;
+    listAcceptedPackReferences?: () => Promise<any[]>;
   } = {},
 ) {
   const directory = await mkdtemp(path.join(process.cwd(), ".director-creation-test-"));
@@ -96,6 +97,19 @@ async function harness(
     },
     ...(options.findReusablePack ? { findReusablePack: options.findReusablePack } : {}),
     ...(options.onPackCreated ? { onPackCreated: options.onPackCreated } : {}),
+    listAcceptedPackReferences: options.listAcceptedPackReferences ?? (async () => [{
+      packId: "shared-icons",
+      version: "1.0.0",
+      contentHash: "1".repeat(64),
+      name: "Shared Icons",
+      kind: "icon-collection",
+    }, {
+      packId: "shared-components",
+      version: "2.0.0",
+      contentHash: "2".repeat(64),
+      name: "Shared Components",
+      kind: "component-pack",
+    }]),
   });
   return {
     directory,
@@ -105,6 +119,141 @@ async function harness(
     createPackCalls: () => createPackCalls,
   };
 }
+
+test("Director creation blocks commit when a Pack Reference hash changes", async () => {
+  let changed = false;
+  let created = false;
+  const reference = {
+    packId: "shared-icons",
+    version: "1.0.0",
+    contentHash: "1".repeat(64),
+    name: "Shared Icons",
+    kind: "icon-collection" as const,
+  };
+  const h = await harness({
+    createProject: async () => {
+      created = true;
+      return null;
+    },
+    listAcceptedPackReferences: async () => [{
+      ...reference,
+      contentHash: changed ? "f".repeat(64) : reference.contentHash,
+    }],
+  });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+      packReferences: [reference],
+    });
+    assert.equal(prepared.kind, "setup");
+    const review = await h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    assert.ok("attemptId" in review);
+    changed = true;
+    await assert.rejects(
+      h.service.confirm({} as never, {
+        attemptId: review.attemptId,
+        proposalRevision: review.proposalRevision,
+        lifetimeId: review.lifetimeId,
+      }),
+      /changed/u,
+    );
+    assert.equal(created, false);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director creation carries exact Pack References into Project and Pack creation", async () => {
+  const projectCalls: Array<any> = [];
+  const packCalls: Array<any> = [];
+  const h = await harness({
+    createProject: async (...args) => {
+      projectCalls.push(args);
+      return {
+        snapshot: { project: { id: args[1].id, defaultEditionId: "edition-default" } },
+        projectFilePath: "C:\\projects\\demo.yaml",
+        warnings: [],
+      };
+    },
+    createPack: async (...args) => {
+      packCalls.push(args);
+      return {
+        ownerId: "pack-owner",
+        packId: "pack-owner",
+        workspaceId: args[1].expectedWorkspaceId,
+        revision: 0,
+        warnings: [],
+      };
+    },
+  });
+
+  try {
+    const references = [{
+      packId: "shared-icons",
+      version: "1.0.0",
+      contentHash: "1".repeat(64),
+      name: "Shared Icons",
+      kind: "icon-collection" as const,
+    }, {
+      packId: "shared-components",
+      version: "2.0.0",
+      contentHash: "2".repeat(64),
+      name: "Shared Components",
+      kind: "component-pack" as const,
+    }];
+    const projectPrepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+      packReferences: references,
+    });
+    assert.equal(projectPrepared.kind, "setup");
+    const projectReview = await h.service.send({
+      requestId: projectPrepared.requestId,
+      attemptId: projectPrepared.attemptId,
+    });
+    assert.equal("status" in projectReview && projectReview.status, "review");
+    assert.ok("attemptId" in projectReview);
+    await h.service.confirm({} as never, {
+      attemptId: projectReview.attemptId,
+      proposalRevision: projectReview.proposalRevision,
+      lifetimeId: projectReview.lifetimeId,
+    });
+    assert.deepEqual(projectCalls[0][1].packDependencies, references.map((reference) => ({
+      packId: reference.packId,
+      version: reference.version,
+      contentHash: reference.contentHash,
+    })));
+    assert.deepEqual(projectCalls[0][2].packReferences, references);
+
+    const packPrepared = await h.service.prepare({
+      message: "Create a Pack",
+      modelId: "model",
+      kind: "pack",
+      packReferences: references,
+    });
+    assert.equal(packPrepared.kind, "setup");
+    const packReview = await h.service.send({
+      requestId: packPrepared.requestId,
+      attemptId: packPrepared.attemptId,
+    });
+    assert.equal("status" in packReview && packReview.status, "review");
+    assert.ok("attemptId" in packReview);
+    await h.service.confirm({} as never, {
+      attemptId: packReview.attemptId,
+      proposalRevision: packReview.proposalRevision,
+      lifetimeId: packReview.lifetimeId,
+    });
+    assert.deepEqual(packCalls[0][1].packReferences, references);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
 
 async function prepare(service: DirectorCreationService, message = "Create a new Project") {
   const prepared = await service.prepare({

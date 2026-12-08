@@ -35,6 +35,103 @@ export interface DirectorCreationPrepareRequest {
   ownerSelected?: boolean;
   route?: "new-project" | "new-pack" | "owner" | "clarification" | "information";
   attemptId?: string;
+  packReferences?: AcceptedPackReferenceValue[];
+}
+
+export interface AcceptedPackReferenceValue {
+  packId: string;
+  version: string;
+  contentHash: string;
+  name: string;
+  kind: "icon-collection" | "component-pack";
+  label?: string;
+  summary?: string;
+}
+
+export interface DirectorPackReferenceMention extends AcceptedPackReferenceValue {
+  label: string;
+  start: number;
+  end: number;
+}
+
+export function acceptedPackReferenceKey(
+  reference: Pick<AcceptedPackReferenceValue, "packId" | "version" | "contentHash">,
+): string {
+  return `${reference.packId}@${reference.version}:${reference.contentHash}`;
+}
+
+export function acceptedPackReferenceLabel(
+  reference: Pick<AcceptedPackReferenceValue, "packId" | "name" | "version">,
+  references: readonly AcceptedPackReferenceValue[],
+): string {
+  const duplicate = references.filter((item) =>
+    item.name === reference.name && item.version === reference.version).length > 1;
+  return `${reference.name} ${reference.version}${duplicate ? ` (${reference.packId})` : ""}`;
+}
+
+export function acceptedPackKindLabel(
+  kind: AcceptedPackReferenceValue["kind"],
+): "Icon Pack" | "Component Pack" {
+  return kind === "icon-collection" ? "Icon Pack" : "Component Pack";
+}
+
+export function acceptedPackItemLabel(
+  reference: Pick<AcceptedPackReferenceValue, "kind"> & { itemCount?: number },
+): string {
+  const count = reference.itemCount ?? 0;
+  return `${count.toLocaleString("en-US")} ${
+    reference.kind === "icon-collection" ? "icons" : "components"
+  }`;
+}
+
+export function reconcileDirectorPackReferenceMentions(
+  previous: string,
+  next: string,
+  mentions: readonly DirectorPackReferenceMention[],
+): DirectorPackReferenceMention[] {
+  let prefix = 0;
+  while (prefix < previous.length && prefix < next.length &&
+      previous[prefix] === next[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < previous.length - prefix &&
+      suffix < next.length - prefix &&
+      previous[previous.length - suffix - 1] === next[next.length - suffix - 1]) {
+    suffix += 1;
+  }
+  const oldEnd = previous.length - suffix;
+  const shift = (next.length - suffix) - oldEnd;
+  return mentions.flatMap((mention) => {
+    if (oldEnd <= mention.start) {
+      return [{ ...mention, start: mention.start + shift, end: mention.end + shift }];
+    }
+    if (prefix < mention.end && oldEnd > mention.start) return [];
+    return [{ ...mention }];
+  });
+}
+
+export function removeDirectorPackReferenceMention(
+  value: string,
+  mention: DirectorPackReferenceMention,
+  mentions: readonly DirectorPackReferenceMention[],
+): { value: string; caret: number; mentions: DirectorPackReferenceMention[] } {
+  const token = `@${mention.label}`;
+  if (value.slice(mention.start, mention.end) !== token) {
+    return {
+      value,
+      caret: Math.min(mention.start, value.length),
+      mentions: mentions.filter((item) => item !== mention),
+    };
+  }
+  const removeEnd = mention.end + (value[mention.end] === " " ? 1 : 0);
+  const removedLength = removeEnd - mention.start;
+  return {
+    value: value.slice(0, mention.start) + value.slice(removeEnd),
+    caret: mention.start,
+    mentions: mentions.filter((item) => item !== mention).map((item) =>
+      item.start >= removeEnd
+        ? { ...item, start: item.start - removedLength, end: item.end - removedLength }
+        : { ...item }),
+  };
 }
 
 export interface DirectorTargetOption {
@@ -179,12 +276,16 @@ export function directorVisibleTimelineEntries(
     ? entries.filter((entry) => {
       if (!directorEntryVisibleAfterReset(entry, resetAt)) return false;
       const coverage = projection?.coverage.find((item) => item.source === "packs");
-      const missingOwner = coverage?.complete && coverage.availability === "current" &&
-        Date.parse(coverage.expiresAt) > now &&
-        !projection?.owners.some((owner) =>
-          owner.kind === "pack" && owner.id === entry.ownerId);
+      const packCoverageCurrent = coverage?.complete &&
+        coverage.availability === "current" &&
+        Date.parse(coverage.expiresAt) > now;
+      const owner = projection?.owners.find((item) =>
+        item.kind === "pack" && item.id === entry.ownerId);
+      const ownerSettled = !owner || (
+        owner.state !== "running" && owner.state !== "needs-you"
+      );
       return !(entry.ownerKind === "pack" && entry.status === "unknown" &&
-        missingOwner && !entry.projectCandidate &&
+        packCoverageCurrent && ownerSettled && !entry.projectCandidate &&
         Date.parse(entry.updatedAt) <= Date.parse(resetAt) &&
         entry.assistantUpdates.length === 0);
     })
@@ -472,7 +573,11 @@ export function directorRequestsExistingPack(message: string): boolean {
 export interface DirectorCreationControllerApi {
     load(): Promise<DirectorCreationState[]>;
     prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult>;
-    send(request: { requestId: string; attemptId?: string }): Promise<DirectorCreationState | {
+    send(request: {
+      requestId: string;
+      attemptId?: string;
+      packReferences?: AcceptedPackReferenceValue[];
+    }): Promise<DirectorCreationState | {
       kind: "owner" | "clarification" | "information";
       message?: string;
     }>;
@@ -480,6 +585,7 @@ export interface DirectorCreationControllerApi {
       attemptId: string;
       proposalRevision: number;
       proposal: DirectorCreationProposal;
+      packReferences?: AcceptedPackReferenceValue[];
     }): Promise<DirectorCreationState>;
     confirm(request: {
       attemptId: string;
@@ -498,6 +604,7 @@ export class DirectorCreationController {
     private sending: Promise<
       DirectorCreationState | { kind: string; message?: string }
     > | null = null;
+    private preparedPackReferences: AcceptedPackReferenceValue[] = [];
     private sendGeneration = 0;
     private storedAttempts: DirectorCreationState[] = [];
 
@@ -526,6 +633,7 @@ export class DirectorCreationController {
 
     async prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult> {
       this.error = "";
+      this.preparedPackReferences = request.packReferences?.map((reference) => ({ ...reference })) ?? [];
       const previous = this.state;
       const safeRequest = previous?.status === "created" &&
         request.attemptId === previous.attemptId
@@ -559,6 +667,9 @@ export class DirectorCreationController {
         const result = await this.api.send({
           requestId: prepared.requestId,
           ...(prepared.kind === "setup" ? { attemptId: prepared.attemptId } : {}),
+          ...(this.preparedPackReferences.length
+            ? { packReferences: this.preparedPackReferences.map((reference) => ({ ...reference })) }
+            : {}),
         });
         if (generation !== this.sendGeneration) return this.state ?? result;
         this.prepared = null;
@@ -584,12 +695,16 @@ export class DirectorCreationController {
       return this.sending;
     }
 
-    async edit(proposal: DirectorCreationProposal): Promise<DirectorCreationState> {
+    async edit(
+      proposal: DirectorCreationProposal,
+      packReferences?: AcceptedPackReferenceValue[],
+    ): Promise<DirectorCreationState> {
       if (!this.state) throw new Error("No creation attempt is available.");
       this.state = await this.api.edit({
         attemptId: this.state.attemptId,
         proposalRevision: this.state.proposalRevision,
         proposal,
+        ...(packReferences?.length ? { packReferences } : {}),
       });
       this.error = "";
       this.prepared = null;

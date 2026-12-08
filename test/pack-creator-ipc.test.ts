@@ -32,6 +32,7 @@ function harness(onChanged?: () => void) {
     close: (...args: unknown[]) => { calls.push({ name: "close", args }); return "closed"; },
     listWorkspaces: (...args: unknown[]) => { calls.push({ name: "listWorkspaces", args }); return "listed"; },
     listAcceptedPacks: (...args: unknown[]) => { calls.push({ name: "listAcceptedPacks", args }); return "accepted-packs"; },
+    listAcceptedPackReferences: (...args: unknown[]) => { calls.push({ name: "listAcceptedPackReferences", args }); return "accepted-pack-references"; },
     loadAcceptedPack: (...args: unknown[]) => { calls.push({ name: "loadAcceptedPack", args }); return "loaded-accepted-pack"; },
     saveBrief: (...args: unknown[]) => { calls.push({ name: "saveBrief", args }); return "brief-saved"; },
     saveCandidate: (...args: unknown[]) => { calls.push({ name: "saveCandidate", args }); return "candidate-saved"; },
@@ -137,6 +138,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "sample-pack",
     "1.0.0",
   ), "loaded-accepted-pack");
+  assert.equal(await handlers.get(packCreatorIpcChannels.listAcceptedPackReferences)!(
+    "trusted",
+    "Azure",
+  ), "accepted-pack-references");
   assert.equal(await handlers.get(packCreatorIpcChannels.saveBrief)!(
     "trusted",
     { workspaceId: "workspace-1" },
@@ -299,7 +304,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
   ), "icon-accepted-loaded");
   assert.deepEqual(calls.map(({ name }) => name), [
     "create", "load", "current", "command", "close", "listWorkspaces", "listAcceptedPacks",
-    "loadAcceptedPack", "saveBrief", "saveCandidate",
+    "loadAcceptedPack", "listAcceptedPackReferences", "saveBrief", "saveCandidate",
     "listEvidence", "selectEvidence", "captureBrowserEvidence", "discardBrowserCapture",
     "reviewBrowserEvidence",
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",

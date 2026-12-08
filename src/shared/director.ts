@@ -289,7 +289,9 @@ export interface DirectorSendPrepareRequest {
     version: string;
     contentHash: string;
     name: string;
-    label: string;
+    label?: string;
+    kind?: "icon-collection" | "component-pack" | undefined;
+    summary?: string | undefined;
   }>;
 }
 
@@ -337,6 +339,7 @@ export interface DirectorPreparedSend {
   };
   message: string;
   requiresWritableDraft?: boolean;
+  packReferenceVersions?: DirectorSendPrepareRequest["packReferenceVersions"];
 }
 
 export interface DirectorSendRequest {

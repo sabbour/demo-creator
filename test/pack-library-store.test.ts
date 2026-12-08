@@ -37,6 +37,7 @@ class MemoryFileSystem implements PackLibraryFileSystem {
   private readonly files = new Map<string, Buffer>();
   private readonly symlinks = new Map<string, string | null>();
   readonly readPaths = new Set<string>();
+  readonly readCounts = new Map<string, number>();
   failNextRecordRename = false;
   private extraOnNextManifestWrite: string | null = null;
   private tamperedWrite: { path: string; bytes: Buffer } | null = null;
@@ -126,6 +127,7 @@ class MemoryFileSystem implements PackLibraryFileSystem {
   async readFile(file: string): Promise<Buffer> {
     const key = path.resolve(file);
     this.readPaths.add(key);
+    this.readCounts.set(key, (this.readCounts.get(key) ?? 0) + 1);
     const linkTarget = this.symlinks.get(key);
     if (linkTarget) {
       this.readPaths.add(linkTarget);
@@ -982,6 +984,107 @@ test("Project Pack inspection verifies the accepted Component Pack path", async 
   assert.equal(inspected.status, "available");
   assert.equal(inspected.kind, "components");
   assert.equal(inspected.name, executableDraft.manifest.identity.name);
+});
+
+test("accepted Pack reference choices include Icon Packs and Component Packs", async (t) => {
+    const root = path.join(process.cwd(), `.pack-reference-choices-${randomUUID()}`);
+    await fs.mkdir(root);
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const library = new PackLibraryStore(root);
+    const iconManifest = createPackIconCollectionManifestV2("shared-icons", "1.0.0");
+    const iconDraft = {
+      manifest: iconManifest,
+      manifestYaml: stringifyPackManifestYamlForFormat(iconManifest, sha256),
+      files: [
+        { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+        {
+          path: "validation/icons.txt",
+          bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+        },
+      ],
+    };
+    await library.acceptIconCollection(
+      iconDraft,
+      computePackContentHashV2IconCollection(
+        new TextEncoder().encode(iconDraft.manifestYaml),
+        iconManifest.files,
+        sha256,
+      ),
+      "local-author",
+      "2026-12-01T00:00:00.000Z",
+    );
+    const { executableDraft } = await makeExecutableFixture();
+    await library.accept(
+      executableDraft,
+      packageHash(executableDraft),
+      "local-author",
+      "2026-12-01T00:00:00.000Z",
+    );
+
+    const choices = await library.listAcceptedPackReferences("");
+    assert.ok(choices.some((choice) =>
+      choice.packId === iconManifest.identity.packId &&
+      choice.kind === "icon-collection" &&
+      choice.itemCount === iconManifest.assets.length));
+    assert.ok(choices.some((choice) =>
+      choice.packId === executableDraft.manifest.identity.packId &&
+      choice.kind === "component-pack" &&
+      choice.itemCount === executableDraft.manifest.components.length));
+    assert.deepEqual(
+      await library.listDependencyChoices(""),
+      choices.filter((choice) => choice.kind === "icon-collection").map((choice) => ({
+        packId: choice.packId,
+        version: choice.version,
+        contentHash: choice.contentHash,
+        name: choice.name,
+        iconCount: choice.itemCount,
+      })),
+    );
+});
+
+test("accepted Pack metadata reads are cached by exact version and content hash", async (t) => {
+    const root = path.join(process.cwd(), `.pack-metadata-cache-${randomUUID()}`);
+    await fs.mkdir(root);
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const memory = new MemoryFileSystem();
+    const library = new PackLibraryStore(root, memory);
+    const manifest = createPackIconCollectionManifestV2("cached-icons", "1.0.0");
+    const draft = {
+      manifest,
+      manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+      files: [
+        { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+        {
+          path: "validation/icons.txt",
+          bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+        },
+      ],
+    };
+    await library.acceptIconCollection(
+      draft,
+      computePackContentHashV2IconCollection(
+        new TextEncoder().encode(draft.manifestYaml),
+        manifest.files,
+        sha256,
+      ),
+      "local-author",
+      "2026-12-01T00:00:00.000Z",
+    );
+    memory.readCounts.clear();
+
+    await library.listAcceptedPackReferences("");
+    await library.listDependencyChoices("");
+    await library.listMetadata();
+    await library.listAcceptedPackReferences("cached");
+    await library.listDependencyChoices("cached");
+    await library.listMetadata();
+
+    const manifestReads = [...memory.readCounts.entries()].filter(([file]) =>
+      file.endsWith(`${path.sep}manifest.yaml`));
+    const previewReads = [...memory.readCounts.entries()].filter(([file]) =>
+      file.endsWith(`${path.sep}icons${path.sep}original.png`));
+    assert.equal(manifestReads.reduce((sum, [, count]) => sum + count, 0), 1);
+    assert.equal(previewReads.reduce((sum, [, count]) => sum + count, 0), 1);
 });
 
 test("saves incomplete fidelity results without installing them", async (t) => {

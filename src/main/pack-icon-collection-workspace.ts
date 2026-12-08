@@ -626,6 +626,10 @@ export class PackIconCollectionWorkspaceService {
     return this.options.store.list();
   }
 
+  listSummaries(): Promise<Awaited<ReturnType<PackIconCollectionStore["listSummaries"]>>> {
+    return this.options.store.listSummaries();
+  }
+
   async delete(window: ReferenceBrowserWindow, workspaceIdValue: unknown): Promise<boolean> {
     const workspaceId = packIdSchema.parse(workspaceIdValue);
     const open = this.byId.get(workspaceId);

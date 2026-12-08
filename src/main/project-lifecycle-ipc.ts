@@ -48,6 +48,7 @@ export interface ProjectCreationAttempt {
   onTargetChosen?(recoveryDirectory: string): Promise<void>;
   beforeFirstWrite?(): void;
   isCurrent(): boolean;
+  packReferences?: import("../shared/director-creation.js").DirectorPackReference[];
 }
 
 export async function createProjectWithLifecycle(
@@ -63,7 +64,7 @@ export async function createProjectWithLifecycle(
   const window = options.requireTrustedWindow(event);
   assertProjectIdle(options, "Wait for the current operation to finish.");
   const requestedProject = validateProject(value);
-  if (requestedProject.schemaVersion === 3) {
+  if (requestedProject.schemaVersion === 3 && !attempt) {
     throw new Error("Create the Project first, then link an accepted Pack through the Project Pack action.");
   }
   if (attempt && !attempt.isCurrent()) {

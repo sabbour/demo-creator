@@ -15,11 +15,13 @@ import {
   type ChatReferenceContext,
   type ReviewedPageChatContextV3,
   type ChatSendResult,
+  type ProjectChatPackReference,
   type ChatUndoResult,
   parseChatExecutionMode,
   validateChatBatchPrompt,
   validateChatSinglePrompt,
   validateReviewedPagePreparationPrompt,
+  projectChatPackReferenceSchema,
   validateChatBatchResult
 } from "../shared/chat.js";
 import type { ProjectApplyPermissionFacts } from "../shared/permissions.js";
@@ -48,6 +50,7 @@ import type {
   ReviewedPageEnvelopeV3,
   PrepareReviewedPageRequestV3
 } from "../shared/reference-browser.js";
+import { z } from "zod";
 import { canonicalJson, sha256 } from "./reference-page.js";
 
 interface PreparedRequest extends ChatRequestPreview {
@@ -190,7 +193,14 @@ export class ChatService {
       facts: ProjectApplyPermissionFacts,
       stillCurrent: () => boolean
     ) => Promise<void>,
-    private readonly beforeAutopilotApply: () => Promise<void> = async () => {}
+    private readonly beforeAutopilotApply: () => Promise<void> = async () => {},
+    private readonly listAcceptedPackReferences: () => Promise<Array<{
+      packId: string;
+      version: string;
+      contentHash: string;
+      name: string;
+      kind: "icon-collection" | "component-pack";
+    }>> = async () => [],
   ) {}
 
   get isBusy(): boolean {
@@ -242,7 +252,8 @@ export class ChatService {
     modelId: unknown,
     reasoningEffort?: unknown,
     history?: ChatConversationTurn[],
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ): Promise<ChatRequestPreview> {
     if (this.busy || this.sessionResetPending || this.resourceBusy() || this.reviewedPagePreparationPending) {
       throw new Error("Wait for the current chat request to finish.");
@@ -270,6 +281,7 @@ export class ChatService {
       throw new Error("The selected edition no longer exists. Reload the project.");
     }
     const sourceStory = validateStory(edition.story);
+    const validatedPackReferences = await this.validatePackReferences(packReferences);
     const scope = [editionId];
     if (this.candidate && this.candidate.editionId !== editionId ||
         this.batchCandidate && !sameEditionScope(
@@ -282,7 +294,8 @@ export class ChatService {
       ...(history?.length ? { history } : {}),
       ...(this.candidate ? { proposal: { story: this.candidate.story } } :
         this.batchCandidate ? { proposal: { story: this.batchCandidate.editions[0]!.story } } : {}),
-      ...(executionMode !== "interactive" ? { mode: executionMode } : {})
+      ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
+      ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
     });
     const prompt = JSON.stringify(promptPayload);
     const contextWindowTokens = this.copilot.getModelChoice(modelId)?.maxContextWindowTokens;
@@ -303,6 +316,7 @@ export class ChatService {
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
       ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
+      ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
       executionMode,
       sourceStory,
       sourceFilePath: context.filePath,
@@ -344,7 +358,8 @@ export class ChatService {
     references?: unknown,
     reviewedPagePending = false,
     history?: ChatConversationTurn[],
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ): Promise<ChatBatchRequestPreview> {
     if (this.busy || this.sessionResetPending || this.resourceBusy() ||
         (this.reviewedPagePreparationPending && !reviewedPagePending)) {
@@ -399,13 +414,15 @@ export class ChatService {
       : this.batchCandidate
         ? { editions: this.batchCandidate.editions.map(({ editionId, story }) => ({ editionId, story })) }
         : undefined;
+    const validatedPackReferences = await this.validatePackReferences(packReferences);
     const promptInput = {
       message,
       editions: targets.map(({ editionId, story }) => ({ editionId, story })),
       ...(references === undefined ? {} : { references }),
       ...(history?.length ? { history } : {}),
       ...(proposal ? { proposal } : {}),
-      ...(executionMode !== "interactive" ? { mode: executionMode } : {})
+      ...(executionMode !== "interactive" ? { mode: executionMode } : {}),
+      ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
     };
     const payload = reviewedPagePending
       ? validateReviewedPagePreparationPrompt(promptInput)
@@ -455,6 +472,7 @@ export class ChatService {
       message: payload.message,
       editions: targets.map((target) => structuredClone(target)),
       ...(payload.references ? { references: structuredClone(payload.references) } : {}),
+      ...(validatedPackReferences.length ? { packReferences: validatedPackReferences } : {}),
       ...(payload.history ? { history: structuredClone(payload.history) } : {}),
       ...(payload.proposal ? { proposal: structuredClone(payload.proposal) } : {}),
       ...(this.candidate || this.batchCandidate ? {
@@ -713,9 +731,19 @@ export class ChatService {
     modelId: unknown,
     reasoningEffort?: unknown,
     history?: ChatConversationTurn[],
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ): Promise<ChatSendResult> {
-    return this.sendSingleMessage(message, editionId, modelId, reasoningEffort, undefined, history, mode);
+    return this.sendSingleMessage(
+      message,
+      editionId,
+      modelId,
+      reasoningEffort,
+      undefined,
+      history,
+      mode,
+      packReferences,
+    );
   }
 
   async generateDescriptionDraft(
@@ -737,7 +765,8 @@ export class ChatService {
     reasoningEffort?: unknown,
     descriptionVersion?: string,
     history?: ChatConversationTurn[],
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ): Promise<ChatSendResult> {
     if (this.busy || this.sendPreparing || this.sessionResetPending) {
       throw new Error("Wait for the current chat request to finish.");
@@ -746,7 +775,15 @@ export class ChatService {
     this.activeSendGeneration = generation;
     this.sendPreparing = true;
     try {
-      let prepared = await this.prepareRequest(message, editionId, modelId, reasoningEffort, history, mode);
+      let prepared = await this.prepareRequest(
+        message,
+        editionId,
+        modelId,
+        reasoningEffort,
+        history,
+        mode,
+        packReferences,
+      );
       if (descriptionVersion !== undefined) {
         const context = this.projectStore.getOpenProjectContext();
         if (context.version !== descriptionVersion || prepared.projectVersion !== descriptionVersion) {
@@ -796,7 +833,8 @@ export class ChatService {
     reasoningEffort?: unknown,
     references?: unknown,
     history?: ChatConversationTurn[],
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ): Promise<ChatBatchSendResult> {
     if (this.busy || this.sendPreparing || this.sessionResetPending) {
       throw new Error("Wait for the current chat request to finish.");
@@ -814,7 +852,8 @@ export class ChatService {
         references,
         false,
         history,
-        mode
+        mode,
+        packReferences,
       );
       if (this.activeSendGeneration !== generation) {
         this.cancelPreparedBatchRequest(prepared.consentId);
@@ -862,6 +901,7 @@ export class ChatService {
     const stream = this.startStream(request, request.editions.map(({ editionId }) => editionId));
     try {
       const current = this.projectStore.getOpenProjectContext();
+      await this.validatePackReferences(request.packReferences);
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       assertBatchRequestCurrent(request, current, this.copilot.isModelAvailable(request.modelId));
       await this.assertResourceBytesCurrent(request, current, Boolean(request.reviewedPage));
@@ -1047,9 +1087,43 @@ export class ChatService {
     if (documents.length && !skipAttachmentPreflight) {
       this.copilot.assertImageAttachments(request.modelId, documents);
     }
+
     if (digest(current) !== request.resourceDigest) {
       throw new Error("Selected resource bytes changed. Send again with the current context.");
     }
+  }
+
+  private async validatePackReferences(
+    value: unknown,
+  ): Promise<ProjectChatPackReference[]> {
+    const references = z.array(projectChatPackReferenceSchema).max(32).parse(value ?? []);
+    if (!references.length) return references;
+    const choices = await this.listAcceptedPackReferences();
+    for (const reference of references) {
+      const match = choices.find((choice) =>
+        choice.packId === reference.packId &&
+        choice.version === reference.version);
+      if (!match) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} is no longer available.`,
+        );
+      }
+      if (match.contentHash !== reference.contentHash ||
+          match.name !== reference.name ||
+          match.kind !== reference.kind) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`,
+        );
+      }
+    }
+    return references.map((reference) => ({
+      packId: reference.packId,
+      version: reference.version,
+      contentHash: reference.contentHash,
+      name: reference.name,
+      kind: reference.kind,
+      ...(reference.summary ? { summary: reference.summary } : {}),
+    }));
   }
 
   cancelPreparedBatchRequest(consentId: unknown): void {
@@ -1082,6 +1156,7 @@ export class ChatService {
     let canvasOwnerCreated = false;
     try {
       const current = this.projectStore.getOpenProjectContext();
+      await this.validatePackReferences(request.packReferences);
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       if (
         current.filePath !== request.sourceFilePath ||

@@ -104,6 +104,14 @@ function createHarness(
   const dependencyChoices: Array<{
     packId: string; version: string; contentHash: string; name: string; iconCount: number;
   }> = [];
+  const acceptedPackReferences: Array<{
+    packId: string;
+    version: string;
+    contentHash: string;
+    name: string;
+    kind: "icon-collection" | "component-pack";
+    itemCount: number;
+  }> = [];
   const dependencyLoadedHashes = new Map<string, string>();
   const dependencyLoadGates = new Map<string, Promise<void>>();
   const dependencyResolutions: Array<Array<{ packId: string; version: string; contentHash: string }>> = [];
@@ -261,8 +269,37 @@ function createHarness(
           manifestYaml: "",
         };
       },
+      load: async (packId: string, version: string) => {
+        const choice = acceptedPackReferences.find((item) =>
+          item.packId === packId && item.version === version);
+        if (!choice) return null;
+        return {
+          record: { ...choice, packageLocator: "fixture" },
+          manifest: {
+            identity: {
+              packId: choice.packId,
+              version: choice.version,
+              name: choice.name,
+            },
+          },
+          files: [],
+          manifestYaml: "",
+        };
+      },
       listDependencyChoices: async (query = "") => dependencyChoices.filter((choice) =>
         `${choice.name} ${choice.packId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())),
+      listAcceptedPackReferences: async (query = "") => [...dependencyChoices
+        .filter((choice) =>
+          `${choice.name} ${choice.packId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
+        .map((choice) => ({
+          packId: choice.packId,
+          version: choice.version,
+          contentHash: choice.contentHash,
+          name: choice.name,
+          kind: "icon-collection" as const,
+          itemCount: choice.iconCount,
+        })), ...acceptedPackReferences.filter((choice) =>
+          `${choice.name} ${choice.packId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))],
       resolveDependencyPins: async (pins: Array<{ packId: string; version: string; contentHash: string }>) => {
         dependencyResolutions.push(structuredClone(pins));
         return dependencyIcons.length ? structuredClone(dependencyIcons) : [{
@@ -296,6 +333,7 @@ function createHarness(
     store,
     evidenceStore,
     dependencyChoices,
+    acceptedPackReferences,
     dependencyLoadedHashes,
     dependencyLoadGates,
     dependencyResolutions,
@@ -407,6 +445,42 @@ test("Director inventory reports an active icon collection as running", async ()
   const item = inventory.find((entry) => entry.ownerId === "azure-icons");
   assert.equal(item?.state, "running");
   assert.equal(item?.updatedAt, "2026-12-01T11:59:00.000Z");
+});
+
+test("Director inventory uses lightweight icon summaries", async () => {
+  let summaryCalls = 0;
+  let fullCalls = 0;
+  const harness = createHarness(
+    async () => null,
+    false,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => ({
+      listSummaries: async () => {
+        summaryCalls += 1;
+        return [{
+          workspaceId: "summary-icons",
+          name: "Summary Icons",
+          revision: 1,
+          packId: null,
+          candidateName: null,
+          status: "draft",
+          iconCount: 1200,
+        }];
+      },
+      list: async () => {
+        fullCalls += 1;
+        return [];
+      },
+    }) as never,
+  );
+  await harness.service.listDirectorInventory();
+  await harness.service.listPackTaskOwners();
+  assert.equal(summaryCalls, 2);
+  assert.equal(fullCalls, 0);
 });
 
 test("Director inventory reports an active Pack Chat before icon creation starts", async () => {
@@ -762,6 +836,49 @@ test("visual dependency icon search rejects a region outside reviewed evidence p
   assert.match(result.textResultForLlm!, /outside the reviewed Pack evidence/u);
   harness.destroy();
 });
+
+test("Component Pack Chat accepts Component Pack references but rejects pinning them", async () => {
+      const hash = "3".repeat(64);
+      let modelContext = "";
+      const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+        async (_prompt, _modelId, _attachments, _signal, context) => {
+          modelContext = context ?? "";
+          return { message: "Reference reviewed.", changeSet: null };
+        });
+      harness.acceptedPackReferences.push({
+        packId: "component-reference",
+        version: "1.0.0",
+        contentHash: hash,
+        name: "Component Reference",
+        kind: "component-pack",
+        itemCount: 4,
+      });
+      const workspace = harness.service.create(harness.window, makeBrief());
+      const reference = {
+        packId: "component-reference",
+        version: "1.0.0",
+        contentHash: hash,
+        name: "Component Reference",
+        kind: "component-pack" as const,
+        label: "Component Reference 1.0.0",
+        start: 0,
+        end: 0,
+      };
+      const review = await harness.service.preparePackChat(harness.window, {
+        binding: makeBinding(workspace),
+        message: "Review this reference",
+        modelId: "model-live",
+        packReferences: [reference],
+      });
+      assert.equal(review.packReferences[0]?.kind, "component-pack");
+      await harness.service.sendPackChat(harness.window, {
+        binding: review.binding,
+        reviewId: review.reviewId,
+      });
+      assert.equal(JSON.parse(modelContext).packReferences[0].kind, "component-pack");
+      assert.deepEqual(await harness.service.listPackDependencies(), []);
+      harness.destroy();
+    });
 
 test("exact Pack mentions persist, reach the model, and gate pin approval", async () => {
   let modelContext = "";

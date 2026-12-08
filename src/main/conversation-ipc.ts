@@ -131,7 +131,7 @@ export function registerConversationIpc(options: ConversationIpcOptions): void {
         if (records.some((record) => record.ownerType === "project")) {
           await options.agentTasks.refresh(context);
         }
-        result.records.push(...await options.metadata.listConversations(context));
+        result.records.push(...records);
       } catch (error) {
         result.errors.push({
           ownerType: "project",

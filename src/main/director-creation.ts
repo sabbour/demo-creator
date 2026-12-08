@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import { z } from "zod";
 import {
   directorCreationConfirmRequestSchema,
   directorCreationEditRequestSchema,
@@ -14,6 +15,7 @@ import {
   directorPackProposalSchema,
   directorProjectProposalSchema,
   directorCreationCurrentValues,
+  directorPackReferenceSchema,
   MAX_DIRECTOR_CREATION_MESSAGES,
   type DirectorCreationKind,
   type DirectorCreationMode,
@@ -24,6 +26,7 @@ import {
   type DirectorCreationState,
   type DirectorCreationRoute,
   type DirectorCreationRouteResult,
+  type DirectorPackReference,
 } from "../shared/director-creation.js";
 import type { CreateProjectResult } from "../shared/ipc.js";
 import type { DemoProject } from "../shared/model.js";
@@ -72,6 +75,7 @@ export interface DirectorCreationServiceOptions {
       onTargetChosen(directory: string): Promise<void>;
       isCurrent(): boolean;
       beforeFirstWrite(): void;
+      packReferences: DirectorPackReference[];
     },
   ): Promise<CreateProjectResult | null>;
   createPack(
@@ -84,6 +88,7 @@ export interface DirectorCreationServiceOptions {
       proposalRevision: number;
       lifetimeId: string;
       isCurrent(): boolean;
+      packReferences: DirectorPackReference[];
     },
   ): Promise<{
     ownerId: string;
@@ -103,6 +108,13 @@ export interface DirectorCreationServiceOptions {
     name?: string;
   } | null>;
   onPackCreated?(state: DirectorCreationState): Promise<void>;
+  listAcceptedPackReferences?(): Promise<Array<{
+    packId: string;
+    version: string;
+    contentHash: string;
+    name: string;
+    kind: "icon-collection" | "component-pack";
+  }>>;
   now?: () => Date;
 }
 
@@ -157,6 +169,7 @@ export class DirectorCreationService {
 
   async prepare(requestValue: unknown): Promise<DirectorCreationPrepareResult> {
     const request = directorCreationPrepareRequestSchema.parse(requestValue);
+    const requestedReferences = await this.validatePackReferences(request.packReferences);
     if (request.route === "owner") return { kind: "owner" };
     if (request.route === "information") {
       return this.informationResult();
@@ -225,6 +238,11 @@ export class DirectorCreationService {
         .slice(-MAX_DIRECTOR_CREATION_MESSAGES),
       proposal: current?.proposal ?? null,
       details: current?.details ?? null,
+      ...(request.packReferences !== undefined || current?.packReferences?.length
+        ? { packReferences: request.packReferences !== undefined
+            ? requestedReferences
+            : structuredClone(current?.packReferences ?? []) }
+        : {}),
       message: "",
       status: "needs-details",
       stopped: false,
@@ -244,7 +262,11 @@ export class DirectorCreationService {
       disclosure: {
         summary: route === "project" ? "Set up a new Project" : "Set up a Pack",
         message: request.message,
-        currentValues: directorCreationCurrentValues(state.proposal, state.details),
+        currentValues: directorCreationCurrentValues(
+          state.proposal,
+          state.details,
+          state.packReferences,
+        ),
         modelId: request.modelId,
         mode,
       },
@@ -253,6 +275,13 @@ export class DirectorCreationService {
 
   async send(requestValue: unknown): Promise<DirectorCreationState | DirectorCreationRouteResult> {
     const request = directorCreationSendRequestSchema.parse(requestValue);
+    if (request.packReferences !== undefined && request.attemptId) {
+      const state = this.require(request.attemptId).state;
+      const supplied = await this.validatePackReferences(request.packReferences);
+      if (JSON.stringify(supplied) !== JSON.stringify(state.packReferences ?? [])) {
+        throw new Error("The selected Pack References changed. Review a fresh setup disclosure.");
+      }
+    }
     const routePending = this.routeRequests.get(request.requestId);
     if (routePending) {
       if (routePending.completion) return routePending.completion;
@@ -296,7 +325,11 @@ export class DirectorCreationService {
             modelId: state.modelId,
             mode: state.mode,
             kind: state.kind,
-            currentValues: directorCreationCurrentValues(state.proposal, state.details),
+            currentValues: directorCreationCurrentValues(
+              state.proposal,
+              state.details,
+              state.packReferences,
+            ),
           }, () => this.isCurrent(state));
         } finally {
           this.activeSetups.delete(state.requestId);
@@ -368,6 +401,9 @@ export class DirectorCreationService {
 
   async edit(requestValue: unknown): Promise<DirectorCreationState> {
     const request = directorCreationEditRequestSchema.parse(requestValue);
+    const packReferences = request.packReferences === undefined
+      ? undefined
+      : await this.validatePackReferences(request.packReferences);
     let next!: DirectorCreationState;
     await this.inGuard(async () => {
     const state = this.require(request.attemptId).state;
@@ -384,6 +420,7 @@ export class DirectorCreationService {
     next = {
       ...state,
       proposal,
+      ...(packReferences !== undefined ? { packReferences } : {}),
       details: null,
       proposalRevision: state.proposalRevision + 1,
       confirmationRevision: null,
@@ -430,6 +467,7 @@ export class DirectorCreationService {
           return;
         }
         if (current.proposal) validateDirectorProposal(current.proposal);
+        await this.validatePackReferences(current.packReferences);
         if (current.mode === "plan") {
           throw new Error("Plan mode is read-only. Switch to Interactive mode to create.");
         }
@@ -484,6 +522,7 @@ export class DirectorCreationService {
   }
 
   private async commit(event: IpcMainInvokeEvent, state: DirectorCreationState): Promise<DirectorCreationState> {
+    const packReferences = await this.validatePackReferences(state.packReferences);
     await this.inGuard(async () => {
       const live = this.require(state.attemptId).state;
       if (!this.isCurrent(state)) {
@@ -496,14 +535,22 @@ export class DirectorCreationService {
     try {
       if (state.proposal?.kind === "project") {
         const expectedWorkspaceId = state.expectedWorkspaceId ?? state.attemptId;
-        const project: DemoProject = {
-          schemaVersion: 1,
+        const baseProject = {
           id: state.projectId ?? randomUUID(),
           name: state.proposal.name,
           description: state.proposal.description,
           references: [],
           editions: [],
         };
+        const project: DemoProject = packReferences.length
+          ? {
+            ...baseProject,
+            schemaVersion: 3,
+            packDependencies: packReferences.map(({ packId, version, contentHash }) => ({
+              packId, version, contentHash,
+            })),
+          }
+          : { ...baseProject, schemaVersion: 1 };
         const boundState = {
           ...state,
           projectId: project.id,
@@ -536,6 +583,7 @@ export class DirectorCreationService {
           beforeFirstWrite: () => {
             if (!this.isCurrent(state)) throw new Error("Creation stopped before the first Project write.");
           },
+          packReferences: structuredClone(packReferences),
         });
         if (!result) {
           let cancelled!: DirectorCreationState;
@@ -569,7 +617,11 @@ export class DirectorCreationService {
               lifecycle: "draft",
             },
             requestText: state.draft,
-            structuredValues: directorCreationCurrentValues(state.proposal, state.details),
+            structuredValues: directorCreationCurrentValues(
+              state.proposal,
+              state.details,
+              state.packReferences,
+            ),
           },
         });
       }
@@ -604,6 +656,7 @@ export class DirectorCreationService {
         proposalRevision: state.proposalRevision,
         lifetimeId: state.lifetimeId,
         isCurrent: () => this.isCurrent(state),
+        packReferences: structuredClone(packReferences),
       });
       const finished = await this.finish(state, {
         kind: "pack",
@@ -620,7 +673,11 @@ export class DirectorCreationService {
             draftRevision: result.revision,
           },
           requestText: state.proposal.approvedRequest,
-          structuredValues: directorCreationCurrentValues(state.proposal, null),
+          structuredValues: directorCreationCurrentValues(
+            state.proposal,
+            null,
+            state.packReferences,
+          ),
         },
       });
       if (state.proposal.packKind === "icons") {
@@ -794,6 +851,35 @@ export class DirectorCreationService {
       await rm(temporary, { force: true }).catch(() => undefined);
       throw error;
     }
+  }
+
+  private async validatePackReferences(
+    value: readonly DirectorPackReference[] | undefined,
+  ): Promise<DirectorPackReference[]> {
+    const references = z.array(directorPackReferenceSchema).max(32).parse(value ?? []);
+    if (!references.length) return references;
+    if (!this.options.listAcceptedPackReferences) {
+      throw new Error("The local accepted Pack library is unavailable.");
+    }
+    const choices = await this.options.listAcceptedPackReferences();
+    for (const reference of references) {
+      const match = choices.find((choice) =>
+        choice.packId === reference.packId &&
+        choice.version === reference.version);
+      if (!match) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} is no longer available.`,
+        );
+      }
+      if (match.contentHash !== reference.contentHash ||
+          match.name !== reference.name ||
+          match.kind !== reference.kind) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`,
+        );
+      }
+    }
+    return references;
   }
 
   private directory(): string {

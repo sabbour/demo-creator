@@ -191,6 +191,14 @@ import {
   directorWorkerAttemptContext,
   prepareDirectorComposerMessage,
   shouldSendOnComposerKeydown,
+  acceptedPackItemLabel,
+  acceptedPackKindLabel,
+  acceptedPackReferenceKey,
+  acceptedPackReferenceLabel,
+  reconcileDirectorPackReferenceMentions,
+  removeDirectorPackReferenceMention,
+  type AcceptedPackReferenceValue,
+  type DirectorPackReferenceMention,
 } from "./director-composer.js";
 import type {
   DirectorCreationPrepareResult,
@@ -384,13 +392,17 @@ const root = document.querySelector<HTMLElement>("#app");
 if (!root) {
   throw new Error("The app view could not be loaded.");
 }
-
 function scheduleDirectorBoardRefresh(): void {
-  if (directorBoardRefreshTimer) return;
   const boardVisible = isHomeDestination() &&
     (directorDestination === "task-board" || directorDestination === "active-work");
-  const taskVisible = Boolean(selectedProjectBoardTicketId);
-  if (!boardVisible && !taskVisible) return;
+  if (!boardVisible) {
+    if (directorBoardRefreshTimer) {
+      clearTimeout(directorBoardRefreshTimer);
+      directorBoardRefreshTimer = null;
+    }
+    return;
+  }
+  if (directorBoardRefreshTimer) return;
   directorBoardRefreshTimer = setTimeout(() => {
     directorBoardRefreshTimer = null;
     void refreshDirectorBoard().finally(scheduleDirectorBoardRefresh);
@@ -1132,12 +1144,13 @@ async function selectDirectorDestination(
       if (rememberHistory) directorHistory.push({ destination: directorDestination });
     }
     directorDestination = destination;
-    void refreshConversationRecords();
-    void refreshDirectorProjection();
-    if (destination === "task-board" || destination === "active-work") void refreshDirectorBoard();
+    if (!directorProjection && !directorLoading) void refreshDirectorProjection();
+    if ((destination === "task-board" || destination === "active-work") &&
+        !directorBoard && !directorBoardLoading) void refreshDirectorBoard();
     scheduleDirectorBoardRefresh();
     setNotice("");
-    render();
+    renderSidebarPreservingFocus();
+    renderContent();
     return;
   }
   if (isWorkspaceBusy()) return;
@@ -1574,6 +1587,36 @@ function safeDomId(value: string): string {
 
 function directorDecisionActions(): DirectorDecisionRendererActions {
   return {
+    clearAnsweredPending: directorDecisionsClearPending,
+    clearAnsweredStatus: directorDecisionsClearStatus,
+    clearAnswered: async () => {
+      if (directorDecisionsClearPending) return;
+      directorDecisionsClearPending = true;
+      directorDecisionsClearStatus = "";
+      renderContent();
+      try {
+        const clearSettled = (window.demoCreator as typeof window.demoCreator & {
+          clearSettledDirectorDecisions?: () => Promise<DirectorDecisionListResult>;
+        }).clearSettledDirectorDecisions;
+        if (!clearSettled) throw new Error("Clear answered is not available.");
+        directorDecisions = await clearSettled();
+        directorDecisionsClearStatus =
+          "Answered decisions cleared. Decisions that need you were kept.";
+        setNotice(directorDecisionsClearStatus);
+        renderSidebarPreservingFocus();
+      } catch (error) {
+        directorDecisionsClearStatus = "";
+        setNotice(rendererErrorText(
+          error,
+          "Answered decisions could not be cleared.",
+        ), true);
+      } finally {
+        directorDecisionsClearPending = false;
+        if (isHomeDestination() && directorDestination === "decision-inbox") {
+          renderContent();
+        }
+      }
+    },
     ownerLabel: (decision) => directorDecisionDisplayOwnerLabel(decision),
     resolve: (decision, action) => {
       void (async () => {
@@ -2269,9 +2312,14 @@ async function refreshAcceptedPackInventory(): Promise<void> {
   libraryAcceptedError = "";
   renderSidebarPreservingFocus();
   try {
-    const items = await window.demoCreator.listAcceptedPacks();
+    const [items, referenceChoices] = await Promise.all([
+      window.demoCreator.listAcceptedPacks(),
+      window.demoCreator.listAcceptedPackReferences(""),
+    ]);
     if (generation !== acceptedPackInventoryGeneration) return;
     libraryAcceptedItems = items;
+    packMentionChoices = referenceChoices.map((choice) => ({ ...choice }));
+    packMentionChoicesLoaded = true;
     libraryAcceptedLoadSucceeded = true;
     if (items.length) recordStartupFirstData();
     if (firstSuccessfulLoad) announceStartupState("Accepted Packs loaded.");
@@ -2280,6 +2328,8 @@ async function refreshAcceptedPackInventory(): Promise<void> {
   } catch (error) {
     if (generation === acceptedPackInventoryGeneration) {
       libraryAcceptedError = rendererErrorText(error, "Accepted Packs could not be loaded.");
+      packMentionChoices = [];
+      packMentionChoicesLoaded = true;
       announceStartupState("Accepted Packs could not load. Retry is available.");
       recordStartupSourceTiming("accepted-packs", startedAt, "failed");
     }
@@ -2955,6 +3005,8 @@ let selectedProjectBoardLoading = false;
 let selectedProjectBoardGeneration = 0;
 let directorDecisions: DirectorDecisionListResult | null = null;
 let directorDecisionsLoading = false;
+let directorDecisionsClearPending = false;
+let directorDecisionsClearStatus = "";
 let directorDecisionAlertsArmed = false;
 let directorDecisionsRefreshQueued = false;
 let directorTimeline: DirectorTimelineSnapshot | null = null;
@@ -2965,6 +3017,7 @@ const directorDrafts = new DirectorDraftStore();
 let directorSelectedTargetKey: string | null = null;
 let directorPreparedSend: DirectorPreparedSend | null = null;
 let directorSendError = "";
+let directorPreparedPackReferences: AcceptedPackReferenceValue[] = [];
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
 let directorCreationResultMessage = "";
@@ -3015,7 +3068,7 @@ let directorVoiceDraftKey: string | null = null;
 let directorVoiceDraftRevision = 0;
 let directorVoiceSelectionRevision = 0;
 const directorReferenceSelections = new Map<string, Set<string>>();
-const directorPackReferenceSelections = new Map<string, Set<string>>();
+const directorPackReferenceMentions = new Map<string, DirectorPackReferenceMention[]>();
 const workspaceFilesState = createWorkspaceFilesViewState();
 const directorHistory: Array<{
   destination: DirectorDestination;
@@ -4188,14 +4241,15 @@ type ChatMention =
       version: string;
       contentHash: string;
       packName: string;
+      packKind: AcceptedPackReferenceValue["kind"];
+      summary?: string;
       label: string;
       start: number;
       end: number;
     };
 const chatMentions: ChatMention[] = [];
-let packMentionChoices: Array<{
-  packId: string; version: string; contentHash: string; name: string; iconCount: number;
-}> = [];
+type AcceptedPackReferenceChoice = AcceptedPackReferenceValue & { itemCount: number };
+let packMentionChoices: AcceptedPackReferenceChoice[] = [];
 let packMentionChoicesLoaded = false;
 let voiceMentionState: {
   projectId: string | null;
@@ -7098,6 +7152,7 @@ function renderChatPanel(): void {
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : "No edition selected";
   const selection = getChatSelection();
+  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
   const targetEdition = selection.editionIds.length === 1
     ? project?.editions.find((edition) => edition.id === selection.editionIds[0])
     : undefined;
@@ -7148,6 +7203,7 @@ function renderChatPanel(): void {
       project &&
       selection.editionIds.length > 0 &&
       !selection.error &&
+      !packReferenceError &&
       !metadataNeedsRetry &&
       metadataSavePendingCount === 0 &&
       !chatBusy &&
@@ -7162,6 +7218,7 @@ function renderChatPanel(): void {
       project &&
       selection.editionIds.length > 0 &&
       !selection.error &&
+      !packReferenceError &&
       (!chatCandidate && !chatBatchCandidate ||
         proposalMatchesChatScope(selection) &&
         !isPendingChatProposalStale() &&
@@ -7618,6 +7675,8 @@ function getSendDisabledReason(canSend: boolean): string {
   if (selection.error) {
     return selection.error;
   }
+  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
+  if (packReferenceError) return packReferenceError;
   if (!selection.editionIds.length) {
     return "Add or select an edition";
   }
@@ -7990,11 +8049,34 @@ function currentPackReferences(message = chatMessageInput.value): PackChatPackRe
         version: mention.version,
         contentHash: mention.contentHash,
         name: mention.packName,
+        kind: mention.packKind,
+        ...(mention.summary ? { summary: mention.summary } : {}),
         label: mention.label,
         start,
         end,
       };
     });
+}
+
+function currentProjectPackReferences(): Array<{
+  packId: string;
+  version: string;
+  contentHash: string;
+  name: string;
+  kind: "icon-collection" | "component-pack";
+  summary?: string;
+}> {
+  return chatMentions
+    .filter((mention): mention is Extract<ChatMention, { kind: "pack" }> =>
+      mention.kind === "pack")
+    .map((mention) => ({
+      packId: mention.packId,
+      version: mention.version,
+      contentHash: mention.contentHash,
+      name: mention.packName,
+      kind: mention.packKind,
+      ...(mention.summary ? { summary: mention.summary } : {}),
+    }));
 }
 
 function getPackReferenceMessageError(message: string): string | null {
@@ -8006,6 +8088,14 @@ function getPackReferenceMessageError(message: string): string | null {
   const byPack = new Map<string, Extract<ChatMention, { kind: "pack" }>>();
   for (const mention of references) {
     const chipOnly = mention.start === mention.end;
+    if (mention.start === mention.end &&
+        sourceOffset >= 0 &&
+        !packMentionChoices.some((choice) =>
+          choice.packId === mention.packId &&
+          choice.version === mention.version &&
+          choice.contentHash === mention.contentHash)) {
+      return `Accepted Pack "${mention.packName}" version ${mention.version} is no longer available. Choose it again.`;
+    }
     if (mention.start > source.length ||
         (!chipOnly && (sourceOffset < 0 ||
           mention.start < sourceOffset ||
@@ -8022,7 +8112,7 @@ function getPackReferenceMessageError(message: string): string | null {
     if (packMentionChoicesLoaded && !packMentionChoices.some((choice) =>
       choice.packId === mention.packId && choice.version === mention.version &&
       choice.contentHash === mention.contentHash && choice.name === mention.packName)) {
-      return `Accepted icon Pack "${mention.packName}" version ${mention.version} is no longer available. Choose it again.`;
+      return `Accepted Pack "${mention.packName}" version ${mention.version} is no longer available. Choose it again.`;
     }
   }
   return null;
@@ -8037,24 +8127,16 @@ function getMentionOptions(): FluentMentionOption[] {
       kind: "browser" as const,
       detail: "shared page",
     }] : [];
-    const duplicateNameVersions = new Map<string, number>();
-    for (const choice of packMentionChoices) {
-      const key = `${choice.name}\0${choice.version}`;
-      duplicateNameVersions.set(key, (duplicateNameVersions.get(key) ?? 0) + 1);
-    }
     const componentWorkspace = Boolean(packChatWorkspaceSnapshot &&
       !("kind" in packChatWorkspaceSnapshot));
     return [
       ...browserOption,
       ...(componentWorkspace ? packMentionChoices.map((choice) => {
-        const duplicate = (duplicateNameVersions.get(`${choice.name}\0${choice.version}`) ?? 0) > 1;
         return {
-          value: `pack:${choice.packId}@${choice.version}:${choice.contentHash}`,
-          label: duplicate
-            ? `${choice.name} ${choice.version} (${choice.packId})`
-            : `${choice.name} ${choice.version}`,
+          value: `pack:${acceptedPackReferenceKey(choice)}`,
+          label: acceptedPackReferenceLabel(choice, packMentionChoices),
           kind: "pack" as const,
-          detail: duplicate ? `${choice.packId} · ${choice.iconCount} icons` : `${choice.iconCount} icons`,
+          detail: `${acceptedPackKindLabel(choice.kind)} · ${acceptedPackItemLabel(choice)}`,
         };
       }) : []),
     ];
@@ -8079,7 +8161,16 @@ function getMentionOptions(): FluentMentionOption[] {
       detail: `${reference.kind} · context only`
     }];
   });
-  return [...editionOptions, ...referenceOptions];
+  return [
+    ...editionOptions,
+    ...referenceOptions,
+    ...packMentionChoices.map((choice) => ({
+      value: `pack:${acceptedPackReferenceKey(choice)}`,
+      label: acceptedPackReferenceLabel(choice, packMentionChoices),
+      kind: "pack" as const,
+      detail: `${acceptedPackKindLabel(choice.kind)} · ${acceptedPackItemLabel(choice)}`,
+    })),
+  ];
 }
 
 function filterChatMentionOptions(options: FluentMentionOption[], query: string): FluentMentionOption[] {
@@ -8253,6 +8344,8 @@ function renderChatScopeDisclosure(selection = getChatSelection()): void {
       : representation.type === "resource" ? `${name} — retained file content; context only`
       : `${name} — saved notes as text; context only`;
   });
+  const packReferenceSummary = currentProjectPackReferences().map((reference) =>
+    `${reference.name} ${reference.version} — ${acceptedPackKindLabel(reference.kind)}`);
   const model = modelChoices.find((choice) => choice.id === selectedModelId)?.name ?? "No model selected";
   if (proposalPending && !proposalMatches) {
     chatScopeDisclosure.textContent =
@@ -8263,6 +8356,9 @@ function renderChatScopeDisclosure(selection = getChatSelection()): void {
     `Model: ${model}.`,
     `Update targets: ${targets.join("; ")}.`,
     references.length ? `Selected References: ${references.join("; ")}.` : "",
+    packReferenceSummary.length
+      ? `Selected Pack References: ${packReferenceSummary.join("; ")}.`
+      : "",
     proposalPending ? "Pending proposal included." : ""
   ].filter(Boolean).join(" ");
 }
@@ -8422,10 +8518,7 @@ function insertChatMention(value: string): void {
         choice.contentHash === contentHash)
     : null;
   const packLabel = selectedPack
-    ? (packMentionChoices.filter((choice) =>
-        choice.name === selectedPack.name && choice.version === selectedPack.version).length > 1
-      ? `${selectedPack.name} ${selectedPack.version} (${selectedPack.packId})`
-      : `${selectedPack.name} ${selectedPack.version}`)
+    ? acceptedPackReferenceLabel(selectedPack, packMentionChoices)
     : null;
   const label = browser && browser.browserId === id
     ? browser.label
@@ -8441,12 +8534,21 @@ function insertChatMention(value: string): void {
     setNotice(kind === "browser"
       ? "The shared page is no longer available. Share the page again."
       : kind === "pack"
-        ? "That accepted icon Pack is no longer available. Choose it again."
+        ? "That accepted Pack is no longer available. Choose it again."
       : "That edition or Reference is no longer available. Choose it again.", true);
     return;
   }
+  if (kind === "pack" && selectedPack &&
+      chatMentions.some((mention) =>
+        mention.kind === "pack" &&
+        mention.packId === selectedPack.packId &&
+        mention.version === selectedPack.version &&
+        mention.contentHash === selectedPack.contentHash)) {
+    closeMentionPicker(true);
+    return;
+  }
   const previous = chatMessageInput.value;
-  const insertion = "";
+  const insertion = kind === "pack" ? `@${label}` : "";
   const next = previous.slice(0, range.start) + insertion + previous.slice(range.end);
   markComposerDraftChange(previous, next);
   if ((typeof packScreen !== "undefined" && packScreen) ||
@@ -8469,9 +8571,11 @@ function insertChatMention(value: string): void {
             version: selectedPack!.version,
             contentHash: selectedPack!.contentHash,
             packName: selectedPack!.name,
+            packKind: selectedPack!.kind,
+            ...(selectedPack!.summary ? { summary: selectedPack!.summary } : {}),
             label,
             start: range.start,
-            end: range.start,
+            end: range.start + insertion.length,
           }
       : {
           kind,
@@ -8485,7 +8589,7 @@ function insertChatMention(value: string): void {
           end: range.start,
         });
   closeMentionPicker(false);
-  const cursor = range.start;
+  const cursor = range.start + insertion.length;
   chatMessageInput.focus();
   chatMessageInput.setSelectionRange(cursor, cursor);
   recordComposerSelection();
@@ -8562,25 +8666,114 @@ function renderMentionTokens(): void {
           ? "Reference content is not available for chat."
           : "Edition is no longer available.";
     }
-    const label = textElement("span", "", "chat-mention-label");
+    const label = document.createElement(mention.kind === "pack" ? "button" : "span");
+    label.className = "chat-mention-label";
     label.title = mention.kind === "pack" ? mention.label : `@${mention.label}`;
     label.setAttribute("aria-label", label.title);
     if (mention.kind === "pack") {
+      label.setAttribute("type", "button");
+      label.setAttribute("aria-label", `Open ${mention.packName} ${mention.version}`);
+      label.classList.add("chat-mention-open");
       label.append(textElement("span", mention.packName, "chat-mention-name"));
       label.append(textElement("span", mention.version, "chat-mention-version"));
+      if (unavailable) label.append(textElement("span", "Unavailable", "chat-mention-status"));
+      label.addEventListener("click", () => { void openPackReferenceMention(mention); });
+      label.addEventListener("keydown", (event) => {
+        if ((event as KeyboardEvent).key === "Enter") event.stopPropagation();
+      });
+      (label as HTMLButtonElement).disabled = unavailable;
     } else {
       label.textContent = `@${mention.label}`;
     }
     item.append(label);
-    item.append(button("", () => removeChatMention(mention), {
+    const remove = button("", () => removeChatMention(mention), {
       className: "button button-quiet chat-mention-remove",
       ariaLabel: mention.kind === "pack"
         ? `Remove ${mention.packName} ${mention.version}`
         : `Remove @${mention.label}`,
       iconName: "dismiss"
-    }));
+    });
+    remove.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") event.stopPropagation();
+    });
+    item.append(remove);
     chatMentionTokensContainer.append(item);
   }
+}
+
+async function openPackReferenceMention(
+  mention: Extract<ChatMention, { kind: "pack" }>,
+): Promise<void> {
+  const current = packMentionChoices.find((choice) =>
+    choice.packId === mention.packId &&
+    choice.version === mention.version &&
+    choice.contentHash === mention.contentHash);
+  if (!current) {
+    setNotice("This Pack version is unavailable. Remove it or select it again.", true);
+    return;
+  }
+  const record = libraryAcceptedItems.find((item) =>
+    item.packId === mention.packId &&
+    item.version === mention.version &&
+    item.contentHash === mention.contentHash);
+  if (!record) {
+    setNotice("This Pack version is unavailable. Refresh Library and try again.", true);
+    return;
+  }
+  await runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
+    }
+    if (!await leavePackForListAction()) return false;
+    return Boolean(await disposePackCreator?.openAccepted(record));
+  });
+}
+
+function currentDirectorPackReferences(
+  recipientKey: string,
+  textarea?: HTMLTextAreaElement,
+): AcceptedPackReferenceValue[] {
+  const mentions = directorPackReferenceMentions.get(recipientKey) ?? [];
+  const choicesByKey = new Map(packMentionChoices.map((choice) =>
+    [acceptedPackReferenceKey(choice), choice]));
+  return mentions.flatMap((mention) => {
+    const current = choicesByKey.get(acceptedPackReferenceKey(mention));
+    if (!current || (textarea && textarea.value.slice(mention.start, mention.end) !==
+        `@${mention.label}`)) return [];
+    return [{
+      packId: current.packId,
+      version: current.version,
+      contentHash: current.contentHash,
+      name: current.name,
+      kind: current.kind,
+      ...(current.summary ? { summary: current.summary } : {}),
+      label: mention.label,
+    }];
+  });
+}
+
+async function openAcceptedPackReference(
+  reference: AcceptedPackReferenceValue,
+): Promise<void> {
+  const record = libraryAcceptedItems.find((item) =>
+    item.packId === reference.packId &&
+    item.version === reference.version &&
+    item.contentHash === reference.contentHash);
+  const current = packMentionChoices.some((choice) =>
+    acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(reference));
+  if (!record || !current) {
+    setNotice("This Pack version is unavailable. Remove it or select it again.", true);
+    return;
+  }
+  await runPackOperation(async () => {
+    if (!packScreen) {
+      await openPackWorkspaceAction();
+      if (!packScreen) return false;
+    }
+    if (!await leavePackForListAction()) return false;
+    return Boolean(await disposePackCreator?.openAccepted(record));
+  });
 }
 
 function renderSelectedImageTiles(): void {
@@ -10705,6 +10898,7 @@ function renderPackChatControls(): void {
   const workspaceChatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
     packChatState.workspaceId === packChatWorkspaceSnapshot.workspaceId);
   const mentionError = getPackBrowserMessageError(chatMessageInput.value);
+  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
   const migrationPending = Boolean(packIntakeState && workspaceChatReady);
   const chatReady = intakeReady || workspaceChatReady || (!packIntakeState && !packChatWorkspaceSnapshot);
   const draft = intakeReady ? packIntakeState!.draft
@@ -10744,7 +10938,7 @@ function renderPackChatControls(): void {
     : Boolean(
       chatReady && !migrationPending && chatMessageInput.value.trim() &&
       copilotReady && selectedModelId && !packChatBusy && !requestActive &&
-      !localVoiceController?.sendBlocked && !mentionError
+      !localVoiceController?.sendBlocked && !mentionError && !packReferenceError
     );
   updateFluentButton(sendButton, {
     icon: requestActive ? "stop" : "send",
@@ -10756,6 +10950,7 @@ function renderPackChatControls(): void {
       : !copilotReady || !selectedModelId ? "Check Copilot and choose a model"
       : !chatMessageInput.value.trim() ? "Enter a message"
       : mentionError ? mentionError
+      : packReferenceError ? packReferenceError
       : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
       : packChatBusy ? "Wait for the current Pack Chat action"
       : "Send this message"
@@ -13996,7 +14191,14 @@ async function sendChatRequest(): Promise<void> {
     setNotice("Refresh or discard the pending proposal before sending.", true);
     return;
   }
-  const isBatch = editionIds.length > 1 || selection.referenceContexts.length > 0;
+  const packReferences = currentProjectPackReferences();
+  const packReferenceError = getPackReferenceMessageError(message);
+  if (packReferenceError) {
+    setNotice(packReferenceError, true);
+    return;
+  }
+  const isBatch = editionIds.length > 1 || selection.referenceContexts.length > 0 ||
+    packReferences.length > 0;
   const priorCandidate = chatCandidate;
   const priorBatchCandidate = chatBatchCandidate;
   const hadPriorProposal = Boolean(priorCandidate || priorBatchCandidate);
@@ -14081,7 +14283,8 @@ async function sendChatRequest(): Promise<void> {
         selection.referenceContexts.length ? selection.referenceContexts : undefined,
         sessionId,
         activeChatMessageId,
-        mode
+        mode,
+        ...(packReferences.length ? [packReferences] : [])
       );
       if (generation !== chatRequestGeneration) {
         return;
@@ -14105,7 +14308,8 @@ async function sendChatRequest(): Promise<void> {
         selectedReasoningEffort || undefined,
         sessionId,
         activeChatMessageId,
-        mode
+        mode,
+        ...(packReferences.length ? [packReferences] : [])
       );
       if (generation !== chatRequestGeneration) {
         return;
@@ -16907,7 +17111,7 @@ async function refreshPackMentionChoices(
   packMentionChoices = [];
   packMentionChoicesLoaded = false;
   try {
-    const choices = await window.demoCreator.listPackDependencies("");
+    const choices = await window.demoCreator.listAcceptedPackReferences("");
     if (!packScreen || generation !== packReferenceGeneration ||
         !packChatWorkspaceSnapshot || "kind" in packChatWorkspaceSnapshot ||
         JSON.stringify(packChatWorkspaceBinding(packChatWorkspaceSnapshot)) !==
@@ -16923,7 +17127,7 @@ async function refreshPackMentionChoices(
         packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId !== binding.workspaceId) return;
     packMentionChoices = [];
     packMentionChoicesLoaded = true;
-    packChatNotice = rendererErrorText(error, "Accepted icon Packs could not be loaded.");
+    packChatNotice = rendererErrorText(error, "Accepted Packs could not be loaded.");
     renderChatPanel();
   }
 }
@@ -16939,6 +17143,8 @@ function restorePackDraftReferences(state: PackChatStateV1): void {
       version: reference.version,
       contentHash: reference.contentHash,
       packName: reference.name,
+      packKind: reference.kind ?? "icon-collection",
+      ...(reference.summary ? { summary: reference.summary } : {}),
       label: reference.label,
       start: reference.start,
       end: reference.end,
@@ -17666,6 +17872,7 @@ function renderContent(): void {
         .then((snapshot) => {
           directorTimeline = snapshot;
           directorPreparedSend = null;
+          directorPreparedPackReferences = [];
           directorCreation.prepared = null;
           directorSendError = "";
           setNotice("Chief Director conversation cleared. Work was kept.");
@@ -17839,6 +18046,17 @@ function renderContent(): void {
           !copilotReady || !selectedModelId) return;
       const text = directorDrafts.get(activeDraftKey).trim();
       if (!text) return;
+      const selectedPackReferences = currentDirectorPackReferences(activeDraftKey, textarea);
+      directorPreparedPackReferences = selectedPackReferences;
+      const availablePackReferenceKeys = new Set(packMentionChoices.map(
+        acceptedPackReferenceKey));
+      if (selectedPackReferences.length !==
+          (directorPackReferenceMentions.get(activeDraftKey)?.length ?? 0) ||
+          selectedPackReferences.some((reference) =>
+            !availablePackReferenceKeys.has(acceptedPackReferenceKey(reference)))) {
+        setNotice("An accepted Pack reference changed or is unavailable. Remove or select the exact Pack version again.", true);
+        return;
+      }
       forceDirectorThreadToBottom = true;
       const useCreation = directorUsesCreationRoute(text, ownerAvailable);
       if (useCreation) {
@@ -17859,6 +18077,7 @@ function renderContent(): void {
             ...(!kind && directorCreationIsInformation(text) ? { route: "information" as const } : {}),
             ...(kind ? { kind } : {}),
             ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
+            ...(selectedPackReferences.length ? { packReferences: selectedPackReferences } : {}),
           });
           recordDirectorSessionMessage(
             text,
@@ -17880,17 +18099,6 @@ function renderContent(): void {
             ".director-creation-disclosure button",
           )?.focus());
         }
-        return;
-      }
-      const selectedPackReferenceKeys = [...(
-        directorPackReferenceSelections.get(activeDraftKey) ?? []
-      )];
-      const availablePackReferenceKeys = new Set(libraryAcceptedItems.map((item) =>
-        `${item.packId}@${item.version}:${item.contentHash}`));
-      const missingPackReference = selectedPackReferenceKeys.find((key) =>
-        !availablePackReferenceKeys.has(key));
-      if (missingPackReference) {
-        setNotice("An accepted Pack reference changed or is unavailable. Select the exact Pack version again.", true);
         return;
       }
       const slashCommand = parsePackSlashCommand(text);
@@ -17926,31 +18134,16 @@ function renderContent(): void {
           ...(directorReferenceSelections.get(activeDraftKey)?.size
             ? { referenceIds: [...directorReferenceSelections.get(activeDraftKey)!] }
             : {}),
-          ...(directorPackReferenceSelections.get(activeDraftKey)?.size
-            ? {
-                packReferenceVersions: libraryAcceptedItems
-                  .filter((item) => directorPackReferenceSelections.get(activeDraftKey)?.has(
-                    `${item.packId}@${item.version}:${item.contentHash}`))
-                  .map((item) => ({
-                    packId: item.packId,
-                    version: item.version,
-                    contentHash: item.contentHash,
-                    name: item.name ?? item.packId,
-                    label: libraryAcceptedItems.filter((other) =>
-                      (other.name ?? other.packId) === (item.name ?? item.packId) &&
-                      other.version === item.version).length > 1
-                      ? `${item.name ?? item.packId} ${item.version} (${item.packId})`
-                      : `${item.name ?? item.packId} ${item.version}`,
-                  })),
-              }
+          ...(selectedPackReferences.length
+            ? { packReferenceVersions: selectedPackReferences }
             : {}),
           },
         );
         if (generation !== directorPrepareGeneration ||
             (directorSelectedTargetKey ?? "director:unselected") !== recipientKey) return;
-        const nowAvailable = new Set(libraryAcceptedItems.map((item) =>
-          `${item.packId}@${item.version}:${item.contentHash}`));
-        if (selectedPackReferenceKeys.some((key) => !nowAvailable.has(key))) {
+        const nowAvailable = new Set(packMentionChoices.map(acceptedPackReferenceKey));
+        if (selectedPackReferences.some((reference) =>
+          !nowAvailable.has(acceptedPackReferenceKey(reference)))) {
           setNotice("An accepted Pack reference changed while the request was being prepared. Select it again.", true);
           return;
         }
@@ -17995,6 +18188,59 @@ function renderContent(): void {
     textarea.addEventListener("compositionend", () => {
       directorComposerComposing = false;
     });
+    const directorMentionPills = document.createElement("div");
+    directorMentionPills.className = "chat-mention-tokens director-mention-tokens";
+    directorMentionPills.setAttribute("role", "list");
+    const renderDirectorPackReferencePills = () => {
+      directorMentionPills.replaceChildren();
+      const mentions = directorPackReferenceMentions.get(activeDraftKey) ?? [];
+      directorMentionPills.hidden = mentions.length === 0;
+      for (const mention of mentions) {
+        const item = document.createElement("span");
+        item.className = "chat-mention-chip director-mention-chip";
+        item.setAttribute("role", "listitem");
+        const unavailable = packMentionChoicesLoaded && !packMentionChoices.some((choice) =>
+          acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(mention));
+        item.classList.toggle("chat-mention-unavailable", unavailable);
+        const open = button("", () => { void openAcceptedPackReference(mention); }, {
+          className: "button button-quiet chat-mention-label chat-mention-open",
+          appearance: "transparent",
+          ariaLabel: `Open ${mention.name} ${mention.version}`,
+          disabled: unavailable,
+        });
+        updateFluentButton(open, { children: [
+          fluentIconElement("folder", "chat-mention-icon"),
+          fluentTextElement("span", mention.name, "chat-mention-name"),
+          fluentTextElement("span", mention.version, "chat-mention-version"),
+          ...(unavailable
+            ? [fluentTextElement("span", "Unavailable", "chat-mention-status")]
+            : []),
+        ] });
+        open.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") event.stopPropagation();
+        });
+        const remove = button("", () => {
+          const result = removeDirectorPackReferenceMention(
+            textarea.value, mention, directorPackReferenceMentions.get(activeDraftKey) ?? []);
+          textarea.value = result.value;
+          directorDrafts.set(activeDraftKey, result.value);
+          directorPackReferenceMentions.set(activeDraftKey, result.mentions);
+          directorPreparedSend = null;
+          renderDirectorPackReferencePills();
+          textarea.focus();
+          textarea.setSelectionRange(result.caret, result.caret);
+        }, {
+          className: "button button-quiet chat-mention-remove",
+          ariaLabel: `Remove ${mention.name} ${mention.version}`,
+          iconName: "dismiss",
+        });
+        remove.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") event.stopPropagation();
+        });
+        item.append(open, remove);
+        directorMentionPills.append(item);
+      }
+    };
     const slashPicker = document.createElement("div");
     slashPicker.className = "director-slash-picker";
     slashPicker.setAttribute("role", "listbox");
@@ -18021,43 +18267,150 @@ function renderContent(): void {
     const mentionPicker = document.createElement("div");
     mentionPicker.className = "director-slash-picker director-mention-picker";
     mentionPicker.setAttribute("role", "listbox");
-    mentionPicker.setAttribute("aria-label", "Director owners");
+    mentionPicker.id = "director-mention-listbox";
+    mentionPicker.setAttribute("aria-label", "Accepted Pack References");
+    let activeMentionValue = "";
+    let mentionInsertionStart = 0;
+    let mentionInsertionEnd = 0;
+    const directorMentionValues = (): AcceptedPackReferenceChoice[] => packMentionChoices;
     const renderMentionPicker = () => {
-      const match = /(?:^|\s)@([^\s@]*)$/u.exec(textarea.value);
+      const match = /(?:^|\s)@([^\s@]*)$/u.exec(textarea.value.slice(0, textarea.selectionStart));
       const query = match?.[1]?.toLocaleLowerCase() ?? null;
-      const suggestions = query === null ? [] : targetOptions.filter((option) =>
-        option.ready && option.label.toLocaleLowerCase().includes(query));
-      mentionPicker.replaceChildren(...suggestions.slice(0, 8).map((option) => {
-        const control = button(option.label, () => {
-          const at = textarea.value.lastIndexOf("@");
-          textarea.value = `${textarea.value.slice(0, at)}@${option.label} `;
-          directorDrafts.set(activeDraftKey, "");
-          directorSelectedTargetKey = option.key;
-          directorDrafts.set(option.key, textarea.value);
+      const suggestions = query === null ? [] : directorMentionValues().filter((option) =>
+        `${option.name} ${option.version} ${option.packId} ${acceptedPackKindLabel(option.kind)}`
+          .toLocaleLowerCase().includes(query));
+      if (!suggestions.some((option) =>
+        acceptedPackReferenceKey(option) === activeMentionValue)) {
+        activeMentionValue = suggestions[0]
+          ? acceptedPackReferenceKey(suggestions[0])
+          : "";
+      }
+      mentionInsertionEnd = textarea.selectionStart;
+      mentionInsertionStart = match
+        ? textarea.selectionStart - (match[1]?.length ?? 0) - 1
+        : textarea.selectionStart;
+      mentionPicker.replaceChildren(...suggestions.map((option) => {
+        const key = acceptedPackReferenceKey(option);
+        const label = acceptedPackReferenceLabel(option, packMentionChoices);
+        const control = button("", () => {
+          if ((directorPackReferenceMentions.get(activeDraftKey) ?? []).some((mention) =>
+            acceptedPackReferenceKey(mention) === key)) {
+            mentionPicker.hidden = true;
+            textarea.focus();
+            return;
+          }
+          const token = `@${label}`;
+          const previous = textarea.value;
+          const mentions = directorPackReferenceMentions.get(activeDraftKey) ?? [];
+          const next = `${previous.slice(0, mentionInsertionStart)}${token} ${previous.slice(mentionInsertionEnd)}`;
+          const shifted = mentions
+            .filter((mention) => mention.start < mentionInsertionStart)
+            .map((mention) => ({ ...mention }));
+          shifted.push({
+            ...option,
+            label,
+            start: mentionInsertionStart,
+            end: mentionInsertionStart + token.length,
+          });
+          for (const mention of mentions) {
+            if (mention.start >= mentionInsertionEnd) {
+              const delta = token.length + 1 - (mentionInsertionEnd - mentionInsertionStart);
+              shifted.push({ ...mention, start: mention.start + delta, end: mention.end + delta });
+            }
+          }
+          directorPackReferenceMentions.set(activeDraftKey, shifted);
+          textarea.value = next;
+          directorDrafts.set(activeDraftKey, next);
           directorPreparedSend = null;
+          mentionPicker.hidden = true;
           textarea.focus();
-          renderContent();
-        }, { className: "director-slash-option", appearance: "transparent" });
+          textarea.setSelectionRange(mentionInsertionStart + token.length + 1,
+            mentionInsertionStart + token.length + 1);
+          renderDirectorPackReferencePills();
+        }, {
+          className: "director-slash-option director-mention-option",
+          appearance: "transparent",
+        });
+        updateFluentButton(control, { children: [
+          fluentIconElement("folder", "director-mention-icon"),
+          fluentTextElement("span", label, "director-mention-name"),
+          fluentTextElement(
+            "span",
+            `${acceptedPackKindLabel(option.kind)} · ${acceptedPackItemLabel(option)}`,
+            "director-mention-meta",
+          ),
+        ] });
         control.setAttribute("role", "option");
+        control.id = `director-pack-option-${key.replace(/[^a-zA-Z0-9]/gu, "-")}`;
+        control.setAttribute("aria-selected", String(key === activeMentionValue));
         return control;
       }));
       mentionPicker.hidden = suggestions.length === 0;
+      if (activeMentionValue) {
+        const active = mentionPicker.querySelector<HTMLElement>('[aria-selected="true"]');
+        if (active?.id) textarea.setAttribute("aria-activedescendant", active.id);
+      } else {
+        textarea.removeAttribute("aria-activedescendant");
+      }
     };
     textarea.addEventListener("input", () => {
+      const previousDraft = directorDrafts.get(activeDraftKey);
+      const mentions = directorPackReferenceMentions.get(activeDraftKey) ?? [];
+      directorPackReferenceMentions.set(
+        activeDraftKey,
+        reconcileDirectorPackReferenceMentions(previousDraft, textarea.value, mentions),
+      );
       directorComposerHistoryNavigator.reset();
       directorVoiceDraftRevision += 1;
       directorDrafts.set(activeDraftKey, textarea.value);
       resizeDirectorComposer(textarea);
       renderSlashPicker();
       renderMentionPicker();
+      renderDirectorPackReferencePills();
       if (directorPreparedSend && directorPreparedSend.message !== textarea.value) {
         directorPreparedSend = null;
+        directorPreparedPackReferences = [];
+      } else if (directorCreation.prepared &&
+          directorPackReferenceMentions.get(activeDraftKey)?.length !==
+            currentDirectorPackReferences(activeDraftKey, textarea).length) {
+        directorCreation.prepared = null;
       }
     });
     textarea.addEventListener("select", () => {
       directorVoiceSelectionRevision += 1;
     });
     textarea.addEventListener("keydown", (event) => {
+      if (!mentionPicker.hidden) {
+        const options = directorMentionValues().filter((option) => {
+          const query = /(?:^|\s)@([^\s@]*)$/u.exec(
+            textarea.value.slice(0, textarea.selectionStart))?.[1]?.toLocaleLowerCase() ?? "";
+          return `${option.name} ${option.version} ${option.packId} ${acceptedPackKindLabel(option.kind)}`
+            .toLocaleLowerCase().includes(query);
+        });
+        const current = options.findIndex((option) =>
+          acceptedPackReferenceKey(option) === activeMentionValue);
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          if (options.length) {
+            const offset = event.key === "ArrowDown" ? 1 : -1;
+            activeMentionValue = acceptedPackReferenceKey(
+              options[(current + offset + options.length) % options.length]!,
+            );
+            renderMentionPicker();
+          }
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          mentionPicker.querySelector<HTMLElement>('[aria-selected="true"]')?.click();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          mentionPicker.hidden = true;
+          return;
+        }
+      }
       const direction = composerHistoryDirection(
         event,
         textarea.value,
@@ -18076,6 +18429,7 @@ function renderContent(): void {
         directorDrafts.set(activeDraftKey, recalled);
         if (directorPreparedSend && directorPreparedSend.message !== recalled) {
           directorPreparedSend = null;
+          directorPreparedPackReferences = [];
         }
         resizeDirectorComposer(textarea);
         textarea.setSelectionRange(recalled.length, recalled.length);
@@ -18134,35 +18488,6 @@ function renderContent(): void {
       }
       controls.append(attachmentMenu);
     }
-    if (targetHint?.target.kind === "pack" &&
-        targetHint.target.lifecycle !== "accepted" &&
-        !targetHint.target.workspaceId?.startsWith("icon-") &&
-        !targetHint.target.packId.startsWith("icon-")) {
-      const attachmentMenu = document.createElement("details");
-      attachmentMenu.className = "director-attachment-menu";
-      attachmentMenu.append(textElement("summary", "Accepted Pack references"));
-      const selected = directorPackReferenceSelections.get(activeDraftKey) ?? new Set<string>();
-      for (const reference of libraryAcceptedItems.filter((item) =>
-        item.kind === "icons" || item.kind === undefined)) {
-        const key = `${reference.packId}@${reference.version}:${reference.contentHash}`;
-        const label = document.createElement("label");
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = selected.has(key);
-        checkbox.addEventListener("change", () => {
-          if (checkbox.checked) selected.add(key);
-          else selected.delete(key);
-          directorPackReferenceSelections.set(activeDraftKey, selected);
-          directorPreparedSend = null;
-        });
-        label.append(checkbox, textElement(
-          "span",
-          `${reference.name ?? reference.packId} ${reference.version}`,
-        ));
-        attachmentMenu.append(label);
-      }
-      controls.append(attachmentMenu);
-    }
     const directorBusy = directorCreation.pending || directorSendPending;
     controls.classList.toggle("director-composer-busy", directorBusy);
     const trailingControls = document.createElement("div");
@@ -18188,7 +18513,7 @@ function renderContent(): void {
     send.type = "submit";
     trailingControls.append(send);
     controls.append(trailingControls);
-    composerInner.append(textarea, controls);
+    composerInner.append(textarea, directorMentionPills, controls);
     renderSlashPicker();
     renderMentionPicker();
     composerInner.append(slashPicker, mentionPicker);
@@ -18200,6 +18525,7 @@ function renderContent(): void {
       composer.append(textElement("p", directorSendError, "director-send-error"));
     }
     composer.append(composerInner);
+    renderDirectorPackReferencePills();
     composer.append(chatVoiceStatusRow, chatVoiceReview);
     renderCopilotUsage();
     renderVoiceControllerUi();
@@ -18677,6 +19003,14 @@ function renderContent(): void {
       textElement("p", `Coordination snapshot (#${prepared.coordinationSnapshot.revision}): ${prepared.coordinationSnapshot.targetSummary} · Claims: ${prepared.coordinationSnapshot.claimsSummary.join(", ") || "none"}`),
       textElement("p", `Owner disclosure (${prepared.ownerDisclosure.summary}): ${prepared.ownerDisclosure.payloadPreview}`),
     );
+    if (directorPreparedPackReferences.length) {
+      card.append(textElement(
+        "p",
+        `Pack References: ${directorPreparedPackReferences.map((reference) =>
+          `${reference.name} ${reference.version} — ${acceptedPackKindLabel(reference.kind)}`)
+          .join("; ")}`,
+      ));
+    }
     const actions = document.createElement("div");
     actions.className = "director-timeline-actions";
     actions.append(
@@ -18696,6 +19030,7 @@ function renderContent(): void {
           if (result.status !== "rejected") {
             directorDrafts.clearSubmitted(submittedKey, submittedText);
             directorPreparedSend = null;
+            directorPackReferenceMentions.delete(submittedKey);
           } else {
             directorSendError = result.blockerMessage ?? "The request was rejected.";
           }
@@ -18730,8 +19065,14 @@ function renderContent(): void {
         onAction: () => {},
       });
     }
+    const disclosedReferences =
+      prepared.disclosure.currentValues.packReferences as AcceptedPackReferenceValue[] | undefined;
     const components: RenderableA2UIComponent[] = [
-      { id: "root", component: "Column", children: ["title", "summary", "message", "model", "actions"] },
+      { id: "root", component: "Column", children: [
+        "title", "summary", "message", "model",
+        ...(disclosedReferences?.length ? ["pack-references"] : []),
+        "actions",
+      ] },
       { id: "title", component: "Text", text: "Review setup details", variant: "caption" },
       { id: "summary", component: "Text", text: prepared.disclosure.summary },
       { id: "message", component: "Text", text: prepared.disclosure.message },
@@ -18741,6 +19082,14 @@ function renderContent(): void {
         text: `Model: ${prepared.disclosure.modelId} · Mode: ${prepared.disclosure.mode}`,
         variant: "caption",
       },
+      ...(disclosedReferences?.length ? [{
+        id: "pack-references",
+        component: "Text" as const,
+        text: `Pack References: ${disclosedReferences.map((reference) =>
+          `${reference.name} ${reference.version} — ${acceptedPackKindLabel(reference.kind)}`)
+          .join("; ")}`,
+        variant: "caption" as const,
+      }] : []),
       { id: "actions", component: "Row", children: directorCreation.pending
         ? ["stop"]
         : ["send", "cancel"] },
@@ -18891,6 +19240,14 @@ function renderContent(): void {
         addText("proposal-surfaces", `Surfaces: ${proposal.surfaces.join(", ") || "None"}`);
         addText("proposal-references", `References: ${proposal.references.join(", ") || "None"}`);
       }
+      if (state.packReferences?.length) {
+        addText(
+          "proposal-pack-references",
+          `Pack References: ${state.packReferences.map((reference) =>
+            `${reference.name} ${reference.version} — ${
+              acceptedPackKindLabel(reference.kind)}`).join("; ")}`,
+        );
+      }
       if (state.proposal.kind === "project") {
         addText("location", "Confirm to choose the Project location.", "caption");
       }
@@ -18981,7 +19338,18 @@ function renderContent(): void {
           };
           directorCreation.pending = true;
           renderContent();
-          void directorCreation.edit(proposal).then(() => renderContent()).catch((error: unknown) => {
+          void directorCreation.edit(
+            proposal,
+            state.packReferences?.map((reference) => ({
+              packId: reference.packId,
+              version: reference.version,
+              contentHash: reference.contentHash,
+              name: reference.name,
+              kind: reference.kind,
+              ...(reference.label !== undefined ? { label: reference.label } : {}),
+              ...(reference.summary !== undefined ? { summary: reference.summary } : {}),
+            })),
+          ).then(() => renderContent()).catch((error: unknown) => {
             directorCreation.error = rendererErrorText(error, "The details could not be saved.");
             renderContent();
           }).finally(() => {
@@ -19018,7 +19386,18 @@ function renderContent(): void {
         }
         if (action === "directorRetryCreation") {
           if (state.status === "stopped" && state.proposal) {
-            void directorCreation.edit(state.proposal)
+            void directorCreation.edit(
+              state.proposal,
+              state.packReferences?.map((reference) => ({
+                packId: reference.packId,
+                version: reference.version,
+                contentHash: reference.contentHash,
+                name: reference.name,
+                kind: reference.kind,
+                ...(reference.label !== undefined ? { label: reference.label } : {}),
+                ...(reference.summary !== undefined ? { summary: reference.summary } : {}),
+              })),
+            )
               .then(() => renderContent())
               .catch((error: unknown) => {
                 directorCreation.error = rendererErrorText(

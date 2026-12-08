@@ -48,6 +48,10 @@ Acceptance checks are Planned.
 The author confirmed the requirements. See
 [Clear conversation](#clear-conversation--proposed). Acceptance checks are Planned.
 
+**Status of Clear answered decisions in Decision inbox (CHAT-102):** Proposed.
+See [Clear answered decisions in Decision inbox](#clear-answered-decisions-in-decision-inbox--proposed).
+Acceptance checks are Planned.
+
 **Status of the Chief Director multi-worker amendment for Projects and Packs:** Accepted.
 See [Chief Director multi-worker coordination](#chief-director-multi-worker-coordination--accepted).
 Acceptance checks are Planned.
@@ -3026,6 +3030,46 @@ live browser prompt or replays its action.
 Follow [scoped permissions](./scoped-permissions.md#chief-director-decision-access-proposed)
 and keep Apply and other approvals on their existing paths.
 
+###### Clear answered decisions in Decision inbox — Proposed
+
+**CHAT-102.** Add **Clear answered** to the **Answered** section header.
+**Answered** and **Clear answered** use the same settled states: `answered`,
+`stale`, `timed-out`, `cancelled`, and `failed`. Keep `pending` and `resolving`
+decisions visible outside **Answered**, even when they have no available
+action. The sidebar badge counts only actionable `pending` decisions with
+at least one available action. Clearing keeps the original chat cards and
+does not answer a decision or change an approval.
+
+- **Save the cleared versions.** The trusted app window calls `clearSettled` over
+  interprocess communication (IPC) on `director:decisions:clear-settled`.
+  Main takes a snapshot of the settled records from saved history and live
+  sources for that request. For each version, Main adds its `id`, `state`, and
+  `revision` to the saved set in `director-decisions-history.json` through
+  [the decision history store](../../src/main/director-decisions-store.ts).
+  Use the same version identifiers in history and in live sources. The
+  store uses its existing write queue to save the set and record decisions.
+  Later history writes keep the saved set, and clearing leaves the bounded,
+  redacted records on disk for audit.
+- **Filter the inbox list.** Before the first clear, **Answered** shows the
+  settled decisions from the merged list of history and live records. After
+  a clear, `DirectorDecisionService.list` hides settled versions in the
+  merged list that exactly match the saved set. The filter stays in effect
+  after restart. Decisions that settle after the snapshot appear in
+  **Answered**, even if their `updatedAt` is the same millisecond as the
+  clear or earlier.
+- **Keep resolution lookup unfiltered.** `executeResolve()` looks up records
+  without the inbox filter. A repeat submission for a cleared decision
+  reports that the decision is already settled instead of reporting that it
+  was not found.
+- **Update the interface.** Disable **Clear answered** until the clear
+  request finishes, including across an inbox refresh. After Main saves the
+  set, it emits `changed` on `director:decisions:changed` so the inbox
+  refreshes and the sidebar recalculates its badge count. Show:
+  "Answered decisions cleared. Decisions that need you were kept."
+  Keep the message visible when the last **Answered** card disappears.
+  If the save fails, keep the previously saved set. Show an error instead
+  of the success message, and enable the button again for retry.
+
 ##### Board-managed Project queue
 
 The [existing board](../../src/main/director-board.ts) lists reported work
@@ -5539,6 +5583,16 @@ Failure and recovery checks remain Planned.
 | Director rebuilds context from saved work state (CHAT-100). | After the reset, ask Director about current work. Verify that the turn gets the saved work context, active requests, and queue, and no summary of cleared messages. | Planned |
 | The reset is refused during a Director turn (CHAT-100). | Start a Director turn and try to clear the conversation. Verify the refusal message. Leave a prepared send unconfirmed, clear, and verify that it cannot be sent. | Planned |
 | A failed reset keeps the current conversation (CHAT-100). | Fail the save during the reset. Verify that the earlier conversation and records return and that an error notice appears. | Planned |
+
+### Decision inbox clear answered acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Answered groups decisions by state and the sidebar counts actionable decisions (CHAT-102). | Open Decision inbox with one decision in each of the five settled states, an actionable `pending` decision, a non-actionable `pending` decision, and a `resolving` decision. Check that **Answered** contains the five settled cards and that the three open cards appear outside it. Select **Clear answered** in its header and observe `changed` after the save. Verify that the inbox and sidebar refresh, all three open cards stay visible outside **Answered**, the sidebar badge stays at `1`, and the original chat cards are unchanged. | Planned |
+| Cleared versions from history and live sources stay hidden after restart (CHAT-102). | Start with no cleared set and verify that settled decisions from both sources appear in **Answered**. Clear them and verify that their exact `id`, `state`, and `revision` are saved and that the history records remain in `director-decisions-history.json`. Restart and reload both sources. Verify that the cleared versions stay hidden. Return a higher revision of a cleared decision with the same state and timestamp and verify that it appears in **Answered**. | Planned |
+| New settlements appear regardless of their timestamps (CHAT-102). | Fix the clock and clear the inbox. After the snapshot, settle a `resolving` decision with `updatedAt` in the same millisecond as the clear. Then return a newly settled record from a live source with an earlier `updatedAt`. Verify that both appear in **Answered** and that recording them leaves the cleared versions hidden. | Planned |
+| A repeat submission finds the cleared decision (CHAT-102). | Answer a decision, clear it, and submit the same answer request again while the settled record is still available. Verify that Main reports the decision is already settled, not that it was not found, and that no source action runs again. | Planned |
+| Refresh keeps the button disabled and a failed save allows retry (CHAT-102). | Start with a saved cleared set and one visible **Answered** card. Hold the next clear save open and refresh the inbox. Verify that **Clear answered** stays disabled. Fail the save. Verify that the prior set and visible card are unchanged, an error appears instead of a success message, and the button is enabled again. Retry with a working store. After the last **Answered** card disappears, verify that "Answered decisions cleared. Decisions that need you were kept." remains visible. | Planned |
 
 ### Resource Chat acceptance (Planned)
 

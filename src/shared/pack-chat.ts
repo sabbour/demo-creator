@@ -30,6 +30,8 @@ export const packChatPackReferenceSchemaV1 = z.strictObject({
   contentHash: packHashSchema,
   name: packTextSchema,
   label: packTextSchema,
+  kind: z.enum(["icon-collection", "component-pack"]).optional(),
+  summary: z.string().max(1000).optional(),
   start: z.number().int().nonnegative().max(16_384),
   end: z.number().int().nonnegative().max(16_384),
 }).refine((reference) => reference.end >= reference.start, {

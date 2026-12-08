@@ -12,6 +12,9 @@ export interface DirectorDecisionRendererActions {
   openOwner(decision: DirectorDecisionRecord): void;
   openInbox(): void;
   refresh(): void;
+  clearAnswered?(): void | Promise<void>;
+  clearAnsweredPending?: boolean;
+  clearAnsweredStatus?: string;
   ownerLabel?(decision: DirectorDecisionRecord): string;
   confirm?(
     decision: DirectorDecisionRecord,
@@ -249,8 +252,14 @@ export function renderDirectorDecisionInbox(
   }
 
   const all = result?.decisions ?? [];
-  const pending = all.filter((item) => isDirectorDecisionPending(item));
-  const settled = all.filter((item) => !isDirectorDecisionPending(item));
+  const pending = all.filter((item) =>
+    item.state === "pending" || item.state === "resolving");
+  const settled = all.filter((item) =>
+    item.state === "answered" ||
+    item.state === "stale" ||
+    item.state === "timed-out" ||
+    item.state === "cancelled" ||
+    item.state === "failed");
 
   const pendingSection = document.createElement("section");
   pendingSection.className = "director-section";
@@ -266,10 +275,27 @@ export function renderDirectorDecisionInbox(
   }
   root.append(pendingSection);
 
-  if (settled.length > 0) {
+  if (settled.length > 0 || actions.clearAnsweredStatus) {
     const settledSection = document.createElement("section");
     settledSection.className = "director-section";
-    settledSection.append(textEl("h2", "Answered"));
+    const header = document.createElement("header");
+    header.className = "director-section-header";
+    header.append(textEl("h2", "Answered"));
+    if (settled.length > 0 && actions.clearAnswered) {
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "button button-quiet";
+      clear.textContent = "Clear answered";
+      clear.disabled = Boolean(actions.clearAnsweredPending);
+      clear.addEventListener("click", () => { void actions.clearAnswered?.(); });
+      header.append(clear);
+    }
+    settledSection.append(header);
+    if (actions.clearAnsweredStatus) {
+      const status = textEl("p", actions.clearAnsweredStatus, "director-plain-empty");
+      status.setAttribute("role", "status");
+      settledSection.append(status);
+    }
     for (const item of settled) {
       settledSection.append(renderDirectorDecisionCard(item, actions, false));
     }

@@ -67,8 +67,14 @@ export interface RegisteredDirectorIpc {
 
 export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDirectorIpc {
   let revision = 0;
+  let cacheGeneration = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cached: DirectorProjection | undefined;
+  let loading: Promise<DirectorProjection> | undefined;
   const invalidate = () => {
+    cached = undefined;
+    loading = undefined;
+    cacheGeneration += 1;
     revision += 1;
     if (timer) clearTimeout(timer);
     const nextRevision = revision;
@@ -79,6 +85,18 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
   };
 
   const load = async (): Promise<DirectorProjection> => {
+    if (cached) return cached;
+    if (loading) return loading;
+    const generation = cacheGeneration;
+    const operation = buildLoad(generation);
+    loading = operation;
+    void operation.then(
+      () => { if (loading === operation) loading = undefined; },
+      () => { if (loading === operation) loading = undefined; },
+    );
+    return operation;
+  };
+  const buildLoad = async (generation: number): Promise<DirectorProjection> => {
     const resultRevision = ++revision;
     const timelineValue = options.listDirectorTimeline?.() ?? [];
     const timelinePromise = Promise.resolve(timelineValue).catch(() => []);
@@ -87,6 +105,7 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
     const publish = (
       loaded: Awaited<ReturnType<typeof loadProjects>> | Awaited<ReturnType<typeof loadPacks>>,
     ) => {
+      if (generation !== cacheGeneration) return;
       options.onProjectionReady?.({
         revision: resultRevision,
         coverage: [coverageWithExpiry(
@@ -117,6 +136,7 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
       [timelineProjects, timelinePacks, loadedTimeline],
     ) => {
       if (!loadedTimeline.length) return;
+      if (generation !== cacheGeneration) return;
       addTimelineEntries(timelineProjects, timelinePacks, loadedTimeline);
       options.onProjectionReady?.({
         revision: resultRevision,
@@ -129,12 +149,14 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
     const now = options.now?.() ?? Date.now();
     const coverage = [projects.coverage, packs.coverage].map((item) =>
       coverageWithExpiry(item, now, options.coverageTtlMs ?? 30_000));
-    return {
+    const result = {
       revision: resultRevision,
       coverage,
       owners: [...projects.owners, ...packs.owners],
       work: [...projects.work, ...packs.work],
     } satisfies DirectorProjection;
+    if (generation === cacheGeneration) cached = result;
+    return result;
   };
   options.ipcMain.handle(directorIpcChannels.load, async (event) => {
     options.requireTrustedWindow(event);
@@ -389,7 +411,6 @@ async function loadPacks(
     };
     if (inventory.get(packId)?.lifecycle === "accepted") return;
     try {
-      await options.agentTasks.refreshPack(owner);
       recordsByOwner.set(packId, await options.agentTasks.listPackConversations(owner));
     } catch (error) {
       reasons.push(safeReason(error));

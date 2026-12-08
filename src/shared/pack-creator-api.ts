@@ -123,6 +123,15 @@ export const packDependencyChoiceSchemaV1 = z.strictObject({
 });
 export type PackDependencyChoiceV1 = z.infer<typeof packDependencyChoiceSchemaV1>;
 
+export interface AcceptedPackReferenceChoiceV1 {
+  packId: string;
+  version: string;
+  contentHash: string;
+  name: string;
+  kind: "icon-collection" | "component-pack";
+  itemCount: number;
+}
+
 export const acceptedPackBrowserItemSchemaV1 = z.strictObject({
   record: packLibraryRecordSchemaV1,
   name: packTextSchema,

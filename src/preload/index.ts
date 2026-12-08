@@ -182,6 +182,8 @@ const api: DesktopApi = {
   listPackWorkspaces: () => ipcRenderer.invoke(packChannels.listWorkspaces),
   deletePack: (id) => ipcRenderer.invoke(packChannels.deletePack, id),
   listAcceptedPacks: () => ipcRenderer.invoke(packChannels.listAcceptedPacks),
+  listAcceptedPackReferences: (query = "") =>
+    ipcRenderer.invoke(packChannels.listAcceptedPackReferences, query),
   loadAcceptedPack: (id, version) => ipcRenderer.invoke(packChannels.loadAcceptedPack, id, version),
   listPackDependencies: (query) => ipcRenderer.invoke(packChannels.listPackDependencies, query),
   listPackDependents: (packId) => ipcRenderer.invoke(packChannels.listPackDependents, packId),
@@ -493,6 +495,8 @@ const api: DesktopApi = {
   moveDirectorTicketNext: (request) =>
     ipcRenderer.invoke(directorBoardIpcChannels.moveNext, request),
   listDirectorDecisions: () => ipcRenderer.invoke(directorDecisionIpcChannels.list),
+  clearSettledDirectorDecisions: () =>
+    ipcRenderer.invoke(directorDecisionIpcChannels.clearSettled),
   resolveDirectorDecision: (request) =>
     ipcRenderer.invoke(directorDecisionIpcChannels.resolve, request),
   onDirectorDecisionsChanged: (listener) => {
@@ -586,9 +590,9 @@ const api: DesktopApi = {
   ensureChatSession: (editionIds) => ipcRenderer.invoke("chat-state:session", editionIds),
   startNewChat: (editionIds) => ipcRenderer.invoke("chat-state:new", editionIds),
   saveChatState: (state) => ipcRenderer.invoke("chat-state:save", state),
-  sendChatRequest: (message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode) =>
-    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode),
-  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references, sessionId, userMessageId, mode) =>
+  sendChatRequest: (message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode, packReferences) =>
+    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort, sessionId, userMessageId, mode, packReferences),
+  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references, sessionId, userMessageId, mode, packReferences) =>
     invokeCopilot(
       chatBatchIpcChannels.send,
       message,
@@ -599,7 +603,8 @@ const api: DesktopApi = {
       references,
       sessionId,
       userMessageId,
-      mode
+      mode,
+      packReferences,
     ),
   cancelChatRequest: () => ipcRenderer.invoke("chat:cancel-current"),
   refreshChatCandidate: (candidateId) => ipcRenderer.invoke("chat:candidate-refresh", candidateId),

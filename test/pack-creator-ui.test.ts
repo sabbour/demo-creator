@@ -58,6 +58,26 @@ test("renderer source does not create CSP-blocked inline style attributes", asyn
       /setAttribute\(["']style["']/u, file);
   }
 });
+
+test("Component Pack Chat offers both accepted Pack kinds and exact unavailable pills", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /window\.demoCreator\.listAcceptedPackReferences\(""\)/);
+  assert.match(source, /componentWorkspace \? packMentionChoices\.map/);
+  assert.match(source, /Icon Pack ·|acceptedPackKindLabel\(choice\.kind\)/);
+  assert.match(source, /Component Pack/);
+  assert.match(source, /openPackReferenceMention/);
+  assert.match(source, /contentHash === mention\.contentHash/);
+  assert.match(source, /chat-mention-unavailable/);
+});
+
+test("Pack Reference Open and Remove controls stay separate", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /chat-mention-open/);
+  assert.match(source, /openPackReferenceMention\(mention\)/);
+  assert.match(source, /chat-mention-remove/);
+  assert.match(source, /Remove \$\{mention\.packName\} \$\{mention\.version\}/);
+  assert.match(source, /event\.key === "Enter"[\s\S]*stopPropagation/);
+});
 import { settingsRow, settingsSection } from "../src/renderer/settings-layout.js";
 import { packPreviewStateSchemaV1 } from "../src/shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../src/shared/pack-preview-settings.js";

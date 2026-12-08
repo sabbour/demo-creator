@@ -16,6 +16,7 @@ import {
   type PackBundledDependencyIconV1,
   type PackManifest,
 } from "../shared/packs.js";
+import type { AcceptedPackReferenceChoiceV1 } from "../shared/pack-creator-api.js";
 import {
   computePackContentHashV2IconCollection,
   comparePackVersionPrecedence,
@@ -318,6 +319,24 @@ export class PackLibraryStore {
   private readonly stagingRoot: string;
   private readonly writing = new Set<string>();
   private readonly resolvedPinCache = new Map<string, PackResolvedDependencyIconV1[]>();
+  private readonly manifestCache = new Map<string, Promise<PackManifest>>();
+  private readonly previewCache = new Map<string, Promise<PackIconListPreviewV1[]>>();
+  private metadataCache: Promise<Array<{
+    packId: string;
+    version: string;
+    name: string;
+    kind: "components" | "icons";
+    acceptedAt: string;
+    previewIcons?: PackIconListPreviewV1[];
+  }>> | undefined;
+  private referenceCache = new Map<string, Promise<AcceptedPackReferenceChoiceV1[]>>();
+  private dependencyChoiceCache = new Map<string, Promise<Array<{
+    packId: string;
+    version: string;
+    contentHash: string;
+    name: string;
+    iconCount: number;
+  }>>>();
 
   constructor(
     userDataDirectory: string,
@@ -337,6 +356,7 @@ export class PackLibraryStore {
     acceptedAt: string,
     signal?: AbortSignal,
   ): Promise<PackLibraryRecordV1> {
+    this.invalidateMetadata(draft.manifest.identity.packId);
     const manifestBytes = new TextEncoder().encode(draft.manifestYaml);
     const inspected = validatePackPackageBytes(
       manifestBytes,
@@ -428,6 +448,8 @@ export class PackLibraryStore {
     draft: PackDraftPackageV1 | PackIconCollectionDraftPackageV2,
     signal?: AbortSignal,
   ): Promise<PackImportOutcome> {
+      const parsedManifestId = parsePackManifestYamlForFormat(draft.manifestYaml, this.sha256).identity.packId;
+      this.invalidateMetadata(parsedManifestId);
       if (signal?.aborted) throw new Error("Pack import was cancelled.");
       const portable = portablePackLibraryRecordSchemaV1.parse(portableValue);
       const manifestYaml = draft.manifestYaml;
@@ -560,6 +582,7 @@ export class PackLibraryStore {
     signal?: AbortSignal,
     onProgress?: (progress: PackIconCollectionAcceptanceInternalProgress) => void,
   ): Promise<PackLibraryRecordV1> {
+    this.invalidateMetadata(draft.manifest.identity.packId);
     const inspected = await inspectIconDraft(draft, this.sha256, onProgress);
     if (inspected.contentHash !== expectedContentHash) {
       throw new Error("The icon Pack changed before library acceptance.");
@@ -981,7 +1004,17 @@ export class PackLibraryStore {
   async listDependencyChoices(query = ""): Promise<Array<{
     packId: string; version: string; contentHash: string; name: string; iconCount: number;
   }>> {
-    const needle = query.trim().toLocaleLowerCase();
+    const cacheKey = query.trim().toLocaleLowerCase();
+    const cached = this.dependencyChoiceCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = this.buildDependencyChoices(cacheKey);
+    this.dependencyChoiceCache.set(cacheKey, pending);
+    return pending;
+  }
+
+  private async buildDependencyChoices(needle: string): Promise<Array<{
+    packId: string; version: string; contentHash: string; name: string; iconCount: number;
+  }>> {
     const records = await this.listRecords();
     const result = [];
     for (const record of records) {
@@ -995,6 +1028,38 @@ export class PackLibraryStore {
         contentHash: record.contentHash,
         name: manifest.identity.name,
         iconCount: manifest.assets.length,
+      });
+    }
+    return result;
+  }
+
+  async listAcceptedPackReferences(query = ""): Promise<AcceptedPackReferenceChoiceV1[]> {
+    const cacheKey = query.trim().toLocaleLowerCase();
+    const cached = this.referenceCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = this.buildAcceptedPackReferences(cacheKey);
+    this.referenceCache.set(cacheKey, pending);
+    return pending;
+  }
+
+  private async buildAcceptedPackReferences(
+    needle: string,
+  ): Promise<AcceptedPackReferenceChoiceV1[]> {
+    const result: AcceptedPackReferenceChoiceV1[] = [];
+    for (const record of await this.listRecords()) {
+      const manifest = await this.readLibraryManifest(record);
+      const isIconCollection =
+        manifest.schemaVersion === 2 && manifest.kind === "icon-collection";
+      if (!isIconCollection && manifest.schemaVersion !== 1) continue;
+      if (needle && !manifest.identity.name.toLocaleLowerCase().includes(needle) &&
+          !manifest.identity.packId.toLocaleLowerCase().includes(needle)) continue;
+      result.push({
+        packId: record.packId,
+        version: record.version,
+        contentHash: record.contentHash,
+        name: manifest.identity.name,
+        kind: isIconCollection ? "icon-collection" : "component-pack",
+        itemCount: isIconCollection ? manifest.assets.length : manifest.components.length,
       });
     }
     return result;
@@ -1020,6 +1085,20 @@ export class PackLibraryStore {
   }
 
   private async readLibraryManifest(record: PackLibraryRecordV1): Promise<PackManifest> {
+    const cacheKey = this.metadataKey(record);
+    const cached = this.manifestCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = this.readLibraryManifestUncached(record);
+    this.manifestCache.set(cacheKey, pending);
+    try {
+      return await pending;
+    } catch (error) {
+      this.manifestCache.delete(cacheKey);
+      throw error;
+    }
+  }
+
+  private async readLibraryManifestUncached(record: PackLibraryRecordV1): Promise<PackManifest> {
     const key = packageKey(record.packId, record.version, this.sha256);
     const bytes = await this.readRegularFile(path.join(this.packageRoot, key, "manifest.yaml"));
     if (!bytes) throw new Error(`Accepted Pack ${record.packId} version ${record.version} is missing its manifest.`);
@@ -1298,6 +1377,18 @@ export class PackLibraryStore {
     acceptedAt: string;
     previewIcons?: PackIconListPreviewV1[];
   }>> {
+    if (!this.metadataCache) this.metadataCache = this.buildMetadata();
+    return this.metadataCache;
+  }
+
+  private async buildMetadata(): Promise<Array<{
+    packId: string;
+    version: string;
+    name: string;
+    kind: "components" | "icons";
+    acceptedAt: string;
+    previewIcons?: PackIconListPreviewV1[];
+  }>> {
     const records = await this.listRecords();
     const metadata = [];
     for (const record of records) {
@@ -1339,6 +1430,7 @@ export class PackLibraryStore {
       }
       return records.length;
     } finally {
+      this.invalidateMetadata(packId);
       this.writing.delete(lockKey);
     }
   }
@@ -1368,6 +1460,18 @@ export class PackLibraryStore {
     record: PackLibraryRecordV1,
     manifest: PackManifestV2IconCollection,
   ): Promise<PackIconListPreviewV1[]> {
+    const cacheKey = this.metadataKey(record);
+    const cached = this.previewCache.get(cacheKey);
+    if (cached) return cached;
+    const pending = this.listIconPreviewsUncached(record, manifest);
+    this.previewCache.set(cacheKey, pending);
+    return pending;
+  }
+
+  private async listIconPreviewsUncached(
+    record: PackLibraryRecordV1,
+    manifest: PackManifestV2IconCollection,
+  ): Promise<PackIconListPreviewV1[]> {
     const key = packageKey(record.packId, record.version, this.sha256);
     const packageDirectory = path.join(this.packageRoot, key);
     const metadataByPath = new Map(manifest.files.map((file) => [file.path, file]));
@@ -1387,6 +1491,24 @@ export class PackLibraryStore {
       });
     }
     return previews;
+  }
+
+  private metadataKey(
+    record: Pick<PackLibraryRecordV1, "packId" | "version" | "contentHash">,
+  ): string {
+    return `${record.packId}\0${record.version}\0${record.contentHash}`;
+  }
+
+  private invalidateMetadata(packId: string): void {
+    for (const key of [...this.manifestCache.keys(), ...this.previewCache.keys()]) {
+      if (key.startsWith(`${packId}\0`)) {
+        this.manifestCache.delete(key);
+        this.previewCache.delete(key);
+      }
+    }
+    this.metadataCache = undefined;
+    this.referenceCache.clear();
+    this.dependencyChoiceCache.clear();
   }
 
   private async validateNewVersion(manifest: PackManifestV1): Promise<void> {

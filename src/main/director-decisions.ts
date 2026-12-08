@@ -56,6 +56,33 @@ export class DirectorDecisionService {
   constructor(private readonly options: DirectorDecisionServiceOptions) {}
 
   async list(window?: BrowserWindow): Promise<DirectorDecisionListResult> {
+    const loaded = await this.listUnfiltered(window);
+    const cleared = new Set(loaded.history.clearedSettled.map((entry) =>
+      `${entry.id}\0${entry.state}\0${entry.revision}`));
+    return {
+      decisions: loaded.decisions.filter((decision) =>
+        !cleared.has(`${decision.id}\0${decision.state}\0${decision.revision}`)),
+      ...(loaded.history.error ? { historyError: loaded.history.error } : {}),
+    };
+  }
+
+  async clearSettled(window?: BrowserWindow): Promise<DirectorDecisionListResult> {
+    const loaded = await this.listUnfiltered(window);
+    const settled = loaded.decisions.filter(isSettledDecision).map((decision) => ({
+      id: decision.id,
+      state: decision.state,
+      revision: decision.revision,
+    }));
+    const result = await this.options.historyStore.clearSettled(settled);
+    if (!result.ok) throw new Error(result.error ?? "Settled decisions could not be cleared.");
+    this.options.onChanged?.();
+    return this.list(window);
+  }
+
+  private async listUnfiltered(window?: BrowserWindow): Promise<{
+    decisions: DirectorDecisionRecord[];
+    history: Awaited<ReturnType<DirectorDecisionHistoryStore["load"]>>;
+  }> {
     const [packRecords, workerRecords, historyLoad] = await Promise.all([
       window ? this.options.packChoices.list(window).catch(() => [] as DirectorDecisionRecord[]) : Promise.resolve([]),
       this.options.workerApprovals?.listDecisions().catch(() => [] as DirectorDecisionRecord[]) ??
@@ -82,10 +109,7 @@ export class DirectorDecisionService {
       return Date.parse(right.updatedAt) - Date.parse(left.updatedAt);
     });
 
-    return {
-      decisions,
-      ...(historyLoad.error ? { historyError: historyLoad.error } : {}),
-    };
+    return { decisions, history: historyLoad };
   }
 
   async resolve(
@@ -129,7 +153,7 @@ export class DirectorDecisionService {
     window: BrowserWindow,
     request: DirectorDecisionResolveRequest,
   ): Promise<DirectorDecisionResolveResult> {
-    const currentList = await this.list(window);
+    const currentList = await this.listUnfiltered(window);
     const current = currentList.decisions.find((item) => item.id === request.decisionId);
     if (!current) {
       throw new Error("The decision was not found.");
@@ -231,8 +255,21 @@ export function registerDirectorDecisionsIpc(
     const window = options.requireTrustedWindow(event);
     return options.service.resolve(window, request);
   });
+  options.ipcMain.handle(directorDecisionIpcChannels.clearSettled, async (event) => {
+    const window = options.requireTrustedWindow(event);
+    return options.service.clearSettled(window);
+  });
   return () => {
     options.ipcMain.removeHandler(directorDecisionIpcChannels.list);
     options.ipcMain.removeHandler(directorDecisionIpcChannels.resolve);
+    options.ipcMain.removeHandler(directorDecisionIpcChannels.clearSettled);
   };
+}
+
+function isSettledDecision(
+  record: DirectorDecisionRecord,
+): record is DirectorDecisionRecord & {
+  state: "answered" | "stale" | "timed-out" | "cancelled" | "failed";
+} {
+  return ["answered", "stale", "timed-out", "cancelled", "failed"].includes(record.state);
 }

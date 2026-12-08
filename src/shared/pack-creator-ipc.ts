@@ -7,6 +7,7 @@ export const packCreatorIpcChannels = {
   listWorkspaces: "pack-creator:list-workspaces",
   deletePack: "pack-creator:delete-pack",
   listAcceptedPacks: "pack-creator:list-accepted-packs",
+  listAcceptedPackReferences: "pack-creator:list-accepted-pack-references",
   loadAcceptedPack: "pack-creator:load-accepted-pack",
   listPackDependencies: "pack-creator:list-pack-dependencies",
   listPackDependents: "pack-creator:list-pack-dependents",

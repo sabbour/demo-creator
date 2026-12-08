@@ -19,6 +19,88 @@ import {
 } from "../src/renderer/director-decisions.js";
 import type { DirectorDecisionRecord } from "../src/shared/director-decisions.js";
 
+function settledDecision(
+  state: DirectorDecisionRecord["state"],
+  revision = 1,
+  updatedAt = "2026-12-01T10:00:00.000Z",
+): DirectorDecisionRecord {
+  return {
+    id: "pack-choice:choice-clear",
+    sourceKind: "pack-choice",
+    sourceId: "choice-clear",
+    owner: { id: "pack-a", kind: "pack", label: "Pack A", routeKey: "pack:pack-a" },
+    question: "Keep this state?",
+    reason: "The decision was settled.",
+    actions: [],
+    state,
+    revision,
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt,
+    actionable: false,
+  };
+}
+
+test("clearSettled hides exact settled versions and preserves history and resolution", async (t) => {
+  const dir = await workspace(t);
+  const win = fakeWindow();
+  const history = new DirectorDecisionHistoryStore(dir);
+  const records = [
+    settledDecision("answered"),
+    settledDecision("failed", 2),
+    settledDecision("pending"),
+    settledDecision("resolving"),
+  ];
+  records[2]!.id = "pack-choice:pending";
+  records[2]!.sourceId = "pending";
+  records[2]!.actionable = false;
+  records[3]!.id = "pack-choice:resolving";
+  records[3]!.sourceId = "resolving";
+  records[3]!.actionable = false;
+  let changed = 0;
+  const service = new DirectorDecisionService({
+    packChoices: { list: async () => records, resolve: async () => assert.fail("not called") },
+    browserApprovals: new BrowserOriginApprovalManager(),
+    projectQuestions: new ProjectQuestionProducer(),
+    historyStore: history,
+    onChanged: () => { changed += 1; },
+  });
+
+  await history.record(records[0]!);
+  await history.record(records[1]!);
+  const cleared = await service.clearSettled(win);
+  assert.deepEqual(new Set(cleared.decisions.map((item) => item.id)), new Set([
+    "pack-choice:pending",
+    "pack-choice:resolving",
+  ]));
+  assert.equal(changed, 1);
+  const saved = JSON.parse(await readFile(path.join(dir, "director-decisions-history.json"), "utf8"));
+  assert.equal(saved.records.length, 1);
+  assert.equal(saved.clearedSettled.length, 1);
+
+  records[0] = {
+    ...records[0]!,
+    state: "answered",
+    revision: 3,
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  };
+  await history.record(records[0]!);
+  const afterRecord = await history.load();
+  assert.equal(afterRecord.clearedSettled.length, 1);
+  const later = await service.list(win);
+  assert.ok(later.decisions.some((item) => item.id === records[0]!.id && item.revision === 3));
+
+  const repeated = await service.resolve(win, {
+    decisionId: records[0]!.id,
+    sourceKind: "pack-choice",
+    sourceId: "choice-clear",
+    ownerId: "pack-a",
+    expectedRevision: 3,
+    actionId: "unused",
+  });
+  assert.equal(repeated.accepted, false);
+  assert.match(repeated.error ?? "", /already answered/u);
+});
+
 function fakeWindow(): BrowserWindow {
   return {
     isDestroyed: () => false,
@@ -431,6 +513,7 @@ test("renderer decision card cancels confirmation without resolving and renders 
     tagName: string;
     className: string;
     textContent: string;
+    disabled: boolean;
     type?: string;
     dataset: Record<string, string>;
     children: FakeEl[];
@@ -448,6 +531,7 @@ test("renderer decision card cancels confirmation without resolving and renders 
       tagName: tag.toUpperCase(),
       className: "",
       textContent: "",
+      disabled: false,
       dataset: {},
       children: [],
       attributes: {},
@@ -463,6 +547,7 @@ test("renderer decision card cancels confirmation without resolving and renders 
       },
       append: (...nodes) => { el.children.push(...nodes); },
       click: () => {
+          if (el.disabled) return;
         for (const fn of el.listeners.click ?? []) fn();
       },
     };
@@ -547,6 +632,68 @@ test("renderer decision card cancels confirmation without resolving and renders 
     refresh: () => undefined,
   }) as unknown as FakeEl;
   assert.equal(inbox.children.length, 2); // Needs you + Answered sections
+
+  let clearCalls = 0;
+  const inboxWithClear = renderDirectorDecisionInbox({
+    decisions: [
+      { ...pendingDecision, id: "pending-no-action", actionable: false, actions: [] },
+      { ...pendingDecision, id: "resolving", state: "resolving", actionable: false, actions: [] },
+      { ...pendingDecision, id: "answered", state: "answered", actionable: false, actions: [] },
+    ],
+  }, {
+    resolve: () => undefined,
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    clearAnswered: () => { clearCalls += 1; },
+  }) as unknown as FakeEl;
+  const findText = (node: FakeEl, text: string): FakeEl | undefined =>
+    node.textContent === text
+      ? node
+      : node.children.map((child) => findText(child, text)).find(Boolean);
+  assert.ok(findText(inboxWithClear, "Needs you"));
+  const clear = findText(inboxWithClear, "Clear answered");
+  assert.ok(clear);
+  clear.click();
+  assert.equal(clearCalls, 1);
+  const pendingSection = inboxWithClear.children[0]!;
+  const answeredSection = inboxWithClear.children[1]!;
+  assert.equal(
+    pendingSection.children.filter((child) =>
+      child.className.split(/\s+/u).includes("decision")).length,
+    2,
+  );
+  assert.equal(
+    answeredSection.children.filter((child) =>
+      child.className.split(/\s+/u).includes("decision")).length,
+    1,
+  );
+
+  const clearing = renderDirectorDecisionInbox({
+    decisions: [{ ...pendingDecision, state: "answered", actionable: false, actions: [] }],
+  }, {
+    resolve: () => undefined,
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    clearAnswered: () => undefined,
+    clearAnsweredPending: true,
+  }) as unknown as FakeEl;
+  assert.equal(findText(clearing, "Clear answered")?.disabled, true);
+
+  const cleared = renderDirectorDecisionInbox({ decisions: [pendingDecision] }, {
+    resolve: () => undefined,
+    openOwner: () => undefined,
+    openInbox: () => undefined,
+    refresh: () => undefined,
+    clearAnswered: () => undefined,
+    clearAnsweredStatus:
+      "Answered decisions cleared. Decisions that need you were kept.",
+  }) as unknown as FakeEl;
+  assert.ok(findText(
+    cleared,
+    "Answered decisions cleared. Decisions that need you were kept.",
+  ));
 });
 
 test("bindProjectQuestionsToProjectStore cancels pending questions on project switch and close", async () => {

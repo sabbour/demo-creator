@@ -522,7 +522,9 @@ const chat = new ChatService(
     capability: "project.apply",
     target: projectId,
     facts
-  }, undefined, stillCurrent)
+  }, undefined, stillCurrent),
+  async () => {},
+  () => packLibrary.listAcceptedPackReferences(""),
 );
 function projectOperationBusy(): boolean { return chat.isBusy || resources.isBusy; }
 const reviewedPageChatBindings = new Map<string, {
@@ -2269,6 +2271,7 @@ let directorSend: DirectorSendService | undefined;
 const directorCreation = new DirectorCreationService({
   userDataDirectory: app.getPath("userData"),
   isModelAvailable: (modelId) => copilot.isModelAvailable(modelId),
+  listAcceptedPackReferences: () => packLibrary.listAcceptedPackReferences(""),
   resolveRoute: (request) =>
     copilot.generateDirectorRoute(request.message, request.modelId, request.ownerSelected),
   runSetup: async (request, isCurrent) => {
@@ -2364,6 +2367,7 @@ const directorCreation = new DirectorCreationService({
       onTargetChosen: attempt.onTargetChosen,
       beforeFirstWrite: attempt.beforeFirstWrite,
       isCurrent: attempt.isCurrent,
+      packReferences: attempt.packReferences,
     }),
   findReusablePack: async (proposal) => {
     const [components, icons, accepted] = await Promise.all([
@@ -2462,6 +2466,30 @@ const directorCreation = new DirectorCreationService({
         ? iconPackIdFromProductName(proposal.productName)
         : componentPackIdFromProductName(proposal.productName),
     };
+    const persistPackReferences = async (
+      snapshot: Awaited<ReturnType<typeof packWorkspaces.createPackWorkspaceFromIntake>>,
+    ) => {
+      if (!attempt.packReferences.length) return;
+      const kind = proposal.packKind === "icons" ? "icons" : "components";
+      const saved = await packStore.loadChat(snapshot.workspaceId, kind);
+      const packReferences = attempt.packReferences.map((reference) => ({
+        packId: reference.packId,
+        version: reference.version,
+        contentHash: reference.contentHash,
+        name: reference.name,
+        kind: reference.kind,
+        label: reference.label ?? `${reference.name} ${reference.version}`,
+        ...(reference.summary ? { summary: reference.summary } : {}),
+        start: 0,
+        end: 0,
+      }));
+      if (JSON.stringify(saved.packReferences ?? []) === JSON.stringify(packReferences)) return;
+      await packStore.saveChat({
+        ...saved,
+        packReferences,
+        revision: saved.revision + 1,
+      }, saved.revision, kind);
+    };
     const componentOwner = packWorkspaces.currentSnapshot(window);
     if (componentOwner?.workspaceId === attempt.expectedWorkspaceId) {
       if (!attempt.isCurrent()) throw new Error("The Director Pack attempt stopped.");
@@ -2469,6 +2497,7 @@ const directorCreation = new DirectorCreationService({
       if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
         throw new Error("The current Pack does not match this Director creation attempt.");
       }
+      await persistPackReferences(componentOwner);
       return {
         ownerId: componentOwner.workspaceId,
         packId: binding.packId,
@@ -2484,6 +2513,7 @@ const directorCreation = new DirectorCreationService({
       if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
         throw new Error("The current icon Pack does not match this Director creation attempt.");
       }
+      await persistPackReferences(iconOwner);
       return {
         ownerId: iconOwner.workspaceId,
         packId: binding.packId,
@@ -2502,6 +2532,7 @@ const directorCreation = new DirectorCreationService({
       }
       const snapshot = await packWorkspaces.load(window, savedComponent.workspaceId);
       if (!snapshot) throw new Error("The saved Pack owner could not be loaded.");
+      await persistPackReferences(snapshot);
       return {
         ownerId: snapshot.workspaceId,
         packId: binding.packId,
@@ -2520,6 +2551,7 @@ const directorCreation = new DirectorCreationService({
       }
       const snapshot = await packIconCollections.load(window, savedIcon.workspaceId);
       if (!snapshot) throw new Error("The saved icon Pack owner could not be loaded.");
+      await persistPackReferences(snapshot);
       return {
         ownerId: snapshot.workspaceId,
         packId: binding.packId,
@@ -2582,13 +2614,17 @@ const directorCreation = new DirectorCreationService({
     if (packOwners.getBinding(window)?.workspaceId !== snapshot.workspaceId) {
       throw new Error("The Pack was created but its workspace owner is unavailable. Open the Pack again.");
     }
-    return {
+    const created = {
       ownerId: snapshot.workspaceId,
       packId: binding.packId,
       workspaceId: snapshot.workspaceId,
       revision: snapshot.revision,
       warnings: [],
     };
+    if (attempt.packReferences.length) {
+      await persistPackReferences(snapshot);
+    }
+    return created;
   },
 });
 registerDirectorCreationIpc({
@@ -2926,6 +2962,7 @@ registerDirectorWorkerIpc({
 });
 directorSend = new DirectorSendService({
   userDataDirectory: app.getPath("userData"),
+  listAcceptedPackReferences: () => packLibrary.listAcceptedPackReferences(""),
   ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
   admission: directorAdmission,
   externalClaims: () => [],
@@ -3761,7 +3798,8 @@ ipcMain.handle(
     reasoningEffort: unknown,
     sessionId: unknown,
     userMessageId: unknown,
-    mode: unknown
+    mode: unknown,
+    packReferences: unknown
   ) => {
   requireTrustedAppWindow(event);
   if (resources.isBusy) throw new Error("Wait for resource enrichment to finish.");
@@ -3774,7 +3812,7 @@ ipcMain.handle(
   }
   const history = await chatMetadata.history(context, session);
   return sendAndRecordChatTurn(
-    () => chat.sendMessage(messageText, targetId, modelId, reasoningEffort, history, mode),
+    () => chat.sendMessage(messageText, targetId, modelId, reasoningEffort, history, mode, packReferences),
     chatMetadata,
     context,
     { sessionId: session, userMessageId: userId, editionIds: [targetId], message: requiredString(messageText, "Message") }
@@ -3867,7 +3905,7 @@ registerChatBatchIpcHandlers(
   requireTrustedAppWindow,
   waitForSmokeSave,
   beforeGuardedProjectWrite,
-  async (message, editionIds, modelId, expectedVersion, reasoningEffort, references, sessionId, userMessageId, mode) => {
+  async (message, editionIds, modelId, expectedVersion, reasoningEffort, references, sessionId, userMessageId, mode, packReferences) => {
     const targets = z.array(z.string().min(1)).min(1).max(100).parse(editionIds);
     const session = requiredString(sessionId, "Chat session ID");
     const userId = z.string().uuid().parse(userMessageId);
@@ -3877,7 +3915,17 @@ registerChatBatchIpcHandlers(
     }
     const history = await chatMetadata.history(context, session);
     return sendAndRecordChatTurn(
-      () => chat.sendBatchMessage(message, targets, modelId, expectedVersion, reasoningEffort, references, history, mode),
+      () => chat.sendBatchMessage(
+        message,
+        targets,
+        modelId,
+        expectedVersion,
+        reasoningEffort,
+        references,
+        history,
+        mode,
+        packReferences,
+      ),
       chatMetadata,
       context,
       { sessionId: session, userMessageId: userId, editionIds: targets, message: requiredString(message, "Message") }

@@ -54,6 +54,10 @@ import {
   directorTimelineMessageUpdates,
   directorWorkerChildContext,
   directorWorkerAttemptContext,
+  acceptedPackReferenceLabel,
+  acceptedPackReferenceKey,
+  reconcileDirectorPackReferenceMentions,
+  removeDirectorPackReferenceMention,
 } from "../src/renderer/director-composer.js";
 import { shouldAdoptActivePackChatRequest } from "../src/renderer/pack-chat-request.js";
 import type { DirectorProjection, DirectorTimelineEntry } from "../src/shared/director.js";
@@ -350,7 +354,7 @@ test("cleared recent shortcuts stay hidden until the owner has a new update", ()
   }, owners), /storage unavailable/);
 });
 
-test("cleared unknown work is hidden only when its owner is confirmed missing", () => {
+test("cleared unknown Pack work stays visible only for an active owner", () => {
   const resetAt = "2026-12-02T00:00:00.000Z";
   const entry: DirectorTimelineEntry = {
     id: "orphan",
@@ -399,8 +403,20 @@ test("cleared unknown work is hidden only when its owner is confirmed missing", 
     Date.parse("2026-12-04T00:00:00.000Z")), [entry]);
   assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, {
     ...projection,
-    owners: [{ id: "missing", kind: "pack" } as DirectorProjection["owners"][number]],
+    owners: [{
+      id: "missing",
+      kind: "pack",
+      state: "running",
+    } as DirectorProjection["owners"][number]],
   }, now), [entry]);
+  assert.deepEqual(directorVisibleTimelineEntries([entry], null, resetAt, {
+    ...projection,
+    owners: [{
+      id: "missing",
+      kind: "pack",
+      state: "idle",
+    } as DirectorProjection["owners"][number]],
+  }, now), []);
   assert.deepEqual(directorVisibleTimelineEntries([{
     ...entry, updatedAt: "2026-12-02T01:00:00.000Z",
   }], null, resetAt, projection, now).length, 1);
@@ -573,6 +589,7 @@ test("Director refresh keeps saved data and does not restart startup after succe
     owners: [{ id: "first" }],
     work: [],
   });
+
   assert.deepEqual(startupStates, [true, false, true, false]);
   assert.deepEqual(announcements, [
     "Saved work could not load. Retry is available.",
@@ -618,6 +635,35 @@ test("Director refresh keeps saved data and does not restart startup after succe
   requests[5]!.resolve({ owners: [{ id: "stable" }], work: [] });
   await noOpRefresh;
   assert.equal(announcements.length, 4);
+});
+
+test("Director view switches reuse loaded projection and board state", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const start = source.indexOf("async function selectDirectorDestination");
+  const end = source.indexOf("async function selectHomeDestination", start);
+  const select = source.slice(start, end);
+  const homeBranch = select.slice(
+    select.indexOf("if (isHomeDestination())"),
+    select.indexOf("if (isWorkspaceBusy())"),
+  );
+  assert.match(homeBranch, /if \(!directorProjection && !directorLoading\) void refreshDirectorProjection\(\)/);
+  assert.match(homeBranch, /if \(\(destination === "task-board"[\s\S]*!directorBoard && !directorBoardLoading\) void refreshDirectorBoard\(\)/);
+  assert.doesNotMatch(homeBranch, /refreshConversationRecords/);
+  assert.match(homeBranch, /renderSidebarPreservingFocus\(\);\s*renderContent\(\);/);
+  assert.match(
+    source.slice(source.indexOf("function scheduleDirectorBoardRefresh"), source.indexOf("function renderChatRecipient")),
+    /if \(!boardVisible\) \{[\s\S]*clearTimeout\(directorBoardRefreshTimer\)/,
+  );
+});
+
+test("Decision inbox clear keeps in-flight state and updates notices on both outcomes", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  assert.match(source, /let directorDecisionsClearPending = false/);
+  assert.match(source, /clearAnsweredPending: directorDecisionsClearPending/);
+  assert.match(source, /clearSettledDirectorDecisions\?: \(\) =>/);
+  assert.match(source, /Answered decisions cleared\. Decisions that need you were kept\./);
+  assert.match(source, /Answered decisions could not be cleared\.",[\s\S]{0,40}\), true\)/);
+  assert.match(source, /clearAnsweredStatus: directorDecisionsClearStatus/);
 });
 
 test("Director opens the exact Pack owner represented by each sidebar row", async () => {
@@ -1256,6 +1302,82 @@ test("Director creation clears accepted text and restores failed sends", () => {
     assert.match(source, /directorDrafts\.clearSubmitted\(recipientKey, text\)/);
     assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(activeDraftKey, text\)/);
     assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(recipientKey, text\)/);
+});
+
+test("Chief Director Pack picker uses accepted exact pins without workspace routing", () => {
+  const packs = [
+    {
+      packId: "icon-pack",
+      version: "1.0.0",
+      contentHash: "a".repeat(64),
+      name: "Shared",
+      kind: "icon-collection" as const,
+    },
+    {
+      packId: "component-pack",
+      version: "1.0.0",
+      contentHash: "b".repeat(64),
+      name: "Shared",
+      kind: "component-pack" as const,
+    },
+  ];
+  assert.equal(acceptedPackReferenceKey(packs[0]!), `icon-pack@1.0.0:${"a".repeat(64)}`);
+  assert.equal(acceptedPackReferenceLabel(packs[0]!, packs), "Shared 1.0.0 (icon-pack)");
+  assert.match(
+    readFileSync("src/renderer/index.ts", "utf8"),
+    /directorMentionValues[\s\S]*packMentionChoices[\s\S]*does not route|const activeDraftKey = targetHint/,
+  );
+  assert.doesNotMatch(
+    readFileSync("src/renderer/index.ts", "utf8"),
+    /directorSelectedTargetKey = .*pack|targetOptions\.filter\([\s\S]*mentionPicker/,
+  );
+});
+
+test("Director Pack Reference ranges clear on edits and Remove keeps other prose", () => {
+  const first = {
+    packId: "pack-a",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Alpha",
+    kind: "icon-collection" as const,
+    label: "Alpha 1.0.0",
+    start: 4,
+    end: 16,
+  };
+  const second = {
+    ...first,
+    packId: "pack-b",
+    name: "Beta",
+    label: "Beta 1.0.0",
+    start: 18,
+    end: 30,
+  };
+  assert.deepEqual(
+    reconcileDirectorPackReferenceMentions("Use @Alpha 1.0.0 and @Beta 1.0.0", "Use X and @Beta 1.0.0", [first, second]),
+    [{ ...second, start: 7, end: 19 }],
+  );
+  const removed = removeDirectorPackReferenceMention(
+    "Use @Alpha 1.0.0 and keep this",
+    first,
+    [first],
+  );
+  assert.equal(removed.value, "Use and keep this");
+  assert.equal(removed.caret, 4);
+  assert.deepEqual(removed.mentions, []);
+});
+
+test("accepted Pack picker and pill controls are left aligned and separate", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const css = readFileSync("src/renderer/styles.css", "utf8");
+  assert.match(source, /director-mention-option/);
+  assert.match(source, /ariaLabel: `Open \$\{mention\.name\} \$\{mention\.version\}`/);
+  assert.match(source, /ariaLabel: `Remove \$\{mention\.name\} \$\{mention\.version\}`/);
+  assert.match(source, /updateFluentButton\(open, \{ children: \[/);
+  assert.match(source, /directorPackReferenceMentions\.delete\(submittedKey\)/);
+  assert.match(css, /\.director-slash-picker > \.fluent-button-host \{[^}]*display: flex;[^}]*width: 100%;/s);
+  assert.match(css, /\.director-slash-picker \.fui-Button\.director-slash-option,[\s\S]*justify-content: flex-start;/);
+  assert.match(css, /\.chat-mention-option-copy \{[^}]*align-items: flex-start;[^}]*text-align: left;/s);
+  assert.match(css, /\.chat-mention-chip \{[^}]*border: 1px solid var\(--colorBrandStroke2\);/s);
 });
 
 test("Director creation details and hierarchy use the prototype layouts", () => {

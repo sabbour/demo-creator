@@ -33,6 +33,11 @@ const historyRecordSchema = z.strictObject({
 const historyStateSchema = z.strictObject({
   schemaVersion: z.literal(1),
   records: z.array(historyRecordSchema).max(maximumHistoryEntries),
+  clearedSettled: z.array(z.strictObject({
+    id: z.string().min(1),
+    state: z.enum(["answered", "stale", "timed-out", "cancelled", "failed"]),
+    revision: z.number().int().nonnegative(),
+  })).max(10_000).optional(),
 });
 
 export type DirectorDecisionHistoryEntry = z.infer<typeof historyRecordSchema>;
@@ -40,10 +45,16 @@ export type DirectorDecisionHistoryEntry = z.infer<typeof historyRecordSchema>;
 interface HistoryStoreState {
   schemaVersion: 1;
   records: DirectorDecisionHistoryEntry[];
+  clearedSettled?: Array<{
+    id: string;
+    state: Extract<DirectorDecisionRecord["state"], "answered" | "stale" | "timed-out" | "cancelled" | "failed">;
+    revision: number;
+  }>;
 }
 
 export interface DirectorDecisionHistoryLoadResult {
   records: DirectorDecisionRecord[];
+  clearedSettled: NonNullable<HistoryStoreState["clearedSettled"]>;
   error?: string;
 }
 
@@ -121,6 +132,7 @@ export class DirectorDecisionHistoryStore {
     if (this.loaded && !this.loadError) {
       return {
         records: this.state.records.map(toDirectorDecisionHistoryRecord),
+        clearedSettled: this.state.clearedSettled ?? [],
       };
     }
     try {
@@ -143,6 +155,7 @@ export class DirectorDecisionHistoryStore {
     }
     return {
       records: this.state.records.map(toDirectorDecisionHistoryRecord),
+      clearedSettled: this.state.clearedSettled ?? [],
       ...(this.loadError ? { error: this.loadError } : {}),
     };
   }
@@ -188,6 +201,9 @@ export class DirectorDecisionHistoryStore {
       const nextState: HistoryStoreState = {
         schemaVersion: 1,
         records: nextRecords,
+        ...(this.state.clearedSettled?.length
+          ? { clearedSettled: this.state.clearedSettled }
+          : {}),
       };
       try {
         await this.write(nextState);
@@ -198,6 +214,45 @@ export class DirectorDecisionHistoryStore {
           ok: false,
           error: "The decision was applied, but decision history could not be saved.",
         };
+      }
+
+    });
+    this.writeQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  async clearSettled(
+    entries: readonly NonNullable<HistoryStoreState["clearedSettled"]>[number][],
+  ): Promise<DirectorDecisionHistoryWriteResult> {
+    const settledEntrySchema = z.strictObject({
+      id: z.string().min(1),
+      state: z.enum(["answered", "stale", "timed-out", "cancelled", "failed"]),
+      revision: z.number().int().nonnegative(),
+    });
+    const validated = z.array(settledEntrySchema).max(10_000).parse(entries);
+    const operation = this.writeQueue.then(async (): Promise<DirectorDecisionHistoryWriteResult> => {
+      await this.load();
+      if (this.loadError) {
+        return { ok: false, error: "Decision history could not be saved." };
+      }
+      const cleared = new Map(
+        (this.state.clearedSettled ?? []).map((entry) =>
+          [`${entry.id}\0${entry.state}\0${entry.revision}`, entry]),
+      );
+      for (const entry of validated) {
+        cleared.set(`${entry.id}\0${entry.state}\0${entry.revision}`, entry);
+      }
+      const nextState: HistoryStoreState = {
+        schemaVersion: 1,
+        records: this.state.records,
+        clearedSettled: [...cleared.values()].slice(-10_000),
+      };
+      try {
+        await this.write(nextState);
+        this.state = nextState;
+        return { ok: true };
+      } catch {
+        return { ok: false, error: "Decision history could not be saved." };
       }
     });
     this.writeQueue = operation.then(() => undefined, () => undefined);

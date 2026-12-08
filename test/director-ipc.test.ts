@@ -134,7 +134,7 @@ test("Director projection keeps stable owners and incomplete healthy coverage se
   assert.equal(result.owners.filter((owner) => owner.label === "Same name").length, 2);
   assert.equal(result.work.find((row) => row.taskId === "task-task-idle")?.state, "idle");
   assert.equal(result.coverage.find((item) => item.source === "projects")?.complete, true);
-  assert.equal(result.coverage.find((item) => item.source === "packs")?.complete, false);
+  assert.equal(result.coverage.find((item) => item.source === "packs")?.complete, true);
   const json = JSON.stringify(result);
   assert.doesNotMatch(json, /projectFilePath|C:\\\\|prompt|transcript|browser evidence|grants/iu);
 });
@@ -379,6 +379,48 @@ test("Director shared helpers expire evidence and reject an older replacement re
 
   const late = { ...current, revision: 3 };
   assert.strictEqual(acceptDirectorProjection(current, late), current);
+});
+
+test("Director load is cached, coalesced, and refreshed after invalidate", async () => {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+  let inventoryCalls = 0;
+  let refreshPackCalls = 0;
+  const registered = registerDirectorIpc({
+    ipcMain: { handle: (
+      channel: string,
+      handler: (event: IpcMainInvokeEvent) => unknown,
+    ) => handlers.set(channel, handler) } as never,
+    requireTrustedWindow: () => ({}),
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    getOpenProject: () => null,
+    resolveProject: async () => null as never,
+    metadata: { listConversations: async () => [] } as never,
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => { refreshPackCalls += 1; },
+      listPackConversations: async () => [],
+    } as never,
+    listPackInventory: async () => {
+      inventoryCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return [];
+    },
+    listPackOwners: async () => [],
+    copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+    onInvalidate: () => {},
+    now: () => now,
+  });
+
+  const [first, second] = await Promise.all([registered.load(), registered.load()]);
+  assert.equal(first, second);
+  assert.equal(inventoryCalls, 1);
+  assert.equal(await handlers.get(directorIpcChannels.load)!({} as never), first);
+  assert.equal(inventoryCalls, 1);
+  assert.equal(refreshPackCalls, 0);
+
+  registered.invalidate();
+  await registered.load();
+  assert.equal(inventoryCalls, 2);
 });
 
 test("Director projection attaches live Pack browser activity to the owning running Pack row only", async () => {

@@ -3,6 +3,7 @@ import type { ResumeSessionConfig } from "@github/copilot-sdk";
 import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
 import type { DemoProject, Story } from "./model.js";
 import { normalizeGeneratedStory, validateStory } from "./validation.js";
+import { packHashSchema, packIdSchema, packTextSchema, packVersionSchema } from "./packs.js";
 
 export const chatRoles = ["user", "assistant"] as const;
 export const chatExecutionModes = ["interactive", "plan", "autopilot"] as const;
@@ -108,6 +109,7 @@ export interface ChatRequestPreview {
   reasoningEffort?: string;
   contextWindowTokens?: number;
   mode?: ChatExecutionMode;
+  packReferences?: ProjectChatPackReference[];
 }
 
 export type ChatRequestDetails = Omit<ChatRequestPreview, "consentId">;
@@ -165,6 +167,7 @@ export interface ChatBatchPromptPayload {
   message: string;
   editions: Array<{ editionId: string; story: Story }>;
   references?: ChatReferenceContext[];
+  packReferences?: ProjectChatPackReference[];
   history?: ChatConversationTurn[];
   proposal?: { editions: Array<{ editionId: string; story: Story }> };
   mode?: ChatExecutionMode;
@@ -181,7 +184,26 @@ export interface ChatSinglePromptPayload {
   history?: ChatConversationTurn[];
   proposal?: { story: Story };
   mode?: ChatExecutionMode;
+  packReferences?: ProjectChatPackReference[];
 }
+
+export interface ProjectChatPackReference {
+  packId: string;
+  version: string;
+  contentHash: string;
+  name: string;
+  kind: "icon-collection" | "component-pack";
+  summary?: string | undefined;
+}
+
+export const projectChatPackReferenceSchema = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+  name: packTextSchema,
+  kind: z.enum(["icon-collection", "component-pack"]),
+  summary: z.string().max(1000).optional(),
+});
 
 export interface ReviewedPageChatContextV3 {
   payloadSha256: string;
@@ -232,6 +254,7 @@ export interface ChatBatchRequestPreview {
   reasoningEffort?: string;
   contextWindowTokens?: number;
   mode?: ChatExecutionMode;
+  packReferences?: ProjectChatPackReference[];
 }
 
 export type ChatBatchRequestDetails = Omit<ChatBatchRequestPreview, "consentId">;
@@ -299,15 +322,20 @@ const chatBatchPromptShape = {
     referenceId: nonBlank,
     representation: referenceRepresentationSchema
   }).strict()).optional(),
+  packReferences: z.array(projectChatPackReferenceSchema).max(32).optional(),
   mode: chatExecutionModeSchema.optional()
 };
 
-const hasBatchContext = (value: { editions: unknown[]; references?: unknown[] | undefined }) =>
-  value.editions.length > 1 || Boolean(value.references?.length);
+const hasBatchContext = (value: {
+  editions: unknown[];
+  references?: unknown[] | undefined;
+  packReferences?: unknown[] | undefined;
+}) =>
+  value.editions.length > 1 || Boolean(value.references?.length || value.packReferences?.length);
 
 const chatBatchPromptBaseSchema = z.object(chatBatchPromptShape).strict();
 const chatBatchPromptSchema = chatBatchPromptBaseSchema.refine(
-  ({ editions, references }) => editions.length > 1 || Boolean(references?.length),
+  hasBatchContext,
   "A one-edition batch requires at least one selected Reference."
 );
 
@@ -365,6 +393,7 @@ const chatSinglePromptSchema = z.object({
     text: z.string().min(1).max(16_000)
   }).strict()).max(40).optional(),
   proposal: z.object({ story: z.unknown() }).strict().optional(),
+  packReferences: z.array(projectChatPackReferenceSchema).max(32).optional(),
   mode: chatExecutionModeSchema.optional()
 }).strict();
 
@@ -375,6 +404,12 @@ export function validateChatSinglePrompt(value: unknown): ChatSinglePromptPayloa
     story: validateStory(parsed.story),
     ...(parsed.history ? { history: validateConversationHistory(parsed.history) } : {}),
     ...(parsed.proposal ? { proposal: { story: validateStory(parsed.proposal.story) } } : {}),
+    ...(parsed.packReferences?.length ? {
+      packReferences: parsed.packReferences.map((reference) => ({
+        ...reference,
+        ...(reference.summary ? { summary: reference.summary } : {}),
+      })),
+    } : {}),
     ...(parsed.mode ? { mode: parsed.mode } : {})
   };
 }
@@ -434,6 +469,12 @@ function normalizeChatBatchPrompt(
     ...(parsed.references ? { references: parsed.references } : {}),
     ...(history ? { history } : {}),
     ...(proposal ? { proposal } : {}),
+    ...(parsed.packReferences?.length ? {
+      packReferences: parsed.packReferences.map((reference) => ({
+        ...reference,
+        ...(reference.summary ? { summary: reference.summary } : {}),
+      })),
+    } : {}),
     ...(parsed.mode ? { mode: parsed.mode } : {})
   };
 }

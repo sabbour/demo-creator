@@ -352,6 +352,16 @@ export class PackIconCollectionStore {
   }
 
   async list(): Promise<PackIconCollectionDraftListItemV2[]> {
+    return this.listDraftItems(true);
+  }
+
+  async listSummaries(): Promise<PackIconCollectionDraftListItemV2[]> {
+    return this.listDraftItems(false);
+  }
+
+  private async listDraftItems(
+    includePreviewIcons: boolean,
+  ): Promise<PackIconCollectionDraftListItemV2[]> {
     if (!await this.isRegularDirectory(this.root)) return [];
     const entries = await readdir(this.root, { withFileTypes: true });
     const items: PackIconCollectionDraftListItemV2[] = [];
@@ -365,20 +375,9 @@ export class PackIconCollectionStore {
         if (entry.name !== path.basename(this.workspaceDirectory(snapshot.workspaceId))) {
           throw new Error("The saved icon Pack folder does not match its record.");
         }
-        const loaded = await this.load(snapshot.workspaceId);
-        if (!loaded) throw new Error("The saved icon Pack could not be loaded.");
-        const sourceById = new Map(loaded.assets.map((asset) => [asset.assetId, asset.original]));
-        const previewIcons = selectPackIconPreviewAssets(
-          snapshot.assets.filter((asset) => asset.selected),
-        ).flatMap((asset) => {
-          const bytes = sourceById.get(asset.assetId);
-          return bytes ? [{
-            assetId: asset.assetId,
-            name: asset.name,
-            mime: asset.mime,
-            dataBase64: Buffer.from(bytes).toString("base64"),
-          }] : [];
-        });
+        const previewIcons = includePreviewIcons
+          ? await this.previewIcons(snapshot)
+          : [];
         items.push({
           workspaceId: snapshot.workspaceId,
           name: snapshot.brief.product.name,
@@ -408,6 +407,24 @@ export class PackIconCollectionStore {
       }
     }
     return items.sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  private async previewIcons(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  ): Promise<NonNullable<PackIconCollectionDraftListItemV2["previewIcons"]>> {
+    const loaded = await this.load(snapshot.workspaceId);
+    if (!loaded) throw new Error("The saved icon Pack could not be loaded.");
+    const sourceById = new Map(loaded.assets.map((asset) => [asset.assetId, asset.original]));
+    return selectPackIconPreviewAssets(snapshot.assets.filter((asset) => asset.selected))
+      .flatMap((asset) => {
+        const bytes = sourceById.get(asset.assetId);
+        return bytes ? [{
+          assetId: asset.assetId,
+          name: asset.name,
+          mime: asset.mime,
+          dataBase64: Buffer.from(bytes).toString("base64"),
+        }] : [];
+      });
   }
 
   workspaceDirectory(workspaceId: string): string {

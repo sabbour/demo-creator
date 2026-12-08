@@ -1369,7 +1369,7 @@ export interface PackCreatorWorkspaceOptions {
   library?: Pick<PackLibraryStore,
     "accept" | "listRecords" | "listMetadata" | "load" | "loadIconCollection" | "delete" |
     "resolveDependencyPins" | "materializeComponentPackDependencies" | "listDependencyChoices" |
-    "listDependents">;
+    "listAcceptedPackReferences" | "listDependents">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   adoptBrowserIntake?(
@@ -3888,6 +3888,16 @@ export class PackCreatorWorkspaceService {
           if (!reference) {
             throw new Error("Choose the exact accepted icon Pack with @ before proposing a pin.");
           }
+          if (reference.kind !== undefined && reference.kind !== "icon-collection") {
+            throw new Error("Component Pack References cannot become dependency pins.");
+          }
+          const dependencyChoice = (await this.listPackDependencies("")).find((choice) =>
+            choice.packId === reference.packId &&
+            choice.version === reference.version &&
+            choice.contentHash === reference.contentHash);
+          if (!dependencyChoice) {
+            throw new Error("Only accepted icon Packs can become Component Pack dependency pins.");
+          }
           const intent = packReferencePinIntent(active.review.message, reference);
           if (intent !== action && !isShortPackBuildReference(active.review.message, reference)) {
             throw new Error(
@@ -6136,9 +6146,10 @@ export class PackCreatorWorkspaceService {
     packLabel: string;
     packKind?: "components" | "icons";
   }>> {
+    const iconCollections = this.options.getIconCollections?.();
     const [workspaces, icons] = await Promise.all([
       this.listWorkspaces(),
-      this.options.getIconCollections?.()?.list() ?? Promise.resolve([]),
+      iconCollections?.listSummaries?.() ?? iconCollections?.list() ?? Promise.resolve([]),
     ]);
     const byId = new Map<string, { packId: string; packLabel: string; packKind?: "components" | "icons" }>();
     for (const item of workspaces) {
@@ -6161,9 +6172,10 @@ export class PackCreatorWorkspaceService {
   }
 
   async listDirectorInventory(): Promise<DirectorPackInventory[]> {
+    const iconCollections = this.options.getIconCollections?.();
     const [workspacesResult, iconsResult, acceptedResult] = await Promise.allSettled([
       this.listWorkspaces(),
-      this.options.getIconCollections?.()?.list() ?? Promise.resolve([]),
+      iconCollections?.listSummaries?.() ?? iconCollections?.list() ?? Promise.resolve([]),
       this.listAcceptedPacks(),
     ]);
     const workspaces = workspacesResult.status === "fulfilled" ? workspacesResult.value : [];
@@ -6581,6 +6593,11 @@ export class PackCreatorWorkspaceService {
     return this.options.library.listDependencyChoices(query);
   }
 
+  async listAcceptedPackReferences(query = "") {
+    if (!this.options.library) throw new Error("The accepted Pack library is unavailable.");
+    return this.options.library.listAcceptedPackReferences(query);
+  }
+
   private async validatePackChatReferences(
     message: string,
     values: readonly PackChatPackReferenceV1[],
@@ -6608,7 +6625,7 @@ export class PackCreatorWorkspaceService {
     }
     if (!references.length) return references;
     if (!this.options.library) throw new Error("The local Pack library is unavailable.");
-    const choices = await this.listPackDependencies("");
+    const choices = await this.listAcceptedPackReferences("");
     for (const reference of references) {
       if (signal?.aborted) throw new Error("Pack Chat request stopped.");
       const matches = choices.filter((choice) =>
@@ -6619,6 +6636,9 @@ export class PackCreatorWorkspaceService {
       if (matches.length !== 1 || matches[0]!.contentHash !== reference.contentHash ||
           matches[0]!.name !== reference.name) {
         throw new Error(`Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`);
+      }
+      if (reference.kind && matches[0]!.kind !== reference.kind) {
+        throw new Error(`Accepted Pack "${reference.name}" version ${reference.version} changed kind. Choose it again.`);
       }
       const duplicateNameVersion = choices.filter((choice) =>
         choice.name === reference.name && choice.version === reference.version).length > 1;
@@ -6632,10 +6652,9 @@ export class PackCreatorWorkspaceService {
           !(reference.end > reference.start && reference.label === legacyLabel)) {
         throw new Error(`The ${reference.name} version ${reference.version} mention is ambiguous. Choose it again.`);
       }
-      const loaded = await this.options.library!.loadIconCollection(
-        reference.packId,
-        reference.version,
-      );
+      const loaded = matches[0]!.kind === "icon-collection"
+        ? await this.options.library!.loadIconCollection(reference.packId, reference.version)
+        : await this.options.library!.load(reference.packId, reference.version);
       if (signal?.aborted) throw new Error("Pack Chat request stopped.");
       if (!loaded || loaded.record.contentHash !== reference.contentHash ||
           loaded.manifest.identity.name !== reference.name ||
@@ -6662,6 +6681,13 @@ export class PackCreatorWorkspaceService {
       signal,
     );
     for (const reference of references) {
+      if (reference.kind === "component-pack" ||
+          !(await this.listPackDependencies("")).some((choice) =>
+            choice.packId === reference.packId &&
+            choice.version === reference.version &&
+            choice.contentHash === reference.contentHash)) {
+        throw new Error("Component Pack References cannot become dependency pins.");
+      }
       const pin = candidate.candidate.dependencies.find((item) => item.packId === reference.packId);
       if (pin && (pin.version !== reference.version || pin.contentHash !== reference.contentHash)) {
         throw new Error(
@@ -7596,8 +7622,15 @@ export class PackCreatorWorkspaceService {
           .map((receipt) => receipt.evidenceId),
         message: request.message,
         ...(packReferences.length ? {
-          packReferences: packReferences.map(({ packId, version, contentHash, name }) => ({
-            packId, version, contentHash, name,
+          packReferences: packReferences.map(({
+            packId, version, contentHash, name, kind, summary,
+          }) => ({
+            packId,
+            version,
+            contentHash,
+            name,
+            ...(kind ? { kind } : {}),
+            ...(summary ? { summary } : {}),
           })),
         } : {}),
       });

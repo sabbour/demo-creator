@@ -218,6 +218,13 @@ export interface DirectorSendServiceOptions {
   agentRuntimeDirectory?: string;
   resolveOwner(target: DirectorTargetRef): Promise<DirectorSendOwnerBinding | null>;
   listTargetCandidates?(): Promise<readonly DirectorTargetCandidate[]>;
+  listAcceptedPackReferences?(): Promise<Array<{
+    packId: string;
+    version: string;
+    contentHash: string;
+    name: string;
+    kind: "icon-collection" | "component-pack";
+  }>>;
   prepareOwnerRequest(
     owner: DirectorSendOwnerBinding,
     request: {
@@ -367,6 +374,7 @@ export class DirectorSendService {
   async prepareSend(requestValue: unknown): Promise<DirectorPreparedSend> {
     await this.ensureLoaded();
     const request = parsePrepareRequest(requestValue);
+    await this.validatePackReferences(request.packReferenceVersions);
     let target = request.target;
     if (!target) {
       if (!this.options.listTargetCandidates) {
@@ -469,7 +477,10 @@ export class DirectorSendService {
       ownerDisclosure: {
         summary: ownerPrep.summary,
         instructions: ownerPrep.instructions || formatAgentDisclosure(assembled),
-        payloadPreview: ownerPrep.payloadPreview,
+        payloadPreview: request.packReferenceVersions?.length
+          ? `${ownerPrep.payloadPreview}\nPack References:\n${request.packReferenceVersions.map((reference) =>
+              `${reference.name} ${reference.version} (${reference.packId}) [${reference.kind ?? "kind-unspecified"}] ${reference.contentHash}${reference.summary ? `\n${reference.summary}` : ""}`).join("\n")}`
+          : ownerPrep.payloadPreview,
         modelId: request.modelId,
         ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
         mode,
@@ -478,6 +489,9 @@ export class DirectorSendService {
           : {}),
       },
       message: request.message,
+      ...(request.packReferenceVersions?.length
+        ? { packReferenceVersions: structuredClone(request.packReferenceVersions) }
+        : {}),
     };
 
     this.prepared.set(prepareId, {
@@ -620,6 +634,7 @@ export class DirectorSendService {
       };
     }
     this.prepared.delete(req.prepareId);
+    await this.validatePackReferences(entry.prepared.packReferenceVersions);
 
     // Recheck live owner, epoch, versions, declaration, and readiness after async prep.
     const liveOwner = await this.options.resolveOwner(entry.prepared.target);
@@ -1872,6 +1887,33 @@ export class DirectorSendService {
     }
   }
 
+  private async validatePackReferences(
+    references: DirectorSendPrepareRequest["packReferenceVersions"] | undefined,
+  ): Promise<void> {
+    if (!references?.length) return;
+    if (!this.options.listAcceptedPackReferences) {
+      throw new Error("The local accepted Pack library is unavailable.");
+    }
+    const choices = await this.options.listAcceptedPackReferences();
+    for (const reference of references) {
+      const match = choices.find((choice) =>
+        choice.packId === reference.packId &&
+        choice.version === reference.version);
+      if (!match) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} is no longer available.`,
+        );
+      }
+      if (match.contentHash !== reference.contentHash ||
+          match.name !== reference.name ||
+          (reference.kind !== undefined && match.kind !== reference.kind)) {
+        throw new Error(
+          `Accepted Pack "${reference.name}" version ${reference.version} changed. Choose it again.`,
+        );
+      }
+    }
+  }
+
   private async persist(): Promise<void> {
     const filePath = path.join(this.options.userDataDirectory, DIRECTOR_SEND_FILE);
     await mkdir(path.dirname(filePath), { recursive: true });
@@ -1982,7 +2024,9 @@ const prepareRequestSchema = z.strictObject({
     version: z.string().min(1),
     contentHash: z.string().min(1),
     name: z.string().min(1),
-    label: z.string().min(1),
+    label: z.string().min(1).optional(),
+    kind: z.enum(["icon-collection", "component-pack"]).optional(),
+    summary: z.string().max(1000).optional(),
   })).max(32).optional(),
 });
 
@@ -2024,6 +2068,15 @@ export function chooseDirectorTarget(
     text.includes(directorTargetMatchLabel(item.label)));
   if (named.length > 1 &&
       new Set(named.map((item) => JSON.stringify(item.target))).size > 1) {
+    const projects = named.filter((item) => item.target.kind === "project");
+    if (projects.length > 1 ||
+        new Set(named.map((item) => directorTargetMatchLabel(item.label))).size === 1 ||
+        named.some((item) => item.target.kind === "project") &&
+          named.some((item) => item.target.kind !== "project")) {
+      throw new Error(
+        `The message matches multiple owners: ${named.map((item) => item.label).join(", ")}. Select one owner explicitly.`,
+      );
+    }
     const shortest = Math.min(...named.map((item) => item.label.trim().length));
     const shortestMatches = named.filter((item) => item.label.trim().length === shortest);
     if (shortestMatches.length === 1) return shortestMatches[0]!.target;
@@ -2037,7 +2090,13 @@ export function chooseDirectorTarget(
       "The existing Pack named in this message is unavailable. Open that Pack or select its exact owner before sending.",
     );
   }
-  return (ready.find((item) => item.target.kind === "project") ?? ready[0])?.target ?? null;
+  const projects = ready.filter((item) => item.target.kind === "project");
+  if (projects.length > 1) {
+    throw new Error(
+      "The message could target more than one eligible Project. Select one Project explicitly.",
+    );
+  }
+  return (projects[0] ?? ready[0])?.target ?? null;
 }
 
 function directorTargetMatchLabel(label: string): string {
@@ -2079,7 +2138,17 @@ function parsePrepareRequest(value: unknown): DirectorSendPrepareRequest {
     ...(parsed.mode ? { mode: parsed.mode } : {}),
     ...(parsed.referenceIds?.length ? { referenceIds: parsed.referenceIds } : {}),
     ...(parsed.packReferenceVersions?.length
-      ? { packReferenceVersions: parsed.packReferenceVersions }
+      ? {
+          packReferenceVersions: parsed.packReferenceVersions.map((reference) => ({
+            packId: reference.packId,
+            version: reference.version,
+            contentHash: reference.contentHash,
+            name: reference.name,
+            ...(reference.label ? { label: reference.label } : {}),
+            ...(reference.kind ? { kind: reference.kind } : {}),
+            ...(reference.summary ? { summary: reference.summary } : {}),
+          })),
+        }
       : {}),
   };
 }

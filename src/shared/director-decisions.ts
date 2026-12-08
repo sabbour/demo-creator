@@ -1,6 +1,7 @@
 export const directorDecisionIpcChannels = {
   list: "director:decisions:list",
   resolve: "director:decisions:resolve",
+  clearSettled: "director:decisions:clear-settled",
   changed: "director:decisions:changed",
 } as const;
 

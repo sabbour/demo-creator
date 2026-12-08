@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  packHashSchema,
+  packIdSchema,
+  packTextSchema,
+  packVersionSchema,
+} from "./packs.js";
 
 export const directorCreationIpcChannels = {
   load: "director-creation:load",
@@ -14,6 +20,17 @@ export type DirectorCreationKind = z.infer<typeof directorCreationKindSchema>;
 
 export const directorPackKindSchema = z.enum(["icons", "components"]);
 export type DirectorPackKind = z.infer<typeof directorPackKindSchema>;
+
+export const directorPackReferenceSchema = z.strictObject({
+  packId: packIdSchema,
+  version: packVersionSchema,
+  contentHash: packHashSchema,
+  name: packTextSchema,
+  kind: z.enum(["icon-collection", "component-pack"]),
+  label: packTextSchema.optional(),
+  summary: z.string().max(1000).optional(),
+});
+export type DirectorPackReference = z.infer<typeof directorPackReferenceSchema>;
 
 export const directorCreationModeSchema = z.enum(["interactive", "plan", "autopilot"]);
 export type DirectorCreationMode = z.infer<typeof directorCreationModeSchema>;
@@ -153,6 +170,7 @@ export interface DirectorCreationState {
   messages?: DirectorCreationUserMessage[];
   proposal: DirectorCreationProposal | null;
   details: DirectorCreationNeedsDetails | null;
+  packReferences?: DirectorPackReference[];
   message: string;
   existingPack?: {
     ownerId: string;
@@ -228,11 +246,13 @@ export const directorCreationPrepareRequestSchema = z.strictObject({
   ownerSelected: z.boolean().optional(),
   route: directorCreationRouteSchema.optional(),
   attemptId: z.string().uuid().optional(),
+  packReferences: z.array(directorPackReferenceSchema).max(32).optional(),
 });
 
 export const directorCreationSendRequestSchema = z.strictObject({
   requestId: z.string().uuid(),
   attemptId: z.string().uuid().optional(),
+  packReferences: z.array(directorPackReferenceSchema).max(32).optional(),
 });
 
 export const directorCreationConfirmRequestSchema = z.strictObject({
@@ -245,6 +265,7 @@ export const directorCreationEditRequestSchema = z.strictObject({
   attemptId: z.string().uuid(),
   proposalRevision: z.number().int().nonnegative(),
   proposal: z.unknown(),
+  packReferences: z.array(directorPackReferenceSchema).max(32).optional(),
 });
 
 export const directorCreationStopRequestSchema = z.strictObject({
@@ -270,6 +291,7 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
     })).max(MAX_DIRECTOR_CREATION_MESSAGES).optional(),
     proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]).nullable(),
     details: directorCreationNeedsDetailsSchema.nullable(),
+    packReferences: z.array(directorPackReferenceSchema).max(32).optional(),
     message: z.string().max(16_384),
     existingPack: z.strictObject({
       ownerId: z.string().min(1).max(255),
@@ -291,11 +313,13 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
 export function directorCreationCurrentValues(
   proposal: DirectorCreationProposal | null,
   details: DirectorCreationNeedsDetails | null,
+  packReferences: readonly DirectorPackReference[] = [],
 ): Record<string, unknown> {
   const value = proposal ?? details;
-  if (!value) return {};
+  const references = packReferences.length ? { packReferences } : {};
+  if (!value) return references;
   if (value.kind === "project") {
-    return { name: value.name ?? "", description: value.description ?? "" };
+    return { name: value.name ?? "", description: value.description ?? "", ...references };
   }
   return {
     packType: value.packKind ?? "",
@@ -305,5 +329,6 @@ export function directorCreationCurrentValues(
     version: value.version ?? "",
     intendedContents: value.intendedContents ?? "",
     request: value.approvedRequest ?? "",
+    ...references,
   };
 }

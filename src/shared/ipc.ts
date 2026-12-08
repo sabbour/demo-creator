@@ -242,6 +242,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     kind?: "components" | "icons";
     previewIcons?: import("./pack-icon-collection.js").PackIconListPreviewV1[];
   }>>;
+  listAcceptedPackReferences(query?: string): Promise<
+    import("./pack-creator-api.js").AcceptedPackReferenceChoiceV1[]
+  >;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
   listPackDependencies(query: string): Promise<import("./pack-creator-api.js").PackDependencyChoiceV1[]>;
   listPackDependents(packId: string): Promise<Array<{
@@ -468,6 +471,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     request: import("./director-board.js").DirectorBoardMoveNextRequest,
   ): Promise<import("./director-board.js").DirectorBoardSnapshot>;
   listDirectorDecisions(): Promise<import("./director-decisions.js").DirectorDecisionListResult>;
+  clearSettledDirectorDecisions(): Promise<import("./director-decisions.js").DirectorDecisionListResult>;
   resolveDirectorDecision(
     request: import("./director-decisions.js").DirectorDecisionResolveRequest,
   ): Promise<import("./director-decisions.js").DirectorDecisionResolveResult>;
@@ -602,7 +606,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     reasoningEffort?: string,
     sessionId?: string,
     userMessageId?: string,
-    mode?: ChatExecutionMode
+    mode?: ChatExecutionMode,
+    packReferences?: import("./chat.js").ProjectChatPackReference[],
   ): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
   sendChatBatchRequest(
     message: string,
@@ -613,7 +618,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     references?: ChatReferenceContext[],
     sessionId?: string,
     userMessageId?: string,
-    mode?: ChatExecutionMode
+    mode?: ChatExecutionMode,
+    packReferences?: import("./chat.js").ProjectChatPackReference[],
   ): Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>;
   cancelChatRequest(): Promise<void>;
   refreshChatCandidate(candidateId: string): Promise<ChatCandidate>;

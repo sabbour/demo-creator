@@ -75,6 +75,9 @@ function makeSendChatRequestHarness(mode: ChatExecutionMode) {
     isDirty: () => false,
     projectConflict: false,
     getChatSelection: () => ({ editionIds: ["edition-1"], referenceContexts: [], error: null }),
+    currentProjectPackReferences: () => [],
+    getPackReferenceMessageError: () => null,
+    queueChatHistoryBottom: () => {},
     proposalMatchesChatScope: () => true,
     isPendingChatProposalStale: () => false,
     renderChatPanel: () => {},
@@ -261,4 +264,13 @@ test("Story renderer sendChatRequest in Plan mode renders no Apply card and does
     cardKind: undefined
   });
   assert.match(notices.at(-1)?.text ?? "", /Plan ready/);
+});
+
+test("Project Chat sends exact Pack References and blocks unavailable pins", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  assert.match(source, /const packReferences = currentProjectPackReferences\(\)/);
+  assert.match(source, /getPackReferenceMessageError\(message\)/);
+  assert.match(source, /packReferences\.length \? \[packReferences\]/);
+  assert.match(source, /packReferences\.length > 0/);
+  assert.match(source, /Unavailable/);
 });

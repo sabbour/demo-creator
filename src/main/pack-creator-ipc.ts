@@ -16,6 +16,7 @@ const readOnlyPackIpcChannels = new Set<string>([
   packCreatorIpcChannels.current,
   packCreatorIpcChannels.listWorkspaces,
   packCreatorIpcChannels.listAcceptedPacks,
+  packCreatorIpcChannels.listAcceptedPackReferences,
   packCreatorIpcChannels.loadAcceptedPack,
   packCreatorIpcChannels.listPackDependencies,
   packCreatorIpcChannels.listPackDependents,
@@ -89,6 +90,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
   handle(packCreatorIpcChannels.deletePack, 1, (window, args) =>
     options.workspaces.deletePack(window, packIdSchema.parse(args[0])));
   handle(packCreatorIpcChannels.listAcceptedPacks, 0, () => options.workspaces.listAcceptedPacks());
+  handle(packCreatorIpcChannels.listAcceptedPackReferences, 1, (_window, args) =>
+    options.workspaces.listAcceptedPackReferences(
+      typeof args[0] === "string" ? args[0] : "",
+    ));
   handle(packCreatorIpcChannels.loadAcceptedPack, 2, (_window, args) =>
     options.workspaces.loadAcceptedPack(
       packIdSchema.parse(args[0]),

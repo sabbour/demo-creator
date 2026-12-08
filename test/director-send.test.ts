@@ -1626,6 +1626,13 @@ test("Director prepares exact accepted Pack references in the Pack owner disclos
     const seen: unknown[] = [];
     const service = new DirectorSendService({
       userDataDirectory: dir,
+      listAcceptedPackReferences: async () => [{
+        packId: "icon-pack",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Icon Pack",
+        kind: "icon-collection",
+      }],
       resolveOwner: async () => makeProjectOwner({
         ownerId: "component-workspace",
         ownerKind: "pack",
@@ -1669,10 +1676,8 @@ test("Director prepares exact accepted Pack references in the Pack owner disclos
         label: "Icon Pack 1.0.0",
       }],
     });
-    assert.equal(
-      prepared.ownerDisclosure.payloadPreview,
-      `icon-pack@1.0.0:${"a".repeat(64)}`,
-    );
+    assert.match(prepared.ownerDisclosure.payloadPreview, /Icon Pack 1\.0\.0 \(icon-pack\)/u);
+    assert.match(prepared.ownerDisclosure.payloadPreview, new RegExp("a".repeat(64)));
     assert.deepEqual(
       (seen[0] as { packReferenceVersions: unknown[] }).packReferenceVersions,
       [{

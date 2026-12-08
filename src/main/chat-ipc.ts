@@ -101,7 +101,8 @@ export function registerChatBatchIpcHandlers(
     references: unknown,
     sessionId: unknown,
     userMessageId: unknown,
-    mode?: unknown
+    mode?: unknown,
+    packReferences?: unknown,
   ) => Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>
 ): void {
   ipcMain.handle(
@@ -116,7 +117,8 @@ export function registerChatBatchIpcHandlers(
       references: unknown,
       sessionId: unknown,
       userMessageId: unknown,
-      mode: unknown
+      mode: unknown,
+      packReferences: unknown
     ) => {
       requireTrustedAppWindow(event);
       if (sendWithSession) {
@@ -129,7 +131,9 @@ export function registerChatBatchIpcHandlers(
               reasoningEffort,
               references,
               sessionId,
-              userMessageId
+              userMessageId,
+              undefined,
+              packReferences,
             )
           : sendWithSession(
               message,
@@ -140,7 +144,8 @@ export function registerChatBatchIpcHandlers(
               references,
               sessionId,
               userMessageId,
-              mode
+              mode,
+              packReferences,
             );
       }
       return mode === undefined
@@ -150,7 +155,10 @@ export function registerChatBatchIpcHandlers(
             modelId,
             expectedProjectVersion,
             reasoningEffort,
-            references
+            references,
+            undefined,
+            undefined,
+            packReferences,
           )
         : chat.sendBatchMessage(
             message,
@@ -160,7 +168,8 @@ export function registerChatBatchIpcHandlers(
             reasoningEffort,
             references,
             undefined,
-            mode
+            mode,
+            packReferences,
           );
     }
   );
