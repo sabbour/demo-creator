@@ -313,8 +313,12 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
 
       let buffered: Buffer = Buffer.alloc(0);
       let stopped = false;
+      // After a result, close stdin so the worker exits, then drain stdout to its
+      // end. Breaking out of this loop destroys the stream, which makes
+      // lease.wait() reject with an AbortError.
       for await (const chunk of lease.standardOutput) {
         input.signal.throwIfAborted();
+        if (stopped) continue;
         buffered = Buffer.concat([buffered, Buffer.from(chunk)]);
         for (;;) {
           const newline = buffered.indexOf("\n");
@@ -326,7 +330,10 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
             break;
           }
         }
-        if (stopped) break;
+        if (failure || approvalFailure) break;
+        if (stopped && !stdin.destroyed && !stdin.writableEnded) {
+          stdin.end();
+        }
       }
       if (!stopped && buffered.byteLength > 0) {
         await handleLine(buffered.toString("utf8"));
@@ -509,8 +516,11 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
         }
         return false;
       };
+      // Drain stdout to its end. Breaking out of this loop destroys the stream,
+      // which makes lease.wait() reject with an AbortError.
       for await (const chunk of lease.standardOutput) {
         signal.throwIfAborted();
+        if (stopped) continue;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         let start = 0;
         for (;;) {
@@ -527,7 +537,8 @@ export class MxcFileDownloadSandbox implements FileDownloadSandbox {
             break;
           }
         }
-        if (stopped) break;
+        if (failure) break;
+        if (stopped) continue;
         if (start < buf.byteLength) {
           pendingChunks.push(buf.subarray(start));
         }

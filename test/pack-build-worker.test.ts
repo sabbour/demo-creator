@@ -77,6 +77,7 @@ test("worker artifact verification accepts package metadata normalized by electr
   await mkdir(path.join(root, "dist", "main", "pack-runtime"), { recursive: true });
   try {
     await writeFile(path.join(root, ...workerPath.split("/")), worker);
+    await writeFile(path.join(root, "dist", "main", "file-download-worker.js"), worker);
     await writeFile(path.join(root, ...boundaryPath.split("/")), boundary);
     await writeFile(path.join(root, ...compilerPath.split("/")), compiler);
     for (const resvgPath of resvgPaths) {
@@ -97,6 +98,7 @@ test("worker artifact verification accepts package metadata normalized by electr
       compilerVersion: "0.28.2",
       artifacts: [
         { path: workerPath, ...hash(worker) },
+        { path: "dist/main/file-download-worker.js", ...hash(worker) },
         { path: boundaryPath, ...hash(boundary) },
         { path: compilerPath, ...hash(compiler) },
         ...resvgPaths.map((path) => ({ path, ...hash(worker) })),

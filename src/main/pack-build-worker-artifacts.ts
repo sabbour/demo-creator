@@ -14,7 +14,8 @@ const fixedPaths = [
   "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
 ];
 const artifactSchema = z.strictObject({
-  path: z.string().refine((value) => fixedPaths.includes(value) ||
+  // The build script also records the download worker so packaging can verify it.
+  path: z.string().refine((value) => fixedPaths.includes(value) || value === "dist/main/file-download-worker.js" ||
     (value.startsWith(runtimePrefix) &&
       (runtimeEntries.includes(value.slice(runtimePrefix.length)) ||
         /^chunk-[A-Z0-9]+\.js$/.test(value.slice(runtimePrefix.length))))),

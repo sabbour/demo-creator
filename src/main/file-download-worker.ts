@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
 import { createWriteStream } from "node:fs";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
@@ -263,7 +263,9 @@ async function fetchHop(
       }
       const hash = createHash("sha256");
       let size = 0;
-      const part = `${request.outputPath}.part`;
+      // Write the final name directly: rename inside the sandbox fails on Windows,
+      // and the host verifies size and SHA-256 before it uses the file.
+      const part = request.outputPath;
       const limit = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           size += chunk.byteLength;
@@ -282,7 +284,6 @@ async function fetchHop(
         if (!validResponse(request.format, header)) {
           throw Object.assign(new Error("The downloaded file type is not supported."), { code: "FILE_TYPE_UNSUPPORTED" });
         }
-        await rename(part, request.outputPath);
         resolve({ sizeBytes: size, sha256: hash.digest("hex") });
       } catch (error) {
         await rm(part, { force: true }).catch(() => undefined);
