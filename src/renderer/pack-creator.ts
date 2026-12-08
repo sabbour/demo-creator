@@ -3639,20 +3639,26 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     try {
       await options.api.deletePack(target.id);
       deletingPackId = null;
-      await Promise.all([refreshDrafts(), refreshIconDrafts(), refreshAcceptedLibrary()]);
-      options.onPackLibraryChange?.("all");
-      if (current?.workspaceId === target.id || iconSnapshot?.workspaceId === target.id ||
+      const deletedActivePack = current?.workspaceId === target.id || iconSnapshot?.workspaceId === target.id ||
           acceptedPackDetails?.record.packId === target.id ||
-          acceptedIconPackDetails?.record.packId === target.id) {
+          acceptedIconPackDetails?.record.packId === target.id;
+      if (deletedActivePack) {
         current = null;
         iconSnapshot = null;
         acceptedPackDetails = null;
         acceptedIconPackDetails = null;
         acceptedIconSafetyPage = null;
         acceptedIconSafetyPageNumber = 1;
-        void options.onPackDeleted?.();
+        resetWorkspaceEphemeralState();
+        options.onWorkspaceChange?.(null);
       }
+      await Promise.all([refreshDrafts(), refreshIconDrafts(), refreshAcceptedLibrary()]);
+      options.onPackLibraryChange?.("all");
       setNotice(`${target.name} was deleted.`);
+      if (deletedActivePack) {
+        busy = "";
+        await options.onPackDeleted?.();
+      }
     } catch (error) {
       setNotice(errorText(error), true);
     } finally {
@@ -4653,7 +4659,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const actions = node("div", undefined, "pack-sheet-header-actions");
     actions.append(status);
     actions.append(deletePackControl(snapshot.workspaceId, snapshot.brief.product.name));
-    appendPackDeleteConfirmation(header, snapshot.workspaceId);
     if (acceptedCandidate) {
       const accepted = node(
         "span",
@@ -4690,6 +4695,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       actions.append(sourceLink);
     }
     header.append(identity, actions);
+    appendPackDeleteConfirmation(header, snapshot.workspaceId);
     host.append(header);
 
     const stateMessage = state === "Building"

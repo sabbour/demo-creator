@@ -36,7 +36,25 @@ export interface BrowserSessionOptions {
  * Owner adapters validate Pack and Project authority before native lifecycle calls.
  */
 export class BrowserSession {
+  private readonly openingTargets = new Map<string, number>();
+
   constructor(private readonly options: BrowserSessionOptions) {}
+
+  /** True while an agent request is opening or loading this browser, before it is shared. */
+  isOpeningTarget(browserId: string): boolean {
+    return (this.openingTargets.get(browserId) ?? 0) > 0;
+  }
+
+  private async trackOpening<T>(browserId: string, work: () => Promise<T>): Promise<T> {
+    this.openingTargets.set(browserId, (this.openingTargets.get(browserId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = (this.openingTargets.get(browserId) ?? 1) - 1;
+      if (remaining > 0) this.openingTargets.set(browserId, remaining);
+      else this.openingTargets.delete(browserId);
+    }
+  }
 
   async resolveOwner(expected: BrowserOwnerToken): Promise<BrowserOwnerAdapter> {
     return resolveBrowserOwnerAdapter(
@@ -136,13 +154,13 @@ export class BrowserSession {
           () => true,
         ),
         restoreBlank: async () => {
-          await controller.close(window, reusedId);
+          await controller.close(window, reusedId, true);
           await openOwnedTab();
         },
         restoreManual: restoreExistingManual,
-        closeTarget: () => controller.close(window, reusedId),
+        closeTarget: () => controller.close(window, reusedId, true),
       });
-      return completeAgentBrowserTargetOpen(address, isCurrent, {
+      return this.trackOpening(reusedId, () => completeAgentBrowserTargetOpen(address, isCurrent, {
         navigate: alreadyAtTarget
           ? async () => {}
           : (value) => controller.navigateReference(window, reusedId, value),
@@ -171,11 +189,11 @@ export class BrowserSession {
           if (!target) return null;
           return { ...target, reused: true, cancel: restoreExistingTarget };
         },
-      }, onNavigationOrigin);
+      }, onNavigationOrigin));
     }
 
     const opened = await openOwnedTab();
-    return completeAgentBrowserTargetOpen(address, isCurrent, {
+    return this.trackOpening(opened.browserId, () => completeAgentBrowserTargetOpen(address, isCurrent, {
       navigate: (value) => controller.navigateReference(window, opened.browserId, value),
       wait: (current) => controller.waitForAgentHandoff(
         window,
@@ -193,7 +211,7 @@ export class BrowserSession {
       state: () => controller.stateV3(window, opened.browserId),
       restoreManual: (expectedControlEpoch) =>
         controller.takeOver(window, opened.browserId, expectedControlEpoch),
-      cancel: () => controller.close(window, opened.browserId),
+      cancel: () => controller.close(window, opened.browserId, true),
       currentAddress: () => controller.ownedControlTargetAddress(window, opened.browserId),
       navigationPending: () => controller.ownedControlTargetNavigationPending(window, opened.browserId),
       ...(onNavigationOrigin ? { onNavigationOrigin } : {}),
@@ -210,7 +228,7 @@ export class BrowserSession {
           },
         };
       },
-    }, onNavigationOrigin);
+    }, onNavigationOrigin));
   }
 }
 

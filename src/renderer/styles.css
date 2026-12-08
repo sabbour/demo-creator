@@ -10463,6 +10463,8 @@ svg.empty-state-icon {
 .pack-library-delete-confirmation {
   grid-column: 1 / -1;
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--size120);
@@ -10472,9 +10474,16 @@ svg.empty-state-icon {
   background: var(--colorNeutralBackground2);
 }
 
+.pack-library-delete-confirmation > span {
+  min-width: 0;
+  flex: 1 1 20rem;
+  overflow-wrap: anywhere;
+}
+
 .pack-library-delete-actions {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   gap: var(--size80);
 }
 

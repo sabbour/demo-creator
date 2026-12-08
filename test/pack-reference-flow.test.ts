@@ -3043,6 +3043,29 @@ test("leaving an icon Pack closes its workspace through the renderer IPC caller"
   assert.equal(h.context.packScreen, false);
 });
 
+test("clearing a deleted Pack cancels draft saves before leaving", async () => {
+  const h = harness();
+  const cancelled: number[] = [];
+  let saves = 0;
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  h.context.packChatState = { workspaceId: h.snapshot.workspaceId, draft: "Deleted Pack draft" };
+  h.context.packChatDraftSaveTimer = 42 as never;
+  h.context.window.clearTimeout = (timer?: number) => { cancelled.push(timer!); };
+  Object.assign(h.api, {
+    getPackWorkspace: async () => null,
+    savePackChatDraft: async () => { saves++; throw new Error("Open a Pack workspace before using this operation."); },
+  });
+  const generation = h.context.packChatDraftGeneration;
+
+  await h.actions.updatePackWorkspace(null);
+  assert.deepEqual(cancelled, [42]);
+  assert.equal(h.context.packChatDraftGeneration, generation + 1);
+  assert.equal(h.context.packChatState, null);
+  assert.equal(await h.actions.closePackWorkspace(), true);
+  assert.equal(saves, 0);
+  assert.equal(h.context.packScreen, false);
+});
+
 test("ordinary Pack Chat has no review card after the message is sent", () => {
   const h = harness();
   const selectedReference = "https://example.test/selected/";

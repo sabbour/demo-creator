@@ -593,6 +593,29 @@ test("Director restores review status after parseSetup rejection and permits a r
   }
 });
 
+test("Director keeps every message when a saved attempt receives a new request", async () => {
+  const h = await harness();
+  try {
+    const first = await h.service.prepare({ message: "Resume the existing Pack", modelId: "model", kind: "pack" });
+    assert.equal(first.kind, "setup");
+    const second = await h.service.prepare({
+      message: "Create a new Icon Pack",
+      modelId: "model",
+      kind: "pack",
+      attemptId: first.attemptId,
+    });
+    assert.equal(second.kind === "setup" && second.attemptId, first.attemptId);
+    const [saved] = await h.service.load();
+    assert.equal(saved?.draft, "Create a new Icon Pack");
+    assert.deepEqual(saved?.messages?.map((message) => message.text), [
+      "Resume the existing Pack",
+      "Create a new Icon Pack",
+    ]);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
 test("Production setup adapters retain current values and return missing Pack fields", () => {
   const messages = [JSON.stringify({
     version: "1.0",

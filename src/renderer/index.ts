@@ -166,6 +166,12 @@ import {
   directorProjectActionBlocker,
   directorTimelineTerminalChanged,
   directorChatTimelineItems,
+  directorCreationUserMessages,
+  directorSessionUserMessages,
+  type DirectorSessionUserMessage,
+  ComposerHistoryNavigator,
+  composerHistoryEntries,
+  composerHistoryDirection,
   directorTimelineBrowserRow,
   directorChiefPackSummaryUpdates,
   directorVisibleTimelineEntries,
@@ -3024,6 +3030,18 @@ const directorCreation = new DirectorCreationController({
 });
 const directorCreationFieldDrafts = new Map<string, Record<string, string>>();
 const directorCreationSentTimes = new Map<string, string>();
+let directorComposerHistory: string[] = [];
+const directorComposerHistoryNavigator = new ComposerHistoryNavigator();
+const directorSessionMessages: DirectorSessionUserMessage[] = [];
+
+function recordDirectorSessionMessage(text: string, reply?: string): void {
+  directorSessionMessages.push({
+    text,
+    sentAt: new Date().toISOString(),
+    ...(reply ? { reply } : {}),
+  });
+  if (directorSessionMessages.length > 50) directorSessionMessages.shift();
+}
 
 async function openDirectorCreationResult(state: DirectorCreationState): Promise<void> {
   const result = state.result;
@@ -7699,6 +7717,8 @@ let composerValueBeforeInput = "";
 let composerDraftRevision = 0;
 let composerSelectionRevision = 0;
 let chatImeComposing = false;
+const chatComposerHistoryNavigator = new ComposerHistoryNavigator();
+let chatComposerHistoryRecalling = false;
 let lastComposerSelection = {
   start: chatMessageInput.selectionStart,
   end: chatMessageInput.selectionEnd
@@ -16998,6 +17018,11 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   packOwner = null;
   packReferences = [];
   if (!snapshot) {
+    packChatDraftGeneration += 1;
+    if (packChatDraftSaveTimer !== null) {
+      window.clearTimeout(packChatDraftSaveTimer);
+      packChatDraftSaveTimer = null;
+    }
     packView = "editor";
     packChatWorkspaceSnapshot = null;
     bindPackConversationWorkspace(null);
@@ -17302,9 +17327,6 @@ function renderContent(): void {
           if (source === "accepted" || source === "all") void refreshAcceptedPackInventory();
         },
         onPackDeleted: async () => {
-          await refreshPackWorkspaceInventory();
-          await refreshPackIconInventory();
-          await refreshDirectorProjection();
           await selectDirectorDestination("chief-director");
         },
         onOpenPackReferences: () => {
@@ -17704,10 +17726,32 @@ function renderContent(): void {
     if (resolvedCreation) {
       thread.append(renderDirectorCreationState(resolvedCreation));
     }
+    const storedCreationMessages = directorCreationUserMessages(
+      directorCreation.attempts,
+      visibleEntries,
+      (attempt) => directorCreationSentAt(attempt, directorCreationSentTimes),
+    );
+    const creationMessages = [
+      ...storedCreationMessages,
+      ...directorSessionUserMessages(directorSessionMessages, [
+        ...visibleEntries.map((entry) => ({ text: entry.userMessage, createdAt: entry.createdAt })),
+        ...storedCreationMessages,
+      ]),
+    ];
+    const liveCreationReply = directorCreation.prepared?.kind === "information" ||
+      directorCreation.prepared?.kind === "clarification"
+      ? directorCreation.prepared.message
+      : null;
+    const lastSessionMessage = directorSessionMessages[directorSessionMessages.length - 1];
     const timelineItems = directorChatTimelineItems(
       visibleEntries,
       directorDecisions?.decisions ?? [],
+      creationMessages,
     );
+    directorComposerHistory = composerHistoryEntries(timelineItems.flatMap((item) =>
+      item.kind === "message" ? [item.entry.userMessage]
+        : item.kind === "creation-message" ? [item.message.text]
+        : []));
     if (!timelineItems.length) {
       if (!directorCreation.state && !directorCreation.prepared) {
         thread.append(directorMessage("Chief Director", "", directorSummaryText(), false));
@@ -17720,6 +17764,19 @@ function renderContent(): void {
             directorDecisionActions(),
             true,
           ));
+        } else if (item.kind === "creation-message") {
+          thread.append(directorMessage(
+            "You",
+            new Date(item.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            item.message.text,
+            true,
+          ));
+          const liveReply = liveCreationReply !== null &&
+            item.createdAt === lastSessionMessage?.sentAt &&
+            item.message.reply === liveCreationReply;
+          if (item.message.reply && !liveReply) {
+            thread.append(directorMessage("Chief Director", "", item.message.reply, false));
+          }
         } else {
           thread.append(
             directorMessage(
@@ -17732,18 +17789,6 @@ function renderContent(): void {
           thread.append(renderDirectorTimelineStatusCard(item.entry));
         }
       }
-    }
-    if (directorCreation.state && !resolvedCreation) {
-      const sentAt = directorCreationSentAt(
-        directorCreation.state,
-        directorCreationSentTimes,
-      );
-      thread.append(directorMessage(
-        "You",
-        new Date(sentAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        directorCreation.state.draft,
-        true,
-      ));
     }
 
     if (directorPreparedSend) {
@@ -17814,7 +17859,7 @@ function renderContent(): void {
           const kind = ownerAvailable
             ? directorExplicitCreationKind(text)
             : directorCreationKind(text);
-          await directorCreation.prepare({
+          const preparedCreation = await directorCreation.prepare({
             message: text,
             modelId,
             mode: directorExecutionMode,
@@ -17823,6 +17868,12 @@ function renderContent(): void {
             ...(kind ? { kind } : {}),
             ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
           });
+          recordDirectorSessionMessage(
+            text,
+            preparedCreation.kind === "information" || preparedCreation.kind === "clarification"
+              ? preparedCreation.message
+              : undefined,
+          );
           directorCreationResultMessage = "";
           directorCreationRouteMessage = "";
           directorDrafts.clearSubmitted(activeDraftKey, text);
@@ -17912,6 +17963,7 @@ function renderContent(): void {
           return;
         }
         directorPreparedSend = prepared;
+        recordDirectorSessionMessage(text);
         directorDrafts.clearSubmitted(recipientKey, text);
         textarea.value = "";
       } catch (error) {
@@ -18000,6 +18052,7 @@ function renderContent(): void {
       mentionPicker.hidden = suggestions.length === 0;
     };
     textarea.addEventListener("input", () => {
+      directorComposerHistoryNavigator.reset();
       directorVoiceDraftRevision += 1;
       directorDrafts.set(activeDraftKey, textarea.value);
       resizeDirectorComposer(textarea);
@@ -18013,9 +18066,33 @@ function renderContent(): void {
       directorVoiceSelectionRevision += 1;
     });
     textarea.addEventListener("keydown", (event) => {
+      const direction = composerHistoryDirection(
+        event,
+        textarea.value,
+        textarea.selectionStart,
+        textarea.selectionEnd,
+        directorComposerComposing || !slashPicker.hidden || !mentionPicker.hidden,
+      );
+      const recalled = direction === "up"
+        ? directorComposerHistoryNavigator.up(directorComposerHistory, textarea.value)
+        : direction === "down"
+          ? directorComposerHistoryNavigator.down(directorComposerHistory)
+          : null;
+      if (recalled !== null) {
+        event.preventDefault();
+        textarea.value = recalled;
+        directorDrafts.set(activeDraftKey, recalled);
+        if (directorPreparedSend && directorPreparedSend.message !== recalled) {
+          directorPreparedSend = null;
+        }
+        resizeDirectorComposer(textarea);
+        textarea.setSelectionRange(recalled.length, recalled.length);
+        return;
+      }
       const action = shouldSendOnComposerKeydown(event, directorComposerComposing);
       if (action === "send") {
         event.preventDefault();
+        directorComposerHistoryNavigator.reset();
         void submitPrepare();
       }
     });
@@ -24787,6 +24864,7 @@ chatForm.addEventListener("submit", (event) => {
   run(() => sendCurrentChatRequest("submit", event));
 });
 chatMessageInput.addEventListener("input", (event) => {
+  if (!chatComposerHistoryRecalling) chatComposerHistoryNavigator.reset();
   const previous = composerValueBeforeInput;
   const next = chatMessageInput.value;
   chatCommandPickerDismissed = false;
@@ -25183,6 +25261,9 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
   if (handleChatSlashKeydown(event)) {
     return;
   }
+  if (handleChatHistoryKeydown(event)) {
+    return;
+  }
   if (event.key !== "Enter") {
     return;
   }
@@ -25202,7 +25283,35 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
     return;
   }
   event.preventDefault();
+  chatComposerHistoryNavigator.reset();
   run(() => sendCurrentChatRequest("keyboard"));
+}
+function handleChatHistoryKeydown(event: KeyboardEvent): boolean {
+  const direction = composerHistoryDirection(
+    event,
+    chatMessageInput.value,
+    chatMessageInput.selectionStart,
+    chatMessageInput.selectionEnd,
+    !chatCommandPicker.hidden || !chatMentionPicker.hidden,
+  );
+  if (!direction) return false;
+  const history = composerHistoryEntries(Array.from(chatHistory.querySelectorAll<HTMLElement>(
+    ".chat-message-user .chat-message-text",
+  ) as ArrayLike<HTMLElement>, (node) => node.textContent ?? ""));
+  const recalled = direction === "up"
+    ? chatComposerHistoryNavigator.up(history, chatMessageInput.value)
+    : chatComposerHistoryNavigator.down(history);
+  if (recalled === null) return false;
+  event.preventDefault();
+  chatMessageInput.value = recalled;
+  chatComposerHistoryRecalling = true;
+  try {
+    chatMessageInput.dispatchEvent(new Event("input", { bubbles: true }));
+  } finally {
+    chatComposerHistoryRecalling = false;
+  }
+  chatMessageInput.setSelectionRange(recalled.length, recalled.length);
+  return true;
 }
 chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
 chatCommandClearOption.addEventListener("mousedown", (event) => event.preventDefault());

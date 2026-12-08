@@ -616,6 +616,7 @@ copilot.onAgentTaskEvent((event) => {
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
 const browserAgentControls = new Map<number, BrowserAgentControl>();
+const browserSessions = new Map<number, BrowserSession>();
 const agentCursorOverlays = new Map<number, AgentCursorOverlay>();
 const browserOriginApprovals = new BrowserOriginApprovalManager();
 copilot.setBrowserToolsProvider((taskName) => {
@@ -1148,8 +1149,11 @@ const referenceBrowser = new ReferenceBrowserController({
     agentCursorOverlays.get(window.id)?.sync(browserId);
   },
   isSharedWithLiveAgentRequest: (window, browserId) => {
-    const state = browserAgentControls.get(window.id)?.state();
-    return Boolean(state?.sharing && state.browserId === browserId);
+    const control = browserAgentControls.get(window.id);
+    const state = control?.state();
+    return Boolean(state?.sharing && state.browserId === browserId) ||
+      Boolean(control?.isAttachingTarget(browserId)) ||
+      Boolean(browserSessions.get(window.id)?.isOpeningTarget(browserId));
   },
   onSessionClosed: (details) => {
     void copilot.recordLifecycle("reference-browser-closed", details).catch(() => undefined);
@@ -1783,6 +1787,7 @@ function createWindow(): void {
     projectOwners: projectReferenceOwners,
     isSharing: () => browserAgentControl.state().sharing,
   });
+  browserSessions.set(window.id, browserSession);
   browserAgentControl = new BrowserAgentControl({
     onCursorEvent: (event) => agentCursorOverlays.get(window.id)?.show(event),
     getTarget: (selectedBrowserId) =>
@@ -1977,6 +1982,7 @@ function createWindow(): void {
       console.error("Pack preview cleanup after window close failed:", error)
     );
     browserAgentControls.delete(window.id);
+    browserSessions.delete(window.id);
     void Promise.all([
       browserAgentControl.stop("The browser window closed."),
       copilot.abortBrowserToolRequest("window-closed")

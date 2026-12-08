@@ -43,6 +43,44 @@ test("browser open retries a cleanup-pending tab before reporting failure", asyn
   assert.deepEqual(calls, ["open", "cleanup:closing-browser", "open"]);
 });
 
+test("a browser stays marked as opening until the agent open finishes, and its own cancel closes explicitly", async () => {
+  const owner = {
+    token: { kind: "pack", id: "pack-1", generation: 1 },
+    assertCurrent: async () => {},
+    open: async () => ({ kind: "ready" as const, browserId: "agent-browser" }),
+  };
+  const closes: Array<[string, boolean | undefined]> = [];
+  let session!: BrowserSession;
+  let openingDuringNavigate = false;
+  const controller = {
+    ownedControlTarget: () => null,
+    listOwnedTabs: () => [],
+    navigateReference: async (_window: unknown, browserId: string) => {
+      openingDuringNavigate = session.isOpeningTarget(browserId);
+      throw new Error("navigation failed");
+    },
+    close: async (_window: unknown, browserId: string, explicit?: boolean) => {
+      closes.push([browserId, explicit]);
+      return { kind: "closed" as const };
+    },
+  };
+  session = new BrowserSession({
+    controller: controller as never,
+    window: {} as never,
+    packOwners: {} as never,
+    projectOwners: {} as never,
+    isSharing: () => false,
+  });
+  session.resolveOwner = async () => owner as never;
+
+  await assert.rejects(
+    session.openTarget("https://iconcloud.design/", owner.token as never, () => true),
+  );
+  assert.equal(openingDuringNavigate, true);
+  assert.equal(session.isOpeningTarget("agent-browser"), false);
+  assert.deepEqual(closes, [["agent-browser", true]]);
+});
+
 test("native handoff ignores transient blank pages and runs returnControl only after settled origin approval", async () => {
   let address: string | null = "about:blank";
   const checked: string[] = [];

@@ -163,13 +163,87 @@ export function directorVisibleTimelineEntries(
     !entry.startKey?.includes(creation.attemptId));
 }
 
+export interface DirectorCreationUserMessageItem {
+  attemptId: string;
+  createdAt: string;
+  text: string;
+  /** A Chief Director reply that no other card shows, such as an information answer. */
+  reply?: string;
+}
+
+export interface DirectorSessionUserMessage {
+  text: string;
+  sentAt: string;
+  reply?: string;
+}
+
+export const DIRECTOR_SESSION_MESSAGE_ID = "session";
+const SESSION_MESSAGE_MATCH_MS = 60_000;
+
+/**
+ * Returns the messages sent in this app session that no stored record shows.
+ * Examples are information answers, route choices, and requests that wait for Confirm Send.
+ * A stored message with the same text from the same time or later replaces the session copy.
+ */
+export function directorSessionUserMessages(
+  session: readonly DirectorSessionUserMessage[],
+  shown: readonly { text: string; createdAt: string }[],
+): DirectorCreationUserMessageItem[] {
+  return session.filter((message) => {
+    const text = message.text.trim();
+    if (!text) return false;
+    const sentAt = Date.parse(message.sentAt);
+    return !shown.some((item) => item.text.trim() === text &&
+      Date.parse(item.createdAt) >= sentAt - SESSION_MESSAGE_MATCH_MS);
+  }).map((message) => ({
+    attemptId: DIRECTOR_SESSION_MESSAGE_ID,
+    createdAt: message.sentAt,
+    text: message.text,
+    ...(message.reply ? { reply: message.reply } : {}),
+  }));
+}
+
+/**
+ * Returns every user message that was sent to a creation attempt, oldest first.
+ * A message that a visible timeline entry of the same attempt already shows is skipped.
+ */
+export function directorCreationUserMessages(
+  attempts: readonly DirectorCreationState[],
+  visibleEntries: readonly DirectorTimelineEntry[],
+  fallbackSentAt: (attempt: DirectorCreationState) => string,
+): DirectorCreationUserMessageItem[] {
+  const items: DirectorCreationUserMessageItem[] = [];
+  for (const attempt of attempts) {
+    const shown = new Set(visibleEntries
+      .filter((entry) => entry.startKey?.includes(attempt.attemptId))
+      .map((entry) => entry.userMessage.trim()));
+    const messages = attempt.messages?.length
+      ? attempt.messages
+      : [{ text: attempt.draft, sentAt: fallbackSentAt(attempt) }];
+    for (const message of messages) {
+      const text = message.text.trim();
+      if (!text || shown.has(text)) continue;
+      items.push({ attemptId: attempt.attemptId, createdAt: message.sentAt, text: message.text });
+    }
+  }
+  return items.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+}
+
 export type DirectorChatTimelineItem =
   | { kind: "message"; createdAt: string; entry: DirectorTimelineEntry }
+  | { kind: "creation-message"; createdAt: string; message: DirectorCreationUserMessageItem }
   | { kind: "decision"; createdAt: string; decision: DirectorDecisionRecord };
+
+const directorChatItemOrder: Record<DirectorChatTimelineItem["kind"], number> = {
+  "creation-message": 0,
+  message: 1,
+  decision: 2,
+};
 
 export function directorChatTimelineItems(
   entries: readonly DirectorTimelineEntry[],
   decisions: readonly DirectorDecisionRecord[],
+  creationMessages: readonly DirectorCreationUserMessageItem[] = [],
 ): DirectorChatTimelineItem[] {
   const chronologicalDecisions = decisions
     .map((decision, index) => ({ decision, index }))
@@ -183,6 +257,11 @@ export function directorChatTimelineItems(
       createdAt: entry.createdAt,
       entry,
     })),
+    ...creationMessages.map((message): DirectorChatTimelineItem => ({
+      kind: "creation-message",
+      createdAt: message.createdAt,
+      message,
+    })),
     ...chronologicalDecisions.map((decision): DirectorChatTimelineItem => ({
       kind: "decision",
       createdAt: decision.createdAt,
@@ -191,7 +270,7 @@ export function directorChatTimelineItems(
   ].sort((left, right) => {
     const byCreated = Date.parse(left.createdAt) - Date.parse(right.createdAt);
     if (byCreated) return byCreated;
-    return left.kind === right.kind ? 0 : left.kind === "message" ? -1 : 1;
+    return directorChatItemOrder[left.kind] - directorChatItemOrder[right.kind];
   });
 }
 
@@ -375,6 +454,7 @@ export class DirectorCreationController {
       DirectorCreationState | { kind: string; message?: string }
     > | null = null;
     private sendGeneration = 0;
+    private storedAttempts: DirectorCreationState[] = [];
 
     constructor(
       private readonly api: DirectorCreationControllerApi,
@@ -383,8 +463,20 @@ export class DirectorCreationController {
 
     async restore(): Promise<void> {
       const attempts = await this.api.load();
+      this.storedAttempts = attempts;
       this.state = [...attempts].reverse().find((attempt) =>
         attempt.status !== "created") ?? null;
+    }
+
+    /** All known creation attempts, with the active attempt in its newest form. */
+    get attempts(): DirectorCreationState[] {
+      const state = this.state;
+      if (!state) return [...this.storedAttempts];
+      const index = this.storedAttempts.findIndex((attempt) =>
+        attempt.attemptId === state.attemptId);
+      return index < 0
+        ? [...this.storedAttempts, state]
+        : this.storedAttempts.map((attempt, position) => position === index ? state : attempt);
     }
 
     async prepare(request: DirectorCreationPrepareRequest): Promise<DirectorCreationPrepareResult> {
@@ -825,4 +917,73 @@ export interface DirectorComposerControllerOptions {
   removeQueueItem: (requestId: string) => Promise<void>;
   openOwner: (routeKey: string) => void;
   onStateChange: () => void;
+}
+
+/**
+ * Shell-style recall of earlier sent messages in a chat composer.
+ * The history is ordered oldest first. The unsent draft is kept and restored at the end.
+ */
+export class ComposerHistoryNavigator {
+  private index: number | null = null;
+  private draft = "";
+
+  get recalling(): boolean {
+    return this.index !== null;
+  }
+
+  up(history: readonly string[], current: string): string | null {
+    if (!history.length) return null;
+    if (this.index === null) {
+      this.draft = current;
+      this.index = history.length - 1;
+    } else if (this.index > 0) {
+      this.index -= 1;
+    } else {
+      return null;
+    }
+    return history[this.index] ?? null;
+  }
+
+  down(history: readonly string[]): string | null {
+    if (this.index === null) return null;
+    if (this.index < history.length - 1) {
+      this.index += 1;
+      return history[this.index] ?? null;
+    }
+    const draft = this.draft;
+    this.reset();
+    return draft;
+  }
+
+  reset(): void {
+    this.index = null;
+    this.draft = "";
+  }
+}
+
+export function composerHistoryEntries(messages: readonly string[]): string[] {
+  const history: string[] = [];
+  for (const message of messages) {
+    const text = message.trim();
+    if (text && history[history.length - 1] !== text) history.push(text);
+  }
+  return history;
+}
+
+export function composerHistoryDirection(
+  event: Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "isComposing">,
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  blocked: boolean,
+): "up" | "down" | null {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return null;
+  if (blocked || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return null;
+  }
+  if (selectionStart !== selectionEnd) return null;
+  if (event.key === "ArrowUp") {
+    return value.slice(0, selectionStart).includes("\n") ? null : "up";
+  }
+  return value.slice(selectionEnd).includes("\n") ? null : "down";
 }

@@ -14,6 +14,7 @@ import {
   directorPackProposalSchema,
   directorProjectProposalSchema,
   directorCreationCurrentValues,
+  MAX_DIRECTOR_CREATION_MESSAGES,
   type DirectorCreationKind,
   type DirectorCreationMode,
   type DirectorCreationNeedsDetails,
@@ -202,6 +203,12 @@ export class DirectorCreationService {
     if (current && !["stopped", "needs-details", "review"].includes(current.status)) {
       throw new Error("Resolve the saved creation attempt before preparing another request.");
     }
+    const sentAt = (this.options.now?.() ?? new Date()).toISOString();
+    const previousMessages = current
+      ? current.messages ?? (current.draft.trim()
+        ? [{ text: current.draft, sentAt: current.createdAt ?? sentAt }]
+        : [])
+      : [];
     state = {
       schemaVersion: 1,
       lifetimeId: current?.lifetimeId ?? randomUUID(),
@@ -212,8 +219,10 @@ export class DirectorCreationService {
       confirmationRevision: null,
       mode,
       modelId: request.modelId,
-      createdAt: current?.createdAt ?? (this.options.now?.() ?? new Date()).toISOString(),
+      createdAt: current?.createdAt ?? sentAt,
       draft: request.message,
+      messages: [...previousMessages, { text: request.message, sentAt }]
+        .slice(-MAX_DIRECTOR_CREATION_MESSAGES),
       proposal: current?.proposal ?? null,
       details: current?.details ?? null,
       message: "",

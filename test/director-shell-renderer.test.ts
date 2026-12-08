@@ -37,6 +37,11 @@ import {
   prepareDirectorComposerMessage,
   DirectorCreationController,
   directorCreationSentAt,
+  directorCreationUserMessages,
+  directorSessionUserMessages,
+  ComposerHistoryNavigator,
+  composerHistoryEntries,
+  composerHistoryDirection,
   directorUsesCreationRoute,
   directorTimelineActivityView,
   directorChiefPackSummaryUpdates,
@@ -201,10 +206,93 @@ test("Chief Director interleaves decisions with chat in chronological order", ()
     { id: "decision-1", createdAt: "2026-12-01T10:01:00.000Z" },
   ] as import("../src/shared/director-decisions.js").DirectorDecisionRecord[];
 
-  assert.deepEqual(directorChatTimelineItems(entries, decisions).map((item) =>
-    item.kind === "message" ? item.entry.requestId : item.decision.id
-  ), ["request-1", "decision-1", "decision-2", "request-2"]);
+  assert.deepEqual(directorChatTimelineItems(entries, decisions).map((item) => {
+    if (item.kind === "message") return item.entry.requestId;
+    if (item.kind === "decision") return item.decision.id;
+    return item.message.text;
+  }), ["request-1", "decision-1", "decision-2", "request-2"]);
   assert.deepEqual(decisions.map((decision) => decision.id), ["decision-2", "decision-1"]);
+});
+
+test("Chief Director shows every creation message from every attempt in order", () => {
+  const attempts = [
+    {
+      attemptId: "attempt-1",
+      status: "review",
+      draft: "Create a new Icon Pack",
+      createdAt: "2026-12-08T09:51:00.000Z",
+      messages: [
+        { text: "Resume the existing Pack", sentAt: "2026-12-08T09:51:00.000Z" },
+        { text: "Create a new Icon Pack", sentAt: "2026-12-08T10:05:00.000Z" },
+      ],
+    },
+    {
+      attemptId: "attempt-0",
+      status: "created",
+      draft: "Import Fluent icons",
+      createdAt: "2026-12-08T08:59:00.000Z",
+    },
+  ] as unknown as DirectorCreationState[];
+  const visible = [{
+    requestId: "request-0",
+    userMessage: "Import Fluent icons",
+    startKey: "attempt-0:1:icon-import",
+    createdAt: "2026-12-08T08:59:01.000Z",
+  }] as DirectorTimelineEntry[];
+
+  const messages = directorCreationUserMessages(attempts, visible, (attempt) => attempt.createdAt ?? "");
+  assert.deepEqual(messages.map((message) => message.text), [
+    "Resume the existing Pack",
+    "Create a new Icon Pack",
+  ]);
+  assert.deepEqual(directorChatTimelineItems(visible, [], messages).map((item) =>
+    item.kind === "message" ? item.entry.userMessage : item.kind === "creation-message" ? item.message.text : "decision"
+  ), ["Import Fluent icons", "Resume the existing Pack", "Create a new Icon Pack"]);
+});
+
+test("Chief Director keeps session-only requests until a stored record shows them", () => {
+  const session = [
+    { text: "What can you build?", sentAt: "2026-12-01T10:00:00.000Z", reply: "Packs and demos." },
+    { text: "Send to owner", sentAt: "2026-12-01T10:05:00.000Z" },
+    { text: "  ", sentAt: "2026-12-01T10:06:00.000Z" },
+  ];
+  assert.deepEqual(directorSessionUserMessages(session, []).map((item) => [item.text, item.reply]), [
+    ["What can you build?", "Packs and demos."],
+    ["Send to owner", undefined],
+  ]);
+  assert.deepEqual(directorSessionUserMessages(session, [
+    { text: "Send to owner", createdAt: "2026-12-01T10:05:20.000Z" },
+    { text: "What can you build?", createdAt: "2026-11-30T09:00:00.000Z" },
+  ]).map((item) => item.text), ["What can you build?"]);
+});
+
+test("composer history recalls sent messages and restores the draft", () => {
+  const history = composerHistoryEntries([" First ", "First", "", "Second"]);
+  assert.deepEqual(history, ["First", "Second"]);
+  const navigator = new ComposerHistoryNavigator();
+  assert.equal(navigator.down(history), null);
+  assert.equal(navigator.up(history, "draft"), "Second");
+  assert.equal(navigator.up(history, "Second"), "First");
+  assert.equal(navigator.up(history, "First"), null);
+  assert.equal(navigator.down(history), "Second");
+  assert.equal(navigator.down(history), "draft");
+  assert.equal(navigator.recalling, false);
+});
+
+test("composer history keys keep normal multiline and picker behavior", () => {
+  const key = (name: string, extra: Partial<KeyboardEvent> = {}) => ({
+    key: name, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, isComposing: false, ...extra,
+  });
+  assert.equal(composerHistoryDirection(key("ArrowUp"), "", 0, 0, false), "up");
+  assert.equal(composerHistoryDirection(key("ArrowUp"), "one\ntwo", 5, 5, false), null);
+  assert.equal(composerHistoryDirection(key("ArrowUp"), "one\ntwo", 2, 2, false), "up");
+  assert.equal(composerHistoryDirection(key("ArrowDown"), "one\ntwo", 2, 2, false), null);
+  assert.equal(composerHistoryDirection(key("ArrowDown"), "one\ntwo", 5, 5, false), "down");
+  assert.equal(composerHistoryDirection(key("ArrowUp"), "text", 0, 2, false), null);
+  assert.equal(composerHistoryDirection(key("ArrowUp"), "", 0, 0, true), null);
+  assert.equal(composerHistoryDirection(key("ArrowUp", { isComposing: true }), "", 0, 0, false), null);
+  assert.equal(composerHistoryDirection(key("ArrowUp", { shiftKey: true }), "", 0, 0, false), null);
+  assert.equal(composerHistoryDirection(key("Enter"), "", 0, 0, false), null);
 });
 
 test("Chief Director keeps equal-time decisions in source request order", () => {
@@ -1053,6 +1141,71 @@ test("Director creation terminology no longer uses Welcome in the renderer UI", 
     assert.match(source, /"Project chat"/);
     assert.match(source, /"Pack chat"/);
     assert.match(source, /"Project agent"/);
+});
+
+test("Pack delete confirmations use a full readable row at narrow and wide sizes", async (t) => {
+  const edge = path.join(
+    process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+    "Microsoft", "Edge", "Application", "msedge.exe",
+  );
+  if (process.platform !== "win32" || !(await access(edge).then(() => true, () => false))) {
+    t.skip("Microsoft Edge is not available.");
+    return;
+  }
+  const profile = path.resolve("test", "artifacts", `pack-delete-layout-${randomUUID()}`);
+  await mkdir(profile, { recursive: true });
+  try {
+    const browser = await chromium.launchPersistentContext(profile, {
+      executablePath: edge, headless: true,
+      env: { ...process.env, TEMP: profile, TMP: profile },
+      args: ["--disable-background-networking", "--no-first-run", "--no-default-browser-check"],
+    });
+    try {
+      const page = browser.pages()[0] ?? await browser.newPage();
+      await page.setContent(`<main style="container-type:inline-size">
+        ${["pack-sheet-header", "pack-creator-header"].map((header) => `
+          <header class="${header}">
+            <div class="pack-sheet-identity"><h1>Fluent UI System Icons</h1></div>
+            <div class="pack-sheet-header-actions"><button>Delete Pack</button></div>
+            <div class="pack-library-delete-confirmation" role="group">
+              <span>Delete Fluent UI System Icons? This removes its downloaded files.</span>
+              <div class="pack-library-delete-actions"><button>Delete</button><button>Cancel</button></div>
+            </div>
+          </header>`).join("")}
+        </main>`);
+      await page.addStyleTag({ content: readFileSync("src/renderer/styles.css", "utf8") });
+      await page.addStyleTag({ content: readFileSync("src/renderer/pack-creator.css", "utf8") });
+      for (const width of [320, 600, 1100]) {
+        await page.setViewportSize({ width, height: 900 });
+        const rows = await page.locator(".pack-library-delete-confirmation").evaluateAll((elements) =>
+          elements.map((element) => {
+            const rect = element.getBoundingClientRect();
+            const header = element.parentElement!.getBoundingClientRect();
+            const copy = element.querySelector("span")!.getBoundingClientRect();
+            const actions = element.querySelector(".pack-library-delete-actions")!.getBoundingClientRect();
+            const identity = element.parentElement!.firstElementChild!.getBoundingClientRect();
+            return {
+              fullWidth: Math.abs(rect.width - header.width) <= 1,
+              belowIdentity: rect.top >= identity.bottom,
+              copyWidth: copy.width,
+              contained: actions.right <= rect.right && actions.bottom <= rect.bottom,
+              overflow: element.scrollWidth > element.clientWidth,
+            };
+          }));
+        for (const row of rows) {
+          assert.equal(row.fullWidth, true, `${width}px: ${JSON.stringify(row)}`);
+          assert.equal(row.belowIdentity, true, `${width}px: ${JSON.stringify(row)}`);
+          assert.ok(row.copyWidth >= Math.min(width - 64, 320), `${width}px: ${JSON.stringify(row)}`);
+          assert.equal(row.contained, true, `${width}px: ${JSON.stringify(row)}`);
+          assert.equal(row.overflow, false, `${width}px: ${JSON.stringify(row)}`);
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true });
+  }
 });
 
 test("Director exposes confirmed hierarchy, delete, and creation-screen actions", () => {

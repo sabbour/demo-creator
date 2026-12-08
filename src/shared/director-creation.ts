@@ -130,6 +130,13 @@ export type DirectorCreationPrepareResult =
   | DirectorCreationClarification
   | DirectorCreationInformation;
 
+export interface DirectorCreationUserMessage {
+  text: string;
+  sentAt: string;
+}
+
+export const MAX_DIRECTOR_CREATION_MESSAGES = 50;
+
 export interface DirectorCreationState {
   schemaVersion: 1;
   lifetimeId: string;
@@ -142,6 +149,8 @@ export interface DirectorCreationState {
   modelId: string;
   createdAt?: string;
   draft: string;
+  /** Every user message sent for this attempt, oldest first. `draft` is the latest one. */
+  messages?: DirectorCreationUserMessage[];
   proposal: DirectorCreationProposal | null;
   details: DirectorCreationNeedsDetails | null;
   message: string;
@@ -255,6 +264,10 @@ export const directorCreationStateSchema: z.ZodType<DirectorCreationState> =
     modelId: z.string().min(1),
     createdAt: z.string().datetime().optional(),
     draft: z.string().max(16_384),
+    messages: z.array(z.strictObject({
+      text: z.string().max(16_384),
+      sentAt: z.string().datetime(),
+    })).max(MAX_DIRECTOR_CREATION_MESSAGES).optional(),
     proposal: z.union([directorProjectProposalSchema, directorPackProposalSchema]).nullable(),
     details: directorCreationNeedsDetailsSchema.nullable(),
     message: z.string().max(16_384),

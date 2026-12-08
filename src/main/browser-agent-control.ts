@@ -597,6 +597,7 @@ export class BrowserAgentControl {
   private browserId: string | null = null;
   private browser: Browser | null = null;
   private readonly connections = new Map<string, Browser>();
+  private readonly attachingTargets = new Map<string, number>();
   private error: string | null = null;
   private iconCandidatePage: Page | null = null;
   private iconCandidates = new Map<string, ElementHandle<Element>>();
@@ -1082,10 +1083,31 @@ export class BrowserAgentControl {
     return buildInventoryDiscoveryResult(stored);
   }
 
+  /** True while an opened browser connects, before state reports it as shared. */
+  isAttachingTarget(browserId: string): boolean {
+    return (this.attachingTargets.get(browserId) ?? 0) > 0;
+  }
+
   async attachTarget(
     target: BrowserAgentTarget,
     agentOpened = true,
     isCurrent: () => boolean = () => true,
+  ): Promise<BrowserAgentState> {
+    const id = target.browserId;
+    this.attachingTargets.set(id, (this.attachingTargets.get(id) ?? 0) + 1);
+    try {
+      return await this.attachTargetNow(target, agentOpened, isCurrent);
+    } finally {
+      const remaining = (this.attachingTargets.get(id) ?? 1) - 1;
+      if (remaining > 0) this.attachingTargets.set(id, remaining);
+      else this.attachingTargets.delete(id);
+    }
+  }
+
+  private async attachTargetNow(
+    target: BrowserAgentTarget,
+    agentOpened: boolean,
+    isCurrent: () => boolean,
   ): Promise<BrowserAgentState> {
     let browser = this.connections.get(target.browserId);
     if (browser && !browser.isConnected()) browser = undefined;

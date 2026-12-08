@@ -559,6 +559,7 @@ function createMounted(options: {
   listPackWorkspaces?: PackCreatorOptions["api"]["listPackWorkspaces"];
   listPackIconCollectionDrafts?: PackCreatorOptions["api"]["listPackIconCollectionDrafts"];
   deletePack?: PackCreatorOptions["api"]["deletePack"];
+  onPackDeleted?: PackCreatorOptions["onPackDeleted"];
   startPackCreationTask?: PackCreatorOptions["api"]["startPackCreationTask"];
   continuePackCreationTask?: PackCreatorOptions["api"]["continuePackCreationTask"];
   stopPackCreationTask?: PackCreatorOptions["api"]["stopPackCreationTask"];
@@ -859,6 +860,7 @@ function createMounted(options: {
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
     ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
     ...(options.onPackLibraryChange ? { onPackLibraryChange: options.onPackLibraryChange } : {}),
+    ...(options.onPackDeleted ? { onPackDeleted: options.onPackDeleted } : {}),
     ...(options.onAcceptedPackChange ? { onAcceptedPackChange: options.onAcceptedPackChange } : {}),
     ...(options.onFocusPackChat ? { onFocusPackChat: options.onFocusPackChat } : {}),
     ...(options.onBeforeCanvasEdit ? { onBeforeCanvasEdit: options.onBeforeCanvasEdit } : {}),
@@ -3581,6 +3583,57 @@ test("Pack rows delete through an inline confirmation", async (t) => {
   await flushPromises();
   assert.deepEqual(deleted, ["workspace-delete-ui"]);
   assert.doesNotMatch(mounted.root.textContent, /Azure IconsComponent Pack/u);
+});
+
+for (const kind of ["component", "icons"] as const) {
+  test(`deleting the open ${kind} Pack clears its workspace before refresh and navigation`, async (t) => {
+    const snapshot = kind === "component" ? makeSnapshot("workspace-delete", 1, null) : makeIconSnapshot();
+    const events: string[] = [];
+    let deleted = false;
+    let guard: (() => Promise<boolean>) | null = null;
+    const mounted = createMounted({
+      getPackWorkspace: async () => kind === "component" && !deleted
+        ? snapshot as PackWorkspaceSnapshotV1 : null,
+      getPackIconCollection: async () => kind === "icons" && !deleted
+        ? snapshot as PackIconCollectionWorkspaceSnapshotV2 : null,
+      deletePack: async () => { deleted = true; events.push("delete"); return true; },
+      onWorkspaceChange: (value) => { if (!value) events.push("clear"); },
+      onPackLibraryChange: () => { if (deleted) events.push("refresh"); },
+      registerExitGuard: (value) => { guard = value; },
+      onPackDeleted: async () => {
+        events.push("navigate");
+        assert.ok(guard);
+        assert.equal(await guard(), true, "Deletion must release the exit guard before navigation.");
+      },
+    });
+    t.after(mounted.dispose);
+    await flushPromises();
+    events.length = 0;
+    findByFocus(mounted.root, `delete-pack-${snapshot.workspaceId}`)!.click();
+    findByFocus(mounted.root, `confirm-delete-pack-${snapshot.workspaceId}`)!.click();
+    await flushPromises();
+    assert.deepEqual(events, ["delete", "clear", "refresh", "navigate"]);
+  });
+}
+
+test("failed Pack deletion keeps the workspace and does not navigate", async (t) => {
+  const snapshot = makeIconSnapshot();
+  let cleared = false;
+  let navigated = false;
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    deletePack: async () => { throw new Error("The Pack files are in use."); },
+    onWorkspaceChange: (value) => { if (!value) cleared = true; },
+    onPackDeleted: () => { navigated = true; },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  findByFocus(mounted.root, `delete-pack-${snapshot.workspaceId}`)!.click();
+  findByFocus(mounted.root, `confirm-delete-pack-${snapshot.workspaceId}`)!.click();
+  await flushPromises();
+  assert.equal(cleared, false);
+  assert.equal(navigated, false);
+  assert.match(mounted.root.textContent, /The Pack files are in use\./u);
 });
 
 test("Pack tabs use the canvas tab bar and the standard canvas controls stay in the header", async () => {

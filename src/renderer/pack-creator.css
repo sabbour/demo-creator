@@ -160,6 +160,13 @@
   margin-bottom: var(--size160);
 }
 
+.pack-creator-header > .pack-library-delete-confirmation,
+.pack-sheet-header > .pack-library-delete-confirmation {
+  box-sizing: border-box;
+  flex: 1 0 100%;
+  width: 100%;
+}
+
 .pack-creator:has(> .component-pack-editor-host) > .pack-creator-header {
   margin-bottom: var(--size120);
 }
@@ -1464,6 +1471,7 @@
   z-index: 8;
   top: 0;
   display: flex;
+  flex-wrap: wrap;
   min-height: 72px;
   align-items: center;
   justify-content: space-between;
