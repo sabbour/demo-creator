@@ -182,6 +182,43 @@ test("ComposerSettings displays the active Story mode", () => {
   }
 });
 
+test("ComposerSettings model trigger shows an icon unless busy or no model matches", () => {
+  const renderTrigger = (modelId: string, busy = false) => {
+    const html = renderToStaticMarkup(
+      React.createElement(ComposerSettings, {
+        state: {
+          models: [{
+            id: "gpt-4.1",
+            name: "GPT-4.1",
+            vendorGroup: "OpenAI",
+            supportsReasoningEffort: false,
+            supportedReasoningEfforts: [],
+          }],
+          modelId,
+          effort: "",
+          disabled: false,
+          busy,
+          onModel: () => {},
+          onEffort: () => {},
+        },
+      }),
+    );
+    return html.match(/<button[^>]*id="chat-model-trigger"[^>]*>[\s\S]*?<\/button>/u)?.[0] ?? "";
+  };
+
+  const selected = renderTrigger("gpt-4.1");
+  assert.match(selected, /class="model-provider-icon"/u);
+  assert.doesNotMatch(selected, /fui-Spinner/u);
+
+  const busy = renderTrigger("gpt-4.1", true);
+  assert.match(busy, /fui-Spinner/u);
+  assert.doesNotMatch(busy, /model-provider-icon/u);
+
+  const unmatched = renderTrigger("missing-model");
+  assert.doesNotMatch(unmatched, /model-provider-icon/u);
+  assert.doesNotMatch(unmatched, /fui-Spinner/u);
+});
+
 test("Story renderer sendChatRequest applies Autopilot snapshot/undoId without an unapplied diff card", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const { context, appended, appliedSnapshots, sendCalls, notices } = makeSendChatRequestHarness("autopilot");

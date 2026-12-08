@@ -3629,12 +3629,25 @@ summary:focus-visible {
 }
 
 #chat-model-trigger {
-  display: block;
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 0;
+  align-items: center;
+  gap: var(--size40);
+  overflow: hidden;
+}
+
+#chat-model-trigger .composer-trigger-label {
   min-width: 0;
   flex: 1 1 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+#chat-model-trigger .model-provider-icon,
+#chat-model-trigger .fui-Spinner {
+  flex: 0 0 auto;
 }
 
 #chat-mode-trigger {

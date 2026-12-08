@@ -10,6 +10,10 @@ Acceptance checks are Planned.
 See [Create a Pack from Director](#pack-56--create-a-pack-from-director-proposed).
 Acceptance is Planned.
 
+**Status of accepted Pack References in chat (CHAT-101):** Proposed.
+See [Accepted Pack References in chat](#accepted-pack-references-in-chat--proposed).
+Acceptance checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -165,6 +169,10 @@ Library intake remain available.
   proposal. Apply the current confirmation check to every promotion path,
   including automatic intake transitions. If intake is busy, show the
   blocker and keep the request. Do not stop or replace another owner.
+- Include the [confirmed Pack References](#accepted-pack-references-in-chat--proposed)
+  in the first Pack draft write. Keep them with that exact draft on retry
+  and recovery. Confirmation binds the References to the creation attempt,
+  not to the Director transcript or to a different draft.
 - Keep any intake browser access within the exact intake owner and its
   approved source scope. Use the existing browser sharing and site
   approval rules before access, and the existing request preparation and
@@ -201,6 +209,49 @@ Library intake remain available.
   is not evidence that the icon import succeeded. Keep intake messages and
   assistant suggestions out of owner input. The start grants no approval for
   tool actions, downloads, change sets, acceptance, or publication.
+
+### Accepted Pack References in chat — Proposed
+
+[CHAT-101](./chat-and-agent-ui.md#pack-references-in-chat--proposed) defines
+the picker, tags, exact selection, and creation review. Both accepted Pack
+kinds are References in Chief Director, Project or Prototype Chat, and
+Component Pack Chat.
+
+| Work the author requests | How the selected Pack is used |
+| --- | --- |
+| Create a Project in Director | Save each confirmed Icon Pack or Component Pack as an exact Project dependency under [PACK-30](#pack-ownership-and-project-dependencies--accepted). |
+| Use a Pack in Project or Prototype Chat | Include the selected Icon Pack or Component Pack in the request disclosure. An explicit **Use** action saves the Project dependency under PACK-30. |
+| Create a Pack in Director | Save all confirmed References in the new draft, including each `packId`, `version`, `contentHash`, `name`, and `kind`. Keep these authoring inputs separate from package dependencies. This applies to new Component Packs and new Icon Packs. |
+| Use a Pack in an existing Component Pack | Include the selected Icon Pack or Component Pack as an authoring Reference in the request disclosure. An accepted Icon Pack becomes a dependency only through the explicit pin action under [PACK-55](#pack-55--pack-to-pack-dependencies). A Component Pack remains Reference input; it does not become a package dependency. |
+
+On confirmation, Main passes the exact References to the creation service as
+structured input, not as names parsed from chat. For a Project, store the
+pin fields in `demo.yaml`; use the exact Library record for the displayed
+name and kind. For a Pack, keep the confirmed References on the draft.
+Only the existing dependency checks admit an Icon Pack as a Component Pack
+dependency. An Icon Pack draft does not gain package dependencies from
+these References.
+
+Create Prototypes inside an existing Project. Prototype Chat uses that
+Project's Pack dependencies and follows the same PACK-30 **Use** action.
+
+**Availability.** A draft authoring Reference does not block Library
+deletion. Dependency pins keep their existing deletion protections.
+Main revalidates the exact `(packId, version, contentHash)` when the author
+opens a draft with saved References, opens a Reference link, sends with a
+Reference, or invokes **Use** or pinning. Recheck immediately before any
+**Use** or pin write.
+If the version is missing or its hash differs, keep the Reference visible
+with its saved name and version and mark it **Unavailable**. Block opening
+that Library version and any Send, **Use**, or pin write that uses that
+Reference. Keep the draft and other selections. The author can remove the
+Reference, restore the exact version, or select a replacement explicitly.
+Never substitute a different version or changed content.
+
+A tag grants no access to source sites and attaches no Pack files. Use
+[CHAT-101](./chat-and-agent-ui.md#pack-references-in-chat--proposed) for exact
+metadata and summary disclosure. A tag is not approval to change a
+dependency, accept a Pack, or publish it.
 
 ### Chief Director Pack routing and files (Proposed)
 
@@ -944,12 +995,9 @@ pinned version. Keep the saved pin and its details. Never show another
 Pack or version as the match.
 
 **Chat `@` references — Proposed.** In Component Pack Chat, type `@` and
-select an accepted local icon Pack by name and version. If entries have the
-same name and version, show the Pack ID so the author can choose. The author
-does not enter a hash. On selection, the host binds a removable mention to
-the exact accepted Pack ID, version, and content hash. Keep that binding with
-the draft. Selection does not send a request or change a pin. Typing or
-pasting the label does not select a Pack.
+select an accepted local Icon Pack under
+[CHAT-101](#accepted-pack-references-in-chat--proposed). The author does not
+enter a hash. The host keeps the exact accepted pin with the draft.
 
 The host revalidates the binding at Send and before saving a pin. The
 existing request review shows the Pack and version. The agent receives the
@@ -1022,7 +1070,9 @@ inventory. Packs without dependencies keep their existing contracts.
 **Protect saved versions.** Show which saved drafts and accepted Pack
 versions depend on each exact version in the library. Recheck those
 dependents when deleting. Block deletion while a dependent still pins the
-version. An explicit upgrade changes the draft pin, reruns the build and
+version. A [draft authoring Reference](#accepted-pack-references-in-chat--proposed)
+is not a dependency pin and does not block deletion.
+An explicit upgrade changes the draft pin, reruns the build and
 affected comparisons, and requires fresh validation before a new accepted
 version. If an upgrade removes a referenced icon, name the icon and ask
 the author to choose a replacement or remove the reference. Keep the
@@ -2816,12 +2866,15 @@ late result after Stop, owner replacement, or window close.
 | Source access still needs its own approval (PACK-56). | Use a controlled source page. Confirm the type, then deny the required site or share approval. Inspect browser operations, disclosed input and downloads for zero unauthorized access. Allow the exact source and compare the disclosed input with the approved scope. Repeat with another Pack and verify the first Pack's grant and transcript are not reused. | Planned |
 | Icon Pack confirmation starts the reviewed import without a sidebar row (PACK-56/CHAT-95). | Request separate Azure and Fluent UI Icon Packs from `https://iconcloud.design` with a controlled source fixture. Hold the sidebar refresh or return stale rows. Confirm each exact import in its creation review; assert one tracked `pack-icons-chat` SDK session per draft, the disclosed payload with no intake transcript, and collection of the requested icons when source access is approved. Deny source access and assert no access or download. Confirm a Component Pack or an Icon Pack with no listed import and assert no owner turn. | Planned |
 | The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and recover the saved attempt. Verify that Director shows the original Pack and draft IDs and does not replay the import or create another Pack. Confirm the exact original draft and current input to start work again when no prior start exists. Race concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
+| Pack creation preserves all confirmed References (PACK-56/CHAT-101). | Tag Azure 1.0.0, Fluent UI System Icons 1.0.0, and an accepted Component Pack in one Director request. Confirm creation of a Component Pack. Compare all five fields for each tag in the review, creation request, and saved draft. Interrupt after the draft write and verify recovery opens the same draft with all three References, no duplicate Pack, and no automatic dependency. Then pin both Icon Packs under PACK-55 and verify the Component Pack stays a Reference and is not eligible for pinning. Repeat creation and recovery for an Icon Pack with a Component Pack Reference. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
 
 ### Pack ownership and Project dependencies — all checks Planned
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Projects use exact Library versions. | In a Project chat, use an existing Pack version. Save a newer ready version in Library and verify the pin and resolved content stay unchanged. Update the pin deliberately and verify **Used by** shows the new version. Delete the Project and verify the Pack and both saved versions remain in Library. | Planned |
+| Existing work uses tagged Packs according to kind (CHAT-101). | In an existing Project or Prototype, tag both Pack kinds and inspect the exact references in the disclosed request. Verify that an explicit **Use** saves both dependency pins. In an existing Component Pack, tag both kinds and inspect the disclosed references. Verify that the existing pin action accepts the selected Icon Pack and does not turn the Component Pack Reference into a dependency. | Planned |
+| Unavailable authoring References stay visible and cannot be used (CHAT-101). | Save an Icon Pack Reference on a draft without a dependency pin and delete its accepted Library version. Verify deletion succeeds. Reopen the draft and check the original name, version, and **Unavailable** state. In a second fixture, change the content hash while keeping the same ID and version. Test the Reference link, Send, Project **Use**, and a Component Pack pin write after the change. Verify no Library navigation to a substitute, no dispatch, and no dependency write. Restore the exact version and verify the original Reference resolves. Add a dependency pin and verify that deletion is blocked. | Planned |
 | Project References opens the exact accepted Pack version. | Link a component Pack and an icon Pack with identical display names and multiple versions. Reopen each link and verify the selected Pack ID, version, and hash. Try a draft, a missing version, and a hash mismatch. Verify none opens or replaces a saved link. Restore the exact version and verify the original link works. | Planned |
 | A missing dependency waits on Library work. | Request a missing Pack from a Project. Verify the build appears as a Pack child under Library, not under the Project, and the Project chat links to it. Check the Pack Canvas shows the Project and pending version. Fail the build and make a different version ready; verify dependent work remains blocked. Make the required version ready under the existing acceptance rules and verify it satisfies the dependency. | Planned |
 

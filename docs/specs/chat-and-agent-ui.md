@@ -40,6 +40,10 @@ confirm new Packs and Projects in Director. The requirements below propose
 how to deliver that interaction. Acceptance is Planned.
 See [Director chat and creation](#director-chat-and-creation--proposed).
 
+**Status of accepted Pack References in chat (CHAT-101):** Proposed.
+See [Pack References in chat](#pack-references-in-chat--proposed).
+Acceptance checks are Planned.
+
 **Status of the Chief Director Clear conversation amendment (CHAT-100):** Proposed.
 The author confirmed the requirements. See
 [Clear conversation](#clear-conversation--proposed). Acceptance checks are Planned.
@@ -435,8 +439,8 @@ the Project's parent chat. **New Prototype** creates a draft in that
 Project. When the author sends work for a Prototype, the Project agent starts
 a native child task bound to the exact draft. Show the Prototype and task
 status in Project Chat. Use the existing task transcript, reply, and Stop
-controls. Chief Director routes Prototype work to the Project; it does not
-start a Prototype worker or child task.
+controls. Chief Director routes Prototype work to the Project. Director
+does not create Prototypes or start a Prototype worker or child task.
 
 ### Conversation visibility and safe Pack switching — Proposed
 
@@ -1855,6 +1859,8 @@ and [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-han
   interaction, using actual Fluent UI 2 components under CHAT-46. Use one
   broad, rounded, white, bordered composer with a subtle shadow and a roomy,
   auto-growing text entry. Keep selected context chips above the composer.
+  Place [Pack Reference tags](#pack-references-in-chat--proposed) in the
+  composer's tag area next to the text entry.
   Put plus/context, mode, model/settings, microphone, and circular dark
   up-arrow Send/Stop controls in a compact bottom toolbar. Do not show an
   agent name or agent-name chip in Chat or the composer. Keep the actual role
@@ -2612,6 +2618,9 @@ implementation checks remain Planned.
   Selecting a mention does not send, apply, grant permissions, or expand
   context.
 
+  [CHAT-101](#pack-references-in-chat--proposed) adds accepted Pack References
+  to the shared picker. A Pack Reference is not an edition target.
+
   **Selected image References — Proposed.** The current renderer shows
   removable text-only mention tags. Selecting a retained image Reference
   through `@` or **Add to Chat** must also show its actual local image in a
@@ -2712,7 +2721,9 @@ implementation checks remain Planned.
   The representation is exact text, a URL with selected validated public
   metadata, reviewed authenticated page evidence, or a reference to exact
   validated SDK attachment bytes; it never includes a file path.
-  Do not include an empty `references` property. Preserve author mention order
+  Do not include an empty `references` property. Keep Pack References in
+  the separate `packReferences` field under
+  [CHAT-101](#pack-references-in-chat--proposed). Preserve author mention order
   in `editions`, remove duplicate target IDs, and resolve all IDs against one
   validated saved project. A Reference mention is context only and never
   changes the target list. Keep the saved stories limited to those target
@@ -2733,8 +2744,8 @@ implementation checks remain Planned.
   fresh disclosure and Send. Keep history and proposals within CHAT-60/61's
   session and target boundaries. Do not include other projects, editions,
   references, paths, files, or ambient context. M1 generation remains
-  description-only. Without resources, history, or a pending proposal, a
-  single-edition request remains exactly `{message, story}`.
+  description-only. Without resources, Pack References, history, or a
+  pending proposal, a single-edition request remains exactly `{message, story}`.
 
   Require this exact result shape with a bounded Markdown `message` and one
   strict generated Story per target:
@@ -3141,8 +3152,10 @@ Sends keep their contracts. See
 
 - **CHAT-92 — Restore the shared chat experience.** Use the shared composer
   and restore all earlier chat features. Restore the live model picker with
-  provider icons and accessible provider names where known, supported
-  model settings, local voice input,
+  provider icons and accessible provider names where known. Show the selected
+  model's provider icon beside its name on the model button below the text
+  entry. Use the generic model icon for an unknown provider. Restore
+  supported model settings, local voice input,
   and the existing **Premium requests** quota control. Keep the reported
   account usage units under [CHAT-56](#copilot-account-quota-indicator--proposed).
 
@@ -3156,19 +3169,24 @@ Sends keep their contracts. See
   **Premium requests** control in the composer footer controls, before the
   microphone, so it never overlaps the input.
 
-  Do not require the author to choose a target. The author sends the message
-  without a target, and the main-process Director chooses the Project or Pack
-  that handles it. Director picks in this order: an explicit `@` reference
-  used as a hint; a Project or Pack whose name the message contains; the open
-  Project; the first ready Pack. If none is ready, Director tells the author
-  to describe a new Project or Pack to create. Show no target picker and no
-  "No verified target" state. Creating a Project or Pack still needs explicit
-  confirmation under CHAT-93. Owner binding, owner epoch, readiness, and
-  approval checks are unchanged and run on the chosen owner. `@` references
-  stay optional context and never decide the route alone. Keep the setup draft separate from each owner draft. Restore the connection
-  to the existing service when Director lacks a control's app-to-service
-  path. Keep each feature's existing prerequisites; if a control cannot
-  act in setup or for the current target, show why.
+  The author can start without selecting a target. After CHAT-93 resolves
+  an existing-work request, Main uses the author's choice on an in-chat
+  route card for that request. Without a choice, use the open Project or
+  active Pack when it is the one eligible owner and the request fits it.
+  A name in prose helps Main ask a focused question. It does not select
+  an owner. [Pack References](#pack-references-in-chat--proposed) are inputs,
+  not routing hints, even when a tag and a Project share a name.
+
+  If two Projects are eligible, a shared name leaves the scope unclear,
+  or the prose names more than one possible owner, ask the author to
+  choose on a route card before preparing or sending to any owner. If
+  no owner is eligible, explain why and offer setup where appropriate.
+  Use no standing target picker and no fallback to the first ready Pack.
+  Owner binding, owner epoch, readiness, and approval checks still run on
+  the chosen owner. Keep the setup draft separate from each owner draft.
+  Restore the connection to the existing service when Director lacks a
+  control's app-to-service path. Keep each feature's existing prerequisites;
+  if a control cannot act in setup or for the current target, show why.
 
 - **CHAT-93 — Describe and confirm creation in Director.** Accept an
   explicit new Project or Pack request in the Director composer without
@@ -3177,18 +3195,16 @@ Sends keep their contracts. See
   confirmation, cancellation, Stop, Retry, and errors as A2UI cards under
   CHAT-69. Keep the relevant Canvas bound under CHAT-70.
 
-  **Resolve intent before loading owner context.** Use the current
-  message and any explicit in-chat route choice. A clear request for a
+  **Resolve intent before loading owner context.** A clear request for a
   new Project or Pack takes the setup route even when an existing owner
-  is selected. Keep that selection and its draft intact. Resolve and
-  prepare the selected owner only for an unambiguous owner request.
-  A name match or model suggestion does not select an owner. If it is
-  unclear whether the author wants a new workspace or work in an existing
-  one, ask before preparing either route. Keep clarification free of
-  owner context. If clarification uses a model, first
-  disclose the current message and any explicitly included setup fields
-  and send only those inputs on the author's Send. For an information
-  question about creation, answer without proposing creation.
+  is active. Keep that owner and its draft intact. For an existing-work
+  request, resolve its owner under CHAT-92 before preparing owner input.
+  If the message does not distinguish creation from existing work, ask
+  the author to choose on an in-chat route card before preparing either
+  route. Keep clarification free of owner context. If clarification uses
+  a model, first disclose the current message and any explicitly included
+  setup fields. Send only those inputs on the author's Send. For an
+  information question about creation, answer without proposing creation.
 
   Prepare setup under CHAT-73. Disclose the exact setup input before the
   author sends it. Include the current message and disclosed setup values
@@ -3204,6 +3220,8 @@ Sends keep their contracts. See
   stays read-only until the author explicitly confirms execution under
   CHAT-95. Pack-specific review and intake follow
   [PACK-56](./product-packs.md#pack-56--create-a-pack-from-director-proposed).
+  Include the author's exact [Pack References](#pack-references-in-chat--proposed)
+  in setup disclosure and creation confirmation, not other owners' References.
 
 - **CHAT-94 — Create a Project in the chosen location.** Show and validate
   the Project name and description using the existing CHAT-55 requirements.
@@ -3224,6 +3242,11 @@ Sends keep their contracts. See
   warnings separately. The Project starts with normal Project and edition
   ownership. Creation does not generate a Story or send the setup request
   to the new Project.
+
+  Save the confirmed Pack References as Project dependencies in the first
+  `demo.yaml` write. Show them in Project References when the Project opens.
+  Follow the [Project Pack reference contract](./demo-authoring-pipeline.md#project-pack-references--accepted);
+  do not copy Pack assets or add edition links.
 
   **First Project write.** After asynchronous path validation and durable
   target save complete, Main checks the exact proposal revision, attempt,
@@ -3305,6 +3328,87 @@ accepted Pack version stays read-only and existing Project pins stay intact.
   not authorize a queued or interrupted start on restart. Reopen the
   recorded result, or show the interruption and require fresh disclosure
   and confirmation before retrying.
+
+##### Pack References in chat — Proposed
+
+**CHAT-101.** An author tags an accepted Pack as a Reference to use it in a
+Project, Prototype, or Pack. A pin identifies one exact accepted version by
+Pack ID, version, and package content hash. Tagging a Pack does not select
+the workspace that handles the message.
+
+**Current behavior.** [Director's `@` picker](../../src/renderer/index.ts#L18020)
+uses [workspace options](../../src/renderer/director-composer.ts#L703),
+inserts plain `@` text, and switches the message
+target. The [workspace list](../../src/main/director-ipc.ts#L147) also includes
+owners recovered from history. For an existing Component Pack draft, Director
+has a separate accepted Icon Pack attachment control. The
+[setup path](../../src/renderer/index.ts#L17843) does not pass those
+selections to creation. The [shared picker](../../src/renderer/index.ts#L8031)
+offers editions and project References in Project and Prototype Chat.
+Component Pack Chat offers accepted Icon Packs and shows removable tags
+without links.
+
+**Picker.** In Chief Director, `@` offers accepted Icon Packs and Component
+Packs from Library, even when no workspace is open. Keep Project and Pack
+workspaces, draft and intake records, and timeline history out of the picker.
+Project and Prototype Chat offer both Pack kinds alongside their existing
+edition and Reference choices. Component Pack Chat offers both kinds as
+References; [the Pack specification](./product-packs.md#accepted-pack-references-in-chat--proposed)
+defines which kind can become a dependency. Icon Pack Chat does not gain a
+Pack picker in this amendment.
+
+Use CHAT-54's floating, scrollable suggestion list and keyboard controls.
+Within each `.director-slash-picker` and `@` suggestion row, start the icon
+or badge at the left edge. Left-align the name and metadata next to it.
+For a Pack, show its name, version, kind, and the count of icons or
+components. Show one row per exact pin and keep distinct versions separate.
+Show the Pack ID when name and version match another Pack. The author can
+select multiple Packs in one message, for example **Azure 1.0.0** and
+**Fluent UI System Icons 1.0.0**.
+
+**Composer.** Insert the readable `@Label` at the caret in the native
+plain-text `textarea`. Show a distinct pill for each selected Pack in a
+tag area next to the `textarea`. Each pill shows its name and version
+and has a named **Open** link and a separate named **Remove** button.
+Open the exact accepted Library version by its pin and keep the chat draft.
+
+Bind the Pack to the inserted label's text range. If an edit or paste
+changes or overwrites that label, clear its binding and pill and keep
+the edited text. Typing or pasting a label never creates a binding.
+**Remove** clears only the bound occurrence and its pill. Keep all
+other text and tags. Return focus to the text entry. Keep the caret
+at the same point in the remaining text, or at the start of the removed
+label if the caret was inside it.
+
+Support keyboard and pointer selection, opening, and removal. Return focus
+to the text entry after picker selection. Enter during input method editor
+(IME) composition does not send. Enter on **Open** or **Remove** activates
+that control, not Send. None of these tag actions sends a request.
+
+**Send and creation.** Keep each selected Pack's `packId`, `version`,
+`contentHash`, `name`, and `kind` with the draft, separate from the label
+in the text entry. Main binds these fields in a dedicated optional
+`packReferences` array in its request snapshot and Send input. Each entry
+contains those fields and a bounded text `summary` if the author selects
+one. Disclose exactly those fields and send them as shown. Pack tags
+attach no Pack files or bytes. A change to `packReferences` invalidates a
+prepared request and requires fresh disclosure and Send.
+
+Under CHAT-54, keep the existing strict `references` union for ordinary
+References. A single-edition request with a Pack tag alone adds
+`packReferences` to `{message, story}`. A batch adds it to
+`{message, editions}` alongside any ordinary `references`. One edition with
+both kinds still uses a one-edition batch. Omit `packReferences` when no Packs
+are selected. Keep the legacy request shapes and strict result schemas.
+
+For Director creation of a Project or Pack, show the selected Pack
+References in the review and keep the exact set with the saved attempt.
+Main rechecks that set before writing the Project or Pack. A change to the
+set requires a new review and confirmation.
+Follow the [Pack Reference availability rules](./product-packs.md#accepted-pack-references-in-chat--proposed).
+An unavailable selection blocks the affected creation as well as Send.
+Selecting, opening, or removing a tag grants no access and leaves saved
+dependencies unchanged.
 
 ##### Clear conversation — Proposed
 
@@ -4523,7 +4627,8 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   must match one requested target exactly once, and each Story must pass the
   existing Story schema. The Markdown `message` also has a 16,000-character
   limit. Reject unrequested fields. The single-edition, no-resource prompt
-  uses `{message, story}` plus CHAT-60/61's optional `history` and `proposal`.
+  uses `{message, story}` plus CHAT-60/61's optional `history` and `proposal`,
+  and CHAT-101's optional `packReferences`.
   Under CHAT-57, M1 **Generate draft**
   keeps its description-only input and bounded Markdown stream, but uses a
   strict discriminated response instead: `{ "kind": "question", "message":
@@ -5410,9 +5515,10 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Director restores all earlier chat features (CHAT-92). | Compare Director with the earlier shared chat controls. Select models with known and unknown providers, exercise model settings, dictate and edit without sending, and inspect reported and unavailable Premium requests quota. Exercise readiness, keyboard Send, mode, permissions, context selection and removal, request details, activity, Stop and recovery. Change targets and check that drafts and dictation stay isolated. | Planned |
-| Creation intent is resolved before any owner context is prepared (CHAT-93). | Send clear new Project and new Pack requests with no owner selected, then with an existing Project and an existing Pack selected. Inspect the setup disclosure and model payload for each. Send an ambiguous create-or-update request and verify clarification. For both creation and clarification, assert zero owner preparation calls and no owner files, references, grants, or transcripts in any payload. Verify that a clear update uses the selected owner's exact disclosure and that an information question starts no creation. | Planned |
+| Director restores all earlier chat features (CHAT-92). | Compare Director with the earlier shared chat controls. Select models with known and unknown providers. Check the provider icon or generic icon on the model button and the accessible provider name in the picker when known. Exercise model settings, dictate and edit without sending, and inspect reported and unavailable Premium requests quota. Exercise readiness, keyboard Send, mode, permissions, context selection and removal, request details, activity, Stop and recovery. Change targets and check that drafts and dictation stay isolated. | Planned |
+| Director resolves intent and owner before preparing owner context (CHAT-92/93). | Try clear Project and Pack creation with and without an active owner. Inspect the setup disclosure and model input for inherited content and assert zero owner preparation calls. Try an ambiguous create-or-update request, two eligible Projects, a Pack tag that shares a Project name and leaves the target unclear, and prose that matches several owners. Verify that Director asks on a route card and prepares or sends to no owner before the choice. Choose an eligible owner and verify exact disclosure for that owner, with the Pack tag included solely as a Reference. With one eligible, unambiguous active owner, verify routing without a card. Verify that an information question starts no creation. | Planned |
 | Project creation uses the confirmed details and selected parent (CHAT-94). | Enter incomplete and invalid details, then valid details and a path in Chat. Verify no picker before confirmation. Cancel the picker and check that nothing was written and the draft remains. Confirm again and pick a different parent. Verify one new child in that parent, the exact saved details, the Default edition, ownership and recent Project entry. Verify the new Project receives no automatic Story request or setup transcript. | Planned |
+| Director Pack tags stay separate from routing and survive Project creation (CHAT-101). | Tag Azure 1.0.0 and Fluent UI System Icons 1.0.0 with no workspace open and again with an unrelated owner active. Verify the tags leave the routing context intact and setup prepares no owner. Compare all five fields for both tags in the confirmed request. Open the created Project and inspect its saved dependencies and Reference links. Add a newer version and verify both original pins still resolve. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
 | Each confirmed attempt creates at most one owner (CHAT-93/94). | Submit the same action concurrently. Race an edit, Stop or context retirement against a pending response, picker or commit. Interrupt after a commit but before the reply, then restart. Verify no stale write, one owner when commit completes, no replay, and recovery against the saved attempt. Fail metadata after commit and verify retry repairs metadata without creating a second owner. | Planned |
 | Project Stop and the first write have one order (CHAT-94). | Hold the durable target save, press Stop, then finish the save. Verify that the exact target has no child directory and the draft remains. Invert the order: let the guarded first write start before Stop and finish a valid commit. Verify Director reports the one created Project at the chosen target. | Planned |
 | Plan confirmation starts the disclosed owner session (CHAT-95). | Propose work for a verified existing owner with a different owner selected. Verify the review names the intended owner, agent and exact input. Decline or change the reviewed input and assert no session starts from that review. Confirm the current review twice and assert one SDK session with the selected owner profile and reviewed first turn, without a separate Send. | Planned |
@@ -5624,6 +5730,9 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
 | Navigation respects project and edition ownership (CHAT-53, amended CHAT-48/49). | Open project details and References, then open edition-owned Editor review regions and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: Type `@` and confirm that the small scrollable suggestion list appears directly, without a dropdown or select control. Use enough items to verify scrolling. Select an item by pointer and keyboard; confirm that its removable mention tag appears, its readable label is inserted at the caret, and focus returns to the composer. Use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
+| Pack Reference tags identify and open exact accepted versions in all three composers (CHAT-101). | Seed Library with both Pack kinds, distinct versions, identical display names, stale intakes, and timeline-only Pack rows. In Director, Project or Prototype Chat, and Component Pack Chat, verify the applicable options. Check that each exact pin appears once, drafts stay out, and badges, names, and metadata align left. Check the same alignment for Director slash rows. Select using keyboard and pointer. Open each tag and compare its Library destination with the selected pin. Return to the draft, remove one tag, and verify the other tag and prose remain. Verify no model call or dependency write from these actions. | Planned |
+| Text edits and tag controls preserve the draft without sending (CHAT-101). | In each composer, bind three tags and type an unbound copy of the third label. Edit the first bound label and paste identical text over the second. Check that both affected pills and bindings clear, the edited text remains, and the third tag stays bound. Press Enter during input method composition. Press Enter with focus on the third tag's **Open**, return to the composer, and press Enter on its **Remove** control. Assert zero Sends and check each control's action. On removal, verify that the unbound copy and other prose stay, and that focus and caret return to the same point in the remaining text or to the start of the removed label. | Planned |
+| Pack References and ordinary References use separate input fields (CHAT-54/101). | Use a fake SDK. Select one edition, an ordinary text Reference, and a Pack tag. Compare disclosure, Main's snapshot, and actual Send input. Verify one edition, the unchanged text representation in `references`, and the exact Pack metadata and selected summary in `packReferences`. Assert zero Pack file reads for attachment and zero Pack attachments. Verify a Pack-only single-edition request uses `{message, story, packReferences}`, and requests without either kind keep the exact `{message, story}` or `{message, editions}` shape. Reject an unknown result field and require fresh disclosure and Send after a change to the selected Pack. | Planned |
 | Selected image References show real thumbnails before Send (CHAT-54). | Offline renderer and recording-model fixtures: retain a synthetic clipboard PNG, select it through a mention and Add to Chat, and assert that the rendered image source matches the trusted preview result. Verify one tile per ID, readable duplicate-name context, uncropped fitting, wrapping, concise scope, loading/error states, and no document/video preview generation. With Copilot unavailable or an incompatible-image model selected, assert that the local image still appears, existing Send capability checks remain unchanged, and selection/preview causes zero model requests. | Planned |
 | Image tiles preserve selection, representation, and shared-viewer behavior (CHAT-54). | Offline behavioral fixtures: distinguish saved-notes mentions from explicit image-content selection; select the same Reference through both paths and duplicate mentions, then remove its tile. Assert cleared matching selections/tokens, preserved unrelated text, other targets, library bytes and links, and composer focus. Open both library and composer thumbnails by pointer and keyboard into the shared viewer. Delay preview responses across removal, rename, version/identity change, rerender, and a same-version project-path switch; assert no stale image or wrong-owner result. Reuse the expanded-viewer checks under PIPE-RESOURCE-6/14. | Planned |
 | Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{message, editions}` result; reject missing, duplicate, extra, or invalid results as a whole, a missing or oversized `message`, and unknown top-level fields. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |

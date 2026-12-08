@@ -183,7 +183,9 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
       "aria-busy": id === "chat-model-trigger" && state.busy ? "true" : undefined },
       id === "chat-model-trigger" && state.busy
         ? h(Spinner, { size: "extra-tiny", "aria-hidden": true })
-        : null,
+        : id === "chat-model-trigger" && model
+          ? h(ProviderIcon, { modelId: model.id })
+          : null,
       h("span", { className: "composer-trigger-label" }, label)));
   const packControls = state.packControls;
   const toolPermissions = state.toolPermissions;
