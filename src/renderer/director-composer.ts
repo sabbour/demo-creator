@@ -149,16 +149,39 @@ export function directorTimelineBrowserRow(
     row.browserActivity?.ownerId === entry.ownerId) ?? null;
 }
 
+const DIRECTOR_ACTIVE_ENTRY_STATUSES: ReadonlySet<DirectorTimelineEntry["status"]> = new Set([
+  "checking",
+  "queued",
+  "running",
+  "needs-you",
+  "unknown",
+]);
+
+// A cleared conversation hides finished requests from before the reset. Active
+// requests, requests that wait for project approval, and requests that
+// reported after the reset stay visible.
+function directorEntryVisibleAfterReset(entry: DirectorTimelineEntry, resetAt: string): boolean {
+  const reset = Date.parse(resetAt);
+  return Date.parse(entry.createdAt) > reset ||
+    Date.parse(entry.updatedAt) > reset ||
+    DIRECTOR_ACTIVE_ENTRY_STATUSES.has(entry.status) ||
+    Boolean(entry.projectCandidate);
+}
+
 export function directorVisibleTimelineEntries(
   entries: readonly DirectorTimelineEntry[],
   creation: DirectorCreationState | null,
+  resetAt: string | null = null,
 ): DirectorTimelineEntry[] {
-  if (!creation || creation.status === "created") return [...entries];
+  const current = resetAt
+    ? entries.filter((entry) => directorEntryVisibleAfterReset(entry, resetAt))
+    : [...entries];
+  if (!creation || creation.status === "created") return current;
   const creationMessages = new Set([
     creation.draft.trim(),
     creation.result?.nextAction?.requestText.trim() ?? "",
   ].filter(Boolean));
-  return entries.filter((entry) =>
+  return current.filter((entry) =>
     !creationMessages.has(entry.userMessage.trim()) ||
     !entry.startKey?.includes(creation.attemptId));
 }
@@ -244,8 +267,17 @@ export function directorChatTimelineItems(
   entries: readonly DirectorTimelineEntry[],
   decisions: readonly DirectorDecisionRecord[],
   creationMessages: readonly DirectorCreationUserMessageItem[] = [],
+  resetAt: string | null = null,
 ): DirectorChatTimelineItem[] {
+  const visibleCreationMessages = resetAt
+    ? creationMessages.filter((message) => Date.parse(message.createdAt) > Date.parse(resetAt))
+    : creationMessages;
   const chronologicalDecisions = decisions
+    .filter((decision) =>
+      !resetAt ||
+      Date.parse(decision.createdAt) > Date.parse(resetAt) ||
+      decision.state === "pending" ||
+      decision.state === "resolving")
     .map((decision, index) => ({ decision, index }))
     .sort((left, right) =>
       Date.parse(left.decision.createdAt) - Date.parse(right.decision.createdAt) ||
@@ -257,7 +289,7 @@ export function directorChatTimelineItems(
       createdAt: entry.createdAt,
       entry,
     })),
-    ...creationMessages.map((message): DirectorChatTimelineItem => ({
+    ...visibleCreationMessages.map((message): DirectorChatTimelineItem => ({
       kind: "creation-message",
       createdAt: message.createdAt,
       message,

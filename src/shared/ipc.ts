@@ -519,6 +519,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     >,
   ): Promise<import("./director-creation.js").DirectorCreationState>;
   loadDirectorTimeline(): Promise<import("./director.js").DirectorTimelineSnapshot>;
+  clearDirectorConversation(): Promise<import("./director.js").DirectorTimelineSnapshot>;
   loadDirectorWorkers(): Promise<import("./director-workers.js").DirectorWorkerSnapshot>;
   startDirectorWorkerPlan(
     plan: import("./director-workers.js").DirectorWorkerPlan,

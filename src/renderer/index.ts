@@ -17709,8 +17709,41 @@ function renderContent(): void {
       fluentIcon("director", "director-title-icon"),
       textElement("h1", "Chief Director"),
     );
+    const clearConversation = button("Clear conversation", () => {
+      if (directorSendPending) return;
+      if (!window.confirm(
+        "Clear the Chief Director conversation? Chat messages are hidden. Work tracking, running work, child sessions, approvals, and open decisions are kept.",
+      )) return;
+      clearConversation.disabled = true;
+      void window.demoCreator.clearDirectorConversation()
+        .then((snapshot) => {
+          directorTimeline = snapshot;
+          directorPreparedSend = null;
+          directorCreation.prepared = null;
+          directorSendError = "";
+          setNotice("Chief Director conversation cleared. Work was kept.");
+          renderContent();
+        })
+        .catch((error: unknown) => {
+          setNotice(rendererErrorText(
+            error,
+            "Chief Director conversation could not be cleared.",
+          ), true);
+        })
+        .finally(() => { clearConversation.disabled = directorSendPending; });
+    }, {
+      className: "button button-quiet director-clear-conversation",
+    });
+    clearConversation.disabled = directorSendPending;
+    clearConversation.setAttribute(
+      "aria-label",
+      "Clear Chief Director conversation. Work is kept.",
+    );
+    const titleRow = document.createElement("div");
+    titleRow.className = "director-pane-title-row";
+    titleRow.append(threadTitle, clearConversation);
     threadHead.append(
-      threadTitle,
+      titleRow,
       textElement("p", "Coordinate work across Projects and Library."),
     );
     const thread = document.createElement("div");
@@ -17719,9 +17752,16 @@ function renderContent(): void {
     const visibleEntries = directorVisibleTimelineEntries(
       entries,
       directorCreation.state,
+      directorTimeline?.conversation.resetAt ?? null,
     );
-    const resolvedCreation = directorCreation.state?.status === "created"
-      ? directorCreation.state
+    const creation = directorTimeline?.conversation.resetAt &&
+        (!directorCreation.state?.createdAt ||
+          Date.parse(directorCreation.state.createdAt) <=
+            Date.parse(directorTimeline.conversation.resetAt))
+      ? null
+      : directorCreation.state;
+    const resolvedCreation = creation?.status === "created"
+      ? creation
       : null;
     if (resolvedCreation) {
       thread.append(renderDirectorCreationState(resolvedCreation));
@@ -17747,13 +17787,14 @@ function renderContent(): void {
       visibleEntries,
       directorDecisions?.decisions ?? [],
       creationMessages,
+      directorTimeline?.conversation.resetAt ?? null,
     );
     directorComposerHistory = composerHistoryEntries(timelineItems.flatMap((item) =>
       item.kind === "message" ? [item.entry.userMessage]
         : item.kind === "creation-message" ? [item.message.text]
         : []));
     if (!timelineItems.length) {
-      if (!directorCreation.state && !directorCreation.prepared) {
+      if (!creation && !directorCreation.prepared) {
         thread.append(directorMessage("Chief Director", "", directorSummaryText(), false));
       }
     } else {
@@ -17778,14 +17819,17 @@ function renderContent(): void {
             thread.append(directorMessage("Chief Director", "", item.message.reply, false));
           }
         } else {
-          thread.append(
-            directorMessage(
-              "You",
-              new Date(item.entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-              item.entry.userMessage,
-              true,
-            ),
-          );
+          // Clear conversation removes the request text but keeps the work.
+          if (item.entry.userMessage) {
+            thread.append(
+              directorMessage(
+                "You",
+                new Date(item.entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                item.entry.userMessage,
+                true,
+              ),
+            );
+          }
           thread.append(renderDirectorTimelineStatusCard(item.entry));
         }
       }
@@ -17797,8 +17841,8 @@ function renderContent(): void {
     if (directorCreation.prepared) {
       thread.append(renderDirectorCreationDisclosure(directorCreation.prepared));
     }
-    if (directorCreation.state && !resolvedCreation) {
-      thread.append(renderDirectorCreationState(directorCreation.state));
+    if (creation && !resolvedCreation) {
+      thread.append(renderDirectorCreationState(creation));
     }
     const workerCards = renderDirectorWorkerCards();
     if (workerCards) thread.append(workerCards);
@@ -18304,11 +18348,13 @@ function renderContent(): void {
   }
 
   function renderDirectorWorkerCards(): HTMLElement | null {
-      if (!directorWorkers.attempts.length) return null;
+      // Child sessions are durable work, so a cleared conversation keeps them all.
+      const attempts = directorWorkers.attempts;
+      if (!attempts.length) return null;
       const section = document.createElement("section");
       section.className = "director-worker-list";
       section.append(textElement("h2", "Child sessions"));
-      for (const attempt of directorWorkers.attempts.slice().sort((left, right) =>
+      for (const attempt of attempts.slice().sort((left, right) =>
         right.updatedAt.localeCompare(left.updatedAt))) {
         const proposal = directorWorkers.plans
           .find((plan) => plan.id === attempt.planId)?.workers

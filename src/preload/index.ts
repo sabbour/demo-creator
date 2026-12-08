@@ -523,6 +523,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke(directorCreationIpcChannels.stop, request),
   loadDirectorTimeline: () =>
     ipcRenderer.invoke(directorIpcChannels.loadTimeline),
+  clearDirectorConversation: () =>
+    ipcRenderer.invoke(directorIpcChannels.clearConversation),
   loadDirectorWorkers: () =>
     ipcRenderer.invoke(directorWorkerIpcChannels.list),
   startDirectorWorkerPlan: (plan) =>

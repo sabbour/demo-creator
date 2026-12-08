@@ -4479,6 +4479,20 @@ summary:focus-visible {
   display: block;
 }
 
+.director-pane-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.director-pane-title-row .director-pane-title {
+  flex: 1 1 auto;
+}
+
+.director-clear-conversation {
+  flex: 0 0 auto;
+}
+
 .director-pane-title {
   display: flex;
   min-width: 0;

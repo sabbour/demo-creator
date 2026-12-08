@@ -12,6 +12,7 @@ export const directorIpcChannels = {
   stop: "director:stop",
   retireProjectCandidate: "director:retire-project-candidate",
   loadTimeline: "director:load-timeline",
+  clearConversation: "director:clear-conversation",
   timelineChanged: "director:timeline-changed",
   generateQuickStarts: "director:generate-quick-starts",
   cancelQuickStarts: "director:cancel-quick-starts",
@@ -413,6 +414,11 @@ export interface DirectorTimelineSnapshot {
   revision: number;
   entries: DirectorTimelineEntry[];
   queue: DirectorQueueEntry[];
+  conversation: {
+    id: string;
+    generation: number;
+    resetAt: string | null;
+  };
 }
 
 export interface DirectorSendResult {

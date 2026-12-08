@@ -40,6 +40,10 @@ confirm new Packs and Projects in Director. The requirements below propose
 how to deliver that interaction. Acceptance is Planned.
 See [Director chat and creation](#director-chat-and-creation--proposed).
 
+**Status of the Chief Director Clear conversation amendment (CHAT-100):** Proposed.
+The author confirmed the requirements. See
+[Clear conversation](#clear-conversation--proposed). Acceptance checks are Planned.
+
 **Status of the Chief Director multi-worker amendment for Projects and Packs:** Accepted.
 See [Chief Director multi-worker coordination](#chief-director-multi-worker-coordination--accepted).
 Acceptance checks are Planned.
@@ -3297,6 +3301,60 @@ accepted Pack version stays read-only and existing Project pins stay intact.
   recorded result, or show the interruption and require fresh disclosure
   and confirmation before retrying.
 
+##### Clear conversation — Proposed
+
+**Clear conversation** starts a new Chief Director conversation. It removes
+the earlier Director messages. It keeps all saved work, and running work
+continues. Director uses a new Copilot session for each turn, so it keeps
+no chat memory between turns. After the reset, Director learns about
+current work from Main's saved work state. This amendment applies only to
+the Director conversation.
+[CHAT-63](#clear-chat-with-slash-command-autocomplete--proposed) continues
+to define `/clear` for Welcome Chat and Story Chat.
+
+- **CHAT-100 — Clear the Director conversation after confirmation.**
+  - **Start the action.** Show a **Clear conversation** button in the
+    Director conversation header. Disable the button while a Director
+    request is being sent.
+  - **Confirm first.** Before any change, ask the author to confirm in a
+    confirmation dialog. The dialog says that the messages are cleared and
+    that the Task board, Active work, decisions, Packs, Projects, and
+    approvals stay. **Cancel** changes nothing.
+  - **Refuse during a Director turn.** If a Director turn runs, Main does
+    not clear the conversation. It shows: "Chief Director is working on a
+    request. Wait until it is done, then clear the conversation." Owner
+    sessions that run in Projects or Packs do not block the reset.
+  - **Start a new conversation.** Main saves a new conversation ID,
+    generation, and reset time. The reset stays in effect after navigation,
+    reload, and app restart.
+  - **Remove the old messages.** Main removes the request text and
+    assistant updates from all Director timeline records in saved data.
+    Main keeps the records, because the Task board, approvals, and
+    duplicate-start checks use them.
+  - **Show only current work.** Hide finished records from before the
+    reset. Keep these items visible:
+    - Records that are still active
+    - Records that wait for Project approval
+    - Records that got an update after the reset, with only the new
+      updates
+    - Pending decisions
+    - All child sessions and worker attempts
+  - **Keep durable work.** The reset does not change, remove, or reorder
+    Task board tickets, Active work, queued work, decisions, Packs,
+    Projects, approvals, or saved creation attempts.
+  - **Keep running work connected.** The reset does not stop, restart, or
+    send to any owner session. Later status changes and results from
+    running work appear as new entries in the new conversation.
+  - **Rebuild context from saved state.** The next Director turn gets the
+    saved work context, the active requests, and the queue. Main does not
+    add a summary of the cleared messages.
+  - **Discard unconfirmed sends.** The reset discards prepared Director
+    sends that the author has not confirmed.
+  - **Handle failure.** If Main cannot save the reset, it restores the
+    earlier conversation and records and shows an error notice.
+  - **No decisions from the reset.** The reset does not approve, deny, or
+    answer any decision, and it does not retry any request.
+
 ##### Chief Director multi-worker coordination — Accepted
 
 The author gives Director an outcome that needs several pieces of work.
@@ -5353,6 +5411,18 @@ Failure and recovery checks remain Planned.
 | A start failure stays visible (CHAT-95). | Create a Pack, then fail SDK session creation. Verify Director shows the created Pack, Failed with the cause, and no success status for the import. Interrupt after dispatch but before acknowledgment and verify recovery does not repeat the turn. Restart with queued work and assert no new owner turn. | Planned |
 | Decisions and final outcomes alert once and honor independent switches (CHAT-97). | Save each combination of four switches. Deliver duplicate decisions, streaming events, inventory refreshes, and startup history. Then deliver terminal success and failure for Director, Project, and Pack runs. Verify one correct chime and popup per enabled switch, distinct sounds, owner text, click navigation, and an explicit unavailable-platform message. | Planned |
 | Sandbox progress is observed and stoppable (CHAT-99). | Exercise approval wait, sandbox start, byte progress with and without a known total, archive checking, terminal success, and explicit failure. Verify Pack Chat and Director show the same stage. Fail shared-page link resolution and verify no sandbox stage starts. Stop a chat-started icon download and verify it aborts, settles as stopped, and Director or Library navigation succeeds. Restart with a persisted running task and verify it loads as stopped. | Planned |
+
+### Director clear conversation acceptance
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| The reset asks for confirmation first (CHAT-100). | Select **Clear conversation**. Verify the confirmation dialog and that no model request starts. Select **Cancel** and verify that nothing changed. | Planned |
+| The reset clears the messages and survives restart (CHAT-100). | Exchange several Director messages, then confirm the reset. Verify that finished messages are gone. Restart the app and verify that they stay gone and that saved data has no old request text or assistant updates. | Planned |
+| The reset keeps durable work (CHAT-100). | Before the reset, create Task board tickets, queued and running work, decisions, Packs, Projects, and approvals. Confirm the reset and restart the app. Verify that nothing changed or moved. | Planned |
+| Running work stays connected and visible (CHAT-100). | Start owner sessions, then clear the conversation while they run. Verify that no session stops, that active records, pending decisions, and child sessions stay visible, and that later updates appear. | Planned |
+| Director rebuilds context from saved work state (CHAT-100). | After the reset, ask Director about current work. Verify that the turn gets the saved work context, active requests, and queue, and no summary of cleared messages. | Planned |
+| The reset is refused during a Director turn (CHAT-100). | Start a Director turn and try to clear the conversation. Verify the refusal message. Leave a prepared send unconfirmed, clear, and verify that it cannot be sent. | Planned |
+| A failed reset keeps the current conversation (CHAT-100). | Fail the save during the reset. Verify that the earlier conversation and records return and that an error notice appears. | Planned |
 
 ### Resource Chat acceptance (Planned)
 

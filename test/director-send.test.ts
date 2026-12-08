@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import {
   directorOwnerStreamEvent,
   directorPackTaskName,
   directorTimelineMaterialKey,
+  type DirectorCoordinationTurnRequest,
   type DirectorSendOwnerBinding,
   chooseDirectorTarget,
 } from "../src/main/director-send.js";
@@ -43,7 +44,7 @@ test("Director Pack entries show a pending browser approval blocker", async () =
     }),
     dispatchOwnerRequest: async () => ({ accepted: true }),
     pendingBrowserApproval: () => ({ origin: "https://icons.example.test" }),
-    runCoordinationTurn: async (turn) => {
+    runCoordinationTurn: async (turn: DirectorCoordinationTurnRequest) => {
       const state = turn.tools.find((tool) => tool.name === "director_get_work_state")!;
       const coordinate = turn.tools.find((tool) => tool.name === "director_coordinate_request")!;
       const snapshot = await state.handler!(undefined as never, {} as never) as {
@@ -272,13 +273,17 @@ test("Director tool calls can use Copilot while a Director turn is active", asyn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
 import {
   buildDirectorTargetOptions,
   directorTimelineActivityView,
+  directorChatTimelineItems,
+  directorVisibleTimelineEntries,
   DirectorDraftStore,
   shouldSendOnComposerKeydown,
 } from "../src/renderer/director-composer.js";
 import type { DirectorProjection, DirectorTargetRef } from "../src/shared/director.js";
+import type { DirectorDecisionRecord } from "../src/shared/director-decisions.js";
 
 function makeProjectOwner(overrides: Partial<DirectorSendOwnerBinding> = {}): DirectorSendOwnerBinding {
   return {
@@ -328,6 +333,334 @@ function makeIconPackOwner(
     claims: [{ id: `pack-workspace:${workspaceId}`, access: "write" }],
   });
 }
+
+test("Clearing Chief conversation persists while running work keeps reporting", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-clear-conversation-"));
+  const oldConversationId = "11111111-1111-4111-8111-111111111111";
+  const runningEntry = {
+    id: "entry-running",
+    requestId: "request-running",
+    sdkSessionId: "sdk-running",
+    ownerId: "proj-1",
+    ownerKind: "project" as const,
+    ownerLabel: "Checkout demo",
+    routeKey: "project:proj-1",
+    target: { kind: "project" as const, projectId: "proj-1", editionId: "ed-1" },
+    userMessage: "Continue the checkout demo.",
+    status: "running" as const,
+    assistantUpdates: [{
+      id: "update-running",
+      revision: 1,
+      statusLabel: "Progress",
+      message: "Old running progress text.",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    }],
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    canRemove: false,
+  };
+  const finishedEntry = {
+    ...runningEntry,
+    id: "entry-finished",
+    requestId: "request-finished",
+    sdkSessionId: "sdk-finished",
+    userMessage: "Summarize the old demo.",
+    status: "completed" as const,
+    assistantUpdates: [],
+    canRemove: true,
+  };
+  const finishedPackEntry = {
+    ...finishedEntry,
+    id: "entry-pack",
+    requestId: "request-pack",
+    sdkSessionId: "sdk-pack",
+    ownerId: "pack-1",
+    ownerKind: "pack" as const,
+    routeKey: "pack:pack-1",
+    userMessage: "Import the old icons.",
+    assistantUpdates: [{
+      id: "update-pack",
+      revision: 1,
+      statusLabel: "Completed",
+      message: "Old Pack result text.",
+      createdAt: "2026-12-01T10:00:00.000Z",
+    }],
+  };
+  try {
+    await writeFile(path.join(dir, "director-send-state.json"), JSON.stringify({
+      version: 1,
+      revision: 4,
+      entries: [finishedEntry, finishedPackEntry, runningEntry],
+      queue: [],
+      conversation: {
+        id: oldConversationId,
+        generation: 2,
+        resetAt: null,
+      },
+    }));
+    const options = {
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async () => ({
+        instructions: "",
+        payloadPreview: "",
+        summary: "",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => undefined,
+    };
+    const service = new DirectorSendService(options);
+    const cleared = await service.clearConversation();
+    assert.notEqual(cleared.conversation.id, oldConversationId);
+    assert.equal(cleared.conversation.generation, 3);
+    assert.equal(cleared.entries.length, 3);
+    assert.deepEqual(
+      cleared.entries.map((entry) => [entry.requestId, entry.status]),
+      [
+        [finishedEntry.requestId, "completed"],
+        [finishedPackEntry.requestId, "completed"],
+        [runningEntry.requestId, "unknown"],
+      ],
+    );
+    for (const entry of cleared.entries) {
+      assert.equal(entry.userMessage, "");
+      assert.deepEqual(entry.assistantUpdates, []);
+    }
+    const savedText = await readFile(path.join(dir, "director-send-state.json"), "utf8");
+    for (const oldText of [
+      "Continue the checkout demo.",
+      "Old running progress text.",
+      "Summarize the old demo.",
+      "Import the old icons.",
+      "Old Pack result text.",
+    ]) {
+      assert.equal(savedText.includes(oldText), false, oldText);
+    }
+    assert.deepEqual(
+      directorVisibleTimelineEntries(
+        cleared.entries,
+        null,
+        cleared.conversation.resetAt,
+      ).map((entry) => entry.requestId),
+      [runningEntry.requestId],
+    );
+
+    await service.recordOwnerEvent({
+      requestId: runningEntry.requestId,
+      ownerId: runningEntry.ownerId,
+      ownerEpoch: "proj-1:v1",
+      eventRevision: 1,
+      state: "completed",
+      statusLabel: "Completed",
+      message: "The running request finished after reset.",
+    });
+    const afterReport = await service.load();
+    const reported = afterReport.entries.find((entry) =>
+      entry.requestId === runningEntry.requestId);
+    assert.equal(reported?.status, "completed");
+    assert.deepEqual(reported?.assistantUpdates.map((update) => update.message),
+      ["The running request finished after reset."]);
+    assert.deepEqual(
+      directorVisibleTimelineEntries(
+        afterReport.entries,
+        null,
+        afterReport.conversation.resetAt,
+      ).map((entry) => entry.requestId),
+      [runningEntry.requestId],
+    );
+
+    const restarted = new DirectorSendService(options);
+    const restored = await restarted.load();
+    assert.deepEqual(restored.conversation, cleared.conversation);
+    assert.deepEqual(
+      restored.entries.map((entry) => [entry.requestId, entry.status, entry.userMessage]),
+      [
+        [finishedEntry.requestId, "completed", ""],
+        [finishedPackEntry.requestId, "completed", ""],
+        [runningEntry.requestId, "completed", ""],
+      ],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Cleared Chief conversation keeps open decisions and hides closed ones", () => {
+  const resetAt = "2026-12-02T00:00:00.000Z";
+  const decision = (id: string, state: DirectorDecisionRecord["state"]): DirectorDecisionRecord => ({
+    id,
+    sourceKind: "project-question",
+    sourceId: `source-${id}`,
+    owner: { id: "proj-1", kind: "project", label: "Checkout demo", routeKey: "project:proj-1" },
+    question: "Continue?",
+    reason: "The owner needs an answer.",
+    actions: [{ id: "yes", label: "Yes" }],
+    state,
+    revision: 1,
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    actionable: state === "pending",
+  });
+  const items = directorChatTimelineItems(
+    [],
+    [decision("open", "pending"), decision("closed", "answered")],
+    [],
+    resetAt,
+  );
+  assert.deepEqual(
+    items.map((item) =>
+      item.kind === "decision" ? item.decision.id : item.kind === "message" ? item.entry.requestId : item.message.text),
+    ["open"],
+  );
+});
+
+test("Clearing Chief conversation is refused while a Chief turn runs", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-clear-during-turn-"));
+  let clearDuringTurn: Promise<unknown> | undefined;
+  try {
+    const service: DirectorSendService = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {
+        clearDuringTurn = service.clearConversation();
+        await clearDuringTurn.catch(() => undefined);
+      },
+    });
+    const before = await service.load();
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "What needs attention?",
+      modelId: "model",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    assert.ok(clearDuringTurn);
+    await assert.rejects(clearDuringTurn, /working on a request/u);
+    const after = await service.load();
+    assert.deepEqual(after.conversation, before.conversation);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("A Chief turn and a conversation clear never overlap", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-clear-race-"));
+  let turnsRun = 0;
+  try {
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {
+        turnsRun += 1;
+      },
+    });
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "What needs attention?",
+      modelId: "model",
+    });
+    const [clearOutcome, sendOutcome] = await Promise.allSettled([
+      service.clearConversation(),
+      service.send({
+        prepareId: prepared.prepareId,
+        expectedRequestId: prepared.requestId,
+      }),
+    ]);
+    assert.equal(sendOutcome.status, "fulfilled");
+    if (clearOutcome.status === "fulfilled") {
+      assert.equal(turnsRun, 0);
+      assert.equal(sendOutcome.value.status, "rejected");
+      assert.equal(sendOutcome.value.reasonCode, "stale");
+    } else {
+      assert.match(String(clearOutcome.reason), /working on a request/u);
+      assert.equal(turnsRun, 2);
+    }
+
+    const second = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "Anything else?",
+      modelId: "model",
+    });
+    const turnsBefore = turnsRun;
+    const clearing = service.clearConversation();
+    await new Promise((resolve) => setImmediate(resolve));
+    const sendAfterClear = await service.send({
+      prepareId: second.prepareId,
+      expectedRequestId: second.requestId,
+    });
+    await clearing;
+    assert.equal(sendAfterClear.status, "rejected");
+    assert.equal(sendAfterClear.reasonCode, "stale");
+    assert.equal(turnsRun, turnsBefore);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("Fresh Chief send receives durable work context after transcript reset", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-clear-context-"));
+  let disclosedData = "";
+  try {
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => makeProjectOwner(),
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Checkout demo",
+        preparedHandle: {},
+      }),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      durableWorkContext: async () => ({
+        active: [{ ownerId: "proj-active", status: "running" }],
+      }),
+      runCoordinationTurn: async (turn) => {
+        disclosedData = turn.prompt;
+        const state = turn.tools.find((tool) => tool.name === "director_get_work_state")!;
+        const coordinate = turn.tools.find((tool) =>
+          tool.name === "director_coordinate_request")!;
+        const snapshot = await state.handler!(undefined as never, {} as never) as {
+          snapshotRevision: number;
+        };
+        await coordinate.handler!({
+          snapshotRevision: snapshot.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+        return { coordinateSucceeded: true };
+      },
+    });
+    await service.clearConversation();
+    const prepared = await service.prepareSend({
+      target: { kind: "project", projectId: "proj-1", editionId: "ed-1" },
+      message: "What needs attention?",
+      modelId: "model",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+    assert.match(disclosedData, /"active":\[\{"ownerId":"proj-active","status":"running"\}\]/u);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("Director confirmed creation starts the exact icon Pack turn once", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-confirmed-start-"));

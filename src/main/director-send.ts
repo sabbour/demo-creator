@@ -38,6 +38,13 @@ import { formatPackChatBytes } from "../shared/pack-chat-activity.js";
 
 const DIRECTOR_SEND_FILE = "director-send-state.json";
 const MAX_TIMELINE_ENTRIES = 80;
+const DIRECTOR_ACTIVE_STATUSES: ReadonlySet<string> = new Set([
+  "checking",
+  "queued",
+  "running",
+  "needs-you",
+  "unknown",
+]);
 const MAX_TIMELINE_UPDATES = 40;
 
 function appendDirectorTimelineUpdate(
@@ -238,6 +245,7 @@ export interface DirectorSendServiceOptions {
   runCoordinationTurn(
     turn: DirectorCoordinationTurnRequest,
   ): Promise<void | DirectorCoordinationTurnResult>;
+  durableWorkContext?(): Promise<unknown>;
   recordCoordinationDiagnostic?(details: {
     cause: string;
     attempts: number;
@@ -276,6 +284,11 @@ interface PersistedDirectorSendState {
   version: 1;
   revision: number;
   entries: DirectorTimelineEntry[];
+  conversation?: {
+    id: string;
+    generation: number;
+    resetAt: string | null;
+  };
   queue: Array<{
     requestId: string;
     ownerId: string;
@@ -322,6 +335,16 @@ export class DirectorSendService {
   private revision = 0;
   private loaded = false;
   private guard = Promise.resolve();
+  private coordinationTurnsActive = 0;
+  private conversation: {
+    id: string;
+    generation: number;
+    resetAt: string | null;
+  } = {
+    id: randomUUID(),
+    generation: 0,
+    resetAt: null,
+  };
 
   constructor(private readonly options: DirectorSendServiceOptions) {}
 
@@ -471,6 +494,45 @@ export class DirectorSendService {
     return this.sendPrepared(requestValue);
   }
 
+  async clearConversation(): Promise<DirectorTimelineSnapshot> {
+    await this.ensureLoaded();
+    await this.inGuard(async () => {
+      if (this.coordinationTurnsActive > 0) {
+        throw new Error(
+          "Chief Director is working on a request. Wait until it is done, then clear the conversation.",
+        );
+      }
+      const previous = { ...this.conversation };
+      const previousRevision = this.revision;
+      const previousEntries = this.entries;
+      this.conversation = {
+        id: randomUUID(),
+        generation: previous.generation + 1,
+        resetAt: this.nowIso(),
+      };
+      // All requests stay as work records for the board, approvals, and
+      // start-key checks. Their chat text is removed so it does not return on
+      // reload. Running work adds new updates after the reset.
+      this.entries = this.entries.map((entry) => ({
+        ...failedPackEntry(entry) ?? entry,
+        userMessage: "",
+        assistantUpdates: [],
+      }));
+      this.revision += 1;
+      try {
+        await this.persist();
+      } catch (error) {
+        this.conversation = previous;
+        this.revision = previousRevision;
+        this.entries = previousEntries;
+        throw error;
+      }
+      this.prepared.clear();
+    });
+    this.emitTimeline();
+    return this.snapshot();
+  }
+
   async startConfirmedCreation(request: {
     startKey: string;
     target: DirectorTargetRef;
@@ -526,6 +588,22 @@ export class DirectorSendService {
   }
 
   private async sendPrepared(
+    requestValue: unknown,
+    startKey?: string,
+  ): Promise<DirectorSendResult> {
+    // Reserve the turn in the same guard as clearConversation. A clear that is
+    // already queued finishes its save before this turn can start.
+    await this.inGuard(async () => {
+      this.coordinationTurnsActive += 1;
+    });
+    try {
+      return await this.sendPreparedTurn(requestValue, startKey);
+    } finally {
+      this.coordinationTurnsActive -= 1;
+    }
+  }
+
+  private async sendPreparedTurn(
     requestValue: unknown,
     startKey?: string,
   ): Promise<DirectorSendResult> {
@@ -737,6 +815,7 @@ export class DirectorSendService {
       },
     });
 
+    const durableWork = await this.options.durableWorkContext?.();
     const disclosedCoordData = JSON.stringify({
       requestId,
       snapshotRevision: snapshotRev,
@@ -753,6 +832,21 @@ export class DirectorSendService {
       capacityLimit: liveOwner.capacityLimit,
       activeCapacityUsed: liveOwner.activeCapacityUsed + this.activeReservations.size,
       externalClaims: this.options.externalClaims?.() ?? [],
+      durableWork: {
+        ...(durableWork !== undefined ? { saved: durableWork } : {}),
+        requests: this.entries
+          .filter((item) => DIRECTOR_ACTIVE_STATUSES.has(item.status))
+          .map((item) => ({
+            requestId: item.requestId,
+            ownerId: item.ownerId,
+            ownerKind: item.ownerKind,
+            ownerLabel: item.ownerLabel,
+            status: item.status,
+            updatedAt: item.updatedAt,
+            ...(item.blockerMessage ? { blockerMessage: item.blockerMessage } : {}),
+          })),
+        queue: this.snapshot().queue,
+      },
     });
 
     const coordinationTurn = {
@@ -1196,6 +1290,7 @@ export class DirectorSendService {
         reasonCode: event.reasonCode ?? null,
         requiresAuthorAction: Boolean(event.requiresAuthorAction || event.state === "needs-you"),
         decisionId: event.decisionId ?? null,
+        durableWork: (await this.options.durableWorkContext?.()) ?? null,
       });
       await this.options.runCoordinationTurn({
         taskName: "director-monitor",
@@ -1655,6 +1750,11 @@ export class DirectorSendService {
       revision: this.revision,
       entries: projected,
       queue: structuredClone(this.persistedQueue),
+      conversation: {
+        id: this.conversation.id,
+        generation: this.conversation.generation,
+        resetAt: this.conversation.resetAt,
+      },
     };
   }
 
@@ -1724,21 +1824,23 @@ export class DirectorSendService {
       const parsed = JSON.parse(raw) as PersistedDirectorSendState;
       if (parsed && parsed.version === 1 && Array.isArray(parsed.entries)) {
         this.revision = typeof parsed.revision === "number" ? parsed.revision : 0;
+        if (parsed.conversation) {
+          this.conversation = {
+            id: parsed.conversation.id,
+            generation: parsed.conversation.generation,
+            resetAt: parsed.conversation.resetAt,
+          };
+        }
         // On restart, retained checking/queued entries become not-sent; running becomes unknown.
+        const resetAt = this.conversation.resetAt;
         this.entries = parsed.entries.map((entry) => {
-          if (entry.ownerKind === "pack" &&
-              (entry.status === "failed" ||
-                (entry.status === "completed" &&
-                  (!packEntryHasResult(entry) || packEntryHasFailure(entry))))) {
-            return {
-              ...entry,
-              status: "failed" as const,
-              blockerMessage: entry.blockerMessage ??
-                "The Pack run ended without a result. Review the Pack and retry.",
-              canRemove: false,
-              canRetry: true,
-            };
-          }
+          // Clear conversation removed the chat text of this entry. Its Pack
+          // result was checked when the conversation was cleared.
+          const cleared = resetAt !== null &&
+            entry.assistantUpdates.length === 0 &&
+            Date.parse(entry.updatedAt) <= Date.parse(resetAt);
+          const failedPack = cleared ? null : failedPackEntry(entry);
+          if (failedPack) return failedPack;
           if (entry.status === "checking" || entry.status === "queued") {
             return {
               ...entry,
@@ -1778,6 +1880,7 @@ export class DirectorSendService {
       revision: this.revision,
       entries: this.entries,
       queue: this.persistedQueue,
+      conversation: { ...this.conversation },
     };
     const temp = `${filePath}.${randomUUID()}.tmp`;
     await writeFile(temp, JSON.stringify(data, null, 2), "utf8");
@@ -1793,6 +1896,23 @@ export class DirectorSendService {
   private nowIso(): string {
     return new Date(this.options.now?.() ?? Date.now()).toISOString();
   }
+}
+
+function failedPackEntry(entry: DirectorTimelineEntry): DirectorTimelineEntry | null {
+  if (entry.ownerKind !== "pack" ||
+      !(entry.status === "failed" ||
+        (entry.status === "completed" &&
+          (!packEntryHasResult(entry) || packEntryHasFailure(entry))))) {
+    return null;
+  }
+  return {
+    ...entry,
+    status: "failed",
+    blockerMessage: entry.blockerMessage ??
+      "The Pack run ended without a result. Review the Pack and retry.",
+    canRemove: false,
+    canRetry: true,
+  };
 }
 
 function packEntryHasResult(entry: DirectorTimelineEntry): boolean {
@@ -2004,5 +2124,9 @@ export function registerDirectorSendIpc(options: {
   options.ipcMain.handle(directorIpcChannels.loadTimeline, async (event) => {
     options.requireTrustedWindow(event);
     return options.service.load();
+  });
+  options.ipcMain.handle(directorIpcChannels.clearConversation, async (event) => {
+    options.requireTrustedWindow(event);
+    return options.service.clearConversation();
   });
 }

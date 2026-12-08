@@ -3293,6 +3293,53 @@ directorSend = new DirectorSendService({
       ...turn,
     });
   },
+  durableWorkContext: async () => {
+    const [board, workers, decisions] = await Promise.all([
+      directorBoard.list(),
+      directorWorkers.load(),
+      directorDecisions.list(mainWindow ?? undefined),
+    ]);
+    return {
+      board: {
+        tickets: board.tickets.slice(-24).map((ticket) => ({
+          id: ticket.id,
+          kind: ticket.kind,
+          status: ticket.runState,
+          ownerId: ticket.owner.id,
+          createdAt: ticket.createdAt,
+        })),
+        runs: board.runs.slice(-24).map((run) => ({
+          id: run.id,
+          ticketId: run.ticketId,
+          status: run.state,
+          updatedAt: run.completedAt ?? run.startedAt ?? run.createdAt,
+        })),
+      },
+      workers: {
+        attempts: workers.attempts.slice(-24).map((attempt) => ({
+          id: attempt.id,
+          workerId: attempt.workerId,
+          ownerId: attempt.ownerId,
+          status: attempt.status,
+          updatedAt: attempt.updatedAt,
+        })),
+        approvals: workers.approvals.filter((approval) => approval.state === "pending")
+          .slice(-24)
+          .map((approval) => ({
+            id: approval.id,
+            ownerId: approval.ownerId,
+            action: approval.action,
+          })),
+      },
+      decisions: decisions.decisions.filter((decision) => decision.state === "pending")
+        .slice(-24)
+        .map((decision) => ({
+          id: decision.id,
+          ownerId: decision.owner.id,
+          question: decision.question,
+        })),
+    };
+  },
   recordCoordinationDiagnostic: async (details) => {
     await copilot.recordLifecycle("director-coordination-unresolved", details);
   },
