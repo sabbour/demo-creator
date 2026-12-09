@@ -6906,8 +6906,8 @@ test("icon acquisition stops after two restarts for one category, and a later re
   await shared.control.stop();
 });
 
-test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1440x900", async (t) => {
-  const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1440,900"] });
+test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1920x1080", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1920,1080"] });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage({ viewport: null });
   await page.route("https://example.test/**", (route) => route.fulfill({
@@ -6936,11 +6936,11 @@ test("browser_component_breakpoints restores CDP null viewport through host view
     widths: [400, 960],
   }) as string);
   assert.equal(result.restored, true);
-  assert.deepEqual(result.restoredViewport, { width: 1440, height: 900 });
+  assert.deepEqual(result.restoredViewport, { width: 1920, height: 1080 });
   assert.ok(viewportChangedCalls >= 2);
   assert.deepEqual(
     await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
-    { width: 1440, height: 900 },
+    { width: 1920, height: 1080 },
   );
   await control.stop();
 });
@@ -6948,7 +6948,7 @@ test("browser_component_breakpoints restores CDP null viewport through host view
 test("applyCaptureProfile asks the renderer to show the Browser pane so the profile viewport can be laid out", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
-  const page = await realBrowser.newPage({ viewport: { width: 1440, height: 900 } });
+  const page = await realBrowser.newPage({ viewport: { width: 1920, height: 1080 } });
   await page.route("https://example.test/**", (route) => route.fulfill({
     contentType: "text/html",
     body: "<main>Portal</main>",
@@ -6977,7 +6977,7 @@ test("applyCaptureProfile asks the renderer to show the Browser pane so the prof
   await restore();
   await Promise.all(layouts);
   assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
-    { width: 1440, height: 900 });
+    { width: 1920, height: 1080 });
   assert.equal(control.state().action, null);
   await control.stop();
 });

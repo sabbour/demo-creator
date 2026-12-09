@@ -308,6 +308,7 @@ import type {
 let packCreatorUi: typeof import("../src/renderer/pack-creator.js");
 let rendererContext: Record<string, unknown>;
 let activeDocument: MockDocument;
+let showMockLegacyAuthoringDetails = true;
 // Each real fluentIcon call mounts a React root and a FluentProvider.
 let fluentIconMounts = 0;
 
@@ -764,6 +765,7 @@ before(async () => {
             return {
               state: {},
               previewTarget: activeDocument.createElement("div"),
+              legacyAuthoringDetails: showMockLegacyAuthoringDetails,
             };
           },
         };
@@ -842,9 +844,11 @@ function createMounted(options: {
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
   onBeforeCanvasEdit?: PackCreatorOptions["onBeforeCanvasEdit"];
+  showLegacyAuthoringDetails?: boolean;
   setWorkspaceNotice?: PackCreatorOptions["setWorkspaceNotice"];
   packExchange?: PackCreatorOptions["packExchange"];
 } = {}) {
+  showMockLegacyAuthoringDetails = options.showLegacyAuthoringDetails ?? true;
   activeDocument = new MockDocument();
   rendererContext.document = activeDocument;
   const root = activeDocument.createElement("main");
@@ -4152,6 +4156,21 @@ test("A2UI scope and direct Canvas edits stay bound without fixed data-entry for
   mounted.dispose();
 });
 
+test("the Component Pack editor skips hidden legacy authoring panels in normal rendering", async () => {
+  const mounted = createMounted({
+    getPackWorkspace: async () => makeSnapshot("workspace-no-legacy", 3, null),
+    showLegacyAuthoringDetails: false,
+  });
+  await flushPromises();
+  assert.equal(
+    mounted.root.querySelector(".component-pack-authoring-details"),
+    null,
+  );
+  assert.equal(mounted.root.querySelector(".pack-candidate-editor"), null);
+  assert.equal(mounted.root.querySelector(".pack-component-coverage"), null);
+  mounted.dispose();
+});
+
 test("Canvas conflicts survive rerender and keep both Chat and Canvas values", async () => {
   const initial = makeSnapshot("workspace-canvas-conflict", 3, null);
   let latest = initial;
@@ -4633,16 +4652,92 @@ test("active preview-only Pack Chat build keeps the Browser tab selected", async
   assert.equal(context.renders, 3);
 });
 
+test("reference browser layout hides once when Pack Editor is selected", async () => {
+  type TestBrowserRect = { x: number; y: number; width: number; height: number };
+  const calls: Array<{ bounds: TestBrowserRect; overlayEpoch: number }> = [];
+  const frame = { hidden: false, style: {} as Record<string, string> };
+  const viewport = {
+    querySelector: () => frame,
+    getClientRects: () => [1],
+    getBoundingClientRect: () => ({ x: 10, y: 20, width: 800, height: 600 }),
+  };
+  const context: Record<string, unknown> = {
+    m1dReferenceBrowserState: {
+      kind: "ready",
+      browserId: "browser-layout",
+      overlayEpoch: 4,
+      address: "https://example.test",
+    },
+    m1dLastHiddenBrowserLayoutKey: null,
+    m1dBrowserViewportBounds: null,
+    m1dBrowserAgentState: {
+      viewport: { width: 800, height: 600, label: "Desktop" },
+    },
+    m1dBrowserTabActive: true,
+    m1dLayoutSequence: 0,
+    browserHost: { hidden: false },
+    browserViewportPresets: [{ width: 800, height: 600, label: "Desktop" }],
+    browserPageArea: (bounds: TestBrowserRect) => bounds,
+    fitBrowserViewport: (bounds: TestBrowserRect) => ({ ...bounds, scale: 1 }),
+    isM1dBrowserVisible: () => context.m1dBrowserTabActive === true,
+    document: {
+      querySelector: (selector: string) =>
+        selector === "#m1d-reference-browser-viewport" ? viewport : null,
+    },
+    window: {
+      devicePixelRatio: 1,
+      demoCreator: {
+        referenceBrowser: {
+          layout: async (
+            browserId: string,
+            layout: TestBrowserRect & { overlayEpoch: number },
+          ) => {
+            assert.equal(browserId, "browser-layout");
+            calls.push({ bounds: layout, overlayEpoch: layout.overlayEpoch });
+          },
+        },
+      },
+    },
+    rendererErrorText: (error: unknown) => String(error),
+    m1dBrowserNotice: "",
+  };
+  const layout = await packRendererFunction("layoutM1dReferenceBrowser", context);
+
+  await layout();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.bounds.width, 800);
+
+  context.m1dBrowserTabActive = false;
+  await layout();
+  await layout();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(
+    { x: calls[1]!.bounds.x, y: calls[1]!.bounds.y,
+      width: calls[1]!.bounds.width, height: calls[1]!.bounds.height },
+    { x: 0, y: 0, width: 0, height: 0 },
+  );
+  assert.equal(calls[1]!.overlayEpoch, 4);
+  assert.equal(frame.hidden, true);
+
+  context.m1dBrowserTabActive = true;
+  await layout();
+  context.m1dBrowserTabActive = false;
+  await layout();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3]!.bounds.width, 0);
+});
+
 test("idle Pack exit explicitly closes a shared browser after a pending operation", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const names = new Set([
+    "resetM1dReferenceBrowserState",
     "runM1dBrowserOperation",
     "closeM1dReferenceBrowser",
   ]);
   const declarations = file.statements.filter((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name && names.has(statement.name.text));
-  assert.equal(declarations.length, 2);
+  assert.equal(declarations.length, 3);
   assert.match(
     source,
     /beforeCloseWorkspace[\s\S]*!liveAgentBrowserId\(\)[\s\S]*closeM1dReferenceBrowser\(true\)/u,
@@ -4658,6 +4753,7 @@ test("idle Pack exit explicitly closes a shared browser after a pending operatio
   let pendingOperation = false;
   const context = {
     m1dReferenceBrowserState: { kind: "ready", browserId: "shared-browser" },
+    m1dLastHiddenBrowserLayoutKey: "shared-browser\0old-epoch",
     m1dBrowserAgentState: { sharing: true, browserId: "shared-browser" },
     m1dBrowserOperationPending: pendingOperation,
     m1dBrowserOperationPromise: pending,
@@ -4703,6 +4799,7 @@ test("idle Pack exit explicitly closes a shared browser after a pending operatio
   await closing;
   assert.deepEqual(calls, [true]);
   assert.equal(context.m1dReferenceBrowserState, null);
+  assert.equal(context.m1dLastHiddenBrowserLayoutKey, null);
 });
 
 test("failed browser cleanup keeps the workspace open", async () => {

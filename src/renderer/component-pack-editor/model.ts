@@ -34,6 +34,7 @@ export interface ComponentPackDesignValue {
   role: string;
   value: string;
   evidenceId: string | null;
+  valueReplaced?: boolean;
 }
 
 export interface ComponentPackPlannedComponent {
@@ -51,6 +52,8 @@ export interface ComponentPackEditorModel {
   coverage: ReturnType<typeof componentPackCoverage>;
   componentResults: Map<string, NonNullable<PackWorkspaceSnapshotV1["fidelity"]>[number]>;
   patternResults: Map<string, NonNullable<PackWorkspaceSnapshotV1["patternFidelity"]>[number]>;
+  componentResultStatuses: Map<string, "matched" | "differences-found" | "evidence-missing">;
+  patternResultStatuses: Map<string, "matched" | "differences-found" | "evidence-missing">;
   evidenceById: Map<string, PackWorkspaceSnapshotV1["selectedEvidence"][number]>;
   sampleValue: boolean;
   dependencies: PackDependencyPinV1[];
@@ -163,23 +166,49 @@ export function createComponentPackEditorState(
   };
 }
 
-export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): ComponentPackEditorModel {
+const componentPackEditorModels = new WeakMap<PackWorkspaceSnapshotV1, ComponentPackEditorModel>();
+
+function mergeResultStatus(
+  current: "matched" | "differences-found" | "evidence-missing" | undefined,
+  next: "matched" | "differences-found" | "evidence-missing",
+): "matched" | "differences-found" | "evidence-missing" {
+  if (current === "differences-found" || next === "differences-found") return "differences-found";
+  if (current === "evidence-missing" || next === "evidence-missing") return "evidence-missing";
+  return "matched";
+}
+
+function containsReplacedValue(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if ("valueReplaced" in value && value.valueReplaced === true) return true;
+  return Object.values(value).some(containsReplacedValue);
+}
+
+function buildComponentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): ComponentPackEditorModel {
   const patterns = packPatternsSchemaV1.safeParse(parseJsonFile(snapshot, "design/patterns.json")).data?.patterns ?? [];
   const parsedValues = parseJsonFile(snapshot, "design/values.json") as {
     categories?: Record<string, ComponentPackDesignValue[]>;
   } | undefined;
-  const componentResults = new Map(
-    (snapshot.fidelity ?? []).map((result) => [
-      `${result.componentId}\0${result.profileId}\0${result.stateId}`,
-      result,
-    ]),
-  );
-  const patternResults = new Map(
-    (snapshot.patternFidelity ?? []).map((result) => [
+  const componentResults: ComponentPackEditorModel["componentResults"] = new Map();
+  const componentResultStatuses: ComponentPackEditorModel["componentResultStatuses"] = new Map();
+  for (const result of snapshot.fidelity ?? []) {
+    componentResults.set(`${result.componentId}\0${result.profileId}\0${result.stateId}`, result);
+    componentResultStatuses.set(
+      result.componentId,
+      mergeResultStatus(componentResultStatuses.get(result.componentId), result.status),
+    );
+  }
+  const patternResults: ComponentPackEditorModel["patternResults"] = new Map();
+  const patternResultStatuses: ComponentPackEditorModel["patternResultStatuses"] = new Map();
+  for (const result of snapshot.patternFidelity ?? []) {
+    patternResults.set(
       `${result.patternId}\0${result.profileId}\0${result.stateId}\0${result.evidenceId}`,
       result,
-    ]),
-  );
+    );
+    patternResultStatuses.set(
+      result.patternId,
+      mergeResultStatus(patternResultStatuses.get(result.patternId), result.status),
+    );
+  }
   const components = snapshot.candidate?.output.components ?? [];
   const savedIds = new Set(components.map((component) => component.componentId));
   return {
@@ -197,30 +226,35 @@ export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): Com
     coverage: componentPackCoverage(snapshot),
     componentResults,
     patternResults,
+    componentResultStatuses,
+    patternResultStatuses,
     evidenceById: new Map(snapshot.selectedEvidence.map((item) => [item.evidenceId, item])),
-    sampleValue: JSON.stringify(parsedValues ?? snapshot.candidate?.output ?? "").includes("valueReplaced"),
+    sampleValue: containsReplacedValue(parsedValues) ||
+      containsReplacedValue(snapshot.candidate?.output),
     dependencies: snapshot.candidate?.output.dependencies ?? [],
   };
+}
+
+export function componentPackEditorModel(snapshot: PackWorkspaceSnapshotV1): ComponentPackEditorModel {
+  const cached = componentPackEditorModels.get(snapshot);
+  if (cached) return cached;
+  const model = buildComponentPackEditorModel(snapshot);
+  componentPackEditorModels.set(snapshot, model);
+  return model;
 }
 
 export function componentResultStatus(
   model: ComponentPackEditorModel,
   componentId: string,
 ): "matched" | "differences-found" | "evidence-missing" {
-  const results = [...model.componentResults.values()].filter((item) => item.componentId === componentId);
-  if (results.some((item) => item.status === "differences-found")) return "differences-found";
-  if (!results.length || results.some((item) => item.status === "evidence-missing")) return "evidence-missing";
-  return "matched";
+  return model.componentResultStatuses.get(componentId) ?? "evidence-missing";
 }
 
 export function patternResultStatus(
   model: ComponentPackEditorModel,
   patternId: string,
 ): "matched" | "differences-found" | "evidence-missing" {
-  const results = [...model.patternResults.values()].filter((item) => item.patternId === patternId);
-  if (results.some((item) => item.status === "differences-found")) return "differences-found";
-  if (!results.length || results.some((item) => item.status === "evidence-missing")) return "evidence-missing";
-  return "matched";
+  return model.patternResultStatuses.get(patternId) ?? "evidence-missing";
 }
 
 export function resultLabel(status: ReturnType<typeof componentResultStatus>): string {

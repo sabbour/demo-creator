@@ -3215,6 +3215,13 @@ let projectChatSelection = { start: 0, end: 0 };
 let savedFingerprint = "";
 let version = "";
 let m1dReferenceBrowserState: ReferenceBrowserStateV3 | null = null;
+let m1dLastHiddenBrowserLayoutKey: string | null = null;
+
+function resetM1dReferenceBrowserState(): void {
+  m1dReferenceBrowserState = null;
+  m1dLastHiddenBrowserLayoutKey = null;
+}
+
 let m1dBrowserAgentState: BrowserAgentState = {
   browserId: null, sharing: false, error: null
 };
@@ -3405,7 +3412,7 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
       if (synced === undefined) throw error;
       if (!synced || synced.kind !== "ready") {
         if (synced === null && m1dReferenceBrowserState?.kind === "ready") {
-          m1dReferenceBrowserState = null;
+          resetM1dReferenceBrowserState();
           if (await window.demoCreator.referenceBrowser.canShowOverlay(null)) {
             return null;
           }
@@ -5344,7 +5351,7 @@ function applySnapshot(
   }
   if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
-    m1dReferenceBrowserState = null;
+    resetM1dReferenceBrowserState();
     clearM1dPageData();
     updateM1dCleanupButton();
   }
@@ -6130,7 +6137,9 @@ function selectPackViewTab(target: "editor"): void {
     canvasTabSelectionSequence += 1;
     m1dBrowserTabActive = false;
     packView = target;
-    render();
+    renderCanvasHost();
+    syncPanelLayout();
+    updateHeader();
     document.getElementById(`canvas-tab-pack-${target}`)?.focus();
   });
 }
@@ -15942,7 +15951,7 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
 function clearDeletedProjectFromWorkspace(): void {
   if (m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
-    m1dReferenceBrowserState = null;
+    resetM1dReferenceBrowserState();
     clearM1dPageData();
     updateM1dCleanupButton();
   }
@@ -17130,7 +17139,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     });
     if (opened.kind === "cleanup-pending") {
       if (m1dReferenceBrowserState?.browserId === opened.browserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(opened.browserId);
@@ -17147,7 +17156,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     const state = await window.demoCreator.packWorkspace.openReference(referenceId, openingOwner);
     if (state.kind === "cleanup-pending") {
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(state.browserId);
@@ -17175,7 +17184,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
   } catch (error) {
     if (openedId && openedId !== existingBrowserId && m1dReferenceBrowserState?.browserId === openedId) {
-      m1dReferenceBrowserState = null;
+      resetM1dReferenceBrowserState();
       try {
         m1dBrowserCleanup.complete(openedId, await window.demoCreator.referenceBrowser.close(openedId));
       } catch {
@@ -21066,7 +21075,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       updateM1dCleanupButton();
       if (!isProjectCurrent()) return;
       if (m1dReferenceBrowserState?.browserId === owned.browserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       m1dBrowserNotice = "Browser closed.";
@@ -21097,12 +21106,12 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       if (!isProjectCurrent()) {
         if (m1dReferenceBrowserState?.browserId === openingBrowserId &&
             openingBrowserId !== existingBrowserId) {
-          m1dReferenceBrowserState = null;
+          resetM1dReferenceBrowserState();
         }
         return;
       }
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       m1dBrowserNotice = "Browser closed.";
@@ -21125,7 +21134,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         current.kind !== "ready" || current.ownerGeneration !== owner.ownerGeneration) {
       if (m1dReferenceBrowserState?.browserId === state.browserId &&
           state.browserId !== existingBrowserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       if (state.browserId !== existingBrowserId || !isProjectCurrent()) {
@@ -21149,7 +21158,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   } catch (error) {
     if (openingBrowserId && openingBrowserId !== existingBrowserId) {
       if (m1dReferenceBrowserState?.browserId === openingBrowserId) {
-        m1dReferenceBrowserState = null;
+        resetM1dReferenceBrowserState();
         clearM1dPageData();
       }
       await retireOpening(openingBrowserId);
@@ -21770,7 +21779,9 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   // The agent state omits the preset while no browser is open, and a reopened browser can
   // lay out before the main process reports it. The main process uses the first preset then.
   const preset = m1dBrowserAgentState.viewport ?? browserViewportPresets[0];
-  const fit = fitBrowserViewport(browserPageArea(bounds), preset, window.devicePixelRatio);
+  const fit = bounds.width === 0 && bounds.height === 0
+    ? { ...bounds, scale: 0 }
+    : fitBrowserViewport(browserPageArea(bounds), preset, window.devicePixelRatio);
   bounds = { x: fit.x, y: fit.y, width: fit.width, height: fit.height };
   const viewportMenu = document.querySelector<HTMLDetailsElement>("#m1d-browser-viewport");
   if (viewportMenu) {
@@ -21790,6 +21801,13 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
     frame.style.width = `${fit.width}px`;
     frame.style.height = `${fit.height}px`;
   }
+  const hiddenLayoutKey = `${state.browserId}\0${state.overlayEpoch}`;
+  if (bounds.width === 0 && bounds.height === 0) {
+    if (m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) return;
+    m1dLastHiddenBrowserLayoutKey = hiddenLayoutKey;
+  } else {
+    m1dLastHiddenBrowserLayoutKey = null;
+  }
   try {
     await window.demoCreator.referenceBrowser.layout(state.browserId, {
       ...bounds,
@@ -21798,6 +21816,10 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
       overlayEpoch: state.overlayEpoch
     });
   } catch (error) {
+    if (bounds.width === 0 && bounds.height === 0 &&
+        m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) {
+      m1dLastHiddenBrowserLayoutKey = null;
+    }
     m1dBrowserNotice = rendererErrorText(error, "", { silentBrowserUnavailable: true });
   }
 }
@@ -22368,7 +22390,7 @@ async function closeM1dReferenceBrowser(explicit = false): Promise<void> {
       m1dReferenceBrowserState?.browserId === state.browserId;
     if (closedCurrentBrowser) {
       clearM1dPageData();
-      m1dReferenceBrowserState = null;
+      resetM1dReferenceBrowserState();
     }
     m1dBrowserNotice = "Browser closed.";
     if (closedCurrentBrowser) {

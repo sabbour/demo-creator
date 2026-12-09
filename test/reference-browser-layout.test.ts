@@ -63,11 +63,19 @@ test("Full HD is the default viewport and snaps cleanly at 1.25x and 1.5x DPI", 
     width: 1920,
     height: 1080,
   });
-  const pane = { x: 20, y: 30, width: 2000, height: 1170 };
+  const pane = { x: 20, y: 30, width: 768, height: 714 };
   for (const scaleFactor of [1.25, 1.5]) {
     const fit = fitBrowserViewport(pane, browserViewportPresets[0], scaleFactor);
-    assert.equal(Number.isInteger(fit.width * scaleFactor), true);
-    assert.equal(Number.isInteger(fit.height * scaleFactor), true);
+    const bounds = toPhysicalBounds(
+      { ...fit, zoom: fit.scale, sequence: 1, overlayEpoch: 0 },
+      4000,
+      4000,
+      scaleFactor,
+    );
+    assert.ok(Math.abs(bounds.width / scaleFactor / fit.scale - browserViewportPresets[0].width) < 1e-9);
+    assert.ok(Math.abs(bounds.height / scaleFactor / fit.scale - browserViewportPresets[0].height) < 1e-9);
+    assert.equal(Number.isInteger(bounds.width), true);
+    assert.equal(Number.isInteger(bounds.height), true);
   }
 });
 
@@ -330,10 +338,11 @@ test("closed Browser uses a Pack source empty state and remains generic without 
 test("closing the active Browser tab preserves the tab for its closed state", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "closeM1dReferenceBrowser");
-  assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["resetM1dReferenceBrowserState", "closeM1dReferenceBrowser"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
   for (const initiallyActive of [true, false]) {
@@ -341,6 +350,7 @@ test("closing the active Browser tab preserves the tab for its closed state", as
     let renders = 0;
     const context = {
       m1dReferenceBrowserState: state as Record<string, unknown> | null,
+      m1dLastHiddenBrowserLayoutKey: "browser-1\0old" as string | null,
       m1dBrowserPaneOpen: true,
       m1dBrowserTabActive: initiallyActive,
       packScreen: true,
@@ -608,6 +618,7 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   const calls: Array<{ width: number; height: number; zoom: number; sequence: number }> = [];
   const context = {
     m1dReferenceBrowserState: { kind: "ready", browserId: "browser", overlayEpoch: 0 },
+    m1dLastHiddenBrowserLayoutKey: null as string | null,
     m1dBrowserAgentState: {
       viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 }
     },
@@ -647,13 +658,10 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   assert.equal(calls[0]?.zoom, 0);
   viewport = null;
   await run();
-  assert.equal(calls[1]?.width, 0);
-  assert.equal(calls[1]?.height, 0);
+  assert.equal(calls.length, 1);
   context.m1dBrowserTabActive = false;
   await run();
-  assert.equal(calls[2]?.width, 0);
-  assert.equal(calls[2]?.height, 0);
-  assert.equal(calls[2]?.sequence, 3);
+  assert.equal(calls.length, 1);
 });
 
 test("the shared pane opens under the active Project or Pack owner", async () => {
@@ -1185,6 +1193,7 @@ test("hidden or nonselected browser sends 0x0 and never revives cached bounds", 
   const calls: Array<{ x: number; y: number; width: number; height: number; zoom: number }> = [];
   const context = {
     m1dReferenceBrowserState: { kind: "ready", browserId: "browser-1", overlayEpoch: 0 },
+    m1dLastHiddenBrowserLayoutKey: null as string | null,
     m1dBrowserAgentState: {
       viewport: { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 },
     },
@@ -1231,10 +1240,7 @@ test("hidden or nonselected browser sends 0x0 and never revives cached bounds", 
   context.packScreen = false;
   context.isHomeDestination = () => true;
   await run();
-  assert.deepEqual(
-    { x: calls[1]?.x, y: calls[1]?.y, width: calls[1]?.width, height: calls[1]?.height },
-    { x: 0, y: 0, width: 0, height: 0 },
-  );
+  assert.equal(calls.length, 1);
 });
 
 test("failed or stale openSharedBrowser restores only its own flags and preserves a newer owner", async () => {
@@ -1435,10 +1441,11 @@ test("app and transition states never report You are browsing and expose truthfu
 test("openM1dReferenceBrowser closes new orphan on rejection, preserves reused browser, and leaves newer owner intact", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "openM1dReferenceBrowser");
-  assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["resetM1dReferenceBrowserState", "openM1dReferenceBrowser"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
 
@@ -1462,6 +1469,7 @@ test("openM1dReferenceBrowser closes new orphan on rejection, preserves reused b
     activeProjectFilePath: "C:\\demo.yaml",
     version: "v1",
     m1dReferenceBrowserState: opts.existing ?? null,
+    m1dLastHiddenBrowserLayoutKey: null as string | null,
     m1dReferenceId: null as string | null,
     m1dAddressValue: "",
     m1dOpeningClosePending: new Set<string>(),

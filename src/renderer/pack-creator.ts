@@ -4153,7 +4153,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const token = operation();
     busy = "Opening the Pack component preview…";
     setNotice("");
-    render();
+    renderSharedWorkspaceNotice();
     try {
       if (current.preview.status === "initializing" || current.preview.status === "ready") {
         const closed = await options.api.sendPackCreatorCommand({
@@ -4297,7 +4297,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     previewLayoutObserver?.disconnect();
     previewLayoutTarget = null;
     previewLayoutEnabled = false;
-    updatePackPreviewLayout();
     root.replaceChildren();
     root.className = "pack-creator";
 
@@ -4397,6 +4396,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } else {
       renderStart(root);
     }
+    updatePackPreviewLayout();
     if (focus) {
       const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
         .find((element) => element.dataset.packFocus === focus.key);
@@ -5219,27 +5219,28 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     previewLayoutTarget = editor.previewTarget;
     previewLayoutEnabled = snapshot.preview.status === "initializing" || snapshot.preview.status === "ready";
     if (previewLayoutTarget) previewLayoutObserver?.observe(previewLayoutTarget);
-    updatePackPreviewLayout();
-    const legacy = node("div", undefined, "component-pack-authoring-details");
-    legacy.hidden = true;
-    host.append(legacy);
-    const columns = node("div", undefined, "pack-workspace-columns");
-    const primary = node("div", undefined, "pack-primary-column");
-    const review = node("aside", undefined, "pack-review-column");
-    renderCandidate(primary, snapshot);
-    renderBriefEditor(primary, snapshot);
-    renderCreationTask(review, snapshot);
-    renderCopilotAndSend(review, snapshot);
-    renderEvidence(review, snapshot);
-    renderActivity(review, snapshot);
-    renderFindings(review, snapshot);
-    renderComponentCoverage(review, snapshot);
-    renderFidelityResults(review, snapshot);
-    renderPatternFidelityResults(review, snapshot);
-    renderPackActions(review, snapshot);
-    renderDemoIntegration(review, snapshot);
-    columns.append(primary, review);
-    legacy.append(columns);
+    if (editor.legacyAuthoringDetails) {
+      const legacy = node("div", undefined, "component-pack-authoring-details");
+      legacy.hidden = true;
+      host.append(legacy);
+      const columns = node("div", undefined, "pack-workspace-columns");
+      const primary = node("div", undefined, "pack-primary-column");
+      const review = node("aside", undefined, "pack-review-column");
+      renderCandidate(primary, snapshot);
+      renderBriefEditor(primary, snapshot);
+      renderCreationTask(review, snapshot);
+      renderCopilotAndSend(review, snapshot);
+      renderEvidence(review, snapshot);
+      renderActivity(review, snapshot);
+      renderFindings(review, snapshot);
+      renderComponentCoverage(review, snapshot);
+      renderFidelityResults(review, snapshot);
+      renderPatternFidelityResults(review, snapshot);
+      renderPackActions(review, snapshot);
+      renderDemoIntegration(review, snapshot);
+      columns.append(primary, review);
+      legacy.append(columns);
+    }
   }
 
   function renderCloseConfirmation(host: HTMLElement): void {

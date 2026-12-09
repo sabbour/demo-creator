@@ -12,9 +12,11 @@ import {
   coverageReadyStatus,
 } from "../src/renderer/component-pack-editor/editor.js";
 import {
+  componentResultStatus,
   componentPackCoverageGroups,
   componentPackEditorModel,
   createComponentPackEditorState,
+  patternResultStatus,
 } from "../src/renderer/component-pack-editor/model.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 
@@ -29,6 +31,34 @@ test("Component Pack editor model opens Overview and exposes the ten-state grid"
   assert.equal(model.values["color-brand"]?.[0]?.value, "#006CBE");
   assert.equal(model.sampleValue, true);
   assert.deepEqual(model.dependencies, []);
+});
+
+test("Component Pack editor model caches snapshots and pre-indexes fidelity status", () => {
+  const snapshot = componentPackEditorFixture();
+  const model = componentPackEditorModel(snapshot);
+  assert.equal(componentPackEditorModel(snapshot), model);
+
+  const componentId = snapshot.fidelity![0]!.componentId;
+  const componentResults = snapshot.fidelity!.filter((item) => item.componentId === componentId);
+  const expectedComponentStatus = componentResults.some((item) => item.status === "differences-found")
+    ? "differences-found"
+    : componentResults.some((item) => item.status === "evidence-missing")
+      ? "evidence-missing"
+      : "matched";
+  assert.equal(componentResultStatus(model, componentId), expectedComponentStatus);
+  assert.equal(model.componentResultStatuses.get(componentId), expectedComponentStatus);
+
+  const patternId = snapshot.patternFidelity![0]!.patternId;
+  const patternResults = snapshot.patternFidelity!.filter((item) => item.patternId === patternId);
+  const expectedPatternStatus = patternResults.some((item) => item.status === "differences-found")
+    ? "differences-found"
+    : patternResults.some((item) => item.status === "evidence-missing")
+      ? "evidence-missing"
+      : "matched";
+  assert.equal(patternResultStatus(model, patternId), expectedPatternStatus);
+  assert.equal(model.patternResultStatuses.get(patternId), expectedPatternStatus);
+  assert.equal(componentResultStatus(model, "missing-component"), "evidence-missing");
+  assert.equal(patternResultStatus(model, "missing-pattern"), "evidence-missing");
 });
 
 test("Component Pack editor exposes dependency pins in the Dependencies view", () => {
@@ -117,6 +147,114 @@ test("Component Pack editor actions and views are present without inline site ma
   assert.doesNotMatch(source, /component-pack-component-tabs/u);
   assert.doesNotMatch(source, /\["references", "References"\]/u);
   assert.match(source, /openSources\(state, options, render\)/u);
+});
+
+test("Component Pack editor caches images and lists dependencies once per render", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const bundle = await build({
+      stdin: {
+        contents: `
+          export { renderComponentPackEditor } from "./src/renderer/component-pack-editor/editor.ts";
+          export { componentPackEditorFixture } from "./test/component-pack-editor-fixture.ts";
+        `,
+        loader: "ts",
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      format: "iife",
+      globalName: "componentPackCacheFixture",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    await page.setContent("<main id=\"host\"></main>");
+    await page.addScriptTag({ content: "window.__name = (target) => target;" });
+    await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+    const result = await page.evaluate(async () => {
+      const fixture = (window as unknown as {
+        componentPackCacheFixture: {
+          componentPackEditorFixture(): {
+            candidate: { output: { dependencies: Array<Record<string, string>> } };
+          };
+          renderComponentPackEditor(
+            host: HTMLElement,
+            snapshot: unknown,
+            options: Record<string, unknown>,
+          ): { state: { view: string } };
+        };
+      }).componentPackCacheFixture;
+      const snapshot = fixture.componentPackEditorFixture();
+      snapshot.candidate.output.dependencies = [
+        { packId: "icons-a", version: "1.0.0", contentHash: "a".repeat(64) },
+        { packId: "icons-b", version: "1.0.0", contentHash: "b".repeat(64) },
+      ];
+      const counts = { dependencies: 0, images: 0, previews: 0, selections: 0 };
+      const bytes = new Uint8Array([137, 80, 78, 71]);
+      const handle = fixture.renderComponentPackEditor(
+        document.querySelector<HTMLElement>("#host")!,
+        snapshot,
+        {
+          onDraftChat: () => undefined,
+          onOpenBrowser: () => undefined,
+          onRetryPreview: async () => undefined,
+          listDependencies: async () => {
+            counts.dependencies += 1;
+            return snapshot.candidate.output.dependencies.map((pin, index) => ({
+              ...pin,
+              name: `Icons ${index + 1}`,
+              iconCount: 10,
+            }));
+          },
+          loadEvidence: async () => {
+            counts.images += 1;
+            return { mimeType: "image/png", bytes };
+          },
+          loadArtifact: async () => {
+            counts.images += 1;
+            return { mimeType: "image/png", bytes };
+          },
+          onPreview: async () => { counts.previews += 1; },
+          onComponentSelectionChange: () => { counts.selections += 1; },
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const click = (label: string) => {
+        const button = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+          .find((item) => item.textContent?.trim() === label);
+        if (!button) throw new Error(`Missing button: ${label}`);
+        button.click();
+      };
+      click("Dependencies");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const dependenciesAfterFirstRender = counts.dependencies;
+      click("Dependencies");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const dependenciesAfterSecondRender = counts.dependencies;
+      click("Components");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const afterFirstComponentRender = { images: counts.images, previews: counts.previews };
+      click("Components");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        ...counts,
+        dependenciesAfterFirstRender,
+        dependenciesAfterSecondRender,
+        imagesAfterFirstComponentRender: afterFirstComponentRender.images,
+        previewsAfterFirstComponentRender: afterFirstComponentRender.previews,
+        selection: handle.state.view,
+      };
+    });
+    assert.equal(result.dependenciesAfterFirstRender, 1);
+    assert.equal(result.dependenciesAfterSecondRender, 2);
+    assert.equal(result.dependencies, 2);
+    assert.equal(result.images, result.imagesAfterFirstComponentRender);
+    assert.equal(result.previews, result.previewsAfterFirstComponentRender);
+    assert.equal(result.selections, 2, "null on Overview, then the selected component once");
+  } finally {
+    await browser.close();
+  }
 });
 
 test("Component Pack Canvas rows use container-aware geometry without overlap", async () => {

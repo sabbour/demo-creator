@@ -46,6 +46,7 @@ export interface ComponentPackEditorOptions {
 export interface ComponentPackEditorHandle {
   state: ComponentPackEditorState;
   previewTarget: HTMLElement | null;
+  legacyAuthoringDetails?: boolean;
 }
 
 const viewLabels: Array<[ComponentPackEditorView, string, string]> = [
@@ -82,6 +83,9 @@ function renderDependencies(
   model: ComponentPackEditorModel,
   options: ComponentPackEditorOptions,
 ): void {
+  const dependencies = options.listDependencies
+    ? options.listDependencies("").then((choices) => choices)
+    : Promise.resolve([]);
   const page = element("section", "component-pack-page");
   const heading = element("div", "component-pack-heading-row");
   const title = element("div");
@@ -92,7 +96,7 @@ function renderDependencies(
     const picker = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
     picker.append(element("span", "component-pack-muted", "Loading accepted icon Packs…"));
     page.append(picker);
-    void options.listDependencies?.("").then((choices) => {
+    void dependencies.then((choices) => {
       picker.replaceChildren();
       if (!choices.length) {
         picker.append(element("span", "component-pack-muted", "No accepted icon Packs are available."));
@@ -135,7 +139,7 @@ function renderDependencies(
         name,
         details,
       );
-      void options.listDependencies?.("").then((choices) => {
+      void dependencies.then((choices) => {
         const display = dependencyDisplay(pin, choices);
         name.textContent = display.label;
         details.textContent = display.detail;
@@ -214,7 +218,7 @@ function renderSources(
       element("span", "component-pack-muted",
         `Captured ${new Date(receipt.capturedAt).toLocaleString()}`));
     const preview = element("div", "component-pack-evidence-preview");
-    renderEvidencePreview(preview, receipt.evidenceId, options,
+    renderEvidencePreview(preview, receipt.evidenceId, options, receipt.sha256,
       `${receipt.representation} evidence`);
     card.append(preview);
     evidence.append(card);
@@ -233,21 +237,19 @@ function renderEvidencePreview(
   host: HTMLElement,
   evidenceId: string,
   options: ComponentPackEditorOptions,
+  contentHash: string,
   alt: string,
 ): void {
   host.replaceChildren(element("span", "component-pack-loading", "Loading evidence…"));
-  void options.loadEvidence(evidenceId).then((result) => {
+  void imageResource(`evidence:${evidenceId}:${contentHash}`, () => options.loadEvidence(evidenceId))
+    .then((result) => {
     if (!host.isConnected) return;
     const kind = evidencePreviewKind(result.mimeType);
     if (kind === "image") {
-      let binary = "";
-      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
-        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
-      }
       const image = element("img", "component-pack-evidence-image");
       image.alt = alt;
       image.loading = "lazy";
-      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      image.src = result.dataUrl;
       host.replaceChildren(image);
       return;
     }
@@ -325,25 +327,48 @@ function selectControl(
 
 function loadImage(
   frame: HTMLElement,
+  key: string,
   load: () => Promise<{ mimeType: string; bytes: Uint8Array }>,
   alt: string,
 ): void {
   frame.replaceChildren(element("span", "component-pack-loading", "Loading preview…"));
   queueMicrotask(() => {
-    void load().then((result) => {
-      let binary = "";
-      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
-        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
-      }
+    void imageResource(key, load).then((result) => {
       const image = element("img", "component-pack-state-image");
       image.alt = alt;
-      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      image.src = result.dataUrl;
       frame.replaceChildren(image);
     }).catch(() => {
       frame.replaceChildren(element("span", "component-pack-state-missing",
         "Not captured · Select to recapture"));
     });
   });
+}
+
+const imageResources = new Map<string, Promise<{ mimeType: string; bytes: Uint8Array; dataUrl: string }>>();
+
+function imageResource(
+  key: string,
+  load: () => Promise<{ mimeType: string; bytes: Uint8Array }>,
+): Promise<{ mimeType: string; bytes: Uint8Array; dataUrl: string }> {
+  const cached = imageResources.get(key);
+  if (cached) return cached;
+  const encoded = load().then((result) => {
+    let binary = "";
+    for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
+    }
+    return {
+      ...result,
+      dataUrl: `data:${result.mimeType};base64,${btoa(binary)}`,
+    };
+  });
+  imageResources.set(key, encoded);
+  if (imageResources.size > 64) imageResources.delete(imageResources.keys().next().value!);
+  void encoded.catch(() => {
+    if (imageResources.get(key) === encoded) imageResources.delete(key);
+  });
+  return encoded;
 }
 
 function evidenceImage(
@@ -369,12 +394,10 @@ function evidenceImage(
     if (image.dataset.loading) return;
     image.dataset.loading = "true";
     try {
-      const result = await options.loadEvidence(evidenceId!);
-      let binary = "";
-      for (let offset = 0; offset < result.bytes.length; offset += 0x8000) {
-        binary += String.fromCharCode(...result.bytes.subarray(offset, offset + 0x8000));
-      }
-      image.src = `data:${result.mimeType};base64,${btoa(binary)}`;
+      image.src = (await imageResource(
+        `evidence:${evidenceId}:${receipt.sha256}`,
+        () => options.loadEvidence(evidenceId!),
+      )).dataUrl;
       frame.replaceChildren(image);
     } catch {
       frame.replaceChildren(
@@ -981,10 +1004,13 @@ function renderComponents(
     } else {
       const sample = element("span", "component-pack-state-preview");
       if (rebuildPath && options.loadArtifact) {
-        loadImage(sample, () => options.loadArtifact!(rebuildPath),
+        loadImage(sample, `artifact:${model.snapshot.candidate?.contentHash ?? ""}:${rebuildPath}`,
+          () => options.loadArtifact!(rebuildPath),
           `${component.name}, ${stateName} Pack rebuild`);
       } else if (caseResult?.evidenceId) {
-        loadImage(sample, () => options.loadEvidence(caseResult.evidenceId),
+        const receipt = model.evidenceById.get(caseResult.evidenceId);
+        loadImage(sample, `evidence:${caseResult.evidenceId}:${receipt?.sha256 ?? ""}`,
+          () => options.loadEvidence(caseResult.evidenceId),
           `${component.name}, ${stateName} original capture`);
       } else {
         sample.append(element("span", "component-pack-state-missing",
@@ -1264,6 +1290,22 @@ export function renderComponentPackEditor(
 ): ComponentPackEditorHandle {
   const model = componentPackEditorModel(snapshot);
   const state = options.state ?? createComponentPackEditorState(snapshot);
+  let lastSelectedComponent: string | null | undefined;
+  let lastPreview: string | undefined;
+  const editorOptions: ComponentPackEditorOptions = {
+    ...options,
+    onComponentSelectionChange: (componentName) => {
+      if (componentName === lastSelectedComponent) return;
+      lastSelectedComponent = componentName;
+      options.onComponentSelectionChange?.(componentName);
+    },
+    onPreview: async (componentId, profileId, stateId) => {
+      const key = `${componentId}\0${profileId}\0${stateId}`;
+      if (key === lastPreview) return;
+      lastPreview = key;
+      await options.onPreview(componentId, profileId, stateId);
+    },
+  };
   host.className = "component-pack-editor-host component-pack-editor";
   let previewTarget: HTMLElement | null = null;
   const render = () => {
@@ -1279,18 +1321,18 @@ export function renderComponentPackEditor(
     const layout = element("div", `component-pack-layout${state.navigatorOpen ? " nav-open" : ""}`);
     renderNavigator(layout, model, state, render);
     const content = element("div", "component-pack-content");
-    if (state.view !== "components") options.onComponentSelectionChange?.(null);
-    if (state.view === "overview") renderOverview(content, model, state, options, render);
-    else if (state.view === "design") renderDesign(content, model, state, options, render);
+    if (state.view !== "components") editorOptions.onComponentSelectionChange?.(null);
+    if (state.view === "overview") renderOverview(content, model, state, editorOptions, render);
+    else if (state.view === "design") renderDesign(content, model, state, editorOptions, render);
     else if (state.view === "components") {
-      const result = renderComponents(content, model, state, options, render);
+      const result = renderComponents(content, model, state, editorOptions, render);
       previewTarget = result.previewTarget;
       if (state.componentId && state.profileId && state.stateId &&
           snapshot.preview.status === "not-run") {
-        void options.onPreview(state.componentId, state.profileId, state.stateId);
+        void editorOptions.onPreview(state.componentId, state.profileId, state.stateId);
       }
     } else if (state.view === "patterns") {
-      const result = renderPatterns(content, model, state, options, render);
+      const result = renderPatterns(content, model, state, editorOptions, render);
       previewTarget = result.previewTarget;
       const pattern = model.patterns.find((item) => item.patternId === state.patternId);
       const layout = pattern?.layouts.find((item) =>
@@ -1298,12 +1340,12 @@ export function renderComponentPackEditor(
       const component = layout?.placements[0];
       if (component && state.profileId &&
           snapshot.preview.status === "not-run") {
-        void options.onPreview(component.componentId, state.profileId,
+        void editorOptions.onPreview(component.componentId, state.profileId,
           component.stateId ?? state.patternStateId);
       }
-    }     else if (state.view === "dependencies") renderDependencies(content, model, options);
-    else if (state.view === "sources") renderSources(content, model, options);
-    else renderCoverage(content, model, state, options, render);
+    } else if (state.view === "dependencies") renderDependencies(content, model, editorOptions);
+    else if (state.view === "sources") renderSources(content, model, editorOptions);
+    else renderCoverage(content, model, state, editorOptions, render);
     layout.append(content);
     host.append(layout);
     if (focusKey) host.querySelector<HTMLElement>(`[data-component-pack-focus="${focusKey}"]`)?.focus();
