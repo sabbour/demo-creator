@@ -3270,7 +3270,7 @@ test("shared browser shows action feedback and selects a viewport preset without
   await control.share(browserId, true);
   assert.deepEqual(await size(), initial);
   const viewports = JSON.parse(await getTool(control, "browser_list_viewports")({}) as string);
-  assert.equal(viewports.active.id, "desktop-1440");
+  assert.equal(viewports.active.id, "full-hd-1920");
   await getTool(control, "browser_set_viewport")({ presetId: "wide-1600" });
   assert.deepEqual(await size(), initial);
   assert.equal(control.state().viewport?.id, "wide-1600");

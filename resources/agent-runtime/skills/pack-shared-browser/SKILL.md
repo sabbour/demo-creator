@@ -11,7 +11,7 @@ If several plausible official targets remain, do not silently choose one. Ask on
 Use browser_open_tab to create a new author-visible browser canvas. Each tab keeps its own live page, form state, native host, and identity. Switch with browser_switch_tab.
 Use browser_snapshot on the active or named tab before acting. Pass a tabId when the action must stay on a specific tab.
 Never call browser_snapshot in parallel with browser_navigate on the same tab. Wait for navigation to finish, then take the snapshot.
-Use browser_list_viewports and browser_set_viewport when the page needs a different desktop resolution. The default is 1440 × 900.
+Use browser_list_viewports and browser_set_viewport when the page needs a different desktop resolution. The default is 1920 × 1080.
 The browser shows a non-interactive action indicator while an authorized agent uses a browser tool. It does not contain typed values or credentials.
 Open extra tabs for separate libraries, documentation, or sites. Close only tabs the agent opened.
 Inspect the target, explore source or download options, and discover icons or references before asking for details the page shows.

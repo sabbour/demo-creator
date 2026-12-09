@@ -11,6 +11,7 @@ import {
   fitBrowserViewport,
   visibleBrowserBounds,
 } from "../src/renderer/reference-browser-layout.js";
+import { browserViewportPresets } from "../src/shared/browser-agent.js";
 import { toPhysicalBounds } from "../src/main/reference-browser.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
 import { createBrowserEmptyState } from "../src/renderer/browser-canvas.js";
@@ -24,6 +25,7 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
     { x: 0, y: 0, width: 333, height: 1000 },
   ];
   for (const preset of [
+    { width: 1920, height: 1080 },
     { width: 1440, height: 900 },
     { width: 1280, height: 800 },
     { width: 1600, height: 900 },
@@ -51,6 +53,21 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
         assert.ok(Math.abs((fit.y - pane.y) * 2 + fit.height - pane.height) < 1e-6, label);
       }
     }
+  }
+});
+
+test("Full HD is the default viewport and snaps cleanly at 1.25x and 1.5x DPI", () => {
+  assert.deepEqual(browserViewportPresets[0], {
+    id: "full-hd-1920",
+    label: "Full HD 1920 × 1080",
+    width: 1920,
+    height: 1080,
+  });
+  const pane = { x: 20, y: 30, width: 2000, height: 1170 };
+  for (const scaleFactor of [1.25, 1.5]) {
+    const fit = fitBrowserViewport(pane, browserViewportPresets[0], scaleFactor);
+    assert.equal(Number.isInteger(fit.width * scaleFactor), true);
+    assert.equal(Number.isInteger(fit.height * scaleFactor), true);
   }
 });
 
