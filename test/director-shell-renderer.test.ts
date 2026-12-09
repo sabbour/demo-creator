@@ -793,6 +793,138 @@ test("Director opens the exact Pack owner represented by each sidebar row", asyn
   );
 });
 
+test("renderSidebar groups Packs into Web interfaces and Icons with Open controls", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = parsed.statements.filter((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    ["sidebarPackRowIsIcon", "sidebarPackSections", "appendSidebarPackRows"]
+      .includes(statement.name?.text ?? ""));
+  assert.equal(declarations.length, 3);
+  assert.match(source, /appendSidebarPackRows\(packsList, packRows\)/);
+
+  class Element {
+    tagName: string;
+    className = "";
+    textContent = "";
+    children: Element[] = [];
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    classList = { add: (...names: string[]) => {
+      this.className = [...new Set(`${this.className} ${names.join(" ")}`.trim().split(/\s+/u))]
+        .join(" ");
+    } };
+    constructor(tagName: string) { this.tagName = tagName.toUpperCase(); }
+    append(...children: Element[]) { this.children.push(...children); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  }
+
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const packsList = new Element("div");
+  const element = (text = "") => {
+    const node = new Element("span");
+    node.textContent = text;
+    return node;
+  };
+  const context = {
+    document: { createElement: (tag: string) => new Element(tag) },
+    sidebarPackNavigationReady: () => true,
+    activeSidebarPackKey: () => null,
+    button: (label: string, _action: () => void, options: { ariaLabel?: string } = {}) => {
+      const node = new Element("button");
+      node.textContent = label;
+      if (options.ariaLabel) node.setAttribute("aria-label", options.ariaLabel);
+      return node;
+    },
+    openSidebarPack: () => {},
+    deleteDirectorPack: () => {},
+    updateFluentButton: () => {},
+    fluentIconContainerElement: () => element(),
+    fluentTextElement: (_tag: string, text: string) => element(text),
+    renderPackListPreview: () => null,
+    directorProjection: null,
+    fluentDocumentMenu: (label: string) => {
+      const node = element();
+      node.setAttribute("aria-label", label);
+      return node;
+    },
+    bindFluentDocumentMenu: () => {},
+    packSidebarNavigationErrors: new Map(),
+    textElement: (_tag: string, text: string) => element(text),
+  };
+  const append = runInNewContext(`${code}\nappendSidebarPackRows`, context) as
+    (list: Element, rows: Array<Record<string, any>>) => void;
+  const rows = [
+    {
+      key: "pack:azure",
+      name: "Azure Portal",
+      packId: "azure",
+      drafts: [{ kind: "component", item: { workspaceId: "azure-workspace" } }],
+      accepted: [],
+    },
+    {
+      key: "pack:website",
+      name: "Website Pack",
+      packId: "website",
+      drafts: [],
+      accepted: [{ kind: "components" }],
+    },
+    {
+      key: "pack:fluent",
+      name: "Fluent Icons",
+      packId: "fluent",
+      drafts: [{ kind: "icon", item: { workspaceId: "fluent-workspace" } }],
+      accepted: [],
+    },
+    {
+      key: "pack:azure-icons",
+      name: "Azure Icons",
+      packId: "azure-icons",
+      drafts: [],
+      accepted: [{ kind: "icons" }],
+    },
+    {
+      key: "workspace:icon-intake",
+      name: "Icon setup",
+      packId: null,
+      drafts: [{
+        kind: "setup",
+        item: {
+          workspaceId: "icon-intake",
+          intakeKind: "icons",
+          packKind: "icons",
+        },
+      }],
+      accepted: [],
+    },
+  ];
+
+  append(packsList, rows);
+
+  assert.deepEqual(packsList.children.map((child) => ({
+    className: child.className,
+    text: child.textContent,
+  })), [
+    { className: "sidebar-pack-subheading", text: "Web interfaces" },
+    { className: "nav-group sidebar-pack-row", text: "" },
+    { className: "nav-group sidebar-pack-row", text: "" },
+    { className: "sidebar-pack-subheading", text: "Icons" },
+    { className: "nav-group sidebar-pack-row", text: "" },
+    { className: "nav-group sidebar-pack-row", text: "" },
+    { className: "nav-group sidebar-pack-row", text: "" },
+  ]);
+  const walk = (node: Element): Element[] =>
+    [node, ...node.children.flatMap(walk)];
+  assert.deepEqual(
+    walk(packsList)
+      .filter((node) => node.attributes.get("aria-label")?.startsWith("Open "))
+      .map((node) => node.attributes.get("aria-label")),
+    ["Open Azure Portal", "Open Website Pack", "Open Fluent Icons", "Open Azure Icons", "Open Icon setup"],
+  );
+});
+
 test("Director preparation receives the selected model and voice inserts into the owner draft", async () => {
   const requests: Array<any> = [];
   const prepared = {
@@ -1422,6 +1554,26 @@ test("Director creation details submit clears errors without showing a dead Retr
   }
   assert.equal(submittedProposal.references[0], "https://edited.test");
   assert.equal(submittedProposal.references[1], "https://second.test");
+
+  directorCreation.pending = false;
+  render({
+    ...state,
+    status: "recovery",
+    proposal: submittedProposal,
+    details: null,
+    error: "Workspace recovery needs review.",
+  });
+  const recoveryRender = rendered as {
+    components: Array<Record<string, any>>;
+    options: Record<string, any>;
+  } | null;
+  assert.ok(recoveryRender);
+  const recoveryActions = recoveryRender.components
+    .filter((component) => component.component === "Button")
+    .map((component) => component.action.functionCall["@call"]);
+  assert.ok(recoveryActions.includes("directorEditCreation"));
+  assert.ok(recoveryActions.includes("directorRetryCreation"));
+  assert.ok(recoveryActions.includes("directorCancelSetup"));
 });
 
 test("Director A2UI actions render once and use safe Markdown text", () => {
@@ -1444,10 +1596,22 @@ test("Director composer keeps usage before the microphone without a duplicate bu
 
 test("Director creation clears accepted text and restores failed sends", () => {
     const source = readFileSync("src/renderer/index.ts", "utf8");
-    assert.match(source, /directorDrafts\.clearSubmitted\(activeDraftKey, text\)/);
-    assert.match(source, /directorDrafts\.clearSubmitted\(recipientKey, text\)/);
-    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(activeDraftKey, text\)/);
-    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(recipientKey, text\)/);
+    const drafts = new DirectorDraftStore();
+    const rawDraft = "@Azure 1.0.0 ";
+    drafts.set("director:unselected", rawDraft);
+    drafts.clearSubmitted("director:unselected", rawDraft);
+    assert.equal(drafts.get("director:unselected"), "");
+    assert.match(
+      source,
+      /const rawDraft = directorDrafts\.get\(activeDraftKey\);[\s\S]*directorDrafts\.clearSubmitted\(activeDraftKey, rawDraft\);[\s\S]*directorPackReferenceMentions\.delete\(activeDraftKey\);[\s\S]*renderDirectorPackReferencePills\(\);[\s\S]*textarea\.value = "";/u,
+    );
+    assert.match(
+      source,
+      /directorDrafts\.clearSubmitted\(recipientKey, rawDraft\);[\s\S]*directorPackReferenceMentions\.delete\(recipientKey\);[\s\S]*renderDirectorPackReferencePills\(\);[\s\S]*textarea\.value = "";/u,
+    );
+    assert.match(source, /send\.type = "button";/u);
+    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(activeDraftKey, rawDraft\)/);
+    assert.match(source, /catch \(error\) \{[\s\S]*directorDrafts\.set\(recipientKey, rawDraft\)/);
 });
 
 test("Chief Director Pack picker uses accepted exact pins without workspace routing", () => {

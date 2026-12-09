@@ -49,7 +49,8 @@ Fidelity audit skills as one workflow.
    whole candidate in your reply; keep `changeSet` null. Add the **Page and form patterns**
    section to `DESIGN.md` before saving `design/patterns.json`. Do not wait
    for images before writing measured styles and structure. Use
-   `pack_capture_evidence` for the matching surface, profile, and `stateId`.
+   `pack_capture_evidence` directly for the matching surface, profile, and
+   `stateId`. Do not call `canvas_invoke_action` with action `capture`.
    Batch the captures for one page in one visit: the page-pattern capture,
    then each component crop and state on that page, for every render
    profile. Capture each case once for every render profile in the brief; the host

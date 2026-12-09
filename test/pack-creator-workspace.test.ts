@@ -53,6 +53,7 @@ import {
   makeBinding,
   makeBrief,
   makeCandidate,
+  makeIntake,
   makeReceipt,
   makeReview,
   makeWorkspace,
@@ -711,6 +712,75 @@ function fixtureDependencyIcon(
     originalBytes: new Uint8Array(),
   };
 }
+
+test("Director-created Component Pack admits Chat with workspace tools after saving a starter draft", async () => {
+  let availableToolNames: string[] = [];
+  let saveCount = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      availableToolNames = harness.service.workspaceTools(harness.window).map((tool) => tool.name);
+      return { message: "Ready to build the Component Pack.", changeSet: null };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      operateWorkspace: async () => {
+        throw new Error("No workspace operation is expected.");
+      },
+    } as unknown as PackCreatorWorkspaceOptions["workspaceAgent"],
+    undefined,
+    undefined,
+    { builder: {} as never },
+  );
+  const saveDraft = harness.store.saveDraft.bind(harness.store);
+  harness.store.saveDraft = (async (...args: Parameters<typeof saveDraft>) => {
+    saveCount += 1;
+    return saveDraft(...args);
+  }) as typeof saveDraft;
+
+  const created = await harness.service.createSaved(harness.window, makeIntake());
+  assert.equal(created.candidate, null);
+  const binding = makeBinding(created);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Build the Component Pack.",
+    modelId: "model-live",
+  });
+
+  await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+
+  assert.ok(saveCount >= 1, "the starter draft is saved before the model runs");
+  assert.ok(harness.service.currentSnapshot(harness.window)?.candidate);
+  for (const toolName of [
+    "pack_propose_dependency_pin",
+    "pack_workspace_write",
+    "pack_component_write",
+    "pack_build",
+  ]) {
+    assert.ok(availableToolNames.includes(toolName), toolName);
+  }
+  harness.destroy();
+});
+
+test("new Component Pack intake defaults to the desktop-100 render profile only", async () => {
+  const harness = createHarness(async () => null);
+  const created = await harness.service.createSaved(harness.window, makeIntake());
+  assert.deepEqual(
+    created.brief.requestedCompatibility.renderProfiles.map((profile) => profile.profileId),
+    ["desktop-100"],
+  );
+  harness.destroy();
+});
 
 test("visual dependency icon search classifies a tied complete comparison before applying the result limit", async () => {
   const { tool, receipt, harness } = await dependencyIconToolHarness([

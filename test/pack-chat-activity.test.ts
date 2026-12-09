@@ -6,6 +6,8 @@ import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
 import type { DraftClient, DraftSession } from "../src/main/copilot.js";
 import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
 import { PackChatToolStatusIndicator } from "../src/renderer/pack-chat-tool-status.js";
+import { browserToolNames } from "../src/main/browser-tools.js";
+import { componentCaptureToolNames } from "../src/main/component-capture-tools.js";
 import {
   packChatToolStatusAccessibleText,
   packChatToolStatusTooltip,
@@ -16,6 +18,7 @@ import {
   applyPackChatActivityEvent,
   createPackChatActivityState,
   finalizePackChatActivity,
+  isKnownPackChatHostTool,
   packChatActivityEventSchema,
   packChatToolFailureReason,
   sanitizePackChatActivityText,
@@ -259,11 +262,88 @@ test("terminal caller outcomes finish missed request events and preserve earlier
   assert.equal(finalizePackChatActivity(failed, "complete"), failed);
 });
 
-test("redacts secret sentinels, bounds text, and maps only trusted tool labels", () => {
+test("maps browser and Pack tools to human-readable labels, but not unknown tools", () => {
+  const labels = {
+    director_get_work_state: "Checking workspace state",
+    director_coordinate_request: "Delegating request to owner",
+    director_propose_worker_plan: "Planning worker tasks",
+    director_report_status: "Reporting task progress",
+    browser_list_viewports: "Listing page viewports",
+    browser_set_viewport: "Changing browser viewport",
+    browser_screenshot: "Capturing browser screenshot",
+    browser_hover: "Hovering over element",
+    browser_select: "Selecting page option",
+    browser_scroll_to_element: "Scrolling to element",
+    browser_state: "Reading browser state",
+    browser_read_page: "Reading page details",
+    browser_viewport_screenshot: "Capturing viewport screenshot",
+    browser_component_styles: "Reading component styles",
+    browser_component_fonts: "Reading component fonts",
+    browser_component_snapshot: "Measuring component structure",
+    browser_component_state: "Inspecting component state",
+    browser_component_breakpoints: "Measuring responsive breakpoints",
+    browser_component_css: "Reading source CSS rules",
+    browser_compare_component_screenshots: "Comparing component screenshots",
+    browser_compare_pattern_screenshots: "Comparing pattern screenshots",
+    pack_list_dependency_choices: "Listing accepted icon Packs",
+    pack_propose_dependency_pin: "Pinning icon Pack dependency",
+    pack_search_dependency_icons: "Searching pinned icon library",
+    pack_pattern_write: "Saving page pattern",
+    pack_pattern_remove: "Removing page pattern",
+    pack_evidence_list: "Listing Pack evidence",
+    pack_evidence_read: "Reading Pack evidence",
+    pack_workspace_run: "Running Pack script",
+    pack_inventory_status: "Checking icon inventory",
+    pack_download_icons: "Downloading icon Pack",
+    pack_request_download: "Requesting icon download",
+  } as const;
+  const knownTools = [
+    "director_get_work_state",
+    "director_coordinate_request",
+    "director_propose_worker_plan",
+    "director_report_status",
+    ...browserToolNames,
+    ...componentCaptureToolNames,
+    "browser_state",
+    "browser_read_page",
+    "browser_viewport_screenshot",
+    "pack_fetch_source_file",
+    "pack_list_archive_entries",
+    "pack_import_source_icons",
+    "pack_list_dependency_choices",
+    "pack_propose_dependency_pin",
+    "pack_search_dependency_icons",
+    "pack_workspace_list",
+    "pack_workspace_read",
+    "pack_workspace_write",
+    "pack_component_write",
+    "pack_component_remove",
+    "pack_pattern_write",
+    "pack_pattern_remove",
+    "pack_record_schema",
+    "pack_capture_evidence",
+    "pack_evidence_list",
+    "pack_evidence_read",
+    "pack_workspace_run",
+    "pack_inventory_status",
+    "pack_download_icons",
+    "pack_request_download",
+    "pack_build",
+  ];
+  for (const toolName of knownTools) {
+    assert.equal(isKnownPackChatHostTool(toolName), true, toolName);
+    assert.notEqual(trustedPackChatToolLabel(toolName), "Running tool", toolName);
+  }
+  for (const [toolName, label] of Object.entries(labels)) {
+    assert.equal(trustedPackChatToolLabel(toolName), label);
+  }
   assert.equal(trustedPackChatToolLabel("browser_snapshot"), "Inspecting shared page");
   assert.equal(trustedPackChatToolLabel("secret_internal_tool"), "Running tool");
+  assert.equal(isKnownPackChatHostTool("secret_internal_tool"), false);
   assert.equal(trustedPackChatToolLabel(null), "Running tool");
+});
 
+test("redacts secret sentinels and bounds text", () => {
   const redacted = sanitizePackChatActivityText(
     "Fetching https://alice:SENTINEL_PASS@example.com with Bearer SENTINEL_BEARER token=SENTINEL_TOK ghp_SENTINEL1234567890",
     200,

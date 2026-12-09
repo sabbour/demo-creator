@@ -2423,6 +2423,89 @@ function sidebarPackRows(): SidebarPackRow[] {
   return rows;
 }
 
+function sidebarPackRowIsIcon(row: SidebarPackRow): boolean {
+  if (row.drafts.some((draft) =>
+    draft.kind === "icon" ||
+    draft.kind === "setup" && (
+      draft.item.intakeKind === "icons" ||
+      "packKind" in draft.item && draft.item.packKind === "icons"
+    ))) {
+    return true;
+  }
+  const acceptedKinds = row.accepted.flatMap((record) =>
+    record.kind ? [record.kind as string] : []);
+  return acceptedKinds.includes("icons") &&
+    !acceptedKinds.includes("components") &&
+    !acceptedKinds.includes("component");
+}
+
+function sidebarPackSections(rows: SidebarPackRow[]): Array<{
+  label: "Web interfaces" | "Icons";
+  rows: SidebarPackRow[];
+}> {
+  const webInterfaceRows = rows.filter((row) => !sidebarPackRowIsIcon(row));
+  const iconRows = rows.filter(sidebarPackRowIsIcon);
+  return [
+    ...(webInterfaceRows.length ? [{ label: "Web interfaces" as const, rows: webInterfaceRows }] : []),
+    ...(iconRows.length ? [{ label: "Icons" as const, rows: iconRows }] : []),
+  ];
+}
+
+function appendSidebarPackRows(packsList: HTMLElement, packRows: SidebarPackRow[]): void {
+  for (const section of sidebarPackSections(packRows)) {
+    const subheading = document.createElement("div");
+    subheading.className = "sidebar-pack-subheading";
+    subheading.textContent = section.label;
+    packsList.append(subheading);
+    for (const row of section.rows) {
+      const navigationReady = sidebarPackNavigationReady(row);
+      const group = document.createElement("div");
+      group.className = "nav-group sidebar-pack-row";
+      const rowControl = document.createElement("div");
+      rowControl.className = "project-nav-heading pack-nav-heading";
+      const open = button(row.name, () => { void openSidebarPack(row); }, {
+        className: `project-nav-title-button${activeSidebarPackKey() === row.key ? " active" : ""}`,
+        ariaLabel: `Open ${row.name}`,
+        disabled: !navigationReady,
+      });
+      if (!navigationReady) open.setAttribute("title", "Pack details are still loading.");
+      open.setAttribute("data-sidebar-focus-key", `${row.key}:open`);
+      updateFluentButton(open, { children: [
+        fluentIconContainerElement("pack", "nav-icon"),
+        fluentTextElement("span", row.name, "project-nav-title"),
+      ] });
+      if (activeSidebarPackKey() === row.key) open.setAttribute("aria-current", "page");
+      const preview = renderPackListPreview(row.previewIcons);
+      if (preview) rowControl.classList.add("pack-nav-heading-has-preview");
+      rowControl.append(...(preview ? [preview] : []), open);
+      const packOwner = directorProjection?.owners.find((owner) =>
+        owner.kind === "pack" && (owner.id === row.packId ||
+          row.drafts.some((draft) => owner.id === draft.item.workspaceId)));
+      const packRunning = packOwner?.state === "running" || packOwner?.state === "needs-you";
+      const menu = fluentDocumentMenu(`Actions for ${row.name}`, [{
+        label: packRunning ? "Delete unavailable while work is active" : "Delete Pack",
+        iconName: "delete",
+        ...(packRunning || !navigationReady ? { disabled: true } : {}),
+        onClick: () => { void deleteDirectorPack(row); },
+      }]);
+      menu.classList.add("project-row-menu");
+      bindFluentDocumentMenu(rowControl, menu);
+      rowControl.append(menu);
+      const navigationError = packSidebarNavigationErrors.get(row.key);
+      if (navigationError) {
+        const error = document.createElement("div");
+        error.className = "sidebar-inventory-error";
+        error.append(textElement("p", navigationError, "sidebar-empty"), button("Retry", () => {
+          void openSidebarPack(row);
+        }));
+        packsList.append(error);
+      }
+      group.append(rowControl);
+      packsList.append(group);
+    }
+  }
+}
+
 async function deleteDirectorPack(row: SidebarPackRow): Promise<void> {
   const owner = directorProjection?.owners.find((item) =>
     item.kind === "pack" && (item.id === row.packId ||
@@ -16300,52 +16383,7 @@ function renderSidebar(): void {
   });
   packsHeading.append(packsToggle, packsActions);
   const packRows = sidebarPackRows();
-  for (const row of packRows) {
-    const navigationReady = sidebarPackNavigationReady(row);
-    const group = document.createElement("div");
-    group.className = "nav-group sidebar-pack-row";
-    const rowControl = document.createElement("div");
-    rowControl.className = "project-nav-heading pack-nav-heading";
-    const open = button(row.name, () => { void openSidebarPack(row); }, {
-      className: `project-nav-title-button${activeSidebarPackKey() === row.key ? " active" : ""}`,
-      ariaLabel: `Open ${row.name}`,
-      disabled: !navigationReady,
-    });
-    if (!navigationReady) open.setAttribute("title", "Pack details are still loading.");
-    open.setAttribute("data-sidebar-focus-key", `${row.key}:open`);
-    updateFluentButton(open, { children: [
-      fluentIconContainerElement("pack", "nav-icon"),
-      fluentTextElement("span", row.name, "project-nav-title"),
-    ] });
-    if (activeSidebarPackKey() === row.key) open.setAttribute("aria-current", "page");
-    const preview = renderPackListPreview(row.previewIcons);
-    if (preview) rowControl.classList.add("pack-nav-heading-has-preview");
-    rowControl.append(...(preview ? [preview] : []), open);
-    const packOwner = directorProjection?.owners.find((owner) =>
-      owner.kind === "pack" && (owner.id === row.packId ||
-        row.drafts.some((draft) => owner.id === draft.item.workspaceId)));
-    const packRunning = packOwner?.state === "running" || packOwner?.state === "needs-you";
-    const menu = fluentDocumentMenu(`Actions for ${row.name}`, [{
-      label: packRunning ? "Delete unavailable while work is active" : "Delete Pack",
-      iconName: "delete",
-      ...(packRunning || !navigationReady ? { disabled: true } : {}),
-      onClick: () => { void deleteDirectorPack(row); },
-    }]);
-    menu.classList.add("project-row-menu");
-    bindFluentDocumentMenu(rowControl, menu);
-    rowControl.append(menu);
-    const navigationError = packSidebarNavigationErrors.get(row.key);
-    if (navigationError) {
-      const error = document.createElement("div");
-      error.className = "sidebar-inventory-error";
-      error.append(textElement("p", navigationError, "sidebar-empty"), button("Retry", () => {
-        void openSidebarPack(row);
-      }));
-      packsList.append(error);
-    }
-    group.append(rowControl);
-    packsList.append(group);
-  }
+  appendSidebarPackRows(packsList, packRows);
   const appendPackError = (message: string, retry: () => void): void => {
     const error = document.createElement("div");
     error.className = "sidebar-inventory-error";
@@ -18065,7 +18103,8 @@ function renderContent(): void {
     const submitPrepare = async () => {
       if (directorSendPending || localVoiceController?.sendBlocked ||
           !copilotReady || !selectedModelId) return;
-      const text = directorDrafts.get(activeDraftKey).trim();
+      const rawDraft = directorDrafts.get(activeDraftKey);
+      const text = rawDraft.trim();
       if (!text) return;
       const selectedPackReferences = currentDirectorPackReferences(activeDraftKey, textarea);
       directorPreparedPackReferences = selectedPackReferences;
@@ -18109,11 +18148,15 @@ function renderContent(): void {
           );
           directorCreationResultMessage = "";
           directorCreationRouteMessage = "";
-          directorDrafts.clearSubmitted(activeDraftKey, text);
-          textarea.value = "";
+          directorDrafts.clearSubmitted(activeDraftKey, rawDraft);
+          if (!directorDrafts.get(activeDraftKey)) {
+            directorPackReferenceMentions.delete(activeDraftKey);
+            renderDirectorPackReferencePills();
+            textarea.value = "";
+          }
         } catch (error) {
           directorSendError = error instanceof Error ? error.message : "Could not prepare setup.";
-          directorDrafts.set(activeDraftKey, text);
+          directorDrafts.set(activeDraftKey, rawDraft);
         } finally {
           directorSendPending = false;
           renderContent();
@@ -18125,7 +18168,12 @@ function renderContent(): void {
       }
       const slashCommand = parsePackSlashCommand(text);
       if (slashCommand) {
-        directorDrafts.set(activeDraftKey, "");
+        directorDrafts.clearSubmitted(activeDraftKey, rawDraft);
+        if (!directorDrafts.get(activeDraftKey)) {
+          directorPackReferenceMentions.delete(activeDraftKey);
+          renderDirectorPackReferencePills();
+          textarea.value = "";
+        }
         if (slashCommand.command === "allow-all") {
           const enabled = slashCommand.action === "toggle"
             ? !packBrowserAllSitesEnabled
@@ -18171,11 +18219,15 @@ function renderContent(): void {
         }
         directorPreparedSend = prepared;
         recordDirectorSessionMessage(text);
-        directorDrafts.clearSubmitted(recipientKey, text);
-        textarea.value = "";
+        directorDrafts.clearSubmitted(recipientKey, rawDraft);
+        if (!directorDrafts.get(recipientKey)) {
+          directorPackReferenceMentions.delete(recipientKey);
+          renderDirectorPackReferencePills();
+          textarea.value = "";
+        }
       } catch (error) {
         directorSendError = error instanceof Error ? error.message : "Could not prepare request.";
-        directorDrafts.set(recipientKey, text);
+        directorDrafts.set(recipientKey, rawDraft);
       } finally {
         directorSendPending = false;
         renderContent();
@@ -18532,7 +18584,7 @@ function renderContent(): void {
         !copilotReady || !selectedModelId ||
         Boolean(localVoiceController?.sendBlocked),
     });
-    send.type = "submit";
+    send.type = "button";
     trailingControls.append(send);
     controls.append(trailingControls);
     composerInner.append(textarea, directorMentionPills, controls);
@@ -19312,11 +19364,17 @@ function renderContent(): void {
       if (state.status === "stopped" && state.proposal) {
         addButton("retry", "Review again", "directorRetryCreation", "primary");
         root.children.push("retry");
+      } else if (state.proposal && !state.result) {
+        addButton("edit", "Edit", "directorEditCreation");
+        addButton("retry", "Retry", "directorRetryCreation", "primary");
+        addButton("cancel", "Cancel", "directorCancelSetup");
+        components.push({ id: "actions", component: "Row", children: ["edit", "retry", "cancel"] });
+        root.children.push("actions");
       }
     }
     if ((directorCreation.error || state.error) && state.status !== "stopped") {
       addText("error", directorCreation.error || state.error || "Creation failed.");
-      if (state.status !== "needs-details") {
+      if (state.status !== "needs-details" && !(state.proposal && !state.result)) {
         addButton("retry", "Retry", "directorRetryCreation", "primary");
         root.children.push("retry");
       }

@@ -528,6 +528,7 @@ summary:focus-visible {
 }
 
 .workspace.compact-rail .sidebar-workspace-heading,
+.workspace.compact-rail .sidebar .sidebar-pack-subheading,
 .workspace.compact-rail .sidebar .nav-label,
 .workspace.compact-rail .sidebar .project-nav-title,
 .workspace.compact-rail .sidebar .conversation-children,
@@ -621,6 +622,13 @@ summary:focus-visible {
 .workspace.compact-rail .sidebar-pack-list.flyout-open,
 .workspace.compact-rail .sidebar-project-list.flyout-open {
   display: flex;
+}
+
+.workspace.compact-rail .sidebar-section-header:hover + .sidebar-pack-list .sidebar-pack-subheading,
+.workspace.compact-rail .sidebar-pack-list:hover .sidebar-pack-subheading,
+.workspace.compact-rail .sidebar-pack-list:focus-within .sidebar-pack-subheading,
+.workspace.compact-rail .sidebar-pack-list.flyout-open .sidebar-pack-subheading {
+  display: block;
 }
 
 .sidebar-header {
@@ -4393,6 +4401,13 @@ summary:focus-visible {
 
 .sidebar-workspace-heading {
   padding: var(--size40) var(--size80);
+  color: var(--colorNeutralForeground3);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.sidebar-pack-subheading {
+  padding: var(--size60) var(--size80) var(--size20);
   color: var(--colorNeutralForeground3);
   font-size: var(--fontSizeBase200);
   font-weight: var(--fontWeightSemibold);

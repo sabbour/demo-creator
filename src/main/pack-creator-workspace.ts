@@ -1256,7 +1256,7 @@ function briefFromIntake(value: unknown): {
       sourceIds: references.map((reference) => reference.referenceId),
       requestedCompatibility: {
         runtime: packRuntimeProfileV1,
-        renderProfiles: [100, 125].map((uiScale) => ({
+        renderProfiles: [100].map((uiScale) => ({
           profileId: `desktop-${uiScale}`,
           width: intake.advanced?.width ?? 1280,
           height: intake.advanced?.height ?? 800,
@@ -7740,17 +7740,29 @@ export class PackCreatorWorkspaceService {
       this.clearPackChatToolStatus(window);
       throw error;
     }
-    const saved = await this.options.store.loadChat(
-      review.binding.workspaceId,
-      this.packChatKind(workspace),
-    ).catch((error) => {
+    let saved: PackChatStateV1;
+    try {
+      if (workspace.kind === "component" &&
+          !workspace.workspace.service.currentSnapshot().candidate &&
+          workspace.workspace.service.isPersisted() &&
+          pending.mode !== "plan") {
+        await this.saveComponentStarterDraft(window, workspace.workspace);
+        const refreshedBinding = workspaceBinding(workspace.workspace.service.currentSnapshot());
+        review.binding = refreshedBinding;
+        active.review.binding = refreshedBinding;
+      }
+      saved = await this.options.store.loadChat(
+        review.binding.workspaceId,
+        this.packChatKind(workspace),
+      );
+    } catch (error) {
       if (this.activePackChatRequests.get(window) === active) {
         this.activePackChatRequests.delete(window);
         this.publishActivePackChatRequest(window);
       }
       this.clearPackChatToolStatus(window);
       throw error;
-    });
+    }
     try {
       if (this.activePackChatRequests.get(window) !== active ||
           active.controller.signal.aborted) {

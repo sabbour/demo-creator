@@ -36,12 +36,16 @@ export function packSetupFromResponse(
   const packKind = value.kind ?? value.scope.kind;
   const productName = value.scope.productName ??
     (typeof currentValues.productName === "string" ? currentValues.productName : "");
-  const surfaces = value.scope.surfaces ??
+  let surfaces = value.scope.surfaces ??
     (Array.isArray(currentValues.intendedSurfaces) ? currentValues.intendedSurfaces : []);
   const references = validHttpUrls(
     value.scope.references ??
     (Array.isArray(currentValues.referenceUrls) ? currentValues.referenceUrls : []),
   );
+  if (packKind === "components" && !surfaces.some(hasNonEmptySurface) && references.length > 0) {
+    surfaces = [...new Set(references.map((reference) =>
+      new URL(reference).hostname.replace(/^www\./u, "")).filter(Boolean))];
+  }
   const version = value.scope.version ??
     (typeof currentValues.version === "string" && currentValues.version.trim()
       ? currentValues.version
@@ -115,6 +119,9 @@ export function validateDirectorProposal(proposal: DirectorCreationProposal): vo
   }
   directorPackProposalSchema.parse(proposal);
   const missing = missingPackFields(proposal);
+  if (proposal.packKind === "components" && !proposal.surfaces.some(hasNonEmptySurface)) {
+    throw new Error("Enter at least one intended surface.");
+  }
   if (missing.length) throw new Error(`The Pack proposal is missing ${missing.join(", ")}.`);
 }
 
@@ -181,7 +188,10 @@ function missingPackFields(
       ...(!proposal.productName.trim() ? ["collection name"] : []),
     ];
   }
-  return [...(!proposal.productName.trim() ? ["product name"] : [])];
+  return [
+    ...(!proposal.productName.trim() ? ["product name"] : []),
+    ...(!proposal.surfaces.some(hasNonEmptySurface) ? ["intended surfaces"] : []),
+  ];
 }
 
 function requiredPackFields(
@@ -195,6 +205,9 @@ function requiredPackFields(
   }
   return [
     ...(!(typeof proposal.productName === "string" && proposal.productName.trim()) ? ["product name"] : []),
+    ...(!Array.isArray(proposal.surfaces) || !proposal.surfaces.some(hasNonEmptySurface)
+      ? ["intended surfaces"]
+      : []),
   ];
 }
 
@@ -231,6 +244,10 @@ function validHttpUrls(values: unknown): string[] {
       return false;
     }
   });
+}
+
+function hasNonEmptySurface(value: unknown): boolean {
+  return typeof value === "string" && Boolean(value.trim());
 }
 
 function normalizePackName(value: string): string {

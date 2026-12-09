@@ -888,6 +888,44 @@ test("Director Pack setup drops tagged Pack names from reference URLs", () => {
   }
 });
 
+test("Director Component Pack setup derives intended surfaces from reference URLs", () => {
+  const setup = packSetupFromResponse({
+    message: "Review the Pack details.",
+    kind: "components",
+    scope: {
+      productName: "Azure Portal",
+      surfaces: [],
+      references: ["https://portal.azure.com"],
+      version: "1.0.0",
+      intendedContents: "Azure Portal components",
+    },
+    a2uiMessages: [],
+  }, { request: "Create an Azure Portal Pack" });
+
+  assert.equal(setup.complete, true);
+  if (setup.complete && setup.proposal.kind === "pack") {
+    assert.deepEqual(setup.proposal.surfaces, ["portal.azure.com"]);
+  }
+
+  const missing = packSetupFromResponse({
+    message: "Choose at least one intended surface.",
+    kind: "components",
+    scope: {
+      productName: "Azure Portal",
+      surfaces: [],
+      references: [],
+      version: "1.0.0",
+      intendedContents: "Azure Portal components",
+    },
+    a2uiMessages: [],
+  }, { request: "Create an Azure Portal Pack" });
+
+  assert.equal(missing.complete, false);
+  if (!missing.complete) {
+    assert.deepEqual(missing.details.missing, ["intended surfaces"]);
+  }
+});
+
 test("Director confirmation rejects stale and concurrent actions but shares the winner", async () => {
   const h = await harness({
     createProject: async (_event, _project, attempt) => {
@@ -1091,10 +1129,57 @@ test("Director edits invalidate confirmation and Plan remains read-only", async 
   }
 });
 
+test("Director edits a failed recovery attempt that has no result", async () => {
+  const h = await harness({
+    createPack: async () => { throw new Error("Pack creation failed."); },
+  });
+  try {
+    const { sent } = await prepare(h.service, "Create an Icon Pack");
+    await assert.rejects(
+      () => h.service.confirm({} as never, {
+        attemptId: sent.attemptId,
+        proposalRevision: sent.proposalRevision,
+        lifetimeId: sent.lifetimeId,
+      }),
+      /Pack creation failed/u,
+    );
+    const [recovery] = await h.service.load();
+    assert.equal(recovery?.status, "recovery");
+    assert.equal(recovery?.result, undefined);
+
+    const edited = await h.service.edit({
+      attemptId: sent.attemptId,
+      proposalRevision: sent.proposalRevision,
+      proposal: sent.proposal,
+    });
+    assert.equal(edited.status, "review");
+    assert.equal(edited.error, undefined);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
 test("Director edits show a plain error for invalid reference URLs", async () => {
   const h = await harness();
   try {
     const { sent } = await prepare(h.service, "Create a Pack for Azure");
+    await assert.rejects(
+      () => h.service.edit({
+        attemptId: sent.attemptId,
+        proposalRevision: sent.proposalRevision,
+        proposal: {
+          kind: "pack",
+          packKind: "components",
+          productName: "Azure",
+          surfaces: [],
+          references: ["https://portal.azure.com"],
+          version: "1.0.0",
+          intendedContents: "Azure components",
+          approvedRequest: "Create a Pack for Azure",
+        },
+      }),
+      /Enter at least one intended surface\./u,
+    );
     await assert.rejects(
       () => h.service.edit({
         attemptId: sent.attemptId,

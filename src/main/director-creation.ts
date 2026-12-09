@@ -420,7 +420,8 @@ export class DirectorCreationService {
     let next!: DirectorCreationState;
     await this.inGuard(async () => {
     const state = this.require(request.attemptId).state;
-    if (state.status === "creating" || state.status === "created" || state.status === "recovery") {
+    if (state.status === "creating" || state.status === "created" ||
+        (state.status === "recovery" && Boolean(state.result))) {
       throw new Error("This creation attempt is already in progress or complete.");
     }
     if (request.proposalRevision !== state.proposalRevision) {
@@ -448,6 +449,7 @@ export class DirectorCreationService {
       message: "",
     };
     delete next.existingPack;
+    delete next.error;
     if (proposal.kind === "pack") {
       const reusable = await this.options.findReusablePack?.(proposal);
       if (reusable) {
