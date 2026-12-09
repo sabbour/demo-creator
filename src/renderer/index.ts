@@ -1130,13 +1130,24 @@ function isHomeDestination(): boolean {
 async function selectDirectorDestination(
   destination: DirectorDestination = "chief-director",
   rememberHistory = true,
-): Promise<void> {
+): Promise<boolean> {
   if (directorDestination === "chief-director" && destination !== "chief-director" &&
-      !cancelVoiceBeforeComposerSwitch()) return;
+      !cancelVoiceBeforeComposerSwitch()) return false;
   if (packScreen) {
-    if (packBusy) return;
-    await runPackOperation(async () => { await closePackWorkspace(); });
-    if (packScreen) return;
+    if (packBusy) {
+      setNotice("Wait for the current Pack action to finish before leaving.", true);
+      focusActivePackCloseConfirmation();
+      return false;
+    }
+    const closed = await runPackOperation(async () => closePackWorkspace());
+    if (!closed || packScreen) {
+      setNotice(
+        packNotice || "Choose Save, Discard, or Stay in the Pack close confirmation before leaving.",
+        true,
+      );
+      focusActivePackCloseConfirmation();
+      return false;
+    }
   }
   if (isHomeDestination()) {
     welcomeSetupOpen = false;
@@ -1150,17 +1161,18 @@ async function selectDirectorDestination(
     scheduleDirectorBoardRefresh();
     setNotice("");
     renderSidebarPreservingFocus();
+    renderWorkspaceBreadcrumb();
     renderContent();
-    return;
+    return true;
   }
-  if (isWorkspaceBusy()) return;
-  if (!(await flushBeforeProjectSwitch())) return;
+  if (isWorkspaceBusy()) return false;
+  if (!(await flushBeforeProjectSwitch())) return false;
   if (!chatMetadataRestoreFailure) {
     try {
       await flushChatMetadataBeforeProjectSwitch();
     } catch (error) {
       setNotice(rendererErrorText(error, "Chat and canvas state could not be saved."), true);
-      return;
+      return false;
     }
   }
   projectChatDraft = chatMessageInput.value;
@@ -1180,7 +1192,9 @@ async function selectDirectorDestination(
     clearTimeout(welcomeSaveTimer);
     welcomeSaveTimer = null;
   }
-  directorHistory.push({ destination: directorDestination });
+  if (rememberHistory && directorDestination !== destination) {
+    directorHistory.push({ destination: directorDestination });
+  }
   directorDestination = destination;
   welcomeChatLoading = true;
   welcomeChatLoadError = "";
@@ -1189,10 +1203,27 @@ async function selectDirectorDestination(
   void refreshDirectorProjection();
   if (destination === "task-board" || destination === "active-work") void refreshDirectorBoard();
   scheduleDirectorBoardRefresh();
+  return true;
+}
+
+function focusActivePackCloseConfirmation(): void {
+  requestAnimationFrame(() => {
+    const confirmation = document.querySelector<HTMLElement>(
+      "#pack-workspace-notice .pack-close-confirm",
+    );
+    if (!confirmation) return;
+    confirmation.querySelector<HTMLElement>("button")?.focus();
+  });
 }
 
 async function selectHomeDestination(): Promise<void> {
   await selectDirectorDestination("chief-director");
+}
+
+async function goBackToDirectorDestination(): Promise<void> {
+  const previous = directorHistory.at(-1);
+  if (!previous) return;
+  if (await selectDirectorDestination(previous.destination, false)) directorHistory.pop();
 }
 
 function startupSourcesPending(): boolean {
@@ -2319,7 +2350,12 @@ async function refreshAcceptedPackInventory(): Promise<void> {
     if (generation !== acceptedPackInventoryGeneration) return;
     libraryAcceptedItems = items;
     packMentionChoices = referenceChoices.map((choice) => ({ ...choice }));
+    directorPackMentionChoices = referenceChoices.map((choice) => ({ ...choice }));
     packMentionChoicesLoaded = true;
+    directorPackMentionChoicesLoaded = true;
+    if (directorDestination === "chief-director" && !packScreen) {
+      refreshOpenDirectorMentionPicker?.();
+    }
     libraryAcceptedLoadSucceeded = true;
     if (items.length) recordStartupFirstData();
     if (firstSuccessfulLoad) announceStartupState("Accepted Packs loaded.");
@@ -2329,7 +2365,12 @@ async function refreshAcceptedPackInventory(): Promise<void> {
     if (generation === acceptedPackInventoryGeneration) {
       libraryAcceptedError = rendererErrorText(error, "Accepted Packs could not be loaded.");
       packMentionChoices = [];
+      directorPackMentionChoices = [];
       packMentionChoicesLoaded = true;
+      directorPackMentionChoicesLoaded = true;
+      if (directorDestination === "chief-director" && !packScreen) {
+        refreshOpenDirectorMentionPicker?.();
+      }
       announceStartupState("Accepted Packs could not load. Retry is available.");
       recordStartupSourceTiming("accepted-packs", startedAt, "failed");
     }
@@ -3103,6 +3144,7 @@ let directorSendError = "";
 let directorPreparedPackReferences: AcceptedPackReferenceValue[] = [];
 let directorSendPending = false;
 let directorPrepareGeneration = 0;
+let refreshOpenDirectorMentionPicker: (() => void) | null = null;
 let directorCreationResultMessage = "";
 let directorCreationRouteMessage = "";
 let forceDirectorThreadToBottom = false;
@@ -3121,6 +3163,17 @@ const directorCreationSentTimes = new Map<string, string>();
 let directorComposerHistory: string[] = [];
 const directorComposerHistoryNavigator = new ComposerHistoryNavigator();
 const directorSessionMessages: DirectorSessionUserMessage[] = [];
+
+function visibleDirectorCreationState(
+  state: DirectorCreationState | null,
+  resetAt: string | null,
+): DirectorCreationState | null {
+  if (!state) return null;
+  return resetAt &&
+      (!state.createdAt || Date.parse(state.createdAt) <= Date.parse(resetAt))
+    ? null
+    : state;
+}
 
 function recordDirectorSessionMessage(text: string, reply?: string): void {
   directorSessionMessages.push({
@@ -4333,7 +4386,9 @@ type ChatMention =
 const chatMentions: ChatMention[] = [];
 type AcceptedPackReferenceChoice = AcceptedPackReferenceValue & { itemCount: number };
 let packMentionChoices: AcceptedPackReferenceChoice[] = [];
+let directorPackMentionChoices: AcceptedPackReferenceChoice[] = [];
 let packMentionChoicesLoaded = false;
+let directorPackMentionChoicesLoaded = false;
 let voiceMentionState: {
   projectId: string | null;
   contextId: string;
@@ -5894,7 +5949,7 @@ function renderCanvasHost(): void {
 
 type WorkspaceBreadcrumbPart = {
   label: string;
-  destination?: () => void | Promise<void>;
+  destination?: () => void | Promise<unknown>;
 };
 
 function renderBreadcrumb(
@@ -6026,7 +6081,15 @@ function setPackWorkspaceNotice(content: HTMLElement | null): void {
   const host = mustGet<HTMLElement>("#pack-workspace-notice");
   host.hidden = content === null;
   host.replaceChildren();
-  if (content) host.append(content);
+  if (!content) return;
+  host.append(content);
+  if (content.querySelector(".pack-close-confirm")) {
+    canvasPanelCollapsed = false;
+    syncPanelLayout();
+    requestAnimationFrame(() => {
+      content.querySelector<HTMLElement>(".pack-close-confirm button")?.focus();
+    });
+  }
 }
 
 function selectBrowserCanvasTab(): void {
@@ -8210,11 +8273,12 @@ function getMentionOptions(): FluentMentionOption[] {
       kind: "browser" as const,
       detail: "shared page",
     }] : [];
-    const componentWorkspace = Boolean(packChatWorkspaceSnapshot &&
-      !("kind" in packChatWorkspaceSnapshot));
+    const includePackReferences = Boolean(packIntakeState || (
+      packChatWorkspaceSnapshot && !("kind" in packChatWorkspaceSnapshot)
+    ));
     return [
       ...browserOption,
-      ...(componentWorkspace ? packMentionChoices.map((choice) => {
+      ...(includePackReferences ? packMentionChoices.map((choice) => {
         return {
           value: `pack:${acceptedPackReferenceKey(choice)}`,
           label: acceptedPackReferenceLabel(choice, packMentionChoices),
@@ -8457,8 +8521,8 @@ function isPendingChatProposalStale(): boolean {
 
 function openMentionPicker(start: number, end: number): void {
   const options = getMentionOptions();
-  if (!options.length) {
-    return;
+  if (packScreen && packIntakeState && !packMentionChoicesLoaded) {
+    void refreshPackMentionChoices(null, packReferenceGeneration);
   }
   mentionInsertionRange = { start, end };
   activeChatMentionValue = options[0]?.value ?? "";
@@ -8825,7 +8889,7 @@ function currentDirectorPackReferences(
   textarea?: HTMLTextAreaElement,
 ): AcceptedPackReferenceValue[] {
   const mentions = directorPackReferenceMentions.get(recipientKey) ?? [];
-  const choicesByKey = new Map(packMentionChoices.map((choice) =>
+  const choicesByKey = new Map(directorPackMentionChoices.map((choice) =>
     [acceptedPackReferenceKey(choice), choice]));
   return mentions.flatMap((mention) => {
     const current = choicesByKey.get(acceptedPackReferenceKey(mention));
@@ -8864,7 +8928,7 @@ async function openAcceptedPackReference(
     item.packId === reference.packId &&
     item.version === reference.version &&
     item.contentHash === reference.contentHash);
-  const current = packMentionChoices.some((choice) =>
+  const current = directorPackMentionChoices.some((choice) =>
     acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(reference));
   if (!record || !current) {
     setNotice("This Pack version is unavailable. Remove it or select it again.", true);
@@ -9516,7 +9580,6 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
     packChatRequestActive ? packChatRequestId : null,
     packChatAdoptedRequestId,
   )) return;
-  packChatBusy = true;
   packChatRequestActive = true;
   packChatRequestId = request.requestId;
   packChatRequestBinding = request.binding;
@@ -10031,6 +10094,8 @@ async function stopPackChatRequest(force = false): Promise<void> {
   } catch (error) {
     packChatNotice = rendererErrorText(error, "Pack Chat could not stop the request.");
   } finally {
+    packChatAdoptedRequestId = null;
+    stopPackChatActivityTracking();
     packChatBusy = false;
     packChatRequestActive = false;
     packChatRequestId = null;
@@ -16841,6 +16906,7 @@ async function runPackOperation(action: () => Promise<boolean | void>): Promise<
     } catch (error) {
       packNotice = rendererErrorText(error, "The Pack workspace could not complete the action.");
       disposePackCreator?.showNotice(packNotice, true);
+      if (!disposePackCreator) setNotice(packNotice, true);
     } finally {
       packBusy = false;
       render();
@@ -17157,12 +17223,14 @@ function packChatWorkspaceBinding(
 }
 
 async function refreshPackMentionChoices(
-  binding: PackWorkspaceBindingV1,
+  binding: PackWorkspaceBindingV1 | null,
   generation: number,
 ): Promise<void> {
-  if (!packScreen || !packChatWorkspaceSnapshot ||
-      "kind" in packChatWorkspaceSnapshot ||
-      packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId !== binding.workspaceId) {
+  const intakeActive = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
+  const workspaceActive = Boolean(binding && packChatWorkspaceSnapshot &&
+    !("kind" in packChatWorkspaceSnapshot) &&
+    packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId === binding.workspaceId);
+  if (!packScreen || (!intakeActive && !workspaceActive)) {
     packMentionChoices = [];
     packMentionChoicesLoaded = false;
     return;
@@ -17171,19 +17239,24 @@ async function refreshPackMentionChoices(
   packMentionChoicesLoaded = false;
   try {
     const choices = await window.demoCreator.listAcceptedPackReferences("");
+    const intakeStillActive = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
+    const workspaceStillActive = Boolean(binding && packChatWorkspaceSnapshot &&
+      !("kind" in packChatWorkspaceSnapshot) &&
+      JSON.stringify(packChatWorkspaceBinding(packChatWorkspaceSnapshot)) === JSON.stringify(binding));
     if (!packScreen || generation !== packReferenceGeneration ||
-        !packChatWorkspaceSnapshot || "kind" in packChatWorkspaceSnapshot ||
-        JSON.stringify(packChatWorkspaceBinding(packChatWorkspaceSnapshot)) !==
-          JSON.stringify(binding)) return;
+        (!intakeStillActive && !workspaceStillActive)) return;
     packMentionChoices = choices;
     packMentionChoicesLoaded = true;
     renderChatMentionPicker();
     renderMentionTokens();
     renderChatPanel();
   } catch (error) {
+    const intakeStillActive = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
+    const workspaceStillActive = Boolean(binding && packChatWorkspaceSnapshot &&
+      !("kind" in packChatWorkspaceSnapshot) &&
+      packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId === binding.workspaceId);
     if (!packScreen || generation !== packReferenceGeneration ||
-        !packChatWorkspaceSnapshot || "kind" in packChatWorkspaceSnapshot ||
-        packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId !== binding.workspaceId) return;
+        (!intakeStillActive && !workspaceStillActive)) return;
     packMentionChoices = [];
     packMentionChoicesLoaded = true;
     packChatNotice = rendererErrorText(error, "Accepted Packs could not be loaded.");
@@ -17922,7 +17995,7 @@ function renderContent(): void {
       textElement("h1", "Chief Director"),
     );
     const clearConversation = button("Clear conversation", () => {
-      if (directorSendPending) return;
+      if (directorSendPending || directorCreation.pending) return;
       if (!window.confirm(
         "Clear the Chief Director conversation? Chat messages are hidden. Work tracking, running work, child sessions, approvals, and open decisions are kept.",
       )) return;
@@ -17932,7 +18005,9 @@ function renderContent(): void {
           directorTimeline = snapshot;
           directorPreparedSend = null;
           directorPreparedPackReferences = [];
-          directorCreation.prepared = null;
+          directorCreation.clear();
+          directorCreationRouteMessage = "";
+          directorCreationFieldDrafts.clear();
           directorSendError = "";
           setNotice("Chief Director conversation cleared. Work was kept.");
           renderContent();
@@ -17943,11 +18018,13 @@ function renderContent(): void {
             "Chief Director conversation could not be cleared.",
           ), true);
         })
-        .finally(() => { clearConversation.disabled = directorSendPending; });
+        .finally(() => {
+          clearConversation.disabled = directorSendPending || directorCreation.pending;
+        });
     }, {
       className: "button button-quiet director-clear-conversation",
     });
-    clearConversation.disabled = directorSendPending;
+    clearConversation.disabled = directorSendPending || directorCreation.pending;
     clearConversation.setAttribute(
       "aria-label",
       "Clear Chief Director conversation. Work is kept.",
@@ -17962,18 +18039,16 @@ function renderContent(): void {
     const thread = document.createElement("div");
     thread.className = "director-thread";
     const entries = directorTimeline?.entries ?? [];
+    const creation = visibleDirectorCreationState(
+      directorCreation.state,
+      directorTimeline?.conversation.resetAt ?? null,
+    );
     const visibleEntries = directorVisibleTimelineEntries(
       entries,
-      directorCreation.state,
+      creation,
       directorTimeline?.conversation.resetAt ?? null,
       directorProjection,
     );
-    const creation = directorTimeline?.conversation.resetAt &&
-        (!directorCreation.state?.createdAt ||
-          Date.parse(directorCreation.state.createdAt) <=
-            Date.parse(directorTimeline.conversation.resetAt))
-      ? null
-      : directorCreation.state;
     const resolvedCreation = creation?.status === "created"
       ? creation
       : null;
@@ -18080,13 +18155,17 @@ function renderContent(): void {
           const kind = action === "directorChooseProject" ? "project" : "pack";
           const message = directorDrafts.get(activeDraftKey).trim();
           if (!message) return;
+          const visibleCreation = visibleDirectorCreationState(
+            directorCreation.state,
+            directorTimeline?.conversation.resetAt ?? null,
+          );
           void directorCreation.prepare({
             message,
             modelId: selectedModelId,
             mode: directorExecutionMode,
             ownerSelected: ownerAvailable,
             kind,
-            ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
+            ...(visibleCreation ? { attemptId: visibleCreation.attemptId } : {}),
           }).then(() => {
             directorCreationRouteMessage = "";
             renderContent();
@@ -18108,7 +18187,7 @@ function renderContent(): void {
       if (!text) return;
       const selectedPackReferences = currentDirectorPackReferences(activeDraftKey, textarea);
       directorPreparedPackReferences = selectedPackReferences;
-      const availablePackReferenceKeys = new Set(packMentionChoices.map(
+      const availablePackReferenceKeys = new Set(directorPackMentionChoices.map(
         acceptedPackReferenceKey));
       if (selectedPackReferences.length !==
           (directorPackReferenceMentions.get(activeDraftKey)?.length ?? 0) ||
@@ -18130,6 +18209,10 @@ function renderContent(): void {
           const kind = ownerAvailable
             ? directorExplicitCreationKind(routingText)
             : directorCreationKind(routingText);
+          const visibleCreation = visibleDirectorCreationState(
+            directorCreation.state,
+            directorTimeline?.conversation.resetAt ?? null,
+          );
           const preparedCreation = await directorCreation.prepare({
             message: text,
             modelId,
@@ -18137,7 +18220,7 @@ function renderContent(): void {
             ownerSelected: ownerAvailable,
             ...(!kind && directorCreationIsInformation(routingText) ? { route: "information" as const } : {}),
             ...(kind ? { kind } : {}),
-            ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
+            ...(visibleCreation ? { attemptId: visibleCreation.attemptId } : {}),
             ...(selectedPackReferences.length ? { packReferences: selectedPackReferences } : {}),
           });
           recordDirectorSessionMessage(
@@ -18211,7 +18294,7 @@ function renderContent(): void {
         );
         if (generation !== directorPrepareGeneration ||
             (directorSelectedTargetKey ?? "director:unselected") !== recipientKey) return;
-        const nowAvailable = new Set(packMentionChoices.map(acceptedPackReferenceKey));
+        const nowAvailable = new Set(directorPackMentionChoices.map(acceptedPackReferenceKey));
         if (selectedPackReferences.some((reference) =>
           !nowAvailable.has(acceptedPackReferenceKey(reference)))) {
           setNotice("An accepted Pack reference changed while the request was being prepared. Select it again.", true);
@@ -18273,7 +18356,8 @@ function renderContent(): void {
         const item = document.createElement("span");
         item.className = "chat-mention-chip director-mention-chip";
         item.setAttribute("role", "listitem");
-        const unavailable = packMentionChoicesLoaded && !packMentionChoices.some((choice) =>
+        const unavailable = directorPackMentionChoicesLoaded &&
+          !directorPackMentionChoices.some((choice) =>
           acceptedPackReferenceKey(choice) === acceptedPackReferenceKey(mention));
         item.classList.toggle("chat-mention-unavailable", unavailable);
         const open = button("", () => { void openAcceptedPackReference(mention); }, {
@@ -18346,7 +18430,7 @@ function renderContent(): void {
     let activeMentionValue = "";
     let mentionInsertionStart = 0;
     let mentionInsertionEnd = 0;
-    const directorMentionValues = (): AcceptedPackReferenceChoice[] => packMentionChoices;
+    const directorMentionValues = (): AcceptedPackReferenceChoice[] => directorPackMentionChoices;
     const renderMentionPicker = () => {
       const match = /(?:^|\s)@([^\s@]*)$/u.exec(textarea.value.slice(0, textarea.selectionStart));
       const query = match?.[1]?.toLocaleLowerCase() ?? null;
@@ -18365,7 +18449,7 @@ function renderContent(): void {
         : textarea.selectionStart;
       mentionPicker.replaceChildren(...suggestions.map((option) => {
         const key = acceptedPackReferenceKey(option);
-        const label = acceptedPackReferenceLabel(option, packMentionChoices);
+        const label = acceptedPackReferenceLabel(option, directorPackMentionChoices);
         const control = button("", () => {
           if ((directorPackReferenceMentions.get(activeDraftKey) ?? []).some((mention) =>
             acceptedPackReferenceKey(mention) === key)) {
@@ -18426,6 +18510,9 @@ function renderContent(): void {
       } else {
         textarea.removeAttribute("aria-activedescendant");
       }
+    };
+    refreshOpenDirectorMentionPicker = () => {
+      if (directorMessageInput === textarea && !mentionPicker.hidden) renderMentionPicker();
     };
     textarea.addEventListener("input", () => {
       const previousDraft = directorDrafts.get(activeDraftKey);
@@ -18647,9 +18734,13 @@ function renderContent(): void {
       return "Open or create a Project or Pack to start. Work and decisions will appear here with links to their owning workspaces.";
     }
     const ownerCount = directorProjection.owners.length;
+    const creation = visibleDirectorCreationState(
+      directorCreation.state,
+      directorTimeline?.conversation.resetAt ?? null,
+    );
     return `${ownerCount} workspace${ownerCount === 1 ? " is" : "s are"} available. ${
       running ? `${running} running. ` : "No work is running. "
-    }${needs || directorCreation.state
+    }${needs || creation
       ? `${needs || 1} decision${(needs || 1) === 1 ? "" : "s"} need${(needs || 1) === 1 ? "s" : ""} you.`
       : "Nothing needs your decision."}`;
   }
@@ -19193,7 +19284,9 @@ function renderContent(): void {
           return;
         }
         if (action === "directorStopCreation") {
-          void directorCreation.stop().catch((error: unknown) => {
+          const stop = directorCreation.stop();
+          renderContent();
+          void stop.catch((error: unknown) => {
             directorSendError = rendererErrorText(error, "Setup could not be stopped.");
           }).finally(() => renderContent());
           return;
@@ -19209,9 +19302,13 @@ function renderContent(): void {
               ? "This request belongs to the selected workspace. Send it from the workspace composer."
               : result.message ?? "Choose how to handle this request.";
           } else {
+            const creation = visibleDirectorCreationState(
+              directorCreation.state,
+              directorTimeline?.conversation.resetAt ?? null,
+            );
             directorDrafts.clearSubmitted(
               directorSelectedTargetKey ?? "director:unselected",
-              directorCreation.state?.draft ?? "",
+              creation?.draft ?? "",
             );
           }
         }).catch(() => undefined).finally(() => {
@@ -20026,7 +20123,11 @@ function renderContent(): void {
         ownerNodes,
       ));
     }
-    tree.append(node("Chief Director", directorCreation.state ? "needs-you" : "idle", () => {}, rootChildren));
+    const creation = visibleDirectorCreationState(
+      directorCreation.state,
+      directorTimeline?.conversation.resetAt ?? null,
+    );
+    tree.append(node("Chief Director", creation ? "needs-you" : "idle", () => {}, rootChildren));
     hierarchy.append(tree);
     if (workspaceFilesState.owner) {
       hierarchy.append(renderWorkspaceFilesView(workspaceFilesState, {
@@ -25961,9 +26062,7 @@ mustGet<HTMLButtonElement>("#maximize-chat").addEventListener("click", () =>
 mustGet<HTMLButtonElement>("#toggle-sidebar").addEventListener("click", () =>
   toggleSidebar());
 mustGet<HTMLButtonElement>("#workspace-back").addEventListener("click", () => run(async () => {
-  const previous = directorHistory.pop();
-  if (!previous) return;
-  await selectDirectorDestination(previous.destination, false);
+  await goBackToDirectorDestination();
 }));
 sidebar.addEventListener("keydown", (event) => {
   if (!projectsPanelCollapsed) return;

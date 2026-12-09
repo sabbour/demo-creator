@@ -3615,10 +3615,10 @@ test("a main-started Pack request clears renderer busy state after adoption sett
     packChatRequestBinding: null as typeof binding | null,
     packChatAdoptedRequestId: null as string | null,
     packChatToolTaskId: null as string | null,
+    packChatActivityState: null,
     packChatWorkspaceSnapshot: { workspaceId: "workspace" },
     packChatState: { ...terminalState, messages: [] },
     packChatStreamText: "",
-    packChatActivityState: null,
     packChatStreamNode: null,
     packChatActivityUnsubscribe: null,
     chatRequestStatus: { textContent: "" },
@@ -3725,7 +3725,7 @@ test("a main-started Pack request clears renderer busy state after adoption sett
   };
 
   lifecycle.adopt(request);
-  assert.equal(context.packChatBusy, true);
+  assert.equal(context.packChatBusy, false);
   assert.equal(context.packChatRequestActive, true);
   assert.ok(streamListener);
 
@@ -3741,4 +3741,162 @@ test("a main-started Pack request clears renderer busy state after adoption sett
   assert.equal(context.packChatRequestActive, false);
   await lifecycle.send();
   assert.equal(nextSendCount, 1);
+});
+
+test("adopted Pack continuation keeps Stop enabled and stops from the composer", async () => {
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const functionNames = [
+    "adoptActivePackChatRequest",
+    "renderPackChatControls",
+    "sendCurrentChatRequest",
+    "stopPackChatRequest",
+  ];
+  const javascript = ts.transpileModule(functionNames.map((name) => {
+    const declaration = parsed.statements.find((item) =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration, `Missing ${name}`);
+    return declaration.getText();
+  }).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const elements = new Map<string, FakeElement>();
+  const element = (id: string) => {
+    const item = elements.get(id) ?? new FakeElement();
+    item.id = id;
+    elements.set(id, item);
+    return item;
+  };
+  const binding = {
+    workspaceId: "workspace",
+    expectedWorkspaceRevision: 2,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const terminalState = {
+    schemaVersion: 1,
+    revision: 2,
+    workspaceId: "workspace",
+    draft: "",
+    messages: [],
+    changeSets: [],
+  };
+  const sendButton = element("chat-send");
+  const input = Object.assign(new FakeElement(), { value: "", disabled: false });
+  let stopCount = 0;
+  let latestSendLabel = "";
+  let render = () => {};
+  const context = {
+    packScreen: true,
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: { workspaceId: "workspace", revision: 2 },
+    packChatState: terminalState,
+    packLibraryChatState: null,
+    packLandingChatDraft: "",
+    packIntakeRequestActive: false,
+    packLibraryChatRequestActive: false,
+    packChatRequestActive: false,
+    packChatBusy: false,
+    packChatRequestId: null as string | null,
+    packChatRequestBinding: null as typeof binding | null,
+    packChatAdoptedRequestId: null as string | null,
+    packChatToolTaskId: null as string | null,
+    packChatActivityState: null,
+    packChoiceResolutionInFlight: false,
+    packBrowserAllSitesEnabled: false,
+    packChatNotice: "",
+    copilotReady: true,
+    selectedModelId: "model-live",
+    chatBusy: false,
+    localVoiceController: null,
+    chatMessageInput: input,
+    composerValueBeforeInput: "",
+    chatModeSelect: { disabled: true },
+    chatContextSummary: element("chat-context-summary"),
+    chatContextButton: element("chat-context-button"),
+    chatContextMenu: element("chat-context-menu"),
+    chatImageTiles: element("chat-image-tiles"),
+    chatStateStatus: element("chat-state-status"),
+    chatPreview: element("chat-preview"),
+    chatRequestStatus: element("chat-request-status"),
+    retryChatStateButton: element("retry-chat-state"),
+    chatMentionTokensContainer: element("chat-mention-tokens"),
+    shouldAdoptActivePackChatRequest,
+    parsePackSlashCommand,
+    getPackBrowserMessageError: () => null,
+    getPackReferenceMessageError: () => null,
+    renderChatMentionPicker: () => {},
+    renderMentionTokens: () => {},
+    getMentionOptions: () => [],
+    markComposerDraftChange: () => {},
+    resizeChatComposer: () => {},
+    startPackChatActivityTracking: () => {},
+    markPackChatMessageAccepted: () => {},
+    updatePackChatStreamNode: () => {},
+    finishPackChatActivity: () => {},
+    packChatActivityOutcome: () => "cancelled",
+    stopPackChatActivityTracking: () => {},
+    refreshCopilotUsage: async () => {},
+    replacePackChatState: (state: unknown) => {
+      context.packChatState = state as typeof terminalState;
+    },
+    settleAdoptedPackChatRequest: () => {},
+    updateFluentButton: (target: FakeElement, update: {
+      disabled?: boolean;
+      ariaLabel?: string;
+    }) => {
+      target.disabled = Boolean(update.disabled);
+      if (target.id === "chat-send") latestSendLabel = update.ariaLabel ?? "";
+    },
+    mustGet: (selector: string) => element(selector.slice(1)),
+    renderChatPanel: () => render(),
+    rendererErrorText,
+    stopPackIntakeRequest: async () => {},
+    runSlashToolOrModeCommand: async () => {},
+    isClearChatCommand: () => false,
+    isHomeDestination: () => false,
+    packLibraryChatRequestId: null,
+    preparePackIntakeMessage: async () => {},
+    preparePackChatMessage: async () => {},
+    preparePackLibraryChatMessage: async () => {},
+    window: {
+      demoCreator: {
+        stopPackChat: async () => {
+          stopCount += 1;
+          return terminalState;
+        },
+      },
+    },
+  };
+  const actions = runInNewContext(`${javascript}; ({
+    adopt: adoptActivePackChatRequest,
+    render: renderPackChatControls,
+    send: sendCurrentChatRequest
+  })`, context) as {
+    adopt(request: unknown): void;
+    render(): void;
+    send(source?: "keyboard" | "submit", event?: SubmitEvent): Promise<void>;
+  };
+  render = actions.render;
+  actions.adopt({
+    workspaceId: "workspace",
+    workspaceKind: "icons",
+    requestId: "request-main",
+    startedAt: "2026-12-05T18:00:00.000Z",
+    binding,
+    message: "Continue the Pack.",
+    events: [],
+  });
+
+  assert.equal(context.packChatBusy, false);
+  assert.equal(context.packChatRequestActive, true);
+  assert.equal(sendButton.disabled, false);
+  assert.equal(latestSendLabel, "Stop response");
+
+  await actions.send("submit", { submitter: sendButton } as unknown as SubmitEvent);
+  assert.equal(stopCount, 1);
+  assert.equal(context.packChatRequestActive, false);
+  assert.equal(context.packChatBusy, false);
 });

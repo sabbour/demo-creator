@@ -32,6 +32,7 @@ async function harness(
     resolveRoute?: (request: any) => Promise<any>;
     setupBlock?: Promise<void>;
     runSetup?: (request: any, isCurrent: () => boolean) => Promise<unknown>;
+    stopSetup?: (requestId: string) => Promise<void>;
     onPackCreated?: (state: DirectorCreationState) => Promise<void>;
     recordSetupDiagnostic?: (details: {
       cause: string;
@@ -97,6 +98,7 @@ async function harness(
     },
     ...(options.findReusablePack ? { findReusablePack: options.findReusablePack } : {}),
     ...(options.onPackCreated ? { onPackCreated: options.onPackCreated } : {}),
+    ...(options.stopSetup ? { stopSetup: options.stopSetup } : {}),
     listAcceptedPackReferences: options.listAcceptedPackReferences ?? (async () => [{
       packId: "shared-icons",
       version: "1.0.0",
@@ -647,6 +649,61 @@ test("Director reserves one setup Send and drops a second call", async () => {
     assert.equal(h.setup.length, 1);
     assert.deepEqual(firstResult, secondResult);
   } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director aborts an active setup before saving stopped state", async () => {
+  let start!: () => void;
+  let finish!: () => void;
+  const release = new Promise<void>((resolve) => { finish = resolve; });
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  let observedStatus: string | undefined;
+  let stopSetupCalls = 0;
+  let attemptId = "";
+  let h!: Awaited<ReturnType<typeof harness>>;
+  h = await harness({
+    runSetup: async () => {
+      start();
+      await release;
+      return { proposal: projectProposal() };
+    },
+    stopSetup: async () => {
+      stopSetupCalls += 1;
+      const files = await readFile(
+        path.join(h.directory, "director-creation", `${attemptId}.json`),
+        "utf8",
+      );
+      observedStatus = JSON.parse(files).status;
+      throw new Error("Stop failed after the abort.");
+    },
+  });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Project",
+      modelId: "model",
+      kind: "project",
+    });
+    assert.equal(prepared.kind, "setup");
+    attemptId = prepared.attemptId;
+    const sending = h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    await started;
+    const stopped = await h.service.stop({ attemptId: prepared.attemptId });
+    assert.equal(stopSetupCalls, 1);
+    assert.equal(observedStatus, "setup-running");
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.error, "Creation stopped.");
+    const [saved] = await h.service.load();
+    assert.equal(saved?.status, "stopped");
+    finish();
+    const result = await sending;
+    assert.ok("status" in result);
+    assert.equal(result.status, "stopped");
+  } finally {
+    finish();
     await rm(h.directory, { recursive: true, force: true });
   }
 });

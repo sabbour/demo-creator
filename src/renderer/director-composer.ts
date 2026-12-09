@@ -633,6 +633,14 @@ export class DirectorCreationController {
       private readonly openResult: (state: DirectorCreationState) => Promise<void>,
     ) {}
 
+    clear(): void {
+      this.state = null;
+      this.prepared = null;
+      this.error = "";
+      this.preparedPackReferences = [];
+      if (!this.sending && !this.confirmation) this.pending = false;
+    }
+
     async restore(): Promise<void> {
       const attempts = await this.api.load();
       this.storedAttempts = attempts;

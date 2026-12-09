@@ -62,12 +62,133 @@ test("renderer source does not create CSP-blocked inline style attributes", asyn
 test("Component Pack Chat offers both accepted Pack kinds and exact unavailable pills", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   assert.match(source, /window\.demoCreator\.listAcceptedPackReferences\(""\)/);
-  assert.match(source, /componentWorkspace \? packMentionChoices\.map/);
+  assert.match(source, /includePackReferences \? packMentionChoices\.map/);
   assert.match(source, /Icon Pack ·|acceptedPackKindLabel\(choice\.kind\)/);
   assert.match(source, /Component Pack/);
   assert.match(source, /openPackReferenceMention/);
   assert.match(source, /contentHash === mention\.contentHash/);
   assert.match(source, /chat-mention-unavailable/);
+});
+
+test("New Pack intake mentions load accepted Pack References and show an empty picker", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "filterChatMentionOptions",
+    "getMentionOptions",
+    "openMentionPicker",
+    "refreshPackMentionChoices",
+    "renderChatMentionPicker",
+  ]);
+  const declarations = parsed.statements.filter((statement): statement is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(statement) && Boolean(statement.name && names.has(statement.name.text)));
+  const code = ts.transpileModule(declarations.map((item) => item.getText(parsed)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const choices = [{
+    packId: "pack-icons",
+    version: "1.0.0",
+    contentHash: "hash",
+    name: "Fluent icons",
+    kind: "icons",
+    itemCount: 4,
+  }];
+  let listCalls = 0;
+  const attributes = new Map<string, string>();
+  const input = {
+    value: "@",
+    selectionStart: 1,
+    selectionEnd: 1,
+    setAttribute(name: string, value: string) { attributes.set(name, value); },
+    removeAttribute(name: string) { attributes.delete(name); },
+  };
+  const picker = { hidden: true };
+  const empty = { hidden: true };
+  const list = {
+    disabled: false,
+    setOptions(options: unknown[]) { assert.equal(options.length, 0); },
+    querySelector: () => null,
+  };
+  const context = {
+    packScreen: true,
+    packIntakeState: { intakeId: "intake-1" },
+    packChatWorkspaceSnapshot: null,
+    packMentionChoices: [] as typeof choices,
+    packMentionChoicesLoaded: false,
+    packReferenceGeneration: 1,
+    packChatNotice: "",
+    visibleChatMentionOptions: [] as unknown[],
+    activeChatMentionValue: "",
+    mentionInsertionRange: null as null | { start: number; end: number },
+    chatMessageInput: input,
+    chatMentionPicker: picker,
+    chatMentionList: list,
+    chatMentionEmpty: empty,
+    chatBusy: false,
+    project: null,
+    validPackBrowserMention: () => null,
+    acceptedPackReferenceKey: (choice: typeof choices[number]) =>
+      `${choice.packId}:${choice.version}:${choice.contentHash}`,
+    acceptedPackReferenceLabel: (choice: typeof choices[number]) =>
+      `${choice.name} ${choice.version}`,
+    acceptedPackKindLabel: () => "Icon Pack",
+    acceptedPackItemLabel: () => "4 icons",
+    window: { demoCreator: { listAcceptedPackReferences: async (query: string) => {
+      assert.equal(query, "");
+      listCalls += 1;
+      return choices;
+    } } },
+    renderMentionTokens: () => undefined,
+    renderChatPanel: () => undefined,
+    rendererErrorText: (error: Error) => error.message,
+    closeMentionPicker: () => undefined,
+    document: {},
+  };
+  runInNewContext(`${code}
+    globalThis.refresh = refreshPackMentionChoices;
+    globalThis.options = getMentionOptions;
+    globalThis.open = openMentionPicker;`, context) as Record<string, unknown>;
+
+  await ((context as Record<string, unknown>).refresh as (
+    binding: unknown, generation: number,
+  ) => Promise<void>)(
+    null,
+    context.packReferenceGeneration,
+  );
+  assert.equal(listCalls, 1);
+  assert.deepEqual(context.packMentionChoices, choices);
+  assert.equal(((context as Record<string, unknown>).options as () => unknown[])().length, 1);
+
+  context.packMentionChoices = [];
+  context.packMentionChoicesLoaded = true;
+  ((context as Record<string, unknown>).open as (start: number, end: number) => void)(0, 1);
+  assert.equal(picker.hidden, false);
+  assert.equal(empty.hidden, false);
+});
+
+test("shared workspace notice receives New Pack intake close confirmations", async () => {
+  const intake = createPackIntakeState("intake-close-confirm");
+  intake.draft = "Create an icon Pack";
+  let sharedNotice: MockElement | null = null;
+  const mounted = createMounted({
+    getPackIntakeState: () => intake,
+    setWorkspaceNotice: (content) => {
+      sharedNotice = content as unknown as MockElement | null;
+    },
+  });
+  mounted.dispose.openIntake();
+  await flushPromises();
+
+  const decision = mounted.dispose.openList();
+  await flushPromises();
+  const notice = sharedNotice as unknown as MockElement;
+  assert.ok(notice);
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /Save changes before leaving\?/u);
+  assert.equal(notice.querySelectorAll(".pack-close-confirm").length, 1);
+  findButton(notice, "Stay").click();
+  assert.equal(await decision, false);
+  mounted.dispose();
 });
 
 test("Pack Reference Open and Remove controls stay separate", async () => {
@@ -721,6 +842,7 @@ function createMounted(options: {
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
   onBeforeCanvasEdit?: PackCreatorOptions["onBeforeCanvasEdit"];
+  setWorkspaceNotice?: PackCreatorOptions["setWorkspaceNotice"];
   packExchange?: PackCreatorOptions["packExchange"];
 } = {}) {
   activeDocument = new MockDocument();
@@ -986,6 +1108,7 @@ function createMounted(options: {
     ...(options.onAcceptedPackChange ? { onAcceptedPackChange: options.onAcceptedPackChange } : {}),
     ...(options.onFocusPackChat ? { onFocusPackChat: options.onFocusPackChat } : {}),
     ...(options.onBeforeCanvasEdit ? { onBeforeCanvasEdit: options.onBeforeCanvasEdit } : {}),
+    ...(options.setWorkspaceNotice ? { setWorkspaceNotice: options.setWorkspaceNotice } : {}),
     ...(options.onStartPackIntake ? { onStartPackIntake: options.onStartPackIntake } : {}),
     ...(options.onOpenPackIntake ? { onOpenPackIntake: options.onOpenPackIntake } : {}),
     ...(options.onSavePackIntake ? { onSavePackIntake: options.onSavePackIntake } : {}),
@@ -3746,6 +3869,35 @@ test("accepted Pack open surfaces the selected loader error", async () => {
   assert.equal(componentLoads, 0);
   assert.match(iconMounted.root.textContent, /The icon collection failed to load/u);
   iconMounted.dispose();
+});
+
+test("opening an accepted Pack does not cancel an in-flight library refresh", async () => {
+  const record = makeAcceptedPackRecord();
+  const listed = deferred<PackLibraryRecordV1[]>();
+  const mounted = createMounted({
+    listAcceptedPacks: async () => listed.promise,
+    loadAcceptedPack: async () => makeAcceptedPackDetails(),
+  });
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Loading Packs…/u);
+
+  assert.equal(await mounted.dispose.openAccepted(record), true);
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
+
+  listed.resolve([record]);
+  await flushPromises();
+  assert.equal(await mounted.dispose.openList(), true);
+  assert.doesNotMatch(mounted.root.textContent, /Loading Packs…/u);
+  assert.match(mounted.root.textContent, /Reusable components/u);
+  assert.equal(
+    findByFocus(
+      mounted.root,
+      `open-library-pack-${record.packId}-${record.version}`,
+    )?.disabled,
+    false,
+  );
+  mounted.dispose();
 });
 
 test("accepted versions group under their exact Pack draft and preserve orphan versions", async () => {

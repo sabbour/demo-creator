@@ -640,7 +640,8 @@ export class CopilotService {
     private readonly packagedResourcesPath?: string,
     private readonly removeRuntimeRoot: typeof rm = rm,
     private readonly requestTimeoutMs = 120_000,
-    private readonly agentRuntimeDirectoryOverride?: string
+    private readonly agentRuntimeDirectoryOverride?: string,
+    private readonly sessionDisconnectTimeoutMs = 2_000,
   ) {
     this.diagnostics = new CopilotDiagnostics(userDataDirectory);
   }
@@ -2471,6 +2472,16 @@ export class CopilotService {
     });
   }
 
+  assertRequestIdle(): void {
+    if (this.requestInFlight) {
+      throw new Error("Wait for the current Copilot request to finish.");
+    }
+  }
+
+  isRequestInFlight(): boolean {
+    return this.requestInFlight;
+  }
+
   private async generateStory(
     prompt: string,
     modelId: string,
@@ -3033,7 +3044,21 @@ export class CopilotService {
         }
       } else if (!retainedCanvasOwner && !retainedPackSession) {
         try {
-          await session?.disconnect();
+          if (session) {
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                session.disconnect(),
+                new Promise<never>((_, reject) => {
+                  timeout = setTimeout(() => {
+                    reject(new Error("The Copilot session disconnect timed out."));
+                  }, this.sessionDisconnectTimeoutMs);
+                }),
+              ]);
+            } finally {
+              if (timeout) clearTimeout(timeout);
+            }
+          }
         } catch (error) {
           cleanupErrors.push(error);
         }

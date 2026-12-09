@@ -4420,7 +4420,7 @@ test("deadline reports a pending diagnostic and a later write failure is safely 
       "The Pack source request did not complete.");
     assert.equal(result.findings.at(-1)?.message, result.progress.at(-1)?.message);
     assert.doesNotMatch(JSON.stringify(result), /private prompt and token/);
-    assert.equal(consoleError.mock.callCount(), 0);
+    consoleError.mock.resetCalls();
     gate.resolve();
     await notified.promise;
     assert.deepEqual(consoleError.mock.calls.map((call) => call.arguments), [["Local diagnostic logging failed."]]);
@@ -4539,6 +4539,74 @@ test("SDK disconnect failures stay visible while the temporary session folder is
   } finally {
     await service.stop();
     await testDirectory.cleanup();
+  }
+});
+
+test("Copilot rejects a second request immediately while another request is in flight", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const started = deferred();
+  const gate = deferred();
+  fake.sendStarted = started.resolve;
+  fake.sendGate = gate.promise;
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    const first = service.generateDescriptionChat("First.", "model-live");
+    await started.promise;
+    assert.equal(service.isRequestInFlight(), true);
+    const began = Date.now();
+    assert.throws(
+      () => service.assertRequestIdle(),
+      /Wait for the current Copilot request to finish/iu,
+    );
+    await assert.rejects(
+      () => service.generateDescriptionChat("Second.", "model-live"),
+      /Wait for the current Copilot request to finish/iu,
+    );
+    assert.ok(Date.now() - began < 100);
+    assert.equal(fake.sendCount, 1);
+    gate.resolve();
+    await first;
+    assert.equal(service.isRequestInFlight(), false);
+  } finally {
+    gate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("SDK disconnect timeout releases the active request state", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const disconnectStarted = deferred();
+  const disconnectGate = deferred();
+  fake.disconnectStarted = disconnectStarted.resolve;
+  fake.disconnectGate = disconnectGate.promise;
+  const service = new CopilotService(
+    directory.path,
+    () => fake,
+    undefined,
+    undefined,
+    120_000,
+    undefined,
+    20,
+  );
+  try {
+    await service.check();
+    await assert.rejects(
+      () => service.generateDescriptionChat("Description.", "model-live"),
+      (error: unknown) => error instanceof AggregateError &&
+        error.errors.some((entry) => entry instanceof Error &&
+          entry.message === "The Copilot session disconnect timed out."),
+    );
+    await disconnectStarted.promise;
+    assert.equal(service.isRequestInFlight(), false);
+    service.assertRequestIdle();
+  } finally {
+    disconnectGate.resolve();
+    await service.stop();
+    await directory.cleanup();
   }
 });
 

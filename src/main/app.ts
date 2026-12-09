@@ -315,6 +315,7 @@ if (packagedEmbeddedPreviewTestRoot) {
 // Grayscale text anti-aliasing in every app view, including the Pack preview, so Pack
 // fidelity captures match the shared browser, which uses the same switch.
 app.commandLine.appendSwitch("disable-lcd-text");
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
 const singleInstanceProbe = process.argv.includes("--m1-single-instance-probe");
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (singleInstanceProbe) {
@@ -1759,7 +1760,8 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webSecurity: true
+      webSecurity: true,
+      backgroundThrottling: false
     }
   });
   const windowContents = window.webContents;
@@ -2277,7 +2279,7 @@ const directorCreation = new DirectorCreationService({
   runSetup: async (request, isCurrent) => {
     if (request.kind === "project") {
       if (!isCurrent()) throw new Error("The project setup request changed.");
-      await copilot.waitForRequestIdle();
+      copilot.assertRequestIdle();
       const generated = await copilot.generateWelcomeProject(
         request.message,
         request.modelId,
@@ -2297,7 +2299,7 @@ const directorCreation = new DirectorCreationService({
     if (!isCurrent()) throw new Error("The Pack setup request changed.");
     directorSetupAbortControllers.set(request.requestId, controller);
     try {
-      await copilot.waitForRequestIdle(controller.signal);
+      copilot.assertRequestIdle();
       const raw = await copilot.generateDirectorPackSetupResponse(
         request.message,
         request.modelId,

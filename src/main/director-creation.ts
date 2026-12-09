@@ -532,13 +532,15 @@ export class DirectorCreationService {
       confirmationRevision: null,
       error: "Creation stopped.",
     };
+    if (this.activeSetups.delete(state.requestId)) {
+      try {
+        await this.options.stopSetup?.(state.requestId);
+      } catch {}
+    }
     await this.inGuard(async () => {
       this.states.set(state.attemptId, { state: next });
       await this.persist(next);
     });
-    if (this.activeSetups.delete(state.requestId)) {
-      await this.options.stopSetup?.(state.requestId).catch(() => undefined);
-    }
     return structuredClone(next);
   }
 

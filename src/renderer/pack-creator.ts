@@ -919,6 +919,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let acceptedPackError = "";
   let acceptedLibraryLoading = true;
   let acceptedLibraryGeneration = 0;
+  let acceptedPackOpenGeneration = 0;
   let acceptedLibraryComponentId = "";
   let selectedComponentId = "";
   let selectedProfileId = "";
@@ -3983,7 +3984,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
   ): Promise<boolean> {
     options.onPackDestinationOpening?.();
-    const token = ++acceptedLibraryGeneration;
+    const token = ++acceptedPackOpenGeneration;
     acceptedPackLoadingId = `${record.packId}@${record.version}`;
     acceptedPackError = "";
     acceptedPackDetails = null;
@@ -4006,7 +4007,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           );
         }
       }
-      if (!mounted || token !== acceptedLibraryGeneration) return false;
+      if (!mounted || token !== acceptedPackOpenGeneration) return false;
       if (loadedIcon) {
         if (loadedIcon.record.packId !== record.packId ||
             loadedIcon.record.version !== record.version ||
@@ -4019,7 +4020,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         return true;
       }
       loadedComponent = await options.api.loadAcceptedPack(record.packId, record.version);
-      if (!mounted || token !== acceptedLibraryGeneration) return false;
+      if (!mounted || token !== acceptedPackOpenGeneration) return false;
       if (loadedComponent) {
         if (loadedComponent.record.packId !== record.packId ||
             loadedComponent.record.version !== record.version ||
@@ -4035,11 +4036,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
       return true;
     } catch (error) {
-      if (!mounted || token !== acceptedLibraryGeneration) return false;
+      if (!mounted || token !== acceptedPackOpenGeneration) return false;
       acceptedPackError = errorText(error);
       return false;
     } finally {
-      if (mounted && token === acceptedLibraryGeneration) {
+      if (mounted && token === acceptedPackOpenGeneration) {
         acceptedPackLoadingId = null;
         render();
       }

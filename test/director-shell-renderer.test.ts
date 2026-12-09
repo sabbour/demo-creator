@@ -649,11 +649,180 @@ test("Director view switches reuse loaded projection and board state", () => {
   assert.match(homeBranch, /if \(!directorProjection && !directorLoading\) void refreshDirectorProjection\(\)/);
   assert.match(homeBranch, /if \(\(destination === "task-board"[\s\S]*!directorBoard && !directorBoardLoading\) void refreshDirectorBoard\(\)/);
   assert.doesNotMatch(homeBranch, /refreshConversationRecords/);
-  assert.match(homeBranch, /renderSidebarPreservingFocus\(\);\s*renderContent\(\);/);
+  assert.match(homeBranch, /renderSidebarPreservingFocus\(\);\s*renderWorkspaceBreadcrumb\(\);\s*renderContent\(\);/);
   assert.match(
     source.slice(source.indexOf("function scheduleDirectorBoardRefresh"), source.indexOf("function renderChatRecipient")),
     /if \(!boardVisible\) \{[\s\S]*clearTimeout\(directorBoardRefreshTimer\)/,
   );
+});
+
+test("Director navigation reports blocked Packs changes and preserves Back history", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = new Set([
+    "goBackToDirectorDestination",
+    "selectDirectorDestination",
+  ]);
+  const declarations = parsed.statements.filter((statement): statement is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(statement) && Boolean(statement.name && names.has(statement.name.text)));
+  const code = ts.transpileModule(declarations.map((item) => item.getText(parsed)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const notices: Array<[string, boolean]> = [];
+  let breadcrumbs = 0;
+  let closeFocus = 0;
+  let closeResult = false;
+  const history = [{ destination: "chief-director" }];
+  const context = {
+    directorDestination: "task-board",
+    directorHistory: history,
+    directorProjection: {},
+    directorLoading: false,
+    directorBoard: {},
+    directorBoardLoading: false,
+    welcomeSetupOpen: true,
+    packScreen: true,
+    packBusy: false,
+    packNotice: "",
+    project: null,
+    homeSelected: false,
+    cancelVoiceBeforeComposerSwitch: () => true,
+    isHomeDestination: () => true,
+    closePackWorkspace: async () => closeResult,
+    runPackOperation: async (action: () => Promise<boolean>) => action(),
+    setNotice: (message: string, error = false) => notices.push([message, error]),
+    focusActivePackCloseConfirmation: () => { closeFocus += 1; },
+    refreshDirectorProjection: () => undefined,
+    refreshDirectorBoard: () => undefined,
+    scheduleDirectorBoardRefresh: () => undefined,
+    renderSidebarPreservingFocus: () => undefined,
+    renderWorkspaceBreadcrumb: () => { breadcrumbs += 1; },
+    renderContent: () => undefined,
+    render: () => undefined,
+    isWorkspaceBusy: () => false,
+    flushBeforeProjectSwitch: async () => true,
+    chatMetadataRestoreFailure: false,
+    flushChatMetadataBeforeProjectSwitch: async () => undefined,
+    rendererErrorText: (error: Error) => error.message,
+    chatMessageInput: { value: "", selectionStart: 0, selectionEnd: 0 },
+    welcomeChatState: { draft: "" },
+    projectChatDraft: "",
+    projectChatSelection: { start: 0, end: 0 },
+    composerValueBeforeInput: "",
+    homeSelectedValue: false,
+    welcomeChatLoadGeneration: 0,
+    welcomeChatContextId: "",
+    welcomeChatLoading: false,
+    welcomeChatLoadError: "",
+    welcomeSaveTimer: null,
+    refreshConversationRecords: () => undefined,
+    requestAnimationFrame: (action: () => void) => action(),
+    document: { querySelector: () => null },
+  };
+  runInNewContext(`${code}
+    globalThis.select = selectDirectorDestination;
+    globalThis.back = goBackToDirectorDestination;`, context);
+  const select = (context as Record<string, unknown>).select as
+    (destination: string) => Promise<boolean>;
+  const back = (context as Record<string, unknown>).back as () => Promise<void>;
+
+  context.packBusy = true;
+  assert.equal(await select("chief-director"), false);
+  assert.match(notices.at(-1)![0], /current Pack action/u);
+  assert.equal(closeFocus, 1);
+  assert.equal(history.length, 1);
+
+  context.packBusy = false;
+  closeResult = true;
+  context.closePackWorkspace = async () => {
+    context.packScreen = false;
+    return true;
+  };
+  assert.equal(await select("chief-director"), true);
+  assert.equal(breadcrumbs, 1);
+  const historyAfterNavigation = history.length;
+
+  context.packScreen = true;
+  closeResult = false;
+  context.closePackWorkspace = async () => false;
+  await back();
+  assert.equal(
+    history.length,
+    historyAfterNavigation,
+    "failed navigation must keep the Back history entry",
+  );
+  assert.equal(closeFocus, 2);
+});
+
+test("Director creation Stop renders immediately after pending state clears", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  let disclosure: ts.FunctionDeclaration | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "renderDirectorCreationDisclosure") {
+      disclosure = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  assert.ok(disclosure);
+  const code = ts.transpileModule(disclosure.getText(parsed), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  let resolveStop!: () => void;
+  const stopPromise = new Promise<void>((resolve) => { resolveStop = resolve; });
+  let action: ((name: string) => void) | undefined;
+  let renders = 0;
+  const directorCreation = {
+    pending: true,
+    prepared: {},
+    stop: async () => {
+      directorCreation.pending = false;
+      await stopPromise;
+      return {};
+    },
+    send: async () => ({}),
+  };
+  const card = { classList: { add: () => undefined } };
+  const context = {
+    directorCreation,
+    directorSendError: "",
+    directorCreationRouteMessage: "",
+    directorSendPending: false,
+    forceDirectorThreadToBottom: false,
+    directorSelectedTargetKey: "",
+    directorMessageInput: null,
+    directorDrafts: { clearSubmitted: () => undefined },
+    acceptedPackKindLabel: () => "",
+    rendererErrorText: (error: Error) => error.message,
+    document: { createElement: () => ({}), querySelector: () => null },
+    requestAnimationFrame: () => undefined,
+    renderContent: () => { renders += 1; },
+    renderA2UISurface: (_id: string, _components: unknown[], options: {
+      onAction: (name: string) => void;
+    }) => {
+      action = options.onAction;
+      return card;
+    },
+  };
+  runInNewContext(`${code}\nglobalThis.render = renderDirectorCreationDisclosure;`, context);
+  ((context as Record<string, unknown>).render as (value: unknown) => void)({
+    kind: "setup",
+    disclosure: {
+      summary: "Summary",
+      message: "Message",
+      modelId: "model",
+      mode: "interactive",
+      currentValues: {},
+    },
+  });
+  action!("directorStopCreation");
+  assert.equal(directorCreation.pending, false);
+  assert.equal(renders, 1, "Stop must render before the IPC promise settles");
+  resolveStop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(renders, 2);
 });
 
 test("Decision inbox clear keeps in-flight state and updates notices on both outcomes", () => {
@@ -1097,6 +1266,157 @@ test("Director creation starts fresh after a created attempt and preserves it", 
       state.attemptId === created.attemptId && state.status === "created").length, 1);
     assert.equal(stored.filter((state) =>
       state.attemptId === freshAttemptId && state.status === "review").length, 2);
+});
+
+test("Clear conversation starts a fresh Director setup and renders its Confirm card", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const visibility = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    statement.name?.text === "visibleDirectorCreationState");
+  let renderState: ts.FunctionDeclaration | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) &&
+        node.name?.text === "renderDirectorCreationState") {
+      renderState = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  assert.ok(visibility);
+  assert.ok(renderState);
+  const code = ts.transpileModule(
+    `${visibility.getText(parsed)}\n${renderState.getText(parsed)}`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+  ).outputText;
+  const visible = runInNewContext(`${code}\nvisibleDirectorCreationState`, {
+    DirectorCreationController,
+  }) as (
+    state: DirectorCreationState | null,
+    resetAt: string | null,
+  ) => DirectorCreationState | null;
+  const proposal: DirectorCreationProposal = {
+    kind: "project",
+    name: "Fresh Project",
+    description: "Created after Clear conversation.",
+  };
+  const staleState: DirectorCreationState = {
+    schemaVersion: 1,
+    lifetimeId: "stale-lifetime",
+    attemptId: "stale-attempt",
+    requestId: "stale-request",
+    kind: "project",
+    proposalRevision: 0,
+    confirmationRevision: null,
+    mode: "interactive",
+    modelId: "model",
+    createdAt: "2026-12-08T09:00:00.000Z",
+    draft: "Create the old Project",
+    proposal: null,
+    details: null,
+    message: "",
+    status: "review",
+    stopped: false,
+  };
+  const resetAt = "2026-12-08T10:00:00.000Z";
+  const freshState: DirectorCreationState = {
+    ...staleState,
+    lifetimeId: "fresh-lifetime",
+    attemptId: "fresh-attempt",
+    requestId: "fresh-request",
+    createdAt: "2026-12-08T10:00:01.000Z",
+    draft: "Create the fresh Project",
+    proposal,
+    proposalRevision: 1,
+  };
+  const preparedRequests: Array<{ attemptId?: string; message: string }> = [];
+  const controller = new DirectorCreationController({
+    load: async () => [staleState],
+    prepare: async (request) => {
+      preparedRequests.push(request);
+      return {
+        kind: "setup",
+        requestId: freshState.requestId,
+        attemptId: freshState.attemptId,
+        proposalRevision: freshState.proposalRevision,
+        disclosure: {
+          summary: "Set up a Project",
+          message: request.message,
+          currentValues: {},
+          modelId: request.modelId,
+          mode: "interactive",
+        },
+      };
+    },
+    send: async () => freshState,
+    edit: async () => freshState,
+    confirm: async () => freshState,
+    stop: async () => freshState,
+  }, async () => undefined);
+  controller.adopt(staleState);
+  controller.error = "old error";
+  assert.equal(visible(staleState, resetAt), null);
+
+  controller.clear();
+  assert.equal(controller.state, null);
+  assert.equal(controller.prepared, null);
+  assert.equal(controller.error, "");
+  const requestState = visible(controller.state, resetAt);
+  await controller.prepare({
+    message: freshState.draft,
+    modelId: "model",
+    kind: "project",
+    ...(requestState ? { attemptId: requestState.attemptId } : {}),
+  });
+  await controller.send();
+
+  assert.equal(preparedRequests.length, 1);
+  assert.equal(preparedRequests[0]?.attemptId, undefined);
+  const controllerState = controller.state as DirectorCreationState | null;
+  assert.equal(controllerState?.attemptId, freshState.attemptId);
+  assert.equal(controllerState?.status, "review");
+  assert.equal(visible(controllerState, resetAt)?.attemptId, freshState.attemptId);
+
+  let rendered: { components: Array<Record<string, any>> } | null = null;
+  const card = {
+    classList: { add: () => undefined },
+    tabIndex: 0,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const render = runInNewContext(`${code}\nrenderDirectorCreationState`, {
+    directorCreation: {
+      pending: false,
+      error: "",
+    },
+    directorCreationFieldDrafts: new Map(),
+    directorProjection: null,
+    directorExecutionMode: "interactive",
+    directorSendError: "",
+    document: { createElement: () => ({}) },
+    requestAnimationFrame: () => undefined,
+    renderContent: () => undefined,
+    rendererErrorText: (error: Error) => error.message,
+    acceptedPackKindLabel: () => "",
+    directorOwnerMatches: () => false,
+    renderA2UISurface: (_root: string, components: Array<Record<string, any>>) => {
+      rendered = { components };
+      return card;
+    },
+    textElement: () => ({}),
+  }) as (state: DirectorCreationState) => unknown;
+  render(controllerState!);
+  const renderedCard = rendered as { components: Array<Record<string, any>> } | null;
+  assert.ok(renderedCard);
+  const actions = renderedCard.components
+    .filter((component: Record<string, any>) => component.component === "Button")
+    .map((component: Record<string, any>) => component.action.functionCall["@call"]);
+  assert.ok(actions.includes("directorConfirmCreation"));
+  assert.match(
+    source,
+    /directorCreation\.clear\(\);[\s\S]*directorCreationRouteMessage = "";[\s\S]*directorCreationFieldDrafts\.clear\(\);/,
+  );
 });
 
 test("Director creation timestamps remain fixed for the creation attempt", () => {
@@ -1635,11 +1955,54 @@ test("Chief Director Pack picker uses accepted exact pins without workspace rout
   assert.equal(acceptedPackReferenceLabel(packs[0]!, packs), "Shared 1.0.0 (icon-pack)");
   assert.match(
     readFileSync("src/renderer/index.ts", "utf8"),
-    /directorMentionValues[\s\S]*packMentionChoices[\s\S]*does not route|const activeDraftKey = targetHint/,
+    /directorMentionValues[\s\S]*directorPackMentionChoices[\s\S]*does not route|const activeDraftKey = targetHint/,
   );
   assert.doesNotMatch(
     readFileSync("src/renderer/index.ts", "utf8"),
     /directorSelectedTargetKey = .*pack|targetOptions\.filter\([\s\S]*mentionPicker/,
+  );
+});
+
+test("opening and closing a Pack does not clear Chief Director Pack mention choices", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const refresh = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) &&
+    statement.name?.text === "refreshAcceptedPackInventory");
+  const close = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "closePackWorkspace");
+  const refreshPackMentions = parsed.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "refreshPackMentionChoices");
+  assert.ok(refresh);
+  assert.ok(close);
+  assert.ok(refreshPackMentions);
+  const closeText = close.getText(parsed);
+  assert.match(closeText, /packMentionChoices = \[\]/);
+  assert.doesNotMatch(closeText, /directorPackMentionChoices\s*=/);
+  assert.doesNotMatch(refreshPackMentions.getText(parsed), /directorPackMentionChoices\s*=/);
+  assert.match(refresh.getText(parsed), /directorPackMentionChoices = referenceChoices\.map/);
+  assert.match(refresh.getText(parsed), /directorPackMentionChoices = \[\]/);
+  assert.match(source, /const directorMentionValues = \(\): AcceptedPackReferenceChoice\[\] => directorPackMentionChoices/);
+
+  const directorChoice = {
+    packId: "pack-icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Icons",
+    kind: "icon-collection",
+    itemCount: 3,
+  };
+  const context = {
+    packMentionChoices: [directorChoice],
+    directorPackMentionChoices: [directorChoice],
+  };
+  runInNewContext(`
+    globalThis.directorMentionValues = () => directorPackMentionChoices;
+    packMentionChoices = [];
+  `, context);
+  assert.deepEqual(
+    ((context as Record<string, unknown>).directorMentionValues as () => unknown[])(),
+    [directorChoice],
   );
 });
 
