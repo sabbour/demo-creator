@@ -829,6 +829,15 @@ test("Director creation stays available without a target and restores attempts",
     assert.equal(directorUsesCreationRoute("start the pack review", true), false);
     assert.equal(directorUsesCreationRoute("Create a new Pack for Azure icons", true), true);
     assert.equal(directorUsesCreationRoute("set up an icon pack", true), true);
+    assert.equal(directorUsesCreationRoute("Build an Azure icon Pack", true), false);
+    assert.equal(directorUsesCreationRoute(
+      "Create a reference pack for portal.azure.com and use the @Fluent UI System Icons 1.0.0 and @Azure 1.0.0 icon packs",
+      true,
+    ), true);
+    assert.equal(directorUsesCreationRoute(
+      "Create a reference pack for portal.azure.com and use @Azure 1.0.0 pack",
+      true,
+    ), true);
     const resume = "Resume the existing Fluent UI System Icons Pack from https://github.com/microsoft/fluentui-system-icons and include all icons. Do not create another Pack.";
     assert.equal(directorUsesCreationRoute(resume, true), false);
     assert.equal(directorUsesCreationRoute(resume, false), false);
@@ -1276,6 +1285,143 @@ test("Director creation keeps Fluent roots reusable and uses A2UI controls", () 
     assert.match(director, /director-worker-child-session/);
     assert.match(director, /renderDirectorWorkerChildControls/);
     assert.doesNotMatch(director, /renderDirectorCreationForm/);
+});
+
+test("Director creation details submit clears errors without showing a dead Retry", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  let renderState: ts.FunctionDeclaration | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) &&
+        node.name?.text === "renderDirectorCreationState") {
+      renderState = node;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  assert.ok(renderState);
+  const code = ts.transpileModule(renderState.getText(parsed), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const state = {
+    schemaVersion: 1,
+    lifetimeId: "lifetime-1",
+    attemptId: "attempt-1",
+    requestId: "request-1",
+    kind: "pack",
+    proposalRevision: 0,
+    confirmationRevision: null,
+    mode: "interactive",
+    modelId: "model",
+    draft: "Create an icon Pack",
+    proposal: null,
+    details: {
+      kind: "pack",
+      references: ["https://old.test"],
+      missing: ["Reference URL"],
+      message: "Choose a reference.",
+    },
+    message: "Choose a reference.",
+    status: "needs-details",
+    stopped: false,
+    error: "The reference failed validation.",
+  } satisfies DirectorCreationState;
+  const drafts = new Map<string, Record<string, string>>([[
+    state.attemptId,
+    { references: "https://edited.test\nhttps://second.test" },
+  ]]);
+  let submitted: DirectorCreationProposal | null = null;
+  let editCalls = 0;
+  let rendered: {
+    components: Array<Record<string, any>>;
+    options: Record<string, any>;
+  } | null = null;
+  const card = {
+    classList: { add: () => undefined },
+    tabIndex: 0,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const directorCreation = {
+    error: state.error!,
+    pending: false,
+    edit: async (proposal: DirectorCreationProposal) => {
+      editCalls += 1;
+      submitted = proposal;
+      return { ...state, proposal, details: null, status: "review" as const, error: "" };
+    },
+    confirm: async () => state,
+    stop: async () => state,
+    prepare: async () => state,
+    adopt: () => undefined,
+  };
+  const context = {
+    directorCreation,
+    directorCreationFieldDrafts: drafts,
+    directorProjection: null,
+    directorExecutionMode: "interactive",
+    directorSendError: "",
+    document: { createElement: () => ({}) },
+    requestAnimationFrame: () => undefined,
+    renderContent: () => undefined,
+    rendererErrorText: (error: Error) => error.message,
+    acceptedPackKindLabel: () => "",
+    directorOwnerMatches: () => false,
+    renderA2UISurface: (_root: string, components: Array<Record<string, any>>,
+      options: Record<string, any>) => {
+      rendered = { components, options };
+      return card;
+    },
+    textElement: () => ({}),
+  };
+  const render = runInNewContext(`${code}\nrenderDirectorCreationState`, context) as
+    (value: DirectorCreationState) => unknown;
+
+  render(state);
+  const initialRender = rendered as {
+    components: Array<Record<string, any>>;
+    options: Record<string, any>;
+  } | null;
+  assert.ok(initialRender);
+  const actions = initialRender.components.filter((component) => component.component === "Button")
+    .map((component) => component.action.functionCall["@call"]);
+  assert.ok(actions.includes("directorReviewDetails"));
+  assert.equal(actions.includes("directorRetryCreation"), false);
+  assert.equal(
+    drafts.get(state.attemptId)?.references,
+    "https://edited.test\nhttps://second.test",
+  );
+
+  const removed: number[] = [];
+  initialRender.options.onFieldInput({ id: "productName" }, "Edited Pack", {
+    closest: () => ({ querySelector: () => ({ remove: () => removed.push(1) }) }),
+  });
+  assert.equal(directorCreation.error, "");
+  assert.equal(state.error, "");
+  assert.deepEqual(removed, [1]);
+
+  directorCreation.error = "Save failed.";
+  state.error = "Save failed.";
+  render(state);
+  const submitRender = rendered as {
+    components: Array<Record<string, any>>;
+    options: Record<string, any>;
+  } | null;
+  assert.ok(submitRender);
+  submitRender.options.onAction("directorReviewDetails");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(directorCreation.error, "");
+  assert.equal(state.error, "");
+  assert.equal(editCalls, 1);
+  const submittedProposal = submitted as DirectorCreationProposal | null;
+  assert.ok(submittedProposal);
+  if (submittedProposal.kind !== "pack") {
+    assert.fail("Expected a Pack proposal.");
+  }
+  assert.equal(submittedProposal.references[0], "https://edited.test");
+  assert.equal(submittedProposal.references[1], "https://second.test");
 });
 
 test("Director A2UI actions render once and use safe Markdown text", () => {

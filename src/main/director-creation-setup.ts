@@ -38,8 +38,10 @@ export function packSetupFromResponse(
     (typeof currentValues.productName === "string" ? currentValues.productName : "");
   const surfaces = value.scope.surfaces ??
     (Array.isArray(currentValues.intendedSurfaces) ? currentValues.intendedSurfaces : []);
-  const references = value.scope.references ??
-    (Array.isArray(currentValues.referenceUrls) ? currentValues.referenceUrls : []);
+  const references = validHttpUrls(
+    value.scope.references ??
+    (Array.isArray(currentValues.referenceUrls) ? currentValues.referenceUrls : []),
+  );
   const version = value.scope.version ??
     (typeof currentValues.version === "string" && currentValues.version.trim()
       ? currentValues.version
@@ -54,7 +56,7 @@ export function packSetupFromResponse(
       {
         productName,
         surfaces: surfaces as string[],
-        references: references as string[],
+        references,
         version,
         intendedContents,
         approvedRequest,
@@ -85,7 +87,7 @@ export function packSetupFromResponse(
       packKind,
       productName,
       surfaces: surfaces as string[],
-      references: references as string[],
+      references,
       version,
       intendedContents,
       approvedRequest,
@@ -208,7 +210,7 @@ function missingPackData(
       ...(value.packKind ? { packKind: value.packKind } : {}),
       productName: typeof value.productName === "string" ? value.productName : "",
       surfaces: Array.isArray(value.surfaces) ? value.surfaces : [],
-      references: Array.isArray(value.references) ? value.references : [],
+      references: validHttpUrls(value.references),
       version: typeof value.version === "string" ? value.version : "",
       intendedContents: typeof value.intendedContents === "string" ? value.intendedContents : "",
       approvedRequest: typeof value.approvedRequest === "string" ? value.approvedRequest : "",
@@ -216,6 +218,19 @@ function missingPackData(
       message,
     }),
   };
+}
+
+function validHttpUrls(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  return values.filter((value): value is string => {
+    if (typeof value !== "string") return false;
+    try {
+      const url = new URL(value);
+      return url.protocol === "http:" || url.protocol === "https:";
+    } catch {
+      return false;
+    }
+  });
 }
 
 function normalizePackName(value: string): string {

@@ -385,6 +385,7 @@ test("Director load is cached, coalesced, and refreshed after invalidate", async
   const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
   let inventoryCalls = 0;
   let refreshPackCalls = 0;
+  let clock = now;
   const registered = registerDirectorIpc({
     ipcMain: { handle: (
       channel: string,
@@ -408,7 +409,8 @@ test("Director load is cached, coalesced, and refreshed after invalidate", async
     listPackOwners: async () => [],
     copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
     onInvalidate: () => {},
-    now: () => now,
+    now: () => clock,
+    coverageTtlMs: 30_000,
   });
 
   const [first, second] = await Promise.all([registered.load(), registered.load()]);
@@ -417,6 +419,15 @@ test("Director load is cached, coalesced, and refreshed after invalidate", async
   assert.equal(await handlers.get(directorIpcChannels.load)!({} as never), first);
   assert.equal(inventoryCalls, 1);
   assert.equal(refreshPackCalls, 0);
+
+  clock += 60_000;
+  const cached = await registered.load();
+  assert.notStrictEqual(cached, first);
+  assert.equal(inventoryCalls, 1);
+  assert.equal(
+    Date.parse(cached.coverage[0]?.expiresAt ?? ""),
+    clock + 30_000,
+  );
 
   registered.invalidate();
   await registered.load();

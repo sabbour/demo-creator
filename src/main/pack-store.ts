@@ -134,6 +134,27 @@ function hash(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+async function renameWithWindowsRetry(
+  fileSystem: PackStoreFileSystem,
+  stage: string,
+  target: string,
+  assertOwnerCurrent?: () => void,
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await fileSystem.rename(stage, target);
+      return;
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : null;
+      if (!["EPERM", "EACCES", "EBUSY"].includes(String(code)) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      assertOwnerCurrent?.();
+    }
+  }
+}
+
 function candidateMime(role: PackFileV1["role"]): PackFileV1["mime"] {
   if (role === "source") return "text/typescript";
   if (role === "style") return "text/css";
@@ -1047,7 +1068,7 @@ export class PackStore {
       const staged = await this.readRegularFile(temporary);
       if (!staged?.equals(bytes)) throw new Error("The staged Pack save did not verify.");
       assertOwnerCurrent?.();
-      await this.fileSystem.rename(temporary, target);
+      await renameWithWindowsRetry(this.fileSystem, temporary, target, assertOwnerCurrent);
     } catch (error) {
       await this.fileSystem.unlink(temporary).catch(() => undefined);
       throw error;

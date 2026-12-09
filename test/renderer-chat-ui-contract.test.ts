@@ -1156,7 +1156,7 @@ test("mention picker and response feedback keep bounded, truthful states", async
   assert.match(css, /\.chat-mention-listbox\s*\{[^}]*max-height:[^;]+;[^}]*overflow-y:\s*auto/s);
   assert.match(css, /\.chat-mention-chip\s*\{[^}]*min-height:[^;]+/s);
   assert.match(css, /\.chat-mention-label\s*\{[^}]*white-space:\s*nowrap/s);
-  assert.match(css, /\.chat-mention-remove\s*\{[^}]*width:\s*20px/s);
+  assert.match(css, /\.fui-Button\.chat-mention-remove,[\s\S]*?width:\s*18px;[\s\S]*?min-height:\s*18px/s);
   assert.doesNotMatch(css, /\.chat-mention-picker\s+\[role="combobox"\]/);
 
   const pending = loadFunction(source, "chatPendingLabel", {

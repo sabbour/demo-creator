@@ -78,6 +78,97 @@ test("Pack Reference Open and Remove controls stay separate", async () => {
   assert.match(source, /Remove \$\{mention\.packName\} \$\{mention\.version\}/);
   assert.match(source, /event\.key === "Enter"[\s\S]*stopPropagation/);
 });
+
+test("Pack Chat mention pills render compact readable labels", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const css = await readFile("src/renderer/styles.css", "utf8");
+  assert.match(
+    css,
+    /\.chat-composer > label \.fui-FluentProvider,[\s\S]*?width: 100%;/u,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.chat-composer \.fui-FluentProvider,[\s\S]*?width: 100%;/u,
+  );
+  assert.match(
+    css,
+    /\.chat-mention-chip \.fui-FluentProvider,[\s\S]*?width:\s*auto;/u,
+  );
+  assert.match(source, /fluentIconElement\("folder", "chat-mention-icon"\)/u);
+
+  activeDocument = new MockDocument();
+  const container = activeDocument.createElement("div");
+  const mention = {
+    kind: "pack",
+    packId: "pack-a",
+    version: "2.0.0",
+    contentHash: "hash-a",
+    packName: "Azure Icons",
+    packKind: "icons",
+    label: "Azure Icons 2.0.0",
+    start: 0,
+    end: 20,
+  };
+  const context = {
+    chatMentionTokensContainer: container,
+    chatMentions: [mention],
+    packMentionChoicesLoaded: true,
+    packMentionChoices: [{
+      packId: mention.packId,
+      version: mention.version,
+      contentHash: mention.contentHash,
+      name: mention.packName,
+      kind: mention.packKind,
+      itemCount: 1,
+    }],
+    project: null,
+    document: activeDocument,
+    button: (
+      label: string,
+      action: () => void,
+      options: { className?: string; ariaLabel?: string; disabled?: boolean } = {},
+    ) => {
+      const control = activeDocument.createElement("button");
+      control.textContent = label;
+      control.className = options.className ?? "";
+      control.disabled = options.disabled ?? false;
+      if (options.ariaLabel) control.setAttribute("aria-label", options.ariaLabel);
+      control.addEventListener("click", action);
+      return control;
+    },
+    updateFluentButton: (
+      target: MockElement,
+      update: { children?: MockElement[] },
+    ) => {
+      if (update.children) target.append(...update.children);
+    },
+    fluentIconElement: (_name: string, className = "") => {
+      const icon = activeDocument.createElement("span");
+      icon.className = className;
+      return icon;
+    },
+    fluentTextElement: (_tag: string, text: string, className = "") => {
+      const element = activeDocument.createElement("span");
+      element.textContent = text;
+      element.className = className;
+      return element;
+    },
+    openPackReferenceMention: () => undefined,
+    removeChatMention: () => undefined,
+  };
+  const render = await packRendererFunction("renderMentionTokens", context);
+
+  render();
+
+  const chip = container.children[0];
+  assert.ok(chip);
+  const open = chip.children[0]!;
+  const remove = chip.children[1]!;
+  assert.equal(open.textContent, "Azure Icons2.0.0");
+  assert.equal(open.getAttribute("aria-label"), "Open Azure Icons 2.0.0");
+  assert.match(open.className, /chat-mention-open/u);
+  assert.equal(remove.getAttribute("aria-label"), "Remove Azure Icons 2.0.0");
+});
 import { settingsRow, settingsSection } from "../src/renderer/settings-layout.js";
 import { packPreviewStateSchemaV1 } from "../src/shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../src/shared/pack-preview-settings.js";

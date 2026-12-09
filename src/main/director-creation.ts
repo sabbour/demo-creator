@@ -33,6 +33,19 @@ import type { DemoProject } from "../shared/model.js";
 import { directorSetupData, validateDirectorProposal } from "./director-creation-setup.js";
 import { sanitizeCopilotUpstreamMessage } from "./copilot-diagnostics.js";
 
+function plainDirectorProposalError(error: unknown): unknown {
+  if (!(error instanceof z.ZodError)) return error;
+  const issue = error.issues[0];
+  const field = [...(issue?.path ?? [])].reverse().find((part): part is string => typeof part === "string");
+  const messages: Record<string, string> = {
+    references: "Enter valid http or https URLs in Reference URLs, one per line.",
+    packKind: 'Enter "icons" or "components" for Pack type.',
+    productName: "Enter a collection name.",
+    name: "Enter a Project name.",
+  };
+  return new Error((field && messages[field]) || issue?.message || "Check the proposal details and try again.");
+}
+
 interface PendingCreation {
   state: DirectorCreationState;
   completion?: Promise<DirectorCreationState>;
@@ -413,9 +426,14 @@ export class DirectorCreationService {
     if (request.proposalRevision !== state.proposalRevision) {
       throw new Error("The proposal changed. Review the current values.");
     }
-    const proposal = state.kind === "project"
-      ? directorProjectProposalSchema.parse(request.proposal)
-      : directorPackProposalSchema.parse(request.proposal);
+    let proposal: DirectorCreationProposal;
+    try {
+      proposal = state.kind === "project"
+        ? directorProjectProposalSchema.parse(request.proposal)
+        : directorPackProposalSchema.parse(request.proposal);
+    } catch (error) {
+      throw plainDirectorProposalError(error);
+    }
     validateDirectorProposal(proposal);
     next = {
       ...state,
@@ -443,6 +461,7 @@ export class DirectorCreationService {
         next.message = `The existing Pack "${next.existingPack.name}" will be used.`;
       }
     }
+
       this.states.set(state.attemptId, { state: next });
       await this.persist(next);
     });
@@ -741,6 +760,13 @@ export class DirectorCreationService {
       ? directorProjectProposalSchema.parse(parsed.proposal)
       : directorPackProposalSchema.parse(parsed.proposal);
     if (proposal.kind === "pack") {
+      if (proposal.packKind === "icons" &&
+          proposal.surfaces.length > 0 &&
+          !/\b(?:icon pack|icons only|only icons)\b/iu.test(state.draft) &&
+          (state.packReferences?.some((reference) => reference.kind === "icon-collection") ||
+            /\b(?:website|web app|app ui|portal)\b|https?:\/\/portal\./iu.test(state.draft))) {
+        proposal = { ...proposal, packKind: "components" };
+      }
       proposal = { ...proposal, approvedRequest: state.draft };
     }
     validateDirectorProposal(proposal);

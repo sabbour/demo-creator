@@ -216,6 +216,125 @@ test("refuses to enumerate a Pack library record directory through a symbolic li
   await assert.rejects(library.listRecords(), /not a regular directory/i);
 });
 
+test("loads accepted Pack metadata without reading icon assets and rejects unsafe identities and paths", async () => {
+  const root = "C:\\pack-library-metadata-test-root";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const manifest = createPackIconCollectionManifestV2("metadata-icons", "1.0.0");
+  const draft = {
+    manifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    manifest.files,
+    sha256,
+  );
+  const record = await library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+  );
+  const key = sha256(new TextEncoder().encode(JSON.stringify([
+    manifest.identity.packId,
+    manifest.identity.version,
+  ])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  const recordPath = path.join(root, "pack-library", "records", `${key}.json`);
+  fileSystem.readPaths.clear();
+
+  const metadata = await library.loadAcceptedPackMetadata(
+    manifest.identity.packId,
+    manifest.identity.version,
+  );
+  assert.deepEqual(metadata, {
+    record,
+    manifest: {
+      identity: {
+        packId: manifest.identity.packId,
+        version: manifest.identity.version,
+        name: manifest.identity.name,
+      },
+    },
+  });
+  assert.equal(fileSystem.readPaths.has(path.resolve(recordPath)), true);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "manifest.yaml")), true);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "icons", "original.png")), false);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "validation", "icons.txt")), false);
+
+  fileSystem.seedFile(recordPath, Buffer.from(JSON.stringify({
+    ...record,
+    packageLocator: "pack-tampered",
+  })));
+  await assert.rejects(
+    library.loadAcceptedPackMetadata(manifest.identity.packId, manifest.identity.version),
+    /identity is invalid/i,
+  );
+
+  fileSystem.seedFile(recordPath, Buffer.from(JSON.stringify(record)));
+  await fileSystem.rm(packageDirectory);
+  await assert.rejects(
+    library.loadAcceptedPackMetadata(manifest.identity.packId, manifest.identity.version),
+    /not a regular directory/i,
+  );
+});
+
+test("icon Pack loading rejects linked and escaping assets", async () => {
+  const root = "C:\\pack-library-icon-read-security-test-root";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const manifest = createPackIconCollectionManifestV2("secure-icons", "1.0.0");
+  const draft = {
+    manifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    manifest.files,
+    sha256,
+  );
+  await library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-08T00:00:00.000Z",
+  );
+  const key = sha256(new TextEncoder().encode(JSON.stringify([
+    manifest.identity.packId,
+    manifest.identity.version,
+  ])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  fileSystem.addSymlink(path.join(packageDirectory, "icons", "original.png"));
+  await assert.rejects(
+    library.loadIconCollection(manifest.identity.packId, manifest.identity.version),
+    /regular bounded file|unsafe file/i,
+  );
+
+  fileSystem.seedFile(
+    path.join(packageDirectory, "manifest.yaml"),
+    Buffer.from(draft.manifestYaml.replaceAll("icons/original.png", "../escape.png")),
+  );
+  await assert.rejects(
+    library.loadIconCollection(manifest.identity.packId, manifest.identity.version),
+    /path|escape/i,
+  );
+});
+
 test("icon Pack acceptance reports ordered progress and rejects staged tampering and links", async () => {
   const manifest = createPackIconCollectionManifestV2("progress-icons", "1.0.0");
   const draft = {

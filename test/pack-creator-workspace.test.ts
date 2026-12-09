@@ -95,6 +95,10 @@ function createHarness(
       acceptedAt: string;
     }>;
   },
+  libraryOverrides?: Partial<Pick<
+    NonNullable<PackCreatorWorkspaceOptions["library"]>,
+    "loadAcceptedPackMetadata" | "loadIconCollection" | "load"
+  >>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -319,6 +323,7 @@ function createHarness(
         originalBytes: new Uint8Array(),
       }];
       },
+      ...libraryOverrides,
     } as unknown as NonNullable<PackCreatorWorkspaceOptions["library"]>,
   });
   return {
@@ -879,6 +884,84 @@ test("Component Pack Chat accepts Component Pack references but rejects pinning 
       assert.deepEqual(await harness.service.listPackDependencies(), []);
       harness.destroy();
     });
+
+test("Pack Chat reference validation uses accepted metadata without loading package assets", async () => {
+  const hash = "5".repeat(64);
+  let loadedMode: "valid" | "changed" | "missing" = "valid";
+  let metadataLoads = 0;
+  let packageLoads = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => ({ message: "Reviewed.", changeSet: null }),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      loadAcceptedPackMetadata: async (packId, version) => {
+        metadataLoads += 1;
+        if (loadedMode === "missing") return null;
+        return {
+          record: { contentHash: loadedMode === "changed" ? "6".repeat(64) : hash },
+          manifest: {
+            identity: { packId, version, name: "Fast Metadata Icons" },
+          },
+        };
+      },
+      loadIconCollection: async () => {
+        packageLoads += 1;
+        throw new Error("Icon assets must not be loaded for Pack Chat reference validation.");
+      },
+      load: async () => {
+        packageLoads += 1;
+        throw new Error("Component assets must not be loaded for Pack Chat reference validation.");
+      },
+    },
+  );
+  harness.dependencyChoices.push({
+    packId: "fast-metadata-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Fast Metadata Icons",
+    iconCount: 2,
+  });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const request = {
+    binding: makeBinding(workspace),
+    message: "Review this Pack",
+    modelId: "model-live",
+    packReferences: [{
+      packId: "fast-metadata-icons",
+      version: "1.0.0",
+      contentHash: hash,
+      name: "Fast Metadata Icons",
+      kind: "icon-collection" as const,
+      label: "Fast Metadata Icons 1.0.0",
+      start: 0,
+      end: 0,
+    }],
+  };
+
+  await harness.service.preparePackChat(harness.window, request);
+  assert.equal(metadataLoads, 1);
+  assert.equal(packageLoads, 0);
+
+  loadedMode = "changed";
+  await assert.rejects(harness.service.preparePackChat(harness.window, request), /changed/u);
+  loadedMode = "missing";
+  await assert.rejects(harness.service.preparePackChat(harness.window, request), /changed/u);
+  assert.equal(packageLoads, 0);
+  harness.destroy();
+});
 
 test("exact Pack mentions persist, reach the model, and gate pin approval", async () => {
   let modelContext = "";

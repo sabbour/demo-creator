@@ -1620,6 +1620,123 @@ test("Director prepares an untargeted send with the target chosen in main", asyn
   }
 });
 
+test("Director Pack References cannot route to an Icon Pack draft", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-reference-routing-"));
+  try {
+    const candidates = [
+      {
+        target: {
+          kind: "pack" as const,
+          packId: "azure-icons",
+          lifecycle: "draft" as const,
+        },
+        label: "Azure",
+        packKind: "icons" as const,
+        ready: true,
+      },
+      {
+        target: {
+          kind: "pack" as const,
+          packId: "portal-components",
+          lifecycle: "draft" as const,
+          workspaceId: "portal-components",
+        },
+        label: "Portal Components",
+        packKind: "components" as const,
+        ready: true,
+      },
+    ];
+    const preparedOwners: string[] = [];
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      listTargetCandidates: async () => candidates,
+      listAcceptedPackReferences: async () => [{
+        packId: "azure-icons",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Azure",
+        kind: "icon-collection",
+      }],
+      resolveOwner: async (target) => {
+        if (target.kind !== "pack") return makeProjectOwner();
+        return makeProjectOwner({
+          ownerId: target.packId,
+          ownerKind: "pack",
+          taskName: target.packId === "portal-components"
+            ? "pack-components-chat"
+            : "pack-icons-chat",
+          ownerLabel: target.packId,
+          bindings: {
+            packId: target.packId,
+            workspaceId: target.packId,
+            draftRevision: 1,
+            workRevision: 1,
+            contentHash: `${target.packId}:1`,
+          },
+        });
+      },
+      prepareOwnerRequest: async (owner, request) => {
+        preparedOwners.push(owner.ownerId);
+        return {
+          instructions: "instructions",
+          payloadPreview: request.message,
+          summary: owner.ownerLabel,
+          preparedHandle: {},
+        };
+      },
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    const prepared = await service.prepareSend({
+      message: "Build a portal with @Azure 1.0.0",
+      modelId: "gpt-6.2-sol",
+      packReferenceVersions: [{
+        packId: "azure-icons",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Azure",
+        label: "Azure 1.0.0",
+        kind: "icon-collection",
+      }],
+    });
+    assert.equal(prepared.ownerId, "portal-components");
+    assert.deepEqual(preparedOwners, ["portal-components"]);
+
+    const iconOnly = new DirectorSendService({
+      userDataDirectory: dir,
+      listTargetCandidates: async () => candidates.slice(0, 1),
+      listAcceptedPackReferences: async () => [{
+        packId: "azure-icons",
+        version: "1.0.0",
+        contentHash: "a".repeat(64),
+        name: "Azure",
+        kind: "icon-collection",
+      }],
+      resolveOwner: async () => makeIconPackOwner(),
+      prepareOwnerRequest: async () => assert.fail("Icon Pack owner must not be prepared."),
+      dispatchOwnerRequest: async () => ({ accepted: true }),
+      runCoordinationTurn: async () => {},
+    });
+    await assert.rejects(
+      iconOnly.prepareSend({
+        message: "Build a portal with @Azure 1.0.0",
+        modelId: "gpt-6.2-sol",
+        packReferenceVersions: [{
+          packId: "azure-icons",
+          version: "1.0.0",
+          contentHash: "a".repeat(64),
+          name: "Azure",
+          label: "Azure 1.0.0",
+          kind: "icon-collection",
+        }],
+      }),
+      /Pack References apply when creating a Project or Pack/u,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("Director prepares exact accepted Pack references in the Pack owner disclosure", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-pack-references-"));
   try {

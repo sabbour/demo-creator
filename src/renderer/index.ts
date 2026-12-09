@@ -8666,26 +8666,33 @@ function renderMentionTokens(): void {
           ? "Reference content is not available for chat."
           : "Edition is no longer available.";
     }
-    const label = document.createElement(mention.kind === "pack" ? "button" : "span");
-    label.className = "chat-mention-label";
-    label.title = mention.kind === "pack" ? mention.label : `@${mention.label}`;
-    label.setAttribute("aria-label", label.title);
     if (mention.kind === "pack") {
-      label.setAttribute("type", "button");
-      label.setAttribute("aria-label", `Open ${mention.packName} ${mention.version}`);
-      label.classList.add("chat-mention-open");
-      label.append(textElement("span", mention.packName, "chat-mention-name"));
-      label.append(textElement("span", mention.version, "chat-mention-version"));
-      if (unavailable) label.append(textElement("span", "Unavailable", "chat-mention-status"));
-      label.addEventListener("click", () => { void openPackReferenceMention(mention); });
+      const label = button("", () => { void openPackReferenceMention(mention); }, {
+        className: "button button-quiet chat-mention-label chat-mention-open",
+        appearance: "transparent",
+        ariaLabel: `Open ${mention.packName} ${mention.version}`,
+        disabled: unavailable,
+      });
+      updateFluentButton(label, { children: [
+        fluentIconElement("folder", "chat-mention-icon"),
+        fluentTextElement("span", mention.packName, "chat-mention-name"),
+        fluentTextElement("span", mention.version, "chat-mention-version"),
+        ...(unavailable
+          ? [fluentTextElement("span", "Unavailable", "chat-mention-status")]
+          : []),
+      ] });
       label.addEventListener("keydown", (event) => {
         if ((event as KeyboardEvent).key === "Enter") event.stopPropagation();
       });
-      (label as HTMLButtonElement).disabled = unavailable;
+      item.append(label);
     } else {
+      const label = document.createElement("span");
+      label.className = "chat-mention-label";
+      label.title = `@${mention.label}`;
+      label.setAttribute("aria-label", label.title);
       label.textContent = `@${mention.label}`;
+      item.append(label);
     }
-    item.append(label);
     const remove = button("", () => removeChatMention(mention), {
       className: "button button-quiet chat-mention-remove",
       ariaLabel: mention.kind === "pack"
@@ -8751,6 +8758,20 @@ function currentDirectorPackReferences(
       label: mention.label,
     }];
   });
+}
+
+function directorTextWithoutPackMentions(
+  value: string,
+  recipientKey: string,
+): string {
+  const mentions = [...(directorPackReferenceMentions.get(recipientKey) ?? [])]
+    .sort((left, right) => right.start - left.start);
+  let text = value;
+  for (const mention of mentions) {
+    if (text.slice(mention.start, mention.end) !== `@${mention.label}`) continue;
+    text = `${text.slice(0, mention.start)}${text.slice(mention.end)}`;
+  }
+  return text.replace(/\s{2,}/gu, " ").trim();
 }
 
 async function openAcceptedPackReference(
@@ -18058,7 +18079,8 @@ function renderContent(): void {
         return;
       }
       forceDirectorThreadToBottom = true;
-      const useCreation = directorUsesCreationRoute(text, ownerAvailable);
+      const routingText = directorTextWithoutPackMentions(text, activeDraftKey);
+      const useCreation = directorUsesCreationRoute(routingText, ownerAvailable);
       if (useCreation) {
         directorSendPending = true;
         directorSendError = "";
@@ -18067,14 +18089,14 @@ function renderContent(): void {
         try {
           const modelId = selectedModelId || modelChoices[0]?.id || "";
           const kind = ownerAvailable
-            ? directorExplicitCreationKind(text)
-            : directorCreationKind(text);
+            ? directorExplicitCreationKind(routingText)
+            : directorCreationKind(routingText);
           const preparedCreation = await directorCreation.prepare({
             message: text,
             modelId,
             mode: directorExecutionMode,
             ownerSelected: ownerAvailable,
-            ...(!kind && directorCreationIsInformation(text) ? { route: "information" as const } : {}),
+            ...(!kind && directorCreationIsInformation(routingText) ? { route: "information" as const } : {}),
             ...(kind ? { kind } : {}),
             ...(directorCreation.state ? { attemptId: directorCreation.state.attemptId } : {}),
             ...(selectedPackReferences.length ? { packReferences: selectedPackReferences } : {}),
@@ -19206,8 +19228,10 @@ function renderContent(): void {
             ["references", "Reference URLs (one per line)", values && "references" in values
               ? (values.references ?? []).join("\n") : "", "longText"],
           ] as const;
-      const currentDraft = directorCreationFieldDrafts.get(state.attemptId) ??
-        Object.fromEntries(fields.map(([id, _label, value]) => [id, value]));
+      const currentDraft = {
+        ...Object.fromEntries(fields.map(([id, _label, value]) => [id, value])),
+        ...directorCreationFieldDrafts.get(state.attemptId),
+      };
       directorCreationFieldDrafts.set(state.attemptId, currentDraft);
       for (const [id, label, _value, variant] of fields) {
         components.push({
@@ -19292,8 +19316,10 @@ function renderContent(): void {
     }
     if ((directorCreation.error || state.error) && state.status !== "stopped") {
       addText("error", directorCreation.error || state.error || "Creation failed.");
-      addButton("retry", "Retry", "directorRetryCreation", "primary");
-      root.children.push("retry");
+      if (state.status !== "needs-details") {
+        addButton("retry", "Retry", "directorRetryCreation", "primary");
+        root.children.push("retry");
+      }
     }
     const card = renderA2UISurface("root", components, {
       ariaLabel: `${state.kind === "project" ? "Project" : "Pack"} creation`,
@@ -19312,13 +19338,20 @@ function renderContent(): void {
       fieldValue: (component) =>
         directorCreationFieldDrafts.get(state.attemptId)?.[component.id] ?? "",
       fieldError: () => "",
-      onFieldInput: (component, value) => {
+      onFieldInput: (component, value, control) => {
         const draft = directorCreationFieldDrafts.get(state.attemptId) ?? {};
         draft[component.id] = value;
         directorCreationFieldDrafts.set(state.attemptId, draft);
+        directorCreation.error = "";
+        state.error = "";
+        control.closest(".director-creation-state")
+          ?.querySelector('[data-a2ui-component-id="error"]')
+          ?.remove();
       },
       onAction: (action) => {
         if (action === "directorReviewDetails") {
+          directorCreation.error = "";
+          state.error = "";
           const values = directorCreationFieldDrafts.get(state.attemptId) ?? {};
           const proposal: DirectorCreationProposal = state.kind === "project" ? {
             kind: "project",

@@ -565,6 +565,50 @@ test("Director Pack setup requires a type and does not default it", async () => 
       },
     }),
   });
+
+  test("Director Pack setup uses Component Pack for website UI with Icon Pack references", async () => {
+    const reference = {
+      packId: "shared-icons",
+      version: "1.0.0",
+      contentHash: "1".repeat(64),
+      name: "Shared Icons",
+      kind: "icon-collection" as const,
+    };
+    const h = await harness({
+      runSetup: async () => ({
+        proposal: {
+          kind: "pack",
+          packKind: "icons",
+          productName: "Azure Portal",
+          surfaces: ["Dashboard"],
+          references: ["https://portal.azure.com"],
+          version: "1.0.0",
+          intendedContents: "Portal screens",
+          approvedRequest: "Create a Pack for https://portal.azure.com",
+        },
+      }),
+    });
+    try {
+      const prepared = await h.service.prepare({
+        message: "Create a Pack for https://portal.azure.com using @Shared Icons 1.0.0",
+        modelId: "model",
+        kind: "pack",
+        packReferences: [reference],
+      });
+      assert.equal(prepared.kind, "setup");
+      const review = await h.service.send({
+        requestId: prepared.requestId,
+        attemptId: prepared.attemptId,
+      });
+      assert.ok("proposal" in review);
+      assert.equal(review.proposal?.kind, "pack");
+      assert.equal(review.proposal && review.proposal.kind === "pack"
+        ? review.proposal.packKind
+        : null, "components");
+    } finally {
+      await rm(h.directory, { recursive: true, force: true });
+    }
+  });
   try {
     const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
     assert.equal(sent.status, "needs-details");
@@ -820,6 +864,30 @@ test("Production setup adapters retain current values and return missing Pack fi
   }
 });
 
+test("Director Pack setup drops tagged Pack names from reference URLs", () => {
+  const setup = packSetupFromResponse({
+    message: "Review the Pack details.",
+    kind: "components",
+    scope: {
+      productName: "Azure Portal",
+      surfaces: ["Dashboard"],
+      references: [
+        "Fluent UI System Icons 1.0.0",
+        "https://portal.azure.com",
+        "Azure 1.0.0",
+      ],
+      version: "1.0.0",
+      intendedContents: "Azure Portal components",
+    },
+    a2uiMessages: [],
+  }, { request: "Create an Azure Portal Pack" });
+
+  assert.equal(setup.complete, true);
+  if (setup.complete && setup.proposal.kind === "pack") {
+    assert.deepEqual(setup.proposal.references, ["https://portal.azure.com"]);
+  }
+});
+
 test("Director confirmation rejects stale and concurrent actions but shares the winner", async () => {
   const h = await harness({
     createProject: async (_event, _project, attempt) => {
@@ -1018,6 +1086,38 @@ test("Director edits invalidate confirmation and Plan remains read-only", async 
       proposalRevision: sent.proposalRevision,
       lifetimeId: sent.lifetimeId,
     }), /changed/i);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director edits show a plain error for invalid reference URLs", async () => {
+  const h = await harness();
+  try {
+    const { sent } = await prepare(h.service, "Create a Pack for Azure");
+    await assert.rejects(
+      () => h.service.edit({
+        attemptId: sent.attemptId,
+        proposalRevision: sent.proposalRevision,
+        proposal: {
+          kind: "pack",
+          packKind: "icons",
+          productName: "Azure",
+          surfaces: [],
+          references: ["Azure 1.0.0"],
+          version: "1.0.0",
+          intendedContents: "Azure icons",
+          approvedRequest: "Create a Pack for Azure",
+        },
+      }),
+      (error: Error) => {
+        assert.equal(
+          error.message,
+          "Enter valid http or https URLs in Reference URLs, one per line.",
+        );
+        return true;
+      },
+    );
   } finally {
     await rm(h.directory, { recursive: true, force: true });
   }

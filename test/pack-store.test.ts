@@ -35,6 +35,8 @@ class MemoryFileSystem implements PackStoreFileSystem {
   readonly readCounts = new Map<string, number>();
   workspaceReads = 0;
   failNextWorkspaceRename = false;
+  renameFailures = new Map<string, string[]>();
+  readonly renameAttempts = new Map<string, number>();
 
   async mkdir(directory: string): Promise<void> {
     let current = path.resolve(directory);
@@ -100,9 +102,16 @@ class MemoryFileSystem implements PackStoreFileSystem {
   async rename(oldPath: string, newPath: string): Promise<void> {
     const from = path.resolve(oldPath);
     const to = path.resolve(newPath);
+    const targetName = path.basename(to);
+    this.renameAttempts.set(targetName, (this.renameAttempts.get(targetName) ?? 0) + 1);
     if (this.failNextWorkspaceRename && path.basename(to) === "workspace.json") {
       this.failNextWorkspaceRename = false;
       throw Object.assign(new Error("Synthetic workspace replacement failure."), { code: "EIO" });
+    }
+    const failures = this.renameFailures.get(targetName);
+    const failure = failures?.shift();
+    if (failure) {
+      throw Object.assign(new Error(`Synthetic ${failure} rename failure.`), { code: failure });
     }
     const contents = this.files.get(from);
     if (!contents) throw Object.assign(new Error("Missing staged file."), { code: "ENOENT" });
@@ -300,6 +309,57 @@ test("stores Pack Chat history separately for each saved workspace", async () =>
     draft: "Stale overwrite.",
   }, firstChat.revision), /changed/i);
   assert.equal((await store.loadChat(first.workspaceId)).draft, "A private Pack Chat draft.");
+});
+
+test("retries transient Pack Chat rename failures and fails non-transient errors immediately", async (t) => {
+  await t.test("retries a transient EPERM rename failure", async () => {
+    const fileSystem = new MemoryFileSystem();
+    const store = new PackStore("C:\\pack-chat-retry-test-root", fileSystem);
+    const workspace = makeWorkspace([]);
+    await store.saveBrief(workspace, {
+      workspaceRevision: workspace.revision,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    });
+    const chat = await store.loadChat(workspace.workspaceId);
+    fileSystem.renameFailures.set("chat.json", ["EPERM", "EBUSY"]);
+
+    await store.saveChat({
+      ...chat,
+      revision: chat.revision + 1,
+      draft: "Saved after Windows released the target file.",
+    }, chat.revision);
+
+    assert.equal(fileSystem.renameAttempts.get("chat.json"), 3);
+    assert.equal(
+      (await store.loadChat(workspace.workspaceId)).draft,
+      "Saved after Windows released the target file.",
+    );
+  });
+
+  await t.test("does not retry a non-transient rename failure", async () => {
+    const fileSystem = new MemoryFileSystem();
+    const store = new PackStore("C:\\pack-chat-error-test-root", fileSystem);
+    const workspace = makeWorkspace([]);
+    await store.saveBrief(workspace, {
+      workspaceRevision: workspace.revision,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    });
+    const chat = await store.loadChat(workspace.workspaceId);
+    fileSystem.renameFailures.set("chat.json", ["EIO", "EPERM"]);
+
+    await assert.rejects(store.saveChat({
+      ...chat,
+      revision: chat.revision + 1,
+      draft: "This save must fail.",
+    }, chat.revision), /EIO/u);
+
+    assert.equal(fileSystem.renameAttempts.get("chat.json"), 1);
+    assert.equal((await store.loadChat(workspace.workspaceId)).draft, chat.draft);
+  });
 });
 
 test("loads hashless stored Pack Chat choices as stale retry cards", async () => {

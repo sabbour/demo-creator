@@ -382,9 +382,16 @@ export class DirectorSendService {
       }
       const chosen = chooseDirectorTarget(
         await this.options.listTargetCandidates(),
-        request.message,
+        stripPackReferenceLabels(request.message, request.packReferenceVersions ?? []),
+        undefined,
+        Boolean(request.packReferenceVersions?.length),
       );
       if (!chosen) {
+        if (request.packReferenceVersions?.length) {
+          throw new Error(
+            "Pack References apply when creating a Project or Pack, or inside an open Project or Component Pack.",
+          );
+        }
         throw new Error(
           "No Project or Pack is ready. Describe a new Project or Pack to create one.",
         );
@@ -2044,6 +2051,7 @@ export interface DirectorTargetCandidate {
   target: DirectorTargetRef;
   label: string;
   ready: boolean;
+  packKind?: "icons" | "components";
 }
 
 /**
@@ -2055,13 +2063,17 @@ export function chooseDirectorTarget(
   candidates: readonly DirectorTargetCandidate[],
   message: string,
   hint?: DirectorTargetRef,
+  packReferencesPresent = false,
 ): DirectorTargetRef | null {
-  const ready = candidates.filter((item) => item.ready);
+  const ready = candidates.filter((item) =>
+    item.ready && (!packReferencesPresent ||
+      item.target.kind !== "pack" || item.packKind !== "icons"));
   if (hint) {
     const key = JSON.stringify(hint);
     const hinted = ready.find((item) => JSON.stringify(item.target) === key);
     if (hinted) return hinted.target;
   }
+
   const text = message.toLowerCase();
   const named = ready.filter((item) =>
     item.label.trim().length > 0 &&
@@ -2097,6 +2109,26 @@ export function chooseDirectorTarget(
     );
   }
   return (projects[0] ?? ready[0])?.target ?? null;
+}
+
+function stripPackReferenceLabels(
+  message: string,
+  references: NonNullable<DirectorSendPrepareRequest["packReferenceVersions"]>,
+): string {
+  let stripped = message;
+  for (const reference of references) {
+    const standardLabel = `${reference.name} ${reference.version}`;
+    const labels = new Set([
+      reference.label,
+      standardLabel,
+      `@${reference.label ?? standardLabel}`,
+      `@${standardLabel}`,
+    ].filter((value): value is string => Boolean(value)));
+    for (const label of [...labels].sort((left, right) => right.length - left.length)) {
+      stripped = stripped.split(label).join("");
+    }
+  }
+  return stripped.trim();
 }
 
 function directorTargetMatchLabel(label: string): string {

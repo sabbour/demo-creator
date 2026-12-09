@@ -84,8 +84,20 @@ export function registerDirectorIpc(options: DirectorIpcOptions): RegisteredDire
     }, 25);
   };
 
+  const refreshCachedCoverage = (): DirectorProjection => {
+    const expiresAt = new Date(
+      (options.now?.() ?? Date.now()) + (options.coverageTtlMs ?? 30_000),
+    ).toISOString();
+    if (cached && cached.coverage.some((item) => item.expiresAt !== expiresAt)) {
+      cached = {
+        ...cached,
+        coverage: cached.coverage.map((item) => ({ ...item, expiresAt })),
+      };
+    }
+    return cached!;
+  };
   const load = async (): Promise<DirectorProjection> => {
-    if (cached) return cached;
+    if (cached) return refreshCachedCoverage();
     if (loading) return loading;
     const generation = cacheGeneration;
     const operation = buildLoad(generation);

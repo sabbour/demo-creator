@@ -533,23 +533,38 @@ export function directorCreationIsInformation(message: string): boolean {
     /\b(explain|tell me about)\b.*\b(create|project|pack)\b/iu.test(message);
 }
 
+export function stripDirectorPackMentionLabels(message: string): string {
+  return message.replace(
+    /@[A-Za-z0-9][^@\n]*?\b\d+\.\d+(?:\.\d+)?\b/gu,
+    "",
+  ).replace(/\s{2,}/gu, " ").trim();
+}
+
+function directorExplicitCreationMatch(message: string): DirectorCreationKind | null {
+  const normalized = stripDirectorPackMentionLabels(message).toLocaleLowerCase();
+  const projectDescription =
+    "(?!existing\\b|old\\b)(?:[a-z0-9-]+\\s+){0,2}project\\b";
+  const packDescription =
+    "(?!existing\\b|old\\b)(?:[a-z0-9-]+\\s+){0,2}pack\\b";
+  if (
+    new RegExp(`\\b(create|make|set up|start|build)\\s+(a|an|another)?\\s*new\\s+${projectDescription}`, "iu").test(normalized) ||
+    new RegExp(`\\bnew\\s+${projectDescription}`, "iu").test(normalized) ||
+    new RegExp(`\\b(create|make|set up)\\s+(a|an|another)\\s+${projectDescription}`, "iu").test(normalized)
+  ) return "project";
+  if (
+    new RegExp(`\\b(create|make|set up|start|build)\\s+(a|an|another)?\\s*new\\s+${packDescription}`, "iu").test(normalized) ||
+    new RegExp(`\\bnew\\s+${packDescription}`, "iu").test(normalized) ||
+    new RegExp(`\\b(create|make|set up)\\s+(a|an|another)\\s+${packDescription}`, "iu").test(normalized)
+  ) return "pack";
+  return null;
+}
+
 export function directorExplicitCreationKind(
   message: string,
 ): DirectorCreationKind | null {
   if (directorCreationIsInformation(message)) return null;
   if (directorRequestsExistingPack(message)) return null;
-  const normalized = message.toLocaleLowerCase();
-  if (
-    /\b(create|make|set up|start|build)\s+(a|an|another)?\s*new\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized) ||
-    /\bnew\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized) ||
-    /\b(create|make|set up)\s+(a|an|another)\s+(?:icon\s+|component\s+)?project\b/iu.test(normalized)
-  ) return "project";
-  if (
-    /\b(create|make|set up|start|build)\s+(a|an|another)?\s*new\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized) ||
-    /\bnew\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized) ||
-    /\b(create|make|set up)\s+(a|an|another)\s+(?:icon\s+|component\s+)?pack\b/iu.test(normalized)
-  ) return "pack";
-  return null;
+  return directorExplicitCreationMatch(message);
 }
 
 export function directorUsesCreationRoute(
@@ -563,10 +578,15 @@ export function directorUsesCreationRoute(
   }
 
 export function directorRequestsExistingPack(message: string): boolean {
-  const text = message.toLocaleLowerCase("en-US");
+  const text = stripDirectorPackMentionLabels(message).toLocaleLowerCase("en-US");
   const referencesExisting = /\b(resume|continue|reopen|open|use)\b[\s\S]*\b(?:existing\s+)?pack\b/iu.test(text) ||
     /\bexisting\b[\s\S]*\bpack\b/iu.test(text);
   const forbidsCreation = /\b(?:do not|don't|dont|never)\s+(?:create|make|set up|start)\b[\s\S]*\bpack\b/iu.test(text);
+  const explicitCreation = directorExplicitCreationMatch(text) !== null;
+  if (explicitCreation && !forbidsCreation &&
+      !/\bexisting\b[\s\S]*\bpack\b/iu.test(text)) {
+    return false;
+  }
   return referencesExisting || forbidsCreation;
 }
 

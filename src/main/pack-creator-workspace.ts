@@ -1369,7 +1369,15 @@ export interface PackCreatorWorkspaceOptions {
   library?: Pick<PackLibraryStore,
     "accept" | "listRecords" | "listMetadata" | "load" | "loadIconCollection" | "delete" |
     "resolveDependencyPins" | "materializeComponentPackDependencies" | "listDependencyChoices" |
-    "listAcceptedPackReferences" | "listDependents">;
+    "listAcceptedPackReferences" | "listDependents"> & {
+      loadAcceptedPackMetadata?(
+        packId: string,
+        version: string,
+      ): Promise<{
+        record: { contentHash: string };
+        manifest: { identity: { packId: string; version: string; name: string } };
+      } | null>;
+    };
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   adoptBrowserIntake?(
@@ -6652,9 +6660,11 @@ export class PackCreatorWorkspaceService {
           !(reference.end > reference.start && reference.label === legacyLabel)) {
         throw new Error(`The ${reference.name} version ${reference.version} mention is ambiguous. Choose it again.`);
       }
-      const loaded = matches[0]!.kind === "icon-collection"
-        ? await this.options.library!.loadIconCollection(reference.packId, reference.version)
-        : await this.options.library!.load(reference.packId, reference.version);
+      const loaded = this.options.library.loadAcceptedPackMetadata
+        ? await this.options.library.loadAcceptedPackMetadata(reference.packId, reference.version)
+        : matches[0]!.kind === "icon-collection"
+          ? await this.options.library.loadIconCollection(reference.packId, reference.version)
+          : await this.options.library.load(reference.packId, reference.version);
       if (signal?.aborted) throw new Error("Pack Chat request stopped.");
       if (!loaded || loaded.record.contentHash !== reference.contentHash ||
           loaded.manifest.identity.name !== reference.name ||

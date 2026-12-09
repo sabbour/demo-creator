@@ -2306,7 +2306,7 @@ const directorCreation = new DirectorCreationService({
           executionMode: request.mode,
           currentScope: request.currentValues,
           message: request.message,
-          directive: "Return proposal data only. Never create, navigate, download, or approve anything. Ask the author to choose Icon Pack or Component Pack when type is missing or ambiguous.",
+          directive: "Return proposal data only. Never create, navigate, download, or approve anything. Ask the author to choose Icon Pack or Component Pack when type is missing or ambiguous. When Icon Pack references are included (or the author asks for a Pack for a website/app UI), set packKind to \"component\" (a Component Pack) unless the author explicitly asks for an Icon Pack. Put only http or https website URLs in scope.references. Do not put tagged Pack names or versions in scope.references; they are already tracked in packReferences.",
         }),
       );
       return packSetupFromResponse(packIntakeResponseSchemaV1.parse(raw), {
@@ -2469,9 +2469,8 @@ const directorCreation = new DirectorCreationService({
     const persistPackReferences = async (
       snapshot: Awaited<ReturnType<typeof packWorkspaces.createPackWorkspaceFromIntake>>,
     ) => {
-      if (!attempt.packReferences.length) return;
-      const kind = proposal.packKind === "icons" ? "icons" : "components";
-      const saved = await packStore.loadChat(snapshot.workspaceId, kind);
+      if (proposal.packKind !== "components" || !attempt.packReferences.length) return;
+      const saved = await packStore.loadChat(snapshot.workspaceId, "components");
       const packReferences = attempt.packReferences.map((reference) => ({
         packId: reference.packId,
         version: reference.version,
@@ -2488,7 +2487,7 @@ const directorCreation = new DirectorCreationService({
         ...saved,
         packReferences,
         revision: saved.revision + 1,
-      }, saved.revision, kind);
+      }, saved.revision, "components");
     };
     const componentOwner = packWorkspaces.currentSnapshot(window);
     if (componentOwner?.workspaceId === attempt.expectedWorkspaceId) {
@@ -2993,6 +2992,7 @@ directorSend = new DirectorSendService({
         target: { kind: "pack", packId: item.ownerId, lifecycle: item.lifecycle },
         label: item.label,
         ready: status.ready && item.lifecycle !== "accepted" && item.state !== "running",
+        ...(item.packKind ? { packKind: item.packKind } : {}),
       });
     }
     return candidates;

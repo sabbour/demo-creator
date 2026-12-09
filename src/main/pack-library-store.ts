@@ -683,6 +683,34 @@ export class PackLibraryStore {
     return { ...stored, manifest: inspected.manifest, record: validated };
   }
 
+  async loadAcceptedPackMetadata(packId: string, version: string): Promise<{
+    record: PackLibraryRecordV1;
+    manifest: { identity: { packId: string; version: string; name: string } };
+  } | null> {
+    const key = packageKey(packId, version, this.sha256);
+    const recordPath = path.join(this.recordRoot, `${key}.json`);
+    const recordBytes = await this.readRegularFile(recordPath);
+    if (!recordBytes) return null;
+    const record = packLibraryRecordSchemaV1.parse(JSON.parse(recordBytes.toString("utf8")));
+    if (record.packId !== packId || record.version !== version ||
+        record.packageLocator !== `pack-${key.slice(0, 48)}`) {
+      throw new Error("The accepted Pack identity is invalid.");
+    }
+    const packageDirectory = path.join(this.packageRoot, key);
+    await this.resolveRegularDirectory(packageDirectory);
+    const manifest = await this.readLibraryManifestUncached(record);
+    return {
+      record,
+      manifest: {
+        identity: {
+          packId: manifest.identity.packId,
+          version: manifest.identity.version,
+          name: manifest.identity.name,
+        },
+      },
+    };
+  }
+
   async load(packId: string, version: string): Promise<PackLibraryPackageV1 | null> {
     const key = packageKey(packId, version, this.sha256);
     const recordPath = path.join(this.recordRoot, `${key}.json`);
@@ -1683,7 +1711,12 @@ export class PackLibraryStore {
   }
 
   private async readIconPackage(directory: string): Promise<PackIconCollectionDraftPackageV2> {
-    const manifestBytes = await this.readRegularFile(path.join(directory, "manifest.yaml"));
+    await this.resolveRegularDirectory(directory);
+    const directoryRoot = path.resolve(directory);
+    const manifestBytes = await this.readRegularFileInside(
+      directoryRoot,
+      path.join(directoryRoot, "manifest.yaml"),
+    );
     if (!manifestBytes) throw new Error("The accepted icon Pack manifest is missing.");
     const manifestYaml = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
     const manifest = parsePackManifestYamlForFormat(manifestYaml, this.sha256);
@@ -1697,12 +1730,32 @@ export class PackLibraryStore {
         throw new Error("The accepted icon Pack exceeds its aggregate byte limit.");
       }
     }
+    const parentDirectories = new Set<string>();
+    for (const entry of manifest.files) {
+      const segments = packPathSchema.parse(entry.path).split("/");
+      for (let count = 1; count < segments.length; count++) {
+        parentDirectories.add(segments.slice(0, count).join(path.sep));
+      }
+    }
+    for (const relativeDirectory of [...parentDirectories].sort(
+      (left, right) => left.split(path.sep).length - right.split(path.sep).length,
+    )) {
+      const target = path.join(directoryRoot, relativeDirectory);
+      this.assertTargetInside(directoryRoot, target);
+      const info = await this.fileSystem.lstat(target);
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        throw new Error("The accepted icon Pack contains an unsafe directory.");
+      }
+    }
     const files: PackIconCollectionDraftPackageV2["files"] = [];
     for (let offset = 0; offset < manifest.files.length; offset += 32) {
       const chunk = manifest.files.slice(offset, offset + 32);
       const loaded = await Promise.all(chunk.map(async (entry) => {
         const filePath = packPathSchema.parse(entry.path);
-        const bytes = await this.readRegularFile(path.join(directory, ...filePath.split("/")));
+        const bytes = await this.readRegularFileInside(
+          directoryRoot,
+          path.join(directoryRoot, ...filePath.split("/")),
+        );
         if (!bytes) throw new Error(`The accepted icon Pack file "${filePath}" is missing.`);
         if (bytes.byteLength !== entry.byteCount) {
           throw new Error(`The accepted icon Pack file "${filePath}" size changed.`);
@@ -1933,6 +1986,21 @@ export class PackLibraryStore {
       return true;
     } catch (error) {
       if (isMissing(error)) return false;
+      throw error;
+    }
+  }
+
+  private async readRegularFileInside(directory: string, file: string): Promise<Buffer | null> {
+    const directoryRoot = path.resolve(directory);
+    this.assertTargetInside(directoryRoot, file);
+    try {
+      const info = await this.fileSystem.lstat(file);
+      if (info.isSymbolicLink() || !info.isFile() || info.size > packLimitsV1.outputBytes) {
+        throw new Error("A Pack library file is not a regular bounded file.");
+      }
+      return await this.fileSystem.readFile(file);
+    } catch (error) {
+      if (isMissing(error)) return null;
       throw error;
     }
   }
