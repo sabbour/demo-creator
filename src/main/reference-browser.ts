@@ -344,6 +344,8 @@ interface BrowserSessionRecord {
   bounds: PhysicalBounds;
   captureBounds: PhysicalBounds;
   scaleFactor: number | null;
+  viewportOverride: { width: number; height: number } | null;
+  viewportRestoreLayout: ReferenceBrowserLayout | null;
   visible: boolean;
   controlState: "agent" | "taking-over" | "manual" | "returning" | "stopped";
   controlEpoch: number;
@@ -920,6 +922,8 @@ export class ReferenceBrowserController {
       bounds: { x: 0, y: 0, width: 0, height: 0 },
       captureBounds: { x: 0, y: 0, width: 0, height: 0 },
       scaleFactor: null,
+      viewportOverride: null,
+      viewportRestoreLayout: null,
       visible: false,
       controlState: "manual",
       controlEpoch: 0,
@@ -1437,17 +1441,39 @@ export class ReferenceBrowserController {
     await this.assertProjectBindingCurrent(session);
     const page = session.projectReference ?? session.referenceFreePage;
     if (!page) throw new Error("The browser page is unavailable.");
-    if (viewport && !session.visible && this.isPackBackgroundEligible(session) &&
+    if (viewport && this.isPackBackgroundEligible(session) &&
         session.host && viewport.width > 0 && viewport.height > 0) {
-      if (!session.host.setBounds(0, 0, viewport.width, viewport.height)) {
+      if (!session.viewportOverride) {
+        session.viewportRestoreLayout = session.lastLayout ? { ...session.lastLayout } : null;
+      }
+      session.viewportOverride = { width: viewport.width, height: viewport.height };
+      const layoutBounds = session.visible && session.lastLayout
+        ? session.bounds
+        : { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      if (!session.host.setBounds(
+        layoutBounds.x,
+        layoutBounds.y,
+        viewport.width,
+        viewport.height,
+      )) {
         throw new Error("The native browser layout failed.");
       }
       if (session.host.setZoomFactor && !session.host.setZoomFactor(1)) {
         throw new Error("The native browser scale failed.");
       }
-      session.bounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      session.bounds = {
+        x: layoutBounds.x,
+        y: layoutBounds.y,
+        width: viewport.width,
+        height: viewport.height,
+      };
       session.captureBounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
       session.scaleFactor = 1;
+    } else if (!viewport && session.viewportOverride) {
+      const restoreLayout = session.viewportRestoreLayout;
+      session.viewportOverride = null;
+      session.viewportRestoreLayout = null;
+      if (restoreLayout) await this.applyLayout(session, restoreLayout);
     }
     page.pageRevision++;
     this.invalidatePageEvidence(session);
@@ -2553,10 +2579,18 @@ export class ReferenceBrowserController {
   private async applyLayout(session: BrowserSessionRecord, layout: ReferenceBrowserLayout): Promise<void> {
     const [contentWidth, contentHeight] = session.window.getContentSize();
     const scaleFactor = this.options.getScaleFactor(session.window, layout);
-    const bounds = toPhysicalBounds(layout, contentWidth, contentHeight,
+    const fittedBounds = toPhysicalBounds(layout, contentWidth, contentHeight,
       scaleFactor);
+    const bounds = session.viewportOverride
+      ? {
+          x: fittedBounds.x,
+          y: fittedBounds.y,
+          width: session.viewportOverride.width,
+          height: session.viewportOverride.height,
+        }
+      : fittedBounds;
     const host = requireHost(session);
-    const zoom = layout.zoom ?? 1;
+    const zoom = session.viewportOverride ? 1 : (layout.zoom ?? 1);
     if (host.state().popupStatus === "initializing") {
       if (bounds.width < 1 || bounds.height < 1 || session.overlayLatchHeld || session.overlayHidden) {
         try {
@@ -2578,7 +2612,7 @@ export class ReferenceBrowserController {
           throw new Error("The native browser scale failed.");
         }
         session.lastLayoutSequence = layout.sequence;
-        session.lastLayout = { ...layout };
+        if (!session.viewportOverride) session.lastLayout = { ...layout };
         session.bounds = bounds;
         session.captureBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
         session.scaleFactor = scaleFactor;
@@ -2658,7 +2692,7 @@ export class ReferenceBrowserController {
       throw new Error("The native browser focus could not be released.");
     }
     session.lastLayoutSequence = layout.sequence;
-    session.lastLayout = { ...layout };
+    if (!session.viewportOverride) session.lastLayout = { ...layout };
     session.bounds = effectiveBounds;
     // WebView2 captures the device-pixel surface, so ZoomFactor does not change the PNG size.
     session.captureBounds = { x: 0, y: 0, width: effectiveBounds.width, height: effectiveBounds.height };

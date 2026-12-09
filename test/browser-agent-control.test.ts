@@ -1011,6 +1011,40 @@ test("shared browser actions run without prompts and keep working across origins
   assert.equal(control.state().sharing, true);
 });
 
+test("browser_navigate and live activity ignore a stalled page title", async () => {
+  const fixture = makePage("https://example.test/");
+  let gotoOptions: Record<string, unknown> | null = null;
+  let titleCalls = 0;
+  fixture.page.title = async () => {
+    titleCalls++;
+    return await new Promise<string>(() => {});
+  };
+  fixture.page.goto = async (url: string, options?: Record<string, unknown>) => {
+    gotoOptions = options ?? null;
+    fixture.address = url;
+    return null;
+  };
+  const owner = { kind: "pack" as const, id: "stalled-title", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([fixture.page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.approvePackOrigin("https://other.test");
+  await control.share(browserId, true);
+  const navigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+
+  const result = await navigate({ url: "https://other.test/" }, {} as never);
+
+  assert.equal(result, "Opened https://other.test. Title: ");
+  assert.equal((gotoOptions as Record<string, unknown> | null)?.waitUntil, "domcontentloaded");
+  assert.equal(titleCalls, 2);
+  await control.stop();
+});
+
 test("element browser actions report target-center cursor events", async () => {
   const page = makePage();
   const browser = makeBrowser([page.page]);
@@ -6913,6 +6947,54 @@ test("applyCaptureProfile asks the renderer to show the Browser pane so the prof
   assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
     { width: 1440, height: 900 });
   assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("applyCaptureProfile does not layer a CDP viewport over a visible native zoom", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 960, height: 600 } });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: "<main>Portal</main>",
+  }));
+  await page.goto("https://example.test/");
+
+  const owner = { kind: "pack" as const, id: "ws-visible-capture", generation: 1 };
+  const nativeViewports: Array<{ width: number; height: number }> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    isTargetVisible: () => true,
+    onStateChanged: () => {},
+    onViewportChanged: async (_browserId, viewport) => {
+      const next = viewport ?? { width: 1440, height: 900 };
+      nativeViewports.push(next);
+      await page.setViewportSize(next);
+    },
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+  nativeViewports.length = 0;
+
+  const restore = await control.applyCaptureProfile({
+    profileId: "desktop-100",
+    width: 1280,
+    height: 800,
+    uiScale: 100,
+  });
+  assert.deepEqual(nativeViewports, [{ width: 1280, height: 800 }]);
+  assert.deepEqual(
+    await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
+    { width: 1280, height: 800 },
+  );
+
+  await restore();
+  assert.deepEqual(nativeViewports, [
+    { width: 1280, height: 800 },
+    { width: 1440, height: 900 },
+  ]);
   await control.stop();
 });
 

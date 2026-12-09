@@ -1165,6 +1165,42 @@ test("Pack startup selects native author sign-in with and without agent control"
   assert.equal(h.host.closed, true);
 });
 
+test("visible Pack viewport capture uses exact unzoomed bounds and restores fitted layout", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 24,
+    y: 36,
+    width: 480,
+    height: 300,
+    zoom: 0.5,
+    sequence: 1,
+    overlayEpoch: 0,
+  });
+  assert.equal(h.host.visible, true);
+  assert.equal(h.host.zoomFactor, 0.5);
+  const fittedBounds = { ...h.host.bounds };
+
+  await h.controller.viewportChanged(h.window, opened.browserId, {
+    width: 1280,
+    height: 800,
+  });
+  assert.deepEqual(h.host.bounds, { x: 24, y: 36, width: 1280, height: 800 });
+  assert.equal(h.host.zoomFactor, 1);
+  assert.equal(h.host.visible, true);
+
+  await h.controller.viewportChanged(h.window, opened.browserId);
+  assert.deepEqual(h.host.bounds, fittedBounds);
+  assert.equal(h.host.zoomFactor, 0.5);
+});
+
 test("Pack startup records native author sign-in options with and without agent control", async (t) => {
   for (const agentControlPort of [undefined, 43210]) {
     const h = await makePackBrowserHarness(t, undefined, false, agentControlPort);

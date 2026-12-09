@@ -412,6 +412,7 @@ function serializableIconDiscoveryOptions(
 }
 
 const actionTimeoutMs = 10_000;
+const pageTitleTimeoutMs = 1_000;
 // A click or a redirect that loads a new document during a page read destroys the
 // read's execution context. Icon acquisition then opens the category again, at most
 // this many times for each target.
@@ -5995,11 +5996,19 @@ export class BrowserAgentControl {
           await this.ensureOriginApproved(address, expectedOwner);
           assertOwner();
           this.observePageSubresources(page, expectedOwner);
-          await page.goto(address, { timeout: actionTimeoutMs * 3 });
+          const requestSignal = this.options.getRequestSignal?.();
+          await abortable(
+            page.goto(address, {
+              waitUntil: "domcontentloaded",
+              timeout: actionTimeoutMs * 3,
+            }),
+            requestSignal,
+            "The browser request was stopped.",
+          );
           await this.settleAndVerifyNavigation(page, expectedOwner, address, previousAddress, assertOwner, true);
           assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
-          const title = await page.title();
+          const title = await readPageTitle(page, requestSignal, actionTimeoutMs);
           const afterRead = this.currentPage(this.generation, this.browserId!);
           if (afterRead.address !== current.address) throw new Error("The page changed while it loaded.");
           if (this.activeTabId) {
@@ -6810,7 +6819,8 @@ export class BrowserAgentControl {
           height: viewport.height,
         });
         const { page: initialPage } = this.currentPage(generation, browserId, tabId);
-        if (typeof initialPage.setViewportSize === "function") {
+        if (this.options.isTargetVisible?.(browserId) !== true &&
+            typeof initialPage.setViewportSize === "function") {
           await initialPage.setViewportSize({
             width: viewport.width,
             height: viewport.height,
@@ -6842,13 +6852,11 @@ export class BrowserAgentControl {
       const actionId = this.setAgentAction("browser_set_viewport");
       try {
         this.viewports.set(browserId, previous);
-        await this.options.onViewportChanged?.(browserId, {
-          width: previous.width,
-          height: previous.height,
-        });
+        await this.options.onViewportChanged?.(browserId);
         try {
           const { page } = this.currentPage(generation, browserId, tabId);
-          if (typeof page.setViewportSize === "function") {
+          if (this.options.isTargetVisible?.(browserId) !== true &&
+              typeof page.setViewportSize === "function") {
             await page.setViewportSize({
               width: previous.width,
               height: previous.height,
@@ -6872,7 +6880,7 @@ export class BrowserAgentControl {
         await restore();
         throw error;
       }
-      return async () => {};
+      return restore;
     }
     try {
       await show({
@@ -7260,7 +7268,7 @@ export class BrowserAgentControl {
       return;
     }
     const tabId = this.tabIds.get(page) ?? this.tabId(page);
-    const rawTitle = typeof page.title === "function" ? await page.title().catch(() => "") : "";
+    const rawTitle = await readPageTitle(page, this.options.getRequestSignal?.());
     const redactedTitle = redactAccessibilitySnapshot({ tree: "", title: rawTitle }).title.trim();
     const safeLabel = redactedTitle && !/\[redacted/iu.test(redactedTitle)
       ? redactedTitle.slice(0, 120)
@@ -8570,4 +8578,26 @@ async function abortable<T>(
       },
     );
   });
+}
+
+async function readPageTitle(
+  page: Page,
+  signal: AbortSignal | undefined,
+  timeoutMs = pageTitleTimeoutMs,
+): Promise<string> {
+  if (typeof page.title !== "function") return "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const title = page.title().catch(() => "");
+    const timeout = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(""), timeoutMs);
+    });
+    return await abortable(
+      Promise.race([title, timeout]),
+      signal,
+      "The browser request was stopped.",
+    ).catch(() => "");
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
