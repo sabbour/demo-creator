@@ -203,6 +203,7 @@ test("Component Pack editor caches images and lists dependencies once per render
             counts.dependencies += 1;
             return snapshot.candidate.output.dependencies.map((pin, index) => ({
               ...pin,
+              packId: `available-icons-${index + 1}`,
               name: `Icons ${index + 1}`,
               iconCount: 10,
             }));
@@ -232,6 +233,17 @@ test("Component Pack editor caches images and lists dependencies once per render
       click("Dependencies");
       await new Promise((resolve) => setTimeout(resolve, 20));
       const dependenciesAfterSecondRender = counts.dependencies;
+      click("Add dependency");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const dependencyPickerRows = Array.from(
+        document.querySelector(".component-pack-queue")?.children ?? [],
+      ).map((row) => ({
+        className: row.className,
+        copyCount: row.querySelectorAll(".component-pack-queue-copy").length,
+        buttonLabels: Array.from(row.querySelectorAll("button")).map((button) =>
+          button.textContent?.trim()),
+        copyText: row.querySelector(".component-pack-queue-copy")?.textContent?.trim(),
+      }));
       click("Components");
       await new Promise((resolve) => setTimeout(resolve, 20));
       const afterFirstComponentRender = { images: counts.images, previews: counts.previews };
@@ -244,6 +256,7 @@ test("Component Pack editor caches images and lists dependencies once per render
         imagesAfterFirstComponentRender: afterFirstComponentRender.images,
         previewsAfterFirstComponentRender: afterFirstComponentRender.previews,
         selection: handle.state.view,
+        dependencyPickerRows,
       };
     });
     assert.equal(result.dependenciesAfterFirstRender, 1);
@@ -252,6 +265,20 @@ test("Component Pack editor caches images and lists dependencies once per render
     assert.equal(result.images, result.imagesAfterFirstComponentRender);
     assert.equal(result.previews, result.previewsAfterFirstComponentRender);
     assert.equal(result.selections, 2, "null on Overview, then the selected component once");
+    assert.deepEqual(result.dependencyPickerRows, [
+      {
+        className: "component-pack-queue-row component-pack-queue-row-no-badge",
+        copyCount: 1,
+        buttonLabels: ["Pin"],
+        copyText: "Icons 1 · 1.0.010 icons",
+      },
+      {
+        className: "component-pack-queue-row component-pack-queue-row-no-badge",
+        copyCount: 1,
+        buttonLabels: ["Pin"],
+        copyText: "Icons 2 · 1.0.010 icons",
+      },
+    ]);
   } finally {
     await browser.close();
   }

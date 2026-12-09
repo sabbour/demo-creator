@@ -2633,8 +2633,6 @@ async function openSidebarPack(
   while (packBusy && packOperation) await packOperation;
   if (navigationGeneration !== packSidebarNavigationGeneration ||
       (preserveActive && row.key === activeSidebarPackKey())) return false;
-  disposePackCreator?.showNotice(`Opening ${row.name}…`);
-  render();
   const requestedWorkspaceId = workspaceId === undefined
     ? row.drafts[0]?.item.workspaceId
     : workspaceId;
@@ -2656,14 +2654,6 @@ async function openSidebarPack(
       await openPackWorkspaceAction(preserveLiveBrowserId);
       if (!packScreen) return false;
     }
-    const preservingLiveBrowser = Boolean(
-      preserveLiveBrowserId &&
-      m1dReferenceBrowserState?.kind === "ready" &&
-      m1dReferenceBrowserState.browserId === preserveLiveBrowserId &&
-      m1dBrowserAgentState.sharing &&
-      m1dBrowserAgentState.browserId === preserveLiveBrowserId
-    );
-    if (!preservingLiveBrowser && !await leavePackForListAction()) return false;
     try {
       const firstDraft = workspaceId === undefined
         ? row.drafts[0]
@@ -6136,6 +6126,7 @@ function selectPackViewTab(target: "editor"): void {
   leaveBrowserBeforeCanvasChange(() => {
     canvasTabSelectionSequence += 1;
     m1dBrowserTabActive = false;
+    m1dLastHiddenBrowserLayoutKey = null;
     packView = target;
     renderCanvasHost();
     syncPanelLayout();
@@ -9291,6 +9282,7 @@ async function preparePackChatMessage(
   preserveDraft = false,
   modelIdOverride?: string,
   validatedBrowser?: Extract<ChatMention, { kind: "browser" }>,
+  packReferencesOverride?: PackChatPackReferenceV1[],
 ): Promise<void> {
   const modelId = modelIdOverride ?? selectedModelId;
   if (!packChatWorkspaceSnapshot || !packChatState ||
@@ -9309,7 +9301,8 @@ async function preparePackChatMessage(
   const serializedBrowserContext = messageOverride !== undefined &&
     message.includes("\n\nShared browser tab: ");
   const mentionError = getPackBrowserMessageError(message, validatedBrowser);
-  const packReferenceError = typeof getPackReferenceMessageError === "function"
+  const packReferenceError = packReferencesOverride === undefined &&
+    typeof getPackReferenceMessageError === "function"
     ? getPackReferenceMessageError(message) : null;
   if (mentionError || packReferenceError) {
     packChatNotice = mentionError ?? packReferenceError!;
@@ -9335,8 +9328,11 @@ async function preparePackChatMessage(
       modelId,
       ...(typeof packChatExecutionMode !== "undefined"
         ? { mode: packChatExecutionMode } : {}),
-      ...(typeof currentPackReferences === "function"
-        ? { packReferences: currentPackReferences(message) } : {}),
+      packReferences: packReferencesOverride ?? (
+        typeof currentPackReferences === "function"
+          ? currentPackReferences(message)
+          : []
+      ),
       ...(preserveDraft ? { preserveDraft: true } : {}),
     });
     replacePackChatState(await window.demoCreator.loadPackChat(binding));
@@ -10775,6 +10771,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       if (replyShowsFailure) {
         // The assistant reply shows the reason and the one Retry action.
       } else if (retryTarget) {
+        const retryPackReferences = "packReferences" in retryTarget
+          ? retryTarget.packReferences ?? []
+          : [];
         const status = document.createElement("div");
         status.className = "pack-chat-failure-status";
         const warning = fluentIcon("warning", "pack-chat-failure-icon");
@@ -10784,7 +10783,13 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           warning,
           textElement("span", outcome, "chat-message-outcome"),
           button("Retry", () => void run(() => snapshot
-            ? preparePackChatMessage(retryTarget.text, true)
+            ? preparePackChatMessage(
+                retryTarget.text,
+                true,
+                undefined,
+                undefined,
+                retryPackReferences,
+              )
             : intake ? preparePackIntakeMessage(retryTarget.text, true)
               : preparePackLibraryChatMessage(retryTarget.text)), {
             className: "button button-quiet",
@@ -17394,7 +17399,9 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     }
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
-    packNotice = rendererErrorText(error, "The references could not be loaded.");
+    const message = rendererErrorText(error, "");
+    if (message.endsWith("The Pack workspace owner changed.")) return;
+    packNotice = message || "The references could not be loaded.";
     disposePackCreator?.showNotice(packNotice, true);
   }
   if (packScreen) render();
@@ -18519,6 +18526,7 @@ function renderContent(): void {
         control.setAttribute("role", "option");
         control.id = `director-pack-option-${key.replace(/[^a-zA-Z0-9]/gu, "-")}`;
         control.setAttribute("aria-selected", String(key === activeMentionValue));
+        control.addEventListener("mousedown", (event) => event.preventDefault());
         return control;
       }));
       mentionPicker.hidden = suggestions.length === 0;
@@ -21755,6 +21763,26 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   const frame = viewport?.querySelector?.<HTMLElement>(".reference-browser-page-frame") ?? null;
   if (!state || state.kind !== "ready") {
     if (frame) frame.hidden = true;
+    if (state?.browserId && (browserHost.hidden || !m1dBrowserTabActive)) {
+      const hiddenLayoutKey = `${state.browserId}\0${state.overlayEpoch}`;
+      if (m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) return;
+      m1dLastHiddenBrowserLayoutKey = hiddenLayoutKey;
+      try {
+        await window.demoCreator.referenceBrowser.layout(state.browserId, {
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          sequence: ++m1dLayoutSequence,
+          overlayEpoch: state.overlayEpoch,
+        });
+      } catch (error) {
+        if (m1dLastHiddenBrowserLayoutKey === hiddenLayoutKey) {
+          m1dLastHiddenBrowserLayoutKey = null;
+        }
+        m1dBrowserNotice = rendererErrorText(error, "", { silentBrowserUnavailable: true });
+      }
+    }
     return;
   }
   const canShowBrowser = !browserHost.hidden && isM1dBrowserVisible();
@@ -21811,7 +21839,7 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   try {
     await window.demoCreator.referenceBrowser.layout(state.browserId, {
       ...bounds,
-      zoom: fit.scale,
+      ...(fit.scale > 0 ? { zoom: fit.scale } : {}),
       sequence: ++m1dLayoutSequence,
       overlayEpoch: state.overlayEpoch
     });

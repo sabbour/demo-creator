@@ -1,5 +1,5 @@
 import { deflateSync, inflateSync } from "node:zlib";
-import type { ElementHandle, Frame, Page } from "playwright-core";
+import type { ElementHandle, Frame, Locator, Page } from "playwright-core";
 import {
   redactCapturedComponentNodes,
   redactComponentLayoutResult,
@@ -66,6 +66,75 @@ const allowedProperties = [
   "transition-property", "transition-duration", "transition-delay", "transition-timing-function",
   "animation-duration", "animation-delay", "animation-timing-function",
 ] as const;
+
+const cdpCommandTimeoutMs = 15_000;
+const captureScopeTimeoutMs = 20_000;
+const captureReadTimeoutMs = 15_000;
+const childFrameReadTimeoutMs = 5_000;
+const childFrameBudgetMs = 25_000;
+const snapshotTimeoutMs = 55_000;
+
+async function boundedCaptureOperation<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  description: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`The ${description} timed out.`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function resolveCaptureScopeBounded(
+  page: Page,
+  selector: string,
+  options: CaptureFrameOptions = {},
+): Promise<CaptureScope> {
+  return boundedCaptureOperation(
+    resolveCaptureScope(page, selector, options),
+    captureScopeTimeoutMs,
+    "component scope lookup",
+  );
+}
+
+function locatorCountBounded(locator: Locator): Promise<number> {
+  return boundedCaptureOperation(locator.count(), captureReadTimeoutMs, "component selector count");
+}
+
+async function waitForBodyLoad(scope: CaptureScope, selector: string): Promise<void> {
+  if (selector !== "body") return;
+  const wait = (scope.target as Page | Frame).waitForLoadState?.("domcontentloaded", {
+    timeout: 5_000,
+  });
+  if (wait) {
+    await boundedCaptureOperation(wait, 5_000, "body document load")
+      .catch(() => undefined);
+  }
+}
+
+async function boundedCdpCommand<T>(command: Promise<T>, method: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      command,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`The ${method} browser protocol command timed out.`)),
+          cdpCommandTimeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export interface ComponentScreenshotComparison {
   status: "matched" | "differences-found" | "evidence-missing";
@@ -465,15 +534,15 @@ export async function captureComponentStyles(
   selector: string,
   frameOptions: CaptureFrameOptions = {},
 ): Promise<string> {
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
-  const matchCount = await target.count();
+  const matchCount = await locatorCountBounded(target);
   if (matchCount !== 1) {
     throw new Error(matchCount === 0
       ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
       : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
   }
-  const result = await target.evaluate((root, input) => {
+  const result = await boundedCaptureOperation(target.evaluate((root, input) => {
     const nodes = [root, ...Array.from(root.querySelectorAll("*"))].filter((element) => {
       const style = getComputedStyle(element);
       const bounds = element.getBoundingClientRect();
@@ -536,7 +605,8 @@ export async function captureComponentStyles(
       customPropertyLinks: [...customProperties].sort().slice(0, 256),
       elements: values,
     };
-  }, { allowed: [...allowedProperties], limit: componentCaptureLimits.elements, selector });
+  }, { allowed: [...allowedProperties], limit: componentCaptureLimits.elements, selector }),
+  captureReadTimeoutMs, "component style read");
   return boundedResult(redactToolJsonValue(withFrame(result, scope)), componentCaptureLimits.stylesChars);
 }
 
@@ -545,16 +615,28 @@ export async function captureComponentFonts(
   selector: string,
   frameOptions: CaptureFrameOptions = {},
 ): Promise<string> {
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
-  const matchCount = await target.count();
+  const matchCount = await locatorCountBounded(target);
   if (matchCount !== 1) {
     throw new Error(matchCount === 0
       ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
       : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
   }
-  await (scope.target as Page).evaluate(async () => { await document.fonts.ready; });
-  const result = await target.evaluate((root, limit) => {
+  await (scope.target as Page).evaluate(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        document.fonts.ready,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 4_000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  });
+  const result = await boundedCaptureOperation(target.evaluate((root, limit) => {
     const allNodes = [root, ...Array.from(root.querySelectorAll("*"))];
     const nodes = allNodes.filter((element) => {
       const style = getComputedStyle(element);
@@ -592,7 +674,7 @@ export async function captureComponentFonts(
       });
     });
     return { selector: "", declared, faces, truncated: nodes.length >= limit };
-  }, componentCaptureLimits.elements);
+  }, componentCaptureLimits.elements), captureReadTimeoutMs, "component font read");
   const typed = result as {
     selector: string;
     declared: Array<Record<string, unknown> & { renderedFace?: string | null; usedFaces?: unknown[] }>;
@@ -627,21 +709,46 @@ export async function captureComponentSnapshot(
   mode: "component" | "layout" = "component",
   frameOptions: CaptureFrameOptions = {},
 ): Promise<string> {
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  return boundedCaptureOperation(
+    captureComponentSnapshotNow(page, selector, mode, frameOptions),
+    snapshotTimeoutMs,
+    "component snapshot",
+  );
+}
+
+async function captureComponentSnapshotNow(
+  page: Page,
+  selector: string,
+  mode: "component" | "layout" = "component",
+  frameOptions: CaptureFrameOptions = {},
+): Promise<string> {
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   if (mode !== "layout") return snapshotInScope(scope, selector);
-  const matchCount = await scope.locator.count();
+  await waitForBodyLoad(scope, selector);
+  const matchCount = await locatorCountBounded(scope.locator);
   if (matchCount !== 1) {
     throw new Error(matchCount === 0
       ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
       : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
   }
   const layout = withFrame(await captureComponentLayout(scope, selector), scope);
-  const { frames, inventory } = await layoutChildFrames(page, scope, frameOptions);
+  const childDeadline = Date.now() + childFrameBudgetMs;
+  const childWalk = await boundedCaptureOperation(
+    layoutChildFrames(page, scope, frameOptions),
+    Math.max(1, childDeadline - Date.now()),
+    "child frame walk",
+  ).catch(() => ({ frames: [], inventory: { readable: [], skipped: [] } }));
+  const { frames, inventory } = childWalk;
   const frameLayouts: unknown[] = [];
   for (const { entry, info } of frames) {
+    const remaining = childDeadline - Date.now();
+    if (remaining <= 0) break;
     try {
-      const child = await captureComponentLayout(
-        { target: entry.frame, locator: entry.frame.locator("body"), info }, "body") as unknown as {
+      const childScope = { target: entry.frame, locator: entry.frame.locator("body"), info };
+      const child = await boundedCaptureOperation((async () => {
+        await waitForBodyLoad(childScope, "body");
+        return captureComponentLayout(childScope, "body", childFrameReadTimeoutMs);
+      })(), Math.min(childFrameReadTimeoutMs, remaining), "child frame layout read") as unknown as {
         regions: unknown[];
         componentPlacements: unknown[];
         form: { present: boolean };
@@ -656,8 +763,10 @@ export async function captureComponentSnapshot(
         truncated: placed.truncated ||
           placed.componentPlacements.length > captureFrameLimits.layoutPlacementsPerFrame,
       });
-    } catch {
-      frameLayouts.push({ frame: info, gap: "The frame changed while it was read." });
+    } catch (error) {
+      if (!(error instanceof Error && error.message.endsWith(" timed out."))) {
+        frameLayouts.push({ frame: info, gap: "The frame changed while it was read." });
+      }
     }
   }
   return boundedResult(redactToolJsonValue({
@@ -672,13 +781,13 @@ export async function captureComponentSnapshot(
 
 async function snapshotInScope(scope: CaptureScope, selector: string): Promise<string> {
   const target = scope.locator;
-  const matchCount = await target.count();
+  const matchCount = await locatorCountBounded(target);
   if (matchCount !== 1) {
     throw new Error(matchCount === 0
       ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
       : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
   }
-  const result = await target.evaluate((root, input) => {
+  const result = await boundedCaptureOperation(target.evaluate((root, input) => {
     (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
       <T>(value: T) => value;
     const labelTextRegex = /^(?:(?:current|default|primary|active|azure|selected)\s+)?(?:tenant|subscription|directory|account|signed\s+in\s+as|current\s+user|user|e-?mail)(?:\s+(?:id|name|address))?$/iu;
@@ -1070,7 +1179,7 @@ async function snapshotInScope(scope: CaptureScope, selector: string): Promise<s
     limit: componentCaptureLimits.elements,
     maxDepth: componentCaptureLimits.depth,
     properties: [...allowedProperties],
-  });
+  }), captureReadTimeoutMs, "component snapshot read");
 
   const scrubbedNodes = redactCapturedComponentNodes(result.nodes as RawCapturedComponentNode[]);
 
@@ -1081,8 +1190,12 @@ async function snapshotInScope(scope: CaptureScope, selector: string): Promise<s
   }, scope), componentCaptureLimits.stylesChars);
 }
 
-async function captureComponentLayout(scope: CaptureScope, selector: string) {
-  const result = await scope.locator.evaluate((root, input) => {
+async function captureComponentLayout(
+  scope: CaptureScope,
+  selector: string,
+  timeoutMs = captureReadTimeoutMs,
+) {
+  const result = await boundedCaptureOperation(scope.locator.evaluate((root, input) => {
     (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
       <T>(value: T) => value;
     const compact = (value: string | null) =>
@@ -1415,7 +1528,7 @@ async function captureComponentLayout(scope: CaptureScope, selector: string) {
     placementLimit: componentCaptureLimits.placements,
     fieldLimit: componentCaptureLimits.fields,
     properties: [...allowedProperties],
-  });
+  }), timeoutMs, "component layout read");
   return redactComponentLayoutResult(result as unknown as RawLayoutResult);
 }
 
@@ -1588,12 +1701,12 @@ export async function observeComponentOpenState(
   actionSelector?: string,
   frameOptions: CaptureFrameOptions = {},
 ): Promise<{ observedOpen: boolean; signal: string | null }> {
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible element.");
+  if (await locatorCountBounded(target) !== 1) throw new Error("The component selector must match exactly one visible element.");
   if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
   const action = actionSelector ? scope.target.locator(actionSelector) : target;
-  if (await action.count() !== 1) throw new Error("The state action selector must match exactly one visible element.");
+  if (await locatorCountBounded(action) !== 1) throw new Error("The state action selector must match exactly one visible element.");
   if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
   const regionHandle = await target.elementHandle();
   const actionHandle = await action.elementHandle();
@@ -1625,12 +1738,12 @@ export async function captureComponentState(
     gateOptions?.assertValid?.();
   };
   assertNotAbortedOrInvalid();
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const scope = await resolveCaptureScopeBounded(page, selector, frameOptions);
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible element.");
+  if (await locatorCountBounded(target) !== 1) throw new Error("The component selector must match exactly one visible element.");
   if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
   const action = actionSelector ? scope.target.locator(actionSelector) : target;
-  if (await action.count() !== 1) throw new Error("The state action selector must match exactly one visible element.");
+  if (await locatorCountBounded(action) !== 1) throw new Error("The state action selector must match exactly one visible element.");
   if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
 
   const scopeFrame = scope.target === page ? null : scope.target as Frame;
@@ -1657,10 +1770,10 @@ export async function captureComponentState(
     if (scopeFrame && (scopeFrame.isDetached() || scopeFrame.url() !== frameAddress)) {
       throw new Error("The target frame changed during the capture.");
     }
-    if ((await target.count().catch(() => 0)) !== 1 || !(await target.isVisible().catch(() => false))) {
+    if ((await locatorCountBounded(target).catch(() => 0)) !== 1 || !(await target.isVisible().catch(() => false))) {
       throw new Error("The component selector no longer matches one visible element.");
     }
-    if ((await action.count().catch(() => 0)) !== 1 || !(await action.isVisible().catch(() => false))) {
+    if ((await locatorCountBounded(action).catch(() => 0)) !== 1 || !(await action.isVisible().catch(() => false))) {
       throw new Error("The state action selector no longer matches one visible element.");
     }
     const currentActionHandle = await action.elementHandle().catch(() => null);
@@ -1883,7 +1996,7 @@ export async function captureComponentBreakpoints(
       unique.some((width) => !Number.isInteger(width) || Number(width) < 320 || Number(width) > 2560)) {
     throw new Error(`Choose between one and ${componentCaptureLimits.widths} widths from 320 to 2560 pixels.`);
   }
-  const scope = await resolveCaptureScope(page, selector, options);
+  const scope = await resolveCaptureScopeBounded(page, selector, options);
   const original = typeof page.viewportSize === "function" ? page.viewportSize() : null;
   const initialLayout = typeof page.evaluate === "function"
     ? await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null)
@@ -1911,7 +2024,7 @@ export async function captureComponentBreakpoints(
       }
       await page.waitForTimeout(50);
       const target = scope.target.locator(selector);
-      if (await target.count() !== 1) throw new Error("The component selector changed during responsive capture.");
+      if (await locatorCountBounded(target) !== 1) throw new Error("The component selector changed during responsive capture.");
       const geometry = await target.evaluate((element) => {
         const style = getComputedStyle(element);
         const bounds = element.getBoundingClientRect();
@@ -2547,32 +2660,32 @@ async function capturePlatformFonts(
   const session = await page.context().newCDPSession(sessionTarget).catch(() => null);
   if (!session) return output;
   try {
-    await session.send("DOM.enable");
-    await session.send("CSS.enable");
-    await session.send("DOM.getDocument");
+    await boundedCdpCommand(session.send("DOM.enable"), "DOM.enable");
+    await boundedCdpCommand(session.send("CSS.enable"), "CSS.enable");
+    await boundedCdpCommand(session.send("DOM.getDocument"), "DOM.getDocument");
     const quoted = JSON.stringify(selector);
     for (let index = 0; index < componentCaptureLimits.elements; index++) {
       const expression = index === 0
         ? `document.querySelector(${quoted})`
         : `document.querySelector(${quoted})?.querySelectorAll("*")[${index - 1}]`;
-      const evaluated = await session.send("Runtime.evaluate", { expression }) as {
+      const evaluated = await boundedCdpCommand(session.send("Runtime.evaluate", { expression }), "Runtime.evaluate") as {
         result?: { objectId?: string; subtype?: string };
       };
       if (!evaluated.result?.objectId || evaluated.result.subtype === "null") break;
-      const requested = await session.send("DOM.requestNode", {
+      const requested = await boundedCdpCommand(session.send("DOM.requestNode", {
         objectId: evaluated.result.objectId,
-      }) as { nodeId?: number };
+      }), "DOM.requestNode") as { nodeId?: number };
       if (requested.nodeId) {
-        const fonts = await session.send("CSS.getPlatformFontsForNode", {
+        const fonts = await boundedCdpCommand(session.send("CSS.getPlatformFontsForNode", {
           nodeId: requested.nodeId,
-        }) as {
+        }), "CSS.getPlatformFontsForNode") as {
           fonts?: Array<{ familyName: string; isCustomFont: boolean; glyphCount: number }>;
         };
         output.set(index, fonts.fonts ?? []);
       }
-      await session.send("Runtime.releaseObject", {
+      await boundedCdpCommand(session.send("Runtime.releaseObject", {
         objectId: evaluated.result.objectId,
-      }).catch(() => undefined);
+      }), "Runtime.releaseObject").catch(() => undefined);
     }
   } catch {
     output.clear();

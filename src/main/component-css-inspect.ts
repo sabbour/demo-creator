@@ -13,6 +13,40 @@ export type CssInspectState = "hover" | "focus" | "focus-visible" | "active";
 
 export const cssInspectStates = ["hover", "focus", "focus-visible", "active"] as const;
 
+const cdpCommandTimeoutMs = 10_000;
+const cdpAttachTimeoutMs = 5_000;
+const fallbackReadTimeoutMs = 5_000;
+const cleanupTimeoutMs = 3_000;
+
+async function boundedOperation<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  description: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`The ${description} browser protocol command timed out.`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function boundedCdpCommand<T>(command: Promise<T>, method: string): Promise<T> {
+  return boundedOperation(command, cdpCommandTimeoutMs, method);
+}
+
+function isCdpCommandTimeout(error: unknown): boolean {
+  return error instanceof Error && /\bbrowser protocol command timed out\.$/u.test(error.message);
+}
+
 export const cssInspectLimits = Object.freeze({
   elements: 10,
   rulesPerElement: 12,
@@ -122,9 +156,9 @@ function markWinners(rules: Array<{ declarations: Declaration[] }>): void {
 }
 
 async function evaluateIn(session: CDPSession, contextId: number, expression: string): Promise<unknown> {
-  const response = await session.send("Runtime.evaluate", {
+  const response = await boundedCdpCommand(session.send("Runtime.evaluate", {
     expression, contextId, returnByValue: true, awaitPromise: false,
-  }) as { result?: { value?: unknown }; exceptionDetails?: unknown };
+  }), "Runtime.evaluate") as { result?: { value?: unknown }; exceptionDetails?: unknown };
   return response.exceptionDetails ? undefined : response.result?.value;
 }
 
@@ -133,7 +167,7 @@ async function findMarkedFrame(
   session: CDPSession,
   token: string,
 ): Promise<{ frameId: string; contextId: number } | null> {
-  const tree = await session.send("Page.getFrameTree") as {
+  const tree = await boundedCdpCommand(session.send("Page.getFrameTree"), "Page.getFrameTree") as {
     frameTree: { frame: { id: string }; childFrames?: unknown[] };
   };
   const frames: string[] = [];
@@ -145,13 +179,14 @@ async function findMarkedFrame(
   walk(tree.frameTree);
   for (const frameId of frames) {
     try {
-      const world = await session.send("Page.createIsolatedWorld", {
+      const world = await boundedCdpCommand(session.send("Page.createIsolatedWorld", {
         frameId, worldName: "pack-css-inspect",
-      }) as { executionContextId: number };
+      }), "Page.createIsolatedWorld") as { executionContextId: number };
       const found = await evaluateIn(session, world.executionContextId,
         "document.documentElement.getAttribute('data-pack-css-doc')");
       if (found === token) return { frameId, contextId: world.executionContextId };
-    } catch {
+    } catch (error) {
+      if (isCdpCommandTimeout(error)) throw error;
       // A frame that navigated away or is in another process is skipped.
     }
   }
@@ -266,6 +301,27 @@ function cleanupSubtree(root: Element): void {
   document.documentElement.removeAttribute("data-pack-css-doc");
 }
 
+function readComputedSubtree(root: Element) {
+  const design = /^(--|color$|background|border|outline|box-shadow|opacity|font|line-height|letter-spacing|text-|white-space|width$|min-width$|max-width$|height$|min-height$|max-height$|margin|padding|gap$|row-gap$|column-gap$|display$|position$|top$|right$|bottom$|left$|inset|align-|justify-|flex|grid|overflow|z-index$|transform|transition|animation|cursor$|fill$|stroke|filter$|backdrop-filter$|border-radius|aspect-ratio$|vertical-align$|content$)/u;
+  return [root, ...Array.from(root.querySelectorAll("[data-pack-css-probe]"))]
+    .map((element) => {
+      const style = getComputedStyle(element);
+      const computedStyle: Record<string, string> = {};
+      for (const name of Array.from(style)) {
+        if (design.test(name)) {
+          const value = style.getPropertyValue(name).trim();
+          if (value) computedStyle[name] = value.slice(0, 300);
+        }
+      }
+      return {
+        index: Number(element.getAttribute("data-pack-css-probe")),
+        computedStyle,
+        motion: { animationName: style.animationName, transition: style.transition.slice(0, 300) },
+      };
+    })
+    .sort((a, b) => a.index - b.index);
+}
+
 const cssInspectQueues = new WeakMap<Page, Promise<unknown>>();
 
 /**
@@ -293,31 +349,44 @@ async function inspectComponentCssNow(
   if (state !== undefined && !(cssInspectStates as readonly string[]).includes(state)) {
     throw new Error("The CSS state must be hover, focus, focus-visible, or active.");
   }
-  const scope = await resolveCaptureScope(page, selector, frameOptions);
+  const scope = await boundedOperation(
+    resolveCaptureScope(page, selector, frameOptions),
+    cdpCommandTimeoutMs,
+    "resolveCaptureScope",
+  );
   const target = scope.locator;
-  const matchCount = await target.count();
+  const matchCount = await boundedOperation(target.count(), cdpCommandTimeoutMs, "target.count");
   if (matchCount !== 1) {
     throw new Error(matchCount === 0
       ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
       : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
   }
   const token = randomUUID();
-  const prepared = await target.evaluate(prepareSubtree, {
+  const prepared = await boundedOperation(target.evaluate(prepareSubtree, {
     token,
     limit: cssInspectLimits.elements,
     nodes: cssInspectLimits.outlineNodes,
     depth: cssInspectLimits.outlineDepth,
-  });
+  }), cdpCommandTimeoutMs, "target.evaluate(prepareSubtree)");
   let session: CDPSession | null = null;
   let rootNodeId: number | null = null;
   try {
-    session = await page.context().newCDPSession(page);
-    let marked = await findMarkedFrame(session, token);
+    session = await boundedOperation(
+      page.context().newCDPSession(page),
+      cdpAttachTimeoutMs,
+      "newCDPSession(page)",
+    );
+    let marked = await boundedCdpCommand(findMarkedFrame(session, token), "findMarkedFrame(page)");
     if (!marked && scope.target !== page) {
       // A frame in another process has its own session.
-      await session.detach().catch(() => undefined);
-      session = await page.context().newCDPSession(scope.target as Frame);
-      marked = await findMarkedFrame(session, token);
+      await boundedOperation(session.detach(), cdpAttachTimeoutMs, "session.detach")
+        .catch(() => undefined);
+      session = await boundedOperation(
+        page.context().newCDPSession(scope.target as Frame),
+        cdpAttachTimeoutMs,
+        "newCDPSession(frame)",
+      );
+      marked = await boundedCdpCommand(findMarkedFrame(session, token), "findMarkedFrame(frame)");
     }
     if (!marked) throw new Error("The component's document could not be inspected.");
     const cdp = session;
@@ -325,38 +394,45 @@ async function inspectComponentCssNow(
     cdp.on("CSS.styleSheetAdded", (event: { header: { styleSheetId: string; sourceURL?: string; frameId: string; length?: number } }) => {
       headers.set(event.header.styleSheetId, event.header);
     });
-    await cdp.send("DOM.enable");
-    await cdp.send("CSS.enable");
-    await cdp.send("DOM.getDocument", { depth: 0 });
-    const list = await cdp.send("Runtime.evaluate", {
+    await boundedCdpCommand(cdp.send("DOM.enable"), "DOM.enable");
+    await boundedCdpCommand(cdp.send("CSS.enable"), "CSS.enable");
+    await boundedCdpCommand(cdp.send("DOM.getDocument", { depth: 0 }), "DOM.getDocument");
+    const list = await boundedCdpCommand(cdp.send("Runtime.evaluate", {
       expression: "Array.from(document.querySelectorAll('[data-pack-css-probe]'))" +
         ".sort((a, b) => Number(a.getAttribute('data-pack-css-probe')) - Number(b.getAttribute('data-pack-css-probe')))",
       contextId: marked.contextId,
-    }) as { result: { objectId?: string } };
+    }), "Runtime.evaluate") as { result: { objectId?: string } };
     if (!list.result.objectId) throw new Error("The component elements could not be read.");
-    const properties = await cdp.send("Runtime.getProperties", {
+    const properties = await boundedCdpCommand(cdp.send("Runtime.getProperties", {
       objectId: list.result.objectId, ownProperties: true,
-    }) as { result: Array<{ name: string; value?: { objectId?: string } }> };
+    }), "Runtime.getProperties") as { result: Array<{ name: string; value?: { objectId?: string } }> };
     const elementIds = properties.result
       .filter((item) => /^\d+$/u.test(item.name) && item.value?.objectId)
       .sort((a, b) => Number(a.name) - Number(b.name))
       .map((item) => item.value!.objectId!);
     const nodeIds: number[] = [];
     for (const objectId of elementIds) {
-      const node = await cdp.send("DOM.requestNode", { objectId }) as { nodeId: number };
+      const node = await boundedCdpCommand(
+        cdp.send("DOM.requestNode", { objectId }),
+        "DOM.requestNode",
+      ) as { nodeId: number };
       nodeIds.push(node.nodeId);
     }
     rootNodeId = nodeIds[0] ?? null;
     if (rootNodeId === null) throw new Error("The component elements could not be read.");
     if (state) {
-      await cdp.send("CSS.forcePseudoState", { nodeId: rootNodeId, forcedPseudoClasses: forcedClasses[state] });
+      await boundedCdpCommand(cdp.send("CSS.forcePseudoState", {
+        nodeId: rootNodeId,
+        forcedPseudoClasses: forcedClasses[state],
+      }), "CSS.forcePseudoState");
     }
 
     const mediaInUse = new Set<string>();
     const keyframesFromRules: Array<{ name: string; steps: Array<{ offset: string; style: string }> }> = [];
     const elements = [];
     for (const [index, nodeId] of nodeIds.entries()) {
-      const matched = await cdp.send("CSS.getMatchedStylesForNode", { nodeId }) as {
+      const matched = await boundedCdpCommand(cdp.send("CSS.getMatchedStylesForNode", { nodeId }),
+        "CSS.getMatchedStylesForNode") as {
         matchedCSSRules?: CdpRuleMatch[];
         inlineStyle?: { cssProperties: CdpProperty[] };
         cssKeyframesRules?: CdpKeyframesRule[];
@@ -404,7 +480,9 @@ async function inspectComponentCssNow(
       });
     }
 
-    const computed = await cdp.send("CSS.getComputedStyleForNode", { nodeId: rootNodeId }) as {
+    const computed = await boundedCdpCommand(cdp.send("CSS.getComputedStyleForNode", {
+      nodeId: rootNodeId,
+    }), "CSS.getComputedStyleForNode") as {
       computedStyle: Array<{ name: string; value: string }>;
     };
     const referenced = new Set<string>();
@@ -436,7 +514,10 @@ async function inspectComponentCssNow(
         continue;
       }
       try {
-        const sheet = await cdp.send("CSS.getStyleSheetText", { styleSheetId }) as { text: string };
+        const sheet = await boundedCdpCommand(
+          cdp.send("CSS.getStyleSheetText", { styleSheetId }),
+          "CSS.getStyleSheetText",
+        ) as { text: string };
         readBytes += sheet.text.length;
         const summary = await evaluateIn(cdp, marked.contextId,
           `(${sheetSummaryFunction})(${JSON.stringify(sheet.text)}, ${JSON.stringify(
@@ -450,7 +531,8 @@ async function inspectComponentCssNow(
             keyframes.push(item);
           }
         }
-      } catch {
+      } catch (error) {
+        if (isCdpCommandTimeout(error)) throw error;
         unreadSheets++;
       }
     }
@@ -468,14 +550,55 @@ async function inspectComponentCssNow(
       ...(unreadSheets ? { stylesheetsNotRead: unreadSheets } : {}),
     };
     return boundedCssResult(redactToolJsonValue(result));
+  } catch (error) {
+    if (!isCdpCommandTimeout(error)) throw error;
+    if (session) {
+      await session.detach().catch(() => undefined);
+      session = null;
+    }
+    const elements = await boundedOperation(
+      target.evaluate(readComputedSubtree),
+      fallbackReadTimeoutMs,
+      "target.evaluate(readComputedSubtree)",
+    ).catch(() => []);
+    const resolved = Object.fromEntries(
+      Object.entries(elements[0]?.computedStyle ?? {})
+        .filter(([name]) => name.startsWith("--")),
+    );
+    return boundedCssResult(redactToolJsonValue({
+      selector,
+      ...(state ? { forcedState: state } : {}),
+      ...(scope.info ? { frame: { id: scope.info.id, origin: scope.info.origin } } : {}),
+      note: "Reference only. Stylesheet CSS rules were unavailable due to a browser protocol timeout. " +
+        "Computed styles and the sanitized HTML outline are included; write the Pack's own React and CSS from these facts.",
+      matchedRules: [],
+      elements: elements.map((element) => ({
+        ...element,
+        matchedRules: [],
+        rules: [],
+      })),
+      customProperties: { resolved, scopes: [] },
+      media: { matchingRules: [], stylesheetBreakpoints: [] },
+      keyframes: [],
+      outline: prepared.outline as unknown as OutlineNode,
+      stylesheetRulesUnavailable: true,
+    }));
   } finally {
     if (session) {
       if (state && rootNodeId !== null) {
-        await session.send("CSS.forcePseudoState", { nodeId: rootNodeId, forcedPseudoClasses: [] }).catch(() => undefined);
+        await boundedCdpCommand(session.send("CSS.forcePseudoState", {
+          nodeId: rootNodeId,
+          forcedPseudoClasses: [],
+        }), "CSS.forcePseudoState").catch(() => undefined);
       }
-      await session.detach().catch(() => undefined);
+      await boundedOperation(session.detach(), cdpAttachTimeoutMs, "session.detach")
+        .catch(() => undefined);
     }
-    await target.evaluate(cleanupSubtree).catch(() => undefined);
+    await boundedOperation(
+      target.evaluate(cleanupSubtree),
+      cleanupTimeoutMs,
+      "target.evaluate(cleanupSubtree)",
+    ).catch(() => undefined);
   }
 }
 

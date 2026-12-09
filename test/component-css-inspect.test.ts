@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chromium } from "playwright-core";
+import { chromium, type CDPSession } from "playwright-core";
 import { boundedCssResult, inspectComponentCss } from "../src/main/component-css-inspect.js";
 
 const origin = "https://app.example";
@@ -87,6 +87,108 @@ test("CSS inspection reads matched rules, forced states, theme variables, media,
     assert.ok(parallel.every((text) => JSON.parse(text).elements.length > 0));
     assert.equal(await tab.locator("[data-pack-css-probe], [data-pack-css-doc]").count(), 0);
   } finally {
+    await browser.close();
+  }
+});
+
+test("CSS inspection falls back to computed styles when CSS.enable stalls", async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const tab = await browser.newPage();
+    await tab.setContent(`<style>.btn { color: #242424; }</style><button class="btn">Save</button>`);
+    const context = tab.context();
+    const realSession = await context.newCDPSession(tab);
+    let detached = false;
+    const originalLocator = tab.locator.bind(tab);
+    let evaluateCalls = 0;
+    t.mock.method(tab, "locator", (selector: string) => {
+      const locator = originalLocator(selector);
+      const originalEvaluate = locator.evaluate.bind(locator);
+      t.mock.method(locator, "evaluate", (pageFunction: (...args: never[]) => unknown, ...args: never[]) => {
+        evaluateCalls++;
+        if (evaluateCalls === 2) assert.equal(detached, true, "the session detaches before computed fallback");
+        return originalEvaluate(pageFunction as never, ...args);
+      });
+      return locator;
+    });
+    let stalled!: () => void;
+    const cssEnableStarted = new Promise<void>((resolve) => { stalled = resolve; });
+    t.mock.method(context, "newCDPSession", async () => ({
+      on: realSession.on.bind(realSession),
+      send: ((method: string, params?: Record<string, unknown>) =>
+        method === "CSS.enable"
+          ? new Promise(() => stalled())
+          : realSession.send(method as never, params as never)) as CDPSession["send"],
+      detach: async () => {
+        detached = true;
+        await realSession.detach();
+      },
+    }) as CDPSession);
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const inspection = inspectComponentCss(tab, ".btn", undefined);
+    await cssEnableStarted;
+    t.mock.timers.tick(10_000);
+    const result = JSON.parse(await inspection);
+    assert.equal(result.stylesheetRulesUnavailable, true);
+    assert.match(result.note, /CSS rules were unavailable due to a browser protocol timeout/u);
+    assert.deepEqual(result.matchedRules, []);
+    assert.deepEqual(result.elements[0].matchedRules, []);
+    assert.equal(result.elements[0].computedStyle.color, "rgb(36, 36, 36)");
+    assert.equal(result.outline.tag, "button");
+    assert.equal(detached, true);
+    assert.equal(await tab.locator("[data-pack-css-probe], [data-pack-css-doc]").count(), 0);
+  } finally {
+    t.mock.timers.reset();
+    await browser.close();
+  }
+});
+
+test("CSS inspection does not wait for a slow cleanupSubtree", async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const tab = await browser.newPage();
+    await tab.setContent(`<style>.btn { color: #242424; }</style><button class="btn">Save</button>`);
+    const context = tab.context();
+    const realSession = await context.newCDPSession(tab);
+    let stalled!: () => void;
+    const cssEnableStarted = new Promise<void>((resolve) => { stalled = resolve; });
+    t.mock.method(context, "newCDPSession", async () => ({
+      on: realSession.on.bind(realSession),
+      send: ((method: string, params?: Record<string, unknown>) =>
+        method === "CSS.enable"
+          ? new Promise(() => stalled())
+          : realSession.send(method as never, params as never)) as CDPSession["send"],
+      detach: async () => realSession.detach(),
+    }) as CDPSession);
+    const originalLocator = tab.locator.bind(tab);
+    let cleanupStarted!: () => void;
+    const cleanupBeginning = new Promise<void>((resolve) => { cleanupStarted = resolve; });
+    t.mock.method(tab, "locator", (selector: string) => {
+      const locator = originalLocator(selector);
+      const originalEvaluate = locator.evaluate.bind(locator);
+      let evaluateCount = 0;
+      t.mock.method(locator, "evaluate", (pageFunction: (...args: never[]) => unknown, ...args: never[]) => {
+        evaluateCount++;
+        if (evaluateCount === 3) {
+          cleanupStarted();
+          return new Promise(() => undefined);
+        }
+        return originalEvaluate(pageFunction as never, ...args);
+      });
+      return locator;
+    });
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const inspection = inspectComponentCss(tab, ".btn", undefined);
+    await cssEnableStarted;
+    t.mock.timers.tick(10_000);
+    await cleanupBeginning;
+    t.mock.timers.tick(3_000);
+    const result = JSON.parse(await inspection);
+    assert.equal(result.stylesheetRulesUnavailable, true);
+  } finally {
+    t.mock.timers.reset();
     await browser.close();
   }
 });

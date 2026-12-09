@@ -68,6 +68,7 @@ export interface BrowserAgentControlOptions {
   getTarget(browserId?: string): BrowserAgentTarget | null;
   getTargetUrl?(browserId: string): string | null;
   isTargetVisible?(browserId: string): boolean;
+  isTargetNavigationPending?(browserId: string): boolean;
   onStateChanged(state: BrowserAgentState): void;
   onCursorEvent?(event: AgentCursorEvent): void;
   connect?(endpoint: string): Promise<Browser>;
@@ -88,6 +89,7 @@ export interface BrowserAgentControlOptions {
     event:
       | "page-closed"
       | "connection-closed"
+      | "share-failed"
       | "page-recovered"
       | "target-created"
       | "connection-cleanup-failed"
@@ -104,6 +106,7 @@ export interface BrowserAgentControlOptions {
     targetType?: string;
     origin?: string | null;
     sessionId?: string;
+    toolName?: string;
     connectionConnected?: boolean;
     extractionStep?: string | null;
     detachedReason?: string;
@@ -412,7 +415,10 @@ function serializableIconDiscoveryOptions(
 }
 
 const actionTimeoutMs = 10_000;
+const connectTimeoutMs = 30_000;
 const pageTitleTimeoutMs = 1_000;
+const toolExecutionTimeoutMs = 60_000;
+const longToolExecutionTimeoutMs = 90_000;
 // A click or a redirect that loads a new document during a page read destroys the
 // read's execution context. Icon acquisition then opens the category again, at most
 // this many times for each target.
@@ -584,7 +590,7 @@ type BrowserIconCandidateInspectionV1 = BrowserIconCandidateV1 & {
 
 async function connectOverCdp(endpoint: string): Promise<Browser> {
   const { chromium } = await import("playwright-core");
-  return chromium.connectOverCDP(endpoint, { timeout: actionTimeoutMs });
+  return chromium.connectOverCDP(endpoint, { timeout: connectTimeoutMs });
 }
 
 /**
@@ -641,6 +647,7 @@ export class BrowserAgentControl {
   private readonly packApprovalStore: PackSiteApprovalStore | null;
   private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
   private readonly navigationReads = new Map<string, Promise<void>>();
+  private readonly componentToolQueues = new WeakMap<Page, Promise<void>>();
   private action: NonNullable<BrowserAgentState["action"]> | null = null;
   private actionSequence = 0;
   private cursorSequence = 0;
@@ -775,17 +782,27 @@ export class BrowserAgentControl {
     if (generation !== this.generation) {
       throw new Error("This browser sharing request is no longer current.");
     }
+    await this.waitForTargetNavigationToSettle(browserId);
     let browser: Browser;
     try {
       browser = await (this.options.connect ?? connectOverCdp)(
         `http://127.0.0.1:${target.port}`
       );
-    } catch {
+    } catch (error) {
+      const detail = redactErrorText(error instanceof Error ? error.message : String(error));
+      const message = detail
+        ? `The agent could not connect to the browser. ${detail}`
+        : "The agent could not connect to the browser.";
+      this.reportConnectionEvent(
+        "share-failed",
+        message,
+        { browserId, connectionConnected: false },
+      );
       if (generation === this.generation) {
-        this.error = "The agent could not connect to the browser.";
+        this.error = message;
         this.emit();
       }
-      throw new Error("The agent could not connect to the browser.");
+      throw new Error(message);
     }
     if (generation !== this.generation || this.options.getTarget()?.browserId !== browserId) {
       await this.closeConnection(browser, "The share request is no longer current.");
@@ -799,6 +816,7 @@ export class BrowserAgentControl {
     this.activeTabId = null;
     try {
       const current = this.currentPage(generation, browserId);
+      await this.keepPageActive(current.page);
       this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
       this.activeTabId = this.tabId(current.page);
       this.observePackNavigation(current.page);
@@ -1114,10 +1132,29 @@ export class BrowserAgentControl {
     let browser = this.connections.get(target.browserId);
     if (browser && !browser.isConnected()) browser = undefined;
     if (!browser) {
-      browser = await (this.options.connect ?? connectOverCdp)(
-        `http://127.0.0.1:${target.port}`,
-      );
-      this.connections.set(target.browserId, browser);
+      await this.waitForTargetNavigationToSettle(target.browserId);
+      let connectionError: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          browser = await (this.options.connect ?? connectOverCdp)(
+            `http://127.0.0.1:${target.port}`,
+          );
+          this.connections.set(target.browserId, browser);
+          break;
+        } catch (error) {
+          connectionError = error;
+          if (attempt === 0) {
+            try {
+              await this.waitForTargetNavigationToSettle(target.browserId);
+              continue;
+            } catch (settleError) {
+              connectionError = settleError;
+            }
+          }
+          await (target.discard ?? target.cancel)?.().catch(() => undefined);
+          throw connectionError;
+        }
+      }
     }
     if (!isCurrent()) {
       if (!this.logicalTabs.size) {
@@ -1127,12 +1164,14 @@ export class BrowserAgentControl {
       await target.cancel?.();
       throw new Error("The browser request was stopped.");
     }
+    if (!browser) throw new Error("The browser connection failed.");
     this.browser = browser;
     this.browserId = target.browserId;
     void this.observeCdpTargets(browser, target.browserId);
     this.observeConnection(browser, target.browserId, false);
     this.error = null;
     const current = this.currentPage(this.generation, target.browserId);
+    await this.keepPageActive(current.page);
     const existing = [...this.logicalTabs].find(([id, tab]) =>
       tab.browserId === target.browserId &&
       this.tabId(current.page) === id)?.[0];
@@ -1174,6 +1213,8 @@ export class BrowserAgentControl {
       this.browserId = tab.browserId;
     }
     this.activeTabId = tabId;
+    const selected = this.currentPage(this.generation, this.browserId!);
+    await this.keepPageActive(selected.page);
     this.emit();
     return this.state();
   }
@@ -1370,6 +1411,29 @@ export class BrowserAgentControl {
       // A failed discovery can stop on another category page; return the shared page to where it started.
       await this.restoreDiscoveryStartPage(generation, browserId, tabId, address);
       throw error;
+    }
+  }
+
+  private async waitForTargetNavigationToSettle(browserId: string): Promise<void> {
+    const isPending = this.options.isTargetNavigationPending;
+    if (!isPending) return;
+    const signal = this.options.getRequestSignal?.();
+    const overallDeadline = Date.now() + 15_000;
+    let quietStartedAt: number | null = null;
+    while (Date.now() < overallDeadline) {
+      throwIfAborted(signal, "The browser request was stopped.");
+      if (isPending(browserId)) {
+        quietStartedAt = null;
+      } else {
+        quietStartedAt ??= Date.now();
+        if (Date.now() - quietStartedAt >= settledQuietPeriodMs) return;
+      }
+      const delayMs = Math.min(25, Math.max(0, overallDeadline - Date.now()));
+      await abortable(
+        new Promise<void>((resolve) => setTimeout(resolve, delayMs)),
+        signal,
+        "The browser request was stopped.",
+      );
     }
   }
 
@@ -5037,6 +5101,7 @@ export class BrowserAgentControl {
     event:
       | "page-closed"
       | "connection-closed"
+      | "share-failed"
       | "page-recovered"
       | "target-created"
       | "connection-cleanup-failed"
@@ -5053,6 +5118,7 @@ export class BrowserAgentControl {
       targetType?: string;
       origin?: string | null;
       sessionId?: string;
+      toolName?: string;
       connectionConnected?: boolean;
       extractionStep?: string | null;
       detachedReason?: string;
@@ -5103,6 +5169,7 @@ export class BrowserAgentControl {
         const targetId = typeof targetInfo.targetId === "string" ? targetInfo.targetId : "";
         if (!targetId) return;
         const targetType = typeof targetInfo.type === "string" ? targetInfo.type : "unknown";
+        if (targetType !== "page") return;
         const candidateOrigin = targetInfo.url ? safeOrigin(targetInfo.url) : null;
         const origin = this.diagnosticTargetOrigin(candidateOrigin);
         targets.set(targetId, { targetType, origin });
@@ -5121,13 +5188,15 @@ export class BrowserAgentControl {
       const onTargetDestroyed = (payload: { targetId?: string }) => {
         if (!payload.targetId) return;
         const known = targets.get(payload.targetId);
+        if (!known) return;
         this.reportConnectionEvent(
           "target-destroyed",
           "CDP target destroyed.",
           {
             browserId,
             targetId: payload.targetId,
-            ...(known ? { targetType: known.targetType, origin: known.origin } : {}),
+            targetType: known.targetType,
+            origin: known.origin,
           },
         );
         targets.delete(payload.targetId);
@@ -6019,10 +6088,11 @@ export class BrowserAgentControl {
           await this.ensureOriginApproved(address, expectedOwner);
           assertOwner();
           this.observePageSubresources(page, expectedOwner);
+          await this.keepPageActive(page);
           const requestSignal = this.options.getRequestSignal?.();
           await abortable(
             page.goto(address, {
-              waitUntil: "domcontentloaded",
+              waitUntil: "commit",
               timeout: actionTimeoutMs * 3,
             }),
             requestSignal,
@@ -6134,20 +6204,27 @@ export class BrowserAgentControl {
       skipPermission: true,
       handler: async (rawArgs, invocation) => {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
+        const previousToolSignal = this.activeToolInvocationSignal;
+        const requestSignal = mergeAbortSignals(
+          this.options.getRequestSignal?.(),
+          invocation?.signal,
+        );
+        this.activeToolInvocationSignal = requestSignal;
         const navigationTabId = this.activeTabId;
         let releaseNavigation: (() => void) | undefined;
-        if ((name === "browser_snapshot" ||
-             name === "browser_screenshot" ||
-             name.startsWith("browser_component_")) && navigationTabId) {
-          await this.navigationReads.get(navigationTabId);
-        }
-        if (name === "browser_navigate" && navigationTabId) {
-          const pending = new Promise<void>((resolve) => { releaseNavigation = resolve; });
-          this.navigationReads.set(navigationTabId, pending);
-        }
-        const activeBrowserId = assertOwner ? this.browserId : browserId ?? this.browserId;
-        const activeGeneration = assertOwner ? this.generation : browserId ? generation : this.generation;
         try {
+          throwIfAborted(requestSignal, "The browser action was cancelled.");
+          if ((name === "browser_snapshot" ||
+               name === "browser_screenshot" ||
+               name.startsWith("browser_component_")) && navigationTabId) {
+            await this.navigationReads.get(navigationTabId);
+          }
+          if (name === "browser_navigate" && navigationTabId) {
+            const pending = new Promise<void>((resolve) => { releaseNavigation = resolve; });
+            this.navigationReads.set(navigationTabId, pending);
+          }
+          const activeBrowserId = assertOwner ? this.browserId : browserId ?? this.browserId;
+          const activeGeneration = assertOwner ? this.generation : browserId ? generation : this.generation;
           if (!activeBrowserId) {
             return { textResultForLlm: "The author is not sharing a browser page.", resultType: "failure" };
           }
@@ -6173,14 +6250,25 @@ export class BrowserAgentControl {
               this.observePageSubresources(page, expectedOwner);
             }
             const actionId = this.setAgentAction(name);
-            const previousToolSignal = this.activeToolInvocationSignal;
-            this.activeToolInvocationSignal = invocation?.signal;
             let result: BrowserToolResult;
             try {
-              const operation = run(page, args, invocation);
-              result = await operation;
+              result = await runToolWithDeadline(
+                name,
+                requestSignal,
+                browserToolExecutionTimeoutMs(name),
+                async (signal) => {
+                  this.activeToolInvocationSignal = signal;
+                  const operation = () => run(
+                    page,
+                    args,
+                    withInvocationSignal(invocation, signal),
+                  );
+                  return name.startsWith("browser_component_")
+                    ? await this.queueComponentTool(page, signal, operation)
+                    : await operation();
+                },
+              );
             } finally {
-              this.activeToolInvocationSignal = previousToolSignal;
               this.clearAgentAction(actionId);
             }
             assertOwner?.();
@@ -6191,11 +6279,31 @@ export class BrowserAgentControl {
             }
             return result;
           } catch (error) {
+            if (isBlockedCdpError(error) && isCdpBrowserTool(name)) {
+              const browser = this.connections.get(activeBrowserId);
+              const connected = Boolean(browser?.isConnected());
+              if (!connected) {
+                await this.invalidateConnection(
+                  activeBrowserId,
+                  "The shared browser protocol connection stalled.",
+                  name,
+                );
+              } else if (name.startsWith("browser_component_")) {
+                return {
+                  textResultForLlm: "The browser action failed: The page is busy. Wait a moment, then retry with a narrower selector.",
+                  resultType: "failure",
+                };
+              }
+            }
             const message = redactErrorText(error instanceof Error ? error.message : String(error));
             return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
           }
+        } catch (error) {
+          const message = redactErrorText(error instanceof Error ? error.message : String(error));
+          return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
         } finally {
           releaseNavigation?.();
+          this.activeToolInvocationSignal = previousToolSignal;
           releaseRequestAbort();
         }
       }
@@ -6412,6 +6520,77 @@ export class BrowserAgentControl {
       throw new Error("Only an http or https page without embedded credentials can be shared.");
     }
     return { page, address };
+  }
+
+  private async keepPageActive(page: Page): Promise<void> {
+    const context = page.context?.();
+    if (typeof context?.newCDPSession !== "function") return;
+    const cdp = await boundedBestEffort(
+      context.newCDPSession(page),
+      1_000,
+    ).catch(() => null);
+    if (!cdp) return;
+    try {
+      await Promise.allSettled([
+        boundedBestEffort(
+          cdp.send("Page.setWebLifecycleState", { state: "active" }),
+          1_000,
+        ),
+        boundedBestEffort(
+          cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }),
+          1_000,
+        ),
+      ]);
+    } finally {
+      void cdp.detach().catch(() => undefined);
+    }
+  }
+
+  private queueComponentTool<T>(
+    page: Page,
+    signal: AbortSignal | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.componentToolQueues.get(page) ?? Promise.resolve();
+    const operation = previous.catch(() => undefined).then(async () => {
+      throwIfAborted(signal, "The browser action was cancelled.");
+      return await run();
+    });
+    const settled = operation.then(() => undefined, () => undefined);
+    this.componentToolQueues.set(page, settled);
+    void settled.then(() => {
+      if (this.componentToolQueues.get(page) === settled) {
+        this.componentToolQueues.delete(page);
+      }
+    });
+    return operation;
+  }
+
+  private async invalidateConnection(
+    browserId: string,
+    reason: string,
+    toolName?: string,
+  ): Promise<void> {
+    const browser = this.connections.get(browserId);
+    this.connections.delete(browserId);
+    if (!browser) return;
+    this.reportConnectionEvent(
+      "connection-closed",
+      reason,
+      {
+        browserId,
+        connectionConnected: Boolean(browser?.isConnected()),
+        extractionStep: this.extractionStep,
+        ...(toolName ? { toolName } : {}),
+      },
+    );
+    if (this.browser === browser) {
+      this.browser = null;
+      this.browserId = null;
+      this.activeTabId = null;
+      this.emit();
+    }
+    void this.closeConnection(browser, reason);
   }
 
   /**
@@ -7618,6 +7797,11 @@ export class BrowserAgentControl {
       }
     }
     const current = this.currentPage(this.generation, this.browserId!);
+    if (isInteractiveSignInUrl(current.address)) {
+      throw new Error(
+        "Sign-in is required on the current page. Take control to complete sign-in, then try again.",
+      );
+    }
     if (this.canAutoApproveSameSite(expectedOwner, referenceAddress, current.address)) {
       this.approveOrigin(current.address, expectedOwner);
     }
@@ -8560,6 +8744,96 @@ function throwIfAborted(signal: AbortSignal | undefined, message: string): void 
   if (signal?.aborted) throw new Error(message);
 }
 
+function mergeAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): AbortSignal | undefined {
+  const unique = [...new Set(signals.filter((signal): signal is AbortSignal => Boolean(signal)))];
+  if (!unique.length) return undefined;
+  return unique.length === 1 ? unique[0] : AbortSignal.any(unique);
+}
+
+function withInvocationSignal(
+  invocation: ToolInvocation,
+  signal: AbortSignal | undefined,
+): ToolInvocation {
+  if (!invocation || !signal || invocation.signal === signal) return invocation;
+  return { ...invocation, signal };
+}
+
+function browserToolExecutionTimeoutMs(name: string): number {
+  return name === "browser_discover_icon_inventory" ||
+      name === "browser_component_breakpoints" ||
+      name === "browser_component_css"
+    ? longToolExecutionTimeoutMs
+    : toolExecutionTimeoutMs;
+}
+
+async function runToolWithDeadline<T>(
+  name: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  throwIfAborted(signal, "The browser action was cancelled.");
+  const deadlineController = new AbortController();
+  const effectiveSignal = mergeAbortSignals(signal, deadlineController.signal);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelCleanup = () => {};
+  const cancel = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => {
+      reject(new Error(timedOut
+        ? `The browser action "${name}" timed out after ${timeoutMs / 1000} seconds.`
+        : "The browser action was cancelled."));
+    };
+    if (effectiveSignal?.aborted) {
+      onAbort();
+      return;
+    }
+    effectiveSignal?.addEventListener("abort", onAbort, { once: true });
+    cancelCleanup = () => effectiveSignal?.removeEventListener("abort", onAbort);
+  });
+  try {
+    timer = setTimeout(() => {
+      timedOut = true;
+      deadlineController.abort();
+    }, timeoutMs);
+    const operation = Promise.resolve().then(() => run(effectiveSignal));
+    return await Promise.race([operation, cancel]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    cancelCleanup();
+  }
+}
+
+async function boundedBestEffort<T>(operation: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isCdpBrowserTool(name: string): boolean {
+  return name === "browser_component_fonts" ||
+    name === "browser_component_css" ||
+    name === "browser_component_snapshot" ||
+    name.startsWith("browser_component_");
+}
+
+function isBlockedCdpError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /browser action ".*" timed out/u.test(error.message);
+}
+
 function isNavigationContextError(error: unknown): boolean {
   return error instanceof Error && /Execution context was destroyed/u.test(error.message);
 }
@@ -8585,6 +8859,16 @@ function settledTargetKey(
   fingerprint: string,
 ): string {
   return JSON.stringify([categoryIndex, address, controlIdentity, observationId, fingerprint]);
+}
+
+function isInteractiveSignInUrl(address: string): boolean {
+  try {
+    const url = new URL(address);
+    return url.hostname.toLowerCase() === "login.microsoftonline.com" ||
+      /^\/auth\/login(?:\/|$)/iu.test(url.pathname);
+  } catch {
+    return false;
+  }
 }
 
 async function abortable<T>(

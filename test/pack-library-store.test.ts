@@ -18,8 +18,10 @@ import { packRuntimeProfileV1 } from "../src/shared/packs.js";
 import {
   computePackContentHash,
   computePackContentHashV2IconCollection,
+  computePackIconCollectionValidationBindingV2,
   stringifyPackManifestYaml,
   stringifyPackManifestYamlForFormat,
+  validatePackManifestV2IconCollection,
   validatePackPackageBytes,
 } from "../src/shared/pack-validation.js";
 import {
@@ -287,6 +289,98 @@ test("loads accepted Pack metadata without reading icon assets and rejects unsaf
   );
 });
 
+test("loads and caches accepted icon summaries and safety evidence without loading package files", async () => {
+  const root = "C:\\pack-library-summary-test-root";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const base = createPackIconCollectionManifestV2("summary-icons", "1.0.0");
+  const safetyBytes = new TextEncoder().encode(JSON.stringify([
+    { asset: "safe", result: "passing" },
+    { asset: "unsafe", name: "Unsafe", result: "skipped", reason: "Unsafe SVG" },
+  ]));
+  let manifest = {
+    ...base,
+    files: [
+      ...base.files,
+      {
+        path: "checks/asset-safety.json",
+        role: "test-evidence" as const,
+        mime: "application/json" as const,
+        byteCount: safetyBytes.byteLength,
+        sha256: sha256(safetyBytes),
+      },
+    ],
+    validation: base.validation.map((item) => item.check === "asset-safety"
+      ? { ...item, evidencePaths: ["checks/asset-safety.json"] }
+      : item),
+  };
+  manifest = {
+    ...manifest,
+    validation: manifest.validation.map((item) => ({
+      ...item,
+      input: computePackIconCollectionValidationBindingV2(manifest, sha256),
+    })),
+  };
+  const validated = validatePackManifestV2IconCollection(manifest, sha256);
+  const draft = {
+    manifest: validated,
+    manifestYaml: stringifyPackManifestYamlForFormat(validated, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+      { path: "checks/asset-safety.json", bytes: safetyBytes },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    validated.files,
+    sha256,
+  );
+  await library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-09T00:00:00.000Z",
+  );
+  const key = sha256(new TextEncoder().encode(JSON.stringify([
+    validated.identity.packId,
+    validated.identity.version,
+  ])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  fileSystem.readPaths.clear();
+  fileSystem.readCounts.clear();
+
+  const first = await library.loadIconCollectionSummary(
+    validated.identity.packId,
+    validated.identity.version,
+  );
+  const second = await library.loadIconCollectionSummary(
+    validated.identity.packId,
+    validated.identity.version,
+  );
+  const firstSafety = await library.loadIconCollectionSafetyEntries(
+    validated.identity.packId,
+    validated.identity.version,
+  );
+  const secondSafety = await library.loadIconCollectionSafetyEntries(
+    validated.identity.packId,
+    validated.identity.version,
+  );
+
+  assert.deepEqual(first, second);
+  assert.equal(first?.manifest.assets.length, 1);
+  assert.equal(first?.record.contentHash, contentHash);
+  assert.deepEqual(firstSafety, secondSafety);
+  assert.equal(firstSafety?.filter((entry) => entry.result === "skipped").length, 1);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "icons", "original.png")), false);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "validation", "icons.txt")), false);
+  assert.equal(fileSystem.readCounts.get(path.resolve(packageDirectory, "manifest.yaml")), 1);
+  assert.equal(fileSystem.readCounts.get(path.resolve(packageDirectory, "checks", "asset-safety.json")), 1);
+});
+
 test("icon Pack loading rejects linked and escaping assets", async () => {
   const root = "C:\\pack-library-icon-read-security-test-root";
   const fileSystem = new MemoryFileSystem();
@@ -390,6 +484,55 @@ test("icon Pack acceptance reports ordered progress and rejects staged tampering
     "local-author",
     "2026-12-08T00:00:00.000Z",
   ), /link|reparse|inventory|unsafe/i);
+});
+
+test("dependency metadata resolution reads no icon or validation files and caches by exact pin", async () => {
+  const root = "C:\\pack-library-metadata-search-test-root";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const manifest = createPackIconCollectionManifestV2("metadata-icons", "1.0.0");
+  const draft = {
+    manifest,
+    manifestYaml: stringifyPackManifestYamlForFormat(manifest, sha256),
+    files: [
+      { path: "icons/original.png", bytes: new Uint8Array(Buffer.from("offline icon bytes")) },
+      {
+        path: "validation/icons.txt",
+        bytes: new Uint8Array(Buffer.from("offline icon validation evidence")),
+      },
+    ],
+  };
+  const contentHash = computePackContentHashV2IconCollection(
+    new TextEncoder().encode(draft.manifestYaml),
+    manifest.files,
+    sha256,
+  );
+  const record = await library.acceptIconCollection(
+    draft,
+    contentHash,
+    "local-author",
+    "2026-12-09T00:00:00.000Z",
+  );
+  const key = sha256(new TextEncoder().encode(JSON.stringify([
+    manifest.identity.packId,
+    manifest.identity.version,
+  ])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  fileSystem.readPaths.clear();
+  fileSystem.readCounts.clear();
+  const pin = {
+    packId: record.packId,
+    version: record.version,
+    contentHash: record.contentHash,
+  };
+  const first = await library.resolveDependencyPinMetadata([pin]);
+  const second = await library.resolveDependencyPinMetadata([pin]);
+  assert.deepEqual(first, second);
+  assert.equal(first[0]?.iconId, "icon-record");
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "manifest.yaml")), true);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "icons", "original.png")), false);
+  assert.equal(fileSystem.readPaths.has(path.resolve(packageDirectory, "validation", "icons.txt")), false);
+  assert.equal(fileSystem.readCounts.get(path.resolve(packageDirectory, "manifest.yaml")), 1);
 });
 
 test("icon Pack acceptance preserves existing-record and incomplete-package errors", async (t) => {

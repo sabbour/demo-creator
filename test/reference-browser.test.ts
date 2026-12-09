@@ -57,6 +57,7 @@ test("reference capture URLs allow HTTP and HTTPS on any host and port without c
     "not a url",
   ]) assert.equal(isAllowedPublicReferenceUrl(url), false, url);
 });
+
 import { canonicalJson, redactPng, safePageSource, sha256, validatePagePng } from "../src/main/reference-page.js";
 
 const tempRoot = path.resolve("test/fixtures/reference-browser");
@@ -1536,14 +1537,19 @@ test("Pack view-switch hide preserves the same browser and page without close or
     sessions: Map<string, { lastLayout: unknown }>;
   }).sessions.get(opened.browserId);
   assert.deepEqual(session?.lastLayout, {
-    x: 4,
-    y: 5,
-    width: 80,
-    height: 50,
-    zoom: 0.5,
-    sequence: 1,
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+    zoom: 1,
+    sequence: 3,
     overlayEpoch: 0,
   });
+  h.host.navigationCompleted?.();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(h.host.bounds, { x: 4, y: 5, width: 80, height: 50 });
+  assert.equal(h.host.zoomFactor, 0.5);
 
   await h.controller.layout(h.window, opened.browserId, {
     x: 4, y: 5, width: 80, height: 50, sequence: 4, overlayEpoch: 0,
@@ -6034,6 +6040,13 @@ test("native browsing accepts author websites and provides fixed page-read metho
   assert.match(topNavigation[0], /initialNavigationSeen_ = true/);
   assert.match(topNavigation[0], /args->put_Cancel\(TRUE\)/);
   assert.match(frameNavigation[0], /authorReferenceEnabled_ &&[\s\S]*IsHttpAuthorUri\(uri\)/);
+  assert.match(
+    frameNavigation[0],
+    /const bool allowFrame = authorReferenceEnabled_ && SUCCEEDED\(uriResult\) && uri &&\s*\(IsHttpAuthorUri\(uri\) \|\|\s*wcscmp\(uri, L"about:blank"\) == 0 \|\|\s*wcscmp\(uri, L"about:srcdoc"\) == 0\);/
+  );
+  assert.doesNotMatch(frameNavigation[0], /UriScheme\(uri\)\s*==\s*"about"/);
+  assert.doesNotMatch(frameNavigation[0], /L"about:"/);
+  assert.doesNotMatch(frameNavigation[0], /fixtureNavigation/);
   assert.match(frameNavigation[0], /args->put_Cancel\(TRUE\)/);
   assert.doesNotMatch(frameNavigation[0], /initialNavigationSeen_ = true/);
   assert.doesNotMatch(source, /executeScript|callCdp/i);

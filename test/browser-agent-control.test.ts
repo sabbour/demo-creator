@@ -150,6 +150,341 @@ function makeControl(options: {
   };
 }
 
+test("browser tool deadline returns failure and clears the active action", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  Object.assign(page.page, {
+    locator: () => ({
+      ariaSnapshot: () => new Promise<string>(() => {}),
+    }),
+  });
+  const { control, states } = makeControl({ pages: [page.page] });
+  await control.share(browserId, true);
+  const snapshot = getTool(control, "browser_snapshot");
+  const pending = snapshot({}) as Promise<{
+    textResultForLlm: string;
+    resultType: string;
+  }>;
+  await Promise.resolve();
+  assert.ok(states.some((state) => state.action?.label === "Agent is inspecting the page"));
+
+  t.mock.timers.tick(60_000);
+  const result = await pending;
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /browser_snapshot.*timed out after 60 seconds/u);
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("browser component CSS protocol timeout does not invalidate healthy sharing", async () => {
+  const page = makePage();
+  let healthProbes = 0;
+  let protocolAttempts = 0;
+  Object.assign(page.page, {
+    evaluate: async () => {
+      healthProbes += 1;
+      return 1;
+    },
+    locator: () => ({
+      count: async () => 1,
+      evaluate: async (_callback: unknown, argument?: { token: string }) => {
+        if (!argument) throw new Error("The CSS.enable browser protocol command timed out.");
+        return {
+          count: 1,
+          outline: {},
+          motion: [{ animationName: "none", transition: "" }],
+        };
+      },
+    }),
+    context: () => ({
+      newCDPSession: async () => {
+        protocolAttempts += 1;
+        throw new Error("The CSS.enable browser protocol command timed out.");
+      },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "css-protocol-timeout", generation: 1 };
+  const shared = makeBrowser([page.page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => shared.browser,
+  });
+  await control.share(browserId, true);
+
+  const result = await getPackTool(control, "browser_component_css")({
+    selector: "#component",
+  }) as string;
+
+  assert.match(result, /stylesheetRulesUnavailable/u);
+  assert.equal(protocolAttempts, 2);
+  assert.equal(healthProbes, 0);
+  assert.equal(shared.closeCount, 0);
+  assert.equal(control.state().sharing, true);
+  await control.stop();
+});
+
+test("browser component timeout keeps sharing when the browser is connected and the page is busy", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  let healthProbes = 0;
+  let invalidations = 0;
+  Object.assign(page.page, {
+    locator: () => ({
+      count: () => new Promise<number>(() => {}),
+    }),
+    evaluate: async () => {
+      healthProbes += 1;
+      return await new Promise<never>(() => {});
+    },
+  });
+  const owner = { kind: "pack" as const, id: "css-timeout", generation: 1 };
+  const { browser } = makeBrowser([page.page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser,
+  });
+  await control.share(browserId, true);
+  (control as unknown as {
+    invalidateConnection(browserId: string, reason: string, toolName?: string): Promise<void>;
+  }).invalidateConnection = async () => { invalidations += 1; };
+  const css = getPackTool(control, "browser_component_css");
+  const pending = css({ selector: "#component" }) as Promise<{
+    textResultForLlm: string;
+    resultType: string;
+  }>;
+  await Promise.resolve();
+
+  t.mock.timers.tick(90_000);
+  const result = await pending;
+  assert.equal(result.resultType, "failure");
+  assert.equal(
+    result.textResultForLlm,
+    "The browser action failed: The page is busy. Wait a moment, then retry with a narrower selector.",
+  );
+  assert.equal(healthProbes, 0);
+  assert.equal(invalidations, 0);
+  assert.equal(control.state().sharing, true);
+  assert.equal(control.state().browserId, browserId);
+  assert.equal(control["browser"], browser);
+  await control.stop();
+});
+
+test("browser component timeout invalidates sharing when the browser is disconnected", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  let healthProbes = 0;
+  let invalidations = 0;
+  Object.assign(page.page, {
+    locator: () => ({
+      count: () => new Promise<number>(() => {}),
+    }),
+    evaluate: async () => {
+      healthProbes += 1;
+      return 1;
+    },
+  });
+  const owner = { kind: "pack" as const, id: "css-dead-timeout", generation: 1 };
+  const shared = makeBrowser([page.page]);
+  const events: Array<Record<string, unknown>> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    onConnectionEvent: (event) => events.push(event),
+    connect: async () => shared.browser,
+  });
+  await control.share(browserId, true);
+  const originalInvalidate = (control as unknown as {
+    invalidateConnection(browserId: string, reason: string, toolName?: string): Promise<void>;
+  }).invalidateConnection.bind(control);
+  (control as unknown as {
+    invalidateConnection(browserId: string, reason: string, toolName?: string): Promise<void>;
+  }).invalidateConnection = async (targetBrowserId, reason, toolName) => {
+    invalidations += 1;
+    await originalInvalidate(targetBrowserId, reason, toolName);
+  };
+  shared.browser.isConnected = () => false;
+
+  const pending = getPackTool(control, "browser_component_css")({
+    selector: "#component",
+  }) as Promise<{ textResultForLlm: string; resultType: string }>;
+  await Promise.resolve();
+  t.mock.timers.tick(90_000);
+  const result = await pending;
+
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /browser_component_css.*timed out after 90 seconds/u);
+  assert.equal(healthProbes, 0);
+  assert.equal(invalidations, 1);
+  assert.equal(shared.closeCount, 1);
+  assert.equal(control.state().sharing, false);
+  const invalidationEvent = events.find((event) =>
+    event.event === "connection-closed" &&
+    event.reason === "The shared browser protocol connection stalled.");
+  assert.equal(invalidationEvent?.connectionConnected, false);
+  assert.equal(invalidationEvent?.toolName, "browser_component_css");
+  await control.stop();
+});
+
+test("browser component calls on the same page run sequentially", async () => {
+  const page = makePage();
+  const first = deferred<number>();
+  let runs = 0;
+  let active = 0;
+  let maximumActive = 0;
+  Object.assign(page.page, {
+    locator: () => ({
+      count: async () => {
+        const run = ++runs;
+        active += 1;
+        maximumActive = Math.max(maximumActive, active);
+        try {
+          return run === 1 ? await first.promise : 0;
+        } finally {
+          active -= 1;
+        }
+      },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "serialized-components", generation: 1 };
+  const sharedControl = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await sharedControl.share(browserId, true);
+
+  const styles = getPackTool(sharedControl, "browser_component_styles");
+  const one = styles({ selector: "#one" });
+  const two = styles({ selector: "#two" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(runs, 1);
+  assert.equal(maximumActive, 1);
+  first.resolve(0);
+  await Promise.all([one, two]);
+  assert.equal(runs, 2);
+  assert.equal(maximumActive, 1);
+  await sharedControl.stop();
+});
+
+test("attach target waits for navigation and retries CDP before discarding", async () => {
+  let pending = true;
+  let attempts = 0;
+  let discarded = 0;
+  const browser = makeBrowser([makePage().page]).browser;
+  const target = { browserId: secondBrowserId, port: 54202 };
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    isTargetNavigationPending: () => pending,
+    onStateChanged: () => {},
+    connect: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("CDP endpoint unavailable");
+      return browser;
+    },
+  });
+
+  const attached = control.attachTarget({
+    browserId: secondBrowserId,
+    port: 54202,
+    discard: async () => { discarded += 1; },
+  });
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  assert.equal(attempts, 0);
+  pending = false;
+  await attached;
+  assert.equal(attempts, 2);
+  assert.equal(discarded, 0);
+  await control.stop();
+});
+
+test("attach target discards a broken endpoint after both CDP attempts fail", async () => {
+  let discarded = 0;
+  let attempts = 0;
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    onStateChanged: () => {},
+    connect: async () => {
+      attempts += 1;
+      throw new Error("CDP endpoint unavailable");
+    },
+  });
+
+  await assert.rejects(
+    control.attachTarget({
+      browserId: secondBrowserId,
+      port: 54202,
+      discard: async () => { discarded += 1; },
+    }),
+    /CDP endpoint unavailable/u,
+  );
+  assert.equal(attempts, 2);
+  assert.equal(discarded, 1);
+});
+
+test("share records a redacted diagnostic when the CDP connection fails", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => {
+      throw new Error("CDP failed at https://example.test/?token=secret");
+    },
+    onConnectionEvent: (event) => events.push(event),
+  });
+
+  await assert.rejects(
+    control.share(browserId, true),
+    /The agent could not connect to the browser\. CDP failed/u,
+  );
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.event, "share-failed");
+  assert.match(String(events[0]?.reason), /^The agent could not connect to the browser\./u);
+  assert.equal(JSON.stringify(events).includes("token=secret"), false);
+  assert.match(control.state().error ?? "", /^The agent could not connect to the browser\./u);
+});
+
+test("browser tool invocation abort returns failure and clears the active action", async () => {
+  const page = makePage();
+  Object.assign(page.page, {
+    locator: () => ({
+      ariaSnapshot: () => new Promise<string>(() => {}),
+    }),
+  });
+  const { control, states } = makeControl({ pages: [page.page] });
+  await control.share(browserId, true);
+  const snapshot = control.tools().find((item) => item.name === "browser_snapshot")!;
+  const controller = new AbortController();
+  assert.ok(snapshot.handler);
+  const pending = snapshot.handler(
+    {},
+    {
+      sessionId: "deadline-abort",
+      toolCallId: "deadline-abort-call",
+      toolName: "browser_snapshot",
+      arguments: {},
+      signal: controller.signal,
+    },
+  ) as Promise<{
+    textResultForLlm: string;
+    resultType: string;
+  }>;
+  await Promise.resolve();
+  assert.ok(states.some((state) => state.action?.label === "Agent is inspecting the page"));
+
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /browser action was cancelled/iu);
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
 test("shared browser logs CDP target changes without page URLs", async () => {
   const page = makePage("https://approved.test/page?token=secret");
   const cdp = Object.assign(new EventEmitter(), {
@@ -207,6 +542,66 @@ test("shared browser logs CDP target changes without page URLs", async () => {
   assert.equal(events.at(-1)?.sessionId, "session-42_part");
   assert.equal(JSON.stringify(events).includes("sensitive"), false);
   assert.equal(JSON.stringify(events).includes("token="), false);
+  await control.stop();
+});
+
+test("shared browser ignores worker target observation spam", async () => {
+  const page = makePage();
+  const cdp = Object.assign(new EventEmitter(), {
+    send: async () => {},
+  });
+  const browser = Object.assign(makeBrowser([page.page]).browser, {
+    newBrowserCDPSession: async () => cdp,
+  });
+  const events: Array<Record<string, unknown>> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => browser,
+    onConnectionEvent: (event) => events.push(event),
+  });
+  await control.share(browserId, true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  for (const targetType of ["worker", "service_worker", "shared_worker"]) {
+    cdp.emit("Target.targetCreated", {
+      targetInfo: { targetId: `${targetType}-created`, type: targetType },
+    });
+    cdp.emit("Target.targetInfoChanged", {
+      targetInfo: { targetId: `${targetType}-changed`, type: targetType },
+    });
+    cdp.emit("Target.targetDestroyed", { targetId: `${targetType}-destroyed` });
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(events.length, 0);
+  await control.stop();
+});
+
+test("shared browser keeps the controlled page active best-effort", async () => {
+  const page = makePage();
+  const methods: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  let detached = 0;
+  const cdp = {
+    send: async (method: string, params?: Record<string, unknown>) => {
+      methods.push({ method, params });
+      if (method === "Emulation.setFocusEmulationEnabled") {
+        throw new Error("focus emulation unavailable");
+      }
+    },
+    detach: async () => { detached += 1; },
+  };
+  Object.assign(page.page, {
+    context: () => ({ newCDPSession: async () => cdp }),
+  });
+  const { control } = makeControl({ pages: [page.page] });
+
+  await control.share(browserId, true);
+  assert.equal(control.state().sharing, true);
+  assert.deepEqual(methods, [
+    { method: "Page.setWebLifecycleState", params: { state: "active" } },
+    { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
+  ]);
+  assert.equal(detached, 1);
   await control.stop();
 });
 
@@ -1072,8 +1467,45 @@ test("browser_navigate and live activity ignore a stalled page title", async () 
   const result = await navigate({ url: "https://other.test/" }, {} as never);
 
   assert.equal(result, "Opened https://other.test. Title: ");
-  assert.equal((gotoOptions as Record<string, unknown> | null)?.waitUntil, "domcontentloaded");
+  assert.equal((gotoOptions as Record<string, unknown> | null)?.waitUntil, "commit");
   assert.equal(titleCalls, 2);
+  await control.stop();
+});
+
+test("browser_navigate stops cleanly when a portal root redirects to sign-in", async () => {
+  const fixture = makePage("https://ms.portal.azure.com/#home");
+  let gotoOptions: Record<string, unknown> | null = null;
+  fixture.page.goto = async (url: string, options?: Record<string, unknown>) => {
+    gotoOptions = options ?? null;
+    fixture.address = url === "https://portal.azure.com/"
+      ? "https://ms.portal.azure.com/auth/login/?redirect=%2F"
+      : url;
+    return null;
+  };
+  const owner = { kind: "pack" as const, id: "portal-sign-in", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([fixture.page]).browser,
+  });
+  await control.approvePackOrigin("https://ms.portal.azure.com");
+  await control.approvePackOrigin("https://portal.azure.com");
+  await control.share(browserId, true);
+
+  const navigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  const result = await navigate(
+    { url: "https://portal.azure.com/" },
+    {} as never,
+  ) as { textResultForLlm: string; resultType: string };
+
+  assert.equal((gotoOptions as Record<string, unknown> | null)?.waitUntil, "commit");
+  assert.equal(result.resultType, "failure");
+  assert.match(
+    result.textResultForLlm,
+    /Sign-in is required on the current page\. Take control to complete sign-in, then try again\./u,
+  );
   await control.stop();
 });
 
@@ -7072,7 +7504,8 @@ test("applyCaptureProfile uses only the host viewport callback when one is provi
   await restore();
   assert.deepEqual(viewport, { width: 1440, height: 900 });
   assert.equal(setViewportCalls, 0);
-  assert.deepEqual(cdpMethods, [
+  assert.deepEqual(cdpMethods.filter((method) =>
+    method === "Emulation.clearDeviceMetricsOverride"), [
     "Emulation.clearDeviceMetricsOverride",
     "Emulation.clearDeviceMetricsOverride",
   ]);

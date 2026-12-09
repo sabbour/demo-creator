@@ -21,6 +21,7 @@ export interface BrowserAgentTarget {
   port: number;
   reused?: boolean;
   cancel?(): Promise<void>;
+  discard?(): Promise<void>;
 }
 
 export interface BrowserSessionOptions {
@@ -187,7 +188,14 @@ export class BrowserSession {
         target: () => {
           const target = controller.agentControlTarget(window, reusedId);
           if (!target) return null;
-          return { ...target, reused: true, cancel: restoreExistingTarget };
+          return {
+            ...target,
+            reused: true,
+            cancel: restoreExistingTarget,
+            discard: async () => {
+              await controller.close(window, reusedId, true);
+            },
+          };
         },
       }, onNavigationOrigin));
     }
@@ -225,6 +233,9 @@ export class BrowserSession {
             if (state.kind === "ready" && state.controlState === "app") {
               await controller.takeOver(window, opened.browserId, state.controlEpoch);
             }
+          },
+          discard: async () => {
+            await controller.close(window, opened.browserId, true);
           },
         };
       },

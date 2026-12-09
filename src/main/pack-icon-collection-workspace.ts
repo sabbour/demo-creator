@@ -111,7 +111,11 @@ interface PreviewHandleEntry {
 
 export interface PackIconCollectionWorkspaceOptions {
   store: PackIconCollectionStore;
-  library: Pick<PackLibraryStore, "acceptIconCollection" | "listRecords" | "loadIconCollection">;
+  library: Pick<
+    PackLibraryStore,
+    "acceptIconCollection" | "listRecords" | "loadIconCollection" |
+    "loadIconCollectionSummary" | "loadIconCollectionSafetyEntries"
+  >;
   chooseSourceFiles(window: ReferenceBrowserWindow): Promise<string[]>;
   acquireBrowserAssets?(
     window: ReferenceBrowserWindow,
@@ -2024,18 +2028,10 @@ export class PackIconCollectionWorkspaceService {
   async loadAcceptedSummary(packIdValue: unknown, versionValue: unknown): Promise<PackIconCollectionAcceptedSummaryV2 | null> {
     const packId = packIdSchema.parse(packIdValue);
     const version = packVersionSchema.parse(versionValue);
-    const loaded = await this.options.library.loadIconCollection(packId, version);
+    const loaded = await this.options.library.loadIconCollectionSummary(packId, version);
     if (!loaded) return null;
-    const safety = loaded.files.find((file) => file.path === "checks/asset-safety.json");
-    let skippedAssetCount = 0;
-    if (safety) {
-      try {
-        const entries = JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{ result?: string }>;
-        skippedAssetCount = entries.filter((entry) => entry.result === "skipped").length;
-      } catch {
-        throw new Error("The accepted icon Pack safety evidence is invalid.");
-      }
-    }
+    const entries = await this.options.library.loadIconCollectionSafetyEntries(packId, version) ?? [];
+    const skippedAssetCount = entries.filter((entry) => entry.result === "skipped").length;
     const { assets, files: _files, ...manifest } = loaded.manifest;
     return {
       record: loaded.record,
@@ -2047,18 +2043,18 @@ export class PackIconCollectionWorkspaceService {
 
   async safetyPage(requestValue: unknown): Promise<PackIconCollectionSafetyPageV2> {
     const request = packIconCollectionSafetyPageRequestSchemaV2.parse(requestValue);
-    const loaded = await this.options.library.loadIconCollection(request.packId, request.version);
+    const loaded = await this.options.library.loadIconCollectionSummary(
+      request.packId,
+      request.version,
+    );
     if (!loaded || loaded.record.contentHash !== request.contentHash) {
       throw new Error("The accepted icon Pack changed. Open it again.");
     }
-    const safety = loaded.files.find((file) => file.path === "checks/asset-safety.json");
-    if (!safety) throw new Error("The accepted icon Pack safety details are unavailable.");
-    const entries = JSON.parse(new TextDecoder().decode(safety.bytes)) as Array<{
-      asset?: string;
-      name?: string;
-      reason?: string;
-      result?: string;
-    }>;
+    const entries = await this.options.library.loadIconCollectionSafetyEntries(
+      request.packId,
+      request.version,
+    );
+    if (!entries) throw new Error("The accepted icon Pack changed. Open it again.");
     const rows = entries.filter((entry) => entry.result === "skipped" && entry.reason)
       .map((entry, index) => ({
         id: entry.asset ?? `safety-${index}`,

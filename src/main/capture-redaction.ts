@@ -876,8 +876,12 @@ export function redactDataAttribute(
   return { value: result.value, replaced: result.replaced };
 }
 
+function stripAnsiEscapeSequences(value: string): string {
+  return value.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/gu, "");
+}
+
 function sanitizeSnapshotUrl(rawUrl: string, extraTerms?: ReadonlyArray<DomSensitiveHint | string>): string {
-  const trimmed = rawUrl.trim();
+  const trimmed = stripAnsiEscapeSequences(rawUrl).trim();
   if (!trimmed) return trimmed;
   try {
     const parsed = new URL(trimmed, "https://example.invalid");
@@ -1456,7 +1460,10 @@ export function redactComponentLayoutResult(rawResult: RawLayoutResult): Record<
 export function redactErrorText(raw: string): string {
   if (!raw) return raw;
   // Sanitize any embedded URLs first so query tokens, SAS signatures, or email path segments never echo.
-  let updated = raw.replace(/https?:\/\/[^\s"'<>]+?(?=[.,;:!?)]*(?:\s|$|"|'))/giu, (url) => sanitizeSnapshotUrl(url));
+  let updated = stripAnsiEscapeSequences(raw).replace(
+    /https?:\/\/[^\s"'<>]+?(?=[.,;:!?)]*(?:\s|$|"|'))/giu,
+    (url) => sanitizeSnapshotUrl(url),
+  );
   // Redact attributes echoed inside Playwright element snippets.
   updated = updated.replace(
     /\b(aria-label|title|alt|placeholder|value|data-[a-z0-9_-]+)=("([^"]*)"|'([^']*)')/giu,

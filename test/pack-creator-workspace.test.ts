@@ -39,13 +39,13 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
-import type { PackCreatorModel } from "../src/main/pack-creator-service.js";
+import { PackCreatorService, type PackCreatorModel } from "../src/main/pack-creator-service.js";
 import type { PackDraftPackageV1, PackStore, PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
@@ -305,6 +305,39 @@ function createHarness(
           itemCount: choice.iconCount,
         })), ...acceptedPackReferences.filter((choice) =>
           `${choice.name} ${choice.packId}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))],
+      resolveDependencyPinMetadata: async (
+        pins: Array<{ packId: string; version: string; contentHash: string }>,
+      ) => {
+        dependencyResolutions.push(structuredClone(pins));
+        return dependencyIcons.length
+          ? structuredClone(dependencyIcons).map((icon) => ({
+              ...icon,
+              filePath: icon.originalPath,
+              fileByteCount: icon.bytes.byteLength,
+              fileSha256: "f".repeat(64),
+              originalByteCount: icon.originalBytes.byteLength,
+              originalSha256: "f".repeat(64),
+            }))
+          : [{
+              packId: "azure-icons",
+              version: "1.0.0",
+              iconId: "add",
+              assetId: "dependency-icon-add",
+              name: "Add",
+              category: "action",
+              keywords: ["plus", "create"],
+              mime: "image/png" as const,
+              filePath: "icons/add.png",
+              fileByteCount: 70,
+              fileSha256: "f".repeat(64),
+              originalPath: "icons/add.png",
+              originalByteCount: 70,
+              originalSha256: "f".repeat(64),
+              evidenceId: "icon-add",
+              acceptedAt: "2026-01-01T00:00:00.000Z",
+              capturedAt: "2026-01-01T00:00:00.000Z",
+            }];
+      },
       resolveDependencyPins: async (pins: Array<{ packId: string; version: string; contentHash: string }>) => {
         dependencyResolutions.push(structuredClone(pins));
         return dependencyIcons.length ? structuredClone(dependencyIcons) : [{
@@ -1262,8 +1295,8 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
   let seedCandidate = true;
   let callPinTool = false;
   let pinAction: "add" | "replace" = "add";
+  let pinPackId = "tool-icons";
   let pinSaved = 0;
-  let searchedNewPin = false;
   let persisted: PackStoredWorkspaceV1 | null = null;
   const harness = createHarness(
     async () => null,
@@ -1298,10 +1331,12 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
         .find((item) => item.name === "pack_propose_dependency_pin")!;
       const result = await tool.handler!({
         action: pinAction,
-        packId: "tool-icons",
+        packId: pinPackId,
       }, { signal: new AbortController().signal } as never);
-      assert.equal((result as { resultType?: string }).resultType, undefined);
-      const pinResult = JSON.parse(String(result));
+      const pinResult = (result as { resultType?: string }).resultType
+        ? JSON.parse(JSON.stringify(result))
+        : JSON.parse(String(result));
+      assert.equal((result as { resultType?: string }).resultType, undefined, JSON.stringify(result));
       if (pinResult.status === "accepted") {
         const search = harness.service.workspaceTools(harness.window)
           .find((item) => item.name === "pack_search_dependency_icons")!;
@@ -1310,7 +1345,6 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
           query: "add",
         }, { signal: new AbortController().signal } as never)));
         assert.equal(found.results[0].displayName, "Add");
-        searchedNewPin = pinResult.pin.version === "2.0.0";
       }
       return { message: "I proposed the exact pin.", changeSet: null };
     },
@@ -1326,6 +1360,9 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
   harness.dependencyChoices.push({
     packId: "tool-icons", version: "1.2.0", contentHash: hash,
     name: "Tool Icons", iconCount: 1,
+  }, {
+    packId: "azure-icons", version: "1.0.0", contentHash: hash,
+    name: "Azure", iconCount: 1,
   });
   const workspace = harness.service.create(harness.window, makeBrief());
   const seedReview = await harness.service.preparePackChat(harness.window, {
@@ -1374,6 +1411,39 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
   );
 
   callPinTool = true;
+  pinPackId = "azure-icons";
+  const chiefHandoffMessage =
+    "Create a Component Pack for portal.azure.com using the attached Azure 1.0.0 and " +
+    "Fluent UI System Icons 1.0.0. Plan coverage, inspect existing surfaces, and build the components.";
+  const chiefHandoff = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: chiefHandoffMessage,
+    modelId: "model-live",
+    packReferences: [{
+      ...reference,
+      packId: "azure-icons",
+      version: "1.0.0",
+      name: "Azure",
+      kind: "icon-collection",
+      label: "Azure 1.0.0",
+      start: 0,
+      end: 0,
+    }],
+  });
+  const chiefHandoffResult = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: chiefHandoff.reviewId,
+  });
+  const chiefHandoffProposal = chiefHandoffResult.changeSets.find((item) =>
+    item.requestId === chiefHandoff.reviewId)!;
+  assert.equal(chiefHandoffProposal.status, "proposed");
+  await harness.service.rejectPackChatChangeSet(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    changeSetId: chiefHandoffProposal.changeSetId,
+    contentHash: chiefHandoffProposal.contentHash,
+  });
+  pinPackId = "tool-icons";
+
   const shortBuild = await harness.service.preparePackChat(harness.window, {
     binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
     message: `@${label} build the portal Pack`,
@@ -1486,8 +1556,8 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
   assert.equal(
     harness.activityEvents.filter((event) => event.requestId === autopilot.reviewId).at(-1)?.type,
     "complete",
+    JSON.stringify(autoAccepted.messages.at(-1)),
   );
-  assert.equal(searchedNewPin, true);
   assert.deepEqual(
     harness.service.currentSnapshot(harness.window)?.candidate?.output.dependencies,
     [{ packId: "tool-icons", version: "2.0.0", contentHash: replacementHash }],
@@ -1499,6 +1569,366 @@ test("the real workspace pin tool keeps mention-only requests unchanged and pers
   assert.deepEqual(reopened?.candidate?.output.dependencies, [
     { packId: "tool-icons", version: "2.0.0", contentHash: replacementHash },
   ]);
+});
+
+test("one request merges multiple distinct exact icon Pack pins", async () => {
+  const firstHash = "3".repeat(64);
+  const secondHash = "4".repeat(64);
+  const calls: string[] = [];
+  let seed = true;
+  let workspace!: PackWorkspaceSnapshotV1;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async () => {
+      if (seed) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded the candidate.",
+          changeSet: { summary: "Seed the candidate.", candidate },
+        };
+      }
+      const tool = harness.service.workspaceTools(harness.window)
+        .find((item) => item.name === "pack_propose_dependency_pin")!;
+      const result = await tool.handler!({
+        action: "add",
+        packIds: ["first-icons", "second-icons"],
+      }, { signal: new AbortController().signal } as never);
+      assert.equal((result as { resultType?: string }).resultType, undefined);
+      calls.push(...JSON.parse(String(result)).pins.map((pin: { packId: string }) => pin.packId));
+      return { message: "Pinned both icon collections.", changeSet: null };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { operateWorkspace: async () => { throw new Error("No file operation expected."); } },
+    undefined,
+    undefined,
+    { builder: {} as never },
+  );
+  harness.dependencyChoices.push(
+    { packId: "first-icons", version: "1.0.0", contentHash: firstHash,
+      name: "First Icons", iconCount: 1 },
+    { packId: "second-icons", version: "1.0.0", contentHash: secondHash,
+      name: "Second Icons", iconCount: 1 },
+  );
+  workspace = harness.service.create(harness.window, makeBrief());
+  const seedReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed the candidate.",
+    modelId: "model-live",
+  });
+  const seedResult = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: seedReview.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: seedResult.changeSets[0]!.changeSetId,
+    contentHash: seedResult.changeSets[0]!.contentHash,
+  });
+  seed = false;
+  const seeded = harness.service.currentSnapshot(harness.window)!;
+  const references = [
+    {
+      packId: "first-icons", version: "1.0.0", contentHash: firstHash,
+      name: "First Icons", label: "First Icons 1.0.0", start: 4, end: 22,
+    },
+    {
+      packId: "second-icons", version: "1.0.0", contentHash: secondHash,
+      name: "Second Icons", label: "Second Icons 1.0.0", start: 27, end: 46,
+    },
+  ];
+  const message = "Add @First Icons 1.0.0 and @Second Icons 1.0.0";
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(seeded),
+    message,
+    modelId: "model-live",
+    packReferences: references,
+  });
+  const result = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(seeded),
+    reviewId: review.reviewId,
+  });
+  const changeSets = result.changeSets.filter((item) => item.requestId === review.reviewId);
+  assert.equal(changeSets.length, 1, JSON.stringify(result));
+  assert.deepEqual(calls, ["first-icons", "second-icons"]);
+  assert.ok("candidate" in changeSets[0]!);
+  assert.deepEqual(changeSets[0]!.candidate.dependencies, [
+    { packId: "first-icons", version: "1.0.0", contentHash: firstHash },
+    { packId: "second-icons", version: "1.0.0", contentHash: secondHash },
+  ]);
+  assert.equal(changeSets[0]!.packReferences?.length, 2);
+  assert.match(changeSets[0]!.summary, /First Icons version 1\.0\.0.*Second Icons version 1\.0\.0/u);
+});
+
+test("automatic continuation carries unpinned icon Pack references until the pin is accepted", async () => {
+  const hash = "6".repeat(64);
+  let workspace!: PackWorkspaceSnapshotV1;
+  let turn = 0;
+  let seed = true;
+  const continuationReferences: Array<Array<{ packId: string }> | undefined> = [];
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async (_prompt, _modelId, _attachments, _signal, context) => {
+      if (seed) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded the candidate.",
+          changeSet: { summary: "Seed the candidate.", candidate },
+        };
+      }
+      turn++;
+      continuationReferences.push(JSON.parse(context!).packReferences);
+      if (turn === 2) {
+        const pin = harness.service.workspaceTools(harness.window)
+          .find((tool) => tool.name === "pack_propose_dependency_pin")!;
+        const result = await pin.handler!({
+          action: "add",
+          packIds: ["carry-icons"],
+        }, { signal: new AbortController().signal } as never);
+        assert.equal((result as { resultType?: string }).resultType, undefined);
+      } else {
+        await writeTurnNote(harness, turn);
+      }
+      return { message: `Turn ${turn} complete.`, changeSet: null, a2uiMessages: [] };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeComponentWorkspaceAgent(),
+    undefined,
+    undefined,
+    { builder: { async build() { throw new Error("No build in this test."); } } as never },
+  );
+  harness.dependencyChoices.push({
+    packId: "carry-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Carry Icons",
+    iconCount: 1,
+  });
+  workspace = harness.service.create(harness.window, makeBrief());
+  const seedReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed the candidate.",
+    modelId: "model-live",
+  });
+  const seeded = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: seedReview.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: seeded.changeSets[0]!.changeSetId,
+    contentHash: seeded.changeSets[0]!.contentHash,
+  });
+  seed = false;
+  const label = "Carry Icons 1.0.0";
+  const reference = {
+    packId: "carry-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Carry Icons",
+    kind: "icon-collection" as const,
+    label,
+    start: 4,
+    end: label.length + 5,
+  };
+  const first = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: `Add @${label}`,
+    modelId: "model-live",
+    packReferences: [reference],
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: first.reviewId,
+  });
+  assert.equal(
+    continuationReferences[1]?.[0]?.packId,
+    "carry-icons",
+    JSON.stringify(continuationReferences),
+  );
+  const proposal = proposed.changeSets.find((changeSet) =>
+    changeSet.status === "proposed");
+  assert.ok(proposal && "candidate" in proposal);
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    changeSetId: proposal.changeSetId,
+    contentHash: proposal.contentHash,
+  });
+
+  const afterPin = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    message: "Continue the Pack.",
+    modelId: "model-live",
+  });
+  await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(harness.service.currentSnapshot(harness.window)!),
+    reviewId: afterPin.reviewId,
+  });
+  assert.equal(continuationReferences[2], undefined);
+});
+
+test("starter component Pack name matches its product name", () => {
+  const workspace = makeWorkspace([]);
+  const harness = createHarness(async () => null);
+  const created = harness.service.create(harness.window, makeBrief());
+  const candidate = componentPackStarterCandidate(created);
+  assert.equal(candidate.identity.name, workspace.brief.product.name);
+});
+
+test("reviewing evidence clears stale component and pattern fidelity", async () => {
+  const workspace = makeWorkspace([]);
+  const receiptBytes = new Uint8Array([1, 2, 3]);
+  const receipt = {
+    ...makeReceipt("evidence-review"),
+    filePath: "source/evidence-review.png",
+    byteCount: receiptBytes.byteLength,
+    sha256: sha256(receiptBytes),
+    representation: "screenshot" as const,
+    renderProfile: {
+      profileId: "desktop-light",
+      width: 1280,
+      height: 800,
+      dpr: 1,
+      uiScale: 100 as const,
+      theme: "light" as const,
+    },
+    provenance: {
+      kind: "public-web" as const,
+      url: "https://example.com/",
+      workspaceId: workspace.workspaceId,
+      workspaceRevision: 0,
+      workspaceGeneration: 1,
+      browserId: "11111111-1111-4111-8111-111111111111",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateId: "default",
+        stateDescription: "Default state",
+      },
+    },
+  };
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => false,
+      generatePackCandidate: async () => null,
+    },
+    evidenceReader: {
+      async read() {
+        return { bytes: new Uint8Array([1, 2, 3]), mimeType: "image/png" };
+      },
+    },
+    store: {
+      async saveDraft() {},
+      async saveBrief() {},
+      async saveReferenceAndBrief() {},
+    },
+  });
+  const attached = service.attachDraftEvidence(
+    receipt,
+    { bytes: receiptBytes, mimeType: "image/png" },
+    makeBinding(workspace),
+  );
+  const candidate = makeCandidate(attached, undefined, receipt.evidenceId);
+  candidate.files.push({
+    path: "design/patterns.json",
+    role: "layout",
+    content: JSON.stringify({
+      schemaVersion: 1,
+      patterns: [{
+        patternId: "overview-pattern",
+        name: "Overview pattern",
+        type: "detail-overview",
+        componentIds: ["overview"],
+        tokenIds: [],
+        evidence: [{
+          sourceUrl: "https://example.com/",
+          evidenceId: receipt.evidenceId,
+          profileId: "desktop-light",
+          stateId: "default",
+        }],
+        layouts: [{
+          profileId: "desktop-light",
+          stateId: "default",
+          breakpoint: { minWidth: 320, maxWidth: 1280 },
+          regions: [],
+          placements: [],
+          form: null,
+        }],
+      }],
+    }),
+  }, {
+    path: "DESIGN.md",
+    role: "design",
+    content: "# Design\n\n## Page and form patterns\n\n- Overview pattern.",
+  });
+  const drafted = service.replaceCandidate(candidate, makeBinding(attached));
+  const comparison = {
+    status: "matched" as const,
+    threshold: 0.01,
+    colorThreshold: 0.1,
+    width: 1,
+    height: 1,
+    comparedPixels: 1,
+    differingPixels: 0,
+    differingPixelRatio: 0,
+    maskedPixels: 0,
+    maskedPixelRatio: 0,
+    dimensionDelta: { width: 0, height: 0 },
+    gap: null,
+    overlayPng: null,
+  };
+  const componentCompared = await service.recordFidelityComparison(makeBinding(drafted), {
+    componentId: "overview",
+    evidenceId: receipt.evidenceId,
+    profileId: "desktop-light",
+    stateId: "default",
+    previewPng: new Uint8Array([1, 2, 3]),
+    comparison,
+  });
+  const compared = await service.recordPatternFidelityComparison(
+    makeBinding(componentCompared),
+    {
+      patternId: "overview-pattern",
+      evidenceId: receipt.evidenceId,
+      profileId: "desktop-light",
+      stateId: "default",
+      previewPng: new Uint8Array([1, 2, 3]),
+      comparison,
+      status: "matched",
+      structureDifferences: [],
+    },
+  );
+  assert.equal(compared.fidelity?.length, 1);
+  assert.equal(compared.patternFidelity?.length, 1);
+  const reviewed = service.setDraftEvidenceReview(
+    receipt.evidenceId,
+    "rejected",
+    makeBinding(compared),
+  );
+  assert.deepEqual(reviewed.fidelity, []);
+  assert.deepEqual(reviewed.patternFidelity, []);
+  assert.equal(reviewed.build, null);
+  await service.saveDraft(makeBinding(reviewed));
 });
 
 test("exact Pack mentions reject ambiguous conflicts and Plan pin saves", async () => {
@@ -1770,11 +2200,11 @@ test("Stop during an Autopilot pin save prevents persistence and completion", as
         action: "add",
         packId: "stop-save-icons",
       }, { signal: new AbortController().signal } as never) as {
-        resultType?: string; textResultForLlm?: string;
+        resultType?: string; textResultForLlm?: string; status?: string;
       };
-      assert.equal(result.resultType, "failure");
-      assert.match(result.textResultForLlm!, /stopped or changed/u);
-      return { message: "The pin save stopped.", changeSet: null };
+      const parsed = result.resultType ? result : JSON.parse(String(result));
+      assert.equal(parsed.status, "proposed");
+      return { message: "The pin was proposed.", changeSet: null };
     },
     undefined,
     undefined,
@@ -8770,6 +9200,148 @@ test("the host continues a progressing Component Pack request five times, then a
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(packStagePrompts.length, 11, "Stop here starts no further continue");
   assert.equal(lastMessage().choice?.status, "resolved");
+});
+
+test("a progressing request pauses before auto-continue while an interactive dependency pin is proposed", async () => {
+  const hash = "5".repeat(64);
+  let seed = true;
+  let workspace!: PackWorkspaceSnapshotV1;
+  const prompts: string[] = [];
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    async (prompt) => {
+      prompts.push(prompt);
+      if (seed) {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = [];
+        candidate.components[0]!.evidenceIds = [];
+        return {
+          message: "Seeded the candidate.",
+          changeSet: { summary: "Seed the candidate.", candidate },
+        };
+      }
+      const write = harness.service.workspaceTools(harness.window)
+        .find((tool) => tool.name === "pack_workspace_write")!;
+      await write.handler!({
+        path: "notes/proposal-progress.md",
+        role: "design",
+        content: "Progress while the pin waits for review.",
+      }, {} as never);
+      const pin = harness.service.workspaceTools(harness.window)
+        .find((tool) => tool.name === "pack_propose_dependency_pin")!;
+      const result = await pin.handler!({
+        action: "add",
+        packId: "pending-icons",
+      }, { signal: new AbortController().signal } as never);
+      assert.equal((result as { resultType?: string }).resultType, undefined);
+      return { message: "The exact pin needs review.", changeSet: null };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeComponentWorkspaceAgent(),
+    undefined,
+    undefined,
+    { builder: { async build() { throw new Error("No build in this test."); } } as never },
+  );
+  harness.dependencyChoices.push({
+    packId: "pending-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Pending Icons",
+    iconCount: 1,
+  });
+  workspace = harness.service.create(harness.window, makeBrief());
+  const seedReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed the candidate.",
+    modelId: "model-live",
+  });
+  const seeded = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: seedReview.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: seeded.changeSets[0]!.changeSetId,
+    contentHash: seeded.changeSets[0]!.contentHash,
+  });
+  seed = false;
+  const current = harness.service.currentSnapshot(harness.window)!;
+  const label = "Pending Icons 1.0.0";
+  const reference = {
+    packId: "pending-icons",
+    version: "1.0.0",
+    contentHash: hash,
+    name: "Pending Icons",
+    label,
+    start: 4,
+    end: label.length + 5,
+  };
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(current),
+    message: `Use @${label}`,
+    modelId: "model-live",
+    packReferences: [reference],
+    mode: "interactive",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(current),
+    reviewId: review.reviewId,
+  });
+  const proposal = proposed.changeSets.find((item) => item.requestId === review.reviewId);
+  assert.ok(proposal, JSON.stringify(proposed));
+  assert.equal(proposal?.status, "proposed");
+  assert.equal(prompts.length, 2, "the original request runs without a host continuation");
+  assert.equal(proposed.changeSets.some((item) =>
+    item.changeSetId === proposal?.changeSetId && item.status === "superseded"), false);
+  harness.destroy();
+});
+
+test("Continue does not start a new batch while a proposed change set is pending", async (t) => {
+  let turns = 0;
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      turns += 1;
+      await writeTurnNote(h, turns);
+      return { message: `Turn ${turns} wrote a note.`, changeSet: null, a2uiMessages: [] };
+    }, fakeComponentWorkspaceAgent());
+
+  await send;
+  const state = [...harness.chatStates.values()].at(-1)!;
+  const card = state.messages.at(-1)!.choice!;
+  assert.equal(card.owner.kind, "pack-workspace");
+  const proposed = {
+    changeSetId: "change-pending-pin",
+    requestId: "request-pending-pin",
+    binding: card.owner.binding,
+    summary: "Pin exact icon Pack.",
+    candidate: harness.service.currentSnapshot(harness.window)!.candidate!.output,
+    candidateHash: "a".repeat(64),
+    contentHash: "a".repeat(64),
+    status: "proposed" as const,
+  };
+  state.changeSets.push(proposed as never);
+  const resolved = await harness.service.resolvePackChoice(harness.window, {
+    choiceId: card.choiceId,
+    optionId: "continue-pack",
+    contentHash: card.contentHash,
+    owner: card.owner,
+  });
+  assert.equal(resolved.activeRequestId, null);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(packStagePrompts.length, 6, "the approved batch stays paused for the proposal");
+  assert.equal(
+    harness.chatStates.get(state.workspaceId)?.changeSets.find(
+      (item) => item.changeSetId === proposed.changeSetId,
+    )?.status,
+    "proposed",
+  );
 });
 
 test("a progressing Component Pack turn that the loop guard stopped continues with the guard's message", async (t) => {

@@ -760,7 +760,10 @@ export type PackCreatorDisposer = (() => void) & {
   startNew(kind?: PackIntakeStateV1["kind"]): Promise<boolean>;
   openIntake(): void;
   openList(): Promise<boolean>;
-  openAccepted(record: PackLibraryRecordV1 & { kind?: "components" | "icons" }): Promise<boolean>;
+  openAccepted(record: PackLibraryRecordV1 & {
+    name?: string;
+    kind?: "components" | "icons";
+  }): Promise<boolean>;
   activeAcceptedPack(): PackLibraryRecordV1 | null;
   requestDelete(id: string, name: string, usedByProjectCount?: number): void;
   requestDeleteCurrent(): void;
@@ -916,6 +919,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let acceptedPackSummaries = new Map<string, { name: string; kind: string }>();
   let acceptedPackDetails: AcceptedPackBrowserItemV1 | null = null;
   let acceptedPackLoadingId: string | null = null;
+  let acceptedPackPendingRecord: (PackLibraryRecordV1 & {
+    name?: string;
+    kind?: "components" | "icons";
+  }) | null = null;
   let acceptedPackError = "";
   let acceptedLibraryLoading = true;
   let acceptedLibraryGeneration = 0;
@@ -3691,7 +3698,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function refreshAcceptedLibrary(): Promise<void> {
     const token = ++acceptedLibraryGeneration;
     acceptedLibraryLoading = true;
-    acceptedPackLoadingId = null;
+    if (!acceptedPackPendingRecord) acceptedPackLoadingId = null;
     acceptedPackError = "";
     render();
     try {
@@ -3981,14 +3988,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
 
   async function openAcceptedPack(
-    record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
+    record: PackLibraryRecordV1 & { name?: string; kind?: "components" | "icons" },
   ): Promise<boolean> {
     options.onPackDestinationOpening?.();
     const token = ++acceptedPackOpenGeneration;
     acceptedPackLoadingId = `${record.packId}@${record.version}`;
+    acceptedPackPendingRecord = record;
     acceptedPackError = "";
     acceptedPackDetails = null;
     acceptedIconPackDetails = null;
+    options.onAcceptedPackChange?.(record);
     render();
     try {
       let loadedComponent: AcceptedPackBrowserItemV1 | null = null;
@@ -4016,6 +4025,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           throw new Error("The accepted icon Pack changed while it was being opened. Refresh the library and try again.");
         }
         acceptedIconPackDetails = loadedIcon;
+        acceptedPackPendingRecord = null;
         options.onAcceptedPackChange?.(loadedIcon.record);
         return true;
       }
@@ -4028,6 +4038,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           throw new Error("The accepted Pack changed while it was being opened. Refresh the library and try again.");
         }
         acceptedPackDetails = loadedComponent;
+        acceptedPackPendingRecord = null;
         options.onAcceptedPackChange?.(loadedComponent.record);
         acceptedLibraryComponentId = loadedComponent.components[0]?.componentId ?? "";
       }
@@ -4038,6 +4049,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     } catch (error) {
       if (!mounted || token !== acceptedPackOpenGeneration) return false;
       acceptedPackError = errorText(error);
+      acceptedPackPendingRecord = null;
+      options.onAcceptedPackChange?.(null);
       return false;
     } finally {
       if (mounted && token === acceptedPackOpenGeneration) {
@@ -4304,11 +4317,19 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const titleBlock = node("div");
     const title = node(
       "h1",
-      current?.brief.product.name ?? (createOpen ? "New Pack" : "Packs"),
+      acceptedPackDetails?.name ??
+        acceptedIconPackDetails?.manifest.identity.name ??
+        acceptedPackPendingRecord?.name ??
+        (acceptedPackPendingRecord
+          ? acceptedPackSummaries.get(
+              `${acceptedPackPendingRecord.packId}@${acceptedPackPendingRecord.version}:${acceptedPackPendingRecord.contentHash}`,
+            )?.name ?? acceptedPackPendingRecord.packId
+          : current?.brief.product.name ?? (createOpen ? "New Pack" : "Packs")),
     );
     title.tabIndex = -1;
     titleBlock.append(title);
-    if (!current && !iconSnapshot) {
+    if (!current && !iconSnapshot &&
+        !acceptedPackDetails && !acceptedIconPackDetails && !acceptedPackPendingRecord) {
       titleBlock.append(node(
         "p",
         createOpen
@@ -4340,7 +4361,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         "saved-versions",
       ));
     }
-    if (!current && !iconSnapshot && !createOpen) {
+    const activeAccepted = Boolean(acceptedPackDetails || acceptedIconPackDetails ||
+      acceptedPackPendingRecord);
+    if (activeAccepted && !current && !iconSnapshot && !createOpen) {
+      headerActions.append(actionButton("Back to Packs", () => {
+        void dispose.openList();
+      }, {
+        disabled: Boolean(busy),
+        focusKey: "back-to-packs",
+      }));
+    } else if (!current && !iconSnapshot && !createOpen) {
       headerActions.append(
         actionButton("Import ZIP", () => { void importPackExchangeZip(); }, {
           disabled: exchangeBusy || Boolean(busy),
@@ -6447,6 +6477,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function renderAcceptedLibrary(host: HTMLElement): void {
     const section = node("section", undefined, "pack-library-overview");
     section.setAttribute("aria-label", "Pack library");
+    const activeAcceptedRecord = acceptedIconPackDetails?.record ??
+      acceptedPackDetails?.record ?? acceptedPackPendingRecord;
     const loading = draftsLoading || iconDraftsLoading || acceptedLibraryLoading;
     const hasItems = savedDrafts.length > 0 || iconDrafts.length > 0 || acceptedPackRecords.length > 0;
     const hasErrors = Boolean(draftsError || iconDraftsError || acceptedPackError);
@@ -6533,6 +6565,24 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         focusKey: "retry-accepted-packs",
       }));
     }
+    if (activeAcceptedRecord && acceptedPackLoadingId &&
+        !acceptedPackDetails && !acceptedIconPackDetails) {
+      const status = node(
+        "p",
+        `Loading ${
+          acceptedPackSummaries.get(
+            `${activeAcceptedRecord.packId}@${activeAcceptedRecord.version}:${activeAcceptedRecord.contentHash}`,
+          )?.name ??
+          ("name" in activeAcceptedRecord && typeof activeAcceptedRecord.name === "string"
+            ? activeAcceptedRecord.name
+            : null) ??
+          activeAcceptedRecord.packId
+        }…`,
+        "pack-panel-hint",
+      );
+      status.setAttribute("role", "status");
+      section.append(status);
+    }
 
     if (!loading && !hasItems && !hasErrors) {
       const empty = node("div", undefined, "pack-library-empty");
@@ -6541,7 +6591,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         "A Pack keeps reusable product screens, controls, or icons together. Create one, review it, and save it for your demos.",
       ));
       section.append(empty);
-    } else if (hasItems) {
+    } else if (hasItems && !activeAcceptedRecord) {
       const list = node("ul", undefined, "pack-library-list");
       const acceptedByPackId = new Map<string, Array<typeof acceptedPackRecords[number]>>();
       for (const record of acceptedPackRecords) {
@@ -6605,27 +6655,31 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         if (draft.kind === "draft") {
           details.append(node("strong", draft.candidate?.name ?? draft.name));
           details.append(node("span", "Component Pack", "pack-library-kind"));
-          row.append(details, actionButton("Open", () => { void loadWorkspace(draft.workspaceId); }, {
+          const actions = node("div", undefined, "pack-library-row-actions");
+          actions.append(actionButton("Open", () => { void loadWorkspace(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-draft-${draft.workspaceId}`,
-          }));
-          row.append(deletePackControl(draft.workspaceId, draft.candidate?.name ?? draft.name));
+          }), deletePackControl(draft.workspaceId, draft.candidate?.name ?? draft.name));
+          row.append(details, actions);
           appendPackDeleteConfirmation(row, draft.workspaceId);
           appendSavedVersions(row, draft.packId ?? null, draft.candidate?.name ?? draft.name);
         } else if (draft.kind === "intake") {
           details.append(node("strong", draft.name));
           details.append(node("span", draft.intakeKind === "icons" ? "Icon collection setup" : "Pack setup", "pack-library-kind"));
-          row.append(details, actionButton("Open", () => { void openPackIntake(draft.intakeId); }, {
+          const actions = node("div", undefined, "pack-library-row-actions");
+          actions.append(actionButton("Open", () => { void openPackIntake(draft.intakeId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-pack-intake-${draft.intakeId}`,
           }), deletePackControl(draft.intakeId, draft.name));
+          row.append(details, actions);
           appendPackDeleteConfirmation(row, draft.intakeId);
         } else {
           details.append(node("strong", draft.name || "Unreadable Pack draft"));
           details.append(node("span", "Component Pack", "pack-library-kind"));
           details.append(node("span", "Needs attention", "pack-library-status"));
-          row.append(details, node("p", draft.diagnostic, "pack-notice-warning"));
-          row.append(deletePackControl(draft.workspaceId, draft.name || "Unreadable Pack draft"));
+          const actions = node("div", undefined, "pack-library-row-actions");
+          actions.append(deletePackControl(draft.workspaceId, draft.name || "Unreadable Pack draft"));
+          row.append(details, node("p", draft.diagnostic, "pack-notice-warning"), actions);
           appendPackDeleteConfirmation(row, draft.workspaceId);
         }
         list.append(row);
@@ -6639,18 +6693,24 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         details.append(node("span", "Icon collection", "pack-library-kind"));
         if (draft.status === "invalid") {
           details.append(node("span", "Needs attention", "pack-library-status"));
+          const actions = node("div", undefined, "pack-library-row-actions");
+          actions.append(deletePackControl(
+            draft.workspaceId,
+            draft.name || "Unreadable icon collection",
+          ));
           row.append(preview ?? details, ...(preview ? [details] : []), node(
             "p",
             draft.diagnostic ?? "This draft cannot be opened.",
             "pack-notice-warning",
-          ), deletePackControl(draft.workspaceId, draft.name || "Unreadable icon collection"));
+          ), actions);
           appendPackDeleteConfirmation(row, draft.workspaceId);
         } else {
-          row.append(preview ?? details, ...(preview ? [details] : []), actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
+          const actions = node("div", undefined, "pack-library-row-actions");
+          actions.append(actionButton("Open", () => { void loadIconCollection(draft.workspaceId); }, {
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-icon-draft-${draft.workspaceId}`,
-          }));
-          row.append(deletePackControl(draft.workspaceId, draft.name));
+          }), deletePackControl(draft.workspaceId, draft.name));
+          row.append(preview ?? details, ...(preview ? [details] : []), actions);
           appendPackDeleteConfirmation(row, draft.workspaceId);
           appendSavedVersions(row, draft.packId ?? null, draft.candidateName ?? draft.name);
         }
@@ -7235,6 +7295,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await cancelCreate();
       return !createOpen;
     }
+    acceptedPackOpenGeneration += 1;
+    acceptedPackLoadingId = null;
+    acceptedPackPendingRecord = null;
     acceptedPackDetails = null;
     acceptedIconPackDetails = null;
     render();
@@ -7242,13 +7305,26 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     return true;
   };
   dispose.openAccepted = async (
-    record: PackLibraryRecordV1 & { kind?: "components" | "icons" },
+    record: PackLibraryRecordV1 & { name?: string; kind?: "components" | "icons" },
   ) => {
-    if (busy || current || iconSnapshot || createOpen) return false;
+    if (busy) return false;
+    if (current || iconSnapshot || createOpen) {
+      current = null;
+      iconSnapshot = null;
+      createOpen = false;
+      resetWorkspaceEphemeralState();
+      options.onWorkspaceChange?.(null);
+    }
     return openAcceptedPack(record);
   };
   dispose.startNew = async (kind: PackIntakeStateV1["kind"] = "components") => {
     if (busy || current || iconSnapshot || createOpen) return false;
+    acceptedPackOpenGeneration += 1;
+    acceptedPackLoadingId = null;
+    acceptedPackPendingRecord = null;
+    acceptedPackDetails = null;
+    acceptedIconPackDetails = null;
+    options.onAcceptedPackChange?.(null);
     if (!options.getCopilotState().ready) {
       setNotice("Connect Copilot to continue setup.", true);
       render();
@@ -7276,10 +7352,23 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   };
   dispose.activeAcceptedPack = () =>
-    acceptedIconPackDetails?.record ?? acceptedPackDetails?.record ?? null;
+    acceptedIconPackDetails?.record ?? acceptedPackDetails?.record ??
+      acceptedPackPendingRecord;
   dispose.openIntake = () => {
     const intake = options.getPackIntakeState?.() ?? null;
-    if (current || iconSnapshot || !intake) return;
+    if (!intake) return;
+    if (current || iconSnapshot) {
+      current = null;
+      iconSnapshot = null;
+      resetWorkspaceEphemeralState();
+      options.onWorkspaceChange?.(null);
+    }
+    acceptedPackOpenGeneration += 1;
+    acceptedPackLoadingId = null;
+    acceptedPackPendingRecord = null;
+    acceptedPackDetails = null;
+    acceptedIconPackDetails = null;
+    options.onAcceptedPackChange?.(null);
     createOpen = true;
     selectedKind = intake.kind;
     iconMode = intake.kind === "icons";
@@ -7287,12 +7376,23 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   };
   dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 |
     PackIconCollectionBrowserSnapshotV2 | PackIconCollectionWorkspaceSnapshotV2) => {
+    acceptedPackOpenGeneration += 1;
+    acceptedPackLoadingId = null;
+    acceptedPackPendingRecord = null;
+    acceptedPackDetails = null;
+    acceptedIconPackDetails = null;
+    options.onAcceptedPackChange?.(null);
     generation += 1;
     iconGeneration += 1;
     if (
       (current && current.workspaceId !== snapshot.workspaceId) ||
       (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId)
-    ) resetWorkspaceEphemeralState();
+    ) {
+      current = null;
+      iconSnapshot = null;
+      resetWorkspaceEphemeralState();
+      options.onWorkspaceChange?.(null);
+    }
     if (snapshot.schemaVersion === 2) {
       if (current) current = null;
       if (iconSnapshot !== snapshot) installIconSnapshot(snapshot);

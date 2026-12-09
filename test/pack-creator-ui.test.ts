@@ -1419,6 +1419,60 @@ async function packRendererFunction(
   return context.result as (...args: unknown[]) => unknown;
 }
 
+test("Pack workspace refresh suppresses transient owner change notices", async () => {
+  const notices: string[] = [];
+  const context: Record<string, unknown> = {
+    packReferenceGeneration: 0,
+    packSnapshot: null,
+    packOwner: null,
+    packReferences: [],
+    packChatDraftGeneration: 0,
+    packChatDraftSaveTimer: null,
+    packView: "editor",
+    packChatWorkspaceSnapshot: null,
+    packChatState: null,
+    packChatWorkspaceId: "",
+    packChatReview: null,
+    packChatToolStatus: null,
+    packChatToolTaskId: null,
+    packIntakeState: null,
+    packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packScreen: true,
+    packNotice: "",
+    bindPackConversationWorkspace: () => {},
+    rendererErrorText: (error: unknown) => String(error),
+    disposePackCreator: {
+      showNotice: (message: string) => { notices.push(message); },
+    },
+    window: {
+      demoCreator: {
+        packWorkspace: {
+          owner: async () => ({
+            workspaceId: "replacement-workspace",
+            revision: 9,
+            ownerGeneration: 2,
+          }),
+        },
+      },
+      clearTimeout: () => {},
+    },
+    render: () => {},
+    refreshActivePackChatRequest: () => {},
+  };
+  const update = await packRendererFunction("updatePackWorkspace", context);
+
+  await update({
+    workspaceId: "workspace-a",
+    revision: 8,
+    candidate: null,
+  });
+
+  assert.deepEqual(notices, []);
+  assert.equal(context.packNotice, "");
+});
+
 test("Pack renderer refreshes and resets child conversations with the Pack workspace", async () => {
   let refreshes = 0;
   const controller = {
@@ -3642,6 +3696,20 @@ test("the library combines draft kinds and accepted Packs without showing intern
   assert.match(mounted.root.textContent, /Accepted · version 0\.1\.0/u);
   assert.doesNotMatch(mounted.root.textContent, /component-workspace-internal|icon-workspace-internal|sample-pack|[a-f0-9]{64}/u);
   assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
+  const componentRow = mounted.root.descendants().find((element) =>
+    element.className === "pack-library-item" && element.textContent.includes("Component draft"));
+  const iconRow = mounted.root.descendants().find((element) =>
+    element.className === "pack-library-item" && element.textContent.includes("Icon draft"));
+  assert.ok(componentRow);
+  assert.ok(iconRow);
+  for (const row of [componentRow, iconRow]) {
+    const actions = row.children.find((element) =>
+      element.className === "pack-library-row-actions");
+    assert.ok(actions);
+    assert.ok(actions.children.some((element) => element.textContent === "Open"));
+    assert.ok(actions.children.some((element) =>
+      element.className === "pack-library-delete"));
+  }
   mounted.dispose();
 });
 
@@ -3785,7 +3853,13 @@ test("accepted component and icon rows route clicks from trusted metadata", asyn
   await flushPromises();
   assert.equal(componentLoads, 1);
   assert.equal(iconLoads, 0);
-  assert.deepEqual(acceptedChanges, [componentRecord.packId]);
+  assert.deepEqual(acceptedChanges, [componentRecord.packId, componentRecord.packId]);
+  assert.equal(await mounted.dispose.openList(), true);
+  assert.deepEqual(acceptedChanges, [
+    componentRecord.packId,
+    componentRecord.packId,
+    null,
+  ]);
   const currentIconOpen = findByFocus(
     mounted.root,
     `open-library-pack-${iconRecord.packId}-${iconRecord.version}`,
@@ -3795,11 +3869,51 @@ test("accepted component and icon rows route clicks from trusted metadata", asyn
   await flushPromises();
   assert.equal(componentLoads, 1);
   assert.equal(iconLoads, 1);
-  assert.deepEqual(acceptedChanges, [componentRecord.packId, iconRecord.packId]);
+  assert.deepEqual(acceptedChanges, [
+    componentRecord.packId,
+    componentRecord.packId,
+    null,
+    iconRecord.packId,
+    iconRecord.packId,
+  ]);
   assert.equal(await mounted.dispose.openList(), true);
-  assert.deepEqual(acceptedChanges, [componentRecord.packId, iconRecord.packId, null]);
+  assert.deepEqual(acceptedChanges, [
+    componentRecord.packId,
+    componentRecord.packId,
+    null,
+    iconRecord.packId,
+    iconRecord.packId,
+    null,
+  ]);
   mounted.dispose();
   dependencies.resolve([]);
+});
+
+test("opening an accepted Pack renders its pending page and active record immediately", async () => {
+  const record = makeAcceptedPackRecord();
+  const loaded = deferred<AcceptedPackBrowserItemV1 | null>();
+  const acceptedChanges: Array<string | null> = [];
+  const mounted = createMounted({
+    onAcceptedPackChange: (item) => acceptedChanges.push(item?.packId ?? null),
+    listAcceptedPacks: async () => [record],
+    loadAcceptedPack: async () => loaded.promise,
+  });
+  await flushPromises();
+
+  const opening = mounted.dispose.openAccepted(record);
+  assert.deepEqual(mounted.dispose.activeAcceptedPack(), record);
+  assert.deepEqual(acceptedChanges, [record.packId]);
+  assert.match(mounted.root.textContent, /Reusable components/u);
+  assert.match(mounted.root.textContent, /Loading Reusable components…/u);
+  assert.doesNotMatch(mounted.root.textContent, /Accepted · version 0\.1\.0/u);
+  assert.equal(mounted.root.querySelectorAll(".pack-library-item").length, 0);
+
+  loaded.resolve(makeAcceptedPackDetails());
+  assert.equal(await opening, true);
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
+  assert.deepEqual(mounted.dispose.activeAcceptedPack(), record);
+  mounted.dispose();
 });
 
 test("Icon Pack library rows render local preview tiles without changing component rows", async () => {
@@ -4653,7 +4767,13 @@ test("active preview-only Pack Chat build keeps the Browser tab selected", async
 });
 
 test("reference browser layout hides once when Pack Editor is selected", async () => {
-  type TestBrowserRect = { x: number; y: number; width: number; height: number };
+  type TestBrowserRect = {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    zoom?: number;
+  };
   const calls: Array<{ bounds: TestBrowserRect; overlayEpoch: number }> = [];
   const frame = { hidden: false, style: {} as Record<string, string> };
   const viewport = {
@@ -4717,6 +4837,7 @@ test("reference browser layout hides once when Pack Editor is selected", async (
     { x: 0, y: 0, width: 0, height: 0 },
   );
   assert.equal(calls[1]!.overlayEpoch, 4);
+  assert.equal("zoom" in calls[1]!.bounds, false);
   assert.equal(frame.hidden, true);
 
   context.m1dBrowserTabActive = true;
@@ -4725,6 +4846,7 @@ test("reference browser layout hides once when Pack Editor is selected", async (
   await layout();
   assert.equal(calls.length, 4);
   assert.equal(calls[3]!.bounds.width, 0);
+  assert.equal("zoom" in calls[3]!.bounds, false);
 });
 
 test("idle Pack exit explicitly closes a shared browser after a pending operation", async () => {

@@ -4542,6 +4542,38 @@ test("SDK disconnect failures stay visible while the temporary session folder is
   }
 });
 
+test("aborted requests report cleanup failures only in diagnostics", async (t) => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const started = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = started.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.disconnectError = new Error("Detailed disconnect cleanup failure.");
+  const service = new CopilotService(directory.path, () => fake);
+  const logged = t.mock.method(console, "error", () => {});
+  try {
+    await service.check();
+    const request = service.generateDescriptionChat("Description.", "model-live");
+    await started.promise;
+    await service.abortCurrentRequest();
+    await assert.rejects(request, {
+      message: "The Copilot request was stopped.",
+    });
+    const diagnostics = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(diagnostics.length, 1);
+    assert.match(diagnostics[0].upstreamMessage, /Detailed disconnect cleanup failure/u);
+    assert.equal(logged.mock.calls.some((call) => call.arguments[0] === "Copilot session cleanup failed:"), true);
+  } finally {
+    sendGate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Copilot rejects a second request immediately while another request is in flight", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();

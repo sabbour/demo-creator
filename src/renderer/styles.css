@@ -10705,7 +10705,6 @@ svg.empty-state-icon {
     align-items: flex-start;
   }
 
-  .pack-library-row-actions,
   .pack-library-version {
     flex-wrap: wrap;
     justify-content: flex-start;

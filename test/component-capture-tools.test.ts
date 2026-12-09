@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chromium } from "playwright-core";
+import { chromium, type CDPSession } from "playwright-core";
 import {
   captureComponentBreakpoints,
   captureComponentFonts,
@@ -88,6 +88,41 @@ test("extracts measured values and font declarations from a local component fixt
       typeof fonts.declared[0].renderedFace === "string",
       JSON.stringify(fonts.declared[0]) + JSON.stringify(fonts.fontEvidence),
     );
+  });
+});
+
+test("font capture falls back when fonts.ready and CSS.enable stall", async (t) => {
+  await fixture(async (page) => {
+    await page.evaluate(`Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: {
+        ready: new Promise(function () {}),
+        check: function () { return false; },
+        forEach: function () {}
+      }
+    })`);
+    const context = page.context();
+    const realSession = await context.newCDPSession(page);
+    let detached = false;
+    t.mock.method(context, "newCDPSession", async () => ({
+      on: realSession.on.bind(realSession),
+      send: ((method: string, params?: Record<string, unknown>) =>
+        method === "CSS.enable"
+          ? new Promise(() => undefined)
+          : realSession.send(method as never, params as never)) as CDPSession["send"],
+      detach: async () => {
+        detached = true;
+        await realSession.detach();
+      },
+    }) as CDPSession);
+
+    const started = Date.now();
+    const result = JSON.parse(await captureComponentFonts(page, "#component"));
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 15_000 && elapsed < 22_000, `font capture took ${elapsed}ms`);
+    assert.equal(detached, true);
+    assert.equal(result.fontEvidence.source, "declared-font-stacks");
+    assert.ok(result.declared.length > 0);
   });
 });
 
@@ -427,6 +462,38 @@ test("captureComponentSnapshot keeps form fields with full styles and neutral sy
     assert.match(snapshotText, /Sample Subscription/u);
     assert.match(snapshotText, /Sample Directory/u);
   } finally {
+    await browser.close();
+  }
+});
+
+test("layout snapshot skips a child frame whose body read stalls", async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    await page.setContent(`<!doctype html>
+      <main id="page" data-region-role="page">
+        <iframe id="child" srcdoc="<main data-region-role='content'>Child</main>"></iframe>
+      </main>`);
+    const child = page.frames().find((frame) => frame !== page.mainFrame())!;
+    await child.locator("body").waitFor();
+    const originalLocator = child.locator.bind(child);
+    t.mock.method(child, "locator", (selector: string) => {
+      const locator = originalLocator(selector);
+      if (selector === "body") {
+        t.mock.method(locator, "evaluate", async () => new Promise(() => undefined));
+      }
+      return locator;
+    });
+
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const snapshot = captureComponentSnapshot(page, "#page", "layout");
+    await Promise.resolve();
+    t.mock.timers.tick(5_000);
+    const result = JSON.parse(await snapshot);
+    assert.equal(result.regions[0].regionId, "page");
+    assert.equal(result.frames, undefined);
+  } finally {
+    t.mock.timers.reset();
     await browser.close();
   }
 });

@@ -3220,6 +3220,100 @@ test("Pack Chat failed builds render one retry card and hide the raw live notice
   assert.equal(retries, 1);
 });
 
+test("Pack Chat Retry preserves the failed message Pack references", () => {
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const references = [{
+    packId: "icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Icons",
+    kind: "icon-collection" as const,
+    label: "Icons @ 1.0.0",
+    start: 4,
+    end: 20,
+  }];
+  const prepareCalls: unknown[][] = [];
+  const snapshot = {
+    workspaceId: "workspace",
+    revision: 1,
+    kind: "icon-collection",
+    brief: { product: { name: "Azure Icons" } },
+    assets: [],
+    creationTask: null,
+  };
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: snapshot,
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: snapshot.workspaceId,
+      draft: "",
+      messages: [{
+        messageId: "message-failed",
+        role: "user",
+        status: "failed",
+        requestId: "failed-request",
+        text: "Use @Icons @ 1.0.0",
+        createdAt: "2026-12-09T19:00:00.000Z",
+        packReferences: references,
+      }],
+      changeSets: [],
+    },
+    packChatNotice: "",
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    shouldCollapsePackChatFailure: () => false,
+    currentPackOriginApprovalScope: () => null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: (_icon: string, title: string) => new FakeElement(title),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: (label: string, action: () => unknown) => new FakeElement(label, action),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: (...args: unknown[]) => { prepareCalls.push(args); },
+    preparePackIntakeMessage: () => {},
+    rendererErrorText,
+    chatMessageInput: { value: "", focus() {} },
+    queuePackChatDraftSave: () => {},
+    resizeChatComposer: () => {},
+    composerValueBeforeInput: "",
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+
+  render(0, true);
+  chatHistory.find("Retry")?.action?.();
+
+  assert.deepEqual(prepareCalls, [[
+    "Use @Icons @ 1.0.0",
+    true,
+    undefined,
+    undefined,
+    references,
+  ]]);
+});
+
 test("Pack Chat suggestions fill the composer without sending", () => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");

@@ -646,3 +646,11 @@ test("error text keeps host-made Pack IDs and still scrubs raw GUIDs", () => {
   assert.match(text, /evidence-ccfadf85-4dcb-44c1-9d3e-cb757169202f/u);
   assert.doesNotMatch(text, /6f1c2a9e-1b2c-4d3e-8f90-123456789abc/u);
 });
+
+test("error text strips ANSI styling without changing loopback ports", () => {
+  const text = redactErrorText(
+    "page.goto: net::ERR_CONNECTION_REFUSED at \u001b[2mhttp://127.0.0.1:54202\u001b[22m",
+  );
+  assert.match(text, /http:\/\/127\.0\.0\.1:54202/u);
+  assert.doesNotMatch(text, /\u001b|\[2m|\[22m/u);
+});

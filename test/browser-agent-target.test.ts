@@ -81,6 +81,89 @@ test("a browser stays marked as opening until the agent open finishes, and its o
   assert.deepEqual(closes, [["agent-browser", true]]);
 });
 
+test("a newly opened target can be discarded after CDP connection failure", async () => {
+  const owner = {
+    token: { kind: "pack", id: "pack-1", generation: 1 },
+    assertCurrent: async () => {},
+    open: async () => ({ kind: "ready" as const, browserId: "agent-browser" }),
+  };
+  const closes: Array<[string, boolean | undefined]> = [];
+  const controller = {
+    ownedControlTarget: () => null,
+    listOwnedTabs: () => [],
+    navigateReference: async () => {},
+    waitForAgentHandoff: async () => {},
+    returnControlForAgent: async () => {},
+    stateV3: async () => ({ kind: "ready" as const, controlState: "manual" as const, controlEpoch: 1 }),
+    agentControlTarget: () => ({ browserId: "agent-browser", port: 54202 }),
+    ownedControlTargetAddress: () => "https://iconcloud.design/",
+    ownedControlTargetNavigationPending: () => false,
+    close: async (_window: unknown, browserId: string, explicit?: boolean) => {
+      closes.push([browserId, explicit]);
+      return { kind: "closed" as const };
+    },
+  };
+  const session = new BrowserSession({
+    controller: controller as never,
+    window: {} as never,
+    packOwners: {} as never,
+    projectOwners: {} as never,
+    isSharing: () => false,
+  });
+  session.resolveOwner = async () => owner as never;
+
+  const target = await session.openTarget(
+    "https://iconcloud.design/",
+    owner.token as never,
+    () => true,
+  );
+  await target.discard?.();
+
+  assert.deepEqual(closes, [["agent-browser", true]]);
+});
+
+test("a reused target can be discarded after CDP connection failure", async () => {
+  const owner = {
+    token: { kind: "pack", id: "pack-1", generation: 1 },
+    assertCurrent: async () => {},
+    open: async () => assert.fail("The existing target should be reused."),
+  };
+  const closes: Array<[string, boolean | undefined]> = [];
+  const controller = {
+    ownedControlTarget: () => ({ browserId: "author-browser", port: 54202 }),
+    ownedControlTargetAddress: () => "https://iconcloud.design/",
+    listOwnedTabs: () => [],
+    navigateReference: async () => {},
+    waitForAgentHandoff: async () => {},
+    returnControlForAgent: async () => {},
+    stateV3: async () => ({ kind: "ready" as const, controlState: "manual" as const, controlEpoch: 1 }),
+    agentControlTarget: () => ({ browserId: "author-browser", port: 54202 }),
+    ownedControlTargetNavigationPending: () => false,
+    close: async (_window: unknown, browserId: string, explicit?: boolean) => {
+      closes.push([browserId, explicit]);
+      return { kind: "closed" as const };
+    },
+  };
+  const session = new BrowserSession({
+    controller: controller as never,
+    window: {} as never,
+    packOwners: {} as never,
+    projectOwners: {} as never,
+    isSharing: () => false,
+  });
+  session.resolveOwner = async () => owner as never;
+
+  const target = await session.openTarget(
+    "https://iconcloud.design/icons",
+    owner.token as never,
+    () => true,
+  );
+  await target.discard?.();
+
+  assert.equal(target.reused, true);
+  assert.deepEqual(closes, [["author-browser", true]]);
+});
+
 test("native handoff ignores transient blank pages and runs returnControl only after settled origin approval", async () => {
   let address: string | null = "about:blank";
   const checked: string[] = [];

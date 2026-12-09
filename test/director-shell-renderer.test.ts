@@ -2053,6 +2053,106 @@ test("accepted Pack picker and pill controls are left aligned and separate", () 
   assert.match(css, /\.chat-mention-chip \{[^}]*border: 1px solid var\(--colorBrandStroke2\);/s);
 });
 
+test("Chief Director active Pack mention row keeps focus and inserts the pill on click", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  let declaration = "";
+  const visit = (current: ts.Node): void => {
+    if (ts.isVariableDeclaration(current) && current.name.getText(file) === "renderMentionPicker") {
+      declaration = current.parent.parent.getText(file);
+      return;
+    }
+    ts.forEachChild(current, visit);
+  };
+  visit(file);
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const choice = {
+    packId: "pack-icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Fluent icons",
+    kind: "icon-collection" as const,
+  };
+  const listeners = new Map<string, Array<(event: { preventDefault(): void }) => void>>();
+  const control = {
+    id: "",
+    attributes: new Map<string, string>(),
+    addEventListener(name: string, listener: (event: { preventDefault(): void }) => void) {
+      const current = listeners.get(name) ?? [];
+      current.push(listener);
+      listeners.set(name, current);
+    },
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    },
+  };
+  const controls: typeof control[] = [];
+  const picker = {
+    hidden: false,
+    replaceChildren(...children: typeof control[]) {
+      controls.splice(0, controls.length, ...children);
+    },
+    querySelector() {
+      return controls.find((item) => item.attributes.get("aria-selected") === "true") ?? null;
+    },
+  };
+  const textarea = {
+    value: "@",
+    selectionStart: 1,
+    setAttribute() {},
+    removeAttribute() {},
+    focus() {},
+    setSelectionRange() {},
+  };
+  const mentions = new Map<string, Array<typeof choice & { label: string; start: number; end: number }>>();
+  const context = {
+    acceptedPackItemLabel: () => "4 icons",
+    acceptedPackKindLabel: () => "Icon Pack",
+    acceptedPackReferenceKey: (item: typeof choice) =>
+      `${item.packId}@${item.version}:${item.contentHash}`,
+    acceptedPackReferenceLabel: () => "Fluent icons 1.0.0",
+    activeDraftKey: "director:unselected",
+    activeMentionValue: "",
+    button: (_label: string, action: (event?: unknown) => void) => {
+      const controlCopy = { ...control };
+      controlCopy.attributes = new Map();
+      controlCopy.addEventListener = control.addEventListener;
+      controlCopy.setAttribute = control.setAttribute;
+      controlCopy.addEventListener("click", action);
+      return controlCopy;
+    },
+    directorDrafts: new Map<string, string>(),
+    directorPackMentionChoices: [choice],
+    directorPackReferenceMentions: mentions,
+    directorMentionValues: () => [choice],
+    fluentIconElement: () => ({}),
+    fluentTextElement: () => ({}),
+    mentionPicker: picker,
+    mentionInsertionStart: 0,
+    mentionInsertionEnd: 1,
+    renderDirectorPackReferencePills: () => {},
+    textarea,
+    updateFluentButton() {},
+  };
+  runInNewContext(`${code}; globalThis.renderMentionPicker = renderMentionPicker;`, context);
+  const render = (context as Record<string, unknown>).renderMentionPicker;
+  assert.equal(typeof render, "function");
+  (render as () => void)();
+
+  let prevented = false;
+  for (const listener of listeners.get("mousedown") ?? []) {
+    listener({ preventDefault: () => { prevented = true; } });
+  }
+  assert.equal(prevented, true);
+  for (const listener of listeners.get("click") ?? []) listener({ preventDefault() {} });
+
+  assert.equal(textarea.value, "@Fluent icons 1.0.0 ");
+  assert.equal(mentions.get("director:unselected")?.[0]?.packId, choice.packId);
+});
+
 test("Director creation details and hierarchy use the prototype layouts", () => {
     const source = readFileSync("src/renderer/index.ts", "utf8");
     const css = readFileSync("src/renderer/styles.css", "utf8");

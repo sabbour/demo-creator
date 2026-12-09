@@ -17,7 +17,7 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
@@ -1507,14 +1507,22 @@ function message(error: unknown): string {
 }
 
 function logSynchronousProcessDiagnostic(
-  event: "uncaught-exception" | "unhandled-rejection" | "child-process-gone",
+  event: "before-quit" | "uncaught-exception" | "unhandled-rejection" | "child-process-gone",
   details: Record<string, string | number> = {},
 ): void {
-  console.error(JSON.stringify({
+  const line = JSON.stringify({
     timestamp: new Date().toISOString(),
     event,
     ...details,
-  }));
+  });
+  console.error(line);
+  try {
+    const diagnosticsDirectory = path.join(app.getPath("userData"), "diagnostics");
+    mkdirSync(diagnosticsDirectory, { recursive: true });
+    appendFileSync(path.join(diagnosticsDirectory, "process-events.jsonl"), `${line}\n`, "utf8");
+  } catch {
+    // The original diagnostic must still reach stderr when local storage is unavailable.
+  }
 }
 
 function showOpenDialog(options: Electron.OpenDialogOptions): Promise<Electron.OpenDialogReturnValue> {
@@ -1814,6 +1822,11 @@ function createWindow(): void {
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
     isTargetVisible: (browserId) =>
       referenceBrowser.ownedControlTargetVisible(window as ReferenceBrowserWindow, browserId),
+    isTargetNavigationPending: (browserId) =>
+      referenceBrowser.ownedControlTargetNavigationPending(
+        window as ReferenceBrowserWindow,
+        browserId,
+      ),
     getOwnerToken: browserOwnerToken,
     userDataDirectory: app.getPath("userData"),
     permissionService: permissions,
@@ -2495,8 +2508,8 @@ const directorCreation = new DirectorCreationService({
         kind: reference.kind,
         label: reference.label ?? `${reference.name} ${reference.version}`,
         ...(reference.summary ? { summary: reference.summary } : {}),
-        start: 0,
-        end: 0,
+        start: proposal.approvedRequest.length,
+        end: proposal.approvedRequest.length,
       }));
       if (JSON.stringify(saved.packReferences ?? []) === JSON.stringify(packReferences)) return;
       await packStore.saveChat({
@@ -3972,6 +3985,9 @@ if (hasSingleInstanceLock) {
     }
   });
   app.on("before-quit", (event) => {
+    logSynchronousProcessDiagnostic("before-quit", {
+      reason: closing ? "shutdown-complete" : quitRequested ? "quit-requested" : "application-quit",
+    });
     if (closing) {
       return;
     }

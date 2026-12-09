@@ -93,16 +93,24 @@ function renderDependencies(
     element("p", "component-pack-muted",
       "Use exact accepted icon Pack versions. Every icon is bundled into the finished Pack."));
   heading.append(title, button("Add dependency", () => {
-    const picker = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
-    picker.append(element("span", "component-pack-muted", "Loading accepted icon Packs…"));
+    const picker = element("div", "component-pack-queue");
+    const loading = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
+    loading.append(element("span", "component-pack-muted", "Loading accepted icon Packs…"));
+    picker.append(loading);
     page.append(picker);
     void dependencies.then((choices) => {
       picker.replaceChildren();
       if (!choices.length) {
-        picker.append(element("span", "component-pack-muted", "No accepted icon Packs are available."));
+        const empty = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
+        empty.append(element("span", "component-pack-muted", "No accepted icon Packs are available."));
+        picker.append(empty);
         return;
       }
       for (const choice of choices) {
+        const row = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
+        const copy = element("div", "component-pack-queue-copy");
+        copy.append(element("strong", "", `${choice.name} · ${choice.version}`),
+          element("span", "component-pack-muted", `${choice.iconCount} icons`));
         const selected = model.dependencies.some((pin) => pin.packId === choice.packId &&
           pin.version === choice.version && pin.contentHash === choice.contentHash);
         const add = button(selected ? "Pinned" : "Pin", () => {
@@ -117,12 +125,14 @@ function renderDependencies(
           ]);
         }, "component-pack-link");
         add.disabled = selected || !options.onSetDependencies;
-        picker.append(element("strong", "", `${choice.name} · ${choice.version}`),
-          element("span", "component-pack-muted", `${choice.iconCount} icons`), add);
+        row.append(copy, add);
+        picker.append(row);
       }
     }).catch((error) => {
-      picker.replaceChildren(element("span", "component-pack-notice-error",
+      const failure = element("div", "component-pack-queue-row component-pack-queue-row-no-badge");
+      failure.append(element("span", "component-pack-notice-error",
         error instanceof Error ? error.message : "The accepted icon Packs could not be loaded."));
+      picker.replaceChildren(failure);
     });
   }, "component-pack-link"));
   page.append(heading);

@@ -376,6 +376,38 @@ test("closing the active Browser tab preserves the tab for its closed state", as
   }
 });
 
+test("selecting Pack Editor resets the last hidden Browser layout key", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "selectPackViewTab");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const context = {
+    canvasTabSelectionSequence: 0,
+    m1dBrowserTabActive: true,
+    m1dLastHiddenBrowserLayoutKey: "browser-1\0old" as string | null,
+    packView: "editor",
+    suppressCanvasAutoFollow: () => {},
+    leaveBrowserBeforeCanvasChange: (change: () => void) => change(),
+    renderCanvasHost: () => {},
+    syncPanelLayout: () => {},
+    updateHeader: () => {},
+    document: {
+      getElementById: () => ({ focus: () => {} }),
+    },
+  };
+  const select = runInNewContext(`${code}; selectPackViewTab`, context) as
+    (target: "editor") => void;
+
+  select("editor");
+
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.m1dLastHiddenBrowserLayoutKey, null);
+});
+
 test("an agent-closed Browser keeps the current canvas selected", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -615,7 +647,7 @@ test("layout follows scroll and view changes without exposing a hidden surface",
     getClientRects: () => [1],
     getBoundingClientRect: () => ({ x: 20, y: 0, width: 40, height: 40 })
   };
-  const calls: Array<{ width: number; height: number; zoom: number; sequence: number }> = [];
+  const calls: Array<{ width: number; height: number; zoom?: number; sequence: number }> = [];
   const context = {
     m1dReferenceBrowserState: { kind: "ready", browserId: "browser", overlayEpoch: 0 },
     m1dLastHiddenBrowserLayoutKey: null as string | null,
@@ -653,9 +685,9 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   const run = runInNewContext(`${code}; layoutM1dReferenceBrowser`, context) as () => Promise<void>;
   await run();
   assert.deepEqual(Object.keys(calls[0] ?? {}).sort(),
-    ["height", "overlayEpoch", "sequence", "width", "x", "y", "zoom"]);
+    ["height", "overlayEpoch", "sequence", "width", "x", "y"]);
   assert.equal(calls[0]?.height, 0);
-  assert.equal(calls[0]?.zoom, 0);
+  assert.equal("zoom" in (calls[0] ?? {}), false);
   viewport = null;
   await run();
   assert.equal(calls.length, 1);
@@ -783,7 +815,7 @@ test("the shared pane opens under the active Project or Pack owner", async () =>
   test("production wiring resolves an owned manual browser for author viewport changes", async () => {
     const source = await readFile("src/main/app.ts", "utf8");
     assert.match(source,
-      /getTarget:\s*\(\)\s*=>\s*referenceBrowser\.ownedControlTarget\(window as ReferenceBrowserWindow\)/u);
+      /getTarget:\s*\([^)]*\)\s*=>\s*referenceBrowser\.ownedControlTarget\(\s*window as ReferenceBrowserWindow(?:,\s*selectedBrowserId)?\s*\)/u);
     assert.doesNotMatch(source,
       /getTarget:\s*\(\)\s*=>\s*referenceBrowser\.agentControlTarget/u);
   });

@@ -889,6 +889,46 @@ test("a freshly downloaded icon Pack builds, previews, and accepts without a rig
   );
   assert.ok(safetyEvidence);
   assert.match(new TextDecoder().decode(safetyEvidence!.bytes), /"result":"skipped".*Unsafe page icon/u);
+
+  const packageKey = createHash("sha256").update(new TextEncoder().encode(JSON.stringify([
+    accepted.packId,
+    accepted.version,
+  ]))).digest("hex");
+  const packageDirectory = path.join(
+    context.root,
+    "user-data",
+    "pack-library",
+    "packages",
+    packageKey,
+  );
+  context.library.loadIconCollection = async () => {
+    throw new Error("Accepted summary must not load the full icon package.");
+  };
+  const summary = await context.service.loadAcceptedSummary(accepted.packId, accepted.version);
+  assert.equal(summary?.manifest.assetCount, 1);
+  assert.equal(summary?.skippedAssetCount, 1);
+  const page = await context.service.safetyPage({
+    packId: accepted.packId,
+    version: accepted.version,
+    contentHash: accepted.contentHash,
+    page: 1,
+  });
+  assert.equal(page.total, 1);
+  assert.equal(page.rows[0]?.name, "Skipped icon");
+  await rm(path.join(packageDirectory, "manifest.yaml"));
+  await rm(path.join(packageDirectory, "checks", "asset-safety.json"));
+  const cachedSummary = await context.service.loadAcceptedSummary(
+    accepted.packId,
+    accepted.version,
+  );
+  const cachedPage = await context.service.safetyPage({
+    packId: accepted.packId,
+    version: accepted.version,
+    contentHash: accepted.contentHash,
+    page: 1,
+  });
+  assert.deepEqual(cachedSummary, summary);
+  assert.deepEqual(cachedPage, page);
 });
 
 test("a passing icon rebuild clears earlier blocked findings", async (t) => {

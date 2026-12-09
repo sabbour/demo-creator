@@ -3096,13 +3096,19 @@ export class CopilotService {
       }
       if (cleanupErrors.length > 0) {
         console.error("Copilot session cleanup failed:", { requestId: runId, errors: cleanupErrors });
-        if (generationFailed) {
-          throw new AggregateError(
-            [generationError, ...cleanupErrors],
-            `${errorMessage(generationError)} Copilot session cleanup also failed. Try again.`
-          );
+        if (this.abortRequested) {
+          await Promise.allSettled(cleanupErrors.map((error) =>
+            this.diagnostics.record(error, runId, "send", { taskName, modelId })
+          ));
+        } else {
+          if (generationFailed) {
+            throw new AggregateError(
+              [generationError, ...cleanupErrors],
+              `${errorMessage(generationError)} Copilot session cleanup also failed. Try again.`
+            );
+          }
+          throw new AggregateError(cleanupErrors, "Copilot session cleanup failed. Try again.");
         }
-        throw new AggregateError(cleanupErrors, "Copilot session cleanup failed. Try again.");
       }
     }
   }

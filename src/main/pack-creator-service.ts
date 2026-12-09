@@ -856,8 +856,8 @@ export class PackCreatorService {
         build: null,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       } : {}),
-      fidelity,
-      patternFidelity,
+      fidelity: candidate ? [] : fidelity,
+      patternFidelity: candidate ? [] : patternFidelity,
     });
     return this.currentSnapshot();
   }

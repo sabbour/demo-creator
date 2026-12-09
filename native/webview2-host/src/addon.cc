@@ -1726,8 +1726,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
               EmitDiagnostic("load", "frame-navigation-starting", std::nullopt, "", "", -1, -1,
                              nullptr, hasDiagnosticNavigationId ? diagnosticNavigationId : 0,
                              "frame");
-              if (authorReferenceEnabled_ && SUCCEEDED(uriResult) &&
-                  IsHttpAuthorUri(uri)) {
+              const bool allowFrame = authorReferenceEnabled_ && SUCCEEDED(uriResult) && uri &&
+                  (IsHttpAuthorUri(uri) ||
+                   wcscmp(uri, L"about:blank") == 0 ||
+                   wcscmp(uri, L"about:srcdoc") == 0);
+              if (allowFrame) {
                 if (!AdvancePageRevision(false)) {
                   CoTaskMemFree(uri);
                   return args->put_Cancel(TRUE);
