@@ -299,6 +299,7 @@ import {
 } from "./capture-content.js";
 import { callPathOf } from "./call-path.js";
 import { renderSafeSvg } from "./safe-media.js";
+import { packCaptureCoordinator } from "./pack-capture-coordinator.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -5006,8 +5007,12 @@ export class PackCreatorWorkspaceService {
       },
       defer: "never",
       skipPermission: true,
-      handler: async (raw, invocation) => this.runWorkspaceToolInOrder(window, async () => {
-        const signal = invocation.signal;
+      handler: async (raw, invocation) => {
+        const workspaceId = this.requireWorkspace(window).service.currentSnapshot().workspaceId;
+        return packCaptureCoordinator.run(`pack:${workspaceId}`, {
+          signal: invocation.signal,
+          timeoutMs: 10_000,
+          run: async (signal) => this.runWorkspaceToolInOrder(window, async () => {
         const assertNotStopped = () => {
           if (signal?.aborted) throw new Error("The Pack capture stopped.");
         };
@@ -5149,6 +5154,8 @@ export class PackCreatorWorkspaceService {
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             assertNotStopped();
+            // Once evidence is in the draft, commit it even if Stop races with the save.
+            // The coordinator keeps the Pack blocked until this save settles.
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const missingReadOnlyOpenSignal = Boolean(
@@ -5173,7 +5180,6 @@ export class PackCreatorWorkspaceService {
             });
             assertNotStopped();
             await this.saveComponentWorkspaceForAgent(window, workspace);
-            assertNotStopped();
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
@@ -5202,7 +5208,9 @@ export class PackCreatorWorkspaceService {
             resultType: "failure" as const,
           };
         }
-      }),
+          }),
+        });
+      },
     }];
   }
 
@@ -7949,6 +7957,7 @@ export class PackCreatorWorkspaceService {
       continuation.stopped = true;
       if (active && (active.review.reviewId === request.requestId || active.continuationOf === request.requestId)) {
         this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
+        await packCaptureCoordinator.stop(`pack:${request.binding.workspaceId}`);
         active.controller.abort();
         this.activePackChatRequests.delete(window);
         this.publishActivePackChatRequest(window);
@@ -7966,6 +7975,7 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack Chat request changed before it could stop.");
     }
     this.options.downloadSources?.cancelActiveForPack(request.binding.workspaceId);
+    await packCaptureCoordinator.stop(`pack:${request.binding.workspaceId}`);
     active.controller.abort();
     if (active.workspace.kind === "icons" && active.requestedDownload) {
       const snapshot = active.workspace.service.currentSnapshot(window);

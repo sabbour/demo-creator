@@ -19,6 +19,7 @@ import {
   type CaptureFrameOriginCheck,
   type CaptureScope,
 } from "./capture-frames.js";
+import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
 
 export const componentCaptureToolNames = [
   "browser_component_styles",
@@ -79,10 +80,19 @@ async function boundedCaptureOperation<T>(
   timeoutMs: number,
   description: string,
 ): Promise<T> {
+  trackCaptureDrain(operation);
+  const signal = currentCaptureSignal();
+  throwIfCaptureStopped();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(
+      signal.reason instanceof Error ? signal.reason : new Error("The Pack capture stopped."),
+    ), { once: true });
+  });
   try {
     return await Promise.race([
       operation,
+      stopped,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error(`The ${description} timed out.`)), timeoutMs);
       }),

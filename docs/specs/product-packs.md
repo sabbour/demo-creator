@@ -14,6 +14,10 @@ Acceptance is Planned.
 See [Accepted Pack References in chat](#accepted-pack-references-in-chat--proposed).
 Acceptance checks are Planned.
 
+**Status of Component Pack capture limits and recovery:** Accepted on
+2026-12-09. See [Capture limits and recovery](#capture-limits-and-recovery).
+Performance targets are Proposed. Acceptance checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -621,6 +625,48 @@ be placed. The editor review queue lists agent captures so the author can
 accept or reject each one. Auto-masked evidence counts for
 [coverage](#pack-53--coverage-and-completion) and fidelity. It cannot be
 sent to a model: Send still requires author review and model-use consent.
+
+##### Capture limits and recovery
+
+- Run one active capture at a time per Component Pack, across all its
+  browser tabs. Allow at most two requests to wait for that Pack. When both
+  waiting slots are full, reject new requests with a busy message. Do not
+  start or save a rejected request.
+  Start the capture budget when execution begins, not when the request enters
+  the queue. Keep the existing deadlines where they apply: 5 seconds for
+  browser actions, 15 seconds for component reads, and 10 seconds for
+  screenshots.
+- On timeout or **Stop**, cancel the underlying capture. **Stop** also removes
+  all waiting requests. Keep the Pack blocked until Demo Creator confirms
+  that the underlying work ended and cleanup finished. A timeout or
+  cancellation response does not free the slot. Never replay interrupted
+  work automatically.
+- Save captures under the existing source binding and redaction rules. A
+  capture is complete when its save commits durably to the Pack draft, even if
+  **Stop** races with the save or the caller never receives confirmation.
+  If cancellation wins before commit, discard the result and leave the work
+  unfinished. On resume, use fresh browser bindings and the saved draft to
+  run only unfinished work. Reuse valid saved evidence with its review
+  status. The Pack still needs all required evidence under
+  [PACK-53](#pack-53--coverage-and-completion) before acceptance.
+
+**Proposed engineering performance targets:** Sampling is **Planned**. These
+targets measure the capture implementation and do not gate Pack acceptance.
+Use the same test setup, Pack, and capture workload for each run. After
+warm-up, time the same local interactions from input to visible response with
+a full waiting queue. Measure from **Stop** until Demo Creator confirms cleanup
+and the queue is empty. Record app and capture memory at the same point after
+cleanup in each run.
+
+- While capture runs, at least 95% of local interactions produce a visible
+  response within 250 ms.
+- Within 2 seconds of **Stop**, the active capture has ended and finished
+  cleanup, and no capture requests remain queued for the Pack.
+- Memory use after cleanup does not grow steadily across repeated runs of
+  the same Pack.
+
+Separate-process capture is a fallback if the capture implementation cannot
+meet these targets. The execution architecture remains undecided.
 
 #### PACK-50 — Design record and reusable components
 
@@ -2895,6 +2941,9 @@ late result after Stop, owner replacement, or window close.
 | PACK-48 applies the complete Component Pack workflow from a short request. | Send a short request that references an Icon Pack. Verify that the assembled profile and task prompt require all captures in the Pack's profile matrix, automatic masking, build and repair below 1%, percentage reports, automatic Icon Pack reuse, and no protected action without the author. | Planned |
 | PACK-49 restricts capture to its permitted scope. | On a controlled page, capture styles, the loaded font, component parts, hover/focus/open states, and layouts at declared widths. Verify viewport restoration. Test an unapproved site, stale document, revoked share, Stop, over-limit read, and simulated private values. Require no unauthorized content in model, workspace, or Pack, and no capture credit for truncated output. | Local Chromium fixture tests cover bounded values, fonts, filtered structure, hover/focus/open restoration, responsive widths, viewport restoration, and redaction of form values. Unapproved-site, stale-share, Stop, live privacy, and over-limit integration cases remain Planned. |
 | PACK-49 masks agent captures before they count as reviewed. | On a controlled page with account, email, tenant, and form text in the top page and a readable frame, capture with `pack_capture_evidence`. Verify opaque masks over each region, mask metadata in the receipt, `pending` when detection fails, a visible frame is unreadable, or the page moves, and accept and reject from the editor review queue. Verify that Send still refuses auto-masked evidence. | Local Chromium fixture tests cover masks in the top page and a readable frame, the pending fallbacks, gate and fidelity acceptance, reject, and Send refusal. Live acceptance remains Planned. |
+| PACK-49 limits active and waiting captures per Pack. | Hold one capture open and submit three more requests for the same Pack across multiple tabs. Verify one active operation, two waiting requests, and a busy message for the rejected request. Release the active operation and verify the waiting requests run without overlap and the rejected request never runs. | Planned |
+| PACK-49 cancels work on timeout and on Stop. | Queue a request longer than its capture budget and verify it gets the full budget when it starts. Force an active capture to time out with another waiting. Hold confirmation of work ending and cleanup in turn; verify the slot stays blocked until both arrive and the timed-out work never replays. Select **Stop** with one active capture and two waiting requests; verify the waiting requests never start and late results from canceled work are discarded. | Planned |
+| PACK-49 preserves completed captures without weakening acceptance. | Race **Stop** against the draft commit in both orders and withhold the save acknowledgement. Reopen the draft and explicitly resume. Verify committed captures and review states persist, only unfinished work runs, and missing required evidence still blocks acceptance. | Planned |
 | PACK-50 saves a reusable component and its design record. | Build from a controlled reference, reopen offline, and render the same component with two different fixtures. Verify stable IDs, controls, asset and evidence hashes, and the generated summary. Reject an undeclared reference or changed artifact. | Pack store fixture tests round-trip `DESIGN.md`, `design/values.json`, `design/components.json`, and a fidelity result with the candidate. Offline render with separate fixtures and changed-artifact rejection remain Planned. |
 | PACK-51 distinguishes matches, differences, and missing evidence. | Test cases at and above each threshold. Change a font, spacing value, or focus state; omit a profile or token; exceed the mask budget; change an input after comparison. Verify measurements, result invalidation, and the two-pass limit. A failed fidelity case must not show as **Matched** or add a manual approval step. | Local PNG fixture tests verify the 1% inclusive boundary and an over-limit difference, with a difference overlay. Storage and Canvas tests verify persisted result state and labels. Dimension, mask-budget, invalidation, full-matrix, and live preview cases remain Planned. |
 | PACK-51 excludes text boxes from pixel scoring and checks the text separately. | Use a text-heavy menu fixture. Change letter-shape pixels within captured text boxes without changing text or style; verify the score and unmasked share stay the same. Change the text and each required style property in turn; verify that the case fails even when the pixel score passes. Shift a box by exactly 1 CSS pixel and by more than 1; verify that the position check accepts the boundary and rejects the larger shift. Change pixels outside the excluded regions and verify the 1% limit uses the remaining pixel count. Check that a mask hiding the state still causes an evidence gap. | Planned |

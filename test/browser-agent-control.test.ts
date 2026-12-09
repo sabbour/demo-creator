@@ -168,10 +168,10 @@ test("browser tool deadline returns failure and clears the active action", async
   await Promise.resolve();
   assert.ok(states.some((state) => state.action?.label === "Agent is inspecting the page"));
 
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(10_000);
   const result = await pending;
   assert.equal(result.resultType, "failure");
-  assert.match(result.textResultForLlm, /browser_snapshot.*timed out after 60 seconds/u);
+  assert.match(result.textResultForLlm, /browser_snapshot.*timed out after 10 seconds/u);
   assert.equal(control.state().action, null);
   await control.stop();
 });
@@ -317,7 +317,7 @@ test("browser component timeout invalidates sharing when the browser is disconne
   const result = await pending;
 
   assert.equal(result.resultType, "failure");
-  assert.match(result.textResultForLlm, /browser_component_css.*timed out after 90 seconds/u);
+  assert.match(result.textResultForLlm, /browser_component_css.*timed out after 15 seconds/u);
   assert.equal(healthProbes, 0);
   assert.equal(invalidations, 1);
   assert.equal(shared.closeCount, 1);

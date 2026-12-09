@@ -57,6 +57,7 @@ import {
   type AccountControlKind,
   type DomSensitiveHint,
 } from "./capture-redaction.js";
+import { packCaptureCoordinator } from "./pack-capture-coordinator.js";
 
 const requireFromMain = createRequire(__filename);
 
@@ -647,7 +648,6 @@ export class BrowserAgentControl {
   private readonly packApprovalStore: PackSiteApprovalStore | null;
   private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
   private readonly navigationReads = new Map<string, Promise<void>>();
-  private readonly componentToolQueues = new WeakMap<Page, Promise<void>>();
   private action: NonNullable<BrowserAgentState["action"]> | null = null;
   private actionSequence = 0;
   private cursorSequence = 0;
@@ -6313,22 +6313,56 @@ export class BrowserAgentControl {
             const actionId = this.setAgentAction(name);
             let result: BrowserToolResult;
             try {
-              result = await runToolWithDeadline(
-                name,
-                requestSignal,
-                browserToolExecutionTimeoutMs(name),
-                async (signal) => {
+              const operation = async (signal: AbortSignal | undefined) => {
                   this.activeToolInvocationSignal = signal;
-                  const operation = () => run(
+                  const execute = () => run(
                     page,
                     args,
                     withInvocationSignal(invocation, signal),
                   );
-                  return name.startsWith("browser_component_")
-                    ? await this.queueComponentTool(page, signal, operation)
-                    : await operation();
-                },
-              );
+                  const captureScope = name === "browser_screenshot" ||
+                      name.startsWith("browser_component_") ||
+                      name === "browser_snapshot"
+                    ? packScopeKeyForBrowserOwner(expectedOwner)
+                    : null;
+                  return captureScope
+                    ? await packCaptureCoordinator.run(captureScope, {
+                        signal,
+                        timeoutMs: name === "browser_screenshot"
+                          ? 10_000
+                          : name.startsWith("browser_component_")
+                            ? 15_000
+                            : 10_000,
+                        timeoutMessage: `The browser action "${name}" timed out after ${
+                          name === "browser_screenshot" || name === "browser_snapshot" ? 10 : 15
+                        } seconds.`,
+                        run: async (captureSignal) => {
+                          this.activeToolInvocationSignal = captureSignal;
+                          return run(
+                            page,
+                            args,
+                            withInvocationSignal(invocation, captureSignal),
+                          );
+                        },
+                        cleanup: async () => {
+                          await this.disconnectCaptureSessions();
+                        },
+                      })
+                    : await execute();
+                };
+              const captureScope = name === "browser_screenshot" ||
+                  name.startsWith("browser_component_") ||
+                  name === "browser_snapshot"
+                ? packScopeKeyForBrowserOwner(expectedOwner)
+                : null;
+              result = captureScope
+                ? await operation(requestSignal)
+                : await runToolWithDeadline(
+                    name,
+                    requestSignal,
+                    browserToolExecutionTimeoutMs(name),
+                    operation,
+                  );
             } finally {
               this.clearAgentAction(actionId);
             }
@@ -6607,24 +6641,8 @@ export class BrowserAgentControl {
     }
   }
 
-  private queueComponentTool<T>(
-    page: Page,
-    signal: AbortSignal | undefined,
-    run: () => Promise<T>,
-  ): Promise<T> {
-    const previous = this.componentToolQueues.get(page) ?? Promise.resolve();
-    const operation = previous.catch(() => undefined).then(async () => {
-      throwIfAborted(signal, "The browser action was cancelled.");
-      return await run();
-    });
-    const settled = operation.then(() => undefined, () => undefined);
-    this.componentToolQueues.set(page, settled);
-    void settled.then(() => {
-      if (this.componentToolQueues.get(page) === settled) {
-        this.componentToolQueues.delete(page);
-      }
-    });
-    return operation;
+  private async disconnectCaptureSessions(): Promise<void> {
+    await Promise.resolve();
   }
 
   private async invalidateConnection(
@@ -8822,11 +8840,12 @@ function withInvocationSignal(
 }
 
 function browserToolExecutionTimeoutMs(name: string): number {
-  return name === "browser_discover_icon_inventory" ||
-      name === "browser_component_breakpoints" ||
-      name === "browser_component_css"
-    ? longToolExecutionTimeoutMs
-    : toolExecutionTimeoutMs;
+  if (name === "browser_discover_icon_inventory") return longToolExecutionTimeoutMs;
+  if (name === "browser_screenshot") return 10_000;
+  if (name.startsWith("browser_component_")) return 15_000;
+  if (name === "browser_snapshot") return toolExecutionTimeoutMs;
+  if (/^browser_(click|hover|type|select|scroll_to_element|press|scroll|switch_tab|close_tab|set_viewport)$/u.test(name)) return 5_000;
+  return toolExecutionTimeoutMs;
 }
 
 async function runToolWithDeadline<T>(
