@@ -14,7 +14,10 @@ Fidelity audit skills as one workflow.
    one page or overlay at a time. Use `browser_component_styles`,
    `browser_component_fonts`, `browser_component_state`, and
    `browser_component_breakpoints` to measure structure, fonts, safe
-   interaction states, and responsive changes. Before you write or repair a
+   interaction states, and responsive changes.
+   - Every `browser_component_*` selector must match 1 element; use `"body"` for `mode: "layout"` page reads.
+
+   Before you write or repair a
    component, read its source rules with `browser_component_css` (reference
    only; write your own code). Never click live controls
    to create a layout state, enter data, or submit a form.

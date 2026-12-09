@@ -260,11 +260,22 @@ async function restrictWindowsAccess(target: string, directory: boolean): Promis
 export class CopilotDiagnostics {
   private readonly directory: string;
   private readonly file: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly restrictAccess: typeof restrictWindowsAccess;
+  private directoryAccessRestricted = false;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(userDataDirectory: string) {
+  constructor(
+    userDataDirectory: string,
+    dependencies: {
+      platform?: NodeJS.Platform;
+      restrictWindowsAccess?: typeof restrictWindowsAccess;
+    } = {},
+  ) {
     this.directory = path.join(userDataDirectory, "diagnostics");
     this.file = path.join(this.directory, "copilot.jsonl");
+    this.platform = dependencies.platform ?? process.platform;
+    this.restrictAccess = dependencies.restrictWindowsAccess ?? restrictWindowsAccess;
   }
 
   record(
@@ -309,29 +320,43 @@ export class CopilotDiagnostics {
   }
 
   private async write(line: string): Promise<void> {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const createdDirectory = await mkdir(this.directory, { recursive: true, mode: 0o700 });
     const directoryInfo = await lstat(this.directory);
     if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) throw new Error("Invalid diagnostics directory.");
-    if (process.platform === "win32") await restrictWindowsAccess(this.directory, true);
-    else await chmod(this.directory, 0o700);
-
-    try {
-      const info = await lstat(this.file);
-      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error("Invalid diagnostics file.");
-      if (process.platform === "win32") await restrictWindowsAccess(this.file, false);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (this.platform === "win32") {
+      if (!this.directoryAccessRestricted || createdDirectory !== undefined) {
+        await this.restrictAccess(this.directory, true);
+        this.directoryAccessRestricted = true;
+      }
+    } else {
+      await chmod(this.directory, 0o700);
     }
 
-    const handle = await open(this.file,
-      constants.O_CREAT | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let created = false;
+    let handle;
+    try {
+      handle = await open(this.file,
+        constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0), 0o600);
+      created = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const existing = await lstat(this.file);
+      if (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1) {
+        throw new Error("Invalid diagnostics file.");
+      }
+      handle = await open(this.file, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0), 0o600);
+    }
     try {
       const info = await handle.stat();
       if (!info.isFile() || info.nlink !== 1) throw new Error("Invalid diagnostics file.");
-      if (process.platform !== "win32") await handle.chmod(0o600);
+      if (this.platform !== "win32") await handle.chmod(0o600);
       const bytes = Buffer.from(line);
       const position = info.size + bytes.length > maximumBytes ? 0 : info.size;
-      if (position === 0) await handle.truncate(0);
+      const rotated = position === 0 && info.size > 0;
+      if (rotated) await handle.truncate(0);
+      if (this.platform === "win32" && (created || rotated)) {
+        await this.restrictAccess(this.file, false);
+      }
       let written = 0;
       while (written < bytes.length) {
         const result = await handle.write(bytes, written, bytes.length - written, position + written);

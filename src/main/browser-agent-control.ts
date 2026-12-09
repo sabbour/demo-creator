@@ -623,6 +623,7 @@ export class BrowserAgentControl {
     browserId: string;
   }>();
   private readonly viewports = new Map<string, BrowserViewport>();
+  private readonly cdpViewportOverridePages = new WeakSet<Page>();
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsByScope = new Map<string, Set<string>>();
   private readonly approvedAssetOriginsBySource = new Map<string, Map<string, Set<string>>>();
@@ -1192,6 +1193,10 @@ export class BrowserAgentControl {
     // viewport override on top of that ZoomFactor would lay the page out too wide.
     this.viewports.set(browserId, preset);
     await this.options.onViewportChanged?.(browserId);
+    if (this.browser && this.options.isTargetVisible?.(browserId) === true) {
+      const { page } = this.currentPage(this.generation, browserId, tabId);
+      await this.clearCdpViewportOverride(page);
+    }
     if (this.options.getTarget()?.browserId !== target.browserId ||
         (this.options.getOwnerToken && owner &&
           !sameBrowserOwner(owner, this.options.getOwnerToken()))) {
@@ -1199,6 +1204,24 @@ export class BrowserAgentControl {
     }
     this.emit();
     return this.state();
+  }
+
+  private async clearCdpViewportOverride(page: Page): Promise<void> {
+    const targetIsVisible = this.browserId !== null &&
+      this.options.isTargetVisible?.(this.browserId) === true;
+    if (!targetIsVisible && !this.cdpViewportOverridePages.has(page)) return;
+    let session: CDPSession | null = null;
+    try {
+      const context = page.context?.();
+      if (typeof context?.newCDPSession !== "function") return;
+      session = await context.newCDPSession(page);
+      await session.send("Emulation.clearDeviceMetricsOverride");
+      this.cdpViewportOverridePages.delete(page);
+    } catch {
+      // A closed or externally managed page does not need to block native layout.
+    } finally {
+      await session?.detach().catch(() => undefined);
+    }
   }
 
   async acquireIconAssets(
@@ -6113,7 +6136,9 @@ export class BrowserAgentControl {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
         const navigationTabId = this.activeTabId;
         let releaseNavigation: (() => void) | undefined;
-        if ((name === "browser_snapshot" || name === "browser_screenshot") && navigationTabId) {
+        if ((name === "browser_snapshot" ||
+             name === "browser_screenshot" ||
+             name.startsWith("browser_component_")) && navigationTabId) {
           await this.navigationReads.get(navigationTabId);
         }
         if (name === "browser_navigate" && navigationTabId) {
@@ -6819,8 +6844,11 @@ export class BrowserAgentControl {
           height: viewport.height,
         });
         const { page: initialPage } = this.currentPage(generation, browserId, tabId);
-        if (this.options.isTargetVisible?.(browserId) !== true &&
+        await this.clearCdpViewportOverride(initialPage);
+        if (!this.options.onViewportChanged &&
+            this.options.isTargetVisible?.(browserId) !== true &&
             typeof initialPage.setViewportSize === "function") {
+          this.cdpViewportOverridePages.add(initialPage);
           await initialPage.setViewportSize({
             width: viewport.width,
             height: viewport.height,
@@ -6855,8 +6883,11 @@ export class BrowserAgentControl {
         await this.options.onViewportChanged?.(browserId);
         try {
           const { page } = this.currentPage(generation, browserId, tabId);
-          if (this.options.isTargetVisible?.(browserId) !== true &&
+          await this.clearCdpViewportOverride(page);
+          if (!this.options.onViewportChanged &&
+              this.options.isTargetVisible?.(browserId) !== true &&
               typeof page.setViewportSize === "function") {
+            this.cdpViewportOverridePages.add(page);
             await page.setViewportSize({
               width: previous.width,
               height: previous.height,

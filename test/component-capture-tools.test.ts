@@ -6,6 +6,7 @@ import {
   captureComponentFonts,
   captureComponentSnapshot,
   captureComponentState,
+  componentCaptureToolDefinitions,
   observeComponentOpenState,
   captureComponentStyles,
   compareComponentPngs,
@@ -88,6 +89,46 @@ test("extracts measured values and font declarations from a local component fixt
       JSON.stringify(fonts.declared[0]) + JSON.stringify(fonts.fontEvidence),
     );
   });
+});
+
+test("component selector errors report no matches and multiple matches", async () => {
+  await fixture(async (page) => {
+    const captures = [
+      (selector: string) => captureComponentStyles(page, selector),
+      (selector: string) => captureComponentFonts(page, selector),
+      (selector: string) => captureComponentSnapshot(page, selector),
+      (selector: string) => captureComponentSnapshot(page, selector, "layout"),
+    ];
+    for (const capture of captures) {
+      await assert.rejects(
+        capture(".missing"),
+        {
+          message: "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading).",
+        },
+      );
+      await assert.rejects(
+        capture("button"),
+        {
+          message: "The component selector must match exactly one visible region (matched 2 elements; narrow the selector to 1 element, or pass \"body\" for a layout read).",
+        },
+      );
+    }
+  });
+});
+
+test("component tool schemas explain how selectors are scoped", () => {
+  const definitions = componentCaptureToolDefinitions({
+    compare: async () => {
+      throw new Error("Not used.");
+    },
+  });
+  const selectors = definitions.flatMap((definition) => {
+    const selector = definition.properties.selector as { description?: string } | undefined;
+    return selector ? [selector.description] : [];
+  });
+  assert.equal(selectors.length, 6);
+  assert.ok(selectors.every((description) =>
+    description === "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\"."));
 });
 
 test("snapshots component structure and restores hover, focus, and open states", async () => {

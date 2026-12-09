@@ -6,6 +6,7 @@ import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { parse as parsePublicSuffix } from "tldts";
 import type { BrowserWindow } from "electron";
+import { fitBrowserViewport } from "../renderer/reference-browser-layout.js";
 import type {
   ProjectBrowserOwnerBindingV3,
   ProjectReferenceOwnerResolverV3
@@ -341,6 +342,12 @@ interface BrowserSessionRecord {
   generation: number;
   lastLayoutSequence: number;
   lastLayout: ReferenceBrowserLayout | null;
+  lastLayoutDiagnosticState: {
+    shouldShow: boolean;
+    keepBackgroundViewport: boolean;
+    bounds: PhysicalBounds;
+    visible: boolean;
+  } | null;
   bounds: PhysicalBounds;
   captureBounds: PhysicalBounds;
   scaleFactor: number | null;
@@ -919,6 +926,7 @@ export class ReferenceBrowserController {
       generation: this.generation,
       lastLayoutSequence: 0,
       lastLayout: null,
+      lastLayoutDiagnosticState: null,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
       captureBounds: { x: 0, y: 0, width: 0, height: 0 },
       scaleFactor: null,
@@ -1447,28 +1455,42 @@ export class ReferenceBrowserController {
         session.viewportRestoreLayout = session.lastLayout ? { ...session.lastLayout } : null;
       }
       session.viewportOverride = { width: viewport.width, height: viewport.height };
-      const layoutBounds = session.visible && session.lastLayout
-        ? session.bounds
-        : { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      const fallbackLayout = physicalBoundsToLayout(
+        session.bounds,
+        session.scaleFactor ?? 1,
+        session.lastLayoutSequence,
+        session.overlayEpoch,
+      );
+      const layoutForScale = session.viewportRestoreLayout ?? session.lastLayout ?? fallbackLayout;
+      const scaleFactor = this.browserScaleFactor(session, layoutForScale);
+      const [contentWidth, contentHeight] = session.window.getContentSize();
+      const viewportLayout = toViewportLayoutBounds(
+        layoutForScale,
+        viewport,
+        contentWidth,
+        contentHeight,
+        scaleFactor,
+        session.visible,
+      );
       if (!session.host.setBounds(
-        layoutBounds.x,
-        layoutBounds.y,
-        viewport.width,
-        viewport.height,
+        viewportLayout.bounds.x,
+        viewportLayout.bounds.y,
+        viewportLayout.bounds.width,
+        viewportLayout.bounds.height,
       )) {
         throw new Error("The native browser layout failed.");
       }
-      if (session.host.setZoomFactor && !session.host.setZoomFactor(1)) {
+      if (session.host.setZoomFactor && !session.host.setZoomFactor(viewportLayout.zoom)) {
         throw new Error("The native browser scale failed.");
       }
-      session.bounds = {
-        x: layoutBounds.x,
-        y: layoutBounds.y,
-        width: viewport.width,
-        height: viewport.height,
+      session.bounds = viewportLayout.bounds;
+      session.captureBounds = {
+        x: 0,
+        y: 0,
+        width: viewportLayout.bounds.width,
+        height: viewportLayout.bounds.height,
       };
-      session.captureBounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
-      session.scaleFactor = 1;
+      session.scaleFactor = scaleFactor;
     } else if (!viewport && session.viewportOverride) {
       const restoreLayout = session.viewportRestoreLayout;
       session.viewportOverride = null;
@@ -2578,19 +2600,26 @@ export class ReferenceBrowserController {
 
   private async applyLayout(session: BrowserSessionRecord, layout: ReferenceBrowserLayout): Promise<void> {
     const [contentWidth, contentHeight] = session.window.getContentSize();
-    const scaleFactor = this.options.getScaleFactor(session.window, layout);
+    if (session.viewportOverride) session.viewportRestoreLayout = { ...layout };
+    const layoutForScale = session.viewportOverride
+      ? (session.viewportRestoreLayout ?? session.lastLayout ?? layout)
+      : layout;
+    const scaleFactor = this.browserScaleFactor(session, layoutForScale);
     const fittedBounds = toPhysicalBounds(layout, contentWidth, contentHeight,
       scaleFactor);
-    const bounds = session.viewportOverride
-      ? {
-          x: fittedBounds.x,
-          y: fittedBounds.y,
-          width: session.viewportOverride.width,
-          height: session.viewportOverride.height,
-        }
-      : fittedBounds;
+    const viewportLayout = session.viewportOverride
+      ? toViewportLayoutBounds(
+          layoutForScale,
+          session.viewportOverride,
+          contentWidth,
+          contentHeight,
+          scaleFactor,
+          session.visible,
+        )
+      : null;
+    const bounds = viewportLayout?.bounds ?? fittedBounds;
     const host = requireHost(session);
-    const zoom = session.viewportOverride ? 1 : (layout.zoom ?? 1);
+    const zoom = viewportLayout?.zoom ?? (layout.zoom ?? 1);
     if (host.state().popupStatus === "initializing") {
       if (bounds.width < 1 || bounds.height < 1 || session.overlayLatchHeld || session.overlayHidden) {
         try {
@@ -2620,7 +2649,7 @@ export class ReferenceBrowserController {
       }
     }
     let shouldShow = this.windows.get(session.window.id) === session.browserId &&
-      bounds.width > 0 && bounds.height > 0 && host.state().loaded &&
+      fittedBounds.width > 0 && fittedBounds.height > 0 && host.state().loaded &&
       !session.overlayLatchHeld && !session.overlayHidden;
     const keepBackgroundViewport = !shouldShow &&
       (bounds.width < 1 || bounds.height < 1) &&
@@ -2631,22 +2660,15 @@ export class ReferenceBrowserController {
           : { x: 0, y: 0, width: 1440, height: 900 })
       : bounds;
     const effectiveZoom = keepBackgroundViewport && (bounds.width < 1 || bounds.height < 1)
-      ? (session.lastLayout?.zoom && session.lastLayout.zoom > 0 ? session.lastLayout.zoom : 1)
+      ? (session.lastLayout?.zoom && session.lastLayout.zoom > 0
+          ? session.lastLayout.zoom
+          : 1)
       : zoom;
-    const effectiveScaleFactor = keepBackgroundViewport
-      ? (session.scaleFactor ?? scaleFactor)
-      : scaleFactor;
-    this.reportDiagnostic({
-      phase: "layout",
-      step: "apply-layout",
-      hresult: null,
-      browserId: session.browserId,
+    this.reportLayoutDiagnostic(session, "apply-layout", {
       shouldShow,
       keepBackgroundViewport,
-      boundsX: effectiveBounds.x,
-      boundsY: effectiveBounds.y,
-      boundsWidth: effectiveBounds.width,
-      boundsHeight: effectiveBounds.height,
+      bounds: effectiveBounds,
+      visible: session.visible,
     });
     const isUnloaded = () => {
       const state = host.state();
@@ -2692,23 +2714,16 @@ export class ReferenceBrowserController {
       throw new Error("The native browser focus could not be released.");
     }
     session.lastLayoutSequence = layout.sequence;
-    if (!session.viewportOverride) session.lastLayout = { ...layout };
+    if (!session.viewportOverride && !keepBackgroundViewport) session.lastLayout = { ...layout };
     session.bounds = effectiveBounds;
     // WebView2 captures the device-pixel surface, so ZoomFactor does not change the PNG size.
     session.captureBounds = { x: 0, y: 0, width: effectiveBounds.width, height: effectiveBounds.height };
-    session.scaleFactor = effectiveScaleFactor;
+    session.scaleFactor = scaleFactor;
     session.visible = shouldShow;
-    this.reportDiagnostic({
-      phase: "layout",
-      step: "visibility-applied",
-      hresult: null,
-      browserId: session.browserId,
+    this.reportLayoutDiagnostic(session, "visibility-applied", {
       shouldShow,
       keepBackgroundViewport,
-      boundsX: effectiveBounds.x,
-      boundsY: effectiveBounds.y,
-      boundsWidth: effectiveBounds.width,
-      boundsHeight: effectiveBounds.height,
+      bounds: effectiveBounds,
       visible: session.visible,
     });
     this.options.onCursorOverlayLayoutChanged?.(session.window, session.browserId);
@@ -3662,6 +3677,22 @@ export class ReferenceBrowserController {
     }
   }
 
+  private browserScaleFactor(
+    session: BrowserSessionRecord,
+    layout: ReferenceBrowserLayout,
+  ): number {
+    try {
+      const scaleFactor = this.options.getScaleFactor(session.window, layout);
+      if (Number.isFinite(scaleFactor) && scaleFactor >= 0.5 && scaleFactor <= 4) {
+        return scaleFactor;
+      }
+    } catch {
+      // The last observed scale is still usable while Electron re-resolves the display.
+    }
+    const fallback = session.scaleFactor ?? 1;
+    return Number.isFinite(fallback) && fallback >= 0.5 && fallback <= 4 ? fallback : 1;
+  }
+
   private assertBindingCurrent(session: BrowserSessionRecord): void {
     const failure = this.bindingFailureReason(session);
     if (failure) {
@@ -4131,6 +4162,41 @@ export class ReferenceBrowserController {
         // Observer and logger failures must not interrupt native cleanup.
       }
     }
+  }
+
+  private reportLayoutDiagnostic(
+    session: BrowserSessionRecord,
+    step: "apply-layout" | "visibility-applied",
+    state: NonNullable<BrowserSessionRecord["lastLayoutDiagnosticState"]>,
+  ): void {
+    const previous = session.lastLayoutDiagnosticState;
+    if (previous &&
+        previous.shouldShow === state.shouldShow &&
+        previous.keepBackgroundViewport === state.keepBackgroundViewport &&
+        previous.bounds.x === state.bounds.x &&
+        previous.bounds.y === state.bounds.y &&
+        previous.bounds.width === state.bounds.width &&
+        previous.bounds.height === state.bounds.height &&
+        previous.visible === state.visible) {
+      return;
+    }
+    session.lastLayoutDiagnosticState = {
+      ...state,
+      bounds: { ...state.bounds },
+    };
+    this.reportDiagnostic({
+      phase: "layout",
+      step,
+      hresult: null,
+      browserId: session.browserId,
+      shouldShow: state.shouldShow,
+      keepBackgroundViewport: state.keepBackgroundViewport,
+      boundsX: state.bounds.x,
+      boundsY: state.bounds.y,
+      boundsWidth: state.bounds.width,
+      boundsHeight: state.bounds.height,
+      visible: state.visible,
+    });
   }
 
   private closeSession(
@@ -4856,6 +4922,58 @@ export function toPhysicalBounds(
     y,
     width: Math.round((right - left) * scaleFactor),
     height: Math.round((bottom - top) * scaleFactor),
+  };
+}
+
+function physicalBoundsToLayout(
+  bounds: PhysicalBounds,
+  scaleFactor: number,
+  sequence: number,
+  overlayEpoch: number,
+): ReferenceBrowserLayout {
+  return {
+    x: bounds.x / scaleFactor,
+    y: bounds.y / scaleFactor,
+    width: bounds.width / scaleFactor,
+    height: bounds.height / scaleFactor,
+    zoom: 1,
+    sequence,
+    overlayEpoch,
+  };
+}
+
+function toViewportLayoutBounds(
+  layout: ReferenceBrowserLayout,
+  viewport: { width: number; height: number },
+  contentWidth: number,
+  contentHeight: number,
+  scaleFactor: number,
+  visible: boolean,
+): { bounds: PhysicalBounds; zoom: number } {
+  const width = Math.round(viewport.width * scaleFactor);
+  const height = Math.round(viewport.height * scaleFactor);
+  if (!visible) return {
+    bounds: { x: 0, y: 0, width, height },
+    zoom: 1,
+  };
+  const pane = toPhysicalBounds(layout, contentWidth, contentHeight, scaleFactor);
+  const paneDips = {
+    x: pane.x / scaleFactor,
+    y: pane.y / scaleFactor,
+    width: pane.width / scaleFactor,
+    height: pane.height / scaleFactor,
+  };
+  const fitted = fitBrowserViewport(paneDips, viewport, scaleFactor);
+  const fittedWidth = Math.round(viewport.width * fitted.scale * scaleFactor);
+  const fittedHeight = Math.round(viewport.height * fitted.scale * scaleFactor);
+  return {
+    bounds: {
+      x: pane.x + Math.round((pane.width - fittedWidth) / 2),
+      y: pane.y + Math.round((pane.height - fittedHeight) / 2),
+      width: fittedWidth,
+      height: fittedHeight,
+    },
+    zoom: fitted.scale,
   };
 }
 

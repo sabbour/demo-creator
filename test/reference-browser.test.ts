@@ -1082,7 +1082,8 @@ async function makePackBrowserHarness(
   t: { after(callback: () => void | Promise<void>): void },
   resolveReference?: () => Promise<string>,
   profileInsideWorkspace = false,
-  agentControlPort?: number
+  agentControlPort?: number,
+  scaleFactor = 1,
 ) {
   await mkdir(tempRoot, { recursive: true });
   const root = await mkdtemp(path.join(tempRoot, "pack-browser-"));
@@ -1110,7 +1111,7 @@ async function makePackBrowserHarness(
       assert.equal(referenceId, "source-1");
       return resolveReference ? resolveReference() : "https://author.example.test/";
     },
-    getScaleFactor: () => 1,
+    getScaleFactor: () => scaleFactor,
     ...(agentControlPort ? { allocateAgentControlPort: async () => agentControlPort } : {}),
     createProfile: async (parent, prefix) => {
       profile = await mkdtemp(path.join(profileInsideWorkspace ? workspace : parent, prefix));
@@ -1165,8 +1166,9 @@ test("Pack startup selects native author sign-in with and without agent control"
   assert.equal(h.host.closed, true);
 });
 
-test("visible Pack viewport capture uses exact unzoomed bounds and restores fitted layout", async (t) => {
+test("visible Pack viewport capture uses fitted bounds and restores pane layout", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  h.window.getContentSize = () => [1600, 1000];
   const opened = await h.controller.openOwned(h.window, {
     kind: "pack",
     expectedRevision: h.binding.revision,
@@ -1192,13 +1194,107 @@ test("visible Pack viewport capture uses exact unzoomed bounds and restores fitt
     width: 1280,
     height: 800,
   });
-  assert.deepEqual(h.host.bounds, { x: 24, y: 36, width: 1280, height: 800 });
-  assert.equal(h.host.zoomFactor, 1);
+  assert.deepEqual(h.host.bounds, { x: 56, y: 56, width: 416, height: 260 });
+  assert.equal(h.host.zoomFactor, 0.325);
   assert.equal(h.host.visible, true);
 
   await h.controller.viewportChanged(h.window, opened.browserId);
   assert.deepEqual(h.host.bounds, fittedBounds);
   assert.equal(h.host.zoomFactor, 0.5);
+});
+
+test("viewportChanged keeps CSS preset dimensions at 150 percent display scale", async (t) => {
+  for (const visible of [true, false]) {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
+    h.window.getContentSize = () => [1600, 1000];
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 24,
+      y: 36,
+      width: visible ? 480 : 0,
+      height: visible ? 300 : 0,
+      zoom: 0.5,
+      sequence: 1,
+      overlayEpoch: 0,
+    });
+
+    await h.controller.viewportChanged(h.window, opened.browserId, {
+      width: 1280,
+      height: 800,
+    });
+
+    assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 1280) < 1e-9);
+    assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 800) < 1e-9);
+    assert.equal(h.host.zoomFactor, visible ? 0.325 : 1);
+    assert.equal(h.host.bounds.x, visible ? 84 : 0);
+    assert.equal(h.host.bounds.y, visible ? 84 : 0);
+  }
+});
+
+test("applyLayout keeps CSS preset dimensions and latest restore layout at 150 percent scale", async (t) => {
+  for (const visible of [true, false]) {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210, 1.5);
+    h.window.getContentSize = () => [1600, 1000];
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 24,
+      y: 36,
+      width: visible ? 480 : 0,
+      height: visible ? 300 : 0,
+      zoom: 0.5,
+      sequence: 1,
+      overlayEpoch: 0,
+    });
+    await h.controller.viewportChanged(h.window, opened.browserId, {
+      width: 1280,
+      height: 800,
+    });
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 80,
+      y: 60,
+      width: visible ? 600 : 0,
+      height: visible ? 400 : 0,
+      zoom: 0.6,
+      sequence: 2,
+      overlayEpoch: 0,
+    });
+
+    assert.ok(Math.abs(h.host.bounds.width / (1.5 * h.host.zoomFactor) - 1280) < 1e-9);
+    assert.ok(Math.abs(h.host.bounds.height / (1.5 * h.host.zoomFactor) - 800) < 1e-9);
+    assert.equal(h.host.zoomFactor, visible ? 0.4375 : 1);
+    assert.equal(h.host.bounds.x, visible ? 150 : 0);
+    assert.equal(h.host.bounds.y, visible ? 128 : 0);
+
+    const session = (h.controller as unknown as {
+      sessions: Map<string, { viewportRestoreLayout: unknown }>;
+    }).sessions.get(opened.browserId);
+    assert.deepEqual(session?.viewportRestoreLayout, {
+      x: 80,
+      y: 60,
+      width: visible ? 600 : 0,
+      height: visible ? 400 : 0,
+      zoom: 0.6,
+      sequence: 2,
+      overlayEpoch: 0,
+    });
+    await h.controller.viewportChanged(h.window, opened.browserId);
+    assert.equal(h.host.zoomFactor, visible ? 0.6 : 1);
+    assert.deepEqual(h.host.bounds, visible
+      ? { x: 120, y: 90, width: 900, height: 600 }
+      : { x: 0, y: 0, width: 1920, height: 1200 });
+  }
 });
 
 test("Pack startup records native author sign-in options with and without agent control", async (t) => {
@@ -1408,7 +1504,7 @@ test("Pack view-switch hide preserves the same browser and page without close or
   await h.controller.navigateReference(h.window, opened.browserId, "https://same.test/source?secret=omit");
   h.host.visiblePageText = "same-page-state";
   await h.controller.layout(h.window, opened.browserId, {
-    x: 4, y: 5, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    x: 4, y: 5, width: 80, height: 50, zoom: 0.5, sequence: 1, overlayEpoch: 0,
   });
   const identity = await h.controller.stateV3(h.window, opened.browserId);
   const nativeIdentity = await h.host.fixtureDebugIdentity();
@@ -1416,16 +1512,41 @@ test("Pack view-switch hide preserves the same browser and page without close or
   h.host.nativeCalls.length = 0;
 
   await h.controller.layout(h.window, opened.browserId, {
-    x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0,
+    x: 0, y: 0, width: 0, height: 0, zoom: 1, sequence: 2, overlayEpoch: 0,
   });
   assert.equal(h.host.closed, false);
   assert.equal(h.host.visible, false);
   assert.deepEqual(h.host.bounds, { x: 4, y: 5, width: 80, height: 50 });
+  assert.equal(h.host.zoomFactor, 0.5);
   assert.equal(h.host.uri, "https://same.test/source?secret=omit");
   assert.equal(h.host.visiblePageText, "same-page-state");
+  const hiddenDiagnostics = diagnostics.filter((event) =>
+    event.phase === "layout" &&
+    event.browserId === opened.browserId &&
+    (event.step === "apply-layout" || event.step === "visibility-applied"));
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, zoom: 1, sequence: 3, overlayEpoch: 0,
+  });
+  assert.equal(diagnostics.filter((event) =>
+    event.phase === "layout" &&
+    event.browserId === opened.browserId &&
+    (event.step === "apply-layout" || event.step === "visibility-applied")).length,
+  hiddenDiagnostics.length);
+  const session = (h.controller as unknown as {
+    sessions: Map<string, { lastLayout: unknown }>;
+  }).sessions.get(opened.browserId);
+  assert.deepEqual(session?.lastLayout, {
+    x: 4,
+    y: 5,
+    width: 80,
+    height: 50,
+    zoom: 0.5,
+    sequence: 1,
+    overlayEpoch: 0,
+  });
 
   await h.controller.layout(h.window, opened.browserId, {
-    x: 4, y: 5, width: 80, height: 50, sequence: 3, overlayEpoch: 0,
+    x: 4, y: 5, width: 80, height: 50, sequence: 4, overlayEpoch: 0,
   });
   assert.equal(h.host.visible, true);
   assert.equal(h.host.closed, false);
@@ -5427,7 +5548,9 @@ test("synthetic capture mismatch reports numeric diagnostics and keeps the origi
     host,
     getScaleFactor: () => scaleFactor,
     onDiagnostic: (diagnostic) => {
-      diagnostics.push(diagnostic);
+      if (diagnostic.phase !== "capture") return;
+      const { browserId: _browserId, ...captureDiagnostic } = diagnostic;
+      diagnostics.push(captureDiagnostic);
       order.push("diagnostic");
     }
   });
@@ -5716,7 +5839,9 @@ test("native capture failure reports its HRESULT before rejecting the capture", 
   const result = makeController({
     host,
     onDiagnostic: (diagnostic) => {
-      diagnostics.push(diagnostic);
+      if (diagnostic.phase !== "capture") return;
+      const { browserId: _browserId, ...captureDiagnostic } = diagnostic;
+      diagnostics.push(captureDiagnostic);
       order.push("diagnostic");
     }
   });

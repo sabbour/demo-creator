@@ -306,6 +306,10 @@ export function componentCaptureToolDefinitions(
     type: "string",
     description: "Optional frame id from a layout read, such as 1 or 1.2. Omit it to search the page and its readable frames.",
   };
+  const selectorProperty = {
+    type: "string",
+    description: "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\".",
+  };
   const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
     ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
     ...(options.isFrameAllowed ? { isFrameAllowed: options.isFrameAllowed } : {}),
@@ -315,7 +319,7 @@ export function componentCaptureToolDefinitions(
       name: "browser_component_styles",
       description: "Read bounded computed design values from one visible component region. No raw HTML or form values are returned.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         frame: frameProperty,
         tabId: { type: "string" },
       },
@@ -327,7 +331,7 @@ export function componentCaptureToolDefinitions(
       name: "browser_component_fonts",
       description: "Report loaded font faces and the declared and rendered font stacks used by one visible component region.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         frame: frameProperty,
         tabId: { type: "string" },
       },
@@ -339,7 +343,7 @@ export function componentCaptureToolDefinitions(
       name: "browser_component_snapshot",
       description: "Read one visible component, or bounded page/form layout facts in read-only layout mode. Layout mode also summarizes visible frames from approved sites and gives their frame ids. Bounds use top-page coordinates. Form values are replaced with same-shape synthetic values marked valueReplaced: true.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         mode: { type: "string", enum: ["component", "layout"], default: "component" },
         frame: frameProperty,
         tabId: { type: "string" },
@@ -356,7 +360,7 @@ export function componentCaptureToolDefinitions(
       name: "browser_component_state",
       description: "Observe one fixed hover, focus, or open state and restore the page. The host rejects form submission and navigation.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         actionSelector: { type: "string" },
         state: { type: "string", enum: ["hover", "focus", "open"] },
         frame: frameProperty,
@@ -379,7 +383,7 @@ export function componentCaptureToolDefinitions(
       name: "browser_component_breakpoints",
       description: "Sample one component at declared widths and restore the original viewport. Results are measured ranges, not stylesheet rules.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         widths: { type: "array", items: { type: "integer", minimum: 320, maximum: 2560 }, maxItems: componentCaptureLimits.widths },
         frame: frameProperty,
         tabId: { type: "string" },
@@ -403,7 +407,7 @@ export function componentCaptureToolDefinitions(
         "sanitized HTML outline. Optional state forces :hover, :focus, :focus-visible, or :active without pointer input. " +
         "Write the Pack's own code from these facts; do not copy the source.",
       properties: {
-        selector: { type: "string" },
+        selector: selectorProperty,
         state: { type: "string", enum: ["hover", "focus", "focus-visible", "active"] },
         frame: frameProperty,
         tabId: { type: "string" },
@@ -463,7 +467,12 @@ export async function captureComponentStyles(
 ): Promise<string> {
   const scope = await resolveCaptureScope(page, selector, frameOptions);
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const matchCount = await target.count();
+  if (matchCount !== 1) {
+    throw new Error(matchCount === 0
+      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  }
   const result = await target.evaluate((root, input) => {
     const nodes = [root, ...Array.from(root.querySelectorAll("*"))].filter((element) => {
       const style = getComputedStyle(element);
@@ -538,7 +547,12 @@ export async function captureComponentFonts(
 ): Promise<string> {
   const scope = await resolveCaptureScope(page, selector, frameOptions);
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const matchCount = await target.count();
+  if (matchCount !== 1) {
+    throw new Error(matchCount === 0
+      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  }
   await (scope.target as Page).evaluate(async () => { await document.fonts.ready; });
   const result = await target.evaluate((root, limit) => {
     const allNodes = [root, ...Array.from(root.querySelectorAll("*"))];
@@ -615,7 +629,12 @@ export async function captureComponentSnapshot(
 ): Promise<string> {
   const scope = await resolveCaptureScope(page, selector, frameOptions);
   if (mode !== "layout") return snapshotInScope(scope, selector);
-  if (await scope.locator.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const matchCount = await scope.locator.count();
+  if (matchCount !== 1) {
+    throw new Error(matchCount === 0
+      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  }
   const layout = withFrame(await captureComponentLayout(scope, selector), scope);
   const { frames, inventory } = await layoutChildFrames(page, scope, frameOptions);
   const frameLayouts: unknown[] = [];
@@ -653,7 +672,12 @@ export async function captureComponentSnapshot(
 
 async function snapshotInScope(scope: CaptureScope, selector: string): Promise<string> {
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const matchCount = await target.count();
+  if (matchCount !== 1) {
+    throw new Error(matchCount === 0
+      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  }
   const result = await target.evaluate((root, input) => {
     (globalThis as unknown as { __name?: <T>(value: T) => T }).__name ??=
       <T>(value: T) => value;

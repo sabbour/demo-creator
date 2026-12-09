@@ -433,6 +433,38 @@ test("page snapshots do not return URL paths, queries, or fragments", async () =
   assert.doesNotMatch(result, /account|secret|access_token|private|session/u);
 });
 
+test("component reads wait for pending navigation to settle", async () => {
+  const page = makePage("https://example.test/");
+  let componentReadStarted = false;
+  const originalLocator = page.page.locator.bind(page.page);
+  page.page.locator = ((selector: string) => {
+    componentReadStarted = true;
+    return originalLocator(selector);
+  }) as Page["locator"];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => ({ kind: "pack", id: "component-navigation", generation: 1 }),
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+  const tabId = control.state().tabs?.[0]?.tabId;
+  assert.ok(tabId);
+  const pending = deferred<void>();
+  (control as unknown as {
+    navigationReads: Map<string, Promise<void>>;
+  }).navigationReads.set(tabId, pending.promise);
+
+  const reading = getPackTool(control, "browser_component_fonts")({ selector: "body" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(componentReadStarted, false);
+  pending.resolve();
+  await reading;
+  assert.equal(componentReadStarted, true);
+  await control.stop();
+});
+
 test("Pack viewport screenshots require approval and return a capped JPEG image", async () => {
   const page = makePage("https://icons.test/library");
   const browser = makeBrowser([page.page]);
@@ -6994,6 +7026,55 @@ test("applyCaptureProfile does not layer a CDP viewport over a visible native zo
   assert.deepEqual(nativeViewports, [
     { width: 1280, height: 800 },
     { width: 1440, height: 900 },
+  ]);
+  await control.stop();
+});
+
+test("applyCaptureProfile uses only the host viewport callback when one is provided", async () => {
+  const page = makePage("https://example.test/");
+  let viewport = { width: 1440, height: 900 };
+  let setViewportCalls = 0;
+  const realPage = page.page as Page & {
+    evaluate: (callback: () => unknown) => Promise<unknown>;
+    waitForTimeout: (timeout: number) => Promise<void>;
+  };
+  const cdpMethods: string[] = [];
+  (realPage as unknown as { context: () => unknown }).context = () => ({
+    newCDPSession: async () => ({
+      send: async (method: string) => { cdpMethods.push(method); },
+      detach: async () => {},
+    }),
+  });
+  realPage.evaluate = async () => ({ width: viewport.width, height: viewport.height });
+  realPage.waitForTimeout = async () => {};
+  realPage.setViewportSize = async () => { setViewportCalls += 1; };
+  const owner = { kind: "pack" as const, id: "ws-callback-viewport", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    isTargetVisible: () => true,
+    onStateChanged: () => {},
+    onViewportChanged: async (_browserId, next) => {
+      viewport = next ?? { width: 1440, height: 900 };
+    },
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+
+  const restore = await control.applyCaptureProfile({
+    profileId: "desktop-100",
+    width: 1280,
+    height: 800,
+    uiScale: 100,
+  });
+  assert.deepEqual(viewport, { width: 1280, height: 800 });
+  await restore();
+  assert.deepEqual(viewport, { width: 1440, height: 900 });
+  assert.equal(setViewportCalls, 0);
+  assert.deepEqual(cdpMethods, [
+    "Emulation.clearDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
   ]);
   await control.stop();
 });

@@ -23,7 +23,10 @@ import path from "node:path";
 import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
 import { CopilotService, isPendingOriginApprovalError } from "./copilot.js";
 import { CopilotClient } from "@github/copilot-sdk";
-import { reportDiagnosticLoggingFailure } from "./copilot-diagnostics.js";
+import {
+  reportDiagnosticLoggingFailure,
+  sanitizeCopilotUpstreamMessage,
+} from "./copilot-diagnostics.js";
 import { z } from "zod";
 import { ResourceService } from "./resource-service.js";
 import { LinkMetadataService } from "./link-metadata.js";
@@ -1501,6 +1504,17 @@ async function flushForClose(window: BrowserWindow | null): Promise<boolean> {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function logSynchronousProcessDiagnostic(
+  event: "uncaught-exception" | "unhandled-rejection" | "child-process-gone",
+  details: Record<string, string | number> = {},
+): void {
+  console.error(JSON.stringify({
+    timestamp: new Date().toISOString(),
+    event,
+    ...details,
+  }));
 }
 
 function showOpenDialog(options: Electron.OpenDialogOptions): Promise<Electron.OpenDialogReturnValue> {
@@ -4020,6 +4034,23 @@ if (hasSingleInstanceLock) {
     }
   });
   process.on("uncaughtException", (error) => {
+    logSynchronousProcessDiagnostic("uncaught-exception", {
+      ...(sanitizeCopilotUpstreamMessage(error)
+        ? { error: sanitizeCopilotUpstreamMessage(error)! } : {}),
+    });
     dialog.showErrorBox("Demo Creator error", message(error));
+  });
+  process.on("unhandledRejection", (reason) => {
+    logSynchronousProcessDiagnostic("unhandled-rejection", {
+      ...(sanitizeCopilotUpstreamMessage(reason)
+        ? { error: sanitizeCopilotUpstreamMessage(reason)! } : {}),
+    });
+  });
+  app.on("child-process-gone", (_event, details) => {
+    logSynchronousProcessDiagnostic("child-process-gone", {
+      type: details.type,
+      reason: details.reason,
+      exitCode: details.exitCode,
+    });
   });
 }

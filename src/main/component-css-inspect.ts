@@ -295,7 +295,12 @@ async function inspectComponentCssNow(
   }
   const scope = await resolveCaptureScope(page, selector, frameOptions);
   const target = scope.locator;
-  if (await target.count() !== 1) throw new Error("The component selector must match exactly one visible region.");
+  const matchCount = await target.count();
+  if (matchCount !== 1) {
+    throw new Error(matchCount === 0
+      ? "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading)."
+      : `The component selector must match exactly one visible region (matched ${matchCount} elements; narrow the selector to 1 element, or pass "body" for a layout read).`);
+  }
   const token = randomUUID();
   const prepared = await target.evaluate(prepareSubtree, {
     token,

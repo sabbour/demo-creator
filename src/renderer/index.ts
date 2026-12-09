@@ -93,6 +93,7 @@ import type {
   PackWorkspaceBindingV1,
   PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
+import { componentPackCoverage } from "../shared/pack-component-coverage.js";
 import type {
   PackChoiceCardV1,
   PackChoiceOwnerV1,
@@ -3610,7 +3611,15 @@ function showBuiltPackCanvas(snapshot: PackWorkspaceSnapshotV1 | PackIconCollect
   if (canvasAutoFollowCompletedTasks.has(completionKey)) return;
   canvasAutoFollowCompletedTasks.add(completionKey);
   if (canvasAutoFollowSuppressed) return;
-  m1dBrowserTabActive = false;
+  const activePreviewOnlyBuild = !("kind" in snapshot) &&
+    snapshot.build?.status === "succeeded" &&
+    (packChatRequestActive || Boolean(packChatRequestId)) &&
+    (() => {
+      const coverage = componentPackCoverage(snapshot);
+      return coverage.blockers.length > 0 || coverage.fidelityMissing.length > 0;
+    })();
+  // An active Pack Chat preview build can be followed by another evidence capture in this Browser.
+  if (!activePreviewOnlyBuild) m1dBrowserTabActive = false;
   packView = "editor";
   render();
 }

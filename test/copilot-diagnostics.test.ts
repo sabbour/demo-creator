@@ -93,6 +93,34 @@ test("SDK diagnostics allow only validated structured fields, never message or h
   }
 });
 
+test("Windows diagnostics access is restricted only on directory and file creation or rotation", async () => {
+  const directory = await makeTestDirectory();
+  const calls: Array<{ target: string; directory: boolean }> = [];
+  try {
+    const logger = new CopilotDiagnostics(directory.path, {
+      platform: "win32",
+      restrictWindowsAccess: async (target, isDirectory) => {
+        calls.push({ target, directory: isDirectory });
+      },
+    });
+
+    await logger.recordLifecycle("first", {});
+    await logger.recordLifecycle("second", {});
+    assert.deepEqual(calls.map(call => call.directory), [true, false]);
+
+    const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
+    await writeFile(file, "x".repeat(1_048_576));
+    await logger.recordLifecycle("after-rotation", {});
+
+    assert.deepEqual(calls.map(call => call.directory), [true, false, false]);
+    assert.equal(calls[0]!.target, path.join(directory.path, "diagnostics"));
+    assert.equal(calls[1]!.target, file);
+    assert.equal(calls[2]!.target, file);
+  } finally {
+    await directory.cleanup();
+  }
+});
+
 test("invalid fields, accessors and hostile objects cannot inject diagnostic text", () => {
   let getterCalled = false;
   const error = {

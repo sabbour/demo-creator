@@ -4568,6 +4568,71 @@ test("workspace changes reach the reference view and close waits for browser cle
   mounted.dispose();
 });
 
+test("active preview-only Pack Chat build keeps the Browser tab selected", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "showBuiltPackCanvas");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(file), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const context = {
+    packScreen: true,
+    packChatRequestActive: true,
+    packChatRequestId: "preview-request" as string | null,
+    canvasAutoFollowPackStates: new Map<string, string>(),
+    canvasAutoFollowCompletedTasks: new Set<string>(),
+    canvasAutoFollowSuppressed: false,
+    m1dBrowserTabActive: true,
+    packView: "references",
+    renders: 0,
+    componentPackCoverage: (snapshot: { workspaceId: string }) => ({
+      blockers: snapshot.workspaceId === "preview-pack" ? ["Incomplete coverage"] : [],
+      fidelityMissing: snapshot.workspaceId === "preview-pack" ? ["Missing comparison"] : [],
+    }),
+    render: () => { context.renders++; },
+  };
+  const showBuiltPackCanvas = runInNewContext(
+    `${code}; showBuiltPackCanvas`,
+    context,
+  ) as (snapshot: Record<string, unknown>) => void;
+
+  showBuiltPackCanvas({
+    workspaceId: "preview-pack",
+    build: { status: "blocked" },
+    preview: { status: "not-run" },
+  });
+  showBuiltPackCanvas({
+    workspaceId: "preview-pack",
+    build: { status: "succeeded" },
+    preview: { status: "not-run" },
+  });
+
+  assert.equal(context.m1dBrowserTabActive, true);
+  assert.equal(context.packView, "editor");
+  assert.equal(context.renders, 1);
+
+  showBuiltPackCanvas({
+    workspaceId: "complete-pack",
+    build: { status: "succeeded" },
+    preview: { status: "not-run" },
+  });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.renders, 2);
+
+  context.packChatRequestActive = false;
+  context.packChatRequestId = null;
+  context.m1dBrowserTabActive = true;
+  showBuiltPackCanvas({
+    workspaceId: "idle-pack",
+    build: { status: "succeeded" },
+    preview: { status: "not-run" },
+  });
+  assert.equal(context.m1dBrowserTabActive, false);
+  assert.equal(context.renders, 3);
+});
+
 test("idle Pack exit explicitly closes a shared browser after a pending operation", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);

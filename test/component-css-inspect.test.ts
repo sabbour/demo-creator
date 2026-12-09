@@ -103,3 +103,25 @@ test("a CSS inspection result that is too large is shortened with a narrow-scope
   assert.match(bounded.hint, /Narrow the selector/u);
   assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 18_000);
 });
+
+test("CSS selector errors report no matches and multiple matches", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const tab = await browser.newPage();
+    await tab.setContent("<button class=\"duplicate\">One</button><button class=\"duplicate\">Two</button>");
+    await assert.rejects(
+      inspectComponentCss(tab, ".missing", undefined),
+      {
+        message: "The component selector must match exactly one visible region (matched 0 elements; check if the element is inside a frame or still loading).",
+      },
+    );
+    await assert.rejects(
+      inspectComponentCss(tab, ".duplicate", undefined),
+      {
+        message: "The component selector must match exactly one visible region (matched 2 elements; narrow the selector to 1 element, or pass \"body\" for a layout read).",
+      },
+    );
+  } finally {
+    await browser.close();
+  }
+});
