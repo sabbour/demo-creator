@@ -1472,6 +1472,123 @@ test("browser_navigate and live activity ignore a stalled page title", async () 
   await control.stop();
 });
 
+test("browser_navigate recovers a false goto timeout after a main-frame commit", async () => {
+  const fixture = makePage("https://portal.azure.com/");
+  fixture.page.goto = async (url: string) => {
+    fixture.emitNavigation(url);
+    throw Object.assign(new Error("page.goto: Timeout 30000ms exceeded."), {
+      name: "TimeoutError",
+    });
+  };
+  const owner = {
+    kind: "pack" as const,
+    id: "portal-timeout",
+    generation: 1,
+    packScopeKey: "pack:portal-timeout",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([fixture.page]).browser,
+    isTargetNavigationPending: () => false,
+  });
+  await control.approvePackOrigin("https://portal.azure.com", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const navigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  const result = await navigate({ url: "https://portal.azure.com/" }, {} as never);
+
+  assert.equal(result, "Opened https://portal.azure.com. Title: Example");
+  assert.equal(control.state().sharing, true);
+  await control.stop();
+});
+
+test("browser_navigate keeps a goto timeout as a failure without a committed destination", async () => {
+  const fixture = makePage("https://portal.azure.com/");
+  fixture.page.goto = async () => {
+    throw Object.assign(new Error("page.goto: Timeout 30000ms exceeded."), {
+      name: "TimeoutError",
+    });
+  };
+  const owner = {
+    kind: "pack" as const,
+    id: "portal-timeout-no-commit",
+    generation: 1,
+    packScopeKey: "pack:portal-timeout-no-commit",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([fixture.page]).browser,
+    isTargetNavigationPending: () => false,
+  });
+  await control.approvePackOrigin("https://portal.azure.com", owner.packScopeKey);
+  await control.approvePackOrigin("https://target.azure.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const navigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  const result = await navigate(
+    { url: "https://target.azure.test/settings" },
+    {} as never,
+  ) as { resultType: string; textResultForLlm: string };
+
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /Timeout 30000ms exceeded/u);
+  assert.equal(fixture.address, "https://portal.azure.com/");
+  await control.stop();
+});
+
+test("browser_navigate timeout recovery still rejects an unapproved committed origin", async () => {
+  const fixture = makePage("https://approved.test/");
+  const prompts: string[] = [];
+  fixture.page.goto = async (url: string) => {
+    if (url !== "https://approved.test/go") {
+      fixture.address = url;
+      return null;
+    }
+    fixture.emitNavigation("https://evil.test/login");
+    throw Object.assign(new Error("page.goto: Timeout 30000ms exceeded."), {
+      name: "TimeoutError",
+    });
+  };
+  const owner = {
+    kind: "pack" as const,
+    id: "portal-timeout-origin",
+    generation: 1,
+    packScopeKey: "pack:portal-timeout-origin",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([fixture.page]).browser,
+    isTargetNavigationPending: () => false,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+  await control.approvePackOrigin("https://approved.test", owner.packScopeKey);
+  await control.share(browserId, true);
+
+  const navigate = control.packTools(owner)
+    .find((tool) => tool.name === "browser_navigate")!.handler!;
+  const result = await navigate(
+    { url: "https://approved.test/go" },
+    {} as never,
+  ) as { resultType: string; textResultForLlm: string };
+
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /did not approve access to https:\/\/evil\.test/u);
+  assert.deepEqual(prompts, ["https://evil.test"]);
+  assert.equal(fixture.address, "https://approved.test/");
+  await control.stop();
+});
+
 test("browser_navigate stops cleanly when a portal root redirects to sign-in", async () => {
   const fixture = makePage("https://ms.portal.azure.com/#home");
   let gotoOptions: Record<string, unknown> | null = null;

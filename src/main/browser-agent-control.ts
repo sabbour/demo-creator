@@ -6082,22 +6082,83 @@ export class BrowserAgentControl {
       ...captureTools,
       this.tool("browser_navigate", "Open an http or https address in the shared browser.",
         { url: { type: "string", description: "An http or https address." }, tabId },
-        async (page, args) => {
+        async (page, args, invocation) => {
           const address = requireWebAddress(args.url);
           const previousAddress = page.url();
           await this.ensureOriginApproved(address, expectedOwner);
           assertOwner();
           this.observePageSubresources(page, expectedOwner);
           await this.keepPageActive(page);
-          const requestSignal = this.options.getRequestSignal?.();
-          await abortable(
-            page.goto(address, {
-              waitUntil: "commit",
-              timeout: actionTimeoutMs * 3,
-            }),
-            requestSignal,
-            "The browser request was stopped.",
+          const requestSignal = mergeAbortSignals(
+            this.options.getRequestSignal?.(),
+            invocation?.signal,
           );
+          const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+          let committedAddress: string | null = null;
+          let navigationFailed = false;
+          const onFrameNavigated = (frame: {
+            url?: () => string;
+          }) => {
+            if (mainFrame && frame !== mainFrame) return;
+            const observed = typeof frame.url === "function" ? frame.url() : page.url();
+            committedAddress = isAllowedPublicReferenceUrl(observed) ? observed : null;
+          };
+          const onNavigationFailed = (request: {
+            isNavigationRequest?: () => boolean;
+            frame?: () => unknown;
+          }) => {
+            if (!request.isNavigationRequest?.() || mainFrame && request.frame?.() !== mainFrame) return;
+            navigationFailed = true;
+          };
+          const onResponse = (response: {
+            request?: () => {
+              isNavigationRequest?: () => boolean;
+              frame?: () => unknown;
+            };
+            status?: () => number;
+          }) => {
+            const request = response.request?.();
+            if (!request?.isNavigationRequest?.() ||
+                mainFrame && request.frame?.() !== mainFrame) return;
+            if ((response.status?.() ?? 0) >= 400) navigationFailed = true;
+          };
+          page.on?.("framenavigated", onFrameNavigated);
+          page.on?.("requestfailed", onNavigationFailed);
+          page.on?.("response", onResponse);
+          try {
+            await abortable(
+              page.goto(address, {
+                waitUntil: "commit",
+                timeout: actionTimeoutMs * 3,
+              }),
+              requestSignal,
+              "The browser request was stopped.",
+            );
+          } catch (error) {
+            if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+            throwIfAborted(requestSignal, "The browser request was stopped.");
+            assertOwner();
+            const browser = this.connections.get(this.browserId!);
+            const currentAddress = page.url();
+            const nativeAddress = this.browserId
+              ? this.options.getTargetUrl?.(this.browserId)
+              : undefined;
+            const nativePending = this.browserId
+              ? this.options.isTargetNavigationPending?.(this.browserId)
+              : undefined;
+            if (!browser?.isConnected() ||
+                (nativePending !== false && nativePending !== undefined) ||
+                (typeof nativeAddress === "string" && nativeAddress !== currentAddress) ||
+                navigationFailed ||
+                committedAddress !== currentAddress ||
+                !isAllowedPublicReferenceUrl(currentAddress)) {
+              throw error;
+            }
+          } finally {
+            page.off?.("framenavigated", onFrameNavigated);
+            page.off?.("requestfailed", onNavigationFailed);
+            page.off?.("response", onResponse);
+          }
           await this.settleAndVerifyNavigation(page, expectedOwner, address, previousAddress, assertOwner, true);
           assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
