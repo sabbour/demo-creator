@@ -911,6 +911,7 @@ packWorkspaces = new PackCreatorWorkspaceService({
     return existsSync(directory) ? directory : app.getPath("userData");
   },
   captureBrowser: (window, browserId) => referenceBrowser.capturePackEvidence(window, browserId),
+  cancelPackCapture: (window, browserId) => referenceBrowser.cancelPackEvidence(window, browserId),
   scanCaptureMasks: (window) => getBrowserAgentControl(window as BrowserWindow).scanCaptureMasks(),
   applyCaptureProfile: (window, profile, signal) =>
     getBrowserAgentControl(window as BrowserWindow).applyCaptureProfile(profile, signal),

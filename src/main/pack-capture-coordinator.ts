@@ -32,11 +32,11 @@ type CaptureJob<T> = {
   timeoutMs: number;
   timeoutMessage?: string | undefined;
   run: (signal: AbortSignal, trackDrain: (operation: Promise<unknown>) => void) => Promise<T>;
-  cleanup?: (() => Promise<void>) | undefined;
+  cleanup?: ((signal: AbortSignal) => Promise<void>) | undefined;
   outcome: Promise<CaptureOutcome<T>>;
   resolveOutcome: (outcome: CaptureOutcome<T>) => void;
   completion: Promise<void>;
-  resolveCompletion: (error?: unknown) => void;
+  resolveCompletion: () => void;
   rejectCompletion: (error: unknown) => void;
   drains: Set<Promise<unknown>>;
 };
@@ -44,7 +44,7 @@ type CaptureJob<T> = {
 type CaptureState = {
   active: CaptureJob<unknown> | null;
   waiters: Array<CaptureJob<unknown>>;
-  generation: number;
+  blocked: Error | null;
 };
 
 export class PackCaptureCoordinator {
@@ -60,10 +60,14 @@ export class PackCaptureCoordinator {
         signal: AbortSignal,
         trackDrain: (operation: Promise<unknown>) => void,
       ) => Promise<T>;
-      cleanup?: (() => Promise<void>) | undefined;
+      cleanup?: ((signal: AbortSignal) => Promise<void>) | undefined;
     },
   ): Promise<T> {
+    if (options.signal?.aborted) {
+      throw new Error("The Pack capture stopped before it started.");
+    }
     const state = this.state(scopeKey);
+    if (state.blocked) throw new Error(state.blocked.message);
     if (!state.active) {
       const job = this.createJob(options);
       state.active = job as CaptureJob<unknown>;
@@ -79,6 +83,7 @@ export class PackCaptureCoordinator {
       const index = state.waiters.indexOf(job as CaptureJob<unknown>);
       if (index < 0) return;
       state.waiters.splice(index, 1);
+      job.removeExternalAbort?.();
       job.resolveOutcome({
         ok: false,
         error: new Error("The Pack capture stopped while waiting."),
@@ -92,22 +97,14 @@ export class PackCaptureCoordinator {
   async stop(scopeKey: string): Promise<void> {
     const state = this.states.get(scopeKey);
     if (!state) return;
-    for (const waiter of state.waiters.splice(0)) {
-      waiter.removeExternalAbort?.();
-      waiter.controller.abort();
-      waiter.resolveOutcome({
-        ok: false,
-        error: new Error("The Pack capture stopped while waiting."),
-      });
-      waiter.resolveCompletion();
-    }
+    this.cancelWaiters(state, new Error("The Pack capture stopped while waiting."));
     state.active?.controller.abort(new Error("The Pack capture stopped."));
     await state.active?.completion;
   }
 
   isBusy(scopeKey: string): boolean {
     const state = this.states.get(scopeKey);
-    return Boolean(state?.active);
+    return Boolean(state?.active || state?.blocked);
   }
 
   private async readOutcome<T>(outcome: Promise<CaptureOutcome<T>>): Promise<T> {
@@ -119,7 +116,7 @@ export class PackCaptureCoordinator {
   private state(scopeKey: string): CaptureState {
     let state = this.states.get(scopeKey);
     if (!state) {
-      state = { active: null, waiters: [], generation: 0 };
+      state = { active: null, waiters: [], blocked: null };
       this.states.set(scopeKey, state);
     }
     return state;
@@ -133,7 +130,7 @@ export class PackCaptureCoordinator {
       signal: AbortSignal,
       trackDrain: (operation: Promise<unknown>) => void,
     ) => Promise<T>;
-    cleanup?: (() => Promise<void>) | undefined;
+    cleanup?: ((signal: AbortSignal) => Promise<void>) | undefined;
   }): CaptureJob<T> {
     let resolveOutcome!: (outcome: CaptureOutcome<T>) => void;
     let resolveCompletion!: () => void;
@@ -155,6 +152,7 @@ export class PackCaptureCoordinator {
       rejectCompletion,
       drains: new Set(),
     };
+    void job.completion.catch(() => undefined);
     return job;
   }
 
@@ -173,13 +171,12 @@ export class PackCaptureCoordinator {
   private start<T>(scopeKey: string, state: CaptureState, job: CaptureJob<T>): void {
     job.removeExternalAbort?.();
     this.bindExternalAbort(job);
-    const generation = state.generation;
     const timer = setTimeout(() => job.controller.abort(
       new Error(job.timeoutMessage ??
         `The Pack capture exceeded its ${job.timeoutMs / 1000}-second limit.`),
     ), job.timeoutMs);
     const trackDrain = (operation: Promise<unknown>) => {
-      job.drains.add(operation);
+      job.drains.add(operation.then(() => undefined, () => undefined));
     };
     void (async () => {
       let outcome: CaptureOutcome<T>;
@@ -190,59 +187,79 @@ export class PackCaptureCoordinator {
           () => job.run(job.controller.signal, trackDrain),
         );
         trackDrain(operation);
+        let removeStopAbort = () => {};
         const stopped = new Promise<never>((_resolve, reject) => {
           if (job.controller.signal.aborted) {
             reject(this.captureError(job.controller.signal.reason, job.controller.signal));
             return;
           }
-          job.controller.signal.addEventListener("abort", () => {
+          const abort = () => {
             reject(this.captureError(job.controller.signal.reason, job.controller.signal));
-          }, { once: true });
+          };
+          job.controller.signal.addEventListener("abort", abort, { once: true });
+          removeStopAbort = () => job.controller.signal.removeEventListener("abort", abort);
         });
-        const value = await Promise.race([operation, stopped]);
-        outcome = { ok: true, value };
+        try {
+          const value = await Promise.race([operation, stopped]);
+          outcome = { ok: true, value };
+        } finally {
+          removeStopAbort();
+        }
       } catch (error) {
         outcome = { ok: false, error: this.captureError(error, job.controller.signal) };
       } finally {
         clearTimeout(timer);
         job.removeExternalAbort?.();
       }
-      job.resolveOutcome(outcome);
-      const drainResults = await Promise.allSettled([...job.drains]);
+      if (job.controller.signal.aborted) job.resolveOutcome(outcome);
+      await operation?.catch(() => undefined);
+      await this.drainJob(job);
       let cleanupError: unknown;
       try {
-        await job.cleanup?.();
+        await job.cleanup?.(job.controller.signal);
       } catch {
         cleanupError = new Error("The Pack capture cleanup failed.");
       }
-      const drainFailure = drainResults.find((result) => result.status === "rejected")?.reason;
-      if (cleanupError || drainFailure) {
-        job.rejectCompletion(cleanupError ?? drainFailure);
+      if (cleanupError) {
+        job.rejectCompletion(cleanupError);
       } else {
         job.resolveCompletion();
       }
-      if (state.active !== job as CaptureJob<unknown> || state.generation !== generation) return;
-      if (cleanupError || drainFailure) {
+      if (cleanupError) {
         state.active = null;
-        state.waiters.splice(0).forEach((waiter) => {
-          waiter.controller.abort(cleanupError ?? drainFailure);
-          waiter.resolveOutcome({
-            ok: false,
-            error: cleanupError ?? drainFailure,
-          });
-          waiter.resolveCompletion();
-        });
+        state.blocked = cleanupError as Error;
+        this.cancelWaiters(state, cleanupError);
+        job.resolveOutcome({ ok: false, error: cleanupError });
         return;
       }
       const next = state.waiters.shift();
       if (next) {
         state.active = next;
         this.start(scopeKey, state, next);
+        if (!job.controller.signal.aborted) job.resolveOutcome(outcome);
         return;
       }
       state.active = null;
       if (this.states.get(scopeKey) === state) this.states.delete(scopeKey);
+      if (!job.controller.signal.aborted) job.resolveOutcome(outcome);
     })();
+  }
+
+  private async drainJob<T>(job: CaptureJob<T>): Promise<void> {
+    while (job.drains.size > 0) {
+      const drains = [...job.drains];
+      await Promise.all(drains);
+      for (const drain of drains) job.drains.delete(drain);
+    }
+  }
+
+  private cancelWaiters(state: CaptureState, error: unknown): void {
+    for (const waiter of state.waiters.splice(0)) {
+      waiter.removeExternalAbort?.();
+      waiter.controller.abort(error);
+      waiter.resolveOutcome({ ok: false, error });
+      waiter.resolveCompletion();
+    }
   }
 
   private captureError(error: unknown, signal: AbortSignal): unknown {

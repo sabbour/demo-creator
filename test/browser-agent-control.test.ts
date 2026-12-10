@@ -168,10 +168,10 @@ test("browser tool deadline returns failure and clears the active action", async
   await Promise.resolve();
   assert.ok(states.some((state) => state.action?.label === "Agent is inspecting the page"));
 
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(60_000);
   const result = await pending;
   assert.equal(result.resultType, "failure");
-  assert.match(result.textResultForLlm, /browser_snapshot.*timed out after 10 seconds/u);
+  assert.match(result.textResultForLlm, /browser_snapshot.*timed out after 60 seconds/u);
   assert.equal(control.state().action, null);
   await control.stop();
 });
@@ -367,6 +367,7 @@ test("browser component calls on the same page run sequentially", async () => {
   assert.equal(maximumActive, 1);
   first.resolve(0);
   await Promise.all([one, two]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(runs, 2);
   assert.equal(maximumActive, 1);
   await sharedControl.stop();

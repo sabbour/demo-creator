@@ -1345,6 +1345,7 @@ export interface PackCreatorWorkspaceOptions {
     packScopeKey?: string,
   ): void;
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
+  cancelPackCapture?(window: ReferenceBrowserWindow, browserId: string): Promise<void>;
   /** Reads mask regions from the shared Pack page. Without it, agent captures stay pending. */
   scanCaptureMasks?(window: ReferenceBrowserWindow): Promise<CaptureMaskScan>;
   /** Returns one element's box in top-page CSS pixels, for an element-cropped capture. */
@@ -5154,8 +5155,6 @@ export class PackCreatorWorkspaceService {
           if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
           try {
             assertNotStopped();
-            // Once evidence is in the draft, commit it even if Stop races with the save.
-            // The coordinator keeps the Pack blocked until this save settles.
             const evidence = this.synthesizeDraftEvidence(window, capture, masking, geometry);
             if (content) this.capturedContent.set(evidence.receipt.evidenceId, content);
             const missingReadOnlyOpenSignal = Boolean(
@@ -5178,7 +5177,7 @@ export class PackCreatorWorkspaceService {
               kind: "component",
               workspace,
             });
-            assertNotStopped();
+            // This commit is the capture boundary. Stop waits for it instead of discarding completed evidence.
             await this.saveComponentWorkspaceForAgent(window, workspace);
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
@@ -5209,6 +5208,11 @@ export class PackCreatorWorkspaceService {
           };
         }
           }),
+          cleanup: async (signal) => {
+            if (!signal.aborted) return;
+            const browserId = this.options.getSharedBrowserId?.(window);
+            if (browserId) await this.options.cancelPackCapture?.(window, browserId);
+          },
         });
       },
     }];
@@ -10529,7 +10533,11 @@ export class PackCreatorWorkspaceService {
   private runWorkspaceToolInOrder<T>(window: ReferenceBrowserWindow, operation: () => Promise<T>): Promise<T> {
     const previous = this.workspaceToolQueues.get(window) ?? Promise.resolve();
     const result = previous.then(operation, operation);
-    this.workspaceToolQueues.set(window, result.then(() => undefined, () => undefined));
+    const settled = result.then(() => undefined, () => undefined);
+    this.workspaceToolQueues.set(window, settled);
+    void settled.then(() => {
+      if (this.workspaceToolQueues.get(window) === settled) this.workspaceToolQueues.delete(window);
+    });
     return result;
   }
 

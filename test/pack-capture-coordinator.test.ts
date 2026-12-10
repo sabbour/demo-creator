@@ -4,16 +4,27 @@ import { PackCaptureCoordinator } from "../src/main/pack-capture-coordinator.js"
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
+  const promise = new Promise<T>((yes) => {
     resolve = yes;
-    reject = no;
   });
-  return { promise, resolve, reject };
+  return { promise, resolve };
 }
 
 async function tick(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+function abortRemovalCount(signal: AbortSignal): () => number {
+  const original = signal.removeEventListener.bind(signal);
+  let count = 0;
+  Object.defineProperty(signal, "removeEventListener", {
+    configurable: true,
+    value: (...args: Parameters<typeof original>) => {
+      count += 1;
+      return original(...args);
+    },
+  });
+  return () => count;
 }
 
 test("limits one Pack to one active capture and two waiters across tabs", async () => {
@@ -60,12 +71,14 @@ test("limits one Pack to one active capture and two waiters across tabs", async 
 
 test("timeout reports promptly but keeps the Pack blocked until late work drains", async () => {
   const coordinator = new PackCaptureCoordinator();
+  const unwind = deferred<void>();
   const late = deferred<string>();
   const first = coordinator.run("pack:p1", {
     timeoutMs: 5,
     run: async (_signal, trackDrain) => {
+      await unwind.promise;
       trackDrain(late.promise);
-      return late.promise;
+      return "finished after timeout";
     },
   });
 
@@ -80,15 +93,39 @@ test("timeout reports promptly but keeps the Pack blocked until late work drains
   });
   await tick();
   assert.equal(started, false);
+  unwind.resolve();
+  await tick();
+  assert.equal(started, false);
   late.resolve("late");
   assert.equal(await replacement, "replacement");
   assert.equal(started, true);
+});
+
+test("an already-aborted request never starts capture work", async () => {
+  const coordinator = new PackCaptureCoordinator();
+  const controller = new AbortController();
+  controller.abort();
+  let starts = 0;
+
+  await assert.rejects(coordinator.run("pack:p1", {
+    signal: controller.signal,
+    timeoutMs: 1_000,
+    run: async () => {
+      starts += 1;
+      return "started";
+    },
+  }), /stopped before it started/u);
+
+  assert.equal(starts, 0);
+  assert.equal(coordinator.isBusy("pack:p1"), false);
 });
 
 test("Stop clears waiters and waits for cleanup", async () => {
   const coordinator = new PackCaptureCoordinator();
   const operation = deferred<string>();
   const cleanup = deferred<void>();
+  const waiterSignal = new AbortController().signal;
+  const waiterRemovals = abortRemovalCount(waiterSignal);
   let activeStopped = false;
   const first = coordinator.run("pack:p1", {
     timeoutMs: 10_000,
@@ -99,6 +136,7 @@ test("Stop clears waiters and waits for cleanup", async () => {
     cleanup: async () => cleanup.promise,
   });
   const waiting = coordinator.run("pack:p1", {
+    signal: waiterSignal,
     timeoutMs: 10_000,
     run: async () => "waiting",
   });
@@ -107,6 +145,7 @@ test("Stop clears waiters and waits for cleanup", async () => {
   const stop = coordinator.stop("pack:p1");
   await assert.rejects(first, /Pack capture stopped/u);
   await assert.rejects(waiting, /stopped while waiting/u);
+  assert.equal(waiterRemovals(), 1);
   await tick();
   assert.equal(activeStopped, true);
   assert.equal(coordinator.isBusy("pack:p1"), true);
@@ -137,4 +176,32 @@ test("does not serialize another Pack", async () => {
   assert.equal(secondStarted, true);
   first.resolve();
   await one;
+});
+
+test("cleanup failure keeps the Pack blocked and reports the incomplete cleanup", async () => {
+  const coordinator = new PackCaptureCoordinator();
+  const active = deferred<void>();
+  const waiterSignal = new AbortController().signal;
+  const waiterRemovals = abortRemovalCount(waiterSignal);
+  const first = coordinator.run("pack:p1", {
+    timeoutMs: 1_000,
+    run: async () => active.promise,
+    cleanup: async () => {
+      throw new Error("cleanup did not finish");
+    },
+  });
+  const waiting = coordinator.run("pack:p1", {
+    signal: waiterSignal,
+    timeoutMs: 1_000,
+    run: async () => "waiting",
+  });
+  active.resolve();
+  await assert.rejects(first, /cleanup failed/u);
+  await assert.rejects(waiting, /cleanup failed/u);
+  assert.equal(waiterRemovals(), 1);
+  assert.equal(coordinator.isBusy("pack:p1"), true);
+  await assert.rejects(coordinator.run("pack:p1", {
+    timeoutMs: 1_000,
+    run: async () => "replacement",
+  }), /cleanup failed/u);
 });

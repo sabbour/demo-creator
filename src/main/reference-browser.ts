@@ -2964,6 +2964,18 @@ export class ReferenceBrowserController {
     return this.captureSession(window, browserId, true);
   }
 
+  async cancelPackEvidence(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+  ): Promise<void> {
+    const session = this.sessions.get(browserId);
+    if (!session || session.window !== window || session.sourceKind !== "pack") return;
+    const result = await this.closeSession(session, "cancelled");
+    if (result.kind !== "closed") {
+      throw new Error("The Pack capture browser cleanup is still pending.");
+    }
+  }
+
   private async captureSession(
     window: ReferenceBrowserWindow,
     browserId: string,

@@ -6162,7 +6162,7 @@ export class BrowserAgentControl {
           await this.settleAndVerifyNavigation(page, expectedOwner, address, previousAddress, assertOwner, true);
           assertOwner();
           const current = this.currentPage(this.generation, this.browserId!);
-          const title = await readPageTitle(page, requestSignal, actionTimeoutMs);
+          const title = await readPageTitle(page, requestSignal);
           const afterRead = this.currentPage(this.generation, this.browserId!);
           if (afterRead.address !== current.address) throw new Error("The page changed while it loaded.");
           if (this.activeTabId) {
@@ -6321,8 +6321,7 @@ export class BrowserAgentControl {
                     withInvocationSignal(invocation, signal),
                   );
                   const captureScope = name === "browser_screenshot" ||
-                      name.startsWith("browser_component_") ||
-                      name === "browser_snapshot"
+                      name.startsWith("browser_component_")
                     ? packScopeKeyForBrowserOwner(expectedOwner)
                     : null;
                   return captureScope
@@ -6344,15 +6343,15 @@ export class BrowserAgentControl {
                             withInvocationSignal(invocation, captureSignal),
                           );
                         },
-                        cleanup: async () => {
-                          await this.disconnectCaptureSessions();
+                        cleanup: async (signal) => {
+                          if (!signal.aborted) return;
+                          await this.stop("A Pack capture stopped before completion.");
                         },
                       })
                     : await execute();
                 };
               const captureScope = name === "browser_screenshot" ||
-                  name.startsWith("browser_component_") ||
-                  name === "browser_snapshot"
+                  name.startsWith("browser_component_")
                 ? packScopeKeyForBrowserOwner(expectedOwner)
                 : null;
               result = captureScope
@@ -6639,10 +6638,6 @@ export class BrowserAgentControl {
     } finally {
       void cdp.detach().catch(() => undefined);
     }
-  }
-
-  private async disconnectCaptureSessions(): Promise<void> {
-    await Promise.resolve();
   }
 
   private async invalidateConnection(
