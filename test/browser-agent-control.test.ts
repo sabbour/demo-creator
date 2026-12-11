@@ -288,6 +288,62 @@ test("browser component timeout keeps sharing when the browser is connected and 
   await control.stop();
 });
 
+test("Pack capture timeout ignores a later SDK tool invocation abort", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  const runController = new AbortController();
+  const invocationController = new AbortController();
+  const captureStarted = deferred<void>();
+  const captureWork = deferred<number>();
+  Object.assign(page.page, {
+    locator: () => ({
+      count: () => {
+        captureStarted.resolve();
+        return captureWork.promise;
+      },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "capture-invocation-abort", generation: 1 };
+  const { browser } = makeBrowser([page.page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    getRequestSignal: () => runController.signal,
+    onStateChanged: () => {},
+    connect: async () => browser,
+  });
+  await control.share(browserId, true);
+  let stopCount = 0;
+  const originalStop = control.stop.bind(control);
+  control.stop = async (reason) => {
+    stopCount += 1;
+    await originalStop(reason);
+  };
+  const tool = control.packTools().find((item) => item.name === "browser_component_css");
+  assert.ok(tool);
+  assert.ok(tool.handler);
+
+  const pending = tool.handler!({ selector: "#component" }, {
+    sessionId: "session",
+    toolCallId: "call",
+    toolName: "browser_component_css",
+    arguments: {},
+    signal: invocationController.signal,
+  }) as Promise<{ textResultForLlm: string; resultType: string }>;
+  await captureStarted.promise;
+  t.mock.timers.tick(15_000);
+  assert.equal((await pending).resultType, "failure");
+
+  invocationController.abort();
+  captureWork.resolve(0);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(stopCount, 0);
+  assert.equal(control.state().sharing, true);
+  assert.equal(control.state().browserId, browserId);
+  await control.stop();
+});
+
 test("browser component timeout invalidates sharing when the browser is disconnected", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const page = makePage();

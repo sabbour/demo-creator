@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import {
   CopilotDiagnostics,
   browserOriginApprovalDiagnostic,
   copilotDiagnostic,
+  type CpuProfiler,
   extractCopilotUpstreamRequestId,
   reportDiagnosticLoggingFailure,
   startMainThreadDelayMonitor,
@@ -69,6 +70,101 @@ test("main-thread delay monitor logs only intervals over the threshold", () => {
   assert.equal(enabled, true);
   stop();
   assert.equal(disabled, true);
+});
+
+test("main-thread profiles are rate limited, retained, and stopped on monitor shutdown", async () => {
+  const directory = await makeTestDirectory();
+  const diagnostics = path.join(directory.path, "diagnostics");
+  await mkdir(diagnostics);
+  let intervalTick: (() => void) | undefined;
+  const profileTimers: Array<() => void> = [];
+  let savedProfiles = 0;
+  const profilers: Array<CpuProfiler & {
+    starts: number;
+    stops: number;
+    disconnects: number;
+  }> = [];
+  let now = 1_800_000_000_000;
+  try {
+    for (let index = 0; index < 5; index += 1) {
+      await writeFile(path.join(
+        diagnostics,
+        `main-thread-2026-01-0${index + 1}T00-00-00-000Z.cpuprofile`,
+      ), "{}");
+    }
+    const stop = startMainThreadDelayMonitor((event) => {
+      if (event === "main-thread-profile-saved") savedProfiles += 1;
+    }, {
+      createHistogram: () => ({
+        max: 1_100e6,
+        mean: 0,
+        enable: () => {},
+        disable: () => {},
+        percentile: () => 0,
+        reset: () => {},
+      }),
+      setInterval: ((callback: () => void) => {
+        intervalTick = callback;
+        return Object.assign(1, { unref: () => {} }) as unknown as NodeJS.Timeout;
+      }) as typeof setInterval,
+      clearInterval: (() => {}) as typeof clearInterval,
+      setTimeout: ((callback: () => void) => {
+        profileTimers.push(callback);
+        return Object.assign(profileTimers.length, { unref: () => {} }) as unknown as NodeJS.Timeout;
+      }) as typeof setTimeout,
+      clearTimeout: (() => {}) as typeof clearTimeout,
+      profileDirectory: diagnostics,
+      now: () => now,
+      createProfiler: () => {
+        const profiler = {
+          starts: 0,
+          stops: 0,
+          disconnects: 0,
+          start: async () => { profiler.starts += 1; },
+          stop: async () => {
+            profiler.stops += 1;
+            return { profile: profiler.stops };
+          },
+          dispose: () => { profiler.disconnects += 1; },
+        };
+        profilers.push(profiler);
+        return profiler;
+      },
+    });
+
+    intervalTick!();
+    await Promise.resolve();
+    assert.equal(profilers.length, 1);
+    assert.equal(profilers[0]!.starts, 1);
+
+    intervalTick!();
+    await Promise.resolve();
+    assert.equal(profilers.length, 1);
+
+    profileTimers.shift()!();
+    while (savedProfiles < 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    assert.equal(profilers[0]!.stops, 1);
+    assert.equal(profilers[0]!.disconnects, 1);
+    const retained = (await readdir(diagnostics)).filter((name) => name.endsWith(".cpuprofile"));
+    assert.equal(retained.length, 5);
+    assert.equal(retained.some((name) =>
+      name === "main-thread-2026-01-01T00-00-00-000Z.cpuprofile"), false);
+
+    now += 10 * 60_000;
+    intervalTick!();
+    await Promise.resolve();
+    assert.equal(profilers.length, 2);
+    stop();
+    while (savedProfiles < 2) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    assert.equal(profilers[1]!.stops, 1);
+    assert.equal(profilers[1]!.disconnects, 1);
+  } finally {
+    await directory.cleanup();
+  }
 });
 
 test("SDK diagnostics allow only validated structured fields, never message or headers", async () => {

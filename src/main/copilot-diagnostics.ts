@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, unlink, writeFile } from "node:fs/promises";
+import { Session } from "node:inspector";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -25,6 +26,30 @@ interface EventLoopDelayHistogram {
   reset(): void;
 }
 
+export interface CpuProfiler {
+  start(): Promise<void>;
+  stop(): Promise<unknown>;
+  dispose(): void;
+}
+
+function createInspectorCpuProfiler(): CpuProfiler {
+  const session = new Session();
+  const post = (method: string) => new Promise<unknown>((resolve, reject) => {
+    session.post(method, (error, result) => error ? reject(error) : resolve(result));
+  });
+  return {
+    start: async () => {
+      session.connect();
+      await post("Profiler.enable");
+      await post("Profiler.start");
+    },
+    stop: async () => (await post("Profiler.stop") as { profile: unknown }).profile,
+    dispose: () => {
+      try { session.disconnect(); } catch {}
+    },
+  };
+}
+
 export function startMainThreadDelayMonitor(
   record: (event: string, details: Record<string, string | number | boolean | null>) => void,
   options: {
@@ -33,16 +58,104 @@ export function startMainThreadDelayMonitor(
     createHistogram?: (resolution: number) => EventLoopDelayHistogram;
     setInterval?: typeof setInterval;
     clearInterval?: typeof clearInterval;
+    profileDirectory?: string;
+    createProfiler?: () => CpuProfiler;
+    now?: () => number;
+    setTimeout?: typeof setTimeout;
+    clearTimeout?: typeof clearTimeout;
   } = {},
 ): () => void {
   let histogram: EventLoopDelayHistogram | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let profileTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeProfile: {
+    profiler: CpuProfiler;
+    ready: Promise<void>;
+  } | undefined;
+  let lastProfileAt = Number.NEGATIVE_INFINITY;
+  let monitorStopped = false;
+  const profileDurationMs = 15_000;
+  const profileRateLimitMs = 10 * 60_000;
+  const maxProfiles = 5;
+  const saveProfile = async (profile: unknown, timestamp: number) => {
+    const directory = options.profileDirectory;
+    if (!directory) return;
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const iso = new Date(timestamp).toISOString().replace(/[:.]/gu, "-");
+    const fileName = `main-thread-${iso}.cpuprofile`;
+    await writeFile(path.join(directory, fileName), JSON.stringify(profile), { mode: 0o600 });
+    const profiles = (await readdir(directory))
+      .filter((name) => /^main-thread-.+\.cpuprofile$/u.test(name))
+      .sort();
+    await Promise.all(profiles.slice(0, Math.max(0, profiles.length - maxProfiles))
+      .map((name) => unlink(path.join(directory, name))));
+    record("main-thread-profile-saved", { fileName });
+  };
+  const finishProfile = async () => {
+    const active = activeProfile;
+    if (!active) return;
+    activeProfile = undefined;
+    if (profileTimer !== undefined) {
+      try { (options.clearTimeout ?? clearTimeout)(profileTimer); } catch {}
+      profileTimer = undefined;
+    }
+    try {
+      await active.ready;
+      const profile = await active.profiler.stop();
+      await saveProfile(profile, lastProfileAt);
+    } catch {} finally {
+      try { active.profiler.dispose(); } catch {}
+    }
+  };
+  const startProfile = (timestamp: number) => {
+    if (!options.profileDirectory || activeProfile ||
+        timestamp - lastProfileAt < profileRateLimitMs) return;
+    let profiler: CpuProfiler;
+    try {
+      profiler = (options.createProfiler ?? createInspectorCpuProfiler)();
+    } catch {
+      return;
+    }
+    let ready: Promise<void>;
+    try {
+      ready = Promise.resolve(profiler.start());
+    } catch {
+      try { profiler.dispose(); } catch {}
+      return;
+    }
+    ready = ready.catch((error: unknown) => {
+      try { profiler.dispose(); } catch {}
+      if (activeProfile?.profiler === profiler) activeProfile = undefined;
+      throw error;
+    });
+    const active = { profiler, ready };
+    activeProfile = active;
+    void ready.then(() => {
+      if (activeProfile !== active) return;
+      lastProfileAt = timestamp;
+      if (monitorStopped) {
+        void finishProfile();
+        return;
+      }
+      try {
+        profileTimer = (options.setTimeout ?? setTimeout)(() => {
+          profileTimer = undefined;
+          void finishProfile();
+        }, profileDurationMs);
+        profileTimer.unref?.();
+      } catch {
+        void finishProfile();
+      }
+    }, () => undefined);
+  };
   const stop = () => {
+    monitorStopped = true;
     if (timer !== undefined) {
       try { (options.clearInterval ?? clearInterval)(timer); } catch {}
     }
     timer = undefined;
     try { histogram?.disable(); } catch {}
+    void finishProfile();
   };
   try {
     const resolutionMs = 20;
@@ -60,6 +173,7 @@ export function startMainThreadDelayMonitor(
             meanMs: histogram!.mean / 1e6,
           });
         }
+        if (maxMs > 1_000) startProfile((options.now ?? Date.now)());
         histogram!.reset();
       } catch {
         try { histogram?.reset(); } catch {}

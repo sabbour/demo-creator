@@ -6280,8 +6280,9 @@ export class BrowserAgentControl {
       handler: async (rawArgs, invocation) => {
         const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
         const previousToolSignal = this.activeToolInvocationSignal;
+        const runSignal = this.options.getRequestSignal?.();
         const requestSignal = mergeAbortSignals(
-          this.options.getRequestSignal?.(),
+          runSignal,
           invocation?.signal,
         );
         this.activeToolInvocationSignal = requestSignal;
@@ -6361,7 +6362,7 @@ export class BrowserAgentControl {
                           );
                         },
                         cleanup: async (signal) => {
-                          if (!requestSignal?.aborted) return;
+                          if (isPackCaptureTimeoutError(signal.reason) || !runSignal?.aborted) return;
                           await this.stop("A Pack capture stopped before completion.");
                         },
                       })

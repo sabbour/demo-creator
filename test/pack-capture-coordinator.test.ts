@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PackCaptureCoordinator } from "../src/main/pack-capture-coordinator.js";
+import {
+  isPackCaptureTimeoutError,
+  PackCaptureCoordinator,
+} from "../src/main/pack-capture-coordinator.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -73,12 +76,16 @@ test("timeout reports promptly but keeps the Pack blocked until late work drains
   const coordinator = new PackCaptureCoordinator();
   const unwind = deferred<void>();
   const late = deferred<string>();
+  let cleanupSignal: AbortSignal | undefined;
   const first = coordinator.run("pack:p1", {
     timeoutMs: 5,
     run: async (_signal, trackDrain) => {
       await unwind.promise;
       trackDrain(late.promise);
       return "finished after timeout";
+    },
+    cleanup: async (signal) => {
+      cleanupSignal = signal;
     },
   });
 
@@ -99,6 +106,8 @@ test("timeout reports promptly but keeps the Pack blocked until late work drains
   late.resolve("late");
   assert.equal(await replacement, "replacement");
   assert.equal(started, true);
+  assert.equal(cleanupSignal?.aborted, true);
+  assert.equal(isPackCaptureTimeoutError(cleanupSignal?.reason), true);
 });
 
 test("an already-aborted request never starts capture work", async () => {

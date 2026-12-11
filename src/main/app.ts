@@ -468,6 +468,8 @@ copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure
 }));
 const stopMainThreadDelayMonitor = startMainThreadDelayMonitor((event, details) => {
   void copilot.recordLifecycle(event, details).catch(() => undefined);
+}, {
+  profileDirectory: path.join(app.getPath("userData"), "diagnostics"),
 });
 registerAppSettingsIpc(
   ipcMain, requireTrustedAppWindow, appSettingsStore,
