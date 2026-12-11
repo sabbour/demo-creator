@@ -11,6 +11,7 @@ import {
   validatePackLibraryRecord,
   validatePackManifestV2IconCollection,
   validatePackPackageBytes,
+  validatePackPackageBytesForFormat,
 } from "../shared/pack-validation.js";
 import {
   PACK_EXCHANGE_LIMITS,
@@ -84,11 +85,11 @@ export function validatePackExchangeEnvelopeAndPayload(options: {
     throw new Error("The Pack contains missing or undeclared files.");
   }
 
-  if (manifest.schemaVersion === 1) {
+  if (manifest.schemaVersion !== 2) {
     if (manifest.files.length > PACK_EXCHANGE_LIMITS.maxComponentFiles) {
       throw new Error("The Component Pack exceeds the 42,000-file limit.");
     }
-    const inspected = validatePackPackageBytes(
+    const inspected = validatePackPackageBytesForFormat(
       options.manifestBytes,
       manifest.files.map((item) => ({
         path: item.path,

@@ -19,7 +19,7 @@ import type {
 } from "../shared/packs.js";
 import { packPathSchema } from "../shared/packs.js";
 import type { PackPreviewBindingV1 } from "../shared/pack-runtime.js";
-import { validatePackPackageBytes } from "../shared/pack-validation.js";
+import { validatePackPackageBytesForFormat } from "../shared/pack-validation.js";
 
 interface RenderContext {
   component: PackComponentV1;
@@ -273,7 +273,7 @@ export function createPackConsumerSmokeAdapter(options: {
           });
         const release = options.claimBinding(binding);
         try {
-          validatePackPackageBytes(
+          validatePackPackageBytesForFormat(
             new TextEncoder().encode(outcome.draftPackage.manifestYaml),
             outcome.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
             options.sha256,

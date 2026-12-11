@@ -2030,7 +2030,7 @@ test("direct returnControlForAgent timeout or cancellation keeps a usable browse
   }
 });
 
-test("returnControlForAgent shares one deadline across retries including a slow final attempt", async (t) => {
+test("returnControlForAgent shares one deadline across retries and keeps the tab when a slow final attempt times out", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openOwned(h.window, {
     kind: "pack",
@@ -2060,12 +2060,15 @@ test("returnControlForAgent shares one deadline across retries including a slow 
   const startedAt = performance.now();
   await assert.rejects(
     h.controller.returnControlForAgent(h.window, opened.browserId, 90),
-    /could not return control to the app before sharing/iu,
+    (error: Error) => error.name === "BrowserHandoffTimedOutError" && /kept loading/u.test(error.message),
   );
   const elapsed = performance.now() - startedAt;
   assert.equal(captureCount, 2);
   assert.ok(elapsed < 1_000, `Expected shared deadline to abort slow final attempt, took ${elapsed}ms`);
-  assert.equal(h.host.closed, true);
+  // A slow page must not close the tab: the open can retry, and a shared browser stays shared.
+  assert.equal(h.host.closed, false);
+  assert.equal(h.host.manualInputEnabled, true);
+  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "manual");
 });
 
 test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {

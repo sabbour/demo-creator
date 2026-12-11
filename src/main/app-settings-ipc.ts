@@ -10,6 +10,8 @@ import {
   decisionConnectionStateSchema,
   endpointIdRequestSchema,
   modelEndpointKeyStatusSchema,
+  modelDefaultsStatusSchema,
+  setModelDefaultRequestSchema,
   packBrowserAllSitesSettingSchema,
   packBrowserDriverSchema,
   packBrowserDriverStatusSchema,
@@ -332,6 +334,23 @@ export function registerAppSettingsIpc(
     }
     await settings.setChatModelPreference(preference);
   });
+  ipc.handle(appSettingsChannels.getModelDefaults, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length) throw new Error("Model defaults do not accept a payload.");
+    return modelDefaultsStatusSchema.parse(await settings.getModelDefaults());
+  });
+  ipc.handle(appSettingsChannels.setModelDefault, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length !== 1) throw new Error("A model default needs a role and model ID.");
+    const request = setModelDefaultRequestSchema.parse(args[0]);
+    if (request.modelId !== "standard" && request.modelId !== "decision-1" &&
+        !isModelAvailable(request.modelId)) {
+      throw new Error("Choose an available model.");
+    }
+    return modelDefaultsStatusSchema.parse(
+      await settings.setModelDefault(request.role, request.modelId),
+    );
+  });
   ipc.handle(appSettingsChannels.getVoicePreferences, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Voice settings do not accept a payload.");
@@ -638,6 +657,8 @@ export function registerAppSettingsIpc(
     ipc.removeHandler(appSettingsChannels.setRequestDiagnostics);
     ipc.removeHandler(appSettingsChannels.getChatModel);
     ipc.removeHandler(appSettingsChannels.setChatModel);
+    ipc.removeHandler(appSettingsChannels.getModelDefaults);
+    ipc.removeHandler(appSettingsChannels.setModelDefault);
     ipc.removeHandler(appSettingsChannels.getVoicePreferences);
     ipc.removeHandler(appSettingsChannels.setVoicePreferences);
     ipc.removeHandler(appSettingsChannels.getPackBrowserAllSites);

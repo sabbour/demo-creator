@@ -15,6 +15,9 @@ import type {
 } from "@github/copilot-sdk";
 import {
   CopilotService,
+  customModelChoice,
+  mapCustomModelBinding,
+  sessionOptions,
   type DraftClient,
   type DraftClientFactory,
   type DraftSession,
@@ -461,6 +464,68 @@ test("Chief Director quick starts use the selected model with generic tool-free 
     await service.stop();
     await directory.cleanup();
   }
+});
+
+test("custom model binding is additive and limited to the selected endpoint", () => {
+  const endpoint = {
+    id: "foundry-main",
+    name: "Foundry main",
+    type: "openai" as const,
+    wireApi: "responses" as const,
+    baseUrl: "https://resource.services.ai.azure.com/openai/v1",
+    auth: "apiKey" as const,
+    pinnedRelayUrl: "http://127.0.0.1:54321/foundry-main",
+    models: [{
+      id: "vision-model",
+      deployment: "deployment-a",
+      label: "Vision model",
+      modelId: "gpt-5.1",
+      capabilities: {
+        structuredOutput: true,
+        toolCalling: true,
+        vision: {
+          enabled: true,
+          supportedMediaTypes: ["image/png"],
+          maxPromptImages: 2,
+          maxPromptImageSize: 1024,
+        },
+        reasoningEfforts: ["high" as const],
+      },
+      limits: {
+        maxPromptTokens: 10_000,
+        maxContextWindowTokens: 20_000,
+        maxOutputTokens: 4_000,
+      },
+    }],
+  };
+  const binding = mapCustomModelBinding(endpoint, endpoint.models[0]!, "secret");
+  const options = sessionOptions(
+    "foundry-main/vision-model", "work", "config", "instructions",
+    "high", undefined, [], undefined, binding,
+  );
+  assert.equal("provider" in options, false);
+  assert.equal(options.model, "foundry-main/vision-model");
+  assert.deepEqual(options.allowedModels, ["foundry-main/vision-model"]);
+  assert.equal(options.providers?.length, 1);
+  assert.equal(options.models?.length, 1);
+  assert.equal(options.providers?.[0]?.baseUrl, endpoint.pinnedRelayUrl);
+  assert.equal(options.providers?.[0]?.apiKey, "secret");
+  assert.equal(options.models?.[0]?.wireModel, "deployment-a");
+  assert.equal(options.models?.[0]?.modelId, "gpt-5.1");
+  assert.deepEqual(options.models?.[0]?.capabilities, {
+    supports: { vision: true, reasoningEffort: true },
+    limits: {
+      vision: {
+        supported_media_types: ["image/png"],
+        max_prompt_images: 2,
+        max_prompt_image_size: 1024,
+      },
+    },
+  });
+  const choice = customModelChoice(endpoint, endpoint.models[0]!, true);
+  assert.equal(choice.id, "foundry-main/vision-model");
+  assert.equal(choice.vendorGroup, endpoint.name);
+  assert.equal(choice.vision?.maxImages, 2);
 });
 
 test("Chief Director quick-start generation rejects missing categories", async () => {

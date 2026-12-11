@@ -1,0 +1,115 @@
+schemaVersion: 2
+kind: icon-collection
+identity:
+  packId: fluent-regular
+  version: 1.0.0
+  name: Pack fluent-regular
+  product:
+    productId: fixture-product
+    name: Fixture Product
+assetFormatCompatibility: icon-image-v1
+transformVersion: 1.0.0
+assetVerifierCompatibility: 1.0.0
+components: []
+files:
+  - path: icons/original/icon.svg
+    role: icon-original
+    mime: image/svg+xml
+    byteCount: 96
+    sha256: cfd4169221f440bd4783364cf5647da8e0067b535f9de1af1f73724ad52ce779
+  - path: icons/transformed/icon.svg
+    role: icon-transformed
+    mime: image/svg+xml
+    byteCount: 96
+    sha256: cfd4169221f440bd4783364cf5647da8e0067b535f9de1af1f73724ad52ce779
+  - path: validation/icons.txt
+    role: test-evidence
+    mime: text/plain
+    byteCount: 17
+    sha256: 23e377e19d7502848f3d5cb24d5ad29c132ef4e608e0a99ff0eab3449f486f16
+references:
+  - schemaVersion: 2
+    evidenceId: icon-evidence-svg
+    sourceId: fixture-source
+    assetId: icon-svg
+    representation: icon
+    filePath: icons/original/icon.svg
+    byteCount: 96
+    sha256: cfd4169221f440bd4783364cf5647da8e0067b535f9de1af1f73724ad52ce779
+    locator:
+      kind: opaque
+      value: fixture-source-revision
+    recordedAt: 2026-11-06T00:00:00Z
+    redaction: not-required
+    review: reviewed
+    supplyPurposes:
+      - pack-asset
+    provenance:
+      kind: source-file
+      sourceRevisionHash: cfd4169221f440bd4783364cf5647da8e0067b535f9de1af1f73724ad52ce779
+assets:
+  - assetId: icon-svg
+    filePath: icons/transformed/icon.svg
+    evidenceId: icon-evidence-svg
+validation:
+  - validationId: check-schema
+    check: schema
+    testId: offline-schema
+    testVersion: 1.0.0
+    status: passing
+    input:
+      assetInventory: ad7cfbf0745175283dec88c86c774feafcd22cad89cf4df55d04194656b6de1f
+      originals: e21d675b9a13b263f5427e3a8e067e5b131d5f25a9b880445c0f4c62ab8a1ec2
+      evidenceRights: 3a990c0c487e1c0704d514de43ca2082c90bee5e3c79e9d6a54da1cbaf753778
+      transformVersion: 1.0.0
+      assetVerifierCompatibility: 1.0.0
+    evidencePaths: []
+    reason: null
+    decisionRecordId: null
+  - validationId: check-asset-safety
+    check: asset-safety
+    testId: offline-asset-safety
+    testVersion: 1.0.0
+    status: passing
+    input:
+      assetInventory: ad7cfbf0745175283dec88c86c774feafcd22cad89cf4df55d04194656b6de1f
+      originals: e21d675b9a13b263f5427e3a8e067e5b131d5f25a9b880445c0f4c62ab8a1ec2
+      evidenceRights: 3a990c0c487e1c0704d514de43ca2082c90bee5e3c79e9d6a54da1cbaf753778
+      transformVersion: 1.0.0
+      assetVerifierCompatibility: 1.0.0
+    evidencePaths:
+      - validation/icons.txt
+    reason: null
+    decisionRecordId: null
+  - validationId: check-source-evidence
+    check: source-evidence
+    testId: offline-source-evidence
+    testVersion: 1.0.0
+    status: passing
+    input:
+      assetInventory: ad7cfbf0745175283dec88c86c774feafcd22cad89cf4df55d04194656b6de1f
+      originals: e21d675b9a13b263f5427e3a8e067e5b131d5f25a9b880445c0f4c62ab8a1ec2
+      evidenceRights: 3a990c0c487e1c0704d514de43ca2082c90bee5e3c79e9d6a54da1cbaf753778
+      transformVersion: 1.0.0
+      assetVerifierCompatibility: 1.0.0
+    evidencePaths:
+      - icons/original/icon.svg
+    reason: null
+    decisionRecordId: null
+  - validationId: check-icon-identity
+    check: icon-identity
+    testId: offline-icon-identity
+    testVersion: 1.0.0
+    status: passing
+    input:
+      assetInventory: ad7cfbf0745175283dec88c86c774feafcd22cad89cf4df55d04194656b6de1f
+      originals: e21d675b9a13b263f5427e3a8e067e5b131d5f25a9b880445c0f4c62ab8a1ec2
+      evidenceRights: 3a990c0c487e1c0704d514de43ca2082c90bee5e3c79e9d6a54da1cbaf753778
+      transformVersion: 1.0.0
+      assetVerifierCompatibility: 1.0.0
+    evidencePaths:
+      - validation/icons.txt
+    reason: null
+    decisionRecordId: null
+status: validated-candidate
+blockedReasons: []

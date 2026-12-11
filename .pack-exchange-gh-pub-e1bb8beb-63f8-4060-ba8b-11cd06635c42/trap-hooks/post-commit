@@ -1,0 +1,2 @@
+#!/bin/sh
+echo ran > "Q:\Git\demo-creator\.pack-exchange-gh-pub-e1bb8beb-63f8-4060-ba8b-11cd06635c42\hook-ran.txt"

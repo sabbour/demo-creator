@@ -1,5 +1,9 @@
 import { resetReviewState } from "../shared/drafts.js";
-import { restoreChatModelSelection } from "./chat-model-selection.js";
+import { resolveRoleDefault, restoreChatModelSelection } from "./chat-model-selection.js";
+import {
+  mountDefaultModelsSettings,
+  type DefaultModelRole,
+} from "./custom-model-settings.js";
 import {
   conversationDeliveryError,
   conversationStatusLabel,
@@ -14,7 +18,7 @@ import type {
   ConversationRecord,
   ConversationTranscript,
 } from "../shared/conversation.js";
-import type { ChatModelPreference } from "../shared/app-settings.js";
+import type { ChatModelPreference, ModelDefaults, ModelRole } from "../shared/app-settings.js";
 import type { AppAlertSettings, AppAlertSettingsStatus } from "../shared/app-settings.js";
 import type { AgentAlertNavigation } from "../shared/agent-alerts.js";
 import {
@@ -2871,7 +2875,11 @@ const alertsStatus = document.createElement("p");
 alertsStatus.className = "settings-status";
 alertsStatus.setAttribute("role", "status");
 alertsSection.append(alertsControlHost, alertsStatus);
-settingsCopilotResults.replaceChildren(copilotConnection, diagnosticsSection, alertsSection);
+const defaultModelsHost = document.createElement("div");
+defaultModelsHost.id = "settings-default-models";
+settingsCopilotResults.replaceChildren(
+  copilotConnection, diagnosticsSection, alertsSection, defaultModelsHost,
+);
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
@@ -4227,6 +4235,10 @@ let copilotUsageRequestGeneration = 0;
 let copilotUsageRefreshing = false;
 let copilotUsageRefreshError = "";
 let modelChoices: ModelChoice[] = [];
+let modelDefaults: ModelDefaults = {};
+let modelDefaultsLoaded = false;
+let decisionConnectionReady = false;
+let defaultModelsControl: ReturnType<typeof mountDefaultModelsSettings> | undefined;
 let selectedModelId = "";
 let selectedReasoningEffort = "";
 let savedChatModelPreference: ChatModelPreference | null = null;
@@ -4235,6 +4247,63 @@ let chatModelSelectionExplicit = false;
 let chatModelSelectionRestored = false;
 let chatModelSaveGeneration = 0;
 let chatModelSavePromise: Promise<boolean> | undefined;
+async function loadModelDefaults(): Promise<void> {
+  if (modelDefaultsLoaded) return;
+  try {
+    const [status, decision] = await Promise.all([
+      window.demoCreator.getModelDefaults(),
+      window.demoCreator.getDecisionConnection(),
+    ]);
+    modelDefaults = status.defaults;
+    decisionConnectionReady = Boolean(
+      decision.connection && decision.keyStatus.configured && decision.keyStatus.available
+    );
+    modelDefaultsLoaded = true;
+    if (status.storageError) setNotice(status.storageError, true);
+  } catch (error) {
+    setNotice(rendererErrorText(error), true);
+  }
+}
+
+function resolvedDefaultModels(): Record<DefaultModelRole, string> {
+  const chat = resolveRoleDefault("chat", modelDefaults, modelChoices).modelId;
+  const browserSaved = modelDefaults.browser;
+  const browser = browserSaved === "decision-1" && decisionConnectionReady
+    ? "decision-1"
+    : browserSaved === "standard" || browserSaved === "decision-1"
+      ? "standard"
+      : resolveRoleDefault("browser", modelDefaults, modelChoices).modelId;
+  return {
+    chat,
+    browser,
+    "director-worker": resolveRoleDefault("director-worker", modelDefaults, modelChoices).modelId,
+  };
+}
+
+function refreshDefaultModelsSettings(): void {
+  defaultModelsControl ??= mountDefaultModelsSettings(defaultModelsHost, () => ({
+    models: modelChoices,
+    defaults: resolvedDefaultModels(),
+    decisionReady: decisionConnectionReady,
+    onChange: (role, modelId) => {
+      void (async () => {
+        try {
+          const status = await window.demoCreator.setModelDefault(role, modelId);
+          modelDefaults = status.defaults;
+          if (role === "browser") {
+            await window.demoCreator.setPackBrowserDriver(
+              modelId === "decision-1" ? "decision-1" : "standard",
+            );
+          }
+          refreshDefaultModelsSettings();
+        } catch (error) {
+          setNotice(rendererErrorText(error), true);
+        }
+      })();
+    },
+  }));
+  defaultModelsControl.refresh();
+}
 let projectConflict = false;
 let generating = false;
 let saving = false;
@@ -25255,12 +25324,18 @@ async function reloadProject(): Promise<void> {
 }
 
 async function checkCopilot(): Promise<void> {
-  const preferenceLoaded = await ensureChatModelPreferenceLoaded();
+  const [preferenceLoaded] = await Promise.all([
+    ensureChatModelPreferenceLoaded(),
+    loadModelDefaults(),
+  ]);
   return updateCopilotStatus(false, preferenceLoaded);
 }
 
 async function retryCopilotCheck(): Promise<void> {
-  const preferenceLoaded = await ensureChatModelPreferenceLoaded();
+  const [preferenceLoaded] = await Promise.all([
+    ensureChatModelPreferenceLoaded(),
+    loadModelDefaults(),
+  ]);
   return updateCopilotStatus(true, preferenceLoaded);
 }
 
@@ -25310,8 +25385,21 @@ async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boo
       const selected = restoreChatModelSelection(modelChoices, {
         modelId: selectedModelId, reasoningEffort: selectedReasoningEffort
       }, savedChatModelPreference, chatModelSelectionExplicit || chatModelSelectionRestored);
-      selectedModelId = selected.modelId;
+      const roleDefault = resolveRoleDefault("chat", modelDefaults, modelChoices);
+      selectedModelId = !chatModelSelectionExplicit && !chatModelSelectionRestored &&
+          roleDefault.fallback === false && modelDefaults.chat
+        ? roleDefault.modelId
+        : selected.modelId;
       selectedReasoningEffort = selected.reasoningEffort;
+      const resolved = resolvedDefaultModels();
+      const unavailable =
+        Boolean(modelDefaults.chat && modelDefaults.chat !== resolved.chat) ||
+        Boolean(modelDefaults.browser && modelDefaults.browser !== resolved.browser) ||
+        Boolean(modelDefaults["director-worker"] &&
+          modelDefaults["director-worker"] !== resolved["director-worker"]);
+      if (unavailable) {
+        setNotice("A saved default model is unavailable. The current eligible default is selected.");
+      }
       chatModelSelectionRestored ||= preferenceLoaded;
     } else if (!modelChoices.some(model => model.id === selectedModelId)) {
       selectedModelId = "";
@@ -25332,6 +25420,7 @@ async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boo
     renderChatPanel();
     updateHeader();
   }
+  refreshDefaultModelsSettings();
   if (copilotUsage.state === "unknown") {
     void refreshCopilotUsage(true);
   }

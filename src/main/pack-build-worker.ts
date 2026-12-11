@@ -34,7 +34,7 @@ import {
   PackPreviewIsolationUnavailableError,
   type PackPreviewIsolationPortV1,
 } from "./mxc-pack-preview-isolation.js";
-import { validatePackPackageBytes, validatePackWorkspaceSnapshot } from "../shared/pack-validation.js";
+import { validatePackPackageBytesForFormat, validatePackWorkspaceSnapshot } from "../shared/pack-validation.js";
 import type {
   PackIconCollectionDraftPackageV2,
   PackIconCollectionWorkspaceSnapshotV2,
@@ -1514,7 +1514,7 @@ function validateOutcome(
     fileMap.set(file.path, file.bytes);
   }
   const manifestBytes = new TextEncoder().encode(outcome.draftPackage.manifestYaml);
-  const inspected = validatePackPackageBytes(
+  const inspected = validatePackPackageBytesForFormat(
     manifestBytes,
     outcome.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
     hash,

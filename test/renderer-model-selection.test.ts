@@ -6,7 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { restoreChatModelSelection } from "../src/renderer/chat-model-selection.js";
+import {
+  missingCustomModelNotice,
+  resolveRoleDefault,
+  restoreChatModelSelection,
+} from "../src/renderer/chat-model-selection.js";
+import { orderedModelGroups } from "../src/renderer/composer-settings.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
 import { makeTestDirectory } from "./helpers.js";
 
@@ -662,4 +667,64 @@ test("without a saved choice the app selects GPT-6.2-Sol, then another OpenAI mo
   assert.equal(restoreChatModelSelection([claude, model("gpt-6.2-sol", "OpenAI")], fresh,
     { modelId: "claude-sonnet-5.5", reasoningEffort: "" }, false).modelId, "claude-sonnet-5.5",
   "the author's saved choice stays selected");
+});
+
+test("custom models are grouped by endpoint and unavailable saved models fall back", () => {
+  const copilot: import("../src/shared/ipc.js").ModelChoice = {
+    id: "gpt-6.2-sol", name: "GPT-6.2 Sol", vendorGroup: "OpenAI",
+    supportsReasoningEffort: false, supportedReasoningEfforts: [],
+  };
+  const custom: import("../src/shared/ipc.js").ModelChoice & {
+    customVendorGroup: string;
+    unavailableReason?: string;
+  } = {
+    ...copilot,
+    id: "team-endpoint/deployment",
+    name: "Team model",
+    vendorGroup: "Other" as const,
+    customVendorGroup: "Team endpoint",
+    unavailableReason: "Save an API key.",
+  };
+  const other = {
+    ...custom, id: "other-endpoint/model", name: "Other model",
+    customVendorGroup: "Another endpoint",
+  } satisfies import("../src/shared/ipc.js").ModelChoice & {
+    customVendorGroup: string;
+    unavailableReason?: string;
+  };
+  assert.deepEqual(
+    orderedModelGroups([custom, copilot, other]).map(({ name, choices }) =>
+      [name, choices.map(({ id }) => id)]),
+    [
+      ["OpenAI", ["gpt-6.2-sol"]],
+      ["Another endpoint", ["other-endpoint/model"]],
+      ["Team endpoint", ["team-endpoint/deployment"]],
+    ],
+  );
+  const restored = restoreChatModelSelection(
+    [copilot, custom],
+    { modelId: "", reasoningEffort: "" },
+    { modelId: custom.id, reasoningEffort: "" },
+    false,
+  );
+  assert.equal(restored.modelId, copilot.id);
+  assert.match(missingCustomModelNotice(
+    { modelId: custom.id, reasoningEffort: "" }, restored,
+  ) ?? "", /endpoint, model, or key is unavailable/u);
+});
+
+test("role defaults resolve across Copilot and custom models", () => {
+  const models = [{
+    id: "copilot-default", name: "Copilot", vendorGroup: "OpenAI",
+    supportsReasoningEffort: false, supportedReasoningEfforts: [],
+  }, {
+    id: "endpoint/browser-model", name: "Browser model", vendorGroup: "Other",
+    supportsReasoningEffort: false, supportedReasoningEfforts: [],
+  }] satisfies import("../src/shared/ipc.js").ModelChoice[];
+  assert.deepEqual(resolveRoleDefault("browser", {
+    browser: "endpoint/browser-model",
+  }, models), { modelId: "endpoint/browser-model", fallback: false });
+  assert.deepEqual(resolveRoleDefault("browser", {
+    browser: "removed/model",
+  }, models), { modelId: "copilot-default", fallback: true });
 });

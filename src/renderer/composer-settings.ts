@@ -18,6 +18,9 @@ export interface ComposerToolPermissionsState {
 export interface ComposerPackControlsState {
   mode: PackChatExecutionMode;
   onMode(mode: PackChatExecutionMode): void;
+  browserDriver?: "standard" | "decision-1";
+  onBrowserDriver?(driver: "standard" | "decision-1"): void;
+  browserDriverReason?: string;
 }
 
 export interface ComposerSettingsState {
@@ -31,6 +34,49 @@ export interface ComposerSettingsState {
   packControls?: ComposerPackControlsState;
   toolPermissions?: ComposerToolPermissionsState;
   onMenuOpenChange?(token: object, open: boolean): void | Promise<void>;
+}
+
+export function modelPicker(
+  state: ComposerSettingsState,
+  options: { id: string; label: string; compact?: boolean } = {
+    id: "chat-model-picker",
+    label: "Choose model",
+  },
+): ReactElement {
+  const queryState = React.useState("");
+  const [query, setQuery] = queryState;
+  const choices = state.models.filter((item) =>
+    `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase()
+      .includes(query.toLocaleLowerCase()));
+  const selected = state.models.find((model) => model.id === state.modelId);
+  return h(Menu, {
+    children: [
+      h(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
+        h(Button, {
+          id: options.id,
+          appearance: options.compact ? "transparent" : "secondary",
+          size: "small",
+          disabled: state.disabled,
+          "aria-label": options.label,
+        }, selected?.name ?? options.label)),
+      h(MenuPopover, { key: "popover", className: "composer-menu model-menu" },
+        h(Input, {
+          id: `${options.id}-search`, appearance: "underline",
+          placeholder: "Search models", "aria-label": "Search models", value: query,
+          onChange: (_event, data) => setQuery(data.value),
+        }),
+        h(MenuList, { checkedValues: { model: [state.modelId] }, "aria-label": "Available models" },
+          ...orderedModelGroups(choices).map(({ name, choices: grouped }) =>
+            h(MenuGroup, { key: name },
+              h(MenuGroupHeader, null, name),
+              ...grouped.map((item) => h(MenuItemRadio, {
+                key: item.id, name: "model", value: item.id,
+                disabled: Boolean((item as SelectableModelChoice).unavailableReason),
+                onClick: () => state.onModel(item.id),
+              }, h("span", null, item.name))))),
+        )),
+    ],
+  });
 }
 
 const h = React.createElement;
@@ -161,6 +207,7 @@ export function ComposerModeMenuList({
     checkedValues: {
       mode: [activeMode],
       packBrowserAccess: [toolPermissions?.allSitesEnabled ? "approve-all" : "ask-per-site"],
+      browserDriver: [packControls?.browserDriver ?? "standard"],
     },
     "aria-label": "Mode and tool permissions",
   },
@@ -182,6 +229,22 @@ export function ComposerModeMenuList({
     h(MenuDivider, { key: "pack-permissions-divider" }),
     h(MenuGroupHeader, { key: "pack-permissions-heading" }, "Tool permissions"),
     h(ComposerToolPermissionItems, { state, toolPermissions }),
+  ] : []),
+  ...(packControls?.onBrowserDriver ? [
+    h(MenuDivider, { key: "browser-driver-divider" }),
+    h(MenuGroupHeader, { key: "browser-driver-heading" }, "Browser driver"),
+    ...(["standard", "decision-1"] as const).map((driver) => h(MenuItemRadio, {
+      key: `browser-driver-${driver}`,
+      name: "browserDriver",
+      value: driver,
+      disabled: driver === "decision-1" && Boolean(packControls.browserDriverReason),
+      onClick: () => packControls.onBrowserDriver?.(driver),
+    }, h("span", { className: "composer-menu-item-copy" },
+      h("span", null, driver === "standard" ? "Standard" : "Foundry Decision-1"),
+      h("span", { className: "composer-menu-subtitle" },
+        driver === "decision-1"
+          ? packControls.browserDriverReason ?? "Synthetic Decision driver. Separate from the main model."
+          : "Use the main model for Browser choices and checks.")))),
   ] : []));
 }
 

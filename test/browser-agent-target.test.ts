@@ -658,6 +658,43 @@ test("a denied origin after a moved handoff still rejects and cancels", async ()
   assert.equal(cancelled, true);
 });
 
+test("a handoff timeout on a slow page retries once, then rejects and cancels", async () => {
+  const { handoffTimedOutErrorName } = await import("../src/main/browser-agent-target.js");
+  const timeout = () => Object.assign(new Error("The page kept loading."),
+    { name: handoffTimedOutErrorName });
+  let handoffs = 0;
+  const target = await completeAgentBrowserTargetOpen("https://slow.test/", () => true, {
+    navigate: async () => {},
+    wait: async () => {},
+    returnControl: async () => {
+      if (++handoffs === 1) throw timeout();
+    },
+    state: async () => { throw new Error("State should not be read."); },
+    restoreManual: async () => {},
+    cancel: async () => { throw new Error("A successful retry does not cancel."); },
+    target: () => ({ browserId: "browser-slow", port: 43210 }),
+  });
+  assert.equal(target.browserId, "browser-slow");
+  assert.equal(handoffs, 2);
+
+  let attempts = 0;
+  let cancelled = false;
+  await assert.rejects(completeAgentBrowserTargetOpen("https://slow.test/", () => true, {
+    navigate: async () => {},
+    wait: async () => {},
+    returnControl: async () => {
+      attempts++;
+      throw timeout();
+    },
+    state: async () => { throw new Error("State should not be read."); },
+    restoreManual: async () => {},
+    cancel: async () => { cancelled = true; },
+    target: () => null,
+  }), /kept loading/u);
+  assert.equal(attempts, 2);
+  assert.equal(cancelled, true);
+});
+
 test("settling on an approved page after passing through an unapproved redirect checks only the settled origin before returnControl", async () => {
   let address = "about:blank";
   const checked: string[] = [];

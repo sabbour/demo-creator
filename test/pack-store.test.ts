@@ -665,9 +665,10 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   missingFidelity.status = "passing";
   missingFidelity.reason = null;
   missingFidelity.fidelityThreshold = 0.9;
-  missingFidelity.evidencePaths = [missingReport.manifest.references[0]!.filePath];
   missingReport.files = missingReport.files.filter((file) => file.path !== "checks/fidelity.json");
   missingReport.manifest.files = missingReport.manifest.files.filter((file) => file.path !== "checks/fidelity.json");
+  missingFidelity.evidencePaths = missingReport.manifest.validation
+    .find((record) => record.check === "build")!.evidencePaths;
   missingReport.manifestYaml = stringifyPackManifestYaml(missingReport.manifest);
   await assert.rejects(
     store.saveDraft(checkedReloaded!.snapshot, missingReport, expected),
@@ -990,11 +991,12 @@ test("reopening a saved screenshot capture restores its source receipt and packa
   const reopened = await store.loadWorkspace(workspace.workspaceId);
   assert.ok(reopened?.draftPackage);
   const packaged = reopened.draftPackage.manifest.references[0]!;
-  assert.notEqual(packaged.filePath, receipt.filePath);
+  assert.equal("filePath" in packaged, false);
   assert.equal(packaged.sha256, receipt.sha256);
 
   const evidence = new PackCreatorEvidenceStore();
   evidence.restoreDraft(reopened.draftPackage, reopened.snapshot.selectedEvidence);
+  evidence.restoreEvidence(reopened.evidence ?? []);
   const restored = await evidence.read(receipt);
   assert.deepEqual(restored.bytes, new Uint8Array(png));
   assert.deepEqual(evidence.reviewItems([receipt.evidenceId])[0]?.receipt, receipt);

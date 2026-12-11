@@ -7,16 +7,16 @@ import {
   packStaticImportsV1,
   type PackBuildResultV1,
   type PackFileV1,
-  type PackManifestV1,
+  type PackComponentManifest,
   packBuildResultSchemaV1,
 } from "../shared/packs.js";
 import {
   computePackCandidateHash,
   computePackValidationInputHashesV1,
-  stringifyPackManifestYaml,
+  stringifyPackManifestYamlForFormat,
   validatePackCandidateOutput,
-  validatePackManifest,
-  validatePackPackageBytes,
+  validatePackManifestForFormat,
+  validatePackPackageBytesForFormat,
   validatePackWorkspaceSnapshot,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
@@ -142,7 +142,7 @@ function sourcePlugin(
   ]);
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
   const consumerExamples = [...consumerEntries];
-  const entrySource = (component: PackManifestV1["components"][number]) => [
+  const entrySource = (component: PackComponentManifest["components"][number]) => [
     'import React from "react";',
     'import { createRoot } from "react-dom/client";',
     `import Component from "../${component.sourceEntry}";`,
@@ -429,7 +429,7 @@ export class PackBuildService {
 
     const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
     const initialBytes = new TextEncoder().encode(draftPackage.manifestYaml);
-    const inspected = validatePackPackageBytes(initialBytes, packageFiles, this.sha256);
+    const inspected = validatePackPackageBytesForFormat(initialBytes, packageFiles, this.sha256);
     if (JSON.stringify(inspected.manifest) !== JSON.stringify(draftPackage.manifest)) {
       throw new Error("The Pack manifest changed after materialization.");
     }
@@ -680,7 +680,7 @@ export class PackBuildService {
     }
 
     const result = build?.result ?? input.manifest.build;
-    const components: PackManifestV1["components"] = input.manifest.components.map((component) => ({
+    const components: PackComponentManifest["components"] = input.manifest.components.map((component) => ({
       ...component,
       builtEntry: result.status === "succeeded" ? build?.entries?.get(component.componentId) ?? null : null,
       buildHash: result.status === "succeeded" ? result.buildHash : null,
@@ -710,7 +710,7 @@ export class PackBuildService {
       build: result,
     }, this.sha256);
     const currentValidation = validation.map((record) => ({ ...record, inputHashes }));
-    const manifest = validatePackManifest({
+    const manifest = validatePackManifestForFormat({
       ...input.manifest,
       status: "draft",
       components,
@@ -719,8 +719,9 @@ export class PackBuildService {
       build: result,
       blockedReasons: currentValidation.filter((record) => record.status !== "passing").map((record) => record.reason!),
     });
-    const manifestYaml = stringifyPackManifestYaml(manifest);
-    validatePackPackageBytes(
+    if (manifest.schemaVersion === 2) throw new Error("A Component Pack is required.");
+    const manifestYaml = stringifyPackManifestYamlForFormat(manifest);
+    validatePackPackageBytesForFormat(
       new TextEncoder().encode(manifestYaml),
       files.map((file) => ({ ...file, kind: "file" as const })),
       this.sha256,

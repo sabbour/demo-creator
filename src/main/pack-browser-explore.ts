@@ -1,0 +1,406 @@
+import type { Tool } from "@github/copilot-sdk";
+import type { BrowserAgentControl, BrowserElementSnapshot } from "./browser-agent-control.js";
+import type {
+  DecisionAnswer,
+  DecisionQuestion,
+  DecisionResponse,
+  FoundryDecisionClient,
+} from "./foundry-decision-client.js";
+
+export const packBrowserExploreLimits = Object.freeze({
+  totalMs: 15_000,
+  steps: 8,
+  decisionMs: 2_000,
+  waitMs: 500,
+  minimumConfidence: 0.65,
+});
+
+export const packBrowserOperations = [
+  "CLICK",
+  "TYPE_TEXT",
+  "SELECT",
+  "SCROLL_UP",
+  "SCROLL_DOWN",
+  "WAIT",
+  "DONE",
+  "BLOCKED",
+] as const;
+
+export type PackBrowserOperation = typeof packBrowserOperations[number];
+
+export type PackBrowserExploreStopReason =
+  | "done"
+  | "blocked"
+  | "low-confidence"
+  | "error"
+  | "timeout"
+  | "step-limit"
+  | "cancelled";
+
+export interface PackBrowserExploreResult {
+  observations: BrowserElementSnapshot[];
+  decisions: DecisionResponse[];
+  steps: number;
+  acted: boolean;
+  stopped: PackBrowserExploreStopReason;
+  message: string;
+  packCompletion: false;
+}
+
+export interface PackBrowserExploreOptions {
+  goal: string;
+  control: Pick<BrowserAgentControl,
+    "captureBrowserElementSnapshot" | "executeBrowserElementAction">;
+  client: Pick<FoundryDecisionClient, "decide">;
+  generateText(goal: string, snapshot: BrowserElementSnapshot, signal: AbortSignal): Promise<string>;
+  signal?: AbortSignal;
+  mode?: "shadow" | "active";
+  now?: () => number;
+  sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  scroll?: (direction: "up" | "down", signal: AbortSignal) => Promise<void>;
+  quickChecks?: {
+    expectedSite?: string;
+    pageReady?: boolean;
+    rankCandidates?: readonly string[];
+  };
+}
+
+export interface PackBrowserQuickCheckClient {
+  pageReady(state: string, signal?: AbortSignal): Promise<DecisionAnswer>;
+  rightSite(state: string, expectedSite: string, signal?: AbortSignal): Promise<DecisionAnswer>;
+  actionSucceeded(before: string, after: string, signal?: AbortSignal): Promise<DecisionAnswer>;
+  rankCandidates(
+    state: string,
+    candidates: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<DecisionAnswer>;
+}
+
+function remaining(deadline: number, now: () => number): number {
+  return Math.max(0, deadline - now());
+}
+
+function choice(answer: DecisionAnswer | undefined): { value: string; confidence: number } | null {
+  if (!answer) return null;
+  const entries = Object.entries(answer.probabilities)
+    .filter((entry): entry is [string, number] =>
+      typeof entry[1] === "number" && Number.isFinite(entry[1]));
+  entries.sort((a, b) => b[1] - a[1]);
+  const selected = answer.choice ?? entries[0]?.[0];
+  if (!selected || !entries.length) return null;
+  const confidence = answer.probabilities[selected];
+  return confidence === undefined
+    ? null
+    : { value: selected, confidence };
+}
+
+function snapshotState(goal: string, snapshot: BrowserElementSnapshot): string {
+  return JSON.stringify({
+    goal,
+    address: snapshot.address,
+    title: snapshot.title,
+    pageReady: snapshot.pageReady,
+    elements: snapshot.elements.map((element) => ({
+      id: element.id,
+      role: element.role,
+      text: element.text,
+      type: element.targetType,
+      ...(element.selectId ? { selectId: element.selectId } : {}),
+      ...(element.optionValue !== undefined ? { value: element.optionValue } : {}),
+    })),
+  });
+}
+
+function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, DecisionQuestion> {
+  const clickTargets = snapshot.elements
+    .filter((element) => element.targetType === "click")
+    .map((element) => element.id);
+  const textTargets = snapshot.elements
+    .filter((element) => element.targetType === "text")
+    .map((element) => element.id);
+  const selectTargets = snapshot.elements
+    .filter((element) => element.targetType === "option")
+    .map((element) => element.id);
+  return {
+    operation: {
+      type: "choice",
+      instructions: "Choose the one next browser operation that best advances the goal. Choose DONE only when no further browser observation is useful. BLOCKED means the goal cannot proceed safely.",
+      criteria: Object.fromEntries(packBrowserOperations.map((operation) => [
+        operation,
+        operation === "DONE"
+          ? "Exploration has enough evidence for the main model."
+          : operation === "BLOCKED"
+            ? "The page, permissions, or evidence block progress."
+            : `Perform ${operation}.`,
+      ])),
+      options: [...packBrowserOperations],
+    },
+    clickTarget: {
+      type: "choice",
+      instructions: "If the operation is CLICK, choose the observed element id to click.",
+      criteria: Object.fromEntries(clickTargets.map((id) => [id, `Observed click element ${id}.`])),
+      options: clickTargets.length ? clickTargets : ["NONE"],
+    },
+    typeTarget: {
+      type: "choice",
+      instructions: "If the operation is TYPE_TEXT, choose the observed text field id.",
+      criteria: Object.fromEntries(textTargets.map((id) => [id, `Observed text element ${id}.`])),
+      options: textTargets.length ? textTargets : ["NONE"],
+    },
+    selectTarget: {
+      type: "choice",
+      instructions: "If the operation is SELECT, choose the observed option id.",
+      criteria: Object.fromEntries(selectTargets.map((id) => [id, `Observed option ${id}.`])),
+      options: selectTargets.length ? selectTargets : ["NONE"],
+    },
+  };
+}
+
+async function boundedSleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw new Error("The browser request was stopped.");
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, milliseconds);
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(new Error("The browser request was stopped."));
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+  });
+}
+
+function stop(
+  observations: BrowserElementSnapshot[],
+  decisions: DecisionResponse[],
+  steps: number,
+  acted: boolean,
+  stopped: PackBrowserExploreStopReason,
+  message: string,
+): PackBrowserExploreResult {
+  return {
+    observations,
+    decisions,
+    steps,
+    acted,
+    stopped,
+    message,
+    packCompletion: false,
+  };
+}
+
+export async function explorePackBrowser(
+  options: PackBrowserExploreOptions,
+): Promise<PackBrowserExploreResult> {
+  const now = options.now ?? Date.now;
+  const deadline = now() + packBrowserExploreLimits.totalMs;
+  const controller = new AbortController();
+  const signals = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const observations: BrowserElementSnapshot[] = [];
+  const decisions: DecisionResponse[] = [];
+  let acted = false;
+
+  try {
+    for (let step = 0; step < packBrowserExploreLimits.steps; step++) {
+      if (options.signal?.aborted) return stop(observations, decisions, step, acted, "cancelled", "The browser request was stopped.");
+      if (remaining(deadline, now) <= 0) return stop(observations, decisions, step, acted, "timeout", "Browser exploration reached its 15-second deadline.");
+      const snapshot = await options.control.captureBrowserElementSnapshot();
+      observations.push(snapshot);
+      if (remaining(deadline, now) <= 0 || signals.aborted) {
+        return stop(observations, decisions, step, acted, options.signal?.aborted ? "cancelled" : "timeout", "Browser exploration ended before a Decision request.");
+      }
+      const decisionBudget = Math.min(packBrowserExploreLimits.decisionMs, remaining(deadline, now));
+      const beforeDecision = now();
+      const decision = await options.client.decide(
+        snapshotState(options.goal, snapshot),
+        stepQuestions(snapshot),
+        { signal: signals, timeoutMs: decisionBudget },
+      );
+      if (signals.aborted || now() - beforeDecision >= decisionBudget ||
+          remaining(deadline, now) <= 0) {
+        controller.abort();
+        return stop(observations, decisions, step + 1, acted, options.signal?.aborted ? "cancelled" : "timeout", "A late Decision reply was discarded.");
+      }
+      decisions.push(decision);
+      const operation = choice(decision.answers.operation);
+      if (!operation || operation.confidence < packBrowserExploreLimits.minimumConfidence ||
+          !packBrowserOperations.includes(operation.value as PackBrowserOperation)) {
+        return stop(observations, decisions, step + 1, acted, "low-confidence", "Decision confidence was too low; the main model resumes.");
+      }
+      if (operation.value === "BLOCKED") {
+        return stop(observations, decisions, step + 1, acted, "blocked", "The browser goal is blocked; the main model resumes.");
+      }
+      if (operation.value === "DONE") {
+        return stop(observations, decisions, step + 1, acted, "done", "Browser exploration ended with evidence. This does not complete the Pack.");
+      }
+      if ((options.mode ?? "shadow") === "shadow") {
+        continue;
+      }
+      if (remaining(deadline, now) <= 0 || signals.aborted) {
+        return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration expired before acting.");
+      }
+      if (operation.value === "WAIT") {
+        const waitMs = Math.min(packBrowserExploreLimits.waitMs, remaining(deadline, now));
+        if (options.sleep) await options.sleep(waitMs, signals);
+        else await boundedSleep(waitMs, signals);
+        acted = true;
+        continue;
+      }
+      if (operation.value === "SCROLL_UP" || operation.value === "SCROLL_DOWN") {
+        if (!options.scroll) {
+          return stop(observations, decisions, step + 1, acted, "error", "Scrolling is unavailable; the main model resumes.");
+        }
+        await options.scroll(operation.value === "SCROLL_UP" ? "up" : "down", signals);
+        acted = true;
+        continue;
+      }
+      const question = operation.value === "CLICK"
+        ? decision.answers.clickTarget
+        : operation.value === "TYPE_TEXT"
+          ? decision.answers.typeTarget
+          : decision.answers.selectTarget;
+      const target = choice(question);
+      if (!target || target.confidence < packBrowserExploreLimits.minimumConfidence ||
+          target.value === "NONE") {
+        return stop(observations, decisions, step + 1, acted, "low-confidence", "The selected target was uncertain; the main model resumes.");
+      }
+      let text: string | undefined;
+      if (operation.value === "TYPE_TEXT") {
+        text = await options.generateText(options.goal, snapshot, signals);
+        if (signals.aborted || remaining(deadline, now) <= 0) {
+          controller.abort();
+          return stop(observations, decisions, step + 1, acted, "timeout", "Late text generation was discarded.");
+        }
+        if (!text.trim() || text.length > 4_000) {
+          return stop(observations, decisions, step + 1, acted, "low-confidence", "Generated text was not usable.");
+        }
+      }
+      if (signals.aborted || remaining(deadline, now) <= 0) {
+        return stop(observations, decisions, step + 1, acted, "timeout", "Browser exploration expired before acting.");
+      }
+      await options.control.executeBrowserElementAction(snapshot,
+        operation.value === "TYPE_TEXT"
+          ? { operation: "TYPE_TEXT", targetId: target.value, text: text! }
+          : operation.value === "SELECT"
+            ? { operation: "SELECT", targetId: target.value }
+            : { operation: "CLICK", targetId: target.value });
+      acted = true;
+    }
+    return stop(observations, decisions, packBrowserExploreLimits.steps, acted, "step-limit", "Browser exploration reached its eight-step limit.");
+  } catch (error) {
+    if (options.signal?.aborted) {
+      return stop(observations, decisions, Math.max(0, decisions.length), acted, "cancelled", "The browser request was stopped.");
+    }
+    return stop(
+      observations,
+      decisions,
+      Math.max(0, decisions.length),
+      acted,
+      "error",
+      error instanceof Error ? error.message : "Browser exploration failed.",
+    );
+  } finally {
+    controller.abort();
+  }
+}
+
+export function createPackBrowserQuickChecks(
+  client: Pick<FoundryDecisionClient, "decide">,
+): PackBrowserQuickCheckClient {
+  const one = async (
+    state: string,
+    name: string,
+    question: DecisionQuestion,
+    signal?: AbortSignal,
+  ) => {
+    const response = await client.decide(state, { [name]: question }, {
+      ...(signal ? { signal } : {}),
+      timeoutMs: packBrowserExploreLimits.decisionMs,
+    });
+    const answer = response.answers[name];
+    if (!answer) throw new Error("The Decision check returned no answer.");
+    return answer;
+  };
+  return {
+    pageReady: (state, signal) => one(state, "ready", {
+      type: "noul",
+      instructions: "Decide whether this page is ready for the next browser action.",
+    }, signal),
+    rightSite: (state, expectedSite, signal) => one(
+      `${state}\nExpected site: ${expectedSite}`,
+      "rightSite",
+      {
+        type: "noul",
+        instructions: "Decide whether the page is on the expected site.",
+      },
+      signal,
+    ),
+    actionSucceeded: (before, after, signal) => one(
+      `Before:\n${before}\nAfter:\n${after}`,
+      "succeeded",
+      {
+        type: "noul",
+        instructions: "Decide whether the browser action changed the page as intended.",
+      },
+      signal,
+    ),
+    rankCandidates: (state, candidates, signal) => one(
+      `${state}\nCandidates: ${candidates.map((id) => `[${id}]`).join(", ")}`,
+      "rank",
+      {
+        type: scoreQuestionType(candidates),
+        instructions: "Score which candidate best supports the goal.",
+        criteria: Object.fromEntries(candidates.map((id) => [id, `Candidate ${id}.`])),
+        options: [...candidates],
+      },
+      signal,
+    ),
+  };
+}
+
+function scoreQuestionType(_candidates: readonly string[]): "score" {
+  return "score";
+}
+
+export function buildBrowserExploreTool(
+  options: Omit<PackBrowserExploreOptions, "goal" | "signal"> & {
+    signal?: () => AbortSignal | undefined;
+  },
+): Tool {
+  return {
+    name: "browser_explore",
+    description:
+      "Explore the already-authorized Pack Browser to gather evidence for a goal. " +
+      "A DONE result ends exploration only; it never completes or approves a Pack.",
+    parameters: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "The evidence or page state to reach." },
+      },
+      required: ["goal"],
+      additionalProperties: false,
+    },
+    skipPermission: true,
+    handler: async (args, invocation) => {
+      if (!args || typeof args !== "object" || Array.isArray(args) ||
+          typeof (args as Record<string, unknown>).goal !== "string" ||
+          !(args as Record<string, unknown>).goal?.toString().trim()) {
+        return { textResultForLlm: "The browser exploration goal is invalid.", resultType: "failure" };
+      }
+      const goal = ((args as Record<string, unknown>).goal as string).trim().slice(0, 4_000);
+      const requestSignal = options.signal?.();
+      const signal = invocation?.signal && requestSignal
+        ? AbortSignal.any([invocation.signal, requestSignal])
+        : invocation?.signal ?? requestSignal;
+      const { signal: _signal, ...baseOptions } = options;
+      const result = await explorePackBrowser({
+        ...baseOptions,
+        goal,
+        ...(signal ? { signal } : {}),
+      });
+      return {
+        textResultForLlm: JSON.stringify(result),
+        resultType: result.stopped === "error" ? "failure" : "success",
+      };
+    },
+  };
+}

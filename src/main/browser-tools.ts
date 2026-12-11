@@ -21,6 +21,7 @@ export const browserToolNames = [
   "browser_press",
   "browser_scroll",
   "browser_navigate",
+  "browser_explore",
   ...componentCaptureToolNames,
 ] as const;
 

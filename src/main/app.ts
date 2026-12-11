@@ -200,6 +200,11 @@ import { registerAgentAlerts } from "./agent-alerts.js";
 import { AppSettingsStore } from "./app-settings-store.js";
 import { registerAppSettingsIpc } from "./app-settings-ipc.js";
 import {
+  endpointSecretKeyId,
+  ModelEndpointSecretStore,
+} from "./model-endpoint-secret-store.js";
+import { ModelEndpointRelay } from "./model-endpoint-relay.js";
+import {
   createProjectWithLifecycle,
   registerProjectLifecycleIpcHandlers,
   type ProjectLifecycleIpcOptions
@@ -420,6 +425,8 @@ let recentProjects = new RecentProjectsStore(
     : undefined
 );
 const appSettingsStore = new AppSettingsStore(app.getPath("userData"));
+const modelEndpointSecrets = new ModelEndpointSecretStore(app.getPath("userData"));
+const modelEndpointRelay = new ModelEndpointRelay();
 const projectSettingsStore = new ProjectSettingsStore(app.getPath("userData"), {}, appSettingsStore);
 const protectedProjectPaths = electronSmoke
   ? [path.join(app.getPath("userData"), "protected-smoke-path")]
@@ -462,6 +469,50 @@ const copilot = new CopilotService(
     ? path.join(process.resourcesPath, "agent-runtime")
     : path.join(app.getAppPath(), "resources", "agent-runtime")
 );
+copilot.setCustomModelSettings({
+  listEndpoints: () => appSettingsStore.getCustomModelEndpoints(),
+  getKey: (endpointId) =>
+    modelEndpointSecrets.getKey(endpointSecretKeyId(endpointId)),
+  createRelay: async (endpointId, credential) => {
+    const endpoint = await appSettingsStore.getCustomModelEndpoint(endpointId);
+    if (!endpoint) throw new Error("The custom model endpoint is no longer available.");
+    await modelEndpointRelay.start();
+    const session = modelEndpointRelay.registerSession({
+      baseUrl: endpoint.baseUrl,
+      providerType: endpoint.type,
+      getCredential: async () => ({ kind: "apiKey", value: credential }),
+    });
+    return {
+      baseUrl: session.relayBaseUrl,
+      token: session.localToken,
+      revoke: session.revoke,
+    };
+  },
+});
+async function roleModelDefault(
+  role: "chat" | "director-worker",
+): Promise<{ modelId: string; reasoningEffort?: string }> {
+  const [saved, defaults] = await Promise.all([
+    appSettingsStore.getChatModelPreference(),
+    appSettingsStore.getModelDefaults(),
+  ]);
+  const preferred = defaults.defaults[role] ??
+    (role === "chat" ? saved.preference?.modelId : undefined) ??
+    saved.preference?.modelId;
+  const available = copilot.status().models;
+  const model = available.find((candidate) => candidate.id === preferred) ??
+    available.find((candidate) => candidate.id === saved.preference?.modelId) ??
+    available[0];
+  if (!model) throw new Error("A model is not ready.");
+  return {
+    modelId: model.id,
+    ...(copilot.isReasoningEffortAvailable(model.id, saved.preference?.reasoningEffort ?? "")
+      ? { reasoningEffort: saved.preference?.reasoningEffort }
+      : model.defaultReasoningEffort
+        ? { reasoningEffort: model.defaultReasoningEffort }
+        : {}),
+  };
+}
 copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
   showMessageBox: options => mainWindow && !mainWindow.isDestroyed()
     ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options),
@@ -491,6 +542,7 @@ registerAppSettingsIpc(
       }
     }
   },
+  { secretStore: modelEndpointSecrets },
 );
 registerAgentAlerts({
   ipcMain,
@@ -2838,15 +2890,7 @@ const directorBoardRuntime = new ProjectBoardRuntime({
   projectStore,
   packagedResourcesPath: app.isPackaged ? process.resourcesPath : undefined,
   model: async () => {
-    const saved = await appSettingsStore.getChatModelPreference();
-    const modelId = saved.preference?.modelId ?? copilot.status().models[0]?.id;
-    if (!modelId) throw new Error("A Copilot model is not ready.");
-    const model = copilot.status().models.find((candidate) => candidate.id === modelId);
-    return {
-      modelId,
-      reasoningEffort: saved.preference?.reasoningEffort ??
-        model?.defaultReasoningEffort,
-    };
+    return roleModelDefault("director-worker");
   },
   authorizeStart: async (context) => {
     if (!copilot.status().ready) throw new Error("Copilot is not ready.");
@@ -2904,9 +2948,8 @@ directorAgentAdapters.register({
   id: "pack-icons-chat",
   taskName: () => "pack-icons-chat",
   prepare: async ({ proposal, checkpoint, runtime }) => {
-    const preference = await appSettingsStore.getChatModelPreference();
-    const modelId = preference.preference?.modelId ?? copilot.status().models[0]?.id;
-    if (!modelId) throw new Error("A structured-output Copilot model is unavailable.");
+    const preference = await roleModelDefault("director-worker");
+    const modelId = preference.modelId;
     const inventory = await packWorkspaces.listDirectorInventory();
     const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
     if (!owner || owner.lifecycle !== "draft" || owner.state === "running") {
@@ -2915,8 +2958,8 @@ directorAgentAdapters.register({
     const agentRuntime = runtime("pack-icons-chat");
     return {
       modelId,
-      ...(preference.preference?.reasoningEffort
-        ? { reasoningEffort: preference.preference.reasoningEffort as never }
+      ...(preference.reasoningEffort
+        ? { reasoningEffort: preference.reasoningEffort as never }
         : {}),
       instructions: agentRuntime.taskInstructions,
       input: { operation: proposal.operation, ownerId: proposal.ownerId, value: proposal.input },
@@ -2932,9 +2975,8 @@ directorAgentAdapters.register({
   id: "pack-components-chat",
   taskName: () => "pack-components-chat",
   prepare: async ({ proposal, checkpoint, runtime }) => {
-    const preference = await appSettingsStore.getChatModelPreference();
-    const modelId = preference.preference?.modelId ?? copilot.status().models[0]?.id;
-    if (!modelId) throw new Error("A structured-output Copilot model is unavailable.");
+    const preference = await roleModelDefault("director-worker");
+    const modelId = preference.modelId;
     const inventory = await packWorkspaces.listDirectorInventory();
     const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
     if (!owner || owner.lifecycle !== "draft" || owner.state === "running") {
@@ -2943,8 +2985,8 @@ directorAgentAdapters.register({
     const agentRuntime = runtime("pack-components-chat");
     return {
       modelId,
-      ...(preference.preference?.reasoningEffort
-        ? { reasoningEffort: preference.preference.reasoningEffort as never }
+      ...(preference.reasoningEffort
+        ? { reasoningEffort: preference.reasoningEffort as never }
         : {}),
       instructions: agentRuntime.taskInstructions,
       input: { operation: proposal.operation, ownerId: proposal.ownerId, value: proposal.input },
@@ -3018,6 +3060,16 @@ const directorWorkers = new DirectorWorkerService({
       return { proposal, ...prepared };
     },
   },
+  modelSessionOptions: (prepared, workingDirectory, configDirectory, instructions) =>
+    copilot.modelSessionOptions(
+      prepared.modelId,
+      workingDirectory,
+      configDirectory,
+      instructions,
+      prepared.reasoningEffort,
+      prepared.tools,
+      prepared.agentRuntime,
+    ),
   ...(app.isPackaged ? { packagedResourcesPath: process.resourcesPath } : {}),
   onChanged: () => {
     notifyDirectorDecisionsChanged();
@@ -3396,9 +3448,7 @@ directorSend = new DirectorSendService({
     return true;
   },
   runCoordinationTurn: async (turn) => {
-    const saved = await appSettingsStore.getChatModelPreference();
-    const modelId = saved.preference?.modelId ?? copilot.status().models[0]?.id;
-    if (!modelId) throw new Error("A Copilot model is not ready.");
+    const { modelId } = await roleModelDefault("chat");
     return copilot.runDirectorTurn({
       modelId,
       ...turn,

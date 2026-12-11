@@ -60,6 +60,12 @@ export interface DirectorWorkerServiceOptions {
   clientFactory: DraftClientFactory;
   packagedResourcesPath?: string;
   onChanged?(): void;
+  modelSessionOptions?(
+    prepared: PreparedWorker,
+    workingDirectory: string,
+    configDirectory: string,
+    instructions: string,
+  ): Promise<{ options: SessionConfig; revoke(): void }>;
 }
 
 type DirectorWorkerApproval = z.infer<typeof directorWorkerApprovalSchema>;
@@ -479,6 +485,7 @@ export class DirectorWorkerService {
       this.options.packagedResourcesPath,
     ));
     let session: DraftSession | undefined;
+    let revokeModelBinding = () => {};
     let unsubscribe: (() => void) | undefined;
     const permissionRequestIds = new Map<string, string[]>();
     const permissionWaiters = new Map<string, Array<(value: string | undefined) => void>>();
@@ -506,8 +513,10 @@ export class DirectorWorkerService {
     let execution!: Promise<void>;
     try {
       await client.start();
-      session = await client.createSession({
-        ...sessionOptions(
+      const modelSession = this.options.modelSessionOptions
+        ? await this.options.modelSessionOptions(prepared, work, config, prepared.instructions)
+        : {
+            options: sessionOptions(
           prepared.modelId,
           work,
           config,
@@ -516,7 +525,12 @@ export class DirectorWorkerService {
           undefined,
           prepared.tools,
           prepared.agentRuntime,
-        ),
+            ),
+            revoke: () => {},
+          };
+      revokeModelBinding = modelSession.revoke;
+      session = await client.createSession({
+        ...modelSession.options,
         sessionId: attempt.sdkSessionId,
         name: `Demo Creator ${proposal.operation}`,
         availableTools: prepared.availableTools,
@@ -618,6 +632,8 @@ export class DirectorWorkerService {
     } catch (error) {
       await client.stop().catch(() => []);
       await finish("failed", undefined, error instanceof Error ? error.message : "The worker could not start.");
+    } finally {
+      revokeModelBinding();
     }
   }
 
@@ -630,6 +646,7 @@ export class DirectorWorkerService {
       this.options.packagedResourcesPath,
     ));
     let session: DraftSession | undefined;
+    let revokeModelBinding = () => {};
     try {
       await client.start();
       if (!client.resumeSession) throw new Error("The runtime cannot attach to the saved worker.");
@@ -637,14 +654,26 @@ export class DirectorWorkerService {
         this.requireProposal(attempt),
         attempt.checkpoint,
       );
-      session = await client.resumeSession(attempt.sdkSessionId, {
-        ...sessionOptions(
+      const modelSession = this.options.modelSessionOptions
+        ? await this.options.modelSessionOptions(
+            prepared,
+            path.join(this.options.userDataDirectory, "director-workers", attempt.ownerId, attempt.id, "recovery"),
+            path.join(this.options.userDataDirectory, "director-workers", attempt.ownerId, attempt.id, "recovery-config"),
+            "Read this exact worker history without sending or allowing effects.",
+          )
+        : {
+            options: sessionOptions(
           prepared.modelId,
           path.join(this.options.userDataDirectory, "director-workers", attempt.ownerId, attempt.id, "recovery"),
           path.join(this.options.userDataDirectory, "director-workers", attempt.ownerId, attempt.id, "recovery-config"),
           "Read this exact worker history without sending or allowing effects.",
           prepared.reasoningEffort,
-        ),
+            ),
+            revoke: () => {},
+          };
+      revokeModelBinding = modelSession.revoke;
+      session = await client.resumeSession(attempt.sdkSessionId, {
+        ...modelSession.options,
         continuePendingWork: false,
         availableTools: [],
         onPermissionRequest: async () => ({ kind: "denied-interactively-by-user" }),
@@ -683,6 +712,7 @@ export class DirectorWorkerService {
       });
     } finally {
       await session?.disconnect().catch(() => undefined);
+      revokeModelBinding();
       await client.stop().catch(() => []);
       this.emit();
     }

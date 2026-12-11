@@ -1443,8 +1443,9 @@ test("saves incomplete fidelity results without installing them", async (t) => {
   await checkDraft("not-run");
 
   let fidelityStatus: "passing" | "blocked" | "not-run" = "passing";
-  const imagePath = builtDraft.manifest.references.find((receipt) => receipt.representation === "screenshot")!.filePath;
-  const image = builtDraft.files.find((file) => file.path === imagePath)!.bytes;
+  const imageReceipt = builtSnapshot.selectedEvidence.find((receipt) =>
+    receipt.representation === "screenshot")!;
+  const image = new Uint8Array(imageReceipt.byteCount);
   const creator = new PackCreatorService(builtSnapshot, {
     model: { isModelAvailable: () => false, async generatePackCandidate() { throw new Error("Not used."); } },
     evidenceReader: { async read() { throw new Error("Not used."); } },

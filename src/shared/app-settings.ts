@@ -3,6 +3,8 @@ import { z } from "zod";
 export const appSettingsChannels = {
   getChatModel: "app-settings:get-chat-model",
   setChatModel: "app-settings:set-chat-model",
+  getModelDefaults: "app-settings:get-model-defaults",
+  setModelDefault: "app-settings:set-model-default",
   getRequestDiagnostics: "app-settings:get-request-diagnostics",
   setRequestDiagnostics: "app-settings:set-request-diagnostics",
   getVoicePreferences: "app-settings:get-voice-preferences",
@@ -72,6 +74,23 @@ export const chatModelPreferenceResultSchema = z.object({
 
 export type ChatModelPreference = z.infer<typeof chatModelPreferenceSchema>;
 export type ChatModelPreferenceResult = z.infer<typeof chatModelPreferenceResultSchema>;
+export const modelRoleSchema = z.enum(["chat", "browser", "director-worker"]);
+export type ModelRole = z.infer<typeof modelRoleSchema>;
+export const modelDefaultsSchema = z.object({
+  chat: z.string().min(1).max(256).optional(),
+  browser: z.string().min(1).max(256).optional(),
+  "director-worker": z.string().min(1).max(256).optional(),
+}).strict();
+export type ModelDefaults = z.infer<typeof modelDefaultsSchema>;
+export const modelDefaultsStatusSchema = z.object({
+  defaults: modelDefaultsSchema,
+  storageError: z.string().nullable(),
+}).strict();
+export type ModelDefaultsStatus = z.infer<typeof modelDefaultsStatusSchema>;
+export const setModelDefaultRequestSchema = z.object({
+  role: modelRoleSchema,
+  modelId: z.string().min(1).max(256),
+}).strict();
 
 export const customModelProviderTypeSchema = z.enum(["openai", "azure", "anthropic"]);
 export type CustomModelProviderType = z.infer<typeof customModelProviderTypeSchema>;

@@ -3799,7 +3799,11 @@ export class PackCreatorWorkspaceService {
       const evidenceStore = this.options.createEvidenceStore(window);
       try {
         if (loaded.draftPackage) {
-          evidenceStore.restoreDraft(loaded.draftPackage, loaded.snapshot.selectedEvidence);
+          if (loaded.evidence?.length) {
+            evidenceStore.restoreEvidence(loaded.evidence);
+          } else {
+            evidenceStore.restoreDraft(loaded.draftPackage, loaded.snapshot.selectedEvidence);
+          }
         }
         if (loaded.evidence?.length) evidenceStore.restoreEvidence(loaded.evidence);
         return this.attach(window, loaded.snapshot, loaded.draftPackage, evidenceStore);

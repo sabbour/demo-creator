@@ -80,7 +80,7 @@ export interface PackLibraryFileSystem {
 
 export interface PackLibraryPackageV1 {
   record: PackLibraryRecordV1;
-  manifest: PackManifestV1;
+  manifest: PackComponentManifest;
   manifestYaml: string;
   files: PackDraftPackageV1["files"];
 }
@@ -163,7 +163,7 @@ export interface PackDependencyIconMetadataV1 {
 }
 
 interface PackLibraryPackageContents {
-  manifest: PackManifestV1;
+  manifest: PackComponentManifest;
   manifestYaml: string;
   files: PackDraftPackageV1["files"];
 }
@@ -246,7 +246,7 @@ function packageKey(packId: string, version: string, sha256: PackSha256V1): stri
   return sha256(new TextEncoder().encode(JSON.stringify([packId, version])));
 }
 
-function validationHashes(manifest: PackManifestV1, sha256: PackSha256V1) {
+function validationHashes(manifest: PackComponentManifest, sha256: PackSha256V1) {
   return manifest.validation.map((validation) => ({
     validationId: validation.validationId,
     sha256: sha256(new TextEncoder().encode(JSON.stringify(validation))),
@@ -399,7 +399,7 @@ export class PackLibraryStore {
   ): Promise<PackLibraryRecordV1> {
     this.invalidateMetadata(draft.manifest.identity.packId);
     const manifestBytes = new TextEncoder().encode(draft.manifestYaml);
-    const inspected = validatePackPackageBytes(
+    const inspected = validatePackPackageBytesForFormat(
       manifestBytes,
       draft.files.map((file) => ({ ...file, kind: "file" as const })),
       this.sha256,
@@ -428,7 +428,7 @@ export class PackLibraryStore {
           throw new Error("The accepted Pack version identity changed.");
         }
         const stored = await this.readPackage(packageDirectory, existing);
-        const storedInspected = validatePackPackageBytes(
+        const storedInspected = validatePackPackageBytesForFormat(
           new TextEncoder().encode(stored.manifestYaml),
           stored.files.map((file) => ({ ...file, kind: "file" as const })),
           this.sha256,
@@ -446,7 +446,7 @@ export class PackLibraryStore {
       await this.ensureDirectory(this.stagingRoot);
       const existingPackage = await this.readPackageIfPresent(packageDirectory);
       if (existingPackage) {
-        const existingInspection = validatePackPackageBytes(
+        const existingInspection = validatePackPackageBytesForFormat(
           new TextEncoder().encode(existingPackage.manifestYaml),
           existingPackage.files.map((file) => ({ ...file, kind: "file" as const })),
           this.sha256,
@@ -460,7 +460,7 @@ export class PackLibraryStore {
         try {
           await this.writePackage(stage, draft, signal);
           const staged = await this.readPackage(stage, validatedRecord);
-          const stagedInspection = validatePackPackageBytes(
+          const stagedInspection = validatePackPackageBytesForFormat(
             new TextEncoder().encode(staged.manifestYaml),
             staged.files.map((file) => ({ ...file, kind: "file" as const })),
             this.sha256,
@@ -497,8 +497,8 @@ export class PackLibraryStore {
       const parsedManifest = parsePackManifestYamlForFormat(manifestYaml, this.sha256);
       let contentHash: string;
       let inspectedValidationHashes: PackLibraryRecordV1["inspectedValidationHashes"];
-      if (parsedManifest.schemaVersion === 1) {
-        const inspected = validatePackPackageBytes(
+      if (parsedManifest.schemaVersion !== 2) {
+        const inspected = validatePackPackageBytesForFormat(
           new TextEncoder().encode(manifestYaml),
           (draft as PackDraftPackageV1).files.map((file) => ({ ...file, kind: "file" as const })),
           this.sha256,
@@ -538,7 +538,7 @@ export class PackLibraryStore {
         const existingRecordBytes = await this.readRegularFile(recordPath);
         if (existingRecordBytes) {
           const existing = packLibraryRecordSchemaV1.parse(JSON.parse(existingRecordBytes.toString("utf8")));
-          const stored = parsedManifest.schemaVersion === 1
+          const stored = parsedManifest.schemaVersion !== 2
             ? await this.load(existing.packId, existing.version)
             : await this.loadIconCollection(existing.packId, existing.version);
           if (!stored) throw new Error("The installed Pack package is missing.");
@@ -551,7 +551,7 @@ export class PackLibraryStore {
         await this.ensureDirectory(this.packageRoot);
         await this.ensureDirectory(this.recordRoot);
         await this.ensureDirectory(this.stagingRoot);
-        const existingPackage = parsedManifest.schemaVersion === 1
+        const existingPackage = parsedManifest.schemaVersion !== 2
           ? await this.readPackageIfPresent(packageDirectory)
           : await this.readIconPackageIfPresent(packageDirectory);
         if (existingPackage) {
@@ -560,7 +560,7 @@ export class PackLibraryStore {
         const stage = path.join(this.stagingRoot, `${key}-${randomUUID()}`);
         await this.ensureDirectory(stage);
         try {
-          if (parsedManifest.schemaVersion === 1) {
+          if (parsedManifest.schemaVersion !== 2) {
             await this.writePackage(stage, draft as PackDraftPackageV1, signal);
           } else {
             await this.writeIconPackage(stage, draft as PackIconCollectionDraftPackageV2, signal);
@@ -589,9 +589,9 @@ export class PackLibraryStore {
           },
           inspectedValidationHashes,
         });
-        if (parsedManifest.schemaVersion === 1) {
+        if (parsedManifest.schemaVersion !== 2) {
           const installed = await this.readPackage(packageDirectory, record);
-          const inspected = validatePackPackageBytes(
+          const inspected = validatePackPackageBytesForFormat(
             new TextEncoder().encode(installed.manifestYaml),
             installed.files.map((file) => ({ ...file, kind: "file" as const })),
             this.sha256,
@@ -815,7 +815,7 @@ export class PackLibraryStore {
       throw new Error("The accepted Pack locator is invalid.");
     }
     const stored = await this.readPackage(path.join(this.packageRoot, key), record);
-    const inspected = validatePackPackageBytes(
+    const inspected = validatePackPackageBytesForFormat(
       new TextEncoder().encode(stored.manifestYaml),
       stored.files.map((file) => ({ ...file, kind: "file" as const })),
       this.sha256,
@@ -991,7 +991,7 @@ export class PackLibraryStore {
   }
 
   private async verifyComponentPackDependencies(
-    manifest: PackManifestV1,
+    manifest: PackComponentManifest,
     files: readonly { path: string; bytes: Uint8Array }[],
   ): Promise<void> {
     if (!manifest.dependencies.length) return;
@@ -1339,7 +1339,7 @@ export class PackLibraryStore {
       const manifest = await this.readLibraryManifest(record);
       const isIconCollection =
         manifest.schemaVersion === 2 && manifest.kind === "icon-collection";
-      if (!isIconCollection && manifest.schemaVersion !== 1) continue;
+      if (!isIconCollection && manifest.schemaVersion === 2) continue;
       if (needle && !manifest.identity.name.toLocaleLowerCase().includes(needle) &&
           !manifest.identity.packId.toLocaleLowerCase().includes(needle)) continue;
       result.push({
@@ -1360,7 +1360,7 @@ export class PackLibraryStore {
     const dependents = [];
     for (const record of await this.listRecords()) {
       const manifest = await this.readLibraryManifest(record);
-      if (manifest.schemaVersion === 1 &&
+      if (manifest.schemaVersion !== 2 &&
           manifest.dependencies.some((pin) => pin.packId === packId)) {
         const pin = manifest.dependencies.find((item) => item.packId === packId)!;
         dependents.push({
@@ -1561,7 +1561,7 @@ export class PackLibraryStore {
       }
     }
     const references = draft.manifest.references.filter((receipt) =>
-        !("filePath" in receipt) || !receipt.filePath.startsWith("dependencies/"));
+        !("filePath" in receipt) || !receipt.filePath?.startsWith("dependencies/"));
     const assets = draft.manifest.assets.filter((asset) =>
         !asset.filePath.startsWith("dependencies/"));
     const bundled: PackBundledDependencyIconV1[] = [];
@@ -1710,7 +1710,7 @@ export class PackLibraryStore {
         build,
         bundledDependencyIcons: bundled,
         consumerManifestPath: "consumer/manifest.json",
-      } satisfies Partial<PackComponentManifest>;
+      };
       const manifest = validatePackManifestForFormat({
         ...baseManifest,
         validation: baseManifest.validation.map((record) => ({
@@ -1923,7 +1923,7 @@ export class PackLibraryStore {
     }
   }
 
-  private async validateNewVersion(manifest: PackManifestV1): Promise<void> {
+  private async validateNewVersion(manifest: PackComponentManifest): Promise<void> {
     const records = (await this.listRecords()).filter((record) => record.packId === manifest.identity.packId);
     if (records.length === 0) return;
     const latest = records.reduce((current, record) =>
@@ -1938,7 +1938,7 @@ export class PackLibraryStore {
       new TextDecoder("utf-8", { fatal: true }).decode(latestManifestBytes),
       this.sha256,
     );
-    if (latestManifest.schemaVersion !== 1) {
+    if (latestManifest.schemaVersion === 2) {
       throw new Error("A component Pack cannot follow an accepted icon collection.");
     }
     const previous = await this.load(manifest.identity.packId, latest.version);
@@ -1947,7 +1947,7 @@ export class PackLibraryStore {
   }
 
   private makeRecord(
-    inspected: ReturnType<typeof validatePackPackageBytes>,
+    inspected: ReturnType<typeof validatePackPackageBytesForFormat>,
     authorId: string,
     acceptedAt: string,
     key: string,
@@ -2163,7 +2163,9 @@ export class PackLibraryStore {
     const manifestBytes = await this.readRegularFile(path.join(directory, "manifest.yaml"));
     if (!manifestBytes) throw new Error("The accepted Pack manifest is missing.");
     const manifestYaml = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
-    const manifest = parsePackManifestYaml(manifestYaml);
+    const parsedManifest = parsePackManifestYamlForFormat(manifestYaml);
+    if (parsedManifest.schemaVersion === 2) throw new Error("The accepted Pack is not a Component Pack.");
+    const manifest = parsedManifest;
     if (manifest.identity.packId !== record.packId || manifest.identity.version !== record.version) {
       throw new Error("The accepted Pack manifest identity changed.");
     }
@@ -2179,7 +2181,7 @@ export class PackLibraryStore {
 
   private async validatePackageInventory(
     directory: string,
-    manifest: PackManifestV1,
+    manifest: PackComponentManifest,
   ): Promise<void> {
     const expectedFiles = new Set(manifest.files.map((file) => packPathSchema.parse(file.path)));
     const expectedDirectories = new Set<string>();
@@ -2240,7 +2242,8 @@ export class PackLibraryStore {
     const manifestBytes = await this.readRegularFile(path.join(directory, "manifest.yaml"));
     if (!manifestBytes) throw new Error("An incomplete Pack package already uses this library version.");
     const manifestYaml = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
-    const manifest = parsePackManifestYaml(manifestYaml);
+    const manifest = parsePackManifestYamlForFormat(manifestYaml);
+    if (manifest.schemaVersion === 2) throw new Error("The accepted Pack is not a Component Pack.");
     return this.readPackage(directory, manifest.identity);
   }
 

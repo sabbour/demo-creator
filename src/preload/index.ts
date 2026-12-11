@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import { z } from "zod";
 import {
   chatBatchIpcChannels,
   reviewScriptClipboardChannel,
@@ -27,9 +28,19 @@ import {
   appAlertSettingsStatusSchema,
   appSettingsChannels,
   chatModelPreferenceResultSchema,
+  connectionTestResultSchema,
+  customModelEndpointWithStatusSchema,
+  decisionConnectionStateSchema,
+  modelDefaultsStatusSchema,
   packBrowserAllSitesSettingSchema,
   packBrowserAllSitesStatusSchema,
-  requestDiagnosticsSettingSchema
+  packBrowserDriverSchema,
+  packBrowserDriverStatusSchema,
+  requestDiagnosticsSettingSchema,
+  saveCustomModelEndpointRequestSchema,
+  setModelDefaultRequestSchema,
+  testCustomModelRequestSchema,
+  endpointIdRequestSchema,
 } from "../shared/app-settings.js";
 import {
   agentAlertChannels,
@@ -270,6 +281,48 @@ const api: DesktopApi = {
   ),
   setChatModelPreference: (modelId, reasoningEffort) =>
     ipcRenderer.invoke(appSettingsChannels.setChatModel, modelId, reasoningEffort),
+  getModelDefaults: async () => modelDefaultsStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getModelDefaults)
+  ),
+  setModelDefault: async (role, modelId) => modelDefaultsStatusSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.setModelDefault,
+      setModelDefaultRequestSchema.parse({ role, modelId }),
+    )
+  ),
+  listCustomModelEndpoints: async () => z.array(customModelEndpointWithStatusSchema).parse(
+    await ipcRenderer.invoke(appSettingsChannels.listCustomModelEndpoints)
+  ),
+  saveCustomModelEndpoint: async (request) => customModelEndpointWithStatusSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.saveCustomModelEndpoint,
+      saveCustomModelEndpointRequestSchema.parse(request),
+    )
+  ),
+  removeCustomModelEndpoint: async (endpointId) => z.object({ removed: z.boolean() }).parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.removeCustomModelEndpoint,
+      endpointIdRequestSchema.parse({ endpointId }),
+    )
+  ),
+  testCustomModelEndpointModel: async (request) => connectionTestResultSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.testCustomModelEndpointModel,
+      testCustomModelRequestSchema.parse(request),
+    )
+  ),
+  getPackBrowserDriver: async () => packBrowserDriverStatusSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getPackBrowserDriver)
+  ),
+  setPackBrowserDriver: async (driver) => packBrowserDriverStatusSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.setPackBrowserDriver,
+      packBrowserDriverSchema.parse(driver),
+    )
+  ),
+  getDecisionConnection: async () => decisionConnectionStateSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getDecisionConnection)
+  ),
   getVoicePreferences: async () => voicePreferencesSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getVoicePreferences)
   ),

@@ -22,7 +22,15 @@ import type {
   AppAlertSettings,
   AppAlertSettingsStatus,
   ChatModelPreferenceResult,
+  ConnectionTestResult,
+  CustomModelEndpointWithStatus,
+  DecisionConnection,
+  ModelDefaultsStatus,
+  ModelRole,
   PackBrowserAllSitesStatus,
+  PackBrowserDriverStatus,
+  SaveCustomModelEndpointRequest,
+  TestCustomModelRequest,
 } from "./app-settings.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
 import type {
@@ -111,7 +119,11 @@ export interface CreateProjectResult {
 export interface ModelChoice {
   id: string;
   name: string;
-  vendorGroup: "Anthropic" | "OpenAI" | "Google" | "xAI" | "Microsoft" | "Other";
+  vendorGroup: "Anthropic" | "OpenAI" | "Google" | "xAI" | "Microsoft" | "Other" | (string & {});
+  customVendorGroup?: string;
+  unavailableReason?: string;
+  supportsStructuredOutput?: boolean;
+  supportsTools?: boolean;
   supportsReasoningEffort: boolean;
   supportedReasoningEfforts: string[];
   defaultReasoningEffort?: string;
@@ -575,6 +587,21 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   openReference(referenceId: string): Promise<void>;
   checkCopilot(): Promise<CopilotStatus>;
   getChatModelPreference(): Promise<ChatModelPreferenceResult>;
+  getModelDefaults(): Promise<ModelDefaultsStatus>;
+  setModelDefault(role: ModelRole, modelId: string): Promise<ModelDefaultsStatus>;
+  listCustomModelEndpoints(): Promise<CustomModelEndpointWithStatus[]>;
+  saveCustomModelEndpoint(
+    request: SaveCustomModelEndpointRequest,
+  ): Promise<CustomModelEndpointWithStatus>;
+  removeCustomModelEndpoint(endpointId: string): Promise<{ removed: boolean }>;
+  testCustomModelEndpointModel(request: TestCustomModelRequest): Promise<ConnectionTestResult>;
+  getPackBrowserDriver(): Promise<PackBrowserDriverStatus>;
+  setPackBrowserDriver(driver: PackBrowserDriverStatus["driver"]): Promise<PackBrowserDriverStatus>;
+  getDecisionConnection(): Promise<{
+    connection: DecisionConnection | null;
+    keyStatus: import("./app-settings.js").ModelEndpointKeyStatus;
+    storageError: string | null;
+  }>;
   getRequestDiagnostics(): Promise<boolean>;
   setRequestDiagnostics(enabled: boolean): Promise<void>;
   getPackBrowserAllSites(): Promise<PackBrowserAllSitesStatus>;

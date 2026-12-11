@@ -50,6 +50,7 @@ import type {
   ModelChoice
 } from "../shared/ipc.js";
 import type { ResourceBlob } from "../shared/resources.js";
+import type { CustomModelEndpoint as StoredCustomModelEndpoint } from "../shared/app-settings.js";
 import { docxMimeType, supportsNativeDocx } from "../shared/resources.js";
 import { packCandidateOutputSchemaV1 } from "../shared/packs.js";
 import {
@@ -171,40 +172,17 @@ export interface DraftSession {
 
 type ReasoningEffort = NonNullable<SessionConfig["reasoningEffort"]>;
 
-export interface CustomModelEndpoint {
-  id: string;
-  name: string;
-  providerType: "openai" | "azure" | "anthropic";
-  wireApi?: "completions" | "responses";
-  baseUrl: string;
-  pinnedRelayUrl?: string;
-  authMethod: "apiKey" | "entra";
-  models: CustomModelDefinition[];
-}
-
-export interface CustomModelDefinition {
-  id: string;
-  displayName?: string;
-  wireModel: string;
-  modelId?: string;
-  capabilities: {
-    structuredOutput: boolean;
-    toolCalling: boolean;
-    vision?: {
-      mediaTypes: string[];
-      maxImages: number;
-      maxImageSize: number;
-    };
-    reasoningEfforts?: string[];
-  };
-  maxPromptTokens?: number;
-  maxContextWindowTokens?: number;
-  maxOutputTokens?: number;
-}
+export type CustomModelEndpoint = StoredCustomModelEndpoint & { pinnedRelayUrl?: string };
+export type CustomModelDefinition = CustomModelEndpoint["models"][number];
 
 export interface CustomModelSettingsSource {
   listEndpoints(): Promise<readonly CustomModelEndpoint[]>;
   getKey(endpointId: string): Promise<string | null>;
+  createRelay(endpointId: string, credential: string): Promise<{
+    baseUrl: string;
+    token: string;
+    revoke(): void;
+  }>;
 }
 
 type ExtendedModelChoice = ModelChoice & {
@@ -222,6 +200,7 @@ export interface CustomModelBinding {
   provider: NonNullable<SessionConfig["providers"]>[number];
   providerModel: NonNullable<SessionConfig["models"]>[number];
   fingerprint: string;
+  revoke(): void;
 }
 
 export function customModelChoice(
@@ -230,33 +209,41 @@ export function customModelChoice(
   keyAvailable: boolean,
 ): ExtendedModelChoice {
   const id = `${endpoint.id}/${model.id}`;
+  const reasoningEfforts = model.capabilities.reasoningEfforts
+    .filter((value) => value !== "none");
   const missingBase = (model.capabilities.structuredOutput ||
     model.capabilities.toolCalling ||
-    Boolean(model.capabilities.reasoningEfforts?.length)) && !model.modelId;
-  const unavailableReason = !keyAvailable && endpoint.authMethod === "apiKey"
+    Boolean(reasoningEfforts.length)) && !model.modelId;
+  const unavailableReason = !keyAvailable && endpoint.auth === "apiKey"
     ? `Save an API key for ${endpoint.name}.`
     : missingBase
       ? "Declare a supported base model ID for tools, structured output, or reasoning."
       : undefined;
   return {
     id,
-    name: model.displayName ?? model.wireModel,
+    name: model.label ?? model.deployment,
     vendorGroup: endpoint.name as ModelChoice["vendorGroup"],
     customVendorGroup: endpoint.name,
     customEndpointId: endpoint.id,
     customModelId: model.id,
-    supportsReasoningEffort: Boolean(model.capabilities.reasoningEfforts?.length),
-    supportedReasoningEfforts: model.capabilities.reasoningEfforts?.slice() ?? [],
+    supportsReasoningEffort: Boolean(reasoningEfforts.length),
+    supportedReasoningEfforts: reasoningEfforts,
     supportsStructuredOutput: model.capabilities.structuredOutput,
     supportsTools: model.capabilities.toolCalling,
-    vision: model.capabilities.vision ? {
+    vision: model.capabilities.vision.enabled ? {
       support: "supported",
-      mediaTypes: model.capabilities.vision.mediaTypes.slice(),
-      maxImages: model.capabilities.vision.maxImages,
-      maxPromptImageSize: model.capabilities.vision.maxImageSize,
+      ...(model.capabilities.vision.supportedMediaTypes ? {
+        mediaTypes: model.capabilities.vision.supportedMediaTypes.slice(),
+      } : {}),
+      ...(model.capabilities.vision.maxPromptImages ? {
+        maxImages: model.capabilities.vision.maxPromptImages,
+      } : {}),
+      ...(model.capabilities.vision.maxPromptImageSize ? {
+        maxPromptImageSize: model.capabilities.vision.maxPromptImageSize,
+      } : {}),
       limitsMalformed: false,
     } : { support: "unsupported", limitsMalformed: false },
-    ...(model.maxContextWindowTokens ? { maxContextWindowTokens: model.maxContextWindowTokens } : {}),
+    ...(model.limits.maxContextWindowTokens ? { maxContextWindowTokens: model.limits.maxContextWindowTokens } : {}),
     ...(unavailableReason ? { unavailableReason } : {}),
   };
 }
@@ -265,41 +252,52 @@ export function mapCustomModelBinding(
   endpoint: CustomModelEndpoint,
   model: CustomModelDefinition,
   key: string | null,
+  relay?: { baseUrl: string; token: string; revoke(): void },
 ): CustomModelBinding {
-  if (endpoint.authMethod === "apiKey" && !key) {
+  if (endpoint.auth === "apiKey" && !key) {
     throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
   }
-  const baseUrl = endpoint.pinnedRelayUrl ?? endpoint.baseUrl;
+  const approvedDestination = new URL(endpoint.baseUrl);
+  const loopback = ["127.0.0.1", "::1", "localhost"].includes(approvedDestination.hostname);
+  if (!loopback && !relay && !endpoint.pinnedRelayUrl) {
+    throw new Error(
+      "The selected endpoint does not have a pinned relay connection. Open Settings and test the endpoint again.",
+    );
+  }
+  const baseUrl = relay?.baseUrl ?? endpoint.pinnedRelayUrl ?? endpoint.baseUrl;
+  const localKey = relay?.token ?? key;
+  const reasoningEfforts = model.capabilities.reasoningEfforts
+    .filter((value) => value !== "none");
   const provider: CustomModelBinding["provider"] = {
     name: endpoint.id,
-    type: endpoint.providerType,
+    type: endpoint.type,
     ...(endpoint.wireApi ? { wireApi: endpoint.wireApi } : {}),
     baseUrl,
-    ...(endpoint.authMethod === "apiKey" && key ? { apiKey: key } : {}),
-    ...(endpoint.authMethod === "entra" && key ? {
-      bearerTokenProvider: async () => key,
+    ...(endpoint.auth === "apiKey" && localKey ? { apiKey: localKey } : {}),
+    ...(endpoint.auth === "entra" && localKey ? {
+      bearerTokenProvider: async () => localKey,
     } : {}),
   };
   const providerModel: CustomModelBinding["providerModel"] = {
     id: model.id,
     provider: endpoint.id,
-    wireModel: model.wireModel,
+    wireModel: model.deployment,
     ...(model.modelId ? { modelId: model.modelId } : {}),
-    ...(model.displayName ? { name: model.displayName } : {}),
-    ...(model.maxPromptTokens ? { maxPromptTokens: model.maxPromptTokens } : {}),
-    ...(model.maxContextWindowTokens ? { maxContextWindowTokens: model.maxContextWindowTokens } : {}),
-    ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
+    ...(model.label ? { name: model.label } : {}),
+    maxPromptTokens: model.limits.maxPromptTokens,
+    maxContextWindowTokens: model.limits.maxContextWindowTokens,
+    maxOutputTokens: model.limits.maxOutputTokens,
     capabilities: {
       supports: {
-        vision: Boolean(model.capabilities.vision),
-        reasoningEffort: Boolean(model.capabilities.reasoningEfforts?.length),
+        vision: model.capabilities.vision.enabled,
+        reasoningEffort: Boolean(reasoningEfforts.length),
       },
       limits: {
-        ...(model.capabilities.vision ? {
+        ...(model.capabilities.vision.enabled ? {
           vision: {
-            supported_media_types: model.capabilities.vision.mediaTypes,
-            max_prompt_images: model.capabilities.vision.maxImages,
-            max_prompt_image_size: model.capabilities.vision.maxImageSize,
+            supported_media_types: model.capabilities.vision.supportedMediaTypes ?? [],
+            max_prompt_images: model.capabilities.vision.maxPromptImages ?? 1,
+            max_prompt_image_size: model.capabilities.vision.maxPromptImageSize ?? 10_485_760,
           },
         } : {}),
       },
@@ -310,8 +308,11 @@ export function mapCustomModelBinding(
     model,
     provider,
     providerModel,
-    fingerprint: JSON.stringify([endpoint.id, endpoint.baseUrl, endpoint.providerType,
-      endpoint.wireApi, model.id, model.wireModel, model.modelId, key ? "credential" : "none"]),
+    fingerprint: createHash("sha256").update(JSON.stringify([
+      endpoint.id, endpoint.baseUrl, endpoint.type, endpoint.wireApi,
+      model.id, model.deployment, model.modelId, key ?? "",
+    ])).digest("hex"),
+    revoke: relay?.revoke ?? (() => {}),
   };
 }
 
@@ -348,6 +349,7 @@ interface RetiringCanvasOwner {
 
 const projectSessionConfigurationSchema = z.object({
   modelId: z.string().min(1),
+  customModelFingerprint: z.string().min(1).optional(),
   reasoningEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
   taskName: z.enum(["demo-story-single", "demo-story-batch"]).optional(),
   includeBrowserTools: z.boolean(),
@@ -640,6 +642,7 @@ export class CopilotService {
     agentTaskSession: AgentTaskSession;
     sessionRoot: string;
   }>();
+  private readonly customBindingReleases = new WeakMap<DraftSession, () => void>();
   private readonly ownerSessionStartListeners = new Map<string,
     (sessionId: string, taskName: AgentTaskName) => Promise<void>>();
   private readonly agentTaskEventListeners = new Set<
@@ -823,6 +826,32 @@ export class CopilotService {
 
   setCustomModelSettings(value: CustomModelSettingsSource): void {
     this.customModelSettings = value;
+  }
+
+  async modelSessionOptions(
+    modelId: string,
+    workingDirectory: string,
+    configDirectory: string,
+    instructions?: string,
+    reasoningEffort?: ReasoningEffort,
+    tools: Tool[] = [],
+    agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
+  ): Promise<{ options: SessionConfig; revoke(): void }> {
+    const binding = await this.resolveCustomModelBinding(modelId);
+    return {
+      options: sessionOptions(
+        modelId,
+        workingDirectory,
+        configDirectory,
+        instructions,
+        reasoningEffort,
+        undefined,
+        tools,
+        agentRuntime,
+        binding,
+      ),
+      revoke: binding?.revoke ?? (() => {}),
+    };
   }
 
   private parseMeaningfulPackResponse<T extends { message: string }>(response: T): T {
@@ -1150,6 +1179,10 @@ export class CopilotService {
           "SDK canvas owner disconnect failed. Its session data was retained."
         );
       }
+      if (retiring.owner.session) {
+        this.customBindingReleases.get(retiring.owner.session)?.();
+        this.customBindingReleases.delete(retiring.owner.session);
+      }
     }
     if (!retiring.owner.persistent) {
       try {
@@ -1354,7 +1387,7 @@ export class CopilotService {
       const customChoices: ModelChoice[] = [];
       if (this.customModelSettings) {
         for (const endpoint of await this.customModelSettings.listEndpoints()) {
-          const key = endpoint.authMethod === "apiKey"
+          const key = endpoint.auth === "apiKey"
             ? await this.customModelSettings.getKey(endpoint.id)
             : null;
           for (const model of endpoint.models) {
@@ -2135,7 +2168,17 @@ export class CopilotService {
       throw new Error("The saved custom model was removed. Choose a Copilot model. No request was sent.");
     }
     const key = await this.customModelSettings.getKey(endpoint.id);
-    return mapCustomModelBinding(endpoint, model, key);
+    if (endpoint.auth === "entra") {
+      return mapCustomModelBinding(endpoint, model, key);
+    }
+    if (!key) throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
+    const relay = await this.customModelSettings.createRelay(endpoint.id, key);
+    try {
+      return mapCustomModelBinding(endpoint, model, key, relay);
+    } catch (error) {
+      relay.revoke();
+      throw error;
+    }
   }
 
   isReady(): boolean {
@@ -2522,6 +2565,8 @@ export class CopilotService {
     } catch (error) {
       if (!disconnectError) disconnectError = error;
     }
+    this.customBindingReleases.get(existing.session)?.();
+    this.customBindingReleases.delete(existing.session);
     if (disconnectError) throw disconnectError;
   }
 
@@ -2570,7 +2615,12 @@ export class CopilotService {
         } : undefined,
         false, undefined, false, undefined, configuration.includeBrowserTools, undefined,
         configuration.taskName, undefined, configuration.readOnly, undefined, context.project.id,
-        { streaming: configuration.streaming },
+        {
+          streaming: configuration.streaming,
+          ...(configuration.customModelFingerprint ? {
+            customModelFingerprint: configuration.customModelFingerprint,
+          } : {}),
+        },
       );
     } catch (error) {
       if (error instanceof ProjectSessionResumeError) throw error;
@@ -2763,7 +2813,7 @@ export class CopilotService {
     readOnly = false,
     activityRequestId?: string,
     projectId?: string,
-    resumeOnly: false | { streaming: boolean } = false,
+    resumeOnly: false | { streaming: boolean; customModelFingerprint?: string } = false,
     packId?: string,
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
@@ -2808,6 +2858,12 @@ export class CopilotService {
       }
     }
     const customModelBinding = await this.resolveCustomModelBinding(modelId);
+    if (resumeOnly && customModelBinding &&
+        resumeOnly.customModelFingerprint !== customModelBinding.fingerprint) {
+      throw new ProjectSessionResumeError(
+        "The custom model destination or credential changed. Start a new session to use it.",
+      );
+    }
     const sessionInstructions = agentRuntime ? agentRuntime.systemInstructions : instructions;
     const sendPrompt = agentRuntime
       ? formatAgentTaskSendPrompt(agentRuntime.taskInstructions, prompt)
@@ -3065,7 +3121,10 @@ export class CopilotService {
       const saveConfiguration = async () => {
         if (!persistentBinding || resumeOnly) return;
         const configuration = projectSessionConfigurationSchema.parse({
-          modelId, reasoningEffort, taskName, includeBrowserTools, readOnly,
+          modelId, ...(customModelBinding ? {
+            customModelFingerprint: customModelBinding.fingerprint,
+          } : {}),
+          reasoningEffort, taskName, includeBrowserTools, readOnly,
           streaming: Boolean(onMessageDelta),
           canvasEditionId: canvasOwnerContext?.editionId,
         });
@@ -3115,6 +3174,9 @@ export class CopilotService {
         }
       }, () => {});
       session = await Promise.race([creating, interrupted]);
+      if (customModelBinding) {
+        this.customBindingReleases.set(session, customModelBinding.revoke);
+      }
       if (persistentBinding && session.agentTaskSession?.sessionId !== persistentBinding.id) {
         throw new Error("The resumed Project Copilot session did not match its binding.");
       }
@@ -3226,8 +3288,12 @@ export class CopilotService {
       ]);
       if (customModelBinding) {
         const currentBinding = await this.resolveCustomModelBinding(modelId);
-        if (currentBinding?.fingerprint !== customModelBinding.fingerprint) {
-          throw new Error("The custom model destination or credential changed. Review the selected model and send again.");
+        try {
+          if (currentBinding?.fingerprint !== customModelBinding.fingerprint) {
+            throw new Error("The custom model destination or credential changed. Review the selected model and send again.");
+          }
+        } finally {
+          currentBinding?.revoke();
         }
         this.assertImageAttachments(modelId, attachments);
       }
@@ -3370,6 +3436,12 @@ export class CopilotService {
           }
           throw new AggregateError(cleanupErrors, "Copilot session cleanup failed. Try again.");
         }
+      }
+      if (!retainedCanvasOwner && !retainedPackSession) {
+        if (session) {
+          this.customBindingReleases.delete(session);
+        }
+        customModelBinding?.revoke();
       }
     }
   }

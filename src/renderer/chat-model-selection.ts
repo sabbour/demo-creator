@@ -44,3 +44,29 @@ export function missingCustomModelNotice(
     ? "The saved custom model endpoint, model, or key is unavailable. The eligible Copilot default is selected."
     : null;
 }
+
+export type DefaultModelRole = "chat" | "browser" | "director-worker";
+
+export interface DefaultModelPreferences {
+  chat?: string;
+  browser?: string;
+  "director-worker"?: string;
+}
+
+export function resolveRoleDefault(
+  role: DefaultModelRole,
+  preferences: DefaultModelPreferences,
+  models: readonly ModelChoice[],
+): { modelId: string; fallback: boolean } {
+  const saved = preferences[role];
+  if (saved && models.some((model) =>
+    model.id === saved &&
+    !(model as ModelChoice & { unavailableReason?: string }).unavailableReason)) {
+    return { modelId: saved, fallback: false };
+  }
+  return {
+    modelId: defaultChatModelId(models.filter((model) =>
+      !(model as ModelChoice & { unavailableReason?: string }).unavailableReason)),
+    fallback: Boolean(saved),
+  };
+}

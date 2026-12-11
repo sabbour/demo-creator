@@ -36,8 +36,15 @@ const maxHandoffAttempts = 3;
 /** The name of the error that `returnControl` throws when the page moves to another site during handoff. */
 export const leftApprovedSiteErrorName = "BrowserLeftApprovedSiteError";
 
+/** The name of the error that `returnControl` throws when handoff runs out of time but the tab stays open. */
+export const handoffTimedOutErrorName = "BrowserHandoffTimedOutError";
+
 function isLeftApprovedSiteError(error: unknown): boolean {
   return error instanceof Error && error.name === leftApprovedSiteErrorName;
+}
+
+function isHandoffTimedOutError(error: unknown): boolean {
+  return error instanceof Error && error.name === handoffTimedOutErrorName;
 }
 
 async function settleAndReturnControl(
@@ -139,6 +146,7 @@ export async function completeAgentBrowserTargetOpen(
   if (!isCurrent()) throw new Error("The browser open request is no longer current.");
   try {
     await lifecycle.navigate(address);
+    let timeoutRetried = false;
     for (let attempt = 1; ; attempt++) {
       try {
         await settleAndReturnControl(isCurrent, lifecycle, checkNavigationOrigin);
@@ -147,7 +155,14 @@ export async function completeAgentBrowserTargetOpen(
         // A sign-in redirect chain can pause longer than the quiet period and then move on.
         // The browser stays in manual control, so settle on the new page, check its
         // origin again, and hand off again.
-        if (attempt >= maxHandoffAttempts || !isLeftApprovedSiteError(error)) throw error;
+        if (attempt >= maxHandoffAttempts) throw error;
+        if (isLeftApprovedSiteError(error)) continue;
+        // A slow page can use the whole handoff time. The tab stays open, so try once more.
+        if (isHandoffTimedOutError(error) && !timeoutRetried) {
+          timeoutRetried = true;
+          continue;
+        }
+        throw error;
       }
     }
   } catch (error) {

@@ -150,6 +150,57 @@ function makeControl(options: {
   };
 }
 
+test("browser snapshot reuses its compact cache and invalidates it after DOM change", async () => {
+  const page = makePage();
+  let captures = 0;
+  let observerChanged: (() => void) | undefined;
+  Object.assign(page.page, {
+    exposeFunction: async (_name: string, callback: () => void) => {
+      observerChanged = callback;
+    },
+    evaluate: async () => {
+      captures += 1;
+      if (captures % 2 === 1) return undefined;
+      return {
+        title: "Example",
+        pageReady: true,
+        rows: [{
+          role: "button",
+          text: "Continue",
+          targetType: "click",
+          selector: "#continue",
+          fingerprint: "#continue\u001fbutton\u001f\u001f\u001f",
+        }],
+      };
+    },
+  });
+  const owner = { kind: "pack" as const, id: "snapshot-cache", generation: 1 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+  });
+  await control.share(browserId, true);
+
+  const first = await control.captureBrowserElementSnapshot(owner);
+  const cached = await control.captureBrowserElementSnapshot(owner);
+  assert.equal(cached.documentKey, first.documentKey);
+  assert.equal(captures, 2);
+  assert.equal(observerChanged !== undefined, true);
+
+  observerChanged?.();
+  const refreshed = await control.captureBrowserElementSnapshot(owner);
+  assert.equal(refreshed.revision, first.revision + 1);
+  assert.equal(captures, 3);
+
+  page.emitNavigation("https://example.test/next");
+  const navigated = await control.captureBrowserElementSnapshot(owner);
+  assert.equal(navigated.revision, refreshed.revision + 1);
+  assert.equal(captures, 5);
+  await control.stop();
+});
+
 test("browser tool deadline returns failure and clears the active action", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const page = makePage();

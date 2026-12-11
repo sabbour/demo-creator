@@ -393,7 +393,7 @@ export function createPinnedFetch(defaults: Partial<PinnedRequestOptions> = {}):
 
       const req = (isHttps ? https.request : http.request)(
         {
-          protocol: parsed.protocol,
+          protocol: isHttps ? "https:" : "http:",
           hostname: parsed.hostname,
           port,
           path: `${parsed.pathname}${parsed.search}`,

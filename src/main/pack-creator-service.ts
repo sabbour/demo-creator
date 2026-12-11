@@ -162,7 +162,6 @@ export interface PackCreatorModel {
 function format3Reference(
   receipt: PackEvidenceReceiptV1,
 ): PackManifestV3ComponentPack["references"][number] {
-  if (receipt.representation !== "screenshot") return receipt;
   const { filePath: _filePath, ...metadata } = receipt;
   return { ...metadata, schemaVersion: 3 };
 }
@@ -409,11 +408,13 @@ function buildDraftPackage(
     const prepared = evidence.get(evidenceId);
     if (!prepared) throw new PackCreatorError("required-evidence", "The candidate references evidence that was not selected for this request.");
     const entry = evidenceFile(prepared.receipt, prepared.mimeType, sha256);
-    const receipt = prepared.receipt.representation === "screenshot"
-      ? format3Reference(prepared.receipt)
-      : { ...prepared.receipt, filePath: entry.path };
+    const shouldPackage = prepared.receipt.assetId !== null &&
+      prepared.receipt.supplyPurposes.includes("pack-asset");
+    const receipt = shouldPackage
+      ? { ...prepared.receipt, filePath: entry.path }
+      : format3Reference(prepared.receipt);
     references.push(receipt);
-    if (prepared.receipt.representation !== "screenshot") {
+    if (shouldPackage) {
       const record = fileRecord(entry.path, entry.role, entry.mime, prepared.bytes, sha256);
       files.push({ path: entry.path, bytes: prepared.bytes });
       inventory.push(record);
@@ -519,7 +520,8 @@ function buildDraftPackage(
     ...(output.components.length ? { consumerManifestPath: "consumer/manifest.json" } : {}),
     validation,
     build,
-    blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
+    blockedReasons: validation.flatMap((record) =>
+      record.status === "passing" || !record.reason ? [] : [record.reason]),
   });
   const manifestYaml = stringifyPackManifestYamlForFormat(manifest);
   validatePackPackageBytesForFormat(
@@ -718,7 +720,8 @@ export class PackCreatorService {
     if (!!this.snapshot.candidate !== !!initialDraftPackage) {
       throw new Error("A saved Pack candidate needs its materialized package.");
     }
-    if (initialDraftPackage) this.evidenceMaterials = this.packageEvidence(initialDraftPackage);
+    if (initialDraftPackage) this.evidenceMaterials =
+      this.packageEvidence(initialDraftPackage, initialSnapshot.selectedEvidence);
   }
 
   currentSnapshot(): PackWorkspaceSnapshotV1 {
@@ -1018,22 +1021,31 @@ export class PackCreatorService {
     }
     const expected = this.persisted;
     assertOwnerCurrent?.();
-    const packagedEvidenceIds = new Set(savedPackage.manifest.references.map((receipt) => receipt.evidenceId));
-    const evidence = await Promise.all(savedSnapshot.selectedEvidence
-      .filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId))
-      .map(async (receipt) => ({
-        receipt,
-        ...await this.dependencies.evidenceReader.read(receipt),
-      })));
+    const evidence = savedPackage.manifest.schemaVersion === 3 && this.workspaceSaved &&
+        this.persisted.candidateHash === savedCandidate.contentHash
+      ? []
+      : await Promise.all(savedSnapshot.selectedEvidence
+      .map(async (receipt) => {
+        const prepared = this.evidenceMaterials.get(receipt.evidenceId);
+        if (prepared && prepared.bytes.byteLength === receipt.byteCount &&
+            this.sha256(prepared.bytes) === receipt.sha256) {
+          return { receipt, bytes: new Uint8Array(prepared.bytes), mimeType: prepared.mimeType,
+            ...(prepared.licenseBytes ? { licenseBytes: new Uint8Array(prepared.licenseBytes) } : {}) };
+        }
+        if (savedPackage.manifest.schemaVersion === 3) return null;
+        return { receipt, ...await this.dependencies.evidenceReader.read(receipt) };
+      }));
+    const retainedEvidence = evidence.filter((item) => item !== null);
     try {
       if (!same(binding, this.currentBinding())) {
         throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before saving.");
       }
       assertOwnerCurrent?.();
-      await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected, assertOwnerCurrent, evidence);
+      await this.dependencies.store.saveDraft(
+        savedSnapshot, savedPackage, expected, assertOwnerCurrent, retainedEvidence);
       this.workspaceSaved = true;
     } finally {
-      for (const item of evidence) {
+      for (const item of retainedEvidence) {
         item.bytes.fill(0);
         item.licenseBytes?.fill(0);
       }
@@ -1630,7 +1642,8 @@ export class PackCreatorService {
       const allPassing = validation.every((record) => record.status === "passing");
       manifest.validation = validation;
       manifest.status = allPassing ? "executable-candidate" : "draft";
-      manifest.blockedReasons = validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
+      manifest.blockedReasons = validation.flatMap((record) =>
+        record.status === "passing" || !record.reason ? [] : [record.reason]);
       const draftPackage = finishDraftPackage(manifest, files, this.sha256);
       this.publishDraftAndSnapshot(draftPackage, {
         ...this.snapshotAfterDraftRevision(),
@@ -1805,7 +1818,7 @@ export class PackCreatorService {
       : "draft";
     manifest.blockedReasons = manifest.validation
       .filter((record) => record.status !== "passing")
-      .map((record) => record.reason!);
+      .flatMap((record) => record.reason ? [record.reason] : []);
     const draftPackage = finishDraftPackage(manifest, files, this.sha256);
     const result: PackComponentFidelityResultV1 = {
       componentId: input.componentId,
@@ -1997,8 +2010,8 @@ export class PackCreatorService {
     manifest.validation = [...manifest.validation, fidelityRecord];
     manifest.status = manifest.validation.every((record) => record.status === "passing")
       ? "executable-candidate" : "draft";
-    manifest.blockedReasons = manifest.validation.filter((record) =>
-      record.status !== "passing").map((record) => record.reason!);
+    manifest.blockedReasons = manifest.validation.flatMap((record) =>
+      record.status === "passing" || !record.reason ? [] : [record.reason]);
     const draftPackage = finishDraftPackage(manifest, files, this.sha256);
     const result: PackPatternFidelityResultV1 = {
       patternId: input.patternId,
@@ -2970,19 +2983,36 @@ export class PackCreatorService {
     };
   }
 
-  private packageEvidence(draftPackage: PackDraftPackageV1): Map<string, PreparedPackEvidenceV1> {
+  private packageEvidence(
+    draftPackage: PackDraftPackageV1,
+    sourceReceipts: readonly PackEvidenceReceiptV1[] = [],
+  ): Map<string, PreparedPackEvidenceV1> {
     const files = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
     const inventory = new Map(draftPackage.manifest.files.map((file) => [file.path, file]));
-    return new Map(draftPackage.manifest.references.flatMap((receipt) => {
-      if (!("filePath" in receipt)) return [];
+    const result = new Map<string, PreparedPackEvidenceV1>();
+    for (const receipt of sourceReceipts) {
+      const reference = draftPackage.manifest.references.find((item) =>
+        item.evidenceId === receipt.evidenceId);
+      if (reference && !("filePath" in reference)) {
+        result.set(receipt.evidenceId, {
+          receipt,
+          bytes: new Uint8Array(),
+          mimeType: receipt.representation === "screenshot" ? "image/png" : "text/plain",
+        });
+      }
+    }
+    for (const receipt of draftPackage.manifest.references) {
+      if (!("filePath" in receipt) || !receipt.filePath ||
+          receipt.schemaVersion !== 1) continue;
       const bytes = files.get(receipt.filePath);
       const record = inventory.get(receipt.filePath);
       if (!bytes || !record) throw new Error("The saved Pack evidence file is missing.");
-      return [[receipt.evidenceId, {
+      result.set(receipt.evidenceId, {
         receipt,
         bytes,
         mimeType: record.mime,
-      }] as const];
-    }));
+      });
+    }
+    return result;
   }
 }

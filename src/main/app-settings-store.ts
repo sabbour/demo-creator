@@ -11,6 +11,7 @@ import {
   defaultAppAlertSettings,
   packBrowserAllSitesSettingSchema,
   packBrowserDriverSchema,
+  modelDefaultsSchema,
   requestDiagnosticsSettingSchema,
   type ChatModelPreference,
   type AppAlertSettings,
@@ -19,6 +20,9 @@ import {
   type PackBrowserAllSitesStatus,
   type PackBrowserDriver,
   type PackBrowserDriverStatus,
+  type ModelDefaults,
+  type ModelDefaultsStatus,
+  type ModelRole,
 } from "../shared/app-settings.js";
 import { normalizeDecisionEndpoint, normalizeModelEndpointBaseUrl } from "./model-endpoint-security.js";
 import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
@@ -46,6 +50,7 @@ interface DocumentV2 {
   customModelEndpoints?: CustomModelEndpoint[];
   decisionConnection?: DecisionConnection;
   packBrowserDriver?: PackBrowserDriver;
+  modelDefaults?: ModelDefaults;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -77,6 +82,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
         "customModelEndpoints",
         "decisionConnection",
         "packBrowserDriver",
+        "modelDefaults",
       ];
   if (Object.keys(raw).some(key => !allowed.includes(key)) ||
       (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
@@ -85,6 +91,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
       (raw.customModelEndpoints !== undefined && !customModelEndpointsListSchema.safeParse(raw.customModelEndpoints).success) ||
       (raw.decisionConnection !== undefined && !decisionConnectionSchema.safeParse(raw.decisionConnection).success) ||
       (raw.packBrowserDriver !== undefined && !packBrowserDriverSchema.safeParse(raw.packBrowserDriver).success) ||
+      (raw.modelDefaults !== undefined && !modelDefaultsSchema.safeParse(raw.modelDefaults).success) ||
       (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
       (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
       (raw.projects !== undefined && (!isRecord(raw.projects) ||
@@ -101,6 +108,9 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
   const parsedDriver = raw.packBrowserDriver !== undefined
     ? packBrowserDriverSchema.parse(raw.packBrowserDriver)
     : undefined;
+  const parsedModelDefaults = raw.modelDefaults !== undefined
+    ? modelDefaultsSchema.parse(raw.modelDefaults)
+    : undefined;
   return {
     schemaVersion: 2,
     ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
@@ -113,6 +123,7 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
     ...(parsedEndpoints === undefined ? {} : { customModelEndpoints: parsedEndpoints }),
     ...(parsedDecision === undefined ? {} : { decisionConnection: parsedDecision }),
     ...(parsedDriver === undefined ? {} : { packBrowserDriver: parsedDriver }),
+    ...(parsedModelDefaults === undefined ? {} : { modelDefaults: parsedModelDefaults }),
     ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
   };
 }
@@ -254,6 +265,27 @@ export class AppSettingsStore {
   async setChatModelPreference(preference: ChatModelPreference): Promise<void> {
     const validated = chatModelPreferenceSchema.parse(preference);
     return this.update(document => { document.copilot = validated; });
+  }
+
+  async getModelDefaults(): Promise<ModelDefaultsStatus> {
+    await this.loadIfNeeded();
+    if (this.failed) return { defaults: {}, storageError: appSettingsReadErrorMessage };
+    const parsed = modelDefaultsSchema.safeParse(this.document.modelDefaults);
+    return {
+      defaults: parsed.success ? structuredClone(parsed.data) : {},
+      storageError: null,
+    };
+  }
+
+  async setModelDefault(role: ModelRole, modelId: string): Promise<ModelDefaultsStatus> {
+    const parsed = modelDefaultsSchema.shape[role].parse(modelId);
+    await this.update(document => {
+      document.modelDefaults = {
+        ...(document.modelDefaults ?? {}),
+        [role]: parsed,
+      };
+    });
+    return this.getModelDefaults();
   }
 
   async getCustomModelEndpoints(): Promise<CustomModelEndpoint[]> {

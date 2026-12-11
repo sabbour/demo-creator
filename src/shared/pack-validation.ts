@@ -980,8 +980,9 @@ export function parsePackManifestYaml(source: string, sha256?: PackSha256V1): Pa
   requireThat(utf8(source).byteLength <= packLimitsDependencyV1.manifestBytes, "manifest", "Manifest byte limit reached.");
   return validatePackManifest(parsePlainYaml(source), sha256);
 }
-export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: PackSha256V1): string {
-  return stringify(validatePackManifest(manifest, sha256), { indent: 2, lineWidth: 0 });
+export function stringifyPackManifestYaml(manifest: PackManifestV1 | PackManifestV3ComponentPack, sha256?: PackSha256V1): string {
+  const plain = JSON.parse(JSON.stringify(manifest));
+  return stringify(validatePackManifestForFormat(plain, sha256), { indent: 2, lineWidth: 0 });
 }
 
 // Main supplies SHA-256; shared validation never imports host APIs or reads files.
@@ -1053,7 +1054,7 @@ export function packEvidenceGapsV1(
 }
 
 function validatePackValidationArtifacts(
-  manifest: PackManifestV1,
+  manifest: PackManifestV1 | PackManifestV3ComponentPack,
   suppliedFiles: readonly PackSuppliedFileV1[],
   sha256: PackSha256V1,
 ): void {
@@ -1094,7 +1095,8 @@ function validatePackValidationArtifacts(
         bytes.byteLength === evidence.byteCount && sha256(bytes) === evidence.sha256,
       `validation.${record.check}`, "A check evidence file is missing or changed.");
     }
-    if (record.check === "fidelity" && record.status === "passing") {
+    if (manifest.schemaVersion === 1 &&
+        record.check === "fidelity" && record.status === "passing") {
       requireThat(artifact.evidence.filter((item) => item.mime === "image/png").length >= 2 &&
         artifact.details !== null && typeof artifact.details === "object" && !Array.isArray(artifact.details) &&
         "profileIds" in artifact.details &&
@@ -1181,7 +1183,12 @@ export function computePackCandidateHash(candidate: PackCandidateOutputV1, sha25
 export function computePackContentHash(manifestBytes: Uint8Array, files: readonly PackFileV1[], sha256: PackSha256V1): string {
   const tuples = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
     .map((f) => [f.path, f.byteCount, f.sha256]);
-  return sha256(utf8(JSON.stringify([1, sha256(manifestBytes), tuples])));
+  let version = 1;
+  try {
+    const manifest = parsePlainYaml(new TextDecoder("utf-8").decode(manifestBytes)) as { schemaVersion?: unknown };
+    if (manifest.schemaVersion === 3) version = 3;
+  } catch {}
+  return sha256(utf8(JSON.stringify([version, sha256(manifestBytes), tuples])));
 }
 export function computePackContentHashV2IconCollection(
   manifestBytes: Uint8Array, files: readonly PackFileV1[], sha256: PackSha256V1,
@@ -1264,8 +1271,10 @@ export function validatePackVersionChange(
   nextValue: unknown,
   sha256?: PackSha256V1,
 ): void {
-  const previous = validatePackManifest(previousValue, sha256);
-  const next = validatePackManifest(nextValue, sha256);
+  const previous = validatePackManifestForFormat(previousValue, sha256);
+  const next = validatePackManifestForFormat(nextValue, sha256);
+  requireThat(previous.schemaVersion !== 2 && next.schemaVersion !== 2,
+    "schemaVersion", "Component Packs are required.");
   requireThat(previous.identity.packId === next.identity.packId,
     "identity.packId", "A Pack version change must keep the same Pack ID.");
   const priorVersion = packSemverParts(previous.identity.version);
@@ -1352,7 +1361,6 @@ export function validatePackPackageBytes(
   manifestBytes: Uint8Array, suppliedFiles: readonly PackSuppliedFileV1[], sha256: PackSha256V1,
 ): PackIntegrityResultV1 {
   const result = validatePackPackageBytesForFormat(manifestBytes, suppliedFiles, sha256);
-  requireThat(result.manifest.schemaVersion === 1, "schemaVersion", "A legacy Component Pack is required.");
   return result as PackIntegrityResultV1;
 }
 export function validatePackPackageBytesForFormat(
@@ -1499,9 +1507,7 @@ export function validatePackPackageBytesForFormat(
     !f.path.startsWith("consumer/"));
   requireThat(source.length <= packLimitsV1.sourceFiles && source.reduce((n, f) => n + f.byteCount, 0) <= packLimitsV1.sourceBytes,
     "files", "Source limit reached.");
-  if (manifest.schemaVersion === 1) {
-    validatePackValidationArtifacts(manifest, suppliedFiles, sha256);
-  }
+  validatePackValidationArtifacts(manifest, suppliedFiles, sha256);
   if (manifest.schemaVersion === 3) {
     return {
       manifest,

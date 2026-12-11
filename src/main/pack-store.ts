@@ -342,10 +342,16 @@ export class PackStore {
     ));
     if (!draftBytes) throw new Error("The saved Pack candidate is missing.");
     const draft = this.parseDraft(draftBytes, snapshot);
-    const packagedEvidenceIds = new Set(draft.manifest.references.map((receipt) => receipt.evidenceId));
+    const packagedEvidenceIds = new Set(draft.manifest.references.flatMap((receipt) =>
+      "filePath" in receipt ? [receipt.evidenceId] : []));
     const supplementalEvidence = this.parseStoredEvidence(
       stored.evidence ?? [],
-      snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId)),
+      draft.manifest.schemaVersion === 3
+        ? snapshot.selectedEvidence.filter((receipt) =>
+          stored.evidence?.some((item) =>
+            item.receipt.evidenceId === receipt.evidenceId))
+        : snapshot.selectedEvidence.filter((receipt) =>
+          !packagedEvidenceIds.has(receipt.evidenceId)),
     );
     return {
       snapshot,
@@ -649,10 +655,11 @@ export class PackStore {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (!snapshot.candidate) throw new Error("A current Pack candidate is required.");
     this.validateDraft(snapshot, draftPackage);
-    const packagedEvidenceIds = new Set(draftPackage.manifest.references.flatMap((receipt) =>
-      "filePath" in receipt ? [receipt.evidenceId] : []));
-    const supplementalEvidence = snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId));
-    const evidence = this.serializeEvidence(evidenceValue, supplementalEvidence);
+    const supplementalEvidence = snapshot.selectedEvidence;
+    const shouldPersistLocalEvidence = draftPackage.manifest.schemaVersion === 3;
+    const evidence = shouldPersistLocalEvidence && evidenceValue.length
+      ? this.serializeEvidence(evidenceValue, supplementalEvidence)
+      : [];
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
       throw new Error("Another Pack save is in progress. Try again after it completes.");
     }
@@ -684,6 +691,10 @@ export class PackStore {
       try { raw = JSON.parse(currentBytes.toString("utf8")); }
       catch { throw new Error("The saved Pack workspace is not valid JSON. No draft was changed."); }
       const currentEnvelope = storedSnapshotSchema.parse(raw);
+      if (!evidence.length && draftPackage.manifest.schemaVersion === 3 &&
+          currentEnvelope.evidence?.length) {
+        evidence.push(...currentEnvelope.evidence);
+      }
       persistedDirectorCreation = currentEnvelope.directorCreation;
       const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
       if (current.revision !== expected.workspaceRevision || !sameCandidate(current.candidate, expected)) {

@@ -1,4 +1,4 @@
-import { leftApprovedSiteErrorName } from "./browser-agent-target.js";
+import { handoffTimedOutErrorName, leftApprovedSiteErrorName } from "./browser-agent-target.js";
 import { callPathOf } from "./call-path.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -3548,7 +3548,8 @@ export class ReferenceBrowserController {
     } catch (error) {
       active = false;
       if (error instanceof OverlayTransitionSupersededError) return this.toState(session);
-      if (error instanceof NavigationChangedDuringHandoffError) {
+      const handoffTimedOut = retryOnNavigation && error instanceof DeadlineError;
+      if (error instanceof NavigationChangedDuringHandoffError || handoffTimedOut) {
         if (this.isCurrent(session) && session.controlEpoch === epoch &&
             session.controlState === "returning") {
           const host = session.host;
@@ -3577,8 +3578,16 @@ export class ReferenceBrowserController {
           }
           session.controlState = "manual";
           this.emitState(session);
+          if (handoffTimedOut) {
+            // A slow page is not a broken browser. Keep the tab in manual control so the
+            // opener can retry; the caller still closes a tab that is not usable.
+            throw Object.assign(new Error(
+              "The page kept loading, so the browser could not hand control to the agent in time. " +
+              "Wait a few seconds, then try again."),
+            { name: handoffTimedOutErrorName });
+          }
         }
-        throw error;
+        if (!handoffTimedOut) throw error;
       }
       await this.closeSession(session, "operation-failed");
       return this.terminalState(session);

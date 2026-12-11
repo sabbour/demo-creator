@@ -1,5 +1,9 @@
 import { fluentButton, fluentInput } from "./fluent.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
+import React, { type ReactElement } from "react";
+import { createRoot } from "react-dom/client";
+import type { ModelChoice } from "../shared/ipc.js";
+import { modelPicker, type ComposerSettingsState } from "./composer-settings.js";
 
 export interface RendererCustomModel {
   id: string;
@@ -25,6 +29,77 @@ export interface CustomModelSettingsApi {
   test(endpointId: string, modelId: string, draftKey?: string): Promise<string>;
   saveBrowserDriver?(driver: "standard" | "decision-1"): Promise<void>;
   testDecision?(draftKey?: string): Promise<string>;
+  setDefaultModel?(role: string, modelId: string): Promise<void>;
+}
+
+export type DefaultModelRole = "chat" | "browser" | "director-worker";
+
+export function DefaultModelsSettings({
+  models,
+  defaults,
+  onChange,
+}: {
+  models: ModelChoice[];
+  defaults: Record<DefaultModelRole, string>;
+  decisionReady?: boolean;
+  onChange(role: DefaultModelRole, modelId: string): void;
+}): ReactElement {
+  const roles: Array<[DefaultModelRole, string, string]> = [
+    ["chat", "Chat", "Pack Chat and Chief Director chats"],
+    ["browser", "Browser driver", "Pack browser_explore"],
+    ["director-worker", "Director workers", "Chief Director worker sessions"],
+  ];
+  const browserModels: ModelChoice[] = [
+    {
+      id: "standard",
+      name: "Selected chat model",
+      vendorGroup: "Other",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+    },
+    {
+      id: "decision-1",
+      name: "Microsoft Foundry Decision-1",
+      vendorGroup: "Microsoft",
+      supportsReasoningEffort: false,
+      supportedReasoningEfforts: [],
+      ...(!decisionReady ? { unavailableReason: "Configure and save a Decision-1 connection first." } : {}),
+    },
+    ...models,
+  ];
+  return React.createElement(
+    "section",
+    { className: "panel-section settings-subsection", "aria-label": "Default models" },
+    React.createElement("h3", null, "Default models"),
+    React.createElement("p", { className: "section-description" },
+      "New sessions start with these models. A chat selection can override the default for that session."),
+    ...roles.map(([role, label, description]) => {
+      const state: ComposerSettingsState = {
+        models: role === "browser" ? browserModels : models,
+        modelId: defaults[role],
+        effort: "",
+        disabled: false,
+        onModel: (modelId) => onChange(role, modelId),
+        onEffort: () => {},
+      };
+      return React.createElement("div", { key: role, className: "settings-connection-row" },
+        React.createElement("div", { className: "settings-connection-copy" },
+          React.createElement("h4", { className: "settings-row-label" }, label),
+          React.createElement("p", { className: "settings-row-description" }, description)),
+        React.createElement("div", { className: "settings-row-control" },
+          modelPicker(state, { id: `default-model-${role}`, label: `${label} model` })));
+    }),
+  );
+}
+
+export function mountDefaultModelsSettings(
+  host: HTMLElement,
+  getState: () => Parameters<typeof DefaultModelsSettings>[0],
+): { refresh(): void; dispose(): void } {
+  const root = createRoot(host);
+  const refresh = () => root.render(React.createElement(DefaultModelsSettings, getState()));
+  refresh();
+  return { refresh, dispose: () => root.unmount() };
 }
 
 export function customModelSettings(api: CustomModelSettingsApi): {
