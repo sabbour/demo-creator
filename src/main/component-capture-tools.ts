@@ -680,6 +680,19 @@ export async function captureReusedComponentRead(input: {
   }
   const requestedTarget = input.target ?? previous?.target;
   if (!requestedTarget) throw new Error("Choose a region or element to capture.");
+  if (requestedTarget.frame) {
+    if (input.resultId) {
+      throw new Error("Frame capture results cannot be reused. Run the frame read again.");
+    }
+    const selector = requestedTarget.selector ?? requestedTarget.elementId;
+    if (!selector) throw new Error("Choose a region or element in the frame.");
+    const resolved = input.observe
+      ? await input.observe(input.page, requestedTarget)
+      : undefined;
+    return input.detail
+      ? await input.capture(resolved?.selector ?? selector)
+      : input.compact(await input.capture(resolved?.selector ?? selector));
+  }
   let before: ComponentCaptureObservation;
   try {
     before = await input.observe(input.page, requestedTarget);
@@ -715,7 +728,7 @@ export async function captureReusedComponentRead(input: {
   if (cached && sameComponentCaptureRevision(cached, before)) {
     return input.resultId || input.detail
       ? attachCaptureMetadata(cached.result, cached.id, true, false)
-      : attachCaptureMetadata("", cached.id, false, true);
+      : attachCaptureMetadata(input.compact(cached.result), cached.id, true, false);
   }
   if (input.resultId) {
     throw new Error("The captured browser result is stale. Run the read again.");

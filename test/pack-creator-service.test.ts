@@ -614,8 +614,38 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
 
 test("fidelity reuse keeps only cases whose comparison inputs are unchanged", async () => {
   const { componentFidelityInputKey } = await import("../src/shared/pack-component-coverage.js");
+  const { openFidelityCases } = await import("../src/main/pack-creator-workspace.js");
   const base = makeWorkspace();
+  base.selectedEvidence = [{
+    ...base.selectedEvidence[0]!,
+    representation: "screenshot",
+    renderProfile: base.brief.requestedCompatibility.renderProfiles[0]!,
+    provenance: {
+      kind: "public-web",
+      url: "https://example.test/",
+      workspaceId: base.workspaceId,
+      workspaceRevision: base.revision,
+      workspaceGeneration: 1,
+      browserId: "11111111-1111-4111-8111-111111111111",
+      browserOwnerGeneration: 1,
+      navigationGeneration: 1,
+      captureContext: {
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateId: "default",
+        stateDescription: "Default overview",
+      },
+    },
+  }];
   const candidate = makeCandidate(base);
+  candidate.files[0]!.content =
+    'import { shared } from "./shared";\nexport default function Overview() { return <main>{shared}</main>; }';
+  candidate.files.push({
+    path: "src/shared.ts",
+    role: "source",
+    content: 'export const shared = "overview";',
+  });
   const snapshot = base;
   const item = {
     componentId: "overview",
@@ -665,11 +695,12 @@ test("fidelity reuse keeps only cases whose comparison inputs are unchanged", as
   const changed = service.replaceCandidate({
     ...unrelated.candidate!.output,
     files: unrelated.candidate!.output.files.map((file) =>
-      file.path === candidate.components[0]!.sourceEntry
-        ? { ...file, content: `${file.content}\n// changed` }
+      file.path === "src/shared.ts"
+        ? { ...file, content: 'export const shared = "changed";' }
         : file),
   }, makeBinding(unrelated));
   assert.equal(changed.fidelity?.length, 0);
+  assert.equal(openFidelityCases(changed).componentCases.length, 1);
   assert.notEqual(
     componentFidelityInputKey(snapshot, item),
     componentFidelityInputKey(changed, item),

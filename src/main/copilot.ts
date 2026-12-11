@@ -3373,6 +3373,10 @@ export class CopilotService {
       const unsubscribeTurnStart = session.on?.("assistant.turn_start", noteModelEvent);
       const unsubscribeMessageStart = session.on?.("assistant.message_start", noteModelEvent);
       const unsubscribeMessageDelta = session.on?.("assistant.message_delta", noteModelEvent);
+      const unsubscribeIntent = session.on?.("assistant.intent", noteModelEvent);
+      const unsubscribeReasoningDelta = session.on?.("assistant.reasoning_delta", noteModelEvent);
+      const unsubscribeToolCallDelta = session.on?.("assistant.tool_call_delta", noteModelEvent);
+      const unsubscribeStreamingDelta = session.on?.("assistant.streaming_delta", noteModelEvent);
       const unsubscribeToolProgress = session.on?.("tool.execution_progress", noteModelEvent);
       const detachDiagnostics = unsubscribeDiagnostics;
       unsubscribeDiagnostics = () => {
@@ -3380,6 +3384,10 @@ export class CopilotService {
         unsubscribeTurnStart?.();
         unsubscribeMessageStart?.();
         unsubscribeMessageDelta?.();
+        unsubscribeIntent?.();
+        unsubscribeReasoningDelta?.();
+        unsubscribeToolCallDelta?.();
+        unsubscribeStreamingDelta?.();
         unsubscribeToolProgress?.();
       };
       if (customModelBinding) {

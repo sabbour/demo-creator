@@ -1047,6 +1047,8 @@ packWorkspaces = new PackCreatorWorkspaceService({
     packPreviewRendererHost.capturePatternStructure(binding),
   getSharedBrowserId: (window) =>
     getBrowserAgentControl(window as BrowserWindow).state().browserId,
+  getSharedBrowserTabId: (window) =>
+    getBrowserAgentControl(window as BrowserWindow).state().tabs?.find((tab) => tab.active)?.tabId ?? null,
   getDiscoveredInventory: async (window, inventoryHash, packScopeKey) =>
     getBrowserAgentControl(window as BrowserWindow).storedInventorySummary(inventoryHash, packScopeKey),
   rediscoverIconInventory: async (window, packScopeKey) => {

@@ -573,20 +573,25 @@ test("browser component calls on the same page run sequentially", async () => {
     getOwnerToken: () => owner,
     onStateChanged: () => {},
     connect: async () => makeBrowser([page.page]).browser,
+    encodeViewportImage: (png) => png,
   });
   await sharedControl.share(browserId, true);
 
   const styles = getPackTool(sharedControl, "browser_component_styles");
+  const screenshot = getPackTool(sharedControl, "browser_screenshot");
   const one = styles({ selector: "#one" });
   const two = styles({ selector: "#two" });
+  const image = screenshot({});
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(runs, 1);
   assert.equal(maximumActive, 1);
+  assert.equal(page.screenshots, 0);
   first.resolve(0);
-  await Promise.all([one, two]);
+  await Promise.all([one, two, image]);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(runs, 2);
   assert.equal(maximumActive, 1);
+  assert.equal(page.screenshots, 1);
   await sharedControl.stop();
 });
 

@@ -3603,6 +3603,64 @@ test("Pack Chat message deltas reset the model-turn idle deadline", async (t) =>
   }
 });
 
+test("Pack Chat reasoning and tool-call deltas reset the model-turn idle deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  const listeners = new Map<string, (event: { type: string }) => void>();
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    session.on = (eventType, listener) => {
+      listeners.set(eventType, listener);
+      return () => {
+        if (listeners.get(eventType) === listener) listeners.delete(eventType);
+      };
+    };
+    return session;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    let settled = false;
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await sendStarted.promise;
+    t.mock.timers.tick(100_000);
+    listeners.get("assistant.reasoning_delta")?.({ type: "assistant.reasoning_delta" });
+    t.mock.timers.tick(100_000);
+    listeners.get("assistant.tool_call_delta")?.({ type: "assistant.tool_call_delta" });
+    t.mock.timers.tick(30_000);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(fake.abortCount, 0);
+    sendGate.resolve();
+    await request;
+    assert.equal(listeners.has("assistant.reasoning_delta"), false);
+    assert.equal(listeners.has("assistant.tool_call_delta"), false);
+    assert.equal(listeners.has("assistant.streaming_delta"), false);
+    assert.equal(listeners.has("assistant.intent"), false);
+  } finally {
+    sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Pack Chat retries once after idle timeout and releases Director idle waiters", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();

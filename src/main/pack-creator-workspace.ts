@@ -1440,6 +1440,7 @@ export interface PackCreatorWorkspaceOptions {
   capturePreview?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Uint8Array>;
   capturePreviewStructure?(window: ReferenceBrowserWindow, binding: PackPreviewBindingV1): Promise<Record<string, unknown>>;
   getSharedBrowserId?(window: ReferenceBrowserWindow): string | null;
+  getSharedBrowserTabId?(window: ReferenceBrowserWindow): string | null;
   decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
   workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace"> &
@@ -5263,7 +5264,11 @@ export class PackCreatorWorkspaceService {
       skipPermission: true,
       handler: async (raw, invocation) => {
         const workspaceId = this.requireWorkspace(window).service.currentSnapshot().workspaceId;
-        return packCaptureCoordinator.run(`pack:${workspaceId}`, {
+        const tabId = this.options.getSharedBrowserTabId?.(window);
+        const captureScope = tabId
+          ? `pack:${workspaceId}:browser-tab:${tabId}`
+          : `pack:${workspaceId}`;
+        return packCaptureCoordinator.run(captureScope, {
           signal: invocation.signal,
           timeoutMs: 10_000,
           run: async (signal) => this.runWorkspaceToolInOrder(window, async () => {

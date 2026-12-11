@@ -44,7 +44,10 @@ test("reuses browser capture results by revision and stable evidence id", async 
   const first = JSON.parse(await read());
   assert.equal(captures, 1);
   assert.equal(first.evidenceId.startsWith("capture-4-"), true);
-  assert.deepEqual(JSON.parse(await read()), { evidenceId: first.evidenceId, unchanged: true });
+  const repeated = JSON.parse(await read());
+  assert.equal(repeated.evidenceId, first.evidenceId);
+  assert.equal(repeated.cachedResult, true);
+  assert.deepEqual(repeated.element, { styleIndex: 0 });
   const detail = JSON.parse(await captureReusedComponentRead({
     page, readType: "styles", options: {}, resultId: first.evidenceId,
     capture: async () => { throw new Error("must not recapture"); },
@@ -56,6 +59,37 @@ test("reuses browser capture results by revision and stable evidence id", async 
     page, readType: "styles", options: {}, resultId: first.evidenceId,
     capture: async () => "", compact: compactComponentCaptureResult, observe,
   }), /stale/u);
+});
+
+test("frame captures bypass snapshot reuse and resultId replay", async () => {
+  const page = {} as import("playwright-core").Page;
+  let captures = 0;
+  const observe = async () => ({
+    snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+    selector: "#inside-frame",
+    viewport: { width: 800, height: 600, scale: 1 },
+    scopeKey: "pack:test",
+  });
+  const read = () => captureReusedComponentRead({
+    page,
+    readType: "styles",
+    target: { selector: "#inside-frame", frame: "1" },
+    options: {},
+    capture: async () => JSON.stringify({ count: ++captures }),
+    compact: (value) => value,
+    observe,
+  });
+  assert.equal(JSON.parse(await read()).count, 1);
+  assert.equal(JSON.parse(await read()).count, 2);
+  await assert.rejects(captureReusedComponentRead({
+    page,
+    readType: "styles",
+    resultId: "capture-1-frame",
+    options: {},
+    capture: async () => "",
+    compact: (value) => value,
+    observe,
+  }), /unavailable/u);
 });
 
 test("compact capture payloads deduplicate styles and css declarations under the size cap", () => {

@@ -100,11 +100,13 @@ export class PackCaptureCoordinator {
   }
 
   async stop(scopeKey: string): Promise<void> {
-    const state = this.states.get(scopeKey);
-    if (!state) return;
-    this.cancelWaiters(state, new Error("The Pack capture stopped while waiting."));
-    state.active?.controller.abort(new Error("The Pack capture stopped."));
-    await state.active?.completion;
+    const matching = [...this.states.entries()]
+      .filter(([key]) => key === scopeKey || key.startsWith(`${scopeKey}:`));
+    for (const [, state] of matching) {
+      this.cancelWaiters(state, new Error("The Pack capture stopped while waiting."));
+      state.active?.controller.abort(new Error("The Pack capture stopped."));
+    }
+    await Promise.all(matching.map(([, state]) => state.active?.completion).filter(Boolean));
   }
 
   isBusy(scopeKey: string): boolean {

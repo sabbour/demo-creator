@@ -166,6 +166,28 @@ test("Stop clears waiters and waits for cleanup", async () => {
   assert.equal(coordinator.isBusy("pack:p1"), false);
 });
 
+test("Stop clears every tab scope belonging to the Pack", async () => {
+  const coordinator = new PackCaptureCoordinator();
+  const gates = [deferred<string>(), deferred<string>()];
+  const stopped = [false, false];
+  const jobs = ["one", "two"].map((tab, index) =>
+    coordinator.run(`pack:p1:browser-tab:${tab}`, {
+      timeoutMs: 10_000,
+      run: async (signal) => {
+        signal.addEventListener("abort", () => { stopped[index] = true; }, { once: true });
+        return gates[index]!.promise;
+      },
+    }));
+  await tick();
+  const stop = coordinator.stop("pack:p1");
+  await Promise.all(jobs.map((job) => assert.rejects(job, /Pack capture stopped/u)));
+  gates.forEach((gate) => gate.resolve("late"));
+  await stop;
+  assert.deepEqual(stopped, [true, true]);
+  assert.equal(coordinator.isBusy("pack:p1:browser-tab:one"), false);
+  assert.equal(coordinator.isBusy("pack:p1:browser-tab:two"), false);
+});
+
 test("does not serialize another Pack", async () => {
   const coordinator = new PackCaptureCoordinator();
   const first = deferred<void>();

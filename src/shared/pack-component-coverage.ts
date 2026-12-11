@@ -120,20 +120,12 @@ export function componentFidelityInputKey(
   const component = "componentId" in item
     ? output?.components.find((candidate) => candidate.componentId === item.componentId)
     : null;
-  const referencedPaths = new Set([
-    ...(component?.sourceEntry ? [component.sourceEntry] : []),
-    ...(component?.stylePaths ?? []),
-    ...(component?.dependencies.tokens ?? []),
-    ...(component?.dependencies.themes ?? []),
-    ...(component?.dependencies.shells ?? []),
-    ...(component?.dependencies.layouts ?? []),
-  ]);
   const patternRecord = output?.files.find((file) => file.path === "design/patterns.json");
+  const importableRoles = new Set([
+    "source", "style", "tokens", "theme", "layout", "test-fixture",
+  ]);
   const files = output?.files.filter((file) =>
-    "patternId" in item
-      ? file.path === "design/patterns.json" ||
-        file.path.startsWith("src/") || file.role === "tokens" || file.role === "layout"
-      : referencedPaths.has(file.path) || file.role === "tokens",
+    importableRoles.has(file.role) || file.path === "design/patterns.json",
   ) ?? [];
   return fingerprint(JSON.stringify({
     policy: fidelityPolicyVersion,

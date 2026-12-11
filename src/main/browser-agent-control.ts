@@ -6695,13 +6695,10 @@ export class BrowserAgentControl {
                     withInvocationSignal(invocation, signal),
                   );
                   const captureScope = name === "browser_screenshot"
-                    ? packScopeKeyForBrowserOwner(expectedOwner)
+                    ? componentCaptureScope(expectedOwner, this.tabId(page))
                     : name.startsWith("browser_component_")
                       ? componentCaptureScope(expectedOwner, this.tabId(page))
                       : null;
-                  if (name.startsWith("browser_component_")) {
-                    await waitForCapturePageReady(page, signal);
-                  }
                   return captureScope
                     ? await packCaptureCoordinator.run(captureScope, {
                         signal,
@@ -6715,6 +6712,9 @@ export class BrowserAgentControl {
                         : `The browser action "${name}" timed out after 10 seconds.`,
                         run: async (captureSignal) => {
                           this.activeToolInvocationSignal = captureSignal;
+                          if (name.startsWith("browser_component_")) {
+                            await waitForCapturePageReady(page, captureSignal);
+                          }
                           return run(
                             page,
                             args,
@@ -6729,7 +6729,7 @@ export class BrowserAgentControl {
                     : await execute();
                 };
               const captureScope = name === "browser_screenshot"
-                ? packScopeKeyForBrowserOwner(expectedOwner)
+                ? componentCaptureScope(expectedOwner, this.tabId(page))
                 : name.startsWith("browser_component_")
                   ? componentCaptureScope(expectedOwner, this.tabId(page))
                   : null;
