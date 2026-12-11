@@ -2288,7 +2288,7 @@ export class PackCreatorWorkspaceService {
           "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, or start execution until the user switches out of Plan mode or asks you to execute.",
       } : mode === "autopilot" ? {
         executionModeDirective:
-          "AUTOPILOT MODE: Work end-to-end without unnecessary interruption until the Pack is built and validated, unless an explicit rights declaration or required user input is needed.",
+          "AUTOPILOT MODE: Work end-to-end until the Pack is built and validated. Do not ask the author to choose, confirm, or approve a next step; set choice to null and continue with the next Coverage gap. Stop only when a sign-in, rights declaration, or safety decision blocks every remaining path, and name that blocker in message.",
       } : {}),
       conversation: state.messages.filter((message) => message.status === "complete").slice(-40)
         .map(({ role, text }) => ({ role, text })),
@@ -8031,7 +8031,7 @@ export class PackCreatorWorkspaceService {
     const executionModeDirective = mode === "plan"
       ? "PLAN MODE: Return a concise step-by-step plan for the user to review. Do not open browser tabs, navigate, write files, modify workspace records, or run pack_build until the user switches out of Plan mode or asks you to execute."
       : mode === "autopilot"
-        ? "AUTOPILOT MODE: Work end-to-end without unnecessary interruption until the Pack is built and validated, unless an explicit rights declaration or required user input is needed."
+        ? "AUTOPILOT MODE: Work end-to-end until the Pack is built and validated. Do not ask the author to choose, confirm, or approve a next step; set choice to null and continue with the next Coverage gap. Stop only when a sign-in, rights declaration, or safety decision blocks every remaining path, and name that blocker in message."
         : undefined;
     let contextSummary: string;
     let prompt: string;

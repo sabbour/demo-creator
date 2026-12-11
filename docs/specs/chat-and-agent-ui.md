@@ -1603,6 +1603,11 @@ below changes these three boundaries through the existing
   and clean up even if cancellation fails. Data already sent cannot be
   recalled. No automatic resend, retry, or model substitution is allowed.
   A retry is a new deliberate Send with current disclosed context.
+  Exception for Pack Chat: when a completed reply fails the response format,
+  the app sends one repair request to the same session. The repair request
+  contains the validation error and asks for a corrected reply object without
+  repeated work. It is part of the same request, not a resend. If the repaired
+  reply also fails, the request fails and Chat shows the format error.
 
 #### Create a project from Welcome Chat — Proposed
 

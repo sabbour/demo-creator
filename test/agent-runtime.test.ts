@@ -56,6 +56,8 @@ test("Pack efficiency prompts require compact reuse and bounded retries", async 
   assert.match(prompt, /deterministic failure/iu);
   assert.match(prompt, /transient failure once/iu);
   assert.match(prompt, /reobserve/iu);
+  assert.match(prompt, /In\s+Autopilot, do not ask: set `choice` to null and continue/u);
+  assert.doesNotMatch(prompt, /request the next gap|Request the next\s+missing/u);
   assert.doesNotMatch(prompt, /Fluent UI|Material UI|Chakra UI/u);
 });
 

@@ -79,7 +79,13 @@ import {
   type AgentTaskName,
   type AssembledAgentTaskRuntime
 } from "./agent-runtime.js";
-import { copilotErrorMessage, copilotRequestFailedMessage, copilotRuntimeFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
+import {
+  copilotErrorMessage,
+  copilotRequestFailedMessage,
+  copilotRuntimeFailedMessage,
+  responseFormatProblem,
+  unsupportedModelMessage,
+} from "../shared/copilot-errors.js";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import {
   CopilotDiagnostics,
@@ -134,6 +140,17 @@ export class ModelTurnIdleTimeoutError extends Error {
     super(chatModelTurnIdleTimeoutMessage);
     this.name = "ModelTurnIdleTimeoutError";
   }
+}
+
+export function responseFormatRepairPrompt(problem: string): string {
+  return [
+    `Your last reply did not match the required response format: ${problem}.`,
+    "Return the same turn's result again as one corrected response object.",
+    "Do not repeat tool calls or work that is already done.",
+    ...(/\bchoice\b/u.test(problem)
+      ? ["A choice needs 2 to 6 real options. If the author does not need to choose, set choice to null and state the next step in message."]
+      : []),
+  ].join(" ");
 }
 
 export const draftInstructions = [
@@ -3571,18 +3588,22 @@ export class CopilotService {
         monotonicMs: performance.now() - requestQueuedAt,
       }).catch(() => undefined);
       const grammarBudget = responseGrammarBudget(browserTools);
-      const send = () => attachments.length
+      let turnPrompt = sendPrompt;
+      let turnAttachments = attachments;
+      const send = () => turnAttachments.length
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
-            sendPrompt, schema, attachments,
+            turnPrompt, schema, turnAttachments,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
             grammarBudget,
           ), { taskName, modelId })
         : this.sdkRequest(runId, "send", logging, () => session!.sendAndWait(
-            sendPrompt, schema,
+            turnPrompt, schema,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
             grammarBudget,
           ), { taskName, modelId });
-      let result: unknown;
+      let normalized!: T;
+      let idleRetried = false;
+      let formatRepaired = false;
       for (let attempt = 0; ; attempt += 1) {
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
         const correlationId = randomUUID();
@@ -3610,17 +3631,36 @@ export class CopilotService {
           arm();
         }) : undefined;
         try {
-          result = await Promise.race([
+          const result = await Promise.race([
             interrupted,
             ...(idle ? [idle] : []),
             send(),
           ]);
+          normalized = normalize(result);
           break;
         } catch (error) {
-          if (!(error instanceof ModelTurnIdleTimeoutError) || attempt > 0 ||
+          const formatProblem = packChatTask && !formatRepaired && !this.abortRequested
+            ? responseFormatProblem(error)
+            : undefined;
+          if (formatProblem) {
+            // The turn completed and the session is idle, so ask the same session to correct only its reply.
+            formatRepaired = true;
+            turnPrompt = responseFormatRepairPrompt(formatProblem);
+            turnAttachments = [];
+            void this.diagnostics.recordLifecycle("copilot-request-resume", {
+              ...diagnosticBase,
+              reason: "response-format-repair",
+              correlationId,
+              attempt: attempt + 2,
+              monotonicMs: performance.now() - requestQueuedAt,
+            }).catch(() => undefined);
+            continue;
+          }
+          if (!(error instanceof ModelTurnIdleTimeoutError) || idleRetried ||
               this.abortRequested) {
             throw error;
           }
+          idleRetried = true;
           requestController = new AbortController();
           this.activeRequestController = requestController;
           void this.diagnostics.recordLifecycle("copilot-request-resume", {
@@ -3635,7 +3675,6 @@ export class CopilotService {
           if (idleTimer) clearTimeout(idleTimer);
         }
       }
-      const normalized = normalize(result);
       if ((canvasRegistration && this.canvasOwner?.registration === canvasRegistration) ||
           (persistentBinding && this.canvasOwner?.session === session)) {
         if (persistentBinding && canvasRegistration) {

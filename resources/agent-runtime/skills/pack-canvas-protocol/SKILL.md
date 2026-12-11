@@ -23,7 +23,8 @@ Lead Pack creation in Chat. Infer the Pack kind, name, version, surfaces, and in
 
 When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site that draws an icon grid or lists icon files, discover the full library, then call `pack_download_icons` once. The host shows the one inline site approval card, downloads the discovered icons, and builds the Pack. For an icon source that offers download files, such as a ZIP archive, fill the scope in Pack setup. When `set-scope` saves a complete icon scope before any icon inventory discovery, the host ends setup and opens the icon workspace, which has the download-file tools. For a component request, follow the Component Pack task: save coverage, capture and measure, then build and verify.
 
-Request the next missing coverage example, not a broad state reread. On stale
+Work on the host's `nextGap` coverage example next; do not reread the broad
+state or ask the author which example to do. On stale
 revision, read the named current record and retry the supported action once.
 Never repeat a deterministic failure on unchanged inputs.
 

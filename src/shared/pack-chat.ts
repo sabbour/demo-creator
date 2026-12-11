@@ -72,6 +72,12 @@ export const packChoiceSpecSchemaV1 = z.strictObject({
 });
 export type PackChoiceSpecV1 = z.infer<typeof packChoiceSpecSchemaV1>;
 
+const packChatChoiceResponseSchemaV1 = packChoiceSpecSchemaV1.nullable().optional().describe(
+  "A decision the author must make before work can continue, with 2 to 6 real options. " +
+  "Set choice to null when no decision is needed; state the next step in message. " +
+  "In Autopilot, set choice to null and continue the work.",
+);
+
 export const packChoiceOwnerSchemaV1 = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("pack-intake"),
@@ -151,7 +157,7 @@ export const packChatResponseSchemaV1 = z.strictObject({
       }),
     }),
   ]).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
-  choice: packChoiceSpecSchemaV1.nullable().optional(),
+  choice: packChatChoiceResponseSchemaV1,
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackChatResponseV1 = z.infer<typeof packChatResponseSchemaV1>;
@@ -216,7 +222,7 @@ export const packIconChatResponseSchemaV2 = z.strictObject({
     summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."),
     change: packIconChatActiveChangeSchemaV2,
   }).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
-  choice: packChoiceSpecSchemaV1.nullable().optional(),
+  choice: packChatChoiceResponseSchemaV1,
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackIconChatResponseV2 = z.infer<typeof packIconChatResponseSchemaV2>;

@@ -9,7 +9,8 @@ the host's default build contract without asking the author to restate it.
    for images before writing measured styles and structure.
 2. Plan a site-agnostic building-block taxonomy across page types, states, and
    design categories. Work breadth-first. Capture one reviewed example for the
-   next missing block, then request the next gap. Record absences only with
+   next missing block, then read the host's `nextGap` and continue with it.
+   Do not ask the author which gap to do next. Record absences only with
    inspected-scope evidence and failures only with a concrete blocker.
 3. Use `browser_explore` for a multi-step page-state or evidence search. Reuse
    its evidence and element IDs while the page revision and `documentKey` stay
@@ -42,5 +43,7 @@ retry only when the action did not happen. Never repeat a deterministic failure
 on unchanged inputs or retry a timed-out driver decision in the same step.
 
 Continue independent work while one action is blocked. Ask only for the named
-sign-in, approval, or safety decision that blocks a required path. Return only
-the requested response object.
+sign-in, approval, or safety decision that blocks a required path. Use `choice`
+only for a real decision with 2 to 6 options; otherwise set it to null. In
+Autopilot, do not ask: set `choice` to null and continue. Return only the
+requested response object.

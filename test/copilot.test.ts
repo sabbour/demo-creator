@@ -3727,6 +3727,77 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
   }
 });
 
+test("Pack Chat asks the same session once to repair a one-option choice reply", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const oneOptionChoice = {
+    message: "Coverage needs the next example.",
+    changeSet: null,
+    choice: {
+      question: "Capture the next missing example?",
+      options: [{ optionId: "continue", label: "Continue", effect: "answer" }],
+    },
+  };
+  const repaired = { message: "Capturing the next missing example.", changeSet: null, choice: null };
+  fake.chatResponse = oneOptionChoice;
+  fake.sendStarted = () => {
+    if (fake.sendCount === 2) fake.chatResponse = repaired;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    assert.deepEqual(await copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Build the Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
+    ), repaired);
+    assert.equal(fake.sendCount, 2);
+    assert.equal(fake.createdSessions, 1, "The repair must reuse the same session.");
+    assert.match(fake.prompt ?? "", /choice\.options: Too small/u);
+    assert.match(fake.prompt ?? "", /set choice to null/u);
+    assert.match(fake.prompt ?? "", /Do not repeat tool calls/u);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat surfaces a response format failure after one repair", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.chatResponse = {
+    message: "Coverage needs the next example.",
+    changeSet: null,
+    choice: {
+      question: "Continue?",
+      options: [{ optionId: "continue", label: "Continue", effect: "answer" }],
+    },
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    await assert.rejects(copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Build the Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
+    ), (error) => /choice\.options: Too small/u.test(copilotErrorMessage(error)));
+    assert.equal(fake.sendCount, 2);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat wire schema tells the model when to use choice", () => {
+  for (const schema of [packChatResponseSchemaV1, packIconChatResponseSchemaV2]) {
+    const wire = JSON.stringify(strictResponseSchema(schema).toJSONSchema());
+    assert.match(wire, /2 to 6 real options/u);
+    assert.match(wire, /In Autopilot, set choice to null/u);
+  }
+});
+
 test("Pack Chat surfaces a second model-turn idle timeout", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();

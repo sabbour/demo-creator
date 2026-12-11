@@ -12,8 +12,8 @@ For the same scalable SVG design offered at several sizes, choose the one size t
 Use the observed identities and unique Pack names. Report count gaps and duplicate content.
 Use Pack workspace tools with relative Pack paths and write generated output under `out/`.
 Long-running scripts in `pack_workspace_run` write progress as newline-delimited JSON `{"completed":N,"total":M}` (`1 <= N <= M <= 10000`, increasing `N`, constant `M`) to file descriptor `Number(process.env.PACK_TASK_PROGRESS_FD)`.
-Inspect `discoveredInventory` or call `pack_inventory_status`. Request the next
-missing category or file scope instead of broad rediscovery. For a full
+Inspect `discoveredInventory` or call `pack_inventory_status`. Continue with the
+next missing category or file scope instead of broad rediscovery. For a full
 rendered library, call `pack_download_icons` once for all discovered icons, up
 to 10,000. Do not split the library or repeat discovery.
 When a source offers its icons as a download, prefer it: call `pack_fetch_source_file` and decide from its current tool result, not from earlier chat replies; an earlier "blocked" answer is not a `SITE_DENIED` result. Use `pack_list_archive_entries` and `pack_import_source_icons` (`plan` then `commit`), choose one size per scalable SVG design, and preserve distinct styles and shapes. Put only interchangeable size folder names in `preferVariantFolders`; do not rank filled, regular, outline, or other visual-style folders as alternatives. Explain the size and style selection, and call `pack_build` once after importing the complete requested selection. Do not build a partial, tiny, or wrong-chrome result as the complete request.
