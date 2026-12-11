@@ -1,13 +1,14 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const net = require("node:net");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 require("tsx/cjs");
 const { app, BrowserWindow } = require("electron");
 const { ReferenceBrowserController } = require("../../src/main/reference-browser.ts");
 const { PackCreatorBrowserOwnerRegistry } = require("../../src/main/pack-creator-owner.ts");
 
-const root = fs.mkdtempSync(path.resolve("test", "artifacts", "browser-startup-cleanup-"));
+const root = fs.mkdtempSync(path.join(tmpdir(), "browser-startup-cleanup-"));
 app.setPath("userData", path.join(root, "electron"));
 const addon = require("../../native/webview2-host/build/Release/webview2_host.node");
 const rejectBeforeProcess = process.argv.includes("--reject-before-process");

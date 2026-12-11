@@ -5,8 +5,9 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { deflateSync, inflateSync } from "node:zlib";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { ChatService } from "../src/main/chat-service.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
@@ -60,7 +61,8 @@ test("reference capture URLs allow HTTP and HTTPS on any host and port without c
 
 import { canonicalJson, redactPng, safePageSource, sha256, validatePagePng } from "../src/main/reference-page.js";
 
-const tempRoot = path.resolve("test/fixtures/reference-browser");
+const tempRoot = path.join(tmpdir(), `demo-creator-reference-browser-${process.pid}`);
+after(() => rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 const fixture = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">";
 const requireFromTest = createRequire(__filename);
 const { connectFixtureObservationDriver } = requireFromTest(

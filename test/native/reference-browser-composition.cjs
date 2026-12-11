@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { tmpdir } = require("node:os");
 const { promisify } = require("node:util");
 require("tsx/cjs");
 const { app, BrowserWindow, screen } = require("electron");
@@ -9,7 +10,7 @@ const { ReferenceBrowserController } = require("../../src/main/reference-browser
 
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, "../..");
-const runtime = path.join(root, ".test-runtime", "composition");
+const runtime = fs.mkdtempSync(path.join(tmpdir(), "demo-creator-composition-"));
 fs.mkdirSync(path.join(runtime, "electron"), { recursive: true });
 app.setPath("userData", path.join(runtime, "electron"));
 app.commandLine.appendSwitch("disable-background-networking");
@@ -50,7 +51,7 @@ async function run() {
       tempDirectory: runtime,
       fixtures: new Map([["synthetic-reference", fixture]]),
       getContext: () => ({
-        projectFilePath: path.join(root, ".test-runtime", "synthetic", "demo.yaml"),
+        projectFilePath: path.join(runtime, "synthetic", "demo.yaml"),
         projectVersion: "fixture-v1", requestId: "composition"
       }),
       getScaleFactor: (owner) => screen.getDisplayMatching(owner.getBounds()).scaleFactor,
@@ -133,6 +134,7 @@ async function run() {
   } finally {
     if (browserId) assert.equal((await controller.close(window, browserId)).kind, "closed");
     if (window && !window.isDestroyed()) window.destroy();
+    fs.rmSync(runtime, { recursive: true, force: true, maxRetries: 5 });
     app.quit();
   }
 }

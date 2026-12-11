@@ -98,8 +98,9 @@ export type CustomModelProviderType = z.infer<typeof customModelProviderTypeSche
 export const customModelWireApiSchema = z.enum(["responses", "completions"]);
 export type CustomModelWireApi = z.infer<typeof customModelWireApiSchema>;
 
-export const customModelAuthMethodSchema = z.enum(["apiKey", "entra"]);
+export const customModelAuthMethodSchema = z.literal("apiKey");
 export type CustomModelAuthMethod = z.infer<typeof customModelAuthMethodSchema>;
+export const decisionAuthMethodSchema = z.enum(["apiKey", "entra"]);
 
 export const customModelReasoningEffortSchema = z.enum([
   "none",
@@ -194,13 +195,6 @@ export const customModelEndpointSchema = z.object({
     }
     seenIds.add(model.id);
   }
-  if (endpoint.type === "anthropic" && endpoint.auth === "entra") {
-    ctx.addIssue({
-      code: "custom",
-      path: ["auth"],
-      message: "Anthropic endpoints require API key authentication.",
-    });
-  }
 });
 export type CustomModelEndpoint = z.infer<typeof customModelEndpointSchema>;
 
@@ -283,7 +277,7 @@ export type ConnectionTestResult = z.infer<typeof connectionTestResultSchema>;
 export const decisionConnectionSchema = z.object({
   endpoint: z.string().min(1).max(500),
   deployment: z.string().min(1).max(128),
-  auth: customModelAuthMethodSchema,
+  auth: decisionAuthMethodSchema,
 }).strict();
 export type DecisionConnection = z.infer<typeof decisionConnectionSchema>;
 

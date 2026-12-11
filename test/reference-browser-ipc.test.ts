@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import type { IpcMainInvokeEvent, IpcRenderer, IpcRendererEvent } from "electron";
 import { isTrustedAppWindow } from "../src/main/trusted-app-window.js";
 import {
@@ -102,7 +104,8 @@ function makeHarness() {
   };
   const fixture = "<!doctype html>";
   const host = new FakeHost();
-  const tempRoot = path.resolve("test/fixtures/reference-browser");
+  const tempRoot = path.join(tmpdir(), `demo-creator-reference-browser-${process.pid}`);
+  after(() => rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const controller = new ReferenceBrowserController({
     tempDirectory: tempRoot,
     fixtures: new Map([["synthetic-reference", fixture]]),

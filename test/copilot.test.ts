@@ -528,6 +528,89 @@ test("custom model binding is additive and limited to the selected endpoint", ()
   assert.equal(choice.vision?.maxImages, 2);
 });
 
+test("Entra custom models are visible but unavailable", () => {
+  const endpoint = {
+    id: "entra-endpoint",
+    name: "Entra endpoint",
+    type: "azure" as const,
+    wireApi: "responses" as const,
+    baseUrl: "https://resource.services.ai.azure.com/openai/v1",
+    auth: "entra" as const,
+    models: [{
+      id: "model",
+      deployment: "deployment",
+      label: "Entra model",
+      capabilities: {
+        structuredOutput: false,
+        toolCalling: false,
+        vision: { enabled: false },
+        reasoningEfforts: [],
+      },
+      limits: {
+        maxPromptTokens: 1000,
+        maxContextWindowTokens: 2000,
+        maxOutputTokens: 1000,
+      },
+    }],
+  };
+  const choice = customModelChoice(endpoint, endpoint.models[0]!, true);
+  assert.match(choice.unavailableReason ?? "", /Microsoft Entra sign-in is not available/u);
+});
+
+test("director model options reject unavailable custom capability before relay creation", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.models = [];
+  const service = new CopilotService(directory.path, () => fake);
+  let relayCalls = 0;
+  const endpoint = {
+    id: "worker-endpoint",
+    name: "Worker endpoint",
+    type: "openai" as const,
+    wireApi: "responses" as const,
+    baseUrl: "https://models.example.test/v1",
+    auth: "apiKey" as const,
+    models: [{
+      id: "model",
+      deployment: "deployment",
+      label: "Worker model",
+      modelId: "gpt-5.1",
+      capabilities: {
+        structuredOutput: false,
+        toolCalling: true,
+        vision: { enabled: false },
+        reasoningEfforts: [],
+      },
+      limits: {
+        maxPromptTokens: 1000,
+        maxContextWindowTokens: 2000,
+        maxOutputTokens: 1000,
+      },
+    }],
+  };
+  service.setCustomModelSettings({
+    listEndpoints: async () => [endpoint],
+    getKey: async () => "secret",
+    createRelay: async () => {
+      relayCalls += 1;
+      return { baseUrl: "http://127.0.0.1:1", token: "token", revoke() {} };
+    },
+  });
+  try {
+    await service.check();
+    await assert.rejects(
+      service.modelSessionOptions(
+        "worker-endpoint/model", "work", "config", "instructions",
+      ),
+      /does not support the structured output.*No request was sent/u,
+    );
+    assert.equal(relayCalls, 0);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Chief Director quick-start generation rejects missing categories", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -4628,12 +4711,54 @@ test("aborted requests report cleanup failures only in diagnostics", async (t) =
     const diagnostics = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line));
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.event === "copilot-request-failed");
     assert.equal(diagnostics.length, 1);
     assert.match(diagnostics[0].upstreamMessage, /Detailed disconnect cleanup failure/u);
     assert.equal(logged.mock.calls.some((call) => call.arguments[0] === "Copilot session cleanup failed:"), true);
   } finally {
     sendGate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Copilot requests emit correlated start dispatch and end lifecycle events", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    await service.generateDescriptionChat("Description.", "model-live");
+    let entries: Record<string, unknown>[] = [];
+    const lifecycleEvents = new Set([
+      "copilot-request-start", "copilot-request-dispatch", "copilot-request-end",
+    ]);
+    for (let attempt = 0; attempt < 100 &&
+        entries.filter((entry) => lifecycleEvents.has(String(entry.event))).length < 3; attempt += 1) {
+      try {
+        entries = (await readFile(
+          path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8",
+        )).trim().split("\n").map((line) => JSON.parse(line));
+      } catch {
+        entries = [];
+      }
+      if (entries.filter((entry) => lifecycleEvents.has(String(entry.event))).length < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    const lifecycle = entries.filter((entry) =>
+      lifecycleEvents.has(String(entry.event)));
+    assert.deepEqual(lifecycle.map((entry) => entry.event), [
+      "copilot-request-start",
+      "copilot-request-dispatch",
+      "copilot-request-end",
+    ]);
+    assert.equal(new Set(lifecycle.map((entry) => entry.requestId)).size, 1);
+    assert.equal(lifecycle[2]!.endReason, "success");
+    assert.equal(lifecycle[2]!.firstModelEvent, false);
+    assert.ok(Number(lifecycle[2]!.durationMs) >= 0);
+  } finally {
     await service.stop();
     await directory.cleanup();
   }
@@ -4871,14 +4996,18 @@ test("Pack intake enables compaction inside the session folder and logs one line
     assert.equal(emitToolCall, undefined);
     const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
     let entries: Record<string, unknown>[] = [];
-    for (let attempt = 0; attempt < 300 && entries.length === 0; attempt += 1) {
+    for (let attempt = 0; attempt < 300 &&
+        !entries.some((entry) => entry.event === "copilot-tool-call"); attempt += 1) {
       try {
         entries = (await readFile(file, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
       } catch {
         entries = [];
       }
-      if (entries.length === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!entries.some((entry) => entry.event === "copilot-tool-call")) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
     }
+    entries = entries.filter((entry) => entry.event === "copilot-tool-call");
     assert.equal(entries.length, 1);
     const { timestamp, requestId, ...entry } = entries[0]!;
     assert.equal(typeof timestamp, "string");

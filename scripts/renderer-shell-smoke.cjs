@@ -2,13 +2,13 @@ const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 
 const root = path.resolve(__dirname, "..");
 
 async function launchScenario(scenario) {
-  const run = path.join(root, "test", "artifacts", `renderer-${scenario}-${Date.now()}`);
-  await fs.mkdir(run, { recursive: true });
+  const run = await fs.mkdtemp(path.join(tmpdir(), `renderer-${scenario}-`));
   if (scenario.startsWith("voice-download")) {
     await require("esbuild").build({
       entryPoints: ["voice-service.ts", "voice-ipc.ts"].map(name => path.join(root, "src", "main", name)),
@@ -31,6 +31,7 @@ async function launchScenario(scenario) {
     });
   } finally {
     clearTimeout(timer);
+    await fs.rm(run, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
@@ -49,7 +50,7 @@ async function verify() {
   const run = process.env.RENDERER_SHELL_RUN;
   const scenario = process.env.RENDERER_SHELL_SCENARIO ?? "shell";
   const dist = process.env.RENDERER_SHELL_DIST || path.join(root, "dist");
-  assert.ok(run.startsWith(path.join(root, "test", "artifacts") + path.sep));
+  assert.ok(run.startsWith(tmpdir() + path.sep));
   app.setPath("userData", path.join(run, "profile"));
   const safeProcessTypes = new Set(["Browser", "GPU", "Utility", "Zygote", "Sandbox helper", "GPU helper",
     "Renderer", "Plugin", "Network Service", "Audio Service", "Video Capture", "Storage Service", "Service Worker", "Unknown"]);

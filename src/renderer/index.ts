@@ -2891,7 +2891,7 @@ const customModelsPane = customModelSettings({
         id: model.id,
         displayName: model.label,
         wireModel: model.deployment,
-        modelId: model.modelId,
+        ...(model.modelId ? { modelId: model.modelId } : {}),
       })),
       raw: endpoint,
     }));
@@ -2920,6 +2920,7 @@ const customModelsPane = customModelSettings({
 settingsCopilotResults.replaceChildren(
   copilotConnection, diagnosticsSection, customModelsPane.host, defaultModelsHost, alertsSection,
 );
+void customModelsPane.refresh().catch((error) => setNotice(rendererErrorText(error), true));
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
@@ -4278,6 +4279,7 @@ let modelChoices: ModelChoice[] = [];
 let modelDefaults: ModelDefaults = {};
 let modelDefaultsLoaded = false;
 let decisionConnectionReady = false;
+let packBrowserDriver: "standard" | "decision-1" = "standard";
 let defaultModelsControl: ReturnType<typeof mountDefaultModelsSettings> | undefined;
 let selectedModelId = "";
 let selectedReasoningEffort = "";
@@ -4290,14 +4292,16 @@ let chatModelSavePromise: Promise<boolean> | undefined;
 async function loadModelDefaults(): Promise<void> {
   if (modelDefaultsLoaded) return;
   try {
-    const [status, decision] = await Promise.all([
+    const [status, decision, browserDriver] = await Promise.all([
       window.demoCreator.getModelDefaults(),
       window.demoCreator.getDecisionConnection(),
+      window.demoCreator.getPackBrowserDriver(),
     ]);
     modelDefaults = status.defaults;
     decisionConnectionReady = Boolean(
       decision.connection && decision.keyStatus.configured && decision.keyStatus.available
     );
+    packBrowserDriver = browserDriver.driver;
     modelDefaultsLoaded = true;
     if (status.storageError) setNotice(status.storageError, true);
   } catch (error) {
@@ -4307,7 +4311,7 @@ async function loadModelDefaults(): Promise<void> {
 
 function resolvedDefaultModels(): Record<DefaultModelRole, string> {
   const chat = resolveRoleDefault("chat", modelDefaults, modelChoices).modelId;
-  const browserSaved = modelDefaults.browser;
+  const browserSaved = modelDefaults.browser ?? packBrowserDriver;
   const browser = browserSaved === "decision-1" && decisionConnectionReady
     ? "decision-1"
     : browserSaved === "standard" || browserSaved === "decision-1"
@@ -4331,9 +4335,10 @@ function refreshDefaultModelsSettings(): void {
           const status = await window.demoCreator.setModelDefault(role, modelId);
           modelDefaults = status.defaults;
           if (role === "browser") {
-            await window.demoCreator.setPackBrowserDriver(
+            const driver = await window.demoCreator.setPackBrowserDriver(
               modelId === "decision-1" ? "decision-1" : "standard",
             );
+            packBrowserDriver = driver.driver;
           }
           refreshDefaultModelsSettings();
         } catch (error) {

@@ -382,8 +382,7 @@ test("composer controls keep the same Fluent buttons across Director content rep
     bundle: true, write: false, platform: "browser", format: "iife", globalName: "FluentFixture"
   });
   const profile = (await makeTestDirectory(undefined, "voice-fluent-lifecycle-")).path;
-  await mkdir(path.dirname(profile), { recursive: true });
-  await mkdir(profile);
+
   try {
     const browser = await chromium.launchPersistentContext(profile, {
       executablePath: edge,
@@ -1021,8 +1020,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
   const profile = (await makeTestDirectory(undefined, "voice-dom-")).path;
-  await mkdir(path.dirname(profile), { recursive: true });
-  await mkdir(profile);
+
   try {
     const browser = await chromium.launchPersistentContext(profile, {
       executablePath: edge, headless: true,

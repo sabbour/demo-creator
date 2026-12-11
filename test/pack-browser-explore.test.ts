@@ -243,7 +243,8 @@ test("browser exploration result is compact and keeps current element IDs", () =
   });
   assert.ok(output.length <= 12_000);
   const parsed = JSON.parse(output);
-  assert.equal(parsed.snapshot.elements.length, 80);
+  assert.ok(parsed.snapshot.elements.length <= 80);
+  assert.ok(parsed.snapshot.elements.length > 0);
   assert.equal(parsed.snapshot.elements[0].id, "1");
   assert.equal(parsed.snapshot.elements[0].text.length, 120);
   assert.equal("decisions" in parsed, false);

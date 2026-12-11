@@ -195,7 +195,6 @@ async function createPackHarness(options: {
 } = {}) {
   const { path: root } = await makeTestDirectory(undefined, '.test-work-dl-');
   const userData = path.join(root, "user-data");
-  await mkdir(userData, { recursive: true });
   const window = { isDestroyed: () => false } as ReferenceBrowserWindow;
   const store = new PackIconCollectionStore(userData);
   const library = new PackLibraryStore(userData);

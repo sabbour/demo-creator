@@ -213,7 +213,6 @@ test("agent task event refresh filters deltas and coalesces overlapping meaningf
 
 test("Pack child tasks sync real SDK tasks, filter transcripts, enforce owner isolation, and report send failures", async () => {
   const scratchRoot = (await makeTestDirectory(undefined, ".test-pack-tasks-")).path;
-  await mkdir(scratchRoot, { recursive: true });
   try {
     const packA = { packId: "pack-a", packLabel: "Pack A", packKind: "components" as const };
     const packB = { packId: "pack-b", packLabel: "Pack B", packKind: "icons" as const };

@@ -27,7 +27,12 @@ import {
   type PackWorkspaceSnapshotV1,
   packCoverageStates,
 } from "../shared/pack-creator.js";
-import { componentCoverageMessage, componentPackCoverage, packDesignValuesSchemaV1 } from "../shared/pack-component-coverage.js";
+import {
+  componentCoverageMessage,
+  componentFidelityInputKey,
+  componentPackCoverage,
+  packDesignValuesSchemaV1,
+} from "../shared/pack-component-coverage.js";
 import {
   packChatChangeSetRequestSchemaV1,
   packChatCanvasEditRequestSchemaV1,
@@ -156,6 +161,7 @@ import {
   type PackEvidenceReceiptV1,
   type PackLibraryRecordV1,
   type PackSourceFileV1,
+  type PackFileV1,
 } from "../shared/packs.js";
 import {
   packBrowserCapturePreviewSchemaV1,
@@ -910,7 +916,6 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
   for (const component of output.components) {
     for (const profile of output.compatibility.renderProfiles) {
       for (const state of component.supportedStates) {
-        if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`)) continue;
         const receipt = accepted.find((item) => {
           const capture = item.provenance && item.provenance.kind !== "accepted-pack"
             ? item.provenance.captureContext
@@ -924,6 +929,17 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
           cases.withoutEvidence++;
           continue;
         }
+        const existing = (start.fidelity ?? []).find((item) =>
+          item.componentId === component.componentId &&
+          item.profileId === profile.profileId &&
+          item.stateId === state.stateId);
+        if (recorded.has(`${component.componentId}\0${profile.profileId}\0${state.stateId}`) &&
+            existing && existing.inputKey === componentFidelityInputKey(start, {
+              componentId: component.componentId,
+              evidenceId: receipt.evidenceId,
+              profileId: profile.profileId,
+              stateId: state.stateId,
+            })) continue;
         cases.componentCases.push({
           evidenceId: receipt.evidenceId,
           componentId: component.componentId,
@@ -943,11 +959,17 @@ export function openFidelityCases(start: PackWorkspaceSnapshotV1): {
         `${item.patternId}\0${item.profileId}\0${item.stateId}\0${item.evidenceId}`));
       for (const pattern of parsed.patterns ?? []) {
         for (const example of pattern.evidence ?? []) {
-          if (done.has(`${pattern.patternId}\0${example.profileId}\0${example.stateId}\0${example.evidenceId}`)) continue;
           if (!accepted.some((item) => item.evidenceId === example.evidenceId)) {
             cases.withoutEvidence++;
             continue;
           }
+          const existing = (start.patternFidelity ?? []).find((item) =>
+            item.patternId === pattern.patternId &&
+            item.profileId === example.profileId &&
+            item.stateId === example.stateId &&
+            item.evidenceId === example.evidenceId);
+          if (done.has(`${pattern.patternId}\0${example.profileId}\0${example.stateId}\0${example.evidenceId}`) &&
+              existing && existing.inputKey === componentFidelityInputKey(start, existing)) continue;
           cases.patternCases.push({
             patternId: pattern.patternId,
             evidenceId: example.evidenceId,
@@ -3936,6 +3958,7 @@ export class PackCreatorWorkspaceService {
     };
     const candidateMutationTools = new Set([
       "pack_workspace_write",
+      "pack_workspace_write_many",
       "pack_component_write",
       "pack_component_remove",
     ]);
@@ -4301,6 +4324,86 @@ export class PackCreatorWorkspaceService {
         },
       ),
       tool(
+        "pack_workspace_write_many",
+        "Validate and save a batch of related Pack workspace files atomically. " +
+          "The draft changes only after every entry passes validation.",
+        {
+          expectedRevision: { type: "integer", minimum: 0 },
+          files: {
+            type: "array",
+            minItems: 1,
+            maxItems: packLimitsV1.sourceFiles,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string" },
+                role: { type: "string", enum: packAuthorableFileRoleSchemaV1.options },
+                content: { type: "string", maxLength: packLimitsV1.textBytes },
+              },
+              required: ["path", "content"],
+              additionalProperties: false,
+            },
+          },
+        },
+        ["expectedRevision", "files"],
+        async (raw) => {
+          const input = z.strictObject({
+            expectedRevision: z.number().int().nonnegative(),
+            files: z.array(z.strictObject({
+              path: z.string(),
+              role: packAuthorableFileRoleSchemaV1.optional(),
+              content: z.string().max(packLimitsV1.textBytes),
+            })).min(1).max(packLimitsV1.sourceFiles),
+          }).parse(raw);
+          const { workspace, snapshot, binding } = assertCurrent();
+          if (input.expectedRevision !== snapshot.revision) {
+            throw new Error(`The Pack workspace revision is stale. Current revision: ${snapshot.revision}. ` +
+              "Read the saved revision with canvas_get_state before retrying.");
+          }
+          const existing = new Map(snapshot.candidate!.output.files.map((file) => [file.path, file]));
+          const staged = new Map<string, PackFileV1>();
+          for (const entry of input.files) {
+            const role = entry.role ?? existing.get(entry.path)?.role ?? staged.get(entry.path)?.role;
+            if (!role) throw new Error(`Batch entry "${entry.path}" is missing a role for its new file.`);
+            const priorRole = existing.get(entry.path)?.role ?? staged.get(entry.path)?.role;
+            if (priorRole && priorRole !== role) {
+              throw new Error(`Batch entry "${entry.path}" cannot change the file role.`);
+            }
+            staged.set(entry.path, {
+              path: entry.path,
+              role,
+              content: redactDesignFileContent(entry.path, role, entry.content).content,
+            });
+          }
+          const files = [
+            ...snapshot.candidate!.output.files.filter((file) => !staged.has(file.path)),
+            ...staged.values(),
+          ];
+          const output = validatePackCandidateOutput(withReferencedEvidence({
+            ...snapshot.candidate!.output,
+            files: redactCandidateDesignFiles(files),
+          }, snapshot), candidateSelection(snapshot));
+          await this.withActivePackToolWrite(window, async () => {
+            workspace.service.replaceCandidate(output, binding);
+            const after = workspace.service.currentSnapshot();
+            await workspace.service.saveDraft(
+              workspaceBinding(after),
+              () => this.assertSaveOwnerCurrent(
+                window,
+                workspace,
+                workspaceBinding(after),
+              ),
+            );
+          });
+          this.refreshActivePackChatBinding(window, { kind: "component", workspace });
+          return JSON.stringify({
+            status: "applied",
+            revision: assertCurrent().snapshot.revision,
+            changedPaths: [...staged.keys()],
+          });
+        },
+      ),
+      tool(
         "pack_component_write",
         "Add or replace one component record in the current Component Pack draft. Write the files " +
           "named in sourceEntry and stylePaths with pack_workspace_write first. The draft is saved after each write.",
@@ -4402,6 +4505,17 @@ export class PackCreatorWorkspaceService {
           }
           const { previewOnly = false } = z.strictObject({ previewOnly: z.boolean().optional() }).parse(raw);
           const { workspace, binding } = assertCurrent();
+          if (!previewOnly) {
+            const coverage = componentPackCoverage(workspace.service.currentSnapshot());
+            if (coverage.gaps.length) {
+              return JSON.stringify({
+                status: "blocked",
+                revision: assertCurrent().snapshot.revision,
+                remainingGaps: coverage.gaps.length,
+                nextGap: coverage.gaps[0],
+              });
+            }
+          }
           const task = this.activePackChatRequests.get(window);
           const publish = task
             ? (status: "running" | "idle" | "unavailable") =>
@@ -5901,9 +6015,44 @@ export class PackCreatorWorkspaceService {
 
       return current!;
     };
-    const read = async () => {
+    const read = async (raw: unknown = {}) => {
       assertOwner();
+      const input = z.strictObject({
+        expectedRevision: z.number().int().nonnegative().optional(),
+        sections: z.array(z.enum(["brief", "references", "coveragePlan", "coverage", "evidence", "assets", "discoveredInventory", "scope"])).max(8).optional(),
+        recordIds: z.array(packIdSchema).max(128).optional(),
+        full: z.boolean().optional(),
+      }).parse(raw);
       const intake = this.currentPackIntake(window);
+      const intakeState = intake ? {
+        canvasType: "pack-intake",
+        canvasId: intake.intakeId,
+        revision: intake.revision,
+        state: {
+          ...intake.scope,
+          discoveredInventory: await this.options.getDiscoveredInventory?.(
+            window, undefined, `intake:${intake.intakeId}`) ?? null,
+        },
+        ...(this.activePackIntakeRequests.get(window)?.requestedDownload ? {
+          iconDownload: "queued",
+          nextStep: queuedIconDownloadNextStep,
+        } : {}),
+      } : null;
+      if (intakeState) {
+        if (input.expectedRevision !== undefined && input.expectedRevision !== intakeState.revision) {
+          return { status: "stale-revision", currentRevision: intakeState.revision, read: "Use canvas_get_state with full: true." };
+        }
+        if (!input.full && (input.sections || input.recordIds)) {
+          return {
+            canvasType: intakeState.canvasType,
+            canvasId: intakeState.canvasId,
+            revision: intakeState.revision,
+            state: Object.fromEntries(Object.entries(intakeState.state).filter(([name]) =>
+              input.sections?.includes(name as never) || input.sections?.includes("scope"))),
+          };
+        }
+        return intakeState;
+      }
       if (intake) return {
         canvasType: "pack-intake",
         canvasId: intake.intakeId,
@@ -5923,32 +6072,58 @@ export class PackCreatorWorkspaceService {
       if (workspace.kind === "icons") {
         const snapshot = this.requireIconPackChatSnapshot(window, workspace,
           packChatBinding(workspace.service.currentSnapshot(window)!));
-        return {
+        const state = {
           canvasType: "pack-icons",
           canvasId: snapshot.workspaceId,
           revision: snapshot.revision,
-          state: {
+          fullState: {
             brief: snapshot.brief,
             references: snapshot.references,
             discoveredInventory: snapshot.discoveredInventory ?? null,
             assets: snapshot.assets.map(({ assetId, name, selected }) => ({ assetId, name, selected })),
           },
         };
+        if (input.expectedRevision !== undefined && input.expectedRevision !== state.revision) {
+          return { status: "stale-revision", currentRevision: state.revision, read: "Use canvas_get_state with full: true." };
+        }
+        const full = state.fullState;
+        return {
+          canvasType: state.canvasType,
+          canvasId: state.canvasId,
+          revision: state.revision,
+          state: input.full || (!input.sections && !input.recordIds)
+            ? full
+            : Object.fromEntries(Object.entries(full).filter(([name]) => input.sections?.includes(name as never))
+                .map(([name, value]) => [name, name === "assets" && input.recordIds
+                  ? (value as Array<{ assetId: string }>).filter((item) => input.recordIds!.includes(item.assetId as never))
+                  : value])),
+        };
       }
       const snapshot = workspace.workspace.service.currentSnapshot();
+      if (input.expectedRevision !== undefined && input.expectedRevision !== snapshot.revision) {
+        return { status: "stale-revision", currentRevision: snapshot.revision, read: "Use canvas_get_state with full: true." };
+      }
+      const fullState = {
+        brief: snapshot.brief,
+        references: await this.options.store.listReferences(snapshot.workspaceId),
+        coveragePlan: snapshot.coveragePlan ?? null,
+        coverage: componentPackCoverage(snapshot),
+        evidence: snapshot.selectedEvidence.map(({ evidenceId, review, renderProfile }) => ({
+          evidenceId, review, profileId: renderProfile?.profileId ?? null,
+        })),
+      };
       return {
         canvasType: "pack-components",
         canvasId: snapshot.workspaceId,
         revision: snapshot.revision,
-        state: {
-          brief: snapshot.brief,
-          references: await this.options.store.listReferences(snapshot.workspaceId),
-          coveragePlan: snapshot.coveragePlan ?? null,
-          coverage: componentPackCoverage(snapshot),
-          evidence: snapshot.selectedEvidence.map(({ evidenceId, review, renderProfile }) => ({
-            evidenceId, review, profileId: renderProfile?.profileId ?? null,
-          })),
-        },
+        state: input.full || (!input.sections && !input.recordIds)
+          ? fullState
+          : Object.fromEntries(Object.entries(fullState).filter(([name]) => input.sections?.includes(name as never))
+              .map(([name, value]) => [name, name === "evidence" && input.recordIds
+                ? (value as Array<{ evidenceId: string }>).filter((item) => input.recordIds!.includes(item.evidenceId as never))
+                : name === "references" && input.recordIds
+                  ? (value as Array<{ referenceId: string }>).filter((item) => input.recordIds!.includes(item.referenceId))
+                  : value])),
       };
     };
     const capabilities = () => {
@@ -6005,6 +6180,7 @@ export class PackCreatorWorkspaceService {
         accept: objectSchema({}, []),
       };
       return {
+        schemaVersion: 1,
         canvasType: state,
         actions: actions.map((name) => ({
           name,
@@ -6165,7 +6341,18 @@ export class PackCreatorWorkspaceService {
         }
         this.refreshActivePackChatBinding(window, workspace);
       }
-      return JSON.stringify({ status: "applied", state: await read() });
+      const after = await read() as { revision: number; state: Record<string, unknown> };
+      const coverage = this.currentPackChatWorkspace(window)?.kind === "component"
+        ? componentPackCoverage(assertOwner().kind === "pack-workspace"
+            ? this.requireWorkspace(window).service.currentSnapshot()
+            : (workspace as never))
+        : null;
+      return JSON.stringify({
+        status: "applied",
+        revision: after.revision,
+        changedFields: Object.keys(request.input),
+        nextGap: coverage?.gaps[0] ?? null,
+      });
     };
     const tool = (name: string, description: string, handler: (args: unknown) => Promise<string>): Tool => ({
       name,
@@ -6178,7 +6365,16 @@ export class PackCreatorWorkspaceService {
               input: { type: "object", additionalProperties: true },
               expectedRevision: { type: "integer", minimum: 0 },
             }
-          : {},
+          : name === "canvas_get_state"
+            ? {
+                expectedRevision: { type: "integer", minimum: 0 },
+                sections: { type: "array", items: { type: "string" } },
+                recordIds: { type: "array", items: { type: "string" } },
+                full: { type: "boolean" },
+              }
+            : name === "canvas_list_capabilities"
+              ? { knownSchemaVersion: { type: "integer" } }
+              : {},
         required: name === "canvas_invoke_action"
           ? ["action", "input", "expectedRevision"] : [],
         additionalProperties: false,
@@ -6203,10 +6399,17 @@ export class PackCreatorWorkspaceService {
       },
     });
     return this.guardQueuedDownloadTools(window, [
-      tool("canvas_list_capabilities", "List actions for the current Pack Canvas.", async () =>
-        JSON.stringify(capabilities())),
-      tool("canvas_get_state", "Read the current Pack Canvas state and revision.", async () =>
-        JSON.stringify(await read())),
+      tool("canvas_list_capabilities", "List actions for the current Pack Canvas. Pass knownSchemaVersion to receive an unchanged marker.", async (raw) => {
+        const { knownSchemaVersion } = z.strictObject({
+          knownSchemaVersion: z.number().int().nonnegative().optional(),
+        }).parse(raw);
+        const current = capabilities();
+        return JSON.stringify(knownSchemaVersion === current.schemaVersion
+          ? { schemaVersion: current.schemaVersion, unchanged: true, canvasType: current.canvasType }
+          : current);
+      }),
+      tool("canvas_get_state", "Read named Canvas sections or records. Use full: true for recovery.", async (raw) =>
+        JSON.stringify(await read(raw))),
       tool("canvas_invoke_action", "Run one validated action on the current Pack Canvas.", invoke),
     ]);
   }
@@ -7608,6 +7811,29 @@ export class PackCreatorWorkspaceService {
     if (!this.isCurrentCreationTask(window, active)) throw new Error("The Pack task changed.");
     const snapshot = active.workspace.service.currentSnapshot();
     const previous = snapshot.creationTask;
+    if (previous?.status !== update.status || previous.pauseReason !== update.pauseReason) {
+      const correlationId = active.taskId;
+      if (previous?.status === "paused" && update.status === "running") {
+        this.options.recordLifecycle?.("pack-task-resume", {
+          correlationId,
+          reason: previous.pauseReason ?? "unknown",
+          resumedFrom: previous.pauseReason ?? "unknown",
+        });
+      } else if (previous?.status === "paused" && update.status !== "paused") {
+        this.options.recordLifecycle?.("pack-task-pause-ended", {
+          correlationId,
+          reason: previous.pauseReason ?? "unknown",
+          endReason: update.status,
+        });
+      }
+      if (update.status === "paused") {
+        this.options.recordLifecycle?.("pack-task-pause", {
+          correlationId,
+          reason: update.pauseReason ?? "unknown",
+          stage: update.stage,
+        });
+      }
+    }
     return active.workspace.service.updateCreationTask({
       schemaVersion: 1,
       taskId: active.taskId,
@@ -10795,6 +11021,12 @@ export class PackCreatorWorkspaceService {
         const binding = this.bindingForPackChatWorkspace(window, { kind: "component", workspace });
         const unpinnedPackReferences = unpinnedPackReferencesForContinuation(state, snapshot);
         try {
+          this.options.recordLifecycle?.("pack-continuation-queued", {
+            runId: loop.requestId,
+            requestId: turnId,
+            correlationId: `${loop.requestId}:${count}`,
+            reason: "continuation-scheduling",
+          });
           const next = await this.preparePackChat(window, {
             binding,
             message: `Continuing (${count} of ${limit})… Keep working through the ` +
@@ -10809,6 +11041,13 @@ export class PackCreatorWorkspaceService {
           const pending = this.pendingPackChatReviews.get(window);
           if (pending?.review.reviewId === next.reviewId) pending.continuationOf = loop.requestId;
           if (loop.stopped) return state;
+          this.options.recordLifecycle?.("pack-continuation-started", {
+            runId: loop.requestId,
+            requestId: next.reviewId,
+            parentRequestId: turnId,
+            correlationId: `${loop.requestId}:${count}`,
+            reason: "continuation-scheduling",
+          });
           turnId = next.reviewId;
           state = await this.sendPackChat(window, { binding, reviewId: next.reviewId });
         } catch (error) {
@@ -10881,6 +11120,11 @@ export class PackCreatorWorkspaceService {
     this.componentContinueApprovals.set(window, {
       choiceId: card.choiceId, workspace, review, turnId, nextCount,
     });
+    this.options.recordLifecycle?.("pack-continuation-pause", {
+      correlationId: `${turnId}:${card.choiceId}`,
+      requestId: turnId,
+      reason: "continuation-limit",
+    });
     return await this.mutatePackChat(window, snapshot.workspaceId, (current) => ({
       ...current,
       messages: [...current.messages, {
@@ -10920,6 +11164,12 @@ export class PackCreatorWorkspaceService {
       modelId: review.modelId,
       preserveDraft: true,
       packReferences: unpinnedPackReferences,
+    });
+    this.options.recordLifecycle?.("pack-continuation-resume", {
+      correlationId: `${approval.review.reviewId}:${next.reviewId}`,
+      requestId: next.reviewId,
+      parentRequestId: approval.review.reviewId,
+      reason: "continuation-limit",
     });
     const pending = this.pendingPackChatReviews.get(window);
     if (pending?.review.reviewId === next.reviewId) pending.continuationOf = next.reviewId;

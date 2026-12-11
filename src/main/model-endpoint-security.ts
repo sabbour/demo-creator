@@ -23,6 +23,7 @@ export interface PinnedRequestOptions {
   headers?: Record<string, string>;
   body?: string | Buffer;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
   providerKind?: EndpointValidationKind;
@@ -42,7 +43,16 @@ export interface PinnedResponse {
   selectedAddress: string;
 }
 
+export interface PinnedStreamResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  stream: http.IncomingMessage;
+  selectedAddress: string;
+  destroy: () => void;
+}
+
 export type PinnedFetch = (url: string, options?: PinnedRequestOptions) => Promise<PinnedResponse>;
+export type PinnedStreamRequest = (url: string, options?: PinnedRequestOptions) => Promise<PinnedStreamResponse>;
 
 export class EndpointSecurityError extends Error {
   constructor(
@@ -56,6 +66,7 @@ export class EndpointSecurityError extends Error {
 
 const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
 
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
@@ -469,6 +480,168 @@ export function createPinnedFetch(defaults: Partial<PinnedRequestOptions> = {}):
 
       req.on("error", () => {
         finishError(new EndpointSecurityError("provider_unavailable", "The service is unavailable. Check the endpoint and deployment."));
+      });
+
+      if (merged.body !== undefined) {
+        req.write(merged.body);
+      }
+      req.end();
+    });
+  };
+}
+
+export function createPinnedStreamRequest(
+  defaults: Partial<PinnedRequestOptions> = {},
+): PinnedStreamRequest {
+  return async (rawUrl: string, options: PinnedRequestOptions = {}): Promise<PinnedStreamResponse> => {
+    const merged = { ...defaults, ...options };
+    const kind = merged.providerKind ?? "openai";
+    const parsed = validateParsedEndpointUrl(rawUrl, kind, {
+      ...(merged.extraAllowedHosts ? { extraAllowedHosts: merged.extraAllowedHosts } : {}),
+      ...(merged.allowInsecureHttpForTest ? { allowInsecureHttpForTest: true } : {}),
+    });
+
+    if (merged.signal?.aborted) {
+      throw new EndpointSecurityError("timeout", "The request was cancelled.");
+    }
+
+    const pinned = await resolveAndPinHost(
+      parsed.hostname,
+      merged.resolveHost ?? defaultResolveHost,
+      merged.isAddressAllowed ?? isPublicIpAddress,
+    );
+
+    const idleTimeoutMs = merged.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    const method = merged.method ?? "POST";
+    const isHttps = parsed.protocol === "https:" && merged.useHttpForTest !== true;
+    const port = merged.portOverrideForTest ?? (parsed.port ? Number(parsed.port) : isHttps ? 443 : 80);
+
+    return new Promise<PinnedStreamResponse>((resolve, reject) => {
+      let settled = false;
+      let activeRes: http.IncomingMessage | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const resetIdleTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          activeRes?.destroy();
+          req.destroy();
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(new EndpointSecurityError("timeout", "The upstream connection timed out."));
+          }
+        }, idleTimeoutMs);
+      };
+
+      const onAbort = () => {
+        activeRes?.destroy();
+        req.destroy();
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new EndpointSecurityError("timeout", "The request was cancelled."));
+        }
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        merged.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const lookup: net.LookupFunction = (_hostname, lookupOpts, callback) => {
+        if (typeof lookupOpts === "object" && lookupOpts !== null && lookupOpts.all) {
+          (callback as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
+            null,
+            [{ address: pinned.address, family: pinned.family }],
+          );
+          return;
+        }
+        (callback as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+          null,
+          pinned.address,
+          pinned.family,
+        );
+      };
+
+      const req = (isHttps ? https.request : http.request)(
+        {
+          protocol: isHttps ? "https:" : "http:",
+          hostname: parsed.hostname,
+          port,
+          path: `${parsed.pathname}${parsed.search}`,
+          method,
+          headers: merged.headers,
+          agent: false,
+          lookup,
+          ...(isHttps
+            ? {
+                servername: parsed.hostname,
+                rejectUnauthorized: merged.tlsRejectUnauthorizedForTest ?? true,
+              }
+            : {}),
+        },
+        res => {
+          activeRes = res;
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            res.destroy();
+            req.destroy();
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(new EndpointSecurityError("redirect_rejected", "The service redirect was rejected."));
+            }
+            return;
+          }
+
+          const sock = res.socket;
+          resetIdleTimer();
+          sock?.on("data", resetIdleTimer);
+          const fullCleanup = () => {
+            sock?.off("data", resetIdleTimer);
+            cleanup();
+          };
+          res.once("end", fullCleanup);
+          res.once("close", fullCleanup);
+          res.once("error", fullCleanup);
+
+          const headers: Record<string, string | string[] | undefined> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            headers[k] = v;
+          }
+
+          if (!settled) {
+            settled = true;
+            resolve({
+              status,
+              headers,
+              stream: res,
+              selectedAddress: pinned.address,
+              destroy: () => {
+                cleanup();
+                res.destroy();
+                req.destroy();
+              },
+            });
+          }
+        },
+      );
+
+      if (merged.signal) {
+        merged.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      resetIdleTimer();
+
+      req.on("error", () => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new EndpointSecurityError("provider_unavailable", "The service is unavailable. Check the endpoint and deployment."));
+        }
       });
 
       if (merged.body !== undefined) {

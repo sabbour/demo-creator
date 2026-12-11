@@ -9,8 +9,10 @@ import {
   CopilotDiagnostics,
   browserOriginApprovalDiagnostic,
   copilotDiagnostic,
+  createToolArgumentFingerprintKey,
   type CpuProfiler,
   extractCopilotUpstreamRequestId,
+  fingerprintToolArguments,
   reportDiagnosticLoggingFailure,
   startMainThreadDelayMonitor,
 } from "../src/main/copilot-diagnostics.js";
@@ -23,6 +25,74 @@ test("diagnostic warning falls back to a fixed error box without showing dialog 
   reportDiagnosticLoggingFailure({
     showMessageBox: async () => { throw new Error("private dialog failure"); },
     showErrorBox: (title, content) => { calls.push([title, content]); resolve(); }
+  });
+
+  test("lifecycle diagnostics record correlated request boundaries and monotonic timing", async () => {
+    const directory = await makeTestDirectory();
+    try {
+      const logger = new CopilotDiagnostics(directory.path);
+      await logger.recordLifecycle("copilot-request-start", {
+        runId: "run-1",
+        requestId: "request-1",
+        parentRequestId: "parent-1",
+        role: "pack-components-chat",
+        modelId: "model-live",
+        monotonicMs: 0,
+      });
+      await logger.recordLifecycle("copilot-request-end", {
+        runId: "run-1",
+        requestId: "request-1",
+        parentRequestId: "parent-1",
+        endReason: "cancelled",
+        durationMs: 125,
+        firstModelEvent: true,
+      });
+      const records = (await readFile(
+        path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8",
+      )).trim().split("\n").map((line) => JSON.parse(line));
+      assert.deepEqual(records.map((record) => record.event), [
+        "copilot-request-start",
+        "copilot-request-end",
+      ]);
+      assert.equal(records[0].runId, records[1].runId);
+      assert.equal(records[0].requestId, records[1].requestId);
+      assert.equal(records[1].endReason, "cancelled");
+      assert.equal(records[1].durationMs, 125);
+    } finally {
+      await directory.cleanup();
+    }
+  });
+
+  test("tool argument fingerprints are stable for order but expose no private values", () => {
+    const key = createToolArgumentFingerprintKey();
+    const first = fingerprintToolArguments(key, {
+      action: "read",
+      recordId: "record-1",
+      selector: "#private-selector",
+      url: "https://alice:secret@example.test/path?token=SENTINEL_TOKEN",
+      code: "const secret = 'SENTINEL_CODE'",
+      path: "C:\\Users\\author\\private.txt",
+    });
+    const reordered = fingerprintToolArguments(key, {
+      path: "C:\\Users\\author\\private.txt",
+      code: "const secret = 'SENTINEL_CODE'",
+      url: "https://alice:secret@example.test/path?token=SENTINEL_TOKEN",
+      selector: "#private-selector",
+      recordId: "record-1",
+      action: "read",
+    });
+    const changedSafeInput = fingerprintToolArguments(key, {
+      action: "write",
+      recordId: "record-1",
+      selector: "#different-private-selector",
+      url: "https://example.test/other?token=OTHER",
+      code: "private",
+      path: "C:\\private\\other.txt",
+    });
+    assert.equal(first, reordered);
+    assert.notEqual(first, changedSafeInput);
+    assert.match(first, /^[0-9a-f]{64}$/u);
+    assert.doesNotMatch(first, /SENTINEL|private|example|secret|alice|Users/iu);
   });
 
   await shown;

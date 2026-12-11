@@ -217,6 +217,44 @@ named icons from those exact versions. A tagged Reference is not a pin.
 Where no pinned component fits, build a local reusable component from the
 measured site evidence.
 
+### 7. Programmatic tool calling
+
+[Programmatic tool calling](https://blog.github.com/changelog/2026-12-10-programmatic-tool-calling-in-github-copilot/)
+lets the model use `run_program` to read, filter, and summarize several tool
+results locally before returning to the model. In a six-item spike with
+custom host tools, one run per mode took 4 versus 3 model turns, sent
+60,089 versus 152 result characters, and took 69.4 versus 13.4 seconds
+(off versus on). Measure the full pack build before using these results
+to set rollout expectations.
+
+After the [SDK v2 migration](../architecture/decisions/0049-migrate-to-copilot-sdk-v2.md),
+start a disabled-by-default experiment for Pack Chat. When enabled, set
+`tools.programmaticToolCalling.enabled: true` on session creation and cold
+resume. Allow program calls for evidence lists and reads and read-only
+snapshot queries. Keep `pack_build`, mutating Canvas actions, file writes,
+and Browser actions as direct calls. Enforce the program allowlist in
+the host or SDK before tool dispatch; do not rely on the prompt to keep
+writes direct. Keep the experiment off if the app cannot enforce that
+distinction.
+
+Tell the agent to use bounded loops over explicit inputs and return only
+matches, evidence IDs, and errors. Limit each program to 20 child calls
+and apply the existing host deadlines, tool limits, and Stop behavior.
+Each child call goes through the same permission callback, hooks, owner
+checks, and authorization as a direct call in the same mode. Autopilot
+must neither gain access nor require extra approvals for an otherwise
+identical call. A program cannot turn a denial into a different route to
+the operation.
+
+The spike reported `run_program` success even when a child call failed.
+Main tracks each child outcome independently of the parent. Report
+partial results with the failed or denied items and their reason. A
+missing required read remains a coverage gap. On Stop, discard late
+results and start no more child calls. Log each child's `toolCallId`,
+parent `programToolCallId`, status, duration, result-character count, safe
+argument fingerprint, and redacted error code or message. Record the
+parent separately. Do not log program text or raw arguments or results.
+
 ## Contracts and boundaries
 
 Main owns permissions, revisions, writes, gates, and evidence. Agents
@@ -247,7 +285,9 @@ denial, a changed owner, or Stop.
 
 Replay the baseline log analysis first. Group `copilot-tool-call` records
 by Pack request ID and sum `resultChars` once per record, including failed
-results as logged. Reproduce the baseline window from #29. Use tool end
+results as logged. For new runs, count model-visible results in this
+total and report internal program child results separately. Reproduce
+the baseline window from #29. Use tool end
 time minus duration for tool intervals; merge overlaps for wall-time
 attribution and report summed tool time separately. For new runs, use
 actual request and run boundaries. The primary metric is elapsed time
@@ -284,6 +324,21 @@ complete. The historical log has no provider usage counts.
 Use controlled sites for regression tests and an authorized Portal-class
 run for the rollout benchmark.
 
+Before turning Lane 7 on by default, alternate three matched pairs of
+complete Portal-class builds on the same v2 SDK. Run one build with the
+feature off and one with it on in each pair. Keep the driver, models,
+scope, evidence, and quality checks fixed. Compare median wall time,
+model turns, model-visible result characters, and run-wide provider
+tokens. Require at least **10% lower** median wall time and at least
+**10% fewer** median model-visible result characters. Require no increase
+in median turns or provider tokens. These are Lane 7 rollout thresholds;
+the pack-wide targets still apply separately. Count the result text
+delivered to the model once, including `run_program` output. Report
+internal child-call counts and result characters separately so local
+work remains visible. Apply the same missing-usage verdict to this
+comparison. Keep the feature off by default if the comparison does not
+pass or any quality or permission check regresses.
+
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | 1. Timeline and usage explain pauses and verify repeat work. | Drive setup review, a slow provider call, retry, continuation, and Stop with a controlled clock. Verify correlated boundaries, distinct reasons, no double count, unavailable usage fields, stable fingerprints for reordered inputs, changed fingerprints for changed safe inputs, and no private data in the log. Replay the two gap patterns and attribute them to separate states. | Planned |
@@ -292,6 +347,7 @@ run for the rollout benchmark.
 | 4. Browser reuse returns current evidence within host limits. | Read a region twice and verify it uses the numbered snapshot's IDs. Navigate or change the document and verify shared invalidation clears snapshot and capture reuse together. Change region, viewport, or sharing and verify no stale result is returned. Compare targeted styles and CSS with a fresh read. Run independent reads together and assert the host cap. Interleave a viewport change or Stop and verify stale results are discarded. | Planned |
 | 5. Explorer results and model defaults reduce work without moving the cost out of sight. | Exercise both driver modes with recording fixtures. Verify the summary bounds, targeted evidence lookup, and visible fallback. Set different eligible defaults and verify dispatch by role. Remove a model or revoke access and verify the existing fallback or denial, with no replay to a new endpoint. | Planned |
 | 6. Both Pack agents follow the same efficiency rules. | Run a Component fixture with a missing example, a pinned Pack, and an unpinned reference. Verify targeted reads, reuse of the pinned export, and no early final build. Inject a deterministic failure, a transient timeout, and an uncertain Browser action. Verify no repeat for the deterministic failure, one retry after a state check for the transient timeout, and re-observation without a duplicate action when the first action took effect. Run an Icon download fixture and verify no tool calls follow the host handoff. | Planned |
+| 7. Programs reduce work without hiding failures or changing permissions. | Run the off-versus-on benchmark and verify its thresholds. On create and cold resume, verify the setting and read allowlist. Force a child failure under a successful `run_program`; verify the partial result, remaining coverage gap, and separate correlated diagnostics. Compare direct and child approval, denial, and hook behavior in manual mode and Autopilot. Attempt a program write and build, exceed the child-call cap, and stop a pending program. Verify no forbidden operation, no extra call after the cap or Stop, and no raw data in logs. | Planned |
 | A Portal-class pack passes the time and token targets at unchanged quality. | Run the matched benchmark. Verify the three medians: under 20:00, fewer than 683,438 Pack Chat result characters, and at most 80% of the Standard baseline's run-wide provider tokens. Check the saved packs for unchanged coverage, fidelity, usability, and safety. Remove a required provider count from a benchmark fixture and verify the benchmark does not pass. | Planned |
 
 ## Rollout and compatibility
@@ -302,6 +358,9 @@ edits in the shared workspace file. Start lane 4 after lane 1 and after
 #27 Lane C's page-revision and observation contract is available in the
 target branch. Lane 5 can land after the matching #27 interfaces. Land
 lane 6 after the tools it teaches and after the #26 prompt changes.
+Start Lane 7 after Lane 1 and after the SDK v2 migration passes its
+development and packaged checks with programmatic calling off. Coordinate
+the program instructions with Lane 6.
 
 | Lane | File ownership and handoff |
 | --- | --- |
@@ -311,6 +370,7 @@ lane 6 after the tools it teaches and after the #26 prompt changes.
 | 4. Browser capture reuse | `src/main/component-capture-tools.ts` and `test/component-capture-tools.test.ts`. Build on #27 Lane C's numbered snapshot cache. The #27 owners keep the shared revision, ID, and invalidation contract in `src/main/browser-agent-control.ts`. Coordinate any access hook with them instead of creating a second contract. Change no package evidence storage. |
 | 5. Explorer summary and role routing | Hand the summary contract to the #27 owners of `src/main/pack-browser-explore.ts` and `test/pack-browser-explore.test.ts`; leave `src/main/foundry-decision-client.ts` with #27. The #27 routing owner integrates Pack Chat and Director dispatch and tests it in their existing routing tests. Do not fork settings or picker logic. |
 | 6. Agent instructions | `resources/agent-runtime/tasks/pack-component-chat.md`, `resources/agent-runtime/tasks/pack-icons-chat.md`, and the named skills under `resources/agent-runtime/skills/`. Exercise both Pack flows against the integrated tools. |
+| 7. Programmatic tool calling | After the SDK migration, extend session setup and tool dispatch in `src/main/copilot.ts`, Pack tool admission in `src/main/pack-creator-workspace.ts`, child diagnostics in `src/main/copilot-diagnostics.ts`, and Pack Chat instructions. Cover the SDK adapter, permission checks, and diagnostics with focused tests. Reuse Lane 4's snapshot rules. |
 
 Roll back an optimization without undoing completed writes or migrating a
 saved pack backwards. Use Standard if Decision-1 fails its evaluation.
@@ -318,6 +378,8 @@ Bypass a cache and run a fresh comparison or Browser read if reuse causes
 drift. Roll back compact replies and the instructions that rely on them
 together. Keep the logs and quality checks when rolling back. Stop rollout
 if a required case loses fidelity or a failure disappears from the UI.
+Disable programmatic calling on create and cold resume to return to
+direct calls without rolling back SDK v2.
 
 ## Open questions and decisions
 

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { createMinimalDecisionTestClient, registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
+import zlib from "node:zlib";
+import { registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
+import { FoundryDecisionClient } from "../src/main/foundry-decision-client.js";
 import { ModelEndpointRelay } from "../src/main/model-endpoint-relay.js";
 import {
   createPinnedFetch,
+  createPinnedStreamRequest,
   EndpointSecurityError,
   isPublicIpAddress,
   normalizeDecisionEndpoint,
@@ -127,13 +130,21 @@ test("pinned transport blocks DNS rebinding on reconnect and uses validated addr
   const publicServer = await startTestServer((req, res) => {
     publicHits.push({ url: req.url ?? "", auth: req.headers["api-key"] as string | undefined });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ model: "Microsoft-Decision-1.1", answers: { ready: { choice: "yes" } } }));
+    res.end(JSON.stringify({
+      model: "Microsoft-Decision-1.1",
+      answers: { ready: { probabilities: { yes: 0.95, no: 0.05 }, choice: "yes" } },
+      usage: { calls: 1 },
+    }));
   }, "127.0.0.1");
 
   const privateServer = await startTestServer((req, res) => {
     privateHits.push({ url: req.url ?? "", auth: req.headers["api-key"] as string | undefined });
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ model: "Microsoft-Decision-1.1", answers: { ready: { choice: "yes" } } }));
+    res.end(JSON.stringify({
+      model: "Microsoft-Decision-1.1",
+      answers: { ready: { probabilities: { yes: 0.95, no: 0.05 }, choice: "yes" } },
+      usage: { calls: 1 },
+    }));
   }, "127.0.0.2");
 
   try {
@@ -153,7 +164,12 @@ test("pinned transport blocks DNS rebinding on reconnect and uses validated addr
       isAddressAllowed: ip => ip === "127.0.0.1",
     });
 
-    const client = createMinimalDecisionTestClient(pinnedFetch);
+    const client = new FoundryDecisionClient({
+      endpoint: "",
+      model: "",
+      apiKey: "",
+      pinnedFetch,
+    });
 
     // First call resolves 127.0.0.1, DNS flips to 127.0.0.2 mid-flight, socket still connects to 127.0.0.1
     const first = await client.testConnection({
@@ -240,13 +256,13 @@ test("ModelEndpointRelay enforces local token, hides upstream key, and blocks DN
   });
 
   let dnsIp = "127.0.0.1";
-  const pinnedFetch = createPinnedFetch({
+  const pinnedStream = createPinnedStreamRequest({
     useHttpForTest: true,
     portOverrideForTest: upstream.port,
     resolveHost: async () => [{ address: dnsIp, family: 4 }],
     isAddressAllowed: ip => ip === "127.0.0.1",
   });
-  const relay = new ModelEndpointRelay(pinnedFetch);
+  const relay = new ModelEndpointRelay(pinnedStream);
   await relay.start();
 
   try {
@@ -372,6 +388,208 @@ test("per-model Test IPC uses draft key without saving and maps provider respons
     assert.equal(seenAuth[0], "Bearer draft-only-secret");
     assert.equal(JSON.stringify(result).includes("draft-only-secret"), false);
     assert.deepEqual(await store.getCustomModelEndpoints(), []);
+
+    unregister();
+  } finally {
+    await server.close();
+    await dir.cleanup();
+  }
+});
+
+test("ModelEndpointRelay streams >1 MiB responses, preserves gzip bytes, handles slow streamed chunks, and cancels on disconnect", async () => {
+  let upstreamAborted = false;
+  let disconnectSeen!: () => void;
+  const disconnectPromise = new Promise<void>(resolve => { disconnectSeen = resolve; });
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/openai/v1/large") {
+      const payload = "A".repeat(1_500_000);
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end(payload);
+      return;
+    }
+    if (req.url === "/openai/v1/gzip") {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true, msg: "compressed" }), "utf8"));
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+      });
+      res.end(gz);
+      return;
+    }
+    if (req.url === "/openai/v1/slow-stream") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      let count = 0;
+      const timer = setInterval(() => {
+        count++;
+        res.write(`data: chunk-${count}\n\n`);
+        if (count === 4) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 60);
+      return;
+    }
+    if (req.url === "/openai/v1/hang") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: first\n\n");
+      req.on("close", () => {
+        upstreamAborted = true;
+        disconnectSeen();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    upstream.once("error", reject);
+    upstream.listen(0, "127.0.0.1", () => {
+      upstream.off("error", reject);
+      resolve();
+    });
+  });
+  const addr = upstream.address();
+  if (!addr || typeof addr === "string") throw new Error("Expected numeric port");
+
+  const pinnedStream = createPinnedStreamRequest({
+    useHttpForTest: true,
+    portOverrideForTest: addr.port,
+    idleTimeoutMs: 120,
+    resolveHost: async () => [{ address: "127.0.0.1", family: 4 }],
+    isAddressAllowed: ip => ip === "127.0.0.1",
+  });
+  const relay = new ModelEndpointRelay(pinnedStream);
+  await relay.start();
+
+  try {
+    const handle = relay.registerSession({
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+      providerType: "openai",
+      getCredential: async () => ({ kind: "apiKey", value: "upstream-key" }),
+    });
+
+    // 1. Large (>1 MiB) response streams through without 1 MiB cap
+    const largeRes = await fetch(`${handle.relayBaseUrl}/large`, {
+      headers: { authorization: `Bearer ${handle.localToken}` },
+    });
+    assert.equal(largeRes.status, 200);
+    const largeText = await largeRes.text();
+    assert.equal(largeText.length, 1_500_000);
+
+    // 2. Gzip-requesting client receives uncorrupted gzip bytes
+    const gzRes = await fetch(`${handle.relayBaseUrl}/gzip`, {
+      headers: {
+        authorization: `Bearer ${handle.localToken}`,
+        "accept-encoding": "gzip",
+      },
+    });
+    assert.equal(gzRes.status, 200);
+    const gzJson = await gzRes.json() as { ok: boolean; msg: string };
+    assert.deepEqual(gzJson, { ok: true, msg: "compressed" });
+
+    // 3. Slow streamed response exceeding idleTimeoutMs in total (4 * 60ms = 240ms > 120ms) succeeds because idle timer resets per chunk
+    const slowRes = await fetch(`${handle.relayBaseUrl}/slow-stream`, {
+      headers: { authorization: `Bearer ${handle.localToken}` },
+    });
+    assert.equal(slowRes.status, 200);
+    const slowText = await slowRes.text();
+    assert.equal(slowText.includes("chunk-4"), true);
+
+    // 4. Client disconnect cancels upstream request
+    const abortController = new AbortController();
+    const hangRes = await fetch(`${handle.relayBaseUrl}/hang`, {
+      headers: { authorization: `Bearer ${handle.localToken}` },
+      signal: abortController.signal,
+    });
+    const reader = hangRes.body!.getReader();
+    await reader.read();
+    abortController.abort();
+    await reader.cancel().catch(() => undefined);
+    await Promise.race([
+      disconnectPromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Upstream was not cancelled")), 1000)),
+    ]);
+    assert.equal(upstreamAborted, true);
+  } finally {
+    await relay.close();
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+  }
+});
+
+test("testDecisionConnection IPC uses FoundryDecisionClient runtime request shape and strict validation", async () => {
+  const dir = await makeTestDirectory();
+  let capturedBody: Record<string, unknown> | undefined;
+  let returnMalformedAnswers = false;
+
+  const server = await startTestServer((_req, res, body) => {
+    capturedBody = JSON.parse(body) as Record<string, unknown>;
+    res.writeHead(200, { "content-type": "application/json" });
+    if (returnMalformedAnswers) {
+      res.end(JSON.stringify({ model: "Microsoft-Decision-1.1", answers: { ready: { choice: "yes" } } }));
+      return;
+    }
+    res.end(JSON.stringify({
+      model: "Microsoft-Decision-1.1",
+      answers: { ready: { probabilities: { yes: 0.9, no: 0.1 }, choice: "yes" } },
+      usage: { calls: 1 },
+    }));
+  });
+
+  try {
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    const ipc = {
+      handle: (name: string, fn: (...args: any[]) => Promise<unknown>) => { handlers.set(name, fn); },
+      removeHandler: (name: string) => { handlers.delete(name); },
+    };
+    const store = new AppSettingsStore(dir.path);
+    const unregister = registerAppSettingsIpc(
+      ipc,
+      () => undefined,
+      store,
+      () => true,
+      () => true,
+      undefined,
+      () => false,
+      undefined,
+      {
+        pinnedRequestOptions: {
+          useHttpForTest: true,
+          portOverrideForTest: server.port,
+          resolveHost: async () => [{ address: "127.0.0.1", family: 4 }],
+          isAddressAllowed: ip => ip === "127.0.0.1",
+        },
+      },
+    );
+
+    const testDecision = handlers.get(appSettingsChannels.testDecisionConnection)!;
+    const valid = await testDecision({}, {
+      connection: {
+        endpoint: "https://contoso.services.ai.azure.com",
+        deployment: "Microsoft-Decision-1.1",
+        auth: "apiKey",
+      },
+      draftKey: "decision-draft-key",
+    }) as { ok: boolean; code: string };
+    assert.equal(valid.ok, true);
+    assert.equal(valid.code, "ok");
+    assert.equal(capturedBody?.model, "Microsoft-Decision-1.1");
+    const questions = capturedBody?.questions as Record<string, { type?: string; instructions?: string }> | undefined;
+    assert.equal(questions?.ready?.type, "noul");
+    assert.equal(typeof questions?.ready?.instructions, "string");
+
+    returnMalformedAnswers = true;
+    const invalid = await testDecision({}, {
+      connection: {
+        endpoint: "https://contoso.services.ai.azure.com",
+        deployment: "Microsoft-Decision-1.1",
+        auth: "apiKey",
+      },
+      draftKey: "decision-draft-key",
+    }) as { ok: boolean; code: string };
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, "invalid_response");
 
     unregister();
   } finally {

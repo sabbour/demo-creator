@@ -40,11 +40,11 @@ import {
 import {
   createPinnedFetch,
   EndpointSecurityError,
-  normalizeDecisionEndpoint,
   normalizeModelEndpointBaseUrl,
   type PinnedFetch,
   type PinnedRequestOptions,
 } from "./model-endpoint-security.js";
+import { FoundryDecisionClient } from "./foundry-decision-client.js";
 
 export interface DecisionTestClient {
   testConnection(options: {
@@ -60,7 +60,6 @@ export interface AppSettingsModelIpcOptions {
   pinnedFetch?: PinnedFetch;
   pinnedRequestOptions?: Partial<PinnedRequestOptions>;
   decisionTestClient?: DecisionTestClient;
-  getEntraToken?: () => Promise<string>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -85,76 +84,6 @@ function mapHttpStatusToError(status: number): { code: ConnectionTestErrorCode; 
 
 function unavailableKeyStatus(): ModelEndpointKeyStatus {
   return { configured: false, available: false, error: safeStorageUnavailableMessage };
-}
-
-export function createMinimalDecisionTestClient(
-  pinnedFetch: PinnedFetch = createPinnedFetch(),
-  requestOptions: Partial<PinnedRequestOptions> = {},
-): DecisionTestClient {
-  return {
-    async testConnection({ endpoint, deployment, apiKey, timeoutMs = 10_000 }): Promise<ConnectionTestResult> {
-      let targetUrl: string;
-      try {
-        targetUrl = normalizeDecisionEndpoint(
-          endpoint,
-          requestOptions.extraAllowedHosts ? { extraAllowedHosts: requestOptions.extraAllowedHosts } : {},
-        );
-      } catch (error) {
-        if (error instanceof EndpointSecurityError) {
-          return { ok: false, code: error.code, message: error.message };
-        }
-        return { ok: false, code: "endpoint_invalid", message: "Endpoint is invalid. Check the URL and route." };
-      }
-
-      try {
-        const response = await pinnedFetch(targetUrl, {
-          ...requestOptions,
-          providerKind: "decision",
-          method: "POST",
-          timeoutMs,
-          headers: {
-            "content-type": "application/json",
-            "api-key": apiKey,
-          },
-          body: JSON.stringify({
-            model: deployment,
-            state: "Page ready: button [1] Continue is visible.",
-            questions: [
-              { id: "ready", type: "noul", prompt: "Is the page ready?" },
-            ],
-          }),
-        });
-
-        if (response.status < 200 || response.status >= 300) {
-          const mapped = mapHttpStatusToError(response.status);
-          return { ok: false, code: mapped.code, message: mapped.message };
-        }
-
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(response.bodyText);
-        } catch {
-          return { ok: false, code: "invalid_response", message: "The Decision service returned invalid JSON." };
-        }
-        if (!isRecord(parsed) || parsed.answers === undefined) {
-          return { ok: false, code: "invalid_response", message: "The Decision service returned an incomplete response." };
-        }
-        if (
-          typeof parsed.model === "string" &&
-          parsed.model !== deployment &&
-          parsed.model !== `microsoft-${deployment}`
-        ) {
-          return { ok: false, code: "invalid_response", message: "The Decision service returned a mismatched model name." };
-        }
-        return { ok: true, code: "ok", message: "Decision connection works." };
-      } catch (error) {
-        if (error instanceof EndpointSecurityError) {
-          return { ok: false, code: error.code, message: error.message };
-        }
-        return { ok: false, code: "provider_unavailable", message: "The service is unavailable. Check the endpoint and deployment." };
-      }
-    },
-  };
 }
 
 async function testCustomModelConnection(
@@ -263,7 +192,13 @@ export function registerAppSettingsIpc(
   const pinnedRequestOptions = modelOptions.pinnedRequestOptions ?? {};
   const extraAllowedHosts = pinnedRequestOptions.extraAllowedHosts ?? [];
   const decisionClient = modelOptions.decisionTestClient ??
-    createMinimalDecisionTestClient(pinnedFetch, pinnedRequestOptions);
+    new FoundryDecisionClient({
+      endpoint: "",
+      model: "",
+      apiKey: "",
+      pinnedFetch,
+      pinnedRequestOptions,
+    });
 
   const getEndpointKeyStatus = async (endpointId: string): Promise<ModelEndpointKeyStatus> => {
     if (!modelOptions.secretStore) return unavailableKeyStatus();
@@ -413,8 +348,7 @@ export function registerAppSettingsIpc(
       modelOptions.secretStore &&
       previousEndpoint &&
       (previousEndpoint.baseUrl !== saved.baseUrl ||
-        previousEndpoint.type !== saved.type ||
-        saved.auth === "entra")
+        previousEndpoint.type !== saved.type)
     ) {
       await modelOptions.secretStore.removeKey(endpointSecretKeyId(saved.id));
     }
@@ -481,50 +415,21 @@ export function registerAppSettingsIpc(
         message: "The selected model was not found on this endpoint.",
       });
     }
-    let credential: { kind: "apiKey" | "bearer"; value: string };
-    if (endpoint.auth === "entra") {
-      if (!modelOptions.getEntraToken) {
-        return connectionTestResultSchema.parse({
-          ok: false,
-          code: "sign_in_unavailable",
-          message: "Microsoft Entra ID sign-in is unavailable.",
-        });
-      }
-      try {
-        const token = await modelOptions.getEntraToken();
-        if (!token) {
-          return connectionTestResultSchema.parse({
-            ok: false,
-            code: "sign_in_unavailable",
-            message: "Microsoft Entra ID sign-in is unavailable.",
-          });
-        }
-        credential = { kind: "bearer", value: token };
-      } catch {
-        return connectionTestResultSchema.parse({
-          ok: false,
-          code: "sign_in_unavailable",
-          message: "Microsoft Entra ID sign-in failed.",
-        });
-      }
-    } else {
-      const draft = payload.draftKey?.trim();
-      const key = draft || (modelOptions.secretStore
-        ? await modelOptions.secretStore.getKey(endpointSecretKeyId(endpoint.id)).catch(() => null)
-        : null);
-      if (!key) {
-        return connectionTestResultSchema.parse({
-          ok: false,
-          code: "key_required",
-          message: "Enter an API key for this endpoint.",
-        });
-      }
-      credential = { kind: "apiKey", value: key };
+    const draft = payload.draftKey?.trim();
+    const key = draft || (modelOptions.secretStore
+      ? await modelOptions.secretStore.getKey(endpointSecretKeyId(endpoint.id)).catch(() => null)
+      : null);
+    if (!key) {
+      return connectionTestResultSchema.parse({
+        ok: false,
+        code: "key_required",
+        message: "Enter an API key for this endpoint.",
+      });
     }
     const result = await testCustomModelConnection(
       endpoint,
       model,
-      credential,
+      { kind: "apiKey", value: key },
       pinnedFetch,
       pinnedRequestOptions,
     );

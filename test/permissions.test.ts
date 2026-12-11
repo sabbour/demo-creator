@@ -15,7 +15,6 @@ const target = "https://example.test";
 
 async function makeUserData(): Promise<{ path: string; cleanup: () => Promise<void> }> {
   const directory = (await makeTestDirectory(undefined, ".permissions-data-")).path;
-  await mkdir(directory, { recursive: true });
   return {
     path: directory,
     cleanup: () => rm(directory, { recursive: true, force: true })

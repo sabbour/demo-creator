@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import test from "node:test";
 import path from "node:path";
 import { build } from "esbuild";
@@ -332,8 +332,8 @@ test("Component Pack editor caches images and lists dependencies once per render
 
 test("Component Pack Canvas rows use container-aware geometry without overlap", async () => {
   const browser = await chromium.launch({ headless: true });
-  const { path: artifactDirectory } = await makeTestDirectory(undefined, "pack-canvas-layout-");
-  await mkdir(artifactDirectory, { recursive: true });
+  const artifact = await makeTestDirectory(undefined, "pack-canvas-layout-");
+  const artifactDirectory = artifact.path;
   try {
     const page = await browser.newPage({ viewport: { width: 820, height: 1100 } });
     const bundle = await build({
@@ -549,6 +549,7 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
     });
   } finally {
     await browser.close();
+    await rm(artifactDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

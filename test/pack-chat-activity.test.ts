@@ -338,6 +338,7 @@ test("maps browser and Pack tools to human-readable labels, but not unknown tool
     assert.equal(trustedPackChatToolLabel(toolName), label);
   }
   assert.equal(trustedPackChatToolLabel("browser_snapshot"), "Inspecting shared page");
+  assert.equal(trustedPackChatToolLabel("browser_explore"), "Exploring shared page");
   assert.equal(trustedPackChatToolLabel("secret_internal_tool"), "Running tool");
   assert.equal(isKnownPackChatHostTool("secret_internal_tool"), false);
   assert.equal(trustedPackChatToolLabel(null), "Running tool");

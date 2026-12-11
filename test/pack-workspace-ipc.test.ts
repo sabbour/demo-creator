@@ -17,7 +17,6 @@ import { makeTestDirectory } from "./helpers.js";
 
 test("trusted IPC creates a saved workspace and opens its saved reference", async (t) => {
   const root = (await makeTestDirectory(undefined, "pack-ipc-")).path;
-  await mkdir(root, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
   const window = Object.assign(new EventEmitter(), {
@@ -37,7 +36,6 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
 
   await t.test("a delayed create failure cannot close the replacement workspace", async (t) => {
     const root = (await makeTestDirectory(undefined, "pack-ipc-race-")).path;
-    await mkdir(root, { recursive: true });
     t.after(() => rm(root, { recursive: true, force: true }));
     const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
     const window = Object.assign(new EventEmitter(), {
@@ -131,7 +129,6 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
   });
   await t.test("a delayed stale create save cannot commit after its owner closes", async (t) => {
     const root = (await makeTestDirectory(undefined, "pack-ipc-stale-save-")).path;
-    await mkdir(root, { recursive: true });
     t.after(() => rm(root, { recursive: true, force: true }));
     const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
     const window = Object.assign(new EventEmitter(), {

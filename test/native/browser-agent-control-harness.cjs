@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const net = require("node:net");
 const fs = require("node:fs");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 require("tsx/cjs");
 const { app, BrowserWindow } = require("electron");
@@ -49,7 +50,7 @@ async function run() {
     [{ fixtureDebugging: { port: await freePort() } }, false],
     [{ authorReference: true }, true]
   ]) {
-    const modeProfile = fs.mkdtempSync(path.join(repoRoot, "test", "browser-sso-profile-"));
+    const modeProfile = fs.mkdtempSync(path.join(tmpdir(), "browser-sso-profile-"));
     const modeHost = options
       ? new addon.WebView2Host(window.getNativeWindowHandle(), modeProfile, options)
       : new addon.WebView2Host(window.getNativeWindowHandle(), modeProfile);
@@ -67,7 +68,7 @@ async function run() {
       fs.rmSync(modeProfile, { recursive: true, force: true, maxRetries: 5 });
     }
   }
-  const profile = fs.mkdtempSync(path.join(repoRoot, "test", "browser-agent-control-profile-"));
+  const profile = fs.mkdtempSync(path.join(tmpdir(), "browser-agent-control-profile-"));
   const port = await freePort();
   const host = new addon.WebView2Host(window.getNativeWindowHandle(), profile,
     { authorReference: true, agentControlPort: port });

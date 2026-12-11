@@ -159,7 +159,6 @@ test("runtime dependency verification rejects a tampered transitive package", as
     await writeFile(path.join(base, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
     for (const name of ["react-dom", "react", "scheduler"]) {
       const directory = path.join(base, "node_modules", name);
-      await mkdir(directory, { recursive: true });
       await cp(path.join(process.cwd(), "node_modules", name, "package.json"), path.join(directory, "package.json"));
     }
     await verifyPackRuntimeDependencyGraph(base, ["react-dom"]);

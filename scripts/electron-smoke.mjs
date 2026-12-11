@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { stringify as stringifyYaml } from "yaml";
 
@@ -22,8 +23,8 @@ const packagedExecutable = packagedArgumentIndex < 0
 if (packagedExecutable) {
   await access(packagedExecutable);
 }
-const workspace = path.join(root, "test", `.electron-smoke-workspace-${smokeRunId}`);
-const artifactsDirectory = path.join(root, "test", "artifacts", `smoke-${smokeRunId}`);
+const workspace = path.join(tmpdir(), `.electron-smoke-workspace-${smokeRunId}`);
+const artifactsDirectory = path.join(tmpdir(), `demo-creator-smoke-artifacts-${smokeRunId}`);
 if (c2VisualOnly) {
   console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
 }
@@ -304,6 +305,7 @@ try {
   try {
     if ((await readFile(marker, "utf8")) === markerText) {
       await rm(workspace, { recursive: true, force: true });
+      await rm(artifactsDirectory, { recursive: true, force: true });
     }
   } catch (error) {
     if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {

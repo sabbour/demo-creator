@@ -1184,10 +1184,9 @@ export function computePackContentHash(manifestBytes: Uint8Array, files: readonl
   const tuples = [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
     .map((f) => [f.path, f.byteCount, f.sha256]);
   let version = 1;
-  try {
-    const manifest = parsePlainYaml(new TextDecoder("utf-8").decode(manifestBytes)) as { schemaVersion?: unknown };
-    if (manifest.schemaVersion === 3) version = 3;
-  } catch {}
+  const manifest = parsePlainYaml(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+  if (typeof manifest === "object" && manifest !== null &&
+      (manifest as { schemaVersion?: unknown }).schemaVersion === 3) version = 3;
   return sha256(utf8(JSON.stringify([version, sha256(manifestBytes), tuples])));
 }
 export function computePackContentHashV2IconCollection(

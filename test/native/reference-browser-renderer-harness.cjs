@@ -156,13 +156,10 @@ setInterval(async () => {
 }
 
 async function buildRendererHarnessFiles() {
-  const artifactRoot = path.join(repoRoot, "test", "artifacts");
-  fs.mkdirSync(artifactRoot, { recursive: true });
-  const runDirectory = path.join(
-    artifactRoot,
-    `reference-browser-renderer-${new Date().toISOString().replace(/[-:.TZ]/g, "")}-${process.pid}`
-  );
-  fs.mkdirSync(runDirectory, { recursive: false });
+  const runDirectory = fs.mkdtempSync(path.join(
+    require("node:os").tmpdir(),
+    "reference-browser-renderer-",
+  ));
   const preloadPath = path.join(runDirectory, "preload.cjs");
   const rendererPath = path.join(runDirectory, "renderer.js");
   const htmlPath = path.join(runDirectory, "renderer.html");
@@ -201,6 +198,7 @@ async function run() {
   let localFixtureRequestCount = 0;
   let loopbackDebugOperations = 0;
   let taskActive = true;
+  let harnessDirectory;
   let lastCloseResult;
   let savedPageFixture;
   let savedProjectDirectory;
@@ -733,6 +731,7 @@ async function run() {
 
   try {
     const { htmlPath, preloadPath } = await buildRendererHarnessFiles();
+    harnessDirectory = path.dirname(preloadPath);
     savedPageFixture = await startSavedPageFixture();
     projectStore = new ProjectStore();
     projectOwnerResolver = new ProjectReferenceOwnerResolverV3(projectStore);
@@ -1136,6 +1135,10 @@ async function run() {
   }
 
   async function cleanupLocalHarnessResources() {
+    if (harnessDirectory) {
+      await fs.promises.rm(harnessDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      harnessDirectory = undefined;
+    }
     if (savedPageFixture?.server.listening) {
       await new Promise((resolve) => savedPageFixture.server.close(() => resolve()));
     }

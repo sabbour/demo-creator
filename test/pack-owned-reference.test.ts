@@ -48,7 +48,6 @@ function makeCapture(
 
 test("saved Pack reference resolves only for its current workspace owner", async (t) => {
   const directory = (await makeTestDirectory(undefined, "pack-ref-")).path;
-  await mkdir(directory, { recursive: true });
   const root = await realpath(directory);
   t.after(() => rm(root, { recursive: true, force: true }));
   const ownerWindow = window();
@@ -134,7 +133,6 @@ test("saved Pack reference resolves only for its current workspace owner", async
 
 test("a saved Pack opens its references under the workspace owner", async (t) => {
   const directory = (await makeTestDirectory(undefined, "pack-create-ref-")).path;
-  await mkdir(directory, { recursive: true });
   const root = await realpath(directory);
   t.after(() => rm(root, { recursive: true, force: true }));
   const ownerWindow = window();
@@ -156,7 +154,6 @@ test("a saved Pack opens its references under the workspace owner", async (t) =>
 
   test("a failed late-reference save rolls back the reference and leaves the brief owner unchanged", async (t) => {
     const directory = (await makeTestDirectory(undefined, "pack-ref-save-fail-")).path;
-    await mkdir(directory, { recursive: true });
     const root = await realpath(directory);
     t.after(() => rm(root, { recursive: true, force: true }));
     const ownerWindow = window();

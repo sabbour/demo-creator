@@ -1,19 +1,22 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs/promises");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 
 async function launch() {
-  const run = path.join(root, "test-results", `video-tools-settings-smoke-${Date.now()}`);
-  await fs.mkdir(run, { recursive: true });
+  const run = await fs.mkdtemp(path.join(tmpdir(), "video-tools-settings-smoke-"));
   const env = { ...process.env, VIDEO_TOOLS_SMOKE: run };
   delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(require("electron"), [__filename], { cwd: root, env, stdio: "inherit" });
   const deadline = setTimeout(() => child.kill(), 90000);
   try { process.exitCode = await new Promise((resolve, reject) => {
     child.once("error", reject); child.once("exit", (code) => resolve(code ?? 1));
-  }); } finally { clearTimeout(deadline); }
+  }); } finally {
+    clearTimeout(deadline);
+    await fs.rm(run, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 }
 
 async function verify() {
@@ -23,7 +26,7 @@ async function verify() {
   const { registerVideoToolsIpc } = require("../src/main/video-tools-ipc.ts");
   const { isTrustedAppWindow } = require("../src/main/trusted-app-window.ts");
   const run = process.env.VIDEO_TOOLS_SMOKE;
-  assert.ok(run.startsWith(path.join(root, "test-results") + path.sep));
+  assert.ok(run.startsWith(tmpdir() + path.sep));
   app.setPath("userData", path.join(run, "profile"));
   const binaries = path.join(run, "author tools"); await fs.mkdir(binaries);
   for (const name of ["ffmpeg.exe", "ffprobe.exe"]) await fs.writeFile(path.join(binaries, name), `synthetic ${name}`);

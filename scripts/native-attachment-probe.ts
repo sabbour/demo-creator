@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { CopilotClient } from "@github/copilot-sdk";
 import { Resvg } from "@resvg/resvg-js";
@@ -8,7 +9,7 @@ import { clientOptions, runtimePaths, sessionOptions } from "../src/main/copilot
 
 const model = "gpt-6.1-sol";
 const docxBlobOnly = process.argv.includes("--docx-blob-only");
-const root = path.resolve("test-results");
+const root = path.join(tmpdir(), "demo-creator-native-attachment-probes");
 const oncePath = path.join(root, docxBlobOnly ? "native-attachment-docx-blob-authorized-20261105.lock.json"
   : "native-attachment-docx-video-authorized-20261105.lock.json");
 const runId = randomUUID();

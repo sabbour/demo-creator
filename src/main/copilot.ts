@@ -83,8 +83,10 @@ import { copilotErrorMessage, copilotRequestFailedMessage, copilotRuntimeFailedM
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import {
   CopilotDiagnostics,
+  createToolArgumentFingerprintKey,
   DiagnosticLoggingError,
   diagnosticLoggingNotices,
+  fingerprintToolArguments,
   sanitizeCopilotUpstreamMessage,
   type ToolCallDiagnostic
 } from "./copilot-diagnostics.js";
@@ -157,6 +159,13 @@ export interface DraftSession {
   onMessageDelta?(listener: (delta: string) => void): () => void;
   onPackActivity?(listener: (update: PackChatActivityUpdate) => void): () => void;
   onToolCall?(listener: (call: ToolCallDiagnostic) => void): () => void;
+  onToolEvent?(listener: (event: {
+    phase: "start" | "end";
+    toolCallId: string;
+    toolName: string;
+    argumentFingerprint?: string;
+    success?: boolean;
+  }) => void): () => void;
   canvasSession?: CanvasSessionTransport;
   agentTaskSession?: AgentTaskSession;
   getActiveAccount?(): Promise<unknown>;
@@ -214,8 +223,8 @@ export function customModelChoice(
   const missingBase = (model.capabilities.structuredOutput ||
     model.capabilities.toolCalling ||
     Boolean(reasoningEfforts.length)) && !model.modelId;
-  const unavailableReason = !keyAvailable && endpoint.auth === "apiKey"
-    ? `Save an API key for ${endpoint.name}.`
+  const unavailableReason = !keyAvailable
+      ? `Save an API key for ${endpoint.name}.`
     : missingBase
       ? "Declare a supported base model ID for tools, structured output, or reasoning."
       : undefined;
@@ -254,7 +263,7 @@ export function mapCustomModelBinding(
   key: string | null,
   relay?: { baseUrl: string; token: string; revoke(): void },
 ): CustomModelBinding {
-  if (endpoint.auth === "apiKey" && !key) {
+  if (!key) {
     throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
   }
   const approvedDestination = new URL(endpoint.baseUrl);
@@ -273,10 +282,7 @@ export function mapCustomModelBinding(
     type: endpoint.type,
     ...(endpoint.wireApi ? { wireApi: endpoint.wireApi } : {}),
     baseUrl,
-    ...(endpoint.auth === "apiKey" && localKey ? { apiKey: localKey } : {}),
-    ...(endpoint.auth === "entra" && localKey ? {
-      bearerTokenProvider: async () => localKey,
-    } : {}),
+    ...(localKey ? { apiKey: localKey } : {}),
   };
   const providerModel: CustomModelBinding["providerModel"] = {
     id: model.id,
@@ -685,10 +691,19 @@ export class CopilotService {
             },
             get workspacePath() { return session.workspacePath; },
             onToolCall: (listener: (call: ToolCallDiagnostic) => void) => {
-              const started = new Map<string, { toolName: string; at: number }>();
+              const started = new Map<string, {
+                toolName: string;
+                at: number;
+                argumentFingerprint: string;
+              }>();
+              const fingerprintKey = createToolArgumentFingerprintKey();
               const unsubscribes = [
                 session.on("tool.execution_start", (event) => {
-                  started.set(event.data.toolCallId, { toolName: event.data.toolName, at: Date.now() });
+                  started.set(event.data.toolCallId, {
+                    toolName: event.data.toolName,
+                    at: Date.now(),
+                    argumentFingerprint: fingerprintToolArguments(fingerprintKey, event.data.arguments),
+                  });
                 }),
                 session.on("tool.execution_complete", (event) => {
                   const start = started.get(event.data.toolCallId);
@@ -700,6 +715,8 @@ export class CopilotService {
                     errorCode: event.data.error?.code,
                     error: sanitizeCopilotUpstreamMessage(event.data.error?.message),
                     resultChars: event.data.result?.content?.length ?? event.data.error?.message?.length ?? 0,
+                    toolCallId: event.data.toolCallId,
+                    argumentFingerprint: start?.argumentFingerprint,
                   });
                 }),
               ];
@@ -708,6 +725,37 @@ export class CopilotService {
                 for (const unsubscribe of unsubscribes) {
                   try { unsubscribe(); } catch { /* Best-effort unsubscribe during teardown. */ }
                 }
+              };
+            },
+            onToolEvent: (listener) => {
+              const fingerprintKey = createToolArgumentFingerprintKey();
+              const names = new Map<string, string>();
+              const unsubscribes = [
+                session.on("tool.execution_start", (event) => {
+                  names.set(event.data.toolCallId, event.data.toolName);
+                  listener({
+                    phase: "start",
+                    toolCallId: event.data.toolCallId,
+                    toolName: event.data.toolName,
+                    argumentFingerprint: fingerprintToolArguments(
+                      fingerprintKey,
+                      event.data.arguments,
+                    ),
+                  });
+                }),
+                session.on("tool.execution_complete", (event) => {
+                  listener({
+                    phase: "end",
+                    toolCallId: event.data.toolCallId,
+                    toolName: names.get(event.data.toolCallId) ?? "unknown",
+                    success: Boolean(event.data.success),
+                  });
+                  names.delete(event.data.toolCallId);
+                }),
+              ];
+              return () => {
+                names.clear();
+                for (const unsubscribe of unsubscribes) unsubscribe();
               };
             },
             getActiveAccount: () => session.rpc.accounts.get({ query: { kind: "activeAccount" } }),
@@ -837,6 +885,17 @@ export class CopilotService {
     tools: Tool[] = [],
     agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
   ): Promise<{ options: SessionConfig; revoke(): void }> {
+    const choice = this.modelChoices.get(modelId) as ExtendedModelChoice | undefined;
+    if (choice?.customEndpointId) {
+      if (choice.unavailableReason) {
+        throw new Error(`${choice.unavailableReason} No request was sent.`);
+      }
+      assertCustomModelCapabilities(choice, {
+        structuredOutput: true,
+        toolCalling: tools.length > 0,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      });
+    }
     const binding = await this.resolveCustomModelBinding(modelId);
     return {
       options: sessionOptions(
@@ -2147,7 +2206,8 @@ export class CopilotService {
 
   isModelAvailable(modelId: string): boolean {
     return !this.readinessPromise && !isRouterModel(modelId) &&
-      this.client !== undefined && this.readyModels.has(modelId);
+      this.client !== undefined && this.readyModels.has(modelId) &&
+      !this.modelChoices.get(modelId)?.unavailableReason;
   }
 
   private async resolveCustomModelBinding(modelId: string): Promise<CustomModelBinding | undefined> {
@@ -2168,9 +2228,6 @@ export class CopilotService {
       throw new Error("The saved custom model was removed. Choose a Copilot model. No request was sent.");
     }
     const key = await this.customModelSettings.getKey(endpoint.id);
-    if (endpoint.auth === "entra") {
-      return mapCustomModelBinding(endpoint, model, key);
-    }
     if (!key) throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
     const relay = await this.customModelSettings.createRelay(endpoint.id, key);
     try {
@@ -2676,6 +2733,7 @@ export class CopilotService {
   }
 
   async runDirectorTurn(options: {
+    taskName?: "director-coordinate" | "director-monitor";
     modelId: string;
     systemInstructions: string;
     agentProfilePrompt: string;
@@ -2684,6 +2742,22 @@ export class CopilotService {
     skillDirectories: string[];
     enableSkills: boolean;
   }): Promise<{ coordinateSucceeded: boolean }> {
+    const requestId = randomUUID();
+    const startedAt = performance.now();
+    const lifecycle = {
+      runId: requestId,
+      requestId,
+      role: options.taskName ?? "director-coordinate",
+      modelId: options.modelId,
+    };
+    void this.diagnostics.recordLifecycle("copilot-request-start", {
+      ...lifecycle,
+      phase: "queued",
+      monotonicMs: 0,
+    }).catch(() => undefined);
+    let endReason = "success";
+    let firstModelEvent = false;
+    let lastModelEventAt: number | undefined;
     await this.waitForRequestIdle();
     if (!this.readinessSnapshot.ready) {
       throw new Error("Copilot is not ready.");
@@ -2717,7 +2791,6 @@ export class CopilotService {
           customBinding,
         ),
       );
-      const requestId = randomUUID();
       let coordinateSucceeded = false;
       const diagnosticWrites: Promise<void>[] = [];
       const unsubscribeToolCalls = session.onToolCall?.((call) => {
@@ -2725,21 +2798,77 @@ export class CopilotService {
           coordinateSucceeded = true;
         }
         diagnosticWrites.push(this.diagnostics.recordToolCall(requestId, call, {
-          taskName: "director-coordinate",
+          taskName: options.taskName ?? "director-coordinate",
           modelId: options.modelId,
         }));
       });
-      if (session.sendAndWaitUnstructured) {
-        await session.sendAndWaitUnstructured(options.prompt, 60_000);
-      } else {
-        await session.sendAndWait(options.prompt, z.unknown(), 60_000);
+      const unsubscribeUsage = session.on?.("assistant.usage", (event) => {
+        const data = event.data as Record<string, unknown>;
+        const usage: Record<string, number | null | string> = {
+          providerCallId: typeof data.apiCallId === "string" ? data.apiCallId : "unavailable",
+        };
+        for (const [source, target] of [
+          ["inputTokens", "inputTokens"], ["outputTokens", "outputTokens"],
+          ["cacheReadTokens", "cachedInputTokens"], ["reasoningTokens", "reasoningTokens"],
+        ] as const) {
+          const value = data[source];
+          usage[target] = typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+            ? value
+            : null;
+        }
+        void this.diagnostics.recordLifecycle("copilot-model-usage", {
+          ...lifecycle,
+          ...usage,
+          monotonicMs: performance.now() - startedAt,
+        }).catch(() => undefined);
+      });
+      const recordFirstModelEvent = (event: { type: string }) => {
+        const timestamp = performance.now();
+        lastModelEventAt = timestamp;
+        if (firstModelEvent) return;
+        firstModelEvent = true;
+        void this.diagnostics.recordLifecycle("copilot-request-first-model-event", {
+          ...lifecycle,
+          modelEvent: event.type,
+          monotonicMs: timestamp - startedAt,
+        }).catch(() => undefined);
+      };
+      const unsubscribeTurnStart = session.on?.("assistant.turn_start", recordFirstModelEvent);
+      const unsubscribeMessageStart = session.on?.("assistant.message_start", recordFirstModelEvent);
+      const unsubscribeMessageDelta = session.on?.("assistant.message_delta", recordFirstModelEvent);
+      void this.diagnostics.recordLifecycle("copilot-request-dispatch", {
+        ...lifecycle,
+        monotonicMs: performance.now() - startedAt,
+      }).catch(() => undefined);
+      try {
+        if (session.sendAndWaitUnstructured) {
+          await session.sendAndWaitUnstructured(options.prompt, 60_000);
+        } else {
+          await session.sendAndWait(options.prompt, z.unknown(), 60_000);
+        }
+      } finally {
+        unsubscribeUsage?.();
+        unsubscribeTurnStart?.();
+        unsubscribeMessageStart?.();
+        unsubscribeMessageDelta?.();
       }
       unsubscribeToolCalls?.();
       await Promise.allSettled(diagnosticWrites);
       return { coordinateSucceeded };
+    } catch (error) {
+      endReason = "failed";
+      throw error;
     } finally {
       await session?.disconnect().catch(() => {});
       await rm(paths.root, { recursive: true, force: true }).catch(() => {});
+      void this.diagnostics.recordLifecycle("copilot-request-end", {
+        ...lifecycle,
+        endReason,
+        durationMs: performance.now() - startedAt,
+        firstModelEvent,
+        ...(lastModelEventAt === undefined ? {}
+          : { lastModelEventAgoMs: performance.now() - lastModelEventAt }),
+      }).catch(() => undefined);
     }
   }
 
@@ -2875,15 +3004,34 @@ export class CopilotService {
 
     const client = this.client;
     const runId = randomUUID();
+    const requestQueuedAt = performance.now();
+    const diagnosticBase = {
+      runId,
+      requestId: activityRequestId ?? runId,
+      ...(taskName ? { role: taskName } : {}),
+      modelId,
+      ...(packId ? { parentRequestId: packId } : {}),
+    };
+    void this.diagnostics.recordLifecycle("copilot-request-start", {
+      ...diagnosticBase,
+      phase: "queued",
+      monotonicMs: 0,
+    }).catch(() => undefined);
     let sessionRoot = path.join(this.userDataDirectory, "copilot-m1", "sessions", runId);
     let workDirectory = path.join(sessionRoot, "work");
     let configDirectory = path.join(sessionRoot, "config");
     let session: DraftSession | undefined;
     let generationError: unknown;
     let generationFailed = false;
+    let dispatchStarted = false;
+    let firstModelEvent = false;
+    let lastModelEventAt: number | undefined;
+    let requestEndReason = "success";
     let unsubscribe: (() => void) | undefined;
     let unsubscribeActivity: (() => void) | undefined;
     let unsubscribeToolCalls: (() => void) | undefined;
+    let unsubscribeToolEvents: (() => void) | undefined;
+    let unsubscribeDiagnostics: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
     let requestPackToolContext: {
@@ -3174,6 +3322,49 @@ export class CopilotService {
         }
       }, () => {});
       session = await Promise.race([creating, interrupted]);
+      unsubscribeDiagnostics = session.on?.("assistant.usage", (event) => {
+        const data = event.data as Record<string, unknown>;
+        const usage: Record<string, number | null | string> = {};
+        for (const [source, target] of [
+          ["inputTokens", "inputTokens"], ["outputTokens", "outputTokens"],
+          ["cacheReadTokens", "cachedInputTokens"], ["cacheWriteTokens", "cachedInputWriteTokens"],
+          ["reasoningTokens", "reasoningTokens"],
+        ] as const) {
+          const value = data[source];
+          usage[target] = typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+            ? value
+            : null;
+        }
+        void this.diagnostics.recordLifecycle("copilot-model-usage", {
+          ...diagnosticBase,
+          ...usage,
+          providerCallId: typeof data.apiCallId === "string" ? data.apiCallId : "unavailable",
+          monotonicMs: performance.now() - requestQueuedAt,
+        }).catch(() => undefined);
+      });
+      const noteModelEvent = (event: { type: string }) => {
+        if (!dispatchStarted) return;
+        const now = performance.now();
+        lastModelEventAt = now;
+        if (!firstModelEvent) {
+          firstModelEvent = true;
+          void this.diagnostics.recordLifecycle("copilot-request-first-model-event", {
+            ...diagnosticBase,
+            modelEvent: event.type,
+            monotonicMs: now - requestQueuedAt,
+          }).catch(() => undefined);
+        }
+      };
+      const unsubscribeTurnStart = session.on?.("assistant.turn_start", noteModelEvent);
+      const unsubscribeMessageStart = session.on?.("assistant.message_start", noteModelEvent);
+      const unsubscribeMessageDelta = session.on?.("assistant.message_delta", noteModelEvent);
+      const detachDiagnostics = unsubscribeDiagnostics;
+      unsubscribeDiagnostics = () => {
+        detachDiagnostics?.();
+        unsubscribeTurnStart?.();
+        unsubscribeMessageStart?.();
+        unsubscribeMessageDelta?.();
+      };
       if (customModelBinding) {
         this.customBindingReleases.set(session, customModelBinding.revoke);
       }
@@ -3206,6 +3397,31 @@ export class CopilotService {
           this.packToolTimeoutListener?.();
           this.abortForPendingOriginApproval(call.error);
         }
+      });
+      const toolStarts = new Map<string, number>();
+      unsubscribeToolEvents = session.onToolEvent?.((event) => {
+        const timestamp = performance.now();
+        if (event.phase === "start") {
+          toolStarts.set(event.toolCallId, timestamp);
+          void this.diagnostics.recordLifecycle("copilot-tool-start", {
+            ...diagnosticBase,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            ...(event.argumentFingerprint ? { argumentFingerprint: event.argumentFingerprint } : {}),
+            monotonicMs: timestamp - requestQueuedAt,
+          }).catch(() => undefined);
+          return;
+        }
+        const started = toolStarts.get(event.toolCallId);
+        toolStarts.delete(event.toolCallId);
+        void this.diagnostics.recordLifecycle("copilot-tool-end", {
+          ...diagnosticBase,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          success: event.success === true,
+          durationMs: started === undefined ? -1 : timestamp - started,
+          monotonicMs: timestamp - requestQueuedAt,
+        }).catch(() => undefined);
       });
       if (agentMismatchError) {
         throw agentMismatchError;
@@ -3309,6 +3525,11 @@ export class CopilotService {
         throw new Error("This SDK session has no verified attachment route. No request was sent.");
       }
       beforeDispatch?.();
+      dispatchStarted = true;
+      void this.diagnostics.recordLifecycle("copilot-request-dispatch", {
+        ...diagnosticBase,
+        monotonicMs: performance.now() - requestQueuedAt,
+      }).catch(() => undefined);
       const grammarBudget = responseGrammarBudget(browserTools);
       const result = await Promise.race([interrupted, attachments.length
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
@@ -3342,6 +3563,7 @@ export class CopilotService {
       return normalized;
     } catch (error) {
       generationFailed = true;
+      requestEndReason = this.abortRequested ? "cancelled" : "failed";
       const explained = explainFailureWithLastToolError(error, lastToolFailure);
       generationError = explained;
       throw explained;
@@ -3354,7 +3576,9 @@ export class CopilotService {
       this.rejectActiveForPendingOriginApproval = undefined;
       try { unsubscribe?.(); } catch (error) { cleanupErrors.push(error); }
       try { unsubscribeActivity?.(); } catch (error) { cleanupErrors.push(error); }
+      try { unsubscribeDiagnostics?.(); } catch (error) { cleanupErrors.push(error); }
       try { unsubscribeToolCalls?.(); } catch (error) { cleanupErrors.push(error); }
+      try { unsubscribeToolEvents?.(); } catch (error) { cleanupErrors.push(error); }
       if (this.activeSession === session) {
         this.activeSession = undefined;
       }
@@ -3400,6 +3624,14 @@ export class CopilotService {
       this.requestInFlight = false;
       this.browserRequestLifecycleListener?.(false);
       this.activeRequestUsesBrowserTools = false;
+      void this.diagnostics.recordLifecycle("copilot-request-end", {
+        ...diagnosticBase,
+        endReason: requestEndReason,
+        durationMs: performance.now() - requestQueuedAt,
+        firstModelEvent: firstModelEvent,
+        ...(lastModelEventAt === undefined ? {}
+          : { lastModelEventAgoMs: performance.now() - lastModelEventAt }),
+      }).catch(() => undefined);
       if (requestPackActivity &&
           this.activePackActivity === requestPackActivity) {
         delete this.activePackActivity;

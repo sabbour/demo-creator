@@ -4,6 +4,7 @@ import type { BuildOptions, BuildResult, Plugin } from "esbuild";
 import {
   packLimitsV1,
   packRuntimeProfileV1,
+  packInventoryContainsCapturePixels,
   packStaticImportsV1,
   type PackBuildResultV1,
   type PackFileV1,
@@ -669,11 +670,18 @@ export class PackBuildService {
     build: { result: PackBuildResultV1; entries?: Map<string, string> } | null,
   ): PackDraftPackageV1 {
     const buildRoles = new Set(["built-js", "built-css", "source-map"]);
-    const files = input.files.filter((file) => !file.path.startsWith("checks/") && !buildRoles.has(
-      input.manifest.files.find((record) => record.path === file.path)?.role ?? "",
-    ));
+    const convertLegacy = input.manifest.schemaVersion === 1;
+    const removedPixelPaths = new Set(input.manifest.files.filter((record) =>
+      packInventoryContainsCapturePixels([record])).map((record) => record.path));
+    const files = input.files.filter((file) =>
+      !file.path.startsWith("checks/") &&
+      !(convertLegacy && removedPixelPaths.has(file.path)) &&
+      !buildRoles.has(input.manifest.files.find((record) =>
+        record.path === file.path)?.role ?? ""));
     const inventory = input.manifest.files.filter((record) =>
-      !record.path.startsWith("checks/") && !buildRoles.has(record.role));
+      !record.path.startsWith("checks/") &&
+      !(convertLegacy && removedPixelPaths.has(record.path)) &&
+      !buildRoles.has(record.role));
     for (const output of outputs) {
       files.push({ path: output.path, bytes: output.bytes });
       inventory.push(this.fileRecord(output.path, outputRole(output.path)!, output.bytes));
@@ -710,11 +718,21 @@ export class PackBuildService {
       build: result,
     }, this.sha256);
     const currentValidation = validation.map((record) => ({ ...record, inputHashes }));
+    const references = convertLegacy
+      ? input.manifest.references.map((reference) => {
+        if (!("filePath" in reference) ||
+            !removedPixelPaths.has(reference.filePath)) return reference;
+        const { filePath: _filePath, ...metadata } = reference;
+        return { ...metadata, schemaVersion: 3 as const };
+      })
+      : input.manifest.references;
     const manifest = validatePackManifestForFormat({
       ...input.manifest,
+      ...(convertLegacy ? { schemaVersion: 3, kind: "component-pack" } : {}),
       status: "draft",
       components,
       files: inventory,
+      references,
       validation: currentValidation,
       build: result,
       blockedReasons: currentValidation.filter((record) => record.status !== "passing").map((record) => record.reason!),

@@ -25,6 +25,7 @@ export function sanitizePackChatSkillName(skillName: unknown): string | undefine
 
 const trustedToolLabels: Record<string, string> = {
   browser_snapshot: "Inspecting shared page",
+  browser_explore: "Exploring shared page",
   canvas_list_capabilities: "Inspecting Canvas actions",
   canvas_get_state: "Reading Canvas state",
   canvas_invoke_action: "Updating Canvas",

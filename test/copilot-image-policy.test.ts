@@ -129,7 +129,6 @@ class FakeImageClient implements DraftClient {
 
 async function readyService(models: ModelInfo[]) {
   const directory = (await makeTestDirectory(undefined, "copilot-image-policy-")).path;
-  await mkdir(directory, { recursive: true });
   const client = new FakeImageClient(models);
   const service = new CopilotService(directory, () => client);
   assert.equal((await service.check()).ready, true);

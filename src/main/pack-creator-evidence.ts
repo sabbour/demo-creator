@@ -64,7 +64,6 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
     const selected = new Map(sourceReceipts.map((receipt) => [receipt.evidenceId, receipt]));
     if (draft.manifest.schemaVersion === 3) return;
     for (const receipt of draft.manifest.references) {
-      if (receipt.schemaVersion === 3) continue;
       if (!("filePath" in receipt) || !receipt.filePath) continue;
       const bytes = files.get(receipt.filePath);
       const file = draft.manifest.files.find((entry) => entry.path === receipt.filePath);

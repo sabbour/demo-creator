@@ -14,7 +14,11 @@ import {
   type PackComponentFidelityResultV1,
   type PackPatternFidelityResultV1,
 } from "../shared/pack-creator.js";
-import { componentCoverageMessage, componentPackCoverage } from "../shared/pack-component-coverage.js";
+import {
+  componentCoverageMessage,
+  componentFidelityInputKey,
+  componentPackCoverage,
+} from "../shared/pack-component-coverage.js";
 import { buildPackConsumerKit } from "../shared/pack-consumer.js";
 import {
   packFindingSchemaV1,
@@ -1314,6 +1318,7 @@ export class PackCreatorService {
     const candidateId = this.snapshot.candidate?.candidateId ?? makeId("candidate");
     const candidateRevision = (this.snapshot.candidate?.revision ?? -1) + 1;
     const contentHash = computePackCandidateHash(output, this.sha256);
+    const priorSnapshot = this.snapshot;
     const draftPackage = buildDraftPackage(
       output,
       candidateId,
@@ -1321,16 +1326,25 @@ export class PackCreatorService {
       this.evidenceMaterials,
       this.sha256,
     );
-    this.draftPackage = draftPackage;
-    this.setSnapshot({
+    const nextBase = {
       ...this.snapshot,
       revision: this.snapshot.revision + 1,
       candidate: { candidateId, revision: candidateRevision, contentHash, output },
+    };
+    this.draftPackage = draftPackage;
+    const fidelity = (priorSnapshot.fidelity ?? []).filter((result) =>
+      result.inputKey === componentFidelityInputKey(nextBase, result));
+    const patternFidelity = (priorSnapshot.patternFidelity ?? []).filter((result) =>
+      result.inputKey === componentFidelityInputKey(nextBase, result));
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: nextBase.revision,
+      candidate: nextBase.candidate,
       build: null,
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: output.findings,
-      fidelity: [],
-      patternFidelity: [],
+      fidelity,
+      patternFidelity,
       consumerCheck: this.snapshot.consumerCheck ?? null,
     });
     return this.currentSnapshot();
@@ -1402,8 +1416,8 @@ export class PackCreatorService {
         revision: this.snapshot.revision + 1,
         build: outcome.result,
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
-        fidelity: [],
-        patternFidelity: [],
+        fidelity: this.snapshot.fidelity ?? [],
+        patternFidelity: this.snapshot.patternFidelity ?? [],
         consumerCheck: this.snapshot.consumerCheck ?? null,
         findings: outcome.result.status === "succeeded"
           ? priorFindings
@@ -1438,13 +1452,13 @@ export class PackCreatorService {
       }
     } else {
       const coverage = componentPackCoverage(this.snapshot);
-      const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+      const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
       if (this.snapshot.build?.status === "succeeded") {
         await this.requireConsumerCheck(binding, signal);
       }
     }
-    // The comparisons belong to this build. Recompiling would clear them.
+    // Exact comparison results are reusable across builds when their inputs did not change.
     if (this.snapshot.build?.status === "succeeded") return this.currentSnapshot();
     if (!previewOnly) {
       throw new PackCreatorError("build-failure", "Build the isolated preview and compare its fidelity before completing the Pack.");
@@ -1838,6 +1852,7 @@ export class PackCreatorService {
         ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
         : null),
       comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(this.snapshot, input),
     };
     const nextFidelity = [
       ...(this.snapshot.fidelity ?? []).filter((entry) =>
@@ -2030,6 +2045,7 @@ export class PackCreatorService {
           : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`)
         : null),
       comparedAt: new Date().toISOString(),
+      inputKey: componentFidelityInputKey(this.snapshot, input),
     };
     this.publishDraftAndSnapshot(draftPackage, {
       ...this.snapshotAfterDraftRevision(),
@@ -2140,7 +2156,7 @@ export class PackCreatorService {
     const blockers: string[] = [];
     if (this.snapshot.coveragePlan) {
       const coverage = componentPackCoverage(this.snapshot);
-      if (coverage.blockers.length || coverage.fidelityMissing.length) {
+      if (coverage.blockers.length || coverage.fidelityMissing.length || coverage.residualGaps.length) {
         blockers.push("Complete the Component Pack coverage checklist before library acceptance.");
       }
     }
@@ -2210,7 +2226,7 @@ export class PackCreatorService {
     }
     if (this.snapshot.coveragePlan) {
       const coverage = componentPackCoverage(this.snapshot);
-      const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+      const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
     }
     if (!this.dependencies.library) {

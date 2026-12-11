@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs/promises");
+const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { parse, stringify } = require("yaml");
 
@@ -58,10 +59,11 @@ async function launch() {
   const verifyOnly = verifyIndex !== -1;
   assert.ok(verifyOnly || process.argv.includes("--authorize-one-synthetic-send"),
     "This live test requires explicit authorization for one synthetic send.");
-  await fs.mkdir(path.join(root, "test-results"), { recursive: true });
+  const tempRoot = path.join(tmpdir(), "demo-creator-live-tests");
+  await fs.mkdir(tempRoot, { recursive: true });
   const run = verifyOnly ? path.resolve(process.argv[verifyIndex + 1])
-    : path.join(root, "test-results", `m1b-live-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`);
-  assert.ok(run.startsWith(path.join(root, "test-results") + path.sep));
+    : await fs.mkdtemp(path.join(tempRoot, "m1b-live-"));
+  assert.ok(verifyOnly || run.startsWith(tempRoot + path.sep));
   if (!verifyOnly) {
     await fs.mkdir(run, { recursive: false });
     await fs.mkdir(path.join(run, "project"));
@@ -95,7 +97,7 @@ async function runElectron() {
   const { app, BrowserWindow, dialog, ipcMain } = require("electron");
   const { CopilotClient } = require("@github/copilot-sdk");
   const run = process.env.DEMO_CREATOR_LIVE_TEST_RUN;
-  assert.ok(run && run.startsWith(path.join(root, "test-results") + path.sep));
+  assert.ok(run && (run.startsWith(tmpdir() + path.sep) || run.startsWith(root + path.sep)));
   const profile = path.join(run, "user-data");
   const projectFile = path.join(run, "project", "demo.yaml");
   const verifyOnly = process.env.DEMO_CREATOR_LIVE_TEST_VERIFY_ONLY === "1";

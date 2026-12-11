@@ -2,11 +2,11 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { CustomModelProviderType } from "../shared/app-settings.js";
 import {
-  createPinnedFetch,
+  createPinnedStreamRequest,
   EndpointSecurityError,
   normalizeModelEndpointBaseUrl,
-  type PinnedFetch,
   type PinnedRequestOptions,
+  type PinnedStreamRequest,
 } from "./model-endpoint-security.js";
 
 export interface RelaySessionConfig {
@@ -57,10 +57,10 @@ export class ModelEndpointRelay {
   private server: http.Server | undefined;
   private port: number | undefined;
   private readonly sessions = new Map<string, ActiveRelaySession>();
-  private readonly pinnedFetch: PinnedFetch;
+  private readonly pinnedStream: PinnedStreamRequest;
 
-  constructor(pinnedFetch: PinnedFetch = createPinnedFetch()) {
-    this.pinnedFetch = pinnedFetch;
+  constructor(pinnedStream: PinnedStreamRequest = createPinnedStreamRequest()) {
+    this.pinnedStream = pinnedStream;
   }
 
   async start(): Promise<void> {
@@ -200,24 +200,54 @@ export class ModelEndpointRelay {
     }
 
     const upstreamUrl = `${session.normalizedBaseUrl}${suffixPath}`;
+    const abortController = new AbortController();
+    const cancelUpstream = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    req.on("aborted", cancelUpstream);
+    res.on("close", cancelUpstream);
+
     try {
-      const upstreamRes = await this.pinnedFetch(upstreamUrl, {
+      const upstreamRes = await this.pinnedStream(upstreamUrl, {
         ...session.config.pinnedRequestOptions,
         providerKind: session.config.providerType,
         method,
         headers: upstreamHeaders,
+        signal: abortController.signal,
         ...(bodyBuffer.length > 0 ? { body: bodyBuffer } : {}),
       });
-      const responseHeaders: Record<string, string> = {};
+      if (abortController.signal.aborted) {
+        upstreamRes.destroy();
+        return;
+      }
+      const responseHeaders: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (!v) continue;
         const lower = k.toLowerCase();
-        if (lower === "transfer-encoding" || lower === "connection" || lower === "content-length") continue;
-        responseHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
+        if (lower === "transfer-encoding" || lower === "connection") continue;
+        responseHeaders[k] = v;
       }
       res.writeHead(upstreamRes.status, responseHeaders);
-      res.end(upstreamRes.bodyText);
+      const onDisconnect = () => {
+        upstreamRes.destroy();
+      };
+      res.once("close", onDisconnect);
+      upstreamRes.stream.once("error", () => {
+        res.off("close", onDisconnect);
+        if (!res.writableEnded) {
+          res.destroy();
+        }
+      });
+      upstreamRes.stream.once("end", () => {
+        res.off("close", onDisconnect);
+      });
+      upstreamRes.stream.pipe(res);
     } catch (error) {
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
       const status =
         error instanceof EndpointSecurityError && error.code === "forbidden_destination" ? 403 : 502;
       const code = error instanceof EndpointSecurityError ? error.code : "provider_unavailable";

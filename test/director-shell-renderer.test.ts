@@ -2225,7 +2225,6 @@ test("Director hierarchy status markers render as 12 pixel round dots in Chromiu
         bundle: true, write: false, platform: "browser", format: "iife", globalName: "HierarchyFixture",
     });
     const { path: profile } = await makeTestDirectory(undefined, "director-hierarchy-");
-    await mkdir(profile, { recursive: true });
     try {
         const browser = await chromium.launchPersistentContext(profile, {
             executablePath: edge, headless: true,
@@ -2286,7 +2285,6 @@ test("Pack delete confirmations use a full readable row at narrow and wide sizes
     return;
   }
   const { path: profile } = await makeTestDirectory(undefined, "pack-delete-layout-");
-  await mkdir(profile, { recursive: true });
   try {
     const browser = await chromium.launchPersistentContext(profile, {
       executablePath: edge, headless: true,

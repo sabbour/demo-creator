@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, unlink, writeFile } from "node:fs/promises";
 import { Session } from "node:inspector";
@@ -342,11 +343,13 @@ export function copilotDiagnostic(
 
 export interface ToolCallDiagnostic {
   toolName: string;
+  toolCallId?: string | undefined;
   durationMs: number;
   success: boolean;
   errorCode?: string | undefined;
   error?: string | undefined;
   resultChars: number;
+  argumentFingerprint?: string | undefined;
 }
 
 export function toolCallDiagnostic(
@@ -356,12 +359,16 @@ export function toolCallDiagnostic(
 ) {
   const toolName = sanitizeDiagnosticIdentifier(call.toolName);
   const errorCode = sanitizeDiagnosticIdentifier(call.errorCode);
+  const toolCallId = sanitizeDiagnosticIdentifier(call.toolCallId);
   const error = typeof call.error === "string"
     ? sanitizePackChatActivityText(call.error, 300)
     : undefined;
   const taskName = sanitizeDiagnosticIdentifier(metadata.taskName);
   const modelId = sanitizeDiagnosticIdentifier(metadata.modelId);
   const count = (value: number) => Number.isSafeInteger(value) && value >= 0 ? value : -1;
+  const argumentFingerprint = /^[0-9a-f]{64}$/u.test(call.argumentFingerprint ?? "")
+    ? call.argumentFingerprint
+    : undefined;
   return {
     timestamp: new Date().toISOString(),
     event: "copilot-tool-call" as const,
@@ -370,12 +377,76 @@ export function toolCallDiagnostic(
     ...(taskName ? { taskName } : {}),
     ...(modelId ? { modelId } : {}),
     toolName: toolName ?? "unknown",
+    ...(toolCallId ? { toolCallId } : {}),
     durationMs: count(call.durationMs),
     success: call.success === true,
     ...(errorCode ? { errorCode } : {}),
     ...(error ? { error } : {}),
     resultChars: count(call.resultChars),
+    ...(argumentFingerprint ? { argumentFingerprint } : {}),
   };
+}
+
+const safeToolArgumentNames = new Set([
+  "action", "crop", "effect", "kind", "method", "mode", "operation", "outcome",
+  "previewOnly", "readOnly", "reason", "scale", "state", "status", "type",
+]);
+
+function canonicalDiagnosticJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalDiagnosticJson).join(",")}]`;
+  if (!value || typeof value !== "object") return JSON.stringify(value);
+  return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalDiagnosticJson(entry)}`).join(",")}}`;
+}
+
+function safeToolArgumentValue(value: unknown): unknown {
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    return Number.isFinite(value) || typeof value !== "number" ? value : null;
+  }
+  if (typeof value === "string") {
+    return /^(?:[A-Za-z0-9_.:@+-]{1,128})$/u.test(value) &&
+      !/^(?:https?:|file:)/iu.test(value) &&
+      !value.includes("\\")
+      ? value
+      : diagnosticValueShape(value);
+  }
+  if (Array.isArray(value)) return value.map((entry) => safeToolArgumentValue(entry));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) =>
+      left.localeCompare(right)).flatMap(([key, entry]) => {
+        if (safeToolArgumentName(key)) return [[key, safeToolArgumentValue(entry)]];
+        return [[key, diagnosticValueShape(entry)]];
+      }));
+  }
+  return diagnosticValueShape(value);
+}
+
+function safeToolArgumentName(name: string): boolean {
+  return safeToolArgumentNames.has(name) ||
+    /(?:^|_)(?:id|revision|version)$/u.test(name) ||
+    /(?:Id|Revision|Version)$/u.test(name);
+}
+
+function diagnosticValueShape(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return `array:${value.length}`;
+  return typeof value;
+}
+
+export function createToolArgumentFingerprintKey(): Buffer {
+  return randomBytes(32);
+}
+
+export function fingerprintToolArguments(key: Buffer, argumentsValue: unknown): string {
+  const canonical = argumentsValue && typeof argumentsValue === "object"
+    ? Object.fromEntries(Object.entries(argumentsValue)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([name, value]) => [
+          name,
+          safeToolArgumentName(name) ? safeToolArgumentValue(value) : diagnosticValueShape(value),
+        ]))
+    : { shape: diagnosticValueShape(argumentsValue) };
+  return createHmac("sha256", key).update(canonicalDiagnosticJson(canonical)).digest("hex");
 }
 
 const allowedBrowserOriginOutcomes = new Set<string>([

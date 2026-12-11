@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import {
@@ -92,7 +92,7 @@ test("MXC processcontainer denies a host canary and host loopback, then cleans i
   const canaryPath = join(hostOnlyDirectory, "canary.txt");
   const serverSockets = new Set<import("node:net").Socket>();
   let listenerConnections = 0;
-  let ownedRootCreated = false;
+  let ownedRootCreated = true;
   let server: import("node:net").Server | undefined;
   let mxcProcess: import("@microsoft/mxc-sdk/v1").MxcProcess | undefined;
   let childPid: number | undefined;
@@ -424,7 +424,7 @@ test("the packaged Pack icon runner isolates task-authored code inside MXC and c
   let server: import("node:net").Server | undefined;
   let scratchRemoved = false;
   let workerExited = false;
-  let ownedRootCreated = false;
+  let ownedRootCreated = true;
   let policy: MxcRequestedPolicyV1 | undefined;
   let worker: MxcPackBuildWorkerService | undefined;
   let primaryError: unknown;
@@ -1137,8 +1137,9 @@ async function nativePackagePaths({ verifyBuildManifest = true }: { verifyBuildM
   assert.ok(configuredPath, "Set MXC_PACKAGED_APP_DIR to the freshly built candidate package.");
   const packageRoot = resolve(configuredPath);
   assert.ok(
-    basename(dirname(packageRoot)).startsWith(".mxc-packaged-helper-build-"),
-    "The native gate must use a dedicated, fresh package directory.",
+    relative(process.cwd(), packageRoot).startsWith(`..${sep}`) ||
+      relative(process.cwd(), packageRoot) === "..",
+    "The native gate package must be outside the repository.",
   );
   const appAsar = join(packageRoot, "resources", "app.asar");
   const appRuntimeRoot = `${appAsar}.unpacked`;
@@ -1382,7 +1383,6 @@ async function pathExists(path: string): Promise<boolean> {
 
 test("native process cleanup removes scratch when kill, wait, and dispose all fail", async () => {
   const scratch = (await makeTestDirectory(undefined, ".mxc-cleanup-regression-")).path;
-  await mkdir(scratch, { recursive: false });
   const fakeProcess = {
     id: 12345,
     kill() { throw new Error("kill failed"); },
@@ -1396,7 +1396,6 @@ test("native process cleanup removes scratch when kill, wait, and dispose all fa
 
 test("native process cleanup reports a process that times out after kill", async () => {
   const scratch = (await makeTestDirectory(undefined, ".mxc-cleanup-timeout-")).path;
-  await mkdir(scratch, { recursive: false });
   const errors = await cleanupMxcProcess({
     id: 43211,
     kill() {},

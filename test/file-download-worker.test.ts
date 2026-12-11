@@ -18,8 +18,7 @@ let builtWorkerRoot = "";
 let workerPath = "";
 
 before(async () => {
-  builtWorkerRoot = path.join(process.cwd(), "test", `.test-worker-build-${randomUUID()}`);
-  await mkdir(builtWorkerRoot, { recursive: true });
+  ({ path: builtWorkerRoot } = await makeTestDirectory(undefined, ".test-worker-build-"));
   workerPath = path.join(builtWorkerRoot, "file-download-worker.js");
   await build({
     entryPoints: ["src/main/file-download-worker.ts"],

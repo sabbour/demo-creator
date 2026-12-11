@@ -93,6 +93,64 @@ function readJson(content?: string): unknown {
   try { return content ? JSON.parse(content) : null; } catch { return null; }
 }
 
+const fidelityPolicyVersion = "component-fidelity-policy-v2";
+
+export function componentFidelityInputKey(
+  snapshot: PackWorkspaceSnapshotV1,
+  item: { evidenceId: string; profileId: string; stateId: string } & (
+    { componentId: string; patternId?: never } |
+    { patternId: string; componentId?: never }
+  ),
+): string {
+  const output = snapshot.candidate?.output;
+  const receipt = snapshot.selectedEvidence.find((candidate) =>
+    candidate.evidenceId === item.evidenceId);
+  const component = "componentId" in item
+    ? output?.components.find((candidate) => candidate.componentId === item.componentId)
+    : null;
+  const referencedPaths = new Set([
+    ...(component?.sourceEntry ? [component.sourceEntry] : []),
+    ...(component?.stylePaths ?? []),
+    ...(component?.dependencies.tokens ?? []),
+    ...(component?.dependencies.themes ?? []),
+    ...(component?.dependencies.shells ?? []),
+    ...(component?.dependencies.layouts ?? []),
+  ]);
+  const patternRecord = output?.files.find((file) => file.path === "design/patterns.json");
+  const files = output?.files.filter((file) =>
+    "patternId" in item
+      ? file.path === "design/patterns.json" ||
+        file.path.startsWith("src/") || file.role === "tokens" || file.role === "layout"
+      : referencedPaths.has(file.path) || file.role === "tokens",
+  ) ?? [];
+  return JSON.stringify({
+    policy: fidelityPolicyVersion,
+    case: item,
+    evidence: receipt ? {
+      evidenceId: receipt.evidenceId,
+      sha256: receipt.sha256,
+      sourceRevision: receipt.sourceRevision,
+      captureRevision: receipt.captureRevision,
+      representation: receipt.representation,
+      review: receipt.review,
+      renderProfile: receipt.renderProfile,
+      captureGeometry: receipt.captureGeometry ?? null,
+      autoMask: receipt.autoMask ?? null,
+      provenance: receipt.provenance,
+    } : null,
+    component,
+    pattern: "patternId" in item ? (() => {
+      const parsed = readJson(patternRecord?.content) as {
+        patterns?: Array<{ patternId: string }>;
+      } | null;
+      return parsed?.patterns?.find((pattern) => pattern.patternId === item.patternId) ?? null;
+    })() : null,
+    files,
+    dependencies: output?.dependencies ?? [],
+    runtime: output?.compatibility.runtime ?? null,
+  });
+}
+
 export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const plan = snapshot.coveragePlan;
   const output = snapshot.candidate?.output;
@@ -125,7 +183,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const entry = plan?.pages[type];
       const captured = patterns.filter((pattern) => pattern.type === type);
       if (entry?.status === "not-present" && !captured.length && hasEvidence(entry.evidenceIds)) {
-        return { label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}`, gap: null };
+        return { itemId: type, label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}`, gap: null };
       }
       let gap: string | null = null;
       if (!entry) gap = `${label}: plan two examples or confirm that this page type is not used.`;
@@ -148,7 +206,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         gap = `${label}: add ${minimumExamples - count} more page ${minimumExamples - count === 1 ? "example" : "examples"}.`;
         blockers.push(`${label}: ${count} of ${minimumExamples} distinct reviewed examples.`);
       }
-      return { label, count, target: minimumExamples, note: null, gap };
+      return { itemId: type, label, count, target: minimumExamples, note: null, gap };
     });
   if (!pages.some((page) => page.count > 0)) blockers.push("Capture at least one page type.");
   if (patterns.some((pattern) => pattern.type === "dialog-side-panel")) {
@@ -162,7 +220,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         value.evidenceId !== null && selected.has(value.evidenceId) && reviewed.has(value.evidenceId)).length;
       const gap = count ? null : `${label}: add a design value and review its evidence.`;
       if (!count) blockers.push(`${label}: add a measured value linked to reviewed evidence.`);
-      return { label, count, gap };
+      return { itemId: id, label, count, gap };
     });
 
   const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
@@ -300,7 +358,13 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       for (const { stateId } of component.supportedStates) {
         const result = componentResults.get(key(id, profileId, stateId));
         if (!result || !component.evidenceIds.includes(result.evidenceId) ||
-            !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId)) {
+            !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId) ||
+            result.inputKey !== componentFidelityInputKey(snapshot, {
+              componentId: id,
+              profileId,
+              stateId,
+              evidenceId: result.evidenceId,
+            })) {
           fidelityMissing.push(`${component.name}: add a current comparison for the ${stateLabel(stateId)} state.`);
         } else {
           componentCount++;
@@ -330,7 +394,13 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     }
     for (const item of examples.values()) {
       const result = patternResults.get(key(pattern.patternId, item.profileId, item.stateId, item.evidenceId));
-      if (!result || !screenshot(item.evidenceId, item.profileId, item.stateId)) {
+      if (!result || !screenshot(item.evidenceId, item.profileId, item.stateId) ||
+          result.inputKey !== componentFidelityInputKey(snapshot, {
+            patternId: pattern.patternId,
+            profileId: item.profileId,
+            stateId: item.stateId,
+            evidenceId: item.evidenceId,
+          })) {
         fidelityMissing.push(`${pattern.name}: add a current comparison for this page state.`);
       } else {
         patternCount++;
@@ -341,8 +411,47 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   if (overLimit) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
+  const nextGaps = [
+    ...buildingBlocks.flatMap((item) => item.gap ? [{
+      itemId: item.blockId,
+      missing: item.gap,
+      suggestedNextAction: "Resolve this building block in the Coverage checklist.",
+    }] : []),
+    ...pages.flatMap((item) => item.gap ? [{
+      itemId: item.itemId,
+      missing: item.gap,
+      suggestedNextAction: "Add the missing page examples or record reviewed absence evidence.",
+    }] : []),
+    ...design.flatMap((item) => item.gap ? [{
+      itemId: item.itemId,
+      missing: item.gap,
+      suggestedNextAction: "Add a measured value linked to reviewed evidence.",
+    }] : []),
+    ...componentStates.flatMap((item) => item.gap ? [{
+      itemId: item.componentId,
+      missing: item.gap,
+      suggestedNextAction: "Complete the component state matrix and save its evidence.",
+    }] : []),
+    ...blockers.filter((gap) => ![...buildingBlocks, ...pages, ...design, ...componentStates]
+      .some((item) => item.gap === gap)).map((missing, index) => ({
+        itemId: `coverage-check-${index + 1}`,
+        missing,
+        suggestedNextAction: "Resolve the first remaining Coverage check.",
+      })),
+    ...fidelityMissing.map((missing, index) => ({
+      itemId: `comparison-${index + 1}`,
+      missing,
+      suggestedNextAction: "Run pack_build with previewOnly true for the missing comparison.",
+    })),
+    ...residualGaps.map((missing, index) => ({
+      itemId: `fidelity-mismatch-${index + 1}`,
+      missing,
+      suggestedNextAction: "Repair the mismatch, then run a preview comparison again.",
+    })),
+  ];
   return {
     buildingBlocks, pages, design, componentStates, blockers, fidelityMissing, residualGaps,
+    gaps: nextGaps,
     states: { count: stateCount, total: componentIds.size * packCoverageStates.length },
     components: { count: componentCount, total: componentTotal },
     patterns: { count: patternCount, total: patternTotal },

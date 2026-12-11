@@ -502,7 +502,8 @@ async function roleModelDefault(
   const preferred = defaults.defaults[role] ??
     (role === "chat" ? saved.preference?.modelId : undefined) ??
     saved.preference?.modelId;
-  const available = copilot.status().models;
+  const available = copilot.status().models.filter((candidate) =>
+    !candidate.unavailableReason);
   const model = available.find((candidate) => candidate.id === preferred) ??
     available.find((candidate) => candidate.id === saved.preference?.modelId) ??
     available[0];

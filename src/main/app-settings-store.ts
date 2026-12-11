@@ -65,6 +65,19 @@ function code(error: unknown): string | undefined {
   return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
+function migrateCustomModelAuth(raw: unknown): { value: unknown; changed: boolean } {
+  if (!isRecord(raw) || !Array.isArray(raw.customModelEndpoints)) {
+    return { value: raw, changed: false };
+  }
+  let changed = false;
+  const endpoints = raw.customModelEndpoints.map((endpoint) => {
+    if (!isRecord(endpoint) || endpoint.auth !== "entra") return endpoint;
+    changed = true;
+    return { ...endpoint, auth: "apiKey" };
+  });
+  return { value: changed ? { ...raw, customModelEndpoints: endpoints } : raw, changed };
+}
+
 function validateSettingsDocument(raw: unknown): DocumentV2 {
   if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
   const allowed = raw.schemaVersion === 1
@@ -152,10 +165,12 @@ export class AppSettingsStore {
         if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) throw new Error();
         const bytes = await readFile(this.file);
         if (bytes.length > maxBytes) throw new Error();
-        const raw: unknown = JSON.parse(bytes.toString("utf8"));
-        const rawVersion = isRecord(raw) ? raw.schemaVersion : undefined;
-        document = validateSettingsDocument(raw);
-        if (rawVersion === 2) {
+        const parsedRaw: unknown = JSON.parse(bytes.toString("utf8"));
+        const migration = migrateCustomModelAuth(parsedRaw);
+        const rawVersion = isRecord(migration.value) ? migration.value.schemaVersion : undefined;
+        document = validateSettingsDocument(migration.value);
+        upgrade ||= migration.changed;
+        if (rawVersion === 2 && !upgrade) {
           this.document = document;
           this.failed = false;
           this.loaded = true;

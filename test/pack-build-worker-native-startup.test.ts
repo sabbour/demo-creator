@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createPackageWithOptions } from "@electron/asar";
 import { buildSync } from "esbuild";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -9,13 +9,14 @@ import {
   createPackBuildWorkerCommandV1,
   quoteWindowsArgument,
 } from "../src/main/mxc-pack-preview-isolation.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("packaged worker reaches its entry under MXC without following a junction outside its policy", {
   skip: process.platform !== "win32" || process.env.MXC_NATIVE_TEST_APPROVED !== "1",
   timeout: 90_000,
 }, async () => {
   const sdk = await import("@microsoft/mxc-sdk/v1");
-  const base = await mkdtemp(path.join(process.cwd(), ".worker-startup-probe-"));
+  const base = (await makeTestDirectory(undefined, ".worker-startup-probe-")).path;
   const staging = path.join(base, "package");
   const archive = path.join(base, "resources", "app.asar");
   const root = `${archive}.unpacked`;

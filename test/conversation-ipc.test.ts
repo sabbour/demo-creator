@@ -406,7 +406,6 @@ test("conversation IPC routes Pack child-task list, transcript, route, and rejec
 
 test("conversation Library and recent lists reconcile persisted running and idle Pack tasks when parent session is absent", async () => {
   const scratchRoot = (await makeTestDirectory(undefined, ".test-conv-ipc-")).path;
-  await mkdir(scratchRoot, { recursive: true });
   try {
     const packOwner = { packId: "pack-restart", packLabel: "Pack Restart", packKind: "components" as const };
     const packStore = new PackTaskMetadataStore(scratchRoot);
@@ -461,7 +460,6 @@ test("conversation Library and recent lists reconcile persisted running and idle
 
     test("saved completed Pack task without a result is shown as failed", async () => {
       const scratchRoot = (await makeTestDirectory(undefined, ".test-conv-result-")).path;
-      await mkdir(scratchRoot, { recursive: true });
       try {
         const owner = { packId: "pack-empty-result", packLabel: "Azure", packKind: "icons" as const };
         const store = new PackTaskMetadataStore(scratchRoot);

@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const { tmpdir } = require("node:os");
 require("tsx/cjs");
 const { app, BrowserWindow, nativeImage, screen } = require("electron");
 const { ReferenceBrowserController } = require("../../src/main/reference-browser.ts");
@@ -10,8 +11,7 @@ const { ProjectStore } = require("../../src/main/project-store.ts");
 const { ResourceService } = require("../../src/main/resource-service.ts");
 const { sampleProject } = require("../helpers.ts");
 
-const root = path.resolve("test/fixtures/reference-browser/native-project-check");
-fs.mkdirSync(root, { recursive: true });
+const root = fs.mkdtempSync(path.join(tmpdir(), "native-project-check-"));
 app.setPath("userData", path.join(root, "electron-state"));
 app.setPath("temp", root);
 
@@ -96,6 +96,7 @@ async function main() {
     await controller.dispose();
     window.destroy();
     await new Promise(resolve => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 

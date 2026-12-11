@@ -122,6 +122,7 @@ export const packComponentFidelityResultSchemaV1 = z.strictObject({
   evidencePaths: z.array(packPathSchema).max(128),
   reason: packTextSchema.nullable(),
   comparedAt: z.iso.datetime({ offset: true }),
+  inputKey: z.string().max(64_000).optional(),
 });
 export type PackComponentFidelityResultV1 = z.infer<typeof packComponentFidelityResultSchemaV1>;
 export const packPatternStructureDifferenceSchemaV1 = z.strictObject({
@@ -141,6 +142,7 @@ export const packPatternFidelityResultSchemaV1 = z.strictObject({
   evidencePaths: z.array(packPathSchema).max(128),
   reason: packTextSchema.nullable(),
   comparedAt: z.iso.datetime({ offset: true }),
+  inputKey: z.string().max(64_000).optional(),
 });
 export type PackPatternFidelityResultV1 = z.infer<typeof packPatternFidelityResultSchemaV1>;
 export const packSaveAcknowledgementSchemaV1 = z.strictObject({

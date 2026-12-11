@@ -1383,8 +1383,7 @@ test("real Chromium scroll hosts preserve Pack and Director reader position", as
   };
 </script>`;
   const profile = (await makeTestDirectory(undefined, "chat-scroll-")).path;
-  await mkdir(path.dirname(profile), { recursive: true });
-  await mkdir(profile);
+
   let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
   try {
     browser = await chromium.launchPersistentContext(profile, {
