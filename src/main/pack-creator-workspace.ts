@@ -1,5 +1,6 @@
 import { isPendingOriginApprovalError } from "./copilot.js";
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
 import { parse as parsePublicSuffix } from "tldts";
@@ -1494,6 +1495,7 @@ export class PackCreatorWorkspaceService {
     PackChatToolStatusV1
   >();
   private readonly workspaceToolQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
+  private readonly workspaceMutationQueues = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly componentContinuations = new WeakMap<ReferenceBrowserWindow, {
     requestId: string;
     stopped: boolean;
@@ -3704,6 +3706,58 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+  async pinComponentPackReferences(
+    window: ReferenceBrowserWindow,
+    references: Array<{
+      packId: string;
+      version: string;
+      contentHash: string;
+      name: string;
+      kind: "icon-collection" | "component-pack";
+    }>,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    const workspace = this.openWorkspaces.get(window);
+    if (!workspace) throw new Error("Open the Component Pack before pinning its References.");
+    const iconReferences = references.filter((reference) =>
+      reference.kind === "icon-collection");
+    if (!iconReferences.length) return workspace.service.currentSnapshot();
+    const choices = await this.listPackDependencies("");
+    for (const reference of iconReferences) {
+      if (!choices.some((choice) =>
+        choice.packId === reference.packId &&
+        choice.version === reference.version &&
+        choice.contentHash === reference.contentHash)) {
+        throw new Error("Only exact accepted icon Pack references can be pinned.");
+      }
+    }
+    const snapshot = workspace.service.currentSnapshot();
+    const candidate = snapshot.candidate?.output ?? componentPackStarterCandidate(snapshot);
+    const requested = new Map(iconReferences.map((reference) =>
+      [reference.packId, {
+        packId: reference.packId,
+        version: reference.version,
+        contentHash: reference.contentHash,
+      }]));
+    const dependencies = [
+      ...candidate.dependencies.filter((pin) => !requested.has(pin.packId)),
+      ...requested.values(),
+    ];
+    if (JSON.stringify(dependencies) === JSON.stringify(candidate.dependencies)) {
+      return snapshot;
+    }
+    return this.withActivePackToolWrite(window, async () => {
+      const updated = workspace.service.replaceCandidate({
+        ...candidate,
+        dependencies,
+      }, workspaceBinding(snapshot));
+      await workspace.service.saveDraft(
+        workspaceBinding(updated),
+        () => this.assertSaveOwnerCurrent(window, workspace, workspaceBinding(updated)),
+      );
+      return updated;
+    });
+  }
+
   async load(window: ReferenceBrowserWindow, workspaceId: string): Promise<PackWorkspaceSnapshotV1 | null> {
     const current = this.currentSnapshot(window);
     if (current?.workspaceId === workspaceId) return current;
@@ -3855,6 +3909,11 @@ export class PackCreatorWorkspaceService {
       await this.withActivePackToolWrite(window, () => workspace.service.saveDraft(
         binding, () => this.assertSaveOwnerCurrent(window, workspace, binding)));
     };
+    const candidateMutationTools = new Set([
+      "pack_workspace_write",
+      "pack_component_write",
+      "pack_component_remove",
+    ]);
     const tool = (
       name: string,
       description: string,
@@ -3862,6 +3921,7 @@ export class PackCreatorWorkspaceService {
       required: string[],
       handler: (args: unknown, signal?: AbortSignal, onExecutionStarted?: () => void) => Promise<string>,
       schema: Record<string, unknown> = {},
+      ordered = true,
     ): Tool => ({
       name,
       description,
@@ -3875,6 +3935,7 @@ export class PackCreatorWorkspaceService {
       defer: "never",
       skipPermission: true,
       handler: async (args, invocation) => {
+        const requestedAt = performance.now();
         const capturedRequest = this.activePackChatRequests.get(window);
         const capturedToolCallId = sanitizePackChatToolCallId(invocation.toolCallId);
         const execution = this.bindSandboxExecutionCallback(
@@ -3882,17 +3943,38 @@ export class PackCreatorWorkspaceService {
           capturedRequest,
           capturedToolCallId,
         );
+        let queueWaitMs = 0;
         try {
-          // The agent can call several tools at once. The isolated worker runs one operation at a
-          // time, and each write changes the draft revision, so workspace tools run in call order.
-          return await this.runWorkspaceToolInOrder(window, () =>
-            handler(args, invocation.signal, execution.onExecutionStarted));
+          const run = () => {
+            queueWaitMs = Math.round(performance.now() - requestedAt);
+            return handler(args, invocation.signal, execution.onExecutionStarted);
+          };
+          const pendingMutation = !ordered &&
+            (name === "pack_workspace_list" || name === "pack_workspace_read")
+            ? this.workspaceMutationQueues.get(window)
+            : undefined;
+          if (ordered) {
+            const result = this.runWorkspaceToolInOrder(window, run);
+            if (candidateMutationTools.has(name)) {
+              const settled = result.then(() => undefined, () => undefined);
+              this.workspaceMutationQueues.set(window, settled);
+              void settled.then(() => {
+                if (this.workspaceMutationQueues.get(window) === settled) {
+                  this.workspaceMutationQueues.delete(window);
+                }
+              });
+            }
+            return await result;
+          }
+          await pendingMutation;
+          return await run();
         } catch (error) {
           return {
             textResultForLlm: redactErrorText(error instanceof Error ? error.message : String(error)),
             resultType: "failure",
           };
         } finally {
+          this.recordWorkspaceToolTiming(name, queueWaitMs, performance.now() - requestedAt - queueWaitMs);
           execution.close();
         }
       },
@@ -4115,33 +4197,37 @@ export class PackCreatorWorkspaceService {
         "List files in the current Pack task workspace.",
         {},
         [],
-        async (_raw, signal, onExecutionStarted) => {
-          const { result } = await execute({ kind: "list" }, signal, onExecutionStarted);
+        async () => {
+          const files = assertCurrent().snapshot.candidate!.output.files.slice()
+            .sort((left, right) => left.path.localeCompare(right.path));
           return JSON.stringify({
-            files: result.files.map((file) => ({
+            files: files.map((file) => ({
               path: file.path,
               role: file.role,
               byteCount: Buffer.byteLength(file.content, "utf8"),
             })),
           });
         },
+        {},
+        false,
       ),
       tool(
         "pack_workspace_read",
         "Read one relative file from the current Pack task workspace.",
         { path: { type: "string" } },
         ["path"],
-        async (raw, signal, onExecutionStarted) => {
-          const input = z.strictObject({ path: z.string() }).parse(raw);
-          const { result } = await execute({ kind: "read", path: input.path }, signal, onExecutionStarted);
-          const readResult = result.result;
-          if (readResult.kind !== "read") throw new Error("The Pack workspace read did not return a file.");
-          const role = result.files.find((file) => file.path === readResult.path)?.role;
+        async (raw) => {
+          const input = z.strictObject({ path: packPathSchema }).parse(raw);
+          const file = assertCurrent().snapshot.candidate!.output.files.find(
+            (candidate) => candidate.path === input.path);
+          if (!file) throw new Error("The Pack workspace file does not exist.");
           return JSON.stringify({
-            path: readResult.path,
-            content: redactDesignFileContent(readResult.path, role, readResult.content).content,
+            path: file.path,
+            content: redactDesignFileContent(file.path, file.role, file.content).content,
           });
         },
+        {},
+        false,
       ),
       tool(
         "pack_workspace_write",
@@ -4243,6 +4329,8 @@ export class PackCreatorWorkspaceService {
             : record === "patterns" ? packPatternsSchemaV1 : packDesignValuesSchemaV1;
           return JSON.stringify({ record, schema: z.toJSONSchema(schema) });
         },
+        {},
+        false,
       ),
       tool(
         "pack_component_remove",
@@ -10539,6 +10627,18 @@ export class PackCreatorWorkspaceService {
       if (this.workspaceToolQueues.get(window) === settled) this.workspaceToolQueues.delete(window);
     });
     return result;
+  }
+
+  private recordWorkspaceToolTiming(toolName: string, queueWaitMs: number, runMs: number): void {
+    try {
+      this.options.recordLifecycle?.("workspace-tool-timing", {
+        toolName,
+        queueWaitMs,
+        runMs,
+      });
+    } catch {
+      // Diagnostics must not change tool behavior.
+    }
   }
 
   /** Stops the active Pack Chat turn and any host continuation of it. */

@@ -815,6 +815,31 @@ test("new Component Pack intake defaults to the desktop-100 render profile only"
   harness.destroy();
 });
 
+test("Director Component Pack creation pins exact tagged icon Pack references", async () => {
+  const harness = createHarness(async () => null);
+  const reference = {
+    packId: "azure-icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Azure icons",
+    kind: "icon-collection" as const,
+    iconCount: 4,
+  };
+  harness.dependencyChoices.push(reference);
+  const created = await harness.service.createSaved(harness.window, makeIntake());
+  const pinned = await harness.service.pinComponentPackReferences(
+    harness.window,
+    [reference],
+  );
+  assert.deepEqual(pinned.candidate?.output.dependencies, [{
+    packId: reference.packId,
+    version: reference.version,
+    contentHash: reference.contentHash,
+  }]);
+  assert.equal(created.workspaceId, pinned.workspaceId);
+  harness.destroy();
+});
+
 test("visual dependency icon search classifies a tied complete comparison before applying the result limit", async () => {
   const { tool, receipt, harness } = await dependencyIconToolHarness([
     fixtureDependencyIcon(0),
@@ -10093,7 +10118,7 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   assert.ok(linked.evidenceId);
 });
 
-test("queued workspace tool keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {
+test("queued workspace write keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {
   const dir = await makeTestDirectory();
   t.after(() => dir.cleanup());
 
@@ -10110,25 +10135,27 @@ test("queued workspace tool keeps original request binding across Stop and a new
 
   const workspaceAgent: PackCreatorWorkspaceOptions["workspaceAgent"] = {
     async operateWorkspace(snapshot, operation, _signal, _onStatus, onExecutionStarted) {
-      if (operation.kind === "list") {
+      if (operation.kind === "write" && operation.path === "src/first.ts") {
         // First operation holds the queue.
         firstOpEntered.resolve();
         await holdFirstOp.promise;
         onExecutionStarted?.();
         return {
           schemaVersion: 1,
-          operation: "list",
-          files: snapshot.candidate!.output.files,
-          result: { kind: "list", paths: [] },
+          operation: "write",
+          files: [...snapshot.candidate!.output.files,
+            { path: operation.path, role: operation.role, content: operation.content }],
+          result: { kind: "write", path: operation.path },
         };
       }
-      // Second / third operations call onExecutionStarted immediately.
+      if (operation.kind !== "write") throw new Error("Unexpected workspace operation.");
       onExecutionStarted?.();
       return {
         schemaVersion: 1,
-        operation: "read",
-        files: snapshot.candidate!.output.files,
-        result: { kind: "read", path: "src/index.ts", content: "" },
+        operation: "write",
+        files: [...snapshot.candidate!.output.files,
+          { path: operation.path, role: operation.role, content: operation.content }],
+        result: { kind: "write", path: operation.path },
       };
     },
   };
@@ -10212,15 +10239,16 @@ test("queued workspace tool keeps original request binding across Stop and a new
   await turn1Started.promise;
 
   const tools = harness.service.workspaceTools(harness.window);
-  const listTool = tools.find((tool) => tool.name === "pack_workspace_list")!;
-  const readTool = tools.find((tool) => tool.name === "pack_workspace_read")!;
+  const writeTool = tools.find((tool) => tool.name === "pack_workspace_write")!;
 
   // Hold first operation in queue, then enqueue second operation on request 1 with toolCallId "shared-call-id".
-  const firstCall = listTool.handler!({}, { sessionId: "s", toolCallId: "hold-call", toolName: "pack_workspace_list", arguments: {} });
+  const firstCall = writeTool.handler!({
+    path: "src/first.ts", role: "source", content: "export const first = true;",
+  }, { sessionId: "s", toolCallId: "hold-call", toolName: "pack_workspace_write", arguments: {} });
   await firstOpEntered.promise;
-  const staleQueuedCall = readTool.handler!(
-    { path: "src/index.ts" },
-    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_read", arguments: {} },
+  const staleQueuedCall = writeTool.handler!(
+    { path: "src/stale.ts", role: "source", content: "export const stale = true;" },
+    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_write", arguments: {} },
   );
 
   // Stop request 1 while staleQueuedCall is still waiting in queue.
@@ -10252,9 +10280,9 @@ test("queued workspace tool keeps original request binding across Stop and a new
   assert.deepEqual(recordedContexts, []);
 
   // Now run a new call on request 2 with the exact same toolCallId "shared-call-id".
-  await readTool.handler!(
-    { path: "src/index.ts" },
-    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_read", arguments: {} },
+  await writeTool.handler!(
+    { path: "src/current.ts", role: "source", content: "export const current = true;" },
+    { sessionId: "s", toolCallId: "shared-call-id", toolName: "pack_workspace_write", arguments: {} },
   );
   assert.equal(secondOpAcked, true);
   assert.deepEqual(recordedContexts, [
@@ -10263,4 +10291,111 @@ test("queued workspace tool keeps original request binding across Stop and a new
 
   releaseTurn2.resolve();
   await send2;
+});
+
+test("workspace reads wait for a queued candidate mutation without blocking schema reads", async (t) => {
+  const dir = await makeTestDirectory();
+  t.after(() => dir.cleanup());
+  const writeStarted = deferred<void>();
+  const releaseWrite = deferred<void>();
+  const writes: string[] = [];
+  let workspace!: PackWorkspaceSnapshotV1;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    dir.path,
+    undefined,
+    async () => {
+      const candidate = makeCandidate(workspace);
+      candidate.selectedEvidenceIds = [];
+      candidate.components[0]!.evidenceIds = [];
+      return { message: "Seeded", changeSet: { summary: "Seed candidate", candidate } };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      async operateWorkspace(snapshot, operation) {
+        if (operation.kind === "write") {
+          writeStarted.resolve();
+          await releaseWrite.promise;
+          writes.push(operation.path);
+        }
+        return {
+          schemaVersion: 1,
+          operation: operation.kind,
+          files: operation.kind === "write"
+            ? [
+                ...snapshot.candidate!.output.files.filter((file) => file.path !== operation.path),
+                { path: operation.path, role: operation.role, content: operation.content },
+              ]
+            : snapshot.candidate!.output.files,
+          result: operation.kind === "write"
+            ? { kind: "write", path: operation.path }
+            : { kind: "list", paths: snapshot.candidate!.output.files.map((file) => file.path) },
+        };
+      },
+    },
+    undefined,
+    undefined,
+    { builder: {} as never },
+  );
+  workspace = harness.service.create(harness.window, makeBrief());
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(workspace),
+    message: "Seed",
+    modelId: "model-live",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(workspace),
+    reviewId: review.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: makeBinding(workspace),
+    changeSetId: state.changeSets[0]!.changeSetId,
+    contentHash: state.changeSets[0]!.contentHash,
+  });
+  const tools = harness.service.workspaceTools(harness.window);
+  const write = tools.find((tool) => tool.name === "pack_workspace_write")!;
+  const list = tools.find((tool) => tool.name === "pack_workspace_list")!;
+  const read = tools.find((tool) => tool.name === "pack_workspace_read")!;
+  const schema = tools.find((tool) => tool.name === "pack_record_schema")!;
+  const invocation = (toolName: string) => ({
+    sessionId: "s", toolCallId: toolName, toolName, arguments: {},
+  });
+
+  const pendingWrite = write.handler!({
+    path: "src/slow.tsx",
+    role: "source",
+    content: "export const slow = true;",
+  }, invocation("write"));
+  const pendingList = list.handler!({}, invocation("list"));
+  const pendingRead = read.handler!({ path: "src/slow.tsx" }, invocation("read"));
+  await writeStarted.promise;
+  const recordSchema = JSON.parse(String(await schema.handler!(
+    { record: "component" }, invocation("schema"))));
+
+  assert.equal(recordSchema.record, "component");
+  assert.deepEqual(writes, []);
+  releaseWrite.resolve();
+  await pendingWrite;
+  const listed = JSON.parse(String(await pendingList));
+  const readResult = JSON.parse(String(await pendingRead));
+  const expectedFiles = harness.service.currentSnapshot(harness.window)!.candidate!.output.files
+    .slice().sort((left, right) => left.path.localeCompare(right.path));
+  assert.deepEqual(
+    listed.files.map((file: { path: string; role: string }) => ({ path: file.path, role: file.role })),
+    expectedFiles.map((file) => ({ path: file.path, role: file.role })),
+  );
+  assert.equal(readResult.path, "src/slow.tsx");
+  assert.equal(readResult.content, "export const slow = true;");
+  const missing = await read.handler!({ path: "src/missing.tsx" }, invocation("missing"));
+  assert.equal((missing as { resultType: string }).resultType, "failure");
+  assert.equal(
+    (missing as { textResultForLlm: string }).textResultForLlm,
+    "The Pack workspace file does not exist.",
+  );
+  assert.deepEqual(writes, ["src/slow.tsx"]);
 });

@@ -3330,6 +3330,7 @@ let packChatActivityWidget: (ChatActivityWidget & { requestId: string }) | null 
 let packChatDraftSaveTimer: number | null = null;
 let packChatDraftGeneration = 0;
 let packChatDraftSaveOperation: Promise<void> | null = null;
+let packChatComposerTarget = "";
 let packReturnComposer: {
   value: string;
   start: number;
@@ -9224,20 +9225,80 @@ function positionChatContextMenu(): void {
 function replacePackChatState(state: PackChatStateV1): void {
   if (state.workspaceId !== packChatWorkspaceId ||
       (packChatState && state.revision < packChatState.revision)) return;
-  packChatState = state;
+  const target = `workspace:${state.workspaceId}`;
+  packChatState = {
+    ...state,
+    draft: mergePackChatDraft(
+      state.draft,
+      chatMessageInput.value,
+      packChatComposerTarget === target,
+    ),
+  };
   if (state.draft === chatMessageInput.value &&
       typeof restorePackDraftReferences === "function") restorePackDraftReferences(state);
 }
 
+function packChatComposerTargetKey(): string {
+  if (packChatWorkspaceSnapshot) return `workspace:${packChatWorkspaceSnapshot.workspaceId}`;
+  if (packIntakeState) return `intake:${packIntakeState.intakeId}`;
+  return "library";
+}
+
+function resolvePackDraftAfterLoad(
+  storedDraft: string,
+  draftBeforeLoad: string,
+  currentDraft: string,
+): { draft: string; persist: boolean } {
+  const persist = currentDraft.length > 0 && currentDraft !== draftBeforeLoad;
+  return { draft: persist ? currentDraft : storedDraft, persist };
+}
+
+function mergePackChatDraft(
+  storedDraft: string,
+  currentDraft: string,
+  sameTarget: boolean,
+): string {
+  return sameTarget ? currentDraft : storedDraft;
+}
+
+function setPackComposerDraft(draft: string, target = packChatComposerTargetKey()): void {
+  markComposerDraftChange(chatMessageInput.value, draft);
+  chatMessageInput.value = draft;
+  composerValueBeforeInput = draft;
+  packChatComposerTarget = target;
+  resizeChatComposer();
+}
+
 function queuePackChatDraftSave(): void {
+  const target = packChatComposerTargetKey();
+  packChatComposerTarget = target;
+  const generation = ++packChatDraftGeneration;
   if (packScreen && !packIntakeState && !packChatWorkspaceSnapshot) {
-    packLandingChatDraft = chatMessageInput.value;
-    void window.demoCreator.savePackLibraryChatDraft(chatMessageInput.value).then((state) => {
-      packLibraryChatState = state;
-    }).catch((error: unknown) => {
-      packChatNotice = rendererErrorText(error, "Pack library Chat draft could not be saved.");
-      renderChatPanel();
-    });
+    const draft = chatMessageInput.value;
+    packLandingChatDraft = draft;
+    if (packLibraryChatState) {
+      packLibraryChatState = { ...packLibraryChatState, draft: chatMessageInput.value };
+    }
+    if (packChatDraftSaveTimer !== null) window.clearTimeout(packChatDraftSaveTimer);
+    packChatDraftSaveTimer = window.setTimeout(() => {
+      packChatDraftSaveTimer = null;
+      if (target !== packChatComposerTargetKey()) return;
+      const operation = window.demoCreator.savePackLibraryChatDraft(draft).then((state) => {
+        if (generation !== packChatDraftGeneration ||
+            target !== packChatComposerTargetKey()) return;
+        packLibraryChatState = draft === chatMessageInput.value
+          ? state
+          : { ...state, draft: mergePackChatDraft(state.draft, chatMessageInput.value, true) };
+      }).catch((error: unknown) => {
+        if (generation !== packChatDraftGeneration) return;
+        packChatNotice = rendererErrorText(error, "Pack library Chat draft could not be saved.");
+        renderPackChatControls();
+      });
+      packChatDraftSaveOperation = operation;
+      void operation.finally(() => {
+        if (packChatDraftSaveOperation === operation) packChatDraftSaveOperation = null;
+      });
+    }, 300);
     return;
   }
   if (packIntakeState && packChatWorkspaceSnapshot &&
@@ -9247,14 +9308,13 @@ function queuePackChatDraftSave(): void {
       packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId)) return;
   if (intake) packIntakeState = { ...intake, draft: chatMessageInput.value };
   else packChatState = { ...packChatState!, draft: chatMessageInput.value };
-  const generation = ++packChatDraftGeneration;
   if (packChatDraftSaveTimer !== null) window.clearTimeout(packChatDraftSaveTimer);
+  const draft = intake ? packIntakeState?.draft : packChatState?.draft;
   packChatDraftSaveTimer = window.setTimeout(() => {
     packChatDraftSaveTimer = null;
     const snapshot = packChatWorkspaceSnapshot;
     const intakeId = packIntakeState && !snapshot ? packIntakeState.intakeId : null;
-    const draft = intakeId ? packIntakeState?.draft : packChatState?.draft;
-    if (draft === undefined || !packScreen) return;
+    if (draft === undefined || !packScreen || target !== packChatComposerTargetKey()) return;
     const save = intakeId
       ? window.demoCreator.savePackIntakeDraft(intakeId, draft)
       : snapshot ? window.demoCreator.savePackChatDraft(
@@ -9262,13 +9322,19 @@ function queuePackChatDraftSave(): void {
           typeof currentPackReferences === "function" ? currentPackReferences() : []) : null;
     if (!save) return;
     const operation = save.then((state) => {
-      if (generation !== packChatDraftGeneration) return;
-      if ("intakeId" in state) packIntakeState = state;
-      else replacePackChatState(state);
+      if (generation !== packChatDraftGeneration ||
+          target !== packChatComposerTargetKey()) return;
+      if ("intakeId" in state) {
+        packIntakeState = state.draft === chatMessageInput.value
+          ? state
+          : { ...state, draft: mergePackChatDraft(state.draft, chatMessageInput.value, true) };
+      } else {
+        replacePackChatState(state);
+      }
     }).catch((error: unknown) => {
       if (generation !== packChatDraftGeneration) return;
       packChatNotice = rendererErrorText(error, "Pack Chat draft could not be saved.");
-      renderChatPanel();
+      renderPackChatControls();
     });
     packChatDraftSaveOperation = operation;
     void operation.finally(() => {
@@ -9406,6 +9472,10 @@ async function preparePackIntakeMessage(messageOverride?: string, preserveDraft 
   ): Promise<void> {
     if (packChatWorkspaceSnapshot || packIntakeState || packChatBusy ||
         !copilotReady || !selectedModelId || localVoiceController?.sendBlocked) return;
+    if (packChatDraftSaveTimer !== null || packChatDraftSaveOperation) {
+      await flushPackChatDraft();
+    }
+    if (packChatWorkspaceSnapshot || packIntakeState || packChatBusy) return;
     const state = packLibraryChatState ?? await window.demoCreator.getPackLibraryChat();
     packLibraryChatState = state;
     const message = (messageOverride ?? chatMessageInput.value).trim();
@@ -11093,18 +11163,9 @@ function renderPackChatControls(): void {
   const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
   const migrationPending = Boolean(packIntakeState && workspaceChatReady);
   const chatReady = intakeReady || workspaceChatReady || (!packIntakeState && !packChatWorkspaceSnapshot);
-  const draft = intakeReady ? packIntakeState!.draft
-    : workspaceChatReady ? packChatState!.draft
-      : packLibraryChatState?.draft ?? packLandingChatDraft;
   const requestActive = packIntakeRequestActive || packChatRequestActive ||
     packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
-  if (!requestActive && chatMessageInput.value !== draft) {
-    markComposerDraftChange(chatMessageInput.value, draft);
-    chatMessageInput.value = draft;
-    composerValueBeforeInput = draft;
-    resizeChatComposer();
-  }
   const allowRevokeInActive = requestActive && packBrowserAllSitesEnabled &&
     !packChatBusy && !packChoiceResolutionInFlight;
   chatMessageInput.disabled = !chatReady || migrationPending || packChatBusy ||
@@ -16895,8 +16956,9 @@ async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<
   packChatNotice = "";
   packScreen = true;
   const libraryChatGeneration = ++packLibraryChatLoadGeneration;
-  chatMessageInput.value = packLandingChatDraft;
-  composerValueBeforeInput = packLandingChatDraft;
+  const libraryTarget = "library";
+  setPackComposerDraft(packLandingChatDraft, libraryTarget);
+  const draftBeforeLoad = chatMessageInput.value;
   void window.demoCreator.getPackLibraryChat().then((state) => {
     if (
       libraryChatGeneration !== packLibraryChatLoadGeneration ||
@@ -16904,9 +16966,17 @@ async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<
       disposePackCreator?.activeAcceptedPack()
     ) return;
     packLibraryChatState = state;
-    chatMessageInput.value = state.draft;
-    composerValueBeforeInput = chatMessageInput.value;
-    renderChatPanel();
+    const resolved = resolvePackDraftAfterLoad(
+      state.draft, draftBeforeLoad, chatMessageInput.value,
+    );
+    packLibraryChatState = { ...state, draft: resolved.draft };
+    if (resolved.draft !== chatMessageInput.value) {
+      setPackComposerDraft(resolved.draft, libraryTarget);
+    } else {
+      composerValueBeforeInput = resolved.draft;
+    }
+    if (resolved.persist) queuePackChatDraftSave();
+    renderPackChatControls();
   }).catch((error: unknown) => {
     if (libraryChatGeneration !== packLibraryChatLoadGeneration || !packScreen ||
         packChatWorkspaceSnapshot || packIntakeState ||
@@ -17081,6 +17151,16 @@ async function flushPackChatDraft(): Promise<void> {
   while (true) {
     const generation = packChatDraftGeneration;
     const draft = chatMessageInput.value;
+    if (packScreen && !packIntakeState && !packChatWorkspaceSnapshot) {
+      const saved = await window.demoCreator.savePackLibraryChatDraft(draft);
+      if (generation === packChatDraftGeneration && draft === chatMessageInput.value &&
+          packChatComposerTarget === "library") {
+        packLibraryChatState = saved;
+        packLandingChatDraft = draft;
+        return;
+      }
+      continue;
+    }
     const intake = packIntakeState && !packChatWorkspaceSnapshot ? packIntakeState : null;
     const snapshot = packChatWorkspaceSnapshot;
     const state = intake
@@ -17324,6 +17404,8 @@ function iconWorkspaceBinding(
 
 async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Promise<void> {
   const generation = ++packReferenceGeneration;
+  const target = snapshot ? `workspace:${snapshot.workspaceId}` : "";
+  const draftBeforeLoad = chatMessageInput.value;
   packSnapshot = snapshot;
   packOwner = null;
   packReferences = [];
@@ -17389,10 +17471,12 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
       packChatState = state;
       packChatWorkspaceId = snapshot.workspaceId;
       packChatReview = null;
-      if (typeof restorePackDraftReferences === "function") restorePackDraftReferences(state);
-      chatMessageInput.value = packChatState.draft;
-      composerValueBeforeInput = packChatState.draft;
-      resizeChatComposer();
+      const resolved = resolvePackDraftAfterLoad(state.draft, draftBeforeLoad, chatMessageInput.value);
+      packChatState = { ...state, draft: resolved.draft };
+      if (resolved.draft === state.draft &&
+          typeof restorePackDraftReferences === "function") restorePackDraftReferences(state);
+      setPackComposerDraft(resolved.draft, target);
+      if (resolved.persist) queuePackChatDraftSave();
     }
     if (typeof refreshPackMentionChoices === "function") {
       void refreshPackMentionChoices(packChatWorkspaceBinding(snapshot), generation);
@@ -17413,6 +17497,8 @@ async function updateIconPackChat(
   snapshot: PackIconCollectionWorkspaceSnapshotV2 | null,
 ): Promise<void> {
   const generation = ++packReferenceGeneration;
+  const target = snapshot ? `workspace:${snapshot.workspaceId}` : "";
+  const draftBeforeLoad = chatMessageInput.value;
   if (!snapshot) {
     if (packChatWorkspaceSnapshot && "kind" in packChatWorkspaceSnapshot) {
       packChatWorkspaceSnapshot = null;
@@ -17465,9 +17551,10 @@ async function updateIconPackChat(
       packChatState = state;
       packChatWorkspaceId = snapshot.workspaceId;
       packChatReview = null;
-      chatMessageInput.value = state.draft;
-      composerValueBeforeInput = state.draft;
-      resizeChatComposer();
+      const resolved = resolvePackDraftAfterLoad(state.draft, draftBeforeLoad, chatMessageInput.value);
+      packChatState = { ...state, draft: resolved.draft };
+      setPackComposerDraft(resolved.draft, target);
+      if (resolved.persist) queuePackChatDraftSave();
     }
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
@@ -19446,6 +19533,9 @@ function renderContent(): void {
             `${reference.name} ${reference.version} — ${
               acceptedPackKindLabel(reference.kind)}`).join("; ")}`,
         );
+      }
+      if (state.proposal.kind === "pack" && !state.existingPack) {
+        addText("proposal-first-run", `First run: ${state.proposal.approvedRequest}`);
       }
       if (state.proposal.kind === "project") {
         addText("location", "Confirm to choose the Project location.", "caption");
@@ -25549,7 +25639,7 @@ chatMessageInput.addEventListener("input", (event) => {
       updateMentionRanges(previous, next);
       queuePackChatDraftSave();
     }
-    renderChatPanel();
+    renderPackChatControls();
     const inputEvent = event as InputEvent;
     const cursor = chatMessageInput.selectionStart;
     if (inputEvent.inputType === "insertText" &&

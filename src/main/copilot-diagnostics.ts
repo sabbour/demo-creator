@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
@@ -14,6 +15,62 @@ export const diagnosticLoggingNotices = {
   failed: "Local diagnostic logging failed.",
   pending: "Local diagnostic logging is pending."
 } as const;
+
+interface EventLoopDelayHistogram {
+  readonly max: number;
+  mean: number;
+  enable(): void;
+  disable(): void;
+  percentile(value: number): number;
+  reset(): void;
+}
+
+export function startMainThreadDelayMonitor(
+  record: (event: string, details: Record<string, string | number | boolean | null>) => void,
+  options: {
+    intervalMs?: number;
+    thresholdMs?: number;
+    createHistogram?: (resolution: number) => EventLoopDelayHistogram;
+    setInterval?: typeof setInterval;
+    clearInterval?: typeof clearInterval;
+  } = {},
+): () => void {
+  let histogram: EventLoopDelayHistogram | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stop = () => {
+    if (timer !== undefined) {
+      try { (options.clearInterval ?? clearInterval)(timer); } catch {}
+    }
+    timer = undefined;
+    try { histogram?.disable(); } catch {}
+  };
+  try {
+    const resolutionMs = 20;
+    histogram = (options.createHistogram ?? ((resolution) =>
+      monitorEventLoopDelay({ resolution })))(resolutionMs);
+    const thresholdMs = options.thresholdMs ?? 200;
+    histogram.enable();
+    timer = (options.setInterval ?? setInterval)(() => {
+      try {
+        const maxMs = histogram!.max / 1e6;
+        if (maxMs > thresholdMs) {
+          record("main-thread-delay", {
+            maxMs,
+            p99Ms: histogram!.percentile(99) / 1e6,
+            meanMs: histogram!.mean / 1e6,
+          });
+        }
+        histogram!.reset();
+      } catch {
+        try { histogram?.reset(); } catch {}
+      }
+    }, options.intervalMs ?? 10_000);
+    timer.unref?.();
+  } catch {
+    stop();
+  }
+  return stop;
+}
 
 export function reportDiagnosticLoggingFailure(dialog: {
   showMessageBox(options: { type: "warning"; title: string; message: string; buttons: string[] }): Promise<unknown>;

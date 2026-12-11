@@ -3328,10 +3328,10 @@ edit approvals; it never becomes a new-owner request by default. An
 accepted Pack version stays read-only and existing Project pins stay intact.
 
 - **CHAT-95 — Start and track work sessions from Director (Proposed).**
-  Director can propose work for a verified owner. The first creation flow
-  that includes a start is Icon Pack import (PACK-56). A proposal without
-  listed work authorizes no session. Ordinary owner-targeted Sends retain
-  their existing behavior.
+  Director can propose work for a verified owner. Final confirmation starts
+  the disclosed first run for every new Pack (PACK-56), including Component
+  Packs. Reusing an existing Pack starts no run. Ordinary owner-targeted
+  Sends retain their existing behavior.
 
   **Confirm what will run.** Before the author confirms a Director plan or
   creation that includes a start, list each session's target, operation,

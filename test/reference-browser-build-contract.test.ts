@@ -243,6 +243,21 @@ test("native startup enables documented OS SSO for author browsing alongside loo
   assert.doesNotMatch(startup, /msSingleSignOnOSForPrimaryAccountIsShared/);
 });
 
+test("native web resource blocking registers its filter only for fixture browsing", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const policy = source.slice(
+    source.indexOf("HRESULT InstallPolicy()"),
+    source.indexOf('failureStep_ = "register-navigation-starting";'),
+  );
+  assert.match(policy,
+    /if \(!authorReferenceEnabled_\)\s*\{[\s\S]*AddWebResourceRequestedFilter\(/);
+  const handler = source.slice(
+    source.indexOf('failureStep_ = "register-web-resource-requested";'),
+    source.indexOf('failureStep_ = "register-permission-requested";'),
+  );
+  assert.match(handler, /if \(authorReferenceEnabled_\) return S_OK;/);
+});
+
 test("both browser paths render grayscale text so Pack fidelity compares like for like", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const startup = source.slice(source.indexOf("auto options = Make<CoreWebView2EnvironmentOptions>()"),

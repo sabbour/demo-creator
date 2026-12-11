@@ -115,6 +115,13 @@ export interface BrowserAgentControlOptions {
     extractionStep?: string | null;
     detachedReason?: string;
   }): void;
+  onPageDiagnostic?(details: {
+    event: "console-error" | "console-warning" | "page-error" | "request-failed";
+    host: string | null;
+    resourceType?: string;
+    failureText?: string;
+    message?: string;
+  }): void;
   onViewportChanged?(browserId: string, viewport?: { width: number; height: number }): Promise<void>;
   isSessionBackgroundEligible?(browserId: string): boolean;
   onActivityChanged?(): void;
@@ -641,6 +648,8 @@ export class BrowserAgentControl {
   private readonly promotedScopeAliases = new Map<string, string>();
   private readonly observedAssetPages = new WeakSet<Page>();
   private readonly observedNavigationPages = new WeakSet<Page>();
+  private readonly observedDiagnosticPages = new WeakSet<Page>();
+  private readonly pageDiagnosticCleanups = new Map<Page, () => void>();
   private readonly cdpTargetSessions = new WeakMap<Browser, CDPSession>();
   private readonly cdpTargetObservations = new WeakMap<Browser, Promise<CDPSession | null>>();
   private readonly cdpTargetInfo = new WeakMap<Browser, Map<string, {
@@ -5059,6 +5068,7 @@ export class BrowserAgentControl {
     this.activeTabId = null;
     this.agentOpenedTabs.clear();
     this.logicalTabs.clear();
+    this.clearPageDiagnostics();
     this.clearLiveActivity();
     const connections = [...new Set(this.connections.values())];
     this.connections.clear();
@@ -5294,6 +5304,7 @@ export class BrowserAgentControl {
 
   private async closeConnection(browser: Browser, reason = "requested"): Promise<void> {
     this.reportConnectionEvent("connection-closed", reason);
+    this.clearPageDiagnostics(browser);
     // On a CDP connection this disconnects Playwright; the author's browser stays open.
     try {
       await browser.close();
@@ -7459,6 +7470,7 @@ export class BrowserAgentControl {
   private observePackNavigation(page: Page): void {
     const currentUrl = typeof page.url === "function" ? page.url() : "";
     this.lastObservedUrlByPage.set(page, currentUrl);
+    this.observePageDiagnostics(page);
     if (this.observedNavigationPages.has(page) || typeof page.on !== "function") return;
     this.observedNavigationPages.add(page);
     page.on("close", () => {
@@ -7501,6 +7513,82 @@ export class BrowserAgentControl {
         }
       }
     });
+  }
+
+  private observePageDiagnostics(page: Page): void {
+    if (this.observedDiagnosticPages.has(page) || typeof page.on !== "function") return;
+    this.observedDiagnosticPages.add(page);
+    let count = 0;
+    const report = (details: Parameters<NonNullable<
+      BrowserAgentControlOptions["onPageDiagnostic"]
+    >>[0]) => {
+      if (count >= 50) return;
+      count += 1;
+      try {
+        this.options.onPageDiagnostic?.(details);
+      } catch {
+        // Diagnostics never block browser work.
+      }
+    };
+    const onConsole = (message: {
+      type(): string;
+      text(): string;
+      location?(): { url?: string };
+    }) => {
+      let type: "console-error" | "console-warning";
+      if (message.type() === "error") type = "console-error";
+      else if (message.type() === "warning") type = "console-warning";
+      else return;
+      report({
+        event: type,
+        host: safeDiagnosticHost(message.location?.().url ?? page.url()),
+        message: safeDiagnosticText(message.text()),
+      });
+    };
+    const onPageError = (error: Error) => {
+      report({
+        event: "page-error",
+        host: safeDiagnosticHost(page.url()),
+        failureText: safeDiagnosticText(error instanceof Error ? error.message : String(error)),
+      });
+    };
+    const onRequestFailed = (request: {
+      url(): string;
+      resourceType?(): string;
+      failure?(): { errorText?: string } | null;
+    }) => {
+      const resourceType = typeof request.resourceType === "function"
+        ? request.resourceType().replace(/[^a-z0-9_-]+/giu, "_").slice(0, 40)
+        : undefined;
+      report({
+        event: "request-failed",
+        host: safeDiagnosticHost(request.url()),
+        ...(resourceType ? { resourceType } : {}),
+        failureText: safeDiagnosticText(request.failure?.()?.errorText ?? ""),
+      });
+    };
+    const cleanup = () => {
+      page.off("console", onConsole);
+      page.off("pageerror", onPageError);
+      page.off("requestfailed", onRequestFailed);
+      page.off("close", cleanup);
+      this.observedDiagnosticPages.delete(page);
+      this.pageDiagnosticCleanups.delete(page);
+    };
+    page.on("console", onConsole);
+    page.on("pageerror", onPageError);
+    page.on("requestfailed", onRequestFailed);
+    page.on("close", cleanup);
+    this.pageDiagnosticCleanups.set(page, cleanup);
+  }
+
+  private clearPageDiagnostics(browser?: Browser): void {
+    const pages = browser
+      ? new Set(browser.contexts().flatMap((context) => context.pages()))
+      : null;
+    for (const [page, cleanup] of [...this.pageDiagnosticCleanups]) {
+      if (!pages || pages.has(page)) cleanup();
+    }
   }
 
   currentLiveActivity(): DirectorBrowserActivity | null {
@@ -8434,6 +8522,22 @@ export function safeOrigin(address: string): string | null {
   } catch {
     return null;
   }
+}
+
+function safeDiagnosticHost(address: string): string | null {
+  try {
+    return new URL(address).host || null;
+  } catch {
+    return null;
+  }
+}
+
+function safeDiagnosticText(value: string): string {
+  const withoutFullUrls = value.replace(
+    /https?:\/\/[^\s"'<>]+/giu,
+    (address) => safeDiagnosticHost(address) ?? "[url]",
+  );
+  return redactErrorText(withoutFullUrls).replace(/\s+/gu, " ").trim().slice(0, 200);
 }
 
 function safeInspectorDetachReason(value: unknown): string {

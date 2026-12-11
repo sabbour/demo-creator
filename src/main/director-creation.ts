@@ -703,7 +703,7 @@ export class DirectorCreationService {
           ),
         },
       });
-      if (state.proposal.packKind === "icons") {
+      if (!reusable) {
         await this.options.onPackCreated?.(finished);
       }
       return finished;

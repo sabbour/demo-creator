@@ -561,6 +561,7 @@ export class DirectorSendService {
     modelId: string;
     mode: DirectorExecutionMode;
     disclosedFirstTurn: string;
+    packReferenceVersions?: DirectorSendPrepareRequest["packReferenceVersions"];
   }): Promise<DirectorSendResult> {
     await this.ensureLoaded();
     const prior = this.entries.find((entry) => entry.startKey === request.startKey);
@@ -572,6 +573,9 @@ export class DirectorSendService {
         message: request.message,
         modelId: request.modelId,
         mode: request.mode,
+        ...(request.packReferenceVersions?.length
+          ? { packReferenceVersions: structuredClone(request.packReferenceVersions) }
+          : {}),
       });
     } catch (error) {
       return this.recordConfirmedStartFailure(request, error);

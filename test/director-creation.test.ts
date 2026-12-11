@@ -400,6 +400,87 @@ test("Director routes a committed icon Pack start without sidebar data", async (
   }
 });
 
+test("Director confirms a new Component Pack and starts its first run once", async () => {
+  const starts: DirectorCreationState[] = [];
+  const reference = {
+    packId: "shared-icons",
+    version: "1.0.0",
+    contentHash: "1".repeat(64),
+    name: "Shared Icons",
+    kind: "icon-collection" as const,
+  };
+  const h = await harness({
+    runSetup: async (request) => ({
+      proposal: {
+        kind: "pack",
+        packKind: "components",
+        productName: "Azure Portal",
+        surfaces: ["portal.azure.com"],
+        references: ["https://portal.azure.com"],
+        version: "1.0.0",
+        intendedContents: "Azure Portal components",
+        approvedRequest: request.message,
+      },
+    }),
+    onPackCreated: async (state) => { starts.push(structuredClone(state)); },
+  });
+  try {
+    const prepared = await h.service.prepare({
+      message: "Create a Pack for portal.azure.com and use @Shared Icons 1.0.0",
+      modelId: "model",
+      mode: "autopilot",
+      kind: "pack",
+      packReferences: [reference],
+    });
+    assert.equal(prepared.kind, "setup");
+    const review = await h.service.send({
+      requestId: prepared.requestId,
+      attemptId: prepared.attemptId,
+    });
+    assert.ok("attemptId" in review);
+    await h.service.confirm({} as never, {
+      attemptId: review.attemptId,
+      proposalRevision: review.proposalRevision,
+      lifetimeId: review.lifetimeId,
+    });
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0]?.mode, "autopilot");
+    assert.deepEqual(starts[0]?.packReferences, [reference]);
+    assert.equal(
+      starts[0]?.result?.nextAction?.requestText,
+      "Create a Pack for portal.azure.com and use @Shared Icons 1.0.0",
+    );
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
+test("Director does not start a run when it reuses an existing Pack", async () => {
+  let starts = 0;
+  const h = await harness({
+    findReusablePack: async () => ({
+      ownerId: "workspace-existing",
+      packId: "product-azure-components",
+      workspaceId: "workspace-existing",
+      revision: 4,
+      warnings: [],
+      name: "Azure",
+    }),
+    onPackCreated: async () => { starts += 1; },
+  });
+  try {
+    const { sent } = await prepare(h.service, "Create a new Pack for Azure icons");
+    await h.service.confirm({} as never, {
+      attemptId: sent.attemptId,
+      proposalRevision: sent.proposalRevision,
+      lifetimeId: sent.lifetimeId,
+    });
+    assert.equal(starts, 0);
+  } finally {
+    await rm(h.directory, { recursive: true, force: true });
+  }
+});
+
 test("Director Pack setup registers no canvas or browser tools", async () => {
   const directory = await mkdtemp(path.join(process.cwd(), ".director-setup-tools-test-"));
   let config: SessionConfig | undefined;

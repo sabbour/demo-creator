@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstat, mkdir, open, opendir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
+import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -144,6 +145,8 @@ export class MxcPackBuildWorkerService implements BuildPort {
     private readonly isolation: PackPreviewIsolationPortV1,
     private readonly runtimeAcceptance: "pending" | "accepted" = "pending",
     private readonly verifyArtifacts: () => Promise<void> = async () => undefined,
+    private readonly recordTiming: (event: string, details: Record<string, string | number>) => void =
+      () => undefined,
   ) {}
 
   async build(
@@ -267,6 +270,13 @@ export class MxcPackBuildWorkerService implements BuildPort {
     onStatus?: PackChatToolWorkerStatusListenerV1,
     onExecutionStarted?: () => void,
   ): Promise<PackWorkspaceOperationResultV1> {
+    const phases = {
+      verifyArtifactsMs: 0,
+      isolationLaunchMs: 0,
+      requestResponseMs: 0,
+      terminateAndWaitMs: 0,
+    };
+    const now = () => performance.now();
     if (this.runtimeAcceptance !== "accepted") {
       onStatus?.("unavailable");
       throw new PackPreviewIsolationUnavailableError(
@@ -298,7 +308,10 @@ export class MxcPackBuildWorkerService implements BuildPort {
       if (controller.signal.aborted) {
         throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack workspace operation was cancelled.");
       }
+      const verifyStartedAt = now();
       await this.verifyArtifacts();
+      phases.verifyArtifactsMs = now() - verifyStartedAt;
+      let requestResponseStartedAt = 0;
       snapshot = validatePackWorkspaceSnapshot(snapshotValue, hash);
       const candidate = snapshot.candidate;
       if (!candidate) throw new Error("A Pack candidate is required before using workspace tools.");
@@ -316,7 +329,10 @@ export class MxcPackBuildWorkerService implements BuildPort {
         buildHash: "0".repeat(64),
         epoch: binding.previewEpoch,
       };
+      const launchStartedAt = now();
       lease = await this.isolation.launch({ binding: processBinding, generation, signal: controller.signal });
+      phases.isolationLaunchMs = now() - launchStartedAt;
+      requestResponseStartedAt = now();
       onStatus?.("running");
       if (controller.signal.aborted) {
         throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack workspace operation was cancelled.");
@@ -327,6 +343,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
         await lease.pipe.write(frame, controller.signal);
       }
       responseBytes = await readTransfer(lease, binding, controller.signal, undefined, onExecutionStarted);
+      phases.requestResponseMs = now() - requestResponseStartedAt;
     } catch (caught) {
       error = caught;
       failed = true;
@@ -336,7 +353,9 @@ export class MxcPackBuildWorkerService implements BuildPort {
       if (lease) {
         try { await lease.pipe.close(); } catch { /* The owning lease still terminates the process tree. */ }
         let terminated = false;
+        const terminationStartedAt = now();
         try { terminated = await lease.terminateAndWait(); } catch { /* Retain the lease for cleanup retry. */ }
+        phases.terminateAndWaitMs = now() - terminationStartedAt;
         if (!terminated) {
           this.orphan = lease;
           error = new PackPreviewIsolationUnavailableError(
@@ -353,6 +372,17 @@ export class MxcPackBuildWorkerService implements BuildPort {
         onStatus?.("unavailable");
       }
       this.release(reservation);
+      try {
+        this.recordTiming("workspace-worker-timing", {
+          phase: "verifyArtifacts,isolationLaunch,requestResponse,terminateAndWait",
+          operation: typeof operationValue === "object" && operationValue !== null &&
+            "kind" in operationValue ? String(operationValue.kind) : "unknown",
+          verifyArtifactsMs: Math.round(phases.verifyArtifactsMs),
+          isolationLaunchMs: Math.round(phases.isolationLaunchMs),
+          requestResponseMs: Math.round(phases.requestResponseMs),
+          terminateAndWaitMs: Math.round(phases.terminateAndWaitMs),
+        });
+      } catch {}
     }
     if (failed) {
       responseBytes?.fill(0);

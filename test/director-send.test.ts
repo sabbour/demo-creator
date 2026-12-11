@@ -812,6 +812,83 @@ test("Director confirmed creation starts the exact icon Pack turn once", async (
   }
 });
 
+test("Director confirmed Component Pack start carries references once in Autopilot", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-component-start-"));
+  const reference = {
+    packId: "azure-icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    name: "Azure icons",
+    kind: "icon-collection" as const,
+  };
+  let prepareCalls = 0;
+  let dispatchCalls = 0;
+  let preparedReferences: unknown;
+  let preparedMode: unknown;
+  const service = new DirectorSendService({
+    userDataDirectory: dir,
+    resolveOwner: async () => ({
+      ...makeIconPackOwner("workspace-component"),
+      ownerKind: "pack",
+      taskName: "pack-components-chat",
+    }),
+    listAcceptedPackReferences: async () => [reference],
+    prepareOwnerRequest: async (_owner, request) => {
+      prepareCalls += 1;
+      preparedReferences = request.packReferenceVersions;
+      preparedMode = request.mode;
+      return {
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Portal",
+        preparedHandle: {},
+        firstTurn: request.message,
+      };
+    },
+    dispatchOwnerRequest: async () => {
+      dispatchCalls += 1;
+      return { accepted: true };
+    },
+    runCoordinationTurn: async (turn) => {
+      const state = await turn.tools.find((item) =>
+        item.name === "director_get_work_state")!.handler!(undefined as never, {} as never) as {
+        snapshotRevision: number;
+      };
+      await turn.tools.find((item) =>
+        item.name === "director_coordinate_request")!.handler!({
+        snapshotRevision: state.snapshotRevision,
+        action: "start",
+        reasonCode: "eligible",
+      }, {} as never);
+    },
+  });
+  const request = {
+    startKey: "attempt-component:1:first-run",
+    target: {
+      kind: "pack" as const,
+      packId: "workspace-component",
+      lifecycle: "draft" as const,
+      workspaceId: "workspace-component",
+      draftRevision: 0,
+    },
+    message: "Build portal.azure.com with these tagged references.",
+    modelId: "model",
+    mode: "autopilot" as const,
+    disclosedFirstTurn: "Build portal.azure.com with these tagged references.",
+    packReferenceVersions: [reference],
+  };
+  try {
+    await service.startConfirmedCreation(request);
+    await service.startConfirmedCreation(request);
+    assert.equal(prepareCalls, 1);
+    assert.equal(dispatchCalls, 1);
+    assert.deepEqual(preparedReferences, [reference]);
+    assert.equal(preparedMode, "autopilot");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("Director confirmed start failure stays failed and is not replayed", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "director-confirmed-failure-"));
   const request = {

@@ -1737,9 +1737,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         nullptr, 403, L"Blocked", L"Content-Length: 0\r\n", &blockedResponse_));
     if (FAILED(result)) return result;
     if (!blockedResponse_) return FailAt("create-blocked-response", E_FAIL);
-    result = FailAt("add-all-resource-filter", webView_->AddWebResourceRequestedFilter(
-        L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
-    if (FAILED(result)) return result;
+    if (!authorReferenceEnabled_) {
+      result = FailAt("add-all-resource-filter", webView_->AddWebResourceRequestedFilter(
+          L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
+      if (FAILED(result)) return result;
+    }
     failureStep_ = "register-navigation-starting";
     result = webView_->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(

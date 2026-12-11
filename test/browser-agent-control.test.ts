@@ -653,6 +653,78 @@ test("shared browser logs CDP target changes without page URLs", async () => {
   await control.stop();
 });
 
+test("shared browser logs host-only page diagnostics", async () => {
+  const page = makePage("https://page.test/private/path?token=page-secret");
+  const events: Array<Record<string, unknown>> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+    onPageDiagnostic: (event) => events.push(event),
+  });
+  await control.share(browserId, true);
+
+  (page.page as unknown as EventEmitter).emit("console", {
+    type: () => "error",
+    text: () => `Request failed at https://api.test/private/path?token=console-secret ${"x".repeat(250)}`,
+    location: () => ({ url: "https://console.test/path?cookie=session-secret" }),
+  });
+  (page.page as unknown as EventEmitter).emit("console", {
+    type: () => "log",
+    text: () => "not diagnostic",
+  });
+  (page.page as unknown as EventEmitter).emit("pageerror", new Error(
+    "Broken https://error.test/path?token=error-secret",
+  ));
+  (page.page as unknown as EventEmitter).emit("requestfailed", {
+    url: () => "https://cdn.test/asset/path?token=request-secret",
+    resourceType: () => "script",
+    failure: () => ({ errorText: "Failed https://origin.test/full/path?key=secret" }),
+  });
+
+  assert.deepEqual(events.map((event) => event.event), [
+    "console-error",
+    "page-error",
+    "request-failed",
+  ]);
+  assert.deepEqual(events.map((event) => event.host), [
+    "console.test",
+    "page.test",
+    "cdn.test",
+  ]);
+  assert.equal(events[0]?.message && String(events[0].message).length, 200);
+  assert.equal(events[2]?.resourceType, "script");
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes("/path"), false);
+  assert.equal(serialized.includes("secret"), false);
+  await control.stop();
+});
+
+test("shared browser caps page diagnostics and removes listeners on release", async () => {
+  const page = makePage();
+  const events: Array<Record<string, unknown>> = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page.page]).browser,
+    onPageDiagnostic: (event) => events.push(event),
+  });
+  await control.share(browserId, true);
+  const emitter = page.page as unknown as EventEmitter;
+  for (let index = 0; index < 60; index++) {
+    emitter.emit("pageerror", new Error(`failure-${index}`));
+  }
+  assert.equal(events.length, 50);
+  assert.equal(emitter.listenerCount("console"), 1);
+  assert.equal(emitter.listenerCount("pageerror"), 1);
+  assert.equal(emitter.listenerCount("requestfailed"), 1);
+
+  await control.stop();
+  assert.equal(emitter.listenerCount("console"), 0);
+  assert.equal(emitter.listenerCount("pageerror"), 0);
+  assert.equal(emitter.listenerCount("requestfailed"), 0);
+});
+
 test("shared browser ignores worker target observation spam", async () => {
   const page = makePage();
   const cdp = Object.assign(new EventEmitter(), {

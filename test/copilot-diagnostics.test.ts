@@ -10,7 +10,8 @@ import {
   browserOriginApprovalDiagnostic,
   copilotDiagnostic,
   extractCopilotUpstreamRequestId,
-  reportDiagnosticLoggingFailure
+  reportDiagnosticLoggingFailure,
+  startMainThreadDelayMonitor,
 } from "../src/main/copilot-diagnostics.js";
 import { makeTestDirectory } from "./helpers.js";
 
@@ -22,8 +23,52 @@ test("diagnostic warning falls back to a fixed error box without showing dialog 
     showMessageBox: async () => { throw new Error("private dialog failure"); },
     showErrorBox: (title, content) => { calls.push([title, content]); resolve(); }
   });
+
   await shown;
   assert.deepEqual(calls, [["Demo Creator", "Local diagnostic logging failed."]]);
+});
+
+test("main-thread delay monitor logs only intervals over the threshold", () => {
+  const samples = [
+    { max: 150e6, p99: 100e6, mean: 50e6 },
+    { max: 201e6, p99: 180e6, mean: 75e6 },
+  ];
+  let enabled = false;
+  let disabled = false;
+  let tick: (() => void) | undefined;
+  const events: Array<Record<string, unknown>> = [];
+  const histogram = {
+    get max() { return samples[0]!.max; },
+    get mean() { return samples[0]!.mean; },
+    enable: () => { enabled = true; },
+    disable: () => { disabled = true; },
+    percentile: () => samples[0]!.p99,
+    reset: () => { samples.shift(); },
+  };
+  const stop = startMainThreadDelayMonitor((event, details) => {
+    events.push({ event, ...details });
+  }, {
+    thresholdMs: 200,
+    createHistogram: () => histogram,
+    setInterval: ((callback: () => void) => {
+      tick = callback;
+      return Object.assign(1, { unref: () => {} }) as unknown as NodeJS.Timeout;
+    }) as typeof setInterval,
+    clearInterval: (() => {}) as typeof clearInterval,
+  });
+
+  tick!();
+  assert.deepEqual(events, []);
+  tick!();
+  assert.equal(events.length, 1);
+  const recorded = events[0] as unknown as Record<string, unknown>;
+  assert.equal(recorded.event, "main-thread-delay");
+  assert.equal(recorded.maxMs, 201);
+  assert.equal(recorded.p99Ms, 180);
+  assert.equal(recorded.meanMs, 75);
+  assert.equal(enabled, true);
+  stop();
+  assert.equal(disabled, true);
 });
 
 test("SDK diagnostics allow only validated structured fields, never message or headers", async () => {

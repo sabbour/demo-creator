@@ -26,6 +26,7 @@ import { CopilotClient } from "@github/copilot-sdk";
 import {
   reportDiagnosticLoggingFailure,
   sanitizeCopilotUpstreamMessage,
+  startMainThreadDelayMonitor,
 } from "./copilot-diagnostics.js";
 import { z } from "zod";
 import { ResourceService } from "./resource-service.js";
@@ -465,6 +466,9 @@ copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure
     ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options),
   showErrorBox: (title, content) => dialog.showErrorBox(title, content)
 }));
+const stopMainThreadDelayMonitor = startMainThreadDelayMonitor((event, details) => {
+  void copilot.recordLifecycle(event, details).catch(() => undefined);
+});
 registerAppSettingsIpc(
   ipcMain, requireTrustedAppWindow, appSettingsStore,
   model => copilot.isModelAvailable(model),
@@ -732,7 +736,10 @@ const packBuilder = new MxcPackBuildWorkerService(
   async () => {
     const appPath = app.getAppPath();
     await verifyPackBuildWorkerArtifacts(app.isPackaged ? `${appPath}.unpacked` : appPath);
-  }
+  },
+  (event, details) => {
+    void copilot.recordLifecycle(event, details).catch(() => undefined);
+  },
 );
 const packPreviewSettings = new PackPreviewSettingsStore(
   process.platform, process.versions.node,
@@ -1839,6 +1846,9 @@ function createWindow(): void {
     onConnectionEvent: ({ event, ...details }) => {
       void copilot.recordLifecycle(`browser-${event}`, details).catch(() => undefined);
     },
+    onPageDiagnostic: ({ event, ...details }) => {
+      void copilot.recordLifecycle(`browser-page-${event}`, details).catch(() => undefined);
+    },
     inventoryDirectory: (owner) =>
       owner.id.startsWith("icon-workspace-")
         ? packIconCollectionStore.inventoryDirectory(owner.id)
@@ -2370,7 +2380,7 @@ const directorCreation = new DirectorCreationService({
       return;
     }
     void directorSend.startConfirmedCreation({
-      startKey: `${state.attemptId}:${state.proposalRevision}:icon-import`,
+      startKey: `${state.attemptId}:${state.proposalRevision}:first-run`,
       target: {
         kind: "pack",
         packId: result.ownerId,
@@ -2384,6 +2394,19 @@ const directorCreation = new DirectorCreationService({
       modelId: state.modelId,
       mode: state.mode,
       disclosedFirstTurn: nextAction.requestText,
+      ...(state.packReferences?.length
+        ? {
+            packReferenceVersions: state.packReferences.map((reference) => ({
+              packId: reference.packId,
+              version: reference.version,
+              contentHash: reference.contentHash,
+              name: reference.name,
+              ...(reference.label ? { label: reference.label } : {}),
+              kind: reference.kind,
+              ...(reference.summary ? { summary: reference.summary } : {}),
+            })),
+          }
+        : {}),
     }).catch(async (error: unknown) => {
       await copilot.recordLifecycle("director-confirmed-pack-start-failed", {
         error: error instanceof Error ? error.message : "Confirmed Pack start failed.",
@@ -2498,8 +2521,8 @@ const directorCreation = new DirectorCreationService({
     };
     const persistPackReferences = async (
       snapshot: Awaited<ReturnType<typeof packWorkspaces.createPackWorkspaceFromIntake>>,
-    ) => {
-      if (proposal.packKind !== "components" || !attempt.packReferences.length) return;
+    ): Promise<typeof snapshot> => {
+      if (proposal.packKind !== "components" || !attempt.packReferences.length) return snapshot;
       const saved = await packStore.loadChat(snapshot.workspaceId, "components");
       const packReferences = attempt.packReferences.map((reference) => ({
         packId: reference.packId,
@@ -2512,12 +2535,14 @@ const directorCreation = new DirectorCreationService({
         start: proposal.approvedRequest.length,
         end: proposal.approvedRequest.length,
       }));
-      if (JSON.stringify(saved.packReferences ?? []) === JSON.stringify(packReferences)) return;
-      await packStore.saveChat({
-        ...saved,
-        packReferences,
-        revision: saved.revision + 1,
-      }, saved.revision, "components");
+      if (JSON.stringify(saved.packReferences ?? []) !== JSON.stringify(packReferences)) {
+        await packStore.saveChat({
+          ...saved,
+          packReferences,
+          revision: saved.revision + 1,
+        }, saved.revision, "components");
+      }
+      return packWorkspaces.pinComponentPackReferences(window, packReferences);
     };
     const componentOwner = packWorkspaces.currentSnapshot(window);
     if (componentOwner?.workspaceId === attempt.expectedWorkspaceId) {
@@ -2526,12 +2551,12 @@ const directorCreation = new DirectorCreationService({
       if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
         throw new Error("The current Pack does not match this Director creation attempt.");
       }
-      await persistPackReferences(componentOwner);
+      const pinned = await persistPackReferences(componentOwner);
       return {
-        ownerId: componentOwner.workspaceId,
+        ownerId: pinned.workspaceId,
         packId: binding.packId,
-        workspaceId: componentOwner.workspaceId,
-        revision: componentOwner.revision,
+        workspaceId: pinned.workspaceId,
+        revision: pinned.revision,
         warnings: [],
       };
     }
@@ -2559,9 +2584,13 @@ const directorCreation = new DirectorCreationService({
       if (JSON.stringify(stored?.directorCreation) !== JSON.stringify(binding)) {
         throw new Error("The saved Pack does not match this Director creation attempt.");
       }
-      const snapshot = await packWorkspaces.load(window, savedComponent.workspaceId);
+      let snapshot = await packWorkspaces.load(window, savedComponent.workspaceId);
       if (!snapshot) throw new Error("The saved Pack owner could not be loaded.");
-      await persistPackReferences(snapshot);
+      const updated = await persistPackReferences(snapshot);
+      if (updated.schemaVersion !== 1) {
+        throw new Error("The saved Component Pack owner could not be loaded.");
+      }
+      snapshot = updated;
       return {
         ownerId: snapshot.workspaceId,
         packId: binding.packId,
@@ -2643,16 +2672,14 @@ const directorCreation = new DirectorCreationService({
     if (packOwners.getBinding(window)?.workspaceId !== snapshot.workspaceId) {
       throw new Error("The Pack was created but its workspace owner is unavailable. Open the Pack again.");
     }
+    const pinned = await persistPackReferences(snapshot);
     const created = {
       ownerId: snapshot.workspaceId,
       packId: binding.packId,
       workspaceId: snapshot.workspaceId,
-      revision: snapshot.revision,
+      revision: pinned.revision,
       warnings: [],
     };
-    if (attempt.packReferences.length) {
-      await persistPackReferences(snapshot);
-    }
     return created;
   },
 });
@@ -4024,6 +4051,7 @@ if (hasSingleInstanceLock) {
       },
       quit: () => {
         closing = true;
+        stopMainThreadDelayMonitor();
         app.quit();
       },
       cancel: () => {
@@ -4032,6 +4060,7 @@ if (hasSingleInstanceLock) {
       },
       forceExit: () => {
         closing = true;
+        stopMainThreadDelayMonitor();
         app.exit(0);
       },
       onCleanupError: (error) => {

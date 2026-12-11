@@ -193,26 +193,26 @@ Library intake remain available.
   binding before another create. Return the exact Pack or show the
   recovery blocker. Never substitute a different open Pack. Keep active
   work, prior Pack versions and Project pins unchanged.
-- Show the new Pack's link and status in Director. For an Icon Pack request
-  that includes collecting icons, show the exact first-turn input before the
-  final creation confirmation: the import request text, source, requested
-  icons or scope, and any other fields the owner would receive. Include the
-  target draft and Pack icon agent, as required by
+- Show the new Pack's link and status in Director. For every new Pack, show
+  the exact first-turn input before the final creation confirmation: the
+  request text, source or scope, confirmed Pack References, and any other
+  fields the owner would receive. Include the target draft and matching Pack
+  agent, as required by
   [CHAT-95](./chat-and-agent-ui.md#director-chat-and-creation--proposed).
-  The final confirmation authorizes creation and that import session. It
-  replaces PACK-56's separate Send for this disclosed icon import. Type
-  confirmation alone does not start it. When no start is listed, including
-  Component Pack creation, keep any prefilled next action unsent for review
-  and a separate Send.
+  The final confirmation authorizes creation and that first Pack run. It
+  replaces PACK-56's separate Send for the disclosed first turn. Pack type
+  confirmation alone does not start it. Reusing an existing Pack starts no
+  run.
 
   After the owner write, Main checks that the saved attempt resolves to the
   exact Pack draft and that owner preparation still matches the disclosed
   input. If the owner needs different input, show it for fresh confirmation
-  before starting. Start through Director admission and show the import
+  before starting. Start through Director admission and show the Pack run
   status separately from creation. Pack creation or a reply from the agent
-  is not evidence that the icon import succeeded. Keep intake messages and
-  assistant suggestions out of owner input. The start grants no approval for
-  tool actions, downloads, change sets, acceptance, or publication.
+  is not evidence that the requested Pack work succeeded. Keep intake
+  messages and assistant suggestions out of owner input. The start grants no
+  approval for tool actions, downloads, change sets, acceptance, or
+  publication.
 
 ### Accepted Pack References in chat — Proposed
 
@@ -2917,9 +2917,9 @@ late result after Stop, owner replacement, or window close.
 | --- | --- | --- |
 | Director confirms the right type before creating a Pack (PACK-56). | In Director, request Azure and Fluent UI icon Packs in separate attempts, then request a Component Pack. Verify the proposed type and material input, retained setup in Director, and the matching new Library owner after confirmation and valid intake. Try an unknown type, conflicting types, an invalid value, a changed source, and Decline. Verify clarification or renewed review and no premature owner. | Planned |
 | Source access still needs its own approval (PACK-56). | Use a controlled source page. Confirm the type, then deny the required site or share approval. Inspect browser operations, disclosed input and downloads for zero unauthorized access. Allow the exact source and compare the disclosed input with the approved scope. Repeat with another Pack and verify the first Pack's grant and transcript are not reused. | Planned |
-| Icon Pack confirmation starts the reviewed import without a sidebar row (PACK-56/CHAT-95). | Request separate Azure and Fluent UI Icon Packs from `https://iconcloud.design` with a controlled source fixture. Hold the sidebar refresh or return stale rows. Confirm each exact import in its creation review; assert one tracked `pack-icons-chat` SDK session per draft, the disclosed payload with no intake transcript, and collection of the requested icons when source access is approved. Deny source access and assert no access or download. Confirm a Component Pack or an Icon Pack with no listed import and assert no owner turn. | Planned |
+| New Pack confirmation starts the reviewed first run without a sidebar row (PACK-56/CHAT-95). | Request an Azure or Fluent UI Icon Pack from `https://iconcloud.design` and a Component Pack for `https://portal.azure.com` with tagged references. Confirm the disclosed input in Autopilot and assert one tracked Pack Chat SDK session per new draft, the exact request and References with no intake transcript, and no run for a reused Pack. Deny source access and assert no access or download. | Planned |
 | The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and recover the saved attempt. Verify that Director shows the original Pack and draft IDs and does not replay the import or create another Pack. Confirm the exact original draft and current input to start work again when no prior start exists. Race concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
-| Pack creation preserves all confirmed References (PACK-56/CHAT-101). | Tag Azure 1.0.0, Fluent UI System Icons 1.0.0, and an accepted Component Pack in one Director request. Confirm creation of a Component Pack. Compare all five fields for each tag in the review, creation request, and saved draft. Interrupt after the draft write and verify recovery opens the same draft with all three References, no duplicate Pack, and no automatic dependency. Then pin both Icon Packs under PACK-55 and verify the Component Pack stays a Reference and is not eligible for pinning. Repeat creation and recovery for an Icon Pack with a Component Pack Reference. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
+| Pack creation preserves all confirmed References (PACK-56/CHAT-101). | Tag Azure 1.0.0, Fluent UI System Icons 1.0.0, and an accepted Component Pack in one Director request. Confirm creation of a Component Pack. Compare all five fields for each tag in the review, first run, and saved draft. Verify that only the two Icon Packs are pinned as exact dependencies under PACK-55. Interrupt after the draft write and verify recovery opens the same draft with all three References and no duplicate Pack. Repeat creation and recovery for an Icon Pack with a Component Pack Reference. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
 
 ### Pack ownership and Project dependencies — all checks Planned
 

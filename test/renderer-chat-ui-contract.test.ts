@@ -101,6 +101,28 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   return context.__rendererFunction as TestFunction;
 }
 
+test("Pack draft load keeps text typed while workspace state was loading", async () => {
+  const source = await readSource("index.ts");
+  const resolve = loadFunction(source, "resolvePackDraftAfterLoad", {});
+
+  const typed = resolve("saved before load", "", "typed during load") as
+    { draft: string; persist: boolean };
+  assert.equal(typed.draft, "typed during load");
+  assert.equal(typed.persist, true);
+  const loaded = resolve("saved after load", "", "") as
+    { draft: string; persist: boolean };
+  assert.equal(loaded.draft, "saved after load");
+  assert.equal(loaded.persist, false);
+});
+
+test("Pack state replies cannot replace a newer draft on the same target", async () => {
+  const source = await readSource("index.ts");
+  const merge = loadFunction(source, "mergePackChatDraft", {});
+
+  assert.equal(merge("older saved text", "newer typed text", true), "newer typed text");
+  assert.equal(merge("target saved text", "previous target text", false), "target saved text");
+});
+
 test("a stale Pack workspace response cannot close the current owner's workspace", async () => {
   const source = await readSource("index.ts");
   const closeOwners: unknown[] = [];
