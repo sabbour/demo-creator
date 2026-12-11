@@ -309,9 +309,12 @@ scratch directory. Production source does not contain IconCloud-specific
 logic. Use the same file tools and validation for every icon source.
 
 ### Pack Chat request lifetime
-
-Pack Chat requests have no automatic request or inactivity timer. A request
-stays active until it completes, fails, or is canceled. Cancel the request
+Pack Chat requests have no fixed total lifetime. Main stops a model turn
+after 120 seconds without model output or tool activity. Stream deltas,
+tool start, progress, and completion reset that inactivity timer. Main
+records the timeout in diagnostics, reports the failure, and allows at most
+one transient retry. A request stays active until it completes, fails, or is
+canceled. Cancel the request
 when the user clicks **Stop**, the task or session is replaced, or the window
 closes.
 

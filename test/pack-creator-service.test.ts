@@ -14,6 +14,7 @@ import {
   makeReview,
   makeWorkspace,
   sha256,
+  evidenceBytes,
 } from "./pack-creator-fixtures.js";
 
 function deferred<T>() {
@@ -596,6 +597,7 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
     evidenceReader: { async read() { throw new Error("Not used."); } },
     store,
   });
+
   const persisted: number[] = [];
   service.onPersisted((snapshot) => persisted.push(snapshot.revision));
   const draft = service.replaceCandidate(componentPackStarterCandidate(workspace), makeBinding(workspace));
@@ -608,6 +610,70 @@ test("an empty Component Pack draft saves, reports the save, and the build gate 
   assert.ok(componentPackCoverage(draft).blockers.includes("Save a candidate with at least one reusable component."));
   await assert.rejects(service.buildForComponentAgent(makeBinding(draft), true),
     /Save a Component Pack coverage plan first/u);
+});
+
+test("fidelity reuse keeps only cases whose comparison inputs are unchanged", async () => {
+  const { componentFidelityInputKey } = await import("../src/shared/pack-component-coverage.js");
+  const base = makeWorkspace();
+  const candidate = makeCandidate(base);
+  const snapshot = base;
+  const item = {
+    componentId: "overview",
+    evidenceId: "evidence-primary",
+    profileId: "desktop-light",
+    stateId: "default",
+  };
+  const result = {
+    ...item,
+    status: "matched" as const,
+    threshold: 0.01,
+    differingPixelRatio: 0,
+    differingPixels: 0,
+    comparedPixels: 1,
+    maskedPixelRatio: 0,
+    dimensionDelta: { width: 0, height: 0 },
+    evidencePaths: [],
+    reason: null,
+    comparedAt: "2026-01-01T00:00:00.000Z",
+    inputKey: "",
+  };
+  const store = { async saveDraft() {} } as unknown as PackStore;
+  const service = new PackCreatorService(snapshot, {
+    model: { isModelAvailable: () => true, async generatePackCandidate() { throw new Error("Not used."); } },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+  });
+  service.attachDraftEvidence(
+    snapshot.selectedEvidence[0]!,
+    { bytes: evidenceBytes(), mimeType: "text/plain" },
+    makeBinding(snapshot),
+  );
+  const initial = service.replaceCandidate(candidate, makeBinding(service.currentSnapshot()));
+  result.inputKey = componentFidelityInputKey(initial, item);
+  (service as unknown as { snapshot: PackWorkspaceSnapshotV1 }).snapshot = {
+    ...initial,
+    fidelity: [result],
+  };
+  const unrelated = service.replaceCandidate({
+    ...candidate,
+    files: [...candidate.files, {
+      path: "notes/reuse.md", role: "design", content: "Unrelated note.",
+    }],
+  }, makeBinding(service.currentSnapshot()));
+  assert.equal(unrelated.fidelity?.length, 1);
+
+  const changed = service.replaceCandidate({
+    ...unrelated.candidate!.output,
+    files: unrelated.candidate!.output.files.map((file) =>
+      file.path === candidate.components[0]!.sourceEntry
+        ? { ...file, content: `${file.content}\n// changed` }
+        : file),
+  }, makeBinding(unrelated));
+  assert.equal(changed.fidelity?.length, 0);
+  assert.notEqual(
+    componentFidelityInputKey(snapshot, item),
+    componentFidelityInputKey(changed, item),
+  );
 });
 
 test("a blocked preview does not turn a saved draft into unsaved changes", async () => {

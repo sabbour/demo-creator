@@ -84,6 +84,13 @@ selectors, code, page content, and private values before hashing. The hash
 identifies repeat calls with the same safe inputs, not exact equality of
 excluded data. Log neither the input nor the key.
 
+Bound chat model turns by inactivity, not total run time. Pack Chat and
+autopilot chat tasks may run indefinitely while the model streams output or
+tools report activity. Stop a turn after 120 seconds without either type of
+activity. Record a pause with reason `model-turn-idle-timeout`, show the
+failure, release the request idle state, and allow one retry under the
+[retry rules](#failure-and-recovery).
+
 | Gap (UTC) | What the log and code show | Check on the next run |
 | --- | --- | --- |
 | 12:43:10–12:53:37 (10:27) | The Director last reported status. Browser sharing and the connection closed at 12:51:48. The next Pack request used a new ID, read Canvas, listed tabs, and opened a reference tab. A setup, review, or reconnect wait fits these events better than one slow Browser read. The log does not show when the next request started or why the share closed. | Trace setup, review and permission pauses, loss of sharing, and time from continuation queue to SDK dispatch and first model event. |

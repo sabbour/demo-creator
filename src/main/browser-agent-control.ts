@@ -1514,6 +1514,43 @@ export class BrowserAgentControl {
       return structuredClone(snapshot);
     }
 
+    async resolveBrowserElementSnapshotTarget(
+      page: Page,
+      target: { selector?: string; elementId?: string },
+      expectedOwner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
+    ): Promise<{
+      snapshot: BrowserElementSnapshot;
+      selector: string;
+      viewport: { width: number; height: number; scale: number };
+      scopeKey: string;
+    }> {
+      const snapshot = await this.captureBrowserElementSnapshot(expectedOwner, this.tabId(page));
+      const beforeRevision = snapshot.revision;
+      const cached = this.browserElementSnapshots.get(page);
+      if (!cached || cached.snapshot.documentKey !== snapshot.documentKey) {
+        throw new Error("The browser observation is no longer current.");
+      }
+      const selector = target.elementId
+        ? cached.selectorById.get(target.elementId)
+        : target.selector;
+      if (!selector) throw new Error("The numbered browser element is unavailable. Read browser_snapshot again.");
+      const viewport = await page.evaluate(() => ({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        scale: window.devicePixelRatio,
+      }));
+      if ((this.browserElementSnapshotRevisions.get(page) ?? 0) !== beforeRevision ||
+          this.browserElementSnapshots.get(page)?.snapshot.documentKey !== snapshot.documentKey) {
+        throw new Error("The browser page changed while the target was resolved.");
+      }
+      return {
+        snapshot,
+        selector,
+        viewport,
+        scopeKey: packScopeKeyForBrowserOwner(expectedOwner) ?? "browser",
+      };
+    }
+
     async executeBrowserElementAction(
       snapshot: BrowserElementSnapshot,
       action:
@@ -1634,7 +1671,9 @@ export class BrowserAgentControl {
     await this.options.onViewportChanged?.(browserId);
     if (this.browser && this.options.isTargetVisible?.(browserId) === true) {
       const { page } = this.currentPage(this.generation, browserId, tabId);
+      this.invalidateBrowserElementSnapshot(page);
       await this.clearCdpViewportOverride(page);
+      this.invalidateBrowserElementSnapshot(page);
     }
     if (this.options.getTarget()?.browserId !== target.browserId ||
         (this.options.getOwnerToken && owner &&
@@ -6494,6 +6533,20 @@ export class BrowserAgentControl {
     ownerGuard: (() => void) | undefined,
   ): Tool[] {
     const definitions = componentCaptureToolDefinitions({
+      captureObservation: async (page, target) => {
+        const resolved = await this.resolveBrowserElementSnapshotTarget(page, target, expectedOwner);
+        return {
+          snapshot: {
+            browserId: resolved.snapshot.browserId,
+            tabId: resolved.snapshot.tabId,
+            documentKey: resolved.snapshot.documentKey,
+            revision: resolved.snapshot.revision,
+          },
+          selector: resolved.selector,
+          viewport: resolved.viewport,
+          scopeKey: resolved.scopeKey,
+        };
+      },
       compare: async (args) => {
         if (!expectedOwner || expectedOwner.kind !== "pack" ||
             !this.options.compareComponentScreenshots) {

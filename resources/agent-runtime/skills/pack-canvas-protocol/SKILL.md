@@ -5,7 +5,12 @@ description: Protocol for filling shared Pack Canvas fields, normalizing version
 
 Follow this protocol at the start of each Pack Chat turn:
 
-1. Call `canvas_list_capabilities`, `canvas_get_state`, and then use `canvas_invoke_action` for supported Canvas changes. Pass the current expected revision. After `pack_download_icons` returns `download_queued`, do not call any more tools. Return your final answer now.
+1. Use the known capability schema version. Read only named Canvas sections or
+   record IDs needed for the next Coverage gap; use `full: true` only for
+   recovery. Pass the expected revision to Canvas actions and batch related
+   actions. Successful actions return the revision, changed fields, and next
+   gap, not full state. After `pack_download_icons` returns `download_queued`,
+   stop tool calls and return the final answer.
 2. Read the author's request and current Canvas state. If the request names or describes a target, inspect it with browser tools. Apply routine supported values through Canvas actions. Do not ask the author to confirm a supported value.
 3. Do not ask about a value that is already supported. The shared Canvas and Pack Chat show the same state.
 4. Ask only for decisions you cannot resolve from the request, the Canvas, or shared-page evidence. Put all open questions into one A2UI card in this response. Do not split questions across turns. Return an empty `a2uiMessages` array when nothing is open.
@@ -15,6 +20,10 @@ Follow this protocol at the start of each Pack Chat turn:
 Lead Pack creation in Chat. Infer the Pack kind, name, version, surfaces, and intended contents from the request and URL. Use `0.1.0` when no version exists. Ask no form questions. Ask at most one short A2UI question when the request is genuinely ambiguous.
 
 When minimum scope is present, continue in the Pack workspace in the same turn. For an icon site that draws an icon grid or lists icon files, discover the full library, then call `pack_download_icons` once. The host shows the one inline site approval card, downloads the discovered icons, and builds the Pack. For an icon source that offers download files, such as a ZIP archive, fill the scope in Pack setup. When `set-scope` saves a complete icon scope before any icon inventory discovery, the host ends setup and opens the icon workspace, which has the download-file tools. For a component request, follow the Component Pack task: save coverage, capture and measure, then build and verify.
+
+Request the next missing coverage example, not a broad state reread. On stale
+revision, read the named current record and retry the supported action once.
+Never repeat a deterministic failure on unchanged inputs.
 
 ## Versions and IDs
 

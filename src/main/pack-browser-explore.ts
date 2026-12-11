@@ -51,22 +51,36 @@ export interface PackBrowserExploreSummary {
   steps: number;
   acted: boolean;
   stopped: PackBrowserExploreStopReason;
-  message: string;
+  summary: string;
   packCompletion: false;
-  snapshot: {
-    address: string;
-    title: string;
-    pageReady: boolean;
+  page: {
+    revision: number;
     documentKey: string;
-    elements: Array<{
-      id: string;
-      role: string;
-      text: string;
-      type: "click" | "text" | "select" | "option";
-      selectId?: string;
-      optionValue?: string;
-    }>;
+    pageReady: boolean;
   } | null;
+  evidence: Array<{
+    id: string;
+    documentKey: string;
+    revision: number;
+    elementIds: string[];
+  }>;
+  continuation: {
+    available: boolean;
+    reason: "step-limit" | null;
+  };
+}
+
+export interface PackBrowserExploreMetrics {
+  driver: "standard" | "decision-1";
+  modelId: string;
+  stopped: PackBrowserExploreStopReason;
+  steps: number;
+  providerCalls: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  resultChars: number;
+  fallbackReason: string | null;
+  toolCallId: string | null;
 }
 
 export interface PackBrowserExploreOptions {
@@ -386,10 +400,15 @@ function scoreQuestionType(_candidates: readonly string[]): "score" {
 export function buildBrowserExploreTool(
   options: Omit<PackBrowserExploreOptions, "goal" | "signal" | "client"> & {
     client?: Pick<FoundryDecisionClient, "decide">;
-    resolveClient?: () => Promise<Pick<FoundryDecisionClient, "decide"> | null>;
+    resolveClient?: () => Promise<{
+      client: Pick<FoundryDecisionClient, "decide">;
+      modelId: string;
+    } | null>;
     signal?: () => AbortSignal | undefined;
+    recordMetrics?: (metrics: PackBrowserExploreMetrics) => void | Promise<void>;
   },
 ): Tool {
+  const evidenceCache = new Map<string, BrowserElementSnapshot>();
   return {
     name: "browser_explore",
     description:
@@ -399,46 +418,106 @@ export function buildBrowserExploreTool(
       type: "object",
       properties: {
         goal: { type: "string", description: "The evidence or page state to reach." },
+        evidenceId: {
+          type: "string",
+          description: "A returned evidence ID for one current, authorized targeted read.",
+        },
       },
-      required: ["goal"],
       additionalProperties: false,
     },
     skipPermission: true,
     handler: async (args, invocation) => {
-      if (!args || typeof args !== "object" || Array.isArray(args) ||
-          typeof (args as Record<string, unknown>).goal !== "string" ||
-          !(args as Record<string, unknown>).goal?.toString().trim()) {
+      if (!args || typeof args !== "object" || Array.isArray(args)) {
         return { textResultForLlm: "The browser exploration goal is invalid.", resultType: "failure" };
       }
-      const goal = ((args as Record<string, unknown>).goal as string).trim().slice(0, 4_000);
+      const input = args as Record<string, unknown>;
+      const goal = typeof input.goal === "string" ? input.goal.trim().slice(0, 4_000) : "";
+      const evidenceId = typeof input.evidenceId === "string" ? input.evidenceId.trim() : "";
+      if (Boolean(goal) === Boolean(evidenceId)) {
+        return {
+          textResultForLlm: "Pass exactly one of goal or evidenceId.",
+          resultType: "failure",
+        };
+      }
+      if (evidenceId) {
+        const cached = evidenceCache.get(evidenceId);
+        if (!cached) {
+          return { textResultForLlm: "The evidence ID is no longer available.", resultType: "failure" };
+        }
+        const current = await options.control.captureBrowserElementSnapshot();
+        if (current.documentKey !== cached.documentKey || current.revision !== cached.revision) {
+          evidenceCache.delete(evidenceId);
+          return {
+            textResultForLlm: "The evidence is stale; explore the current page again.",
+            resultType: "failure",
+          };
+        }
+        return {
+          textResultForLlm: JSON.stringify({
+            evidenceId,
+            page: {
+              revision: current.revision,
+              documentKey: current.documentKey,
+              pageReady: current.pageReady,
+            },
+            elements: current.elements.slice(0, 80).map((element) => ({
+              id: element.id,
+              role: element.role,
+              text: element.text.slice(0, 120),
+              type: element.targetType,
+            })),
+          }),
+          resultType: "success",
+        };
+      }
       const requestSignal = options.signal?.();
       const signal = invocation?.signal && requestSignal
         ? AbortSignal.any([invocation.signal, requestSignal])
         : invocation?.signal ?? requestSignal;
-      const client = options.client ?? await options.resolveClient?.() ?? null;
+      const resolved = options.resolveClient ? await options.resolveClient() : null;
+      const client = resolved?.client ?? options.client ?? null;
+      const driver = client && resolved ? "decision-1" as const : "standard" as const;
+      const modelId = resolved?.modelId ?? "selected-chat-model";
       if (!client) {
         const snapshot = await options.control.captureBrowserElementSnapshot();
+        const result = stop(
+          [snapshot],
+          [],
+          1,
+          false,
+          "blocked",
+          "The selected Browser driver is Standard; continue with the current evidence IDs.",
+        );
+        const textResultForLlm = summarizePackBrowserExplore(result);
+        cacheExploreEvidence(evidenceCache, result.observations);
+        await options.recordMetrics?.(exploreMetrics(
+          result, textResultForLlm, driver, modelId, invocation?.toolCallId ?? null,
+        ));
         return {
-          textResultForLlm: summarizePackBrowserExplore(stop(
-            [snapshot],
-            [],
-            1,
-            false,
-            "blocked",
-            "The selected Browser driver is Standard; continue with the returned snapshot.",
-          )),
+          textResultForLlm,
           resultType: "success",
         };
       }
-      const { signal: _signal, client: _client, resolveClient: _resolveClient, ...baseOptions } = options;
+      const {
+        signal: _signal,
+        client: _client,
+        resolveClient: _resolveClient,
+        recordMetrics: _recordMetrics,
+        ...baseOptions
+      } = options;
       const result = await explorePackBrowser({
         ...baseOptions,
         client,
         goal,
         ...(signal ? { signal } : {}),
       });
+      const textResultForLlm = summarizePackBrowserExplore(result);
+      cacheExploreEvidence(evidenceCache, result.observations);
+      await options.recordMetrics?.(exploreMetrics(
+        result, textResultForLlm, driver, modelId, invocation?.toolCallId ?? null,
+      ));
       return {
-        textResultForLlm: summarizePackBrowserExplore(result),
+        textResultForLlm,
         resultType: result.stopped === "error" ? "failure" : "success",
       };
     },
@@ -446,33 +525,90 @@ export function buildBrowserExploreTool(
 }
 
 export function summarizePackBrowserExplore(result: PackBrowserExploreResult): string {
-  const latest = result.observations.at(-1);
+  const latest = result.observations.at(-1) ?? null;
+  const references = result.observations
+    .filter((observation, index, all) => all.findIndex((item) =>
+      item.documentKey === observation.documentKey && item.revision === observation.revision) === index)
+    .slice(-5)
+    .map((observation) => ({
+      id: evidenceId(observation),
+      documentKey: observation.documentKey,
+      revision: observation.revision,
+      elementIds: observation.elements.slice(0, 80).map((element) => element.id),
+    }));
   const summary: PackBrowserExploreSummary = {
     steps: result.steps,
     acted: result.acted,
     stopped: result.stopped,
-    message: result.message,
+    summary: [
+      result.message,
+      latest ? `${latest.title} (${latest.address}); ${latest.elements.length} visible targets.` : "",
+    ].filter(Boolean).join(" ").slice(0, 2_000),
     packCompletion: false,
-    snapshot: latest ? {
-      address: latest.address,
-      title: latest.title,
-      pageReady: latest.pageReady,
+    page: latest ? {
+      revision: latest.revision,
       documentKey: latest.documentKey,
-      elements: latest.elements.slice(0, 80).map((element) => ({
-        id: element.id,
-        role: element.role,
-        text: element.text.slice(0, 120),
-        type: element.targetType,
-        ...(element.selectId ? { selectId: element.selectId } : {}),
-        ...(element.optionValue !== undefined
-          ? { optionValue: element.optionValue.slice(0, 120) }
-          : {}),
-      })),
+      pageReady: latest.pageReady,
     } : null,
+    evidence: references,
+    continuation: {
+      available: result.stopped === "step-limit",
+      reason: result.stopped === "step-limit" ? "step-limit" : null,
+    },
   };
-  while (JSON.stringify(summary).length > 12_000 &&
-      summary.snapshot?.elements.length) {
-    summary.snapshot.elements.pop();
-  }
   return JSON.stringify(summary);
+}
+
+function evidenceId(snapshot: BrowserElementSnapshot): string {
+  return `browser:${snapshot.documentKey.slice(0, 16)}:r${snapshot.revision}`;
+}
+
+function cacheExploreEvidence(
+  cache: Map<string, BrowserElementSnapshot>,
+  observations: BrowserElementSnapshot[],
+): void {
+  for (const observation of observations.slice(-5)) {
+    cache.set(evidenceId(observation), structuredClone(observation));
+  }
+  while (cache.size > 5) {
+    const oldest = cache.keys().next().value;
+    if (typeof oldest !== "string") break;
+    cache.delete(oldest);
+  }
+}
+
+function exploreMetrics(
+  result: PackBrowserExploreResult,
+  output: string,
+  driver: "standard" | "decision-1",
+  modelId: string,
+  toolCallId: string | null,
+): PackBrowserExploreMetrics {
+  const providerCalls = result.decisions.length +
+    ((result.stopped === "error" || result.stopped === "timeout") &&
+      result.steps > result.decisions.length ? 1 : 0);
+  const usage = result.decisions.map((decision) => decision.usage);
+  const tokenTotal = (names: string[]) => {
+    if (!usage.length || usage.some((item) =>
+      !names.some((name) => Number.isSafeInteger(item[name]) && item[name]! >= 0))) {
+      return null;
+    }
+    return usage.reduce((total, item) => {
+      const matched = names.find((name) =>
+        Number.isSafeInteger(item[name]) && item[name]! >= 0);
+      return total + item[matched!]!;
+    }, 0);
+  };
+  return {
+    driver,
+    modelId,
+    stopped: result.stopped,
+    steps: result.steps,
+    providerCalls,
+    inputTokens: tokenTotal(["inputTokens", "input_tokens", "prompt_tokens"]),
+    outputTokens: tokenTotal(["outputTokens", "output_tokens", "completion_tokens"]),
+    resultChars: output.length,
+    fallbackReason: result.stopped === "done" ? null : result.message,
+    toolCallId,
+  };
 }

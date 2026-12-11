@@ -277,7 +277,7 @@ test("agent alert switches default on and persist independently across older set
   }
 });
 
-test("custom model endpoint schema enforces base modelId, token limits, unique IDs, and anthropic auth", () => {
+test("custom model endpoint schema enforces base modelId, token limits, unique IDs, and API key auth", () => {
   const validModel = {
     id: "gpt-4o-custom",
     deployment: "gpt-4o-deploy",
@@ -348,7 +348,7 @@ test("custom model endpoint schema enforces base modelId, token limits, unique I
     false,
   );
 
-  // Anthropic with entra rejected
+  // Custom endpoints accept only API key authentication.
   assert.equal(
     customModelEndpointSchema.safeParse({
       id: "anth",
@@ -411,7 +411,7 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
       id: "foundry-b",
       name: "Foundry B",
       baseUrl: "https://contoso-b.cognitiveservices.azure.com/openai/v1",
-      auth: "entra" as const,
+      auth: "apiKey" as const,
     };
 
     const save = handlers.get(appSettingsChannels.saveCustomModelEndpoint)!;
@@ -444,6 +444,7 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
       available: true,
       error: null,
     });
+
     assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), secretA);
 
     // Destination change deletes old key
@@ -462,6 +463,52 @@ test("custom endpoints keep metadata and keys separate, keep key on label edit, 
     assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
 
     unregister();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("settings migrate custom endpoint sign-in auth to API key auth without losing endpoint data", async () => {
+  const directory = await fixture();
+  try {
+    const endpoint = {
+      id: "migrated-endpoint",
+      name: "Preserved endpoint",
+      type: "openai",
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+      auth: "entra",
+      models: [{
+        id: "model",
+        deployment: "deployment",
+        label: "Preserved model",
+        capabilities: {
+          structuredOutput: false,
+          toolCalling: false,
+          vision: { enabled: false },
+          reasoningEfforts: [],
+        },
+        limits: {
+          maxPromptTokens: 1000,
+          maxContextWindowTokens: 2000,
+          maxOutputTokens: 1000,
+        },
+      }],
+    };
+    await writeFile(
+      path.join(directory, "app-settings.json"),
+      JSON.stringify({ schemaVersion: 2, customModelEndpoints: [endpoint] }),
+    );
+    const store = new AppSettingsStore(directory);
+    assert.deepEqual(await store.getCustomModelEndpoints(), [{
+      ...endpoint,
+      auth: "apiKey",
+    }]);
+    const persisted = JSON.parse(await readFile(
+      path.join(directory, "app-settings.json"),
+      "utf8",
+    ));
+    assert.equal(persisted.customModelEndpoints[0].auth, "apiKey");
+    assert.equal(persisted.customModelEndpoints[0].models[0].label, "Preserved model");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

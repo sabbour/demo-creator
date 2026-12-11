@@ -241,8 +241,7 @@ Microsoft Foundry decision model for short Browser steps and checks.
   in the
   [SDK model mapping](../architecture/decisions/0047-add-custom-models-to-copilot-sessions.md#sdk-model-mapping).
   Ask for the API format when the provider supports a choice.
-  Offer API key authentication and Microsoft Entra ID sign-in where
-  the provider supports it. Show whether a key is saved, never the saved value.
+  Use API key authentication. Show whether a key is saved, never the saved value.
   At setup and selection, name the destination and explain that requests send
   chat and shared page content, and screenshots when the request includes
   images, to that endpoint.
@@ -5677,7 +5676,7 @@ Failure and recovery checks remain Planned.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Settings keep endpoint metadata and keys separate (CHAT-103). | Add two endpoints with multiple deployments. Restart, edit a label, change a destination, and remove an endpoint. Check that the key stays for a label change, is not reused for a new destination, and is deleted on removal. Test with protected storage unavailable. Check that settings metadata, renderer replies, and diagnostics never include a key. Repeat with Entra sign-in and check that no API key or token is saved in app settings. | Planned |
+| Settings keep endpoint metadata and keys separate (CHAT-103). | Add two endpoints with multiple deployments. Restart, edit a label, change a destination, and remove an endpoint. Check that the key stays for a label change, is not reused for a new destination, and is deleted on removal. Test with protected storage unavailable. Check that settings metadata, renderer replies, and diagnostics never include a key. | Planned |
 | Test reports the result for each model without sending work data (CHAT-104, CHAT-107). | Test two deployments from one endpoint, one accepted and one unknown. Use a draft key without saving it. Inspect the sent fixture and simulate bad credentials, unavailable sign-in, invalid response, rate limit, timeout, redirect, and forbidden destination. Check the message and that no credentials reach a rejected destination. Repeat with a synthetic Decision question. | Planned |
 | The actual connection uses a validated address (CHAT-103, CHAT-104, CHAT-105, CHAT-107). | Use a DNS fixture whose approved host resolves to a permitted address during setup, then changes to a private address. Exercise Test, an SDK model request, and a Decision request, including forced reconnects after a successful request. Capture the selected socket address and verify that the private listener receives no connection, credentials, or request data. Also switch the DNS answer between validation and socket creation; the transport must use the validated address without resolving the hostname again. | Planned |
 | The saved choice controls the destination (CHAT-105, CHAT-106). | Select a custom model, rename it, and restart. Verify grouping, persisted identity, capability checks, and that only the selected endpoint reaches the session. Remove its key or endpoint before dispatch and check the visible fallback, with no silent send. Repeat without an eligible Copilot model and with a provider error after dispatch; check that the draft stays available and the request is not replayed. | Planned |
@@ -6238,7 +6237,7 @@ never silently enable a component or action that a newer model emits.
 ## Open questions and decisions
 
 - **Custom-model compatibility (CHAT-103 through CHAT-106):** The runtime
-  implementer will verify provider routes, Entra sign-in, and session
+  implementer will verify provider routes and session
   options against the bundled Copilot runtime before exposing each option.
 - **Decision thresholds (CHAT-107 through CHAT-110):** The Pack evaluation
   owner will set per-decision thresholds on labeled tasks. Tune the starting

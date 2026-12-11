@@ -338,6 +338,10 @@ export function comparePatternStructure(
 }
 
 export interface ComponentCaptureToolOptions {
+  captureObservation?: (
+    page: Page,
+    target: { selector?: string; elementId?: string; frame?: string },
+  ) => Promise<ComponentCaptureObservation>;
   compare(
     args: {
       evidenceId: string;
@@ -364,6 +368,37 @@ export interface ComponentCaptureToolOptions {
   componentStateGate?: (invocation?: { signal?: AbortSignal }, page?: Page) => ComponentStateGateOptions;
 }
 
+export interface ComponentCaptureObservation {
+  snapshot: {
+    browserId: string;
+    tabId: string;
+    documentKey: string;
+    revision: number;
+  };
+  scopeKey: string;
+  selector?: string;
+  viewport: { width: number; height: number; scale: number };
+}
+
+type ComponentCaptureReadType = "styles" | "fonts" | "snapshot" | "state" | "breakpoints" | "css";
+
+interface CachedComponentCaptureResult {
+  id: string;
+  key: string;
+  scopeKey: string;
+  readType: ComponentCaptureReadType;
+  snapshot: ComponentCaptureObservation["snapshot"];
+  viewport: ComponentCaptureObservation["viewport"];
+  target: { selector?: string; elementId?: string; frame?: string };
+  result: string;
+}
+
+const componentCaptureResultCaches = new WeakMap<Page, {
+  byKey: Map<string, CachedComponentCaptureResult>;
+  byId: Map<string, CachedComponentCaptureResult>;
+  pending: Map<string, Promise<string>>;
+}>();
+
 export interface ComponentCaptureToolDefinition {
   name: ComponentCaptureToolName;
   description: string;
@@ -389,52 +424,104 @@ export function componentCaptureToolDefinitions(
   };
   const selectorProperty = {
     type: "string",
-    description: "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\".",
+    description: "Must match exactly 1 visible element. Use this or elementId. For a mode: \"layout\" page read, pass \"body\".",
   };
   const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
     ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
     ...(options.isFrameAllowed ? { isFrameAllowed: options.isFrameAllowed } : {}),
   });
+  const target = (args: Record<string, unknown>) => {
+    const selector = typeof args.selector === "string" ? requireText(args.selector, "selector") : undefined;
+    const elementId = typeof args.elementId === "string" ? requireText(args.elementId, "elementId") : undefined;
+    if (Boolean(selector) === Boolean(elementId)) {
+      throw new Error("Pass either selector or elementId, but not both.");
+    }
+    return {
+      ...(selector ? { selector } : {}),
+      ...(elementId ? { elementId } : {}),
+      ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
+    };
+  };
+  const directRead = async (
+    page: Page,
+    args: Record<string, unknown>,
+    readType: ComponentCaptureReadType,
+    readOptions: Record<string, unknown>,
+    capture: (selector: string) => Promise<string>,
+    compact: (result: string) => string = (result) => result,
+  ): Promise<string> => {
+    const resultId = typeof args.resultId === "string"
+      ? requireText(args.resultId, "resultId")
+      : undefined;
+    const selected = resultId ? undefined : target(args);
+    return captureReusedComponentRead({
+      page,
+      readType,
+      options: readOptions,
+      ...(selected ? { target: selected } : {}),
+      ...(resultId ? { resultId } : {}),
+      capture,
+      compact,
+      detail: args.detail === true,
+      observe: options.captureObservation,
+    });
+  };
   return [
     {
       name: "browser_component_styles",
       description: "Read bounded computed design values from one visible component region. No raw HTML or form values are returned.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
+        resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
+        detail: { type: "boolean", description: "Request omitted style declarations and rules again." },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector"],
-      run: async (page, args) => captureComponentStyles(
-        page, requireText(args.selector, "selector"), frameOptions(args)),
+      required: [],
+      run: async (page, args) => directRead(
+        page, args, "styles", {}, (selector) =>
+          captureComponentStyles(page, selector, frameOptions(args)), compactComponentCaptureResult,
+      ),
     },
     {
       name: "browser_component_fonts",
       description: "Report loaded font faces and the declared and rendered font stacks used by one visible component region.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
+        resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector"],
-      run: async (page, args) => captureComponentFonts(
-        page, requireText(args.selector, "selector"), frameOptions(args)),
+      required: [],
+      run: async (page, args) => directRead(
+        page, args, "fonts", {}, (selector) =>
+          captureComponentFonts(page, selector, frameOptions(args)), compactComponentCaptureResult,
+      ),
     },
     {
       name: "browser_component_snapshot",
       description: "Read one visible component, or bounded page/form layout facts in read-only layout mode. Layout mode also summarizes visible frames from approved sites and gives their frame ids. Bounds use top-page coordinates. Form values are replaced with same-shape synthetic values marked valueReplaced: true.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
+        resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
+        detail: { type: "boolean", description: "Request omitted node style declarations again." },
         mode: { type: "string", enum: ["component", "layout"], default: "component" },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector"],
-      run: async (page, args) => captureComponentSnapshot(
-        page,
-        requireText(args.selector, "selector"),
-        args.mode === "layout" ? "layout" : "component",
-        frameOptions(args),
+      required: [],
+      run: async (page, args) => directRead(
+        page, args, "snapshot", { mode: args.mode === "layout" ? "layout" : "component" },
+        (selector) => captureComponentSnapshot(
+          page,
+          selector,
+          args.mode === "layout" ? "layout" : "component",
+          frameOptions(args),
+        ),
+        compactComponentCaptureResult,
       ),
     },
     {
@@ -442,22 +529,27 @@ export function componentCaptureToolDefinitions(
       description: "Observe one fixed hover, focus, or open state and restore the page. The host rejects form submission and navigation.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
         actionSelector: { type: "string" },
         state: { type: "string", enum: ["hover", "focus", "open"] },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector", "state"],
-      run: async (page, args, invocation) => captureComponentState(
-        page,
-        requireText(args.selector, "selector"),
-        args.state as "hover" | "focus" | "open",
-        typeof args.actionSelector === "string"
-          ? requireText(args.actionSelector, "actionSelector")
-          : undefined,
-        frameOptions(args),
-        undefined,
-        options.componentStateGate?.(invocation, page),
+      required: ["state"],
+      run: async (page, args, invocation) => directRead(
+        page, args, "state", { state: args.state, actionSelector: args.actionSelector ?? null },
+        (selector) => captureComponentState(
+          page,
+          selector,
+          args.state as "hover" | "focus" | "open",
+          typeof args.actionSelector === "string"
+            ? requireText(args.actionSelector, "actionSelector")
+            : undefined,
+          frameOptions(args),
+          undefined,
+          options.componentStateGate?.(invocation, page),
+        ),
+        compactComponentCaptureResult,
       ),
     },
     {
@@ -465,20 +557,26 @@ export function componentCaptureToolDefinitions(
       description: "Sample one component at declared widths and restore the original viewport. Results are measured ranges, not stylesheet rules.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
+        resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
         widths: { type: "array", items: { type: "integer", minimum: 320, maximum: 2560 }, maxItems: componentCaptureLimits.widths },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector", "widths"],
-      run: async (page, args) => captureComponentBreakpoints(
-        page,
-        requireText(args.selector, "selector"),
-        Array.isArray(args.widths) ? args.widths : [],
-        {
-          ...(options.restoreViewport ? { restoreViewport: options.restoreViewport } : {}),
-          expectedViewport: options.expectedViewport?.() ?? null,
-          ...frameOptions(args),
-        },
+      required: ["widths"],
+      run: async (page, args) => directRead(
+        page, args, "breakpoints", { widths: Array.isArray(args.widths) ? args.widths : [] },
+        (selector) => captureComponentBreakpoints(
+          page,
+          selector,
+          Array.isArray(args.widths) ? args.widths : [],
+          {
+            ...(options.restoreViewport ? { restoreViewport: options.restoreViewport } : {}),
+            expectedViewport: options.expectedViewport?.() ?? null,
+            ...frameOptions(args),
+          },
+        ),
+        compactComponentCaptureResult,
       ),
     },
     {
@@ -489,16 +587,22 @@ export function componentCaptureToolDefinitions(
         "Write the Pack's own code from these facts; do not copy the source.",
       properties: {
         selector: selectorProperty,
+        elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
+        resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
         state: { type: "string", enum: ["hover", "focus", "focus-visible", "active"] },
         frame: frameProperty,
         tabId: { type: "string" },
       },
-      required: ["selector"],
-      run: async (page, args) => inspectComponentCss(
-        page,
-        requireText(args.selector, "selector"),
-        typeof args.state === "string" ? args.state as CssInspectState : undefined,
-        frameOptions(args),
+      required: [],
+      run: async (page, args) => directRead(
+        page, args, "css", { state: typeof args.state === "string" ? args.state : null },
+        (selector) => inspectComponentCss(
+          page,
+          selector,
+          typeof args.state === "string" ? args.state as CssInspectState : undefined,
+          frameOptions(args),
+        ),
+        compactComponentCssResult,
       ),
     },
     {
@@ -539,6 +643,224 @@ export function componentCaptureToolDefinitions(
       },
     },
   ];
+}
+
+export async function captureReusedComponentRead(input: {
+  page: Page;
+  readType: ComponentCaptureReadType;
+  target?: { selector?: string; elementId?: string; frame?: string };
+  options: Record<string, unknown>;
+  resultId?: string;
+  capture: (selector: string) => Promise<string>;
+  compact: (result: string) => string;
+  detail?: boolean;
+  observe?: ComponentCaptureToolOptions["captureObservation"];
+}): Promise<string> {
+  const state = componentCaptureResultCaches.get(input.page) ?? {
+    byKey: new Map<string, CachedComponentCaptureResult>(),
+    byId: new Map<string, CachedComponentCaptureResult>(),
+    pending: new Map<string, Promise<string>>(),
+  };
+  componentCaptureResultCaches.set(input.page, state);
+
+  if (!input.observe) {
+    const selector = input.target?.selector;
+    if (!selector) throw new Error("Pass selector when shared browser observation is unavailable.");
+    if (input.resultId) throw new Error("The requested browser capture result is unavailable.");
+    return input.compact(await input.capture(selector));
+  }
+
+  const previous = input.resultId ? state.byId.get(input.resultId) : undefined;
+  if (input.resultId && !previous) {
+    throw new Error("The requested browser capture result is unavailable.");
+  }
+  if (previous && previous.readType !== input.readType) {
+    throw new Error("The requested browser capture result belongs to a different read.");
+  }
+  const requestedTarget = input.target ?? previous?.target;
+  if (!requestedTarget) throw new Error("Choose a region or element to capture.");
+  const before = await input.observe(input.page, requestedTarget);
+  const selector = before.selector;
+  if (!selector) throw new Error("The observed browser element is unavailable.");
+  const keyOptions = previous && input.resultId ? undefined : {
+    ...input.options,
+    ...(input.target?.frame ? { frame: input.target.frame } : {}),
+  };
+  const key = previous && input.resultId ? previous.key : JSON.stringify([
+    before.scopeKey,
+    before.snapshot.browserId,
+    before.snapshot.tabId,
+    before.snapshot.documentKey,
+    before.snapshot.revision,
+    before.viewport,
+    input.target?.elementId ?? input.target?.selector,
+    input.readType,
+    keyOptions,
+  ]);
+  if (previous && (previous.snapshot.revision !== before.snapshot.revision ||
+      previous.snapshot.documentKey !== before.snapshot.documentKey ||
+      previous.scopeKey !== before.scopeKey)) {
+    throw new Error("The captured browser result is stale. Run the read again.");
+  }
+  const cached = input.resultId ? previous : state.byKey.get(key);
+  if (cached && sameComponentCaptureRevision(cached, before)) {
+    return input.resultId || input.detail
+      ? attachCaptureMetadata(cached.result, cached.id, true, false)
+      : attachCaptureMetadata("", cached.id, false, true);
+  }
+  if (input.resultId) {
+    throw new Error("The captured browser result is stale. Run the read again.");
+  }
+  if (input.readType === "state") {
+    const raw = await input.capture(selector);
+    const after = await input.observe(input.page, requestedTarget);
+    if (!sameObservation(before, after)) throw new Error("The page changed while the component state was captured.");
+    return input.compact(raw);
+  }
+  const pending = state.pending.get(key);
+  if (pending) return pending;
+  const operation = (async () => {
+    const raw = await input.capture(selector);
+    const after = await input.observe!(input.page, requestedTarget);
+    if (!sameObservation(before, after)) {
+      throw new Error("The page changed while the component was captured.");
+    }
+    const compacted = input.detail ? raw : input.compact(raw);
+    const id = `capture-${before.snapshot.revision}-${createCaptureResultId()}`;
+    const entry: CachedComponentCaptureResult = {
+      id,
+      key,
+      scopeKey: before.scopeKey,
+      readType: input.readType,
+      snapshot: before.snapshot,
+      viewport: before.viewport,
+      target: requestedTarget,
+      result: raw,
+    };
+    pruneComponentCaptureCache(state);
+    state.byKey.set(key, entry);
+    state.byId.set(id, entry);
+    return attachCaptureMetadata(compacted, id, true, false);
+  })();
+  state.pending.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    state.pending.delete(key);
+  }
+}
+
+function sameObservation(
+  left: ComponentCaptureObservation,
+  right: ComponentCaptureObservation,
+): boolean {
+  return left.scopeKey === right.scopeKey &&
+    left.snapshot.browserId === right.snapshot.browserId &&
+    left.snapshot.tabId === right.snapshot.tabId &&
+    left.snapshot.documentKey === right.snapshot.documentKey &&
+    left.snapshot.revision === right.snapshot.revision &&
+    JSON.stringify(left.viewport) === JSON.stringify(right.viewport);
+}
+
+function sameComponentCaptureRevision(
+  cached: CachedComponentCaptureResult,
+  observation: ComponentCaptureObservation,
+): boolean {
+  return cached.scopeKey === observation.scopeKey &&
+    cached.snapshot.browserId === observation.snapshot.browserId &&
+    cached.snapshot.tabId === observation.snapshot.tabId &&
+    cached.snapshot.documentKey === observation.snapshot.documentKey &&
+    cached.snapshot.revision === observation.snapshot.revision &&
+    JSON.stringify(cached.viewport) === JSON.stringify(observation.viewport);
+}
+
+function createCaptureResultId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function pruneComponentCaptureCache(state: {
+  byKey: Map<string, CachedComponentCaptureResult>;
+  byId: Map<string, CachedComponentCaptureResult>;
+}): void {
+  if (state.byKey.size < 32) return;
+  const oldest = [...state.byKey.values()].sort((a, b) => a.id.localeCompare(b.id))[0];
+  if (!oldest) return;
+  state.byKey.delete(oldest.key);
+  state.byId.delete(oldest.id);
+}
+
+function attachCaptureMetadata(
+  result: string,
+  evidenceId: string,
+  cachedResult: boolean,
+  referenceOnly: boolean,
+): string {
+  if (referenceOnly) return JSON.stringify({ evidenceId, unchanged: true });
+  const value = JSON.parse(result) as unknown;
+  return JSON.stringify(value && typeof value === "object" && !Array.isArray(value)
+    ? { ...(value as Record<string, unknown>), evidenceId, cachedResult }
+    : { result: value, evidenceId, cachedResult });
+}
+
+export function compactComponentCaptureResult(result: string): string {
+  const value = JSON.parse(result) as Record<string, unknown>;
+  const copy = structuredClone(value);
+  const seen = new Map<string, number>();
+  const styles: Array<Record<string, string>> = [];
+  const visit = (item: unknown): void => {
+    if (Array.isArray(item)) {
+      for (const child of item) visit(child);
+      return;
+    }
+    if (!item || typeof item !== "object") return;
+    const record = item as Record<string, unknown>;
+    const properties = record.properties;
+    if (properties && typeof properties === "object" && !Array.isArray(properties)) {
+      const key = JSON.stringify(properties);
+      let index = seen.get(key);
+      if (index === undefined) {
+        index = styles.length;
+        seen.set(key, index);
+        styles.push(properties as Record<string, string>);
+      }
+      delete record.properties;
+      record.styleIndex = index;
+    }
+    for (const child of Object.values(record)) visit(child);
+  };
+  visit(copy);
+  if (styles.length) copy.styles = styles;
+  return boundedResult(copy, componentCaptureLimits.outputBytes);
+}
+
+export function compactComponentCssResult(result: string): string {
+  const value = JSON.parse(result) as Record<string, unknown>;
+  const copy = structuredClone(value);
+  const declarations = new Map<string, number>();
+  for (const element of (copy.elements ?? []) as Array<{
+    rules?: Array<{ declarations?: Array<{ name: string; value: string }> }>
+  }>) {
+    for (const rule of element.rules ?? []) {
+      const compact: number[] = [];
+      for (const declaration of rule.declarations ?? []) {
+        const key = JSON.stringify(declaration);
+        let index = declarations.get(key);
+        if (index === undefined) {
+          index = declarations.size;
+          declarations.set(key, index);
+        }
+        compact.push(index);
+      }
+      (rule as { declarationIndexes?: number[]; declarations?: unknown }).declarationIndexes = compact;
+      delete rule.declarations;
+    }
+  }
+  if (declarations.size) {
+    copy.declarations = [...declarations.entries()]
+      .sort((a, b) => a[1] - b[1])
+      .map(([serialized]) => JSON.parse(serialized));
+  }
+  return boundedResult(copy, componentCaptureLimits.outputBytes);
 }
 
 export async function captureComponentStyles(

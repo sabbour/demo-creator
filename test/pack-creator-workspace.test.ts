@@ -2723,6 +2723,81 @@ test("Pack Canvas tools validate actions, revisions, owners, and approvals", asy
     assert.match(foreign.textResultForLlm, /owner changed/u);
 });
 
+test("Pack Canvas uses compact replies, targeted reads, and cached capability versions", async () => {
+  const harness = createHarness(async () => null, true);
+  const created = harness.service.create(harness.window, makeBrief());
+  harness.service["openWorkspaces"].get(harness.window)!.service.attachDraftEvidence(
+    makeReceipt(), { bytes: evidenceBytes(), mimeType: "text/plain" }, makeBinding(created));
+  const withEvidence = harness.service.currentSnapshot(harness.window)!;
+  const candidate = makeCandidate(created);
+  harness.service["openWorkspaces"].get(harness.window)!.service.replaceCandidate(
+    candidate, makeBinding(withEvidence));
+  const tools = harness.service.canvasTools(harness.window);
+  const list = tools.find((tool) => tool.name === "canvas_list_capabilities")!;
+  const get = tools.find((tool) => tool.name === "canvas_get_state")!;
+  const first = JSON.parse(await list.handler!({}, {} as never) as string);
+  const cached = JSON.parse(await list.handler!({ knownSchemaVersion: first.schemaVersion }, {} as never) as string);
+  assert.deepEqual(cached, {
+    schemaVersion: first.schemaVersion,
+    unchanged: true,
+    canvasType: "pack-components",
+  });
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  const targeted = JSON.parse(await get.handler!({
+    expectedRevision: snapshot.revision,
+    sections: ["evidence"],
+    recordIds: ["evidence-primary"],
+  }, {} as never) as string);
+  assert.deepEqual(Object.keys(targeted.state), ["evidence"]);
+  assert.equal(targeted.state.evidence.length, 1);
+  assert.equal(targeted.state.evidence[0].evidenceId, "evidence-primary");
+  assert.equal("brief" in targeted.state, false);
+  harness.destroy();
+});
+
+test("Component Pack workspace batches files in one atomic save", async () => {
+  let saves = 0;
+  const workspaceAgent = fakeComponentWorkspaceAgent();
+  const harness = createHarness(async () => null, true, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, workspaceAgent,
+    undefined, undefined, { builder: { async build() { throw new Error("No build in this test."); } } });
+  const created = harness.service.create(harness.window, makeBrief());
+  const snapshot = harness.service.currentSnapshot(harness.window)!;
+  harness.service["openWorkspaces"].get(harness.window)!.service.attachDraftEvidence(
+    makeReceipt(), { bytes: evidenceBytes(), mimeType: "text/plain" }, makeBinding(snapshot));
+  harness.service["openWorkspaces"].get(harness.window)!.service.replaceCandidate(
+    makeCandidate(created), makeBinding(harness.service.currentSnapshot(harness.window)!));
+  const save = harness.store.saveDraft.bind(harness.store);
+  harness.store.saveDraft = (async (...args: Parameters<typeof save>) => {
+    saves++;
+    return save(...args);
+  }) as typeof save;
+  const batch = harness.service.workspaceTools(harness.window)
+    .find((tool) => tool.name === "pack_workspace_write_many")!;
+  const revision = harness.service.currentSnapshot(harness.window)!.revision;
+  const result = JSON.parse(await batch.handler!({
+    expectedRevision: revision,
+    files: [
+      { path: "src/One.tsx", role: "source", content: "export const one = 1;" },
+      { path: "src/two.css", role: "style", content: ".two {}" },
+    ],
+  }, {} as never) as string);
+  assert.deepEqual(result.changedPaths, ["src/One.tsx", "src/two.css"]);
+  assert.equal(saves, 1);
+  const beforeInvalid = structuredClone(harness.service.currentSnapshot(harness.window)!);
+  const invalid = await batch.handler!({
+    expectedRevision: result.revision,
+    files: [
+      { path: "src/valid.ts", role: "source", content: "export const valid = true;" },
+      { path: "../escape.ts", role: "source", content: "bad" },
+    ],
+  }, {} as never) as { resultType: string };
+  assert.equal(invalid.resultType, "failure");
+  assert.equal(saves, 1);
+  assert.deepEqual(harness.service.currentSnapshot(harness.window), beforeInvalid);
+  harness.destroy();
+});
+
 test("icon intake Canvas publishes discovery before download and transfers it at workspace creation", async () => {
   const directory = await makeTestDirectory();
   const store = new PackIconCollectionStore(directory.path);

@@ -161,7 +161,6 @@ import {
   type PackEvidenceReceiptV1,
   type PackLibraryRecordV1,
   type PackSourceFileV1,
-  type PackFileV1,
 } from "../shared/packs.js";
 import {
   packBrowserCapturePreviewSchemaV1,
@@ -1155,7 +1154,7 @@ export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): string
 /** The gaps that keep a Component Pack from completion. Empty when the Pack is complete. */
 export function componentPackRemainingGaps(snapshot: PackWorkspaceSnapshotV1): string[] {
   const coverage = componentPackCoverage(snapshot);
-  const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
+  const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
   if (!gaps.length && snapshot.build?.status !== "succeeded") gaps.push("Run pack_build to complete the Pack.");
   if (!gaps.length && snapshot.build?.status === "succeeded" &&
       snapshot.consumerCheck?.status !== "passed") {
@@ -4361,7 +4360,7 @@ export class PackCreatorWorkspaceService {
               "Read the saved revision with canvas_get_state before retrying.");
           }
           const existing = new Map(snapshot.candidate!.output.files.map((file) => [file.path, file]));
-          const staged = new Map<string, PackFileV1>();
+          const staged = new Map<string, PackSourceFileV1>();
           for (const entry of input.files) {
             const role = entry.role ?? existing.get(entry.path)?.role ?? staged.get(entry.path)?.role;
             if (!role) throw new Error(`Batch entry "${entry.path}" is missing a role for its new file.`);
@@ -4508,12 +4507,12 @@ export class PackCreatorWorkspaceService {
           if (!previewOnly) {
             const coverage = componentPackCoverage(workspace.service.currentSnapshot());
             if (coverage.gaps.length) {
-              return JSON.stringify({
+              throw new Error(JSON.stringify({
                 status: "blocked",
                 revision: assertCurrent().snapshot.revision,
                 remainingGaps: coverage.gaps.length,
                 nextGap: coverage.gaps[0],
-              });
+              }));
             }
           }
           const task = this.activePackChatRequests.get(window);
@@ -4548,6 +4547,7 @@ export class PackCreatorWorkspaceService {
           const comparisons = previewOnly && snapshot.build?.status === "succeeded"
             ? await this.compareOpenFidelityCases(window, signal)
             : null;
+          const nextCoverage = componentPackCoverage(snapshot);
           return JSON.stringify({
             status: snapshot.build?.status === "succeeded"
               ? (previewOnly ? "preview-built" : "complete")
@@ -4557,6 +4557,7 @@ export class PackCreatorWorkspaceService {
               : null,
             diagnostics: snapshot.build?.diagnostics ?? [],
             residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
+            nextGap: nextCoverage.gaps[0] ?? null,
             ...(comparisons ? { comparisons } : {}),
           });
         },
@@ -6180,7 +6181,7 @@ export class PackCreatorWorkspaceService {
         accept: objectSchema({}, []),
       };
       return {
-        schemaVersion: 1,
+        schemaVersion: state === "pack-intake" ? 1 : state === "pack-icons" ? 2 : 3,
         canvasType: state,
         actions: actions.map((name) => ({
           name,
@@ -6203,7 +6204,8 @@ export class PackCreatorWorkspaceService {
       if (/^(acquire|capture|validate|build|accept)/u.test(request.action)) {
         const current = await read();
         if (request.expectedRevision !== current.revision) {
-          throw new Error("The Pack Canvas revision is stale.");
+          throw new Error(`The Pack Canvas revision is stale. Current revision: ${current.revision}. ` +
+            "Use canvas_get_state with the named sections or record IDs you need.");
         }
         const schemas: Record<string, z.ZodType> = {
           "acquire-icons": z.strictObject({
@@ -6242,16 +6244,23 @@ export class PackCreatorWorkspaceService {
       const intake = this.currentPackIntake(window);
       if (intake) {
         if (request.action !== "set-scope") throw new Error("Unknown Pack Canvas action.");
-        if (request.expectedRevision !== intake.revision) throw new Error("The Pack Canvas revision is stale.");
+        if (request.expectedRevision !== intake.revision) {
+          throw new Error(`The Pack Canvas revision is stale. Current revision: ${intake.revision}. ` +
+            "Use canvas_get_state with the named sections you need.");
+        }
         const parsed = packIntakeScopeSchemaV1.extend({
           kind: z.enum(["components", "icons"]).optional(),
         }).strict().parse(request.input);
         const { kind, ...scope } = parsed;
         await this.updatePackIntakeScopeForAgent(window, intake.intakeId, scope, kind);
         const handoff = await this.scheduleIntakeScopeHandoff(window);
+        const current = this.requirePackIntake(window, intake.intakeId);
         return JSON.stringify({
           status: "applied",
-          state: await read(),
+          revision: current.revision,
+          state: { revision: current.revision, ...request.input },
+          changedFields: Object.keys(request.input),
+          nextGap: null,
           ...(handoff ? { next: scopeHandoffMessage(this.packIntakes.get(window)?.kind) } : {}),
         });
       }
@@ -6260,7 +6269,10 @@ export class PackCreatorWorkspaceService {
       if (workspace.kind === "icons") {
         const snapshot = this.requireIconPackChatSnapshot(window, workspace,
           packChatBinding(workspace.service.currentSnapshot(window)!));
-        if (request.expectedRevision !== snapshot.revision) throw new Error("The Pack Canvas revision is stale.");
+        if (request.expectedRevision !== snapshot.revision) {
+          throw new Error(`The Pack Canvas revision is stale. Current revision: ${snapshot.revision}. ` +
+            "Use canvas_get_state with the named sections or record IDs you need.");
+        }
         if (request.action === "update-brief") {
           const input = z.strictObject({
             version: packVersionSchema,
@@ -6293,7 +6305,10 @@ export class PackCreatorWorkspaceService {
         this.refreshActivePackChatBinding(window, workspace);
       } else {
         const snapshot = workspace.workspace.service.currentSnapshot();
-        if (request.expectedRevision !== snapshot.revision) throw new Error("The Pack Canvas revision is stale.");
+        if (request.expectedRevision !== snapshot.revision) {
+          throw new Error(`The Pack Canvas revision is stale. Current revision: ${snapshot.revision}. ` +
+            "Use canvas_get_state with the named sections or record IDs you need.");
+        }
         if (request.action === "set-coverage-plan") {
           const { plan } = z.strictObject({ plan: packCoveragePlanSchemaV1 }).parse(request.input);
           await this.withActivePackToolWrite(window, async () => {
@@ -6343,13 +6358,16 @@ export class PackCreatorWorkspaceService {
       }
       const after = await read() as { revision: number; state: Record<string, unknown> };
       const coverage = this.currentPackChatWorkspace(window)?.kind === "component"
-        ? componentPackCoverage(assertOwner().kind === "pack-workspace"
-            ? this.requireWorkspace(window).service.currentSnapshot()
-            : (workspace as never))
+        ? componentPackCoverage(this.requireWorkspace(window).service.currentSnapshot())
         : null;
       return JSON.stringify({
         status: "applied",
         revision: after.revision,
+        state: {
+          revision: after.revision,
+          state: Object.fromEntries(Object.entries(request.input).map(([name, value]) =>
+            [name === "plan" ? "coveragePlan" : name, value])),
+        },
         changedFields: Object.keys(request.input),
         nextGap: coverage?.gaps[0] ?? null,
       });

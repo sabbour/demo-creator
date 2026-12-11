@@ -125,6 +125,16 @@ export const resourceMetadataSchema = z.object({
   }).strict()).min(1)
 }).strict();
 const unboundedSdkTimeoutMs = 2_147_483_647;
+export const chatModelTurnIdleTimeoutMs = 120_000;
+const chatModelTurnIdleTimeoutMessage =
+  "The model turn stopped after 120 seconds without output or tool activity. The agent can retry once, or send a new message to continue.";
+
+export class ModelTurnIdleTimeoutError extends Error {
+  constructor() {
+    super(chatModelTurnIdleTimeoutMessage);
+    this.name = "ModelTurnIdleTimeoutError";
+  }
+}
 
 export const draftInstructions = [
   "You create an M1 story plan from the project description in the user message.",
@@ -860,6 +870,7 @@ export class CopilotService {
     private readonly requestTimeoutMs = 120_000,
     private readonly agentRuntimeDirectoryOverride?: string,
     private readonly sessionDisconnectTimeoutMs = 2_000,
+    private readonly modelTurnIdleTimeoutMs = chatModelTurnIdleTimeoutMs,
   ) {
     this.diagnostics = new CopilotDiagnostics(userDataDirectory);
   }
@@ -1446,9 +1457,7 @@ export class CopilotService {
       const customChoices: ModelChoice[] = [];
       if (this.customModelSettings) {
         for (const endpoint of await this.customModelSettings.listEndpoints()) {
-          const key = endpoint.auth === "apiKey"
-            ? await this.customModelSettings.getKey(endpoint.id)
-            : null;
+          const key = await this.customModelSettings.getKey(endpoint.id);
           for (const model of endpoint.models) {
             customChoices.push(customModelChoice(endpoint, model, key !== null));
           }
@@ -2955,7 +2964,7 @@ export class CopilotService {
     }
     if (signal?.aborted) throw new Error("The Copilot request was stopped.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
-    const requestController = new AbortController();
+    let requestController = new AbortController();
     this.activeRequestController = requestController;
     const allBrowserTools = includeBrowserTools ? this.browserToolsProvider?.(taskName) ?? [] : [];
     const rawBrowserTools = readOnly
@@ -3033,6 +3042,7 @@ export class CopilotService {
     let unsubscribeToolEvents: (() => void) | undefined;
     let unsubscribeDiagnostics: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
+    const openSdkToolCalls = new Set<string>();
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
     let requestPackToolContext: {
       requestId: string | undefined;
@@ -3041,6 +3051,7 @@ export class CopilotService {
     } | undefined;
     let acceptingDeltas = true;
     const logging = { pending: false };
+    let noteChatActivity: ((kind: string) => void) | undefined;
     let canvasRegistration: EditionCanvasRegistration | undefined;
     let retainedCanvasOwner = false;
     let retainedPackSession = false;
@@ -3147,6 +3158,7 @@ export class CopilotService {
       let agentMismatchError: Error | undefined;
       const emitActivityUpdate = (update: PackChatActivityUpdate) => {
         if (!acceptingDeltas || this.abortRequested) return;
+        noteChatActivity?.(update.type);
         if (update.type === "skill-invoked") {
           const skillName = sanitizePackChatSkillName(update.skillName);
           if (!skillName || !(agentRuntime?.skillNames as readonly string[] | undefined)?.includes(skillName) || emittedSkills.has(skillName)) {
@@ -3204,6 +3216,7 @@ export class CopilotService {
           reportStatus: (toolCallId, message) => {
             if (!acceptingDeltas || this.abortRequested || finishedCalls.has(toolCallId)) return;
             if (!openCalls.has(toolCallId)) return;
+            noteChatActivity?.("tool-status");
             onPackActivity?.({ type: "tool-status", toolCallId, message });
           },
         };
@@ -3323,6 +3336,7 @@ export class CopilotService {
       }, () => {});
       session = await Promise.race([creating, interrupted]);
       unsubscribeDiagnostics = session.on?.("assistant.usage", (event) => {
+        noteChatActivity?.("assistant.usage");
         const data = event.data as Record<string, unknown>;
         const usage: Record<string, number | null | string> = {};
         for (const [source, target] of [
@@ -3344,6 +3358,7 @@ export class CopilotService {
       });
       const noteModelEvent = (event: { type: string }) => {
         if (!dispatchStarted) return;
+        noteChatActivity?.(event.type);
         const now = performance.now();
         lastModelEventAt = now;
         if (!firstModelEvent) {
@@ -3358,12 +3373,14 @@ export class CopilotService {
       const unsubscribeTurnStart = session.on?.("assistant.turn_start", noteModelEvent);
       const unsubscribeMessageStart = session.on?.("assistant.message_start", noteModelEvent);
       const unsubscribeMessageDelta = session.on?.("assistant.message_delta", noteModelEvent);
+      const unsubscribeToolProgress = session.on?.("tool.execution_progress", noteModelEvent);
       const detachDiagnostics = unsubscribeDiagnostics;
       unsubscribeDiagnostics = () => {
         detachDiagnostics?.();
         unsubscribeTurnStart?.();
         unsubscribeMessageStart?.();
         unsubscribeMessageDelta?.();
+        unsubscribeToolProgress?.();
       };
       if (customModelBinding) {
         this.customBindingReleases.set(session, customModelBinding.revoke);
@@ -3389,6 +3406,7 @@ export class CopilotService {
         throw new Error("The Copilot session workspace is outside the Demo Creator session folder. No request was sent.");
       }
       unsubscribeToolCalls = session.onToolCall?.((call) => {
+        noteChatActivity?.("tool-call");
         void this.diagnostics.recordToolCall(runId, call, { taskName, modelId }).catch(() =>
           console.error(diagnosticLoggingNotices.failed)
         );
@@ -3400,8 +3418,10 @@ export class CopilotService {
       });
       const toolStarts = new Map<string, number>();
       unsubscribeToolEvents = session.onToolEvent?.((event) => {
+        noteChatActivity?.(event.phase === "start" ? "tool-start" : "tool-complete");
         const timestamp = performance.now();
         if (event.phase === "start") {
+          openSdkToolCalls.add(event.toolCallId);
           toolStarts.set(event.toolCallId, timestamp);
           void this.diagnostics.recordLifecycle("copilot-tool-start", {
             ...diagnosticBase,
@@ -3412,6 +3432,7 @@ export class CopilotService {
           }).catch(() => undefined);
           return;
         }
+        openSdkToolCalls.delete(event.toolCallId);
         const started = toolStarts.get(event.toolCallId);
         toolStarts.delete(event.toolCallId);
         void this.diagnostics.recordLifecycle("copilot-tool-end", {
@@ -3482,6 +3503,7 @@ export class CopilotService {
         const stream = new StructuredMessageStream();
         unsubscribe = session.onMessageDelta((chunk) => {
           if (!acceptingDeltas || this.abortRequested) return;
+          noteChatActivity?.("assistant.message_delta");
           const delta = stream.push(chunk);
           if (delta) {
             onMessageDelta(delta);
@@ -3531,7 +3553,7 @@ export class CopilotService {
         monotonicMs: performance.now() - requestQueuedAt,
       }).catch(() => undefined);
       const grammarBudget = responseGrammarBudget(browserTools);
-      const result = await Promise.race([interrupted, attachments.length
+      const send = () => attachments.length
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
             sendPrompt, schema, attachments,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
@@ -3541,7 +3563,60 @@ export class CopilotService {
             sendPrompt, schema,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
             grammarBudget,
-          ), { taskName, modelId })]);
+          ), { taskName, modelId });
+      let result: unknown;
+      for (let attempt = 0; ; attempt += 1) {
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const correlationId = randomUUID();
+        const idle = chatRequest ? new Promise<never>((_resolve, reject) => {
+          const arm = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              if (openSdkToolCalls.size > 0) {
+                arm();
+                return;
+              }
+              void this.diagnostics.recordLifecycle("copilot-request-pause", {
+                ...diagnosticBase,
+                reason: "model-turn-idle-timeout",
+                correlationId,
+                attempt: attempt + 1,
+                monotonicMs: performance.now() - requestQueuedAt,
+              }).catch(() => undefined);
+              requestController.abort();
+              void session?.abort?.().catch(() => undefined);
+              reject(new ModelTurnIdleTimeoutError());
+            }, this.modelTurnIdleTimeoutMs);
+          };
+          noteChatActivity = () => arm();
+          arm();
+        }) : undefined;
+        try {
+          result = await Promise.race([
+            interrupted,
+            ...(idle ? [idle] : []),
+            send(),
+          ]);
+          break;
+        } catch (error) {
+          if (!(error instanceof ModelTurnIdleTimeoutError) || attempt > 0 ||
+              this.abortRequested) {
+            throw error;
+          }
+          requestController = new AbortController();
+          this.activeRequestController = requestController;
+          void this.diagnostics.recordLifecycle("copilot-request-resume", {
+            ...diagnosticBase,
+            reason: "model-turn-idle-timeout",
+            correlationId,
+            attempt: attempt + 2,
+            monotonicMs: performance.now() - requestQueuedAt,
+          }).catch(() => undefined);
+        } finally {
+          noteChatActivity = undefined;
+          if (idleTimer) clearTimeout(idleTimer);
+        }
+      }
       const normalized = normalize(result);
       if ((canvasRegistration && this.canvasOwner?.registration === canvasRegistration) ||
           (persistentBinding && this.canvasOwner?.session === session)) {
@@ -3563,7 +3638,8 @@ export class CopilotService {
       return normalized;
     } catch (error) {
       generationFailed = true;
-      requestEndReason = this.abortRequested ? "cancelled" : "failed";
+      requestEndReason = this.abortRequested ? "cancelled"
+        : error instanceof ModelTurnIdleTimeoutError ? "model-turn-idle-timeout" : "failed";
       const explained = explainFailureWithLastToolError(error, lastToolFailure);
       generationError = explained;
       throw explained;

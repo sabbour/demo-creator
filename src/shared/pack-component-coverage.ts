@@ -95,6 +95,18 @@ function readJson(content?: string): unknown {
 
 const fidelityPolicyVersion = "component-fidelity-policy-v2";
 
+function fingerprint(value: string): string {
+  let left = 0x811c9dc5;
+  let right = 0x9e3779b9;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    left = Math.imul(left ^ code, 0x01000193);
+    right = Math.imul(right ^ ((code << 5) | (code >>> 27)), 0x85ebca6b);
+  }
+  return `${(left >>> 0).toString(16).padStart(8, "0")}${(right >>> 0)
+    .toString(16).padStart(8, "0")}`;
+}
+
 export function componentFidelityInputKey(
   snapshot: PackWorkspaceSnapshotV1,
   item: { evidenceId: string; profileId: string; stateId: string } & (
@@ -123,9 +135,14 @@ export function componentFidelityInputKey(
         file.path.startsWith("src/") || file.role === "tokens" || file.role === "layout"
       : referencedPaths.has(file.path) || file.role === "tokens",
   ) ?? [];
-  return JSON.stringify({
+  return fingerprint(JSON.stringify({
     policy: fidelityPolicyVersion,
-    case: item,
+    case: {
+      ...("componentId" in item ? { componentId: item.componentId } : { patternId: item.patternId }),
+      evidenceId: item.evidenceId,
+      profileId: item.profileId,
+      stateId: item.stateId,
+    },
     evidence: receipt ? {
       evidenceId: receipt.evidenceId,
       sha256: receipt.sha256,
@@ -148,7 +165,10 @@ export function componentFidelityInputKey(
     files,
     dependencies: output?.dependencies ?? [],
     runtime: output?.compatibility.runtime ?? null,
-  });
+    pack: {
+      schemaVersion: snapshot.schemaVersion,
+    },
+  }));
 }
 
 export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
@@ -411,29 +431,43 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   if (overLimit) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
-  const nextGaps = [
-    ...buildingBlocks.flatMap((item) => item.gap ? [{
-      itemId: item.blockId,
-      missing: item.gap,
-      suggestedNextAction: "Resolve this building block in the Coverage checklist.",
-    }] : []),
-    ...pages.flatMap((item) => item.gap ? [{
-      itemId: item.itemId,
-      missing: item.gap,
+  const pageChecks = pages.map((item) => ({
+      itemId: item.itemId, gap: item.gap,
       suggestedNextAction: "Add the missing page examples or record reviewed absence evidence.",
-    }] : []),
-    ...design.flatMap((item) => item.gap ? [{
-      itemId: item.itemId,
-      missing: item.gap,
+    }));
+  const plannedPageChecks = pageChecks.filter((item) =>
+    plan?.pages?.[item.itemId as keyof typeof plan.pages]?.status === "planned");
+  const orderedChecks = [
+    ...plannedPageChecks,
+    ...pageChecks.filter((item) => !plannedPageChecks.includes(item)),
+    ...design.map((item) => ({
+      itemId: item.itemId, gap: item.gap,
       suggestedNextAction: "Add a measured value linked to reviewed evidence.",
-    }] : []),
-    ...componentStates.flatMap((item) => item.gap ? [{
-      itemId: item.componentId,
-      missing: item.gap,
+    })),
+    ...buildingBlocks.map((item) => ({
+      itemId: item.blockId, gap: item.gap,
+      suggestedNextAction: "Resolve this building block in the Coverage checklist.",
+    })),
+    ...componentStates.map((item) => ({
+      itemId: item.componentId, gap: item.gap,
       suggestedNextAction: "Complete the component state matrix and save its evidence.",
-    }] : []),
-    ...blockers.filter((gap) => ![...buildingBlocks, ...pages, ...design, ...componentStates]
-      .some((item) => item.gap === gap)).map((missing, index) => ({
+    })),
+  ];
+  const nextGaps = [
+    ...orderedChecks.flatMap((check) => {
+      const missing = check.gap
+        ? blockers.find((item) => item.startsWith(check.gap!.split(":")[0] + ":"))
+        : null;
+      if (!missing) return [];
+      return {
+        itemId: check.itemId,
+        missing,
+        suggestedNextAction: check.suggestedNextAction,
+      };
+    }),
+    ...blockers.filter((missing) => !orderedChecks.some((check) =>
+      check.gap && missing.startsWith(check.gap.split(":")[0] + ":")))
+      .map((missing, index) => ({
         itemId: `coverage-check-${index + 1}`,
         missing,
         suggestedNextAction: "Resolve the first remaining Coverage check.",

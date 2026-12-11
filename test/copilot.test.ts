@@ -15,6 +15,8 @@ import type {
 } from "@github/copilot-sdk";
 import {
   CopilotService,
+  ModelTurnIdleTimeoutError,
+  chatModelTurnIdleTimeoutMs,
   customModelChoice,
   mapCustomModelBinding,
   sessionOptions,
@@ -205,6 +207,7 @@ class FakeClient implements DraftClient {
   responseGrammarBudget: number | undefined;
   toolDispatch: { name: string; arguments: unknown } | undefined;
   toolResults: unknown[] = [];
+  toolEventListener: Parameters<NonNullable<DraftSession["onToolEvent"]>>[0] | undefined;
 
   async start(): Promise<void> {
     this.startCalls += 1;
@@ -362,12 +365,33 @@ class FakeClient implements DraftClient {
           this.toolDispatch = undefined;
           const tool = config.tools?.find(({ name }) => name === dispatch.name);
           if (!tool?.handler) throw new Error(`The requested tool was not registered: ${dispatch.name}`);
-          this.toolResults.push(await tool.handler(dispatch.arguments, {
-            sessionId: `fake-session-${this.createdSessions}`,
+          this.toolEventListener?.({
+            phase: "start",
             toolCallId: "fake-tool-call",
             toolName: dispatch.name,
-            arguments: dispatch.arguments
-          }));
+          });
+          try {
+            this.toolResults.push(await tool.handler(dispatch.arguments, {
+              sessionId: `fake-session-${this.createdSessions}`,
+              toolCallId: "fake-tool-call",
+              toolName: dispatch.name,
+              arguments: dispatch.arguments
+            }));
+            this.toolEventListener?.({
+              phase: "end",
+              toolCallId: "fake-tool-call",
+              toolName: dispatch.name,
+              success: true,
+            });
+          } catch (error) {
+            this.toolEventListener?.({
+              phase: "end",
+              toolCallId: "fake-tool-call",
+              toolName: dispatch.name,
+              success: false,
+            });
+            throw error;
+          }
         }
         if (schema === generatedChatResponseSchema) {
           return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
@@ -405,6 +429,12 @@ class FakeClient implements DraftClient {
       abort: async () => {
         this.abortCount += 1;
         await this.abortAction?.();
+      },
+      onToolEvent: (listener) => {
+        this.toolEventListener = listener;
+        return () => {
+          if (this.toolEventListener === listener) this.toolEventListener = undefined;
+        };
       },
       disconnect: async () => {
         this.disconnectCount += 1;
@@ -526,35 +556,6 @@ test("custom model binding is additive and limited to the selected endpoint", ()
   assert.equal(choice.id, "foundry-main/vision-model");
   assert.equal(choice.vendorGroup, endpoint.name);
   assert.equal(choice.vision?.maxImages, 2);
-});
-
-test("Entra custom models are visible but unavailable", () => {
-  const endpoint = {
-    id: "entra-endpoint",
-    name: "Entra endpoint",
-    type: "azure" as const,
-    wireApi: "responses" as const,
-    baseUrl: "https://resource.services.ai.azure.com/openai/v1",
-    auth: "entra" as const,
-    models: [{
-      id: "model",
-      deployment: "deployment",
-      label: "Entra model",
-      capabilities: {
-        structuredOutput: false,
-        toolCalling: false,
-        vision: { enabled: false },
-        reasoningEfforts: [],
-      },
-      limits: {
-        maxPromptTokens: 1000,
-        maxContextWindowTokens: 2000,
-        maxOutputTokens: 1000,
-      },
-    }],
-  };
-  const choice = customModelChoice(endpoint, endpoint.models[0]!, true);
-  assert.match(choice.unavailableReason ?? "", /Microsoft Entra sign-in is not available/u);
 });
 
 test("director model options reject unavailable custom capability before relay creation", async () => {
@@ -3543,7 +3544,7 @@ test("Pack Chat browser progress remains active past the old idle deadline", asy
   }
 });
 
-test("Pack Chat message deltas continue without an automatic deadline", async (t) => {
+test("Pack Chat message deltas reset the model-turn idle deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -3587,6 +3588,7 @@ test("Pack Chat message deltas continue without an automatic deadline", async (t
     await Promise.resolve();
     assert.equal(settled, false);
     assert.equal(deltas.join(""), "Fresh model output");
+    emitDelta(" continues");
     t.mock.timers.tick(20_001);
     await Promise.resolve();
     assert.equal(settled, false);
@@ -3595,6 +3597,96 @@ test("Pack Chat message deltas continue without an automatic deadline", async (t
     assert.equal(fake.abortCount, 0);
   } finally {
     sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat retries once after idle timeout and releases Director idle waiters", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const lifecycle: Array<{ event: string; details: Record<string, unknown> }> = [];
+  const diagnostics = (copilot as unknown as {
+    diagnostics: { recordLifecycle(event: string, details: Record<string, unknown>): Promise<void> };
+  }).diagnostics;
+  const recordLifecycle = diagnostics.recordLifecycle.bind(diagnostics);
+  diagnostics.recordLifecycle = async (event, details) => {
+    lifecycle.push({ event, details });
+    await recordLifecycle(event, details);
+  };
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    const idle = copilot.waitForRequestIdle();
+    await sendStarted.promise;
+    t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(fake.abortCount, 1);
+    assert.equal(fake.sendCount, 2);
+    sendGate.resolve();
+    await request;
+    await idle;
+    assert.equal(copilot.isRequestInFlight(), false);
+    assert.ok(lifecycle.some(({ event, details }) =>
+      event === "copilot-request-pause" &&
+      details.reason === "model-turn-idle-timeout"));
+    assert.ok(lifecycle.some(({ event, details }) =>
+      event === "copilot-request-end" &&
+      details.endReason === "success"));
+    assert.ok(lifecycle.some(({ event, details }) =>
+      event === "copilot-request-resume" &&
+      details.reason === "model-turn-idle-timeout"));
+  } finally {
+    sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat surfaces a second model-turn idle timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = new Promise<void>(() => {});
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    void request.catch(() => undefined);
+    await sendStarted.promise;
+    t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
+    await assert.rejects(request, (error) =>
+      error instanceof ModelTurnIdleTimeoutError &&
+      /without output or tool activity/u.test(error.message));
+    await copilot.waitForRequestIdle();
+    assert.equal(fake.abortCount, 2);
+    assert.equal(copilot.isRequestInFlight(), false);
+  } finally {
     t.mock.timers.reset();
     await copilot.stop();
     await directory.cleanup();

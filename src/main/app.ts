@@ -717,19 +717,43 @@ copilot.setBrowserToolsProvider((taskName) => {
         throw new Error("TYPE_TEXT generation is not available while Browser Decision-1 is in shadow mode.");
       },
       resolveClient: async () => {
-        const driver = await appSettingsStore.getPackBrowserDriver();
-        if (driver.driver !== "decision-1") return null;
+        const [defaults, legacyDriver] = await Promise.all([
+          appSettingsStore.getModelDefaults(),
+          appSettingsStore.getPackBrowserDriver(),
+        ]);
+        const selectedDriver = defaults.defaults.browser === "standard" ||
+          defaults.defaults.browser === "decision-1"
+          ? defaults.defaults.browser
+          : legacyDriver.driver;
+        const driver = selectedDriver === "decision-1" ? "decision-1" : "standard";
+        if (driver !== "decision-1") return null;
         const [configured, key] = await Promise.all([
           appSettingsStore.getDecisionConnection(),
           modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => null),
         ]);
         if (!configured.connection || !key) return null;
-        return new FoundryDecisionClient({
-          endpoint: configured.connection.endpoint,
-          model: configured.connection.deployment,
-          apiKey: key,
-        });
+        return {
+          modelId: configured.connection.deployment,
+          client: new FoundryDecisionClient({
+            endpoint: configured.connection.endpoint,
+            model: configured.connection.deployment,
+            apiKey: key,
+          }),
+        };
       },
+      recordMetrics: (metrics) => copilot.recordLifecycle("pack-browser-explore-metrics", {
+        role: "browser-driver",
+        modelId: metrics.modelId,
+        driver: metrics.driver,
+        stopped: metrics.stopped,
+        steps: metrics.steps,
+        providerCalls: metrics.providerCalls,
+        inputTokens: metrics.inputTokens ?? "unavailable",
+        outputTokens: metrics.outputTokens ?? "unavailable",
+        resultChars: metrics.resultChars,
+        fallbackReason: metrics.fallbackReason ?? "",
+        toolCallId: metrics.toolCallId ?? "unavailable",
+      }),
     }) : null;
     return mainWindow
       ? packWorkspaces.guardQueuedDownloadTools(referenceWindow, [
@@ -2985,7 +3009,7 @@ directorAgentAdapters.register({
   id: "pack-icons-chat",
   taskName: () => "pack-icons-chat",
   prepare: async ({ proposal, checkpoint, runtime }) => {
-    const preference = await roleModelDefault("director-worker");
+    const preference = await roleModelDefault("chat");
     const modelId = preference.modelId;
     const inventory = await packWorkspaces.listDirectorInventory();
     const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
@@ -3012,7 +3036,7 @@ directorAgentAdapters.register({
   id: "pack-components-chat",
   taskName: () => "pack-components-chat",
   prepare: async ({ proposal, checkpoint, runtime }) => {
-    const preference = await roleModelDefault("director-worker");
+    const preference = await roleModelDefault("chat");
     const modelId = preference.modelId;
     const inventory = await packWorkspaces.listDirectorInventory();
     const owner = inventory.find((item) => item.ownerId === proposal.ownerId);
@@ -3485,7 +3509,7 @@ directorSend = new DirectorSendService({
     return true;
   },
   runCoordinationTurn: async (turn) => {
-    const { modelId } = await roleModelDefault("chat");
+    const { modelId } = await roleModelDefault("director-worker");
     return copilot.runDirectorTurn({
       modelId,
       ...turn,
