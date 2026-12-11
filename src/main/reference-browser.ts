@@ -2691,9 +2691,15 @@ export class ReferenceBrowserController {
       return state.ready && !state.loaded && !state.processFailed && state.inputGateReady;
     };
     if (!shouldShow && session.controlState === "manual" &&
-        host.state().manualInputEnabled && !host.setManualInput(false)) {
-      await this.closeSession(session, "operation-failed");
-      throw new Error("The native browser input gate could not be closed.");
+        host.state().manualInputEnabled) {
+      if (!host.releaseFocus()) {
+        await this.closeSession(session, "operation-failed");
+        throw new Error("The native browser focus could not be released.");
+      }
+      if (!host.setManualInput(false) || host.state().manualInputEnabled) {
+        await this.closeSession(session, "operation-failed");
+        throw new Error("The native browser input gate could not be closed.");
+      }
     }
     if (!host.setBounds(effectiveBounds.x, effectiveBounds.y, effectiveBounds.width, effectiveBounds.height)) {
       if (host.setVisible(false)) session.visible = false;
@@ -2801,7 +2807,8 @@ export class ReferenceBrowserController {
     const host = requireHost(session);
     let inputReleased = false;
     try {
-      inputReleased = !host.state().manualInputEnabled || host.setManualInput(false);
+      inputReleased = !host.state().manualInputEnabled ||
+        (host.releaseFocus() && host.setManualInput(false) && !host.state().manualInputEnabled);
     } catch {
       inputReleased = false;
     }

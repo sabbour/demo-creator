@@ -138,6 +138,90 @@ bool VerifyInputFocusAndCaptureOutsideHost(HWND hostWindow, DWORD hostThreadId) 
       SameInputWindows(windows, currentWindows);
 }
 
+bool ReleaseHostInputFocusAndCapture(HWND hostWindow, HWND parentWindow, DWORD hostThreadId) {
+  if (!hostWindow || !IsWindow(hostWindow) || hostThreadId == 0 ||
+      GetCurrentThreadId() != hostThreadId) {
+    return false;
+  }
+  std::vector<InputWindowThread> windows;
+  if (!EnumerateInputWindows(hostWindow, hostThreadId, &windows)) return false;
+
+  const HWND topParent = parentWindow ? GetAncestor(parentWindow, GA_ROOT) : nullptr;
+  const auto isParentActive = [parentWindow, topParent]() {
+    if (!parentWindow || !IsWindow(parentWindow) || !IsWindowEnabled(parentWindow) || !topParent) {
+      return false;
+    }
+    const HWND foreground = GetForegroundWindow();
+    const HWND active = GetActiveWindow();
+    return foreground == topParent && (active == topParent || active == parentWindow);
+  };
+
+  const auto releaseCurrentThreadInput = [hostWindow, parentWindow, &isParentActive]() {
+    const HWND currentCapture = GetCapture();
+    if (currentCapture && IsWithinWindow(hostWindow, currentCapture)) {
+      ReleaseCapture();
+    }
+    const HWND currentFocus = GetFocus();
+    if (currentFocus && IsWithinWindow(hostWindow, currentFocus)) {
+      if (isParentActive()) SetFocus(parentWindow);
+      const HWND afterFocus = GetFocus();
+      if (afterFocus && IsWithinWindow(hostWindow, afterFocus)) {
+        SetFocus(nullptr);
+      }
+    }
+  };
+
+  for (size_t index = 0; index < windows.size(); ++index) {
+    const DWORD threadId = windows[index].threadId;
+    bool firstForThread = true;
+    for (size_t previous = 0; previous < index; ++previous) {
+      if (windows[previous].threadId == threadId) {
+        firstForThread = false;
+        break;
+      }
+    }
+    if (!firstForThread) continue;
+
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetGUIThreadInfo(threadId, &info)) return false;
+
+    const bool ownsCapture = info.hwndCapture && IsWithinWindow(hostWindow, info.hwndCapture);
+    const bool ownsFocus = info.hwndFocus && IsWithinWindow(hostWindow, info.hwndFocus);
+    if (!ownsCapture && !ownsFocus) continue;
+
+    if (ownsCapture && IsWindow(info.hwndCapture)) {
+      SendMessageTimeoutW(info.hwndCapture, WM_CANCELMODE, 0, 0,
+                          SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, nullptr);
+    }
+
+    if (threadId == hostThreadId) {
+      releaseCurrentThreadInput();
+      continue;
+    }
+
+    // Re-read after WM_CANCELMODE so we avoid AttachThreadInput when capture/focus already cleared.
+    GUITHREADINFO afterCancel{};
+    afterCancel.cbSize = sizeof(afterCancel);
+    if (!GetGUIThreadInfo(threadId, &afterCancel)) return false;
+    const bool stillOwnsCapture =
+        afterCancel.hwndCapture && IsWithinWindow(hostWindow, afterCancel.hwndCapture);
+    const bool stillOwnsFocus =
+        afterCancel.hwndFocus && IsWithinWindow(hostWindow, afterCancel.hwndFocus);
+    if (!stillOwnsCapture && !stillOwnsFocus) continue;
+
+    if (!AttachThreadInput(hostThreadId, threadId, TRUE)) return false;
+    releaseCurrentThreadInput();
+    if (!AttachThreadInput(hostThreadId, threadId, FALSE)) return false;
+  }
+
+  bool inputOutsideHost = false;
+  for (int attempt = 0; attempt < 3 && !inputOutsideHost; ++attempt) {
+    inputOutsideHost = VerifyInputFocusAndCaptureOutsideHost(hostWindow, hostThreadId);
+  }
+  return inputOutsideHost;
+}
+
 std::optional<std::string> ReadJsonStringField(
     const std::string& json,
     const std::string& field,
@@ -2696,16 +2780,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   }
 
   Napi::Value ReleaseFocus(const Napi::CallbackInfo& info) {
-    if (info.Length() != 0) return Napi::Boolean::New(info.Env(), false);
-    // SetFocus returns null when the app window is not active, so check whether
-    // the host still holds focus instead of trusting the SetFocus result alone.
-    if (hostWindow_ && !IsWithinWindow(hostWindow_, GetFocus())) {
-      return Napi::Boolean::New(info.Env(), true);
+    if (info.Length() != 0 || !IsControllerParentOwned()) {
+      return Napi::Boolean::New(info.Env(), false);
     }
-    const HWND focused = SetFocus(parent_);
-    const HWND current = GetFocus();
-    return Napi::Boolean::New(info.Env(), focused != nullptr || current == parent_ ||
-      (hostWindow_ && !IsWithinWindow(hostWindow_, current)));
+    return Napi::Boolean::New(
+        info.Env(), ReleaseHostInputFocusAndCapture(hostWindow_, parent_, inputGateThreadId_));
   }
 
   Napi::Value PageCollectorCapabilities(const Napi::CallbackInfo& info) {

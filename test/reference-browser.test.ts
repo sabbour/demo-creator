@@ -5042,25 +5042,59 @@ test("browser layout passes display zoom to the native host", async () => {
   await controller.close(window, browserId);
 });
 
-test("hiding the browser for a tab switch keeps the session when focus release reports false", async () => {
+test("manual layout hide and show release focus before disabling input and preserve the session and page", async () => {
   const { controller, host } = makeController();
   const { browserId, window } = await openBrowser(controller);
+  host.uri = "https://example.com/session";
   await controller.layout(window, browserId, {
     x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
   });
   assert.equal(host.visible, true);
-  host.releaseFocus = () => false;
+  assert.equal(host.manualInputEnabled, true);
+  host.nativeCalls.length = 0;
+
   await controller.layout(window, browserId, {
     x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0
   });
   assert.equal(host.closed, false);
   assert.equal(host.visible, false);
   assert.equal(host.manualInputEnabled, false);
+  const releaseIndex = host.nativeCalls.indexOf("releaseFocus");
+  const disableIndex = host.nativeCalls.indexOf("setManualInput(false)");
+  assert.ok(releaseIndex >= 0 && disableIndex > releaseIndex);
+
   await controller.layout(window, browserId, {
     x: 0, y: 0, width: 20, height: 10, sequence: 3, overlayEpoch: 0
   });
+  assert.equal(host.closed, false);
   assert.equal(host.visible, true);
+  assert.equal(host.manualInputEnabled, true);
+  assert.equal((await controller.state(window, browserId)).kind, "ready");
+  assert.equal(host.uri, "https://example.com/session");
   await controller.close(window, browserId);
+});
+
+test("manual layout hide fails closed when focus release fails", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  assert.equal(host.visible, true);
+  host.nativeCalls.length = 0;
+  host.releaseFocus = () => {
+    host.nativeCalls.push("releaseFocus");
+    return false;
+  };
+  await assert.rejects(
+    controller.layout(window, browserId, {
+      x: 0, y: 0, width: 0, height: 0, sequence: 2, overlayEpoch: 0
+    }),
+    /focus could not be released/
+  );
+  assert.equal(host.closed, true);
+  assert.ok(host.nativeCalls.includes("releaseFocus"));
+  assert.equal((await controller.state(window, browserId)).kind, "stopped");
 });
 
 test("failed navigation hides the latest layout and restores it only after recovery", async () => {
@@ -6134,6 +6168,20 @@ test("native host verifies its owned controller host and closed-gate readback", 
   assert.match(source, /EnableWindow\(hostWindow_, FALSE\)/);
   assert.match(source, /state\.Set\("inputGateReady"/);
   assert.match(source, /state\.Set\("manualInputEnabled"/);
+  const releaseHelper = source.slice(
+    source.indexOf("bool ReleaseHostInputFocusAndCapture"),
+    source.indexOf("Napi::Value ReleaseFocus")
+  );
+  assert.match(releaseHelper, /EnumerateInputWindows\(hostWindow,\s*hostThreadId,\s*&windows\)/);
+  assert.match(releaseHelper, /GetGUIThreadInfo\(threadId,\s*&info\)/);
+  assert.match(releaseHelper, /SendMessageTimeoutW\(info\.hwndCapture,\s*WM_CANCELMODE/);
+  assert.match(releaseHelper, /GetCapture\(\)[\s\S]*?IsWithinWindow\(hostWindow,\s*currentCapture\)[\s\S]*?ReleaseCapture\(\)/);
+  assert.match(releaseHelper, /GetFocus\(\)[\s\S]*?IsWithinWindow\(hostWindow,\s*currentFocus\)/);
+  assert.match(releaseHelper, /GetForegroundWindow\(\)/);
+  assert.match(releaseHelper, /SetFocus\(nullptr\)/);
+  assert.match(releaseHelper, /if \(!AttachThreadInput\(hostThreadId,\s*threadId,\s*TRUE\)\) return false;/);
+  assert.match(releaseHelper, /if \(!AttachThreadInput\(hostThreadId,\s*threadId,\s*FALSE\)\) return false;/);
+  assert.match(releaseHelper, /VerifyInputFocusAndCaptureOutsideHost\(hostWindow,\s*hostThreadId\)/);
   assert.doesNotMatch(
     source,
     /WH_GETMESSAGE|SetWindowsHookExW|VerifyQueuedInputGate|InputGateTreeUsesCurrentThread|PostMessageW\(hostWindow/
