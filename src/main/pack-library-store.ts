@@ -11,6 +11,7 @@ import {
   packVersionSchema,
   type PackLibraryRecordV1,
   type PackManifestV1,
+  type PackComponentManifest,
   packDependencyPinSchemaV1,
   type PackDependencyPinV1,
   type PackBundledDependencyIconV1,
@@ -26,6 +27,8 @@ import {
   validatePackLibraryRecord,
   validatePackManifestV2IconCollection,
   validatePackManifest,
+  validatePackManifestForFormat,
+  validatePackPackageBytesForFormat,
   validatePackPackageBytes,
   validatePackVersionChange,
   validatePaths,
@@ -1558,7 +1561,7 @@ export class PackLibraryStore {
       }
     }
     const references = draft.manifest.references.filter((receipt) =>
-        !receipt.filePath.startsWith("dependencies/"));
+        !("filePath" in receipt) || !receipt.filePath.startsWith("dependencies/"));
     const assets = draft.manifest.assets.filter((asset) =>
         !asset.filePath.startsWith("dependencies/"));
     const bundled: PackBundledDependencyIconV1[] = [];
@@ -1707,8 +1710,8 @@ export class PackLibraryStore {
         build,
         bundledDependencyIcons: bundled,
         consumerManifestPath: "consumer/manifest.json",
-      } satisfies Partial<PackManifestV1>;
-      const manifest = validatePackManifest({
+      } satisfies Partial<PackComponentManifest>;
+      const manifest = validatePackManifestForFormat({
         ...baseManifest,
         validation: baseManifest.validation.map((record) => ({
           ...record,
@@ -1718,8 +1721,9 @@ export class PackLibraryStore {
           decisionRecordId: null,
         })),
       }, this.sha256);
+      if (manifest.schemaVersion === 2) throw new Error("A Component Pack is required.");
       const manifestYaml = stringifyPackManifestYamlForFormat(manifest, this.sha256);
-      validatePackPackageBytes(
+      validatePackPackageBytesForFormat(
         new TextEncoder().encode(manifestYaml),
         files.map((file) => ({ ...file, kind: "file" as const })),
         this.sha256,

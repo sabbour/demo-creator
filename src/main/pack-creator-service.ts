@@ -29,7 +29,9 @@ import {
   type PackEvidenceReceiptV1,
   type PackFileV1,
   type PackFindingV1,
+  type PackComponentManifest,
   type PackManifestV1,
+  type PackManifestV3ComponentPack,
   type PackLibraryRecordV1,
   type PackValidationArtifactV1,
   type PackValidationInputHashesV1,
@@ -44,12 +46,13 @@ import {
   computePackCandidateHash,
   computePackValidationInputHashesV1,
   packEvidenceGapsV1,
-  stringifyPackManifestYaml,
+  stringifyPackManifestYamlForFormat,
   validatePackCandidateOutput,
   validatePackPreviewCommand,
   validatePackPreviewEvent,
-  validatePackManifest,
-  validatePackPackageBytes,
+  validatePackManifestForFormat,
+  validatePackManifestV3ComponentPack,
+  validatePackPackageBytesForFormat,
   validatePackSendReview,
   validatePackWorkspaceSnapshot,
   type PackCandidateSelectionV1,
@@ -154,6 +157,14 @@ export interface PackCreatorModel {
     signal: AbortSignal,
     context?: string,
   ): Promise<unknown>;
+}
+
+function format3Reference(
+  receipt: PackEvidenceReceiptV1,
+): PackManifestV3ComponentPack["references"][number] {
+  if (receipt.representation !== "screenshot") return receipt;
+  const { filePath: _filePath, ...metadata } = receipt;
+  return { ...metadata, schemaVersion: 3 };
 }
 
 export interface PackCreatorStartV1 {
@@ -341,8 +352,9 @@ function fileRecord(path: string, role: PackFileV1["role"], mime: PackFileV1["mi
 }
 
 function productBuildFromEvidence(
-  references: readonly PackEvidenceReceiptV1[],
-): PackManifestV1["productBuild"] {
+  references: ReadonlyArray<Pick<PackEvidenceReceiptV1,
+    "representation" | "review" | "provenance" | "productBuild">>,
+): PackComponentManifest["productBuild"] {
   const builds = references.filter((receipt) =>
     receipt.representation === "screenshot" && isAcceptedPackEvidenceReview(receipt) &&
     receipt.provenance?.kind === "public-web").map((receipt) => receipt.productBuild.trim());
@@ -390,19 +402,23 @@ function buildDraftPackage(
     ));
   }
 
-  const references: PackEvidenceReceiptV1[] = [];
+  const references: PackManifestV3ComponentPack["references"] = [];
   const assets: PackManifestV1["assets"] = [];
   const evidenceFilePaths = new Map<string, string>();
   for (const evidenceId of output.selectedEvidenceIds) {
     const prepared = evidence.get(evidenceId);
     if (!prepared) throw new PackCreatorError("required-evidence", "The candidate references evidence that was not selected for this request.");
     const entry = evidenceFile(prepared.receipt, prepared.mimeType, sha256);
-    const record = fileRecord(entry.path, entry.role, entry.mime, prepared.bytes, sha256);
-    files.push({ path: entry.path, bytes: prepared.bytes });
-    inventory.push(record);
-    const receipt = { ...prepared.receipt, filePath: entry.path };
+    const receipt = prepared.receipt.representation === "screenshot"
+      ? format3Reference(prepared.receipt)
+      : { ...prepared.receipt, filePath: entry.path };
     references.push(receipt);
-    evidenceFilePaths.set(evidenceId, entry.path);
+    if (prepared.receipt.representation !== "screenshot") {
+      const record = fileRecord(entry.path, entry.role, entry.mime, prepared.bytes, sha256);
+      files.push({ path: entry.path, bytes: prepared.bytes });
+      inventory.push(record);
+      evidenceFilePaths.set(evidenceId, entry.path);
+    }
   }
   for (const assetId of output.selectedAssetIds) {
     const receipt = references.find((item) => item.assetId === assetId);
@@ -434,13 +450,13 @@ function buildDraftPackage(
     assetHash,
     runtimeManifestHash,
   };
-  const components: PackManifestV1["components"] = output.components.map((component) => ({
+  const components: PackComponentManifest["components"] = output.components.map((component) => ({
     ...component,
     builtEntry: null,
     sourceHash: inventoryByPath.get(component.sourceEntry)!.sha256,
     buildHash: null,
   }));
-  const build: PackManifestV1["build"] = {
+  const build: PackComponentManifest["build"] = {
     schemaVersion: 1,
     status: "not-run",
     binding,
@@ -486,8 +502,9 @@ function buildDraftPackage(
     reason: check.reason,
     decisionRecordId: null,
   })) as PackManifestV1["validation"];
-  const manifest: PackManifestV1 = validatePackManifest({
-    schemaVersion: 1,
+  const manifest: PackManifestV3ComponentPack = validatePackManifestV3ComponentPack({
+    schemaVersion: 3,
+    kind: "component-pack",
     status: "draft",
     identity: output.identity,
     compatibility: output.compatibility,
@@ -504,8 +521,8 @@ function buildDraftPackage(
     build,
     blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
   });
-  const manifestYaml = stringifyPackManifestYaml(manifest);
-  validatePackPackageBytes(
+  const manifestYaml = stringifyPackManifestYamlForFormat(manifest);
+  validatePackPackageBytesForFormat(
     new TextEncoder().encode(manifestYaml),
     files.map((file) => ({ ...file, kind: "file" as const })),
     sha256,
@@ -537,7 +554,7 @@ function jsonEvidence(label: string, value: unknown): PackAcceptanceCheckEvidenc
 }
 
 function addValidationReport(
-  manifest: PackManifestV1,
+  manifest: PackComponentManifest,
   files: Array<{ path: string; bytes: Uint8Array }>,
   check: PackManifestV1["validation"][number]["check"],
   input: ProducedAcceptanceCheckV1,
@@ -546,7 +563,10 @@ function addValidationReport(
   const fileMap = new Map(files.map((file) => [file.path, file.bytes]));
   const inventory = [...manifest.files];
   const evidence: PackValidationArtifactV1["evidence"] = [];
-  const evidencePaths = [...new Set(input.evidencePaths)];
+  const evidencePaths = manifest.schemaVersion === 3
+    ? [...new Set(input.evidencePaths)].filter((path) =>
+      manifest.files.some((file) => file.path === path))
+    : [...new Set(input.evidencePaths)];
   for (const path of evidencePaths) {
     const bytes = fileMap.get(path);
     const record = inventory.find((file) => file.path === path);
@@ -562,6 +582,8 @@ function addValidationReport(
     });
   }
   for (const [index, item] of input.evidence.entries()) {
+    if (manifest.schemaVersion === 3 &&
+        ["image/png", "image/jpeg", "image/webp"].includes(item.mime)) continue;
     if (!(item.bytes instanceof Uint8Array) || item.bytes.byteLength === 0 ||
         item.bytes.byteLength > packLimitsV1.outputBytes) {
       throw new PackCreatorError("required-evidence", "A Pack check returned an empty or oversized evidence file.");
@@ -640,13 +662,14 @@ function addValidationReport(
 }
 
 function finishDraftPackage(
-  manifestValue: PackManifestV1,
+  manifestValue: PackComponentManifest,
   files: Array<{ path: string; bytes: Uint8Array }>,
   sha256: PackSha256V1,
 ): PackDraftPackageV1 {
-  const manifest = validatePackManifest(manifestValue, sha256);
-  const manifestYaml = stringifyPackManifestYaml(manifest, sha256);
-  validatePackPackageBytes(
+  const manifest = validatePackManifestForFormat(manifestValue, sha256);
+  if (manifest.schemaVersion === 2) throw new Error("A Component Pack is required.");
+  const manifestYaml = stringifyPackManifestYamlForFormat(manifest, sha256);
+  validatePackPackageBytesForFormat(
     new TextEncoder().encode(manifestYaml),
     files.map((file) => ({ ...file, kind: "file" as const })),
     sha256,
@@ -1477,10 +1500,11 @@ export class PackCreatorService {
         ? manifest.build.outputs.map((output) => output.path)
         : [];
       const references = manifest.references;
-      const referencePaths = references.map((receipt) => receipt.filePath);
+      const referencePaths = references.flatMap((receipt) =>
+        "filePath" in receipt ? [receipt.filePath] : []);
       const schemaReason = (() => {
         try {
-          validatePackManifest(manifest, this.sha256);
+          validatePackManifestForFormat(manifest, this.sha256);
           validatePackCandidateOutput(candidate.output, {
             evidenceIds: references.map((receipt) => receipt.evidenceId),
             assetIds: manifest.assets.map((asset) => asset.assetId),
@@ -1647,8 +1671,7 @@ export class PackCreatorService {
       : undefined;
     if (!receipt || receipt.representation !== "screenshot" ||
         !isAcceptedPackEvidenceReview(receipt) || receipt.renderProfile?.profileId !== input.profileId ||
-        !capture || (capture.stateId !== undefined && capture.stateId !== input.stateId) ||
-        !current.files.some((file) => file.path === receipt.filePath)) {
+        !capture || (capture.stateId !== undefined && capture.stateId !== input.stateId)) {
       throw new PackCreatorError("required-evidence", "Reviewed source evidence is missing for this fidelity case.");
     }
     if (!(input.previewPng instanceof Uint8Array) || !input.previewPng.byteLength ||
@@ -1759,7 +1782,7 @@ export class PackCreatorService {
       fidelityThreshold: componentCaptureLimits.differingPixelRatio,
       effectiveMode: null,
       evidence,
-      evidencePaths: [...new Set([receipt.filePath, ...priorEvidencePaths])],
+      evidencePaths: priorEvidencePaths,
       details: {
         componentId: input.componentId,
         profileId: input.profileId,
@@ -1797,7 +1820,7 @@ export class PackCreatorService {
       maskedPixelRatio: input.comparison.maskedPixelRatio,
       dimensionDelta: input.comparison.dimensionDelta,
       evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
-        path === receipt.filePath || !priorEvidencePaths.includes(path)),
+        !priorEvidencePaths.includes(path)),
       reason: input.comparison.gap ?? (input.comparison.status === "differences-found"
         ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
         : null),
@@ -1878,8 +1901,7 @@ export class PackCreatorService {
       : undefined;
     if (!receipt || !isAcceptedPackEvidenceReview(receipt) || receipt.representation !== "screenshot" ||
       receipt.renderProfile?.profileId !== input.profileId ||
-      (capturedState !== undefined && capturedState !== input.stateId) ||
-      !this.draftPackage.files.some((file) => file.path === receipt.filePath)) {
+      (capturedState !== undefined && capturedState !== input.stateId)) {
       throw new PackCreatorError("required-evidence", "The page-pattern source screenshot is missing.");
     }
     const priorFidelity = this.draftPackage.manifest.validation.find((record) =>
@@ -1958,7 +1980,7 @@ export class PackCreatorService {
       fidelityThreshold: componentCaptureLimits.differingPixelRatio,
       effectiveMode: null,
       evidence,
-      evidencePaths: [...new Set([receipt.filePath, ...priorEvidencePaths])],
+      evidencePaths: priorEvidencePaths,
       details: {
         patternId: input.patternId,
         profileId: input.profileId,
@@ -1988,7 +2010,7 @@ export class PackCreatorService {
       differingPixelRatio: input.comparison.differingPixelRatio,
       structureDifferences: input.structureDifferences,
       evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
-        path === receipt.filePath || !priorEvidencePaths.includes(path)),
+        !priorEvidencePaths.includes(path)),
       reason: input.comparison.gap ?? (input.status === "differences-found"
         ? (input.structureDifferences.length
           ? "The page or form structure differs from the captured pattern."
@@ -2114,7 +2136,7 @@ export class PackCreatorService {
       blockers.push("A materialized Pack candidate is required.");
     } else {
       try {
-        packageContentHash = validatePackPackageBytes(
+        packageContentHash = validatePackPackageBytesForFormat(
           new TextEncoder().encode(this.draftPackage.manifestYaml),
           this.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
           this.sha256,
@@ -2205,7 +2227,7 @@ export class PackCreatorService {
     }
     const consumerGap = this.consumerCheckGap();
     if (consumerGap) throw new PackCreatorError("required-evidence", consumerGap);
-    const actualContentHash = validatePackPackageBytes(
+    const actualContentHash = validatePackPackageBytesForFormat(
       new TextEncoder().encode(draftPackage.manifestYaml),
       draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
       this.sha256,
@@ -2561,7 +2583,7 @@ export class PackCreatorService {
     fixture?: unknown,
   ): PackPreviewHostOpenV1 {
     const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
-    const inspected = validatePackPackageBytes(
+    const inspected = validatePackPackageBytesForFormat(
       new TextEncoder().encode(draftPackage.manifestYaml),
       packageFiles,
       this.sha256,
@@ -2951,15 +2973,16 @@ export class PackCreatorService {
   private packageEvidence(draftPackage: PackDraftPackageV1): Map<string, PreparedPackEvidenceV1> {
     const files = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
     const inventory = new Map(draftPackage.manifest.files.map((file) => [file.path, file]));
-    return new Map(draftPackage.manifest.references.map((receipt) => {
+    return new Map(draftPackage.manifest.references.flatMap((receipt) => {
+      if (!("filePath" in receipt)) return [];
       const bytes = files.get(receipt.filePath);
       const record = inventory.get(receipt.filePath);
       if (!bytes || !record) throw new Error("The saved Pack evidence file is missing.");
-      return [receipt.evidenceId, {
+      return [[receipt.evidenceId, {
         receipt,
         bytes,
         mimeType: record.mime,
-      }];
+      }] as const];
     }));
   }
 }

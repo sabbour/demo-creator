@@ -34,6 +34,25 @@ export interface ComposerSettingsState {
 }
 
 const h = React.createElement;
+type SelectableModelChoice = ModelChoice & {
+  customVendorGroup?: string;
+  unavailableReason?: string;
+};
+
+export function orderedModelGroups(models: readonly ModelChoice[]): Array<{
+  name: string;
+  choices: SelectableModelChoice[];
+}> {
+  const standard = ["Anthropic", "OpenAI", "Google", "xAI", "Microsoft", "Other"];
+  const groups = new Map<string, SelectableModelChoice[]>();
+  for (const model of models as readonly SelectableModelChoice[]) {
+    const name = model.customVendorGroup ?? model.vendorGroup;
+    groups.set(name, [...(groups.get(name) ?? []), model]);
+  }
+  return [...standard.filter((name) => groups.has(name)),
+    ...[...groups.keys()].filter((name) => !standard.includes(name)).sort()]
+    .map((name) => ({ name, choices: groups.get(name)!.sort((a, b) => a.name.localeCompare(b.name)) }));
+}
 
 export function ComposerToolPermissionItems({
   state,
@@ -242,16 +261,19 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
             }
           }),
           h(MenuList, { checkedValues: { model: [state.modelId] }, "aria-label": "Available models" },
-            ...["Anthropic", "OpenAI", "Google", "xAI", "Microsoft", "Other"].flatMap(vendor => {
-              const choices = models.filter(item => item.vendorGroup === vendor)
-                .sort((a, b) => a.name.localeCompare(b.name));
-              return choices.length ? [h(MenuGroup, { key: vendor },
+            ...orderedModelGroups(models).map(({ name: vendor, choices }) => {
+              return h(MenuGroup, { key: vendor },
                 h(MenuGroupHeader, null, vendor),
                 ...choices.map(item => h(MenuItemRadio, {
                   key: item.id, name: "model", value: item.id,
                   icon: h(ProviderIcon, { modelId: item.id }),
+                  disabled: Boolean(item.unavailableReason),
+                  ...(item.unavailableReason ? { secondaryContent: item.unavailableReason } : {}),
                   onClick: () => state.onModel(item.id)
-                }, item.name)))] : [];
+                }, h("span", null, item.name, item.unavailableReason
+                  ? h("span", { className: "composer-menu-subtitle" }, item.unavailableReason)
+                  : null)))
+              );
             }),
             ...(!models.length ? [h(MenuItem, { key: "empty", disabled: true }, "No matching models")] : [])
           ))),

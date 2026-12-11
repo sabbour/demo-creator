@@ -5,13 +5,22 @@ import path from "node:path";
 import {
   appAlertSettingsSchema,
   chatModelPreferenceSchema,
+  customModelEndpointSchema,
+  customModelEndpointsListSchema,
+  decisionConnectionSchema,
   defaultAppAlertSettings,
   packBrowserAllSitesSettingSchema,
+  packBrowserDriverSchema,
   requestDiagnosticsSettingSchema,
   type ChatModelPreference,
   type AppAlertSettings,
-  type PackBrowserAllSitesStatus
+  type CustomModelEndpoint,
+  type DecisionConnection,
+  type PackBrowserAllSitesStatus,
+  type PackBrowserDriver,
+  type PackBrowserDriverStatus,
 } from "../shared/app-settings.js";
+import { normalizeDecisionEndpoint, normalizeModelEndpointBaseUrl } from "./model-endpoint-security.js";
 import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
 import { parseProjectSettings } from "./project-settings-format.js";
 import { isSavedTools } from "./video-tools-settings-format.js";
@@ -34,6 +43,9 @@ interface DocumentV2 {
   showRequestDiagnostics?: boolean;
   packBrowserAllSites?: boolean;
   alerts?: unknown;
+  customModelEndpoints?: CustomModelEndpoint[];
+  decisionConnection?: DecisionConnection;
+  packBrowserDriver?: PackBrowserDriver;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -52,11 +64,27 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
   if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
   const allowed = raw.schemaVersion === 1
     ? ["schemaVersion", "copilot"]
-    : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics", "packBrowserAllSites", "alerts"];
+    : [
+        "schemaVersion",
+        "copilot",
+        "videoTools",
+        "voice",
+        "projects",
+        "packPreview",
+        "showRequestDiagnostics",
+        "packBrowserAllSites",
+        "alerts",
+        "customModelEndpoints",
+        "decisionConnection",
+        "packBrowserDriver",
+      ];
   if (Object.keys(raw).some(key => !allowed.includes(key)) ||
       (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
       (raw.packBrowserAllSites !== undefined && typeof raw.packBrowserAllSites !== "boolean") ||
       (raw.alerts !== undefined && !appAlertSettingsSchema.safeParse(raw.alerts).success) ||
+      (raw.customModelEndpoints !== undefined && !customModelEndpointsListSchema.safeParse(raw.customModelEndpoints).success) ||
+      (raw.decisionConnection !== undefined && !decisionConnectionSchema.safeParse(raw.decisionConnection).success) ||
+      (raw.packBrowserDriver !== undefined && !packBrowserDriverSchema.safeParse(raw.packBrowserDriver).success) ||
       (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
       (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
       (raw.projects !== undefined && (!isRecord(raw.projects) ||
@@ -64,6 +92,15 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
           ([identity, entry]) => !identityPattern.test(identity) || !isRecord(entry)))))) {
     throw new Error();
   }
+  const parsedEndpoints = raw.customModelEndpoints !== undefined
+    ? customModelEndpointsListSchema.parse(raw.customModelEndpoints)
+    : undefined;
+  const parsedDecision = raw.decisionConnection !== undefined
+    ? decisionConnectionSchema.parse(raw.decisionConnection)
+    : undefined;
+  const parsedDriver = raw.packBrowserDriver !== undefined
+    ? packBrowserDriverSchema.parse(raw.packBrowserDriver)
+    : undefined;
   return {
     schemaVersion: 2,
     ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
@@ -73,6 +110,9 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
     ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
     ...(typeof raw.packBrowserAllSites === "boolean" ? { packBrowserAllSites: raw.packBrowserAllSites } : {}),
     ...(raw.alerts === undefined ? {} : { alerts: raw.alerts }),
+    ...(parsedEndpoints === undefined ? {} : { customModelEndpoints: parsedEndpoints }),
+    ...(parsedDecision === undefined ? {} : { decisionConnection: parsedDecision }),
+    ...(parsedDriver === undefined ? {} : { packBrowserDriver: parsedDriver }),
     ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
   };
 }
@@ -214,6 +254,122 @@ export class AppSettingsStore {
   async setChatModelPreference(preference: ChatModelPreference): Promise<void> {
     const validated = chatModelPreferenceSchema.parse(preference);
     return this.update(document => { document.copilot = validated; });
+  }
+
+  async getCustomModelEndpoints(): Promise<CustomModelEndpoint[]> {
+    await this.ensureLoaded();
+    return structuredClone(this.document.customModelEndpoints ?? []);
+  }
+
+  async getCustomModelEndpoint(id: string): Promise<CustomModelEndpoint | null> {
+    const endpoints = await this.getCustomModelEndpoints();
+    return endpoints.find(endpoint => endpoint.id === id) ?? null;
+  }
+
+  async saveCustomModelEndpoint(
+    endpoint: CustomModelEndpoint,
+    extraAllowedHosts: readonly string[] = [],
+  ): Promise<{ endpoint: CustomModelEndpoint; previousEndpoint: CustomModelEndpoint | null }> {
+    const parsed = customModelEndpointSchema.parse(endpoint);
+    const normalizedBaseUrl = normalizeModelEndpointBaseUrl(
+      parsed.baseUrl,
+      parsed.type,
+      { extraAllowedHosts },
+    );
+    const normalized: CustomModelEndpoint = {
+      ...parsed,
+      baseUrl: normalizedBaseUrl,
+    };
+    let previousEndpoint: CustomModelEndpoint | null = null;
+    await this.update(document => {
+      const existing = document.customModelEndpoints ?? [];
+      const index = existing.findIndex(item => item.id === normalized.id);
+      previousEndpoint = index >= 0 ? structuredClone(existing[index]!) : null;
+      const next = index >= 0
+        ? existing.map((item, i) => (i === index ? normalized : item))
+        : [...existing, normalized];
+      customModelEndpointsListSchema.parse(next);
+      document.customModelEndpoints = next;
+    });
+    return { endpoint: structuredClone(normalized), previousEndpoint };
+  }
+
+  async removeCustomModelEndpoint(id: string): Promise<boolean> {
+    let removed = false;
+    await this.update(document => {
+      const existing = document.customModelEndpoints ?? [];
+      const next = existing.filter(item => item.id !== id);
+      removed = next.length !== existing.length;
+      if (next.length > 0) {
+        document.customModelEndpoints = next;
+      } else {
+        delete document.customModelEndpoints;
+      }
+    });
+    return removed;
+  }
+
+  async getDecisionConnection(): Promise<{ connection: DecisionConnection | null; storageError: string | null }> {
+    await this.loadIfNeeded();
+    if (this.failed) {
+      return { connection: null, storageError: appSettingsReadErrorMessage };
+    }
+    const parsed = decisionConnectionSchema.safeParse(this.document.decisionConnection);
+    return {
+      connection: parsed.success ? structuredClone(parsed.data) : null,
+      storageError: null,
+    };
+  }
+
+  async saveDecisionConnection(
+    connection: DecisionConnection,
+    extraAllowedHosts: readonly string[] = [],
+  ): Promise<{ connection: DecisionConnection; previousConnection: DecisionConnection | null }> {
+    const parsed = decisionConnectionSchema.parse(connection);
+    const normalizedEndpoint = normalizeDecisionEndpoint(parsed.endpoint, { extraAllowedHosts });
+    const normalized: DecisionConnection = {
+      ...parsed,
+      endpoint: normalizedEndpoint,
+    };
+    let previousConnection: DecisionConnection | null = null;
+    await this.update(document => {
+      previousConnection = document.decisionConnection
+        ? structuredClone(document.decisionConnection)
+        : null;
+      document.decisionConnection = normalized;
+    });
+    return { connection: structuredClone(normalized), previousConnection };
+  }
+
+  async removeDecisionConnection(): Promise<boolean> {
+    let removed = false;
+    await this.update(document => {
+      if (document.decisionConnection !== undefined) {
+        removed = true;
+        delete document.decisionConnection;
+      }
+    });
+    return removed;
+  }
+
+  async getPackBrowserDriver(): Promise<PackBrowserDriverStatus> {
+    await this.loadIfNeeded();
+    if (this.failed) {
+      return { driver: "standard", storageError: appSettingsReadErrorMessage };
+    }
+    const parsed = packBrowserDriverSchema.safeParse(this.document.packBrowserDriver);
+    return {
+      driver: parsed.success ? parsed.data : "standard",
+      storageError: null,
+    };
+  }
+
+  async setPackBrowserDriver(driver: PackBrowserDriver): Promise<PackBrowserDriverStatus> {
+    const validated = packBrowserDriverSchema.parse(driver);
+    await this.update(document => {
+      document.packBrowserDriver = validated;
+    });
+    return { driver: validated, storageError: null };
   }
 
   async getRequestDiagnostics(): Promise<boolean> {

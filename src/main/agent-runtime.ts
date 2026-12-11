@@ -224,6 +224,21 @@ export interface AssembledAgentTaskRuntime {
   tools: Tool[];
 }
 
+export interface AgentTaskCapabilityRequirements {
+  structuredOutput: true;
+  toolCalling: boolean;
+}
+
+export function agentTaskCapabilityRequirements(
+  taskName: AgentTaskName | undefined,
+  tools: readonly Tool[],
+): AgentTaskCapabilityRequirements {
+  return {
+    structuredOutput: true,
+    toolCalling: Boolean(taskName && tools.length > 0),
+  };
+}
+
 export function formatAgentTaskSendPrompt(
   taskInstructions: string,
   disclosedData: string,

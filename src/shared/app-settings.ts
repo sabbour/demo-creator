@@ -13,6 +13,22 @@ export const appSettingsChannels = {
   getAlerts: "app-settings:get-alerts",
   setAlerts: "app-settings:set-alerts",
   alertsChanged: "app-settings:alerts-changed",
+  listCustomModelEndpoints: "app-settings:list-custom-model-endpoints",
+  saveCustomModelEndpoint: "app-settings:save-custom-model-endpoint",
+  removeCustomModelEndpoint: "app-settings:remove-custom-model-endpoint",
+  getCustomModelEndpointKeyStatus: "app-settings:get-custom-model-endpoint-key-status",
+  setCustomModelEndpointKey: "app-settings:set-custom-model-endpoint-key",
+  removeCustomModelEndpointKey: "app-settings:remove-custom-model-endpoint-key",
+  testCustomModelEndpointModel: "app-settings:test-custom-model-endpoint-model",
+  getDecisionConnection: "app-settings:get-decision-connection",
+  saveDecisionConnection: "app-settings:save-decision-connection",
+  removeDecisionConnection: "app-settings:remove-decision-connection",
+  getDecisionConnectionKeyStatus: "app-settings:get-decision-connection-key-status",
+  setDecisionConnectionKey: "app-settings:set-decision-connection-key",
+  removeDecisionConnectionKey: "app-settings:remove-decision-connection-key",
+  testDecisionConnection: "app-settings:test-decision-connection",
+  getPackBrowserDriver: "app-settings:get-pack-browser-driver",
+  setPackBrowserDriver: "app-settings:set-pack-browser-driver",
 } as const;
 
 export const requestDiagnosticsSettingSchema = z.boolean();
@@ -56,3 +72,226 @@ export const chatModelPreferenceResultSchema = z.object({
 
 export type ChatModelPreference = z.infer<typeof chatModelPreferenceSchema>;
 export type ChatModelPreferenceResult = z.infer<typeof chatModelPreferenceResultSchema>;
+
+export const customModelProviderTypeSchema = z.enum(["openai", "azure", "anthropic"]);
+export type CustomModelProviderType = z.infer<typeof customModelProviderTypeSchema>;
+
+export const customModelWireApiSchema = z.enum(["responses", "completions"]);
+export type CustomModelWireApi = z.infer<typeof customModelWireApiSchema>;
+
+export const customModelAuthMethodSchema = z.enum(["apiKey", "entra"]);
+export type CustomModelAuthMethod = z.infer<typeof customModelAuthMethodSchema>;
+
+export const customModelReasoningEffortSchema = z.enum([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+export type CustomModelReasoningEffort = z.infer<typeof customModelReasoningEffortSchema>;
+
+export const customModelVisionCapabilitiesSchema = z.object({
+  enabled: z.boolean(),
+  supportedMediaTypes: z.array(z.string().min(1).max(64)).max(16).optional(),
+  maxPromptImages: z.number().int().positive().max(100).optional(),
+  maxPromptImageSize: z.number().int().positive().max(104_857_600).optional(),
+}).strict();
+export type CustomModelVisionCapabilities = z.infer<typeof customModelVisionCapabilitiesSchema>;
+
+export const customModelCapabilitiesSchema = z.object({
+  structuredOutput: z.boolean(),
+  toolCalling: z.boolean(),
+  vision: customModelVisionCapabilitiesSchema,
+  reasoningEfforts: z.array(customModelReasoningEffortSchema).max(6),
+}).strict();
+export type CustomModelCapabilities = z.infer<typeof customModelCapabilitiesSchema>;
+
+export const customModelLimitsSchema = z.object({
+  maxPromptTokens: z.number().int().positive(),
+  maxContextWindowTokens: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive(),
+}).strict().superRefine((limits, ctx) => {
+  if (limits.maxPromptTokens > limits.maxContextWindowTokens) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["maxPromptTokens"],
+      message: "Maximum prompt tokens cannot exceed maximum context window tokens.",
+    });
+  }
+  if (limits.maxOutputTokens > limits.maxContextWindowTokens) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["maxOutputTokens"],
+      message: "Maximum output tokens cannot exceed maximum context window tokens.",
+    });
+  }
+});
+export type CustomModelLimits = z.infer<typeof customModelLimitsSchema>;
+
+const safeIdentifierPattern = /^[A-Za-z0-9._-]+$/;
+
+export const customModelEntrySchema = z.object({
+  id: z.string().min(1).max(128).regex(safeIdentifierPattern, "Model ID may only use letters, numbers, dots, underscores, and hyphens."),
+  deployment: z.string().min(1).max(128),
+  label: z.string().min(1).max(128),
+  modelId: z.string().min(1).max(128).optional(),
+  capabilities: customModelCapabilitiesSchema,
+  limits: customModelLimitsSchema,
+}).strict().superRefine((model, ctx) => {
+  const needsBaseModel =
+    model.capabilities.structuredOutput ||
+    model.capabilities.toolCalling ||
+    model.capabilities.reasoningEfforts.length > 0;
+  if (needsBaseModel && (!model.modelId || !model.modelId.trim())) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["modelId"],
+      message: "A supported base model ID is required when structured output, tool calling, or reasoning effort is enabled.",
+    });
+  }
+});
+export type CustomModelEntry = z.infer<typeof customModelEntrySchema>;
+
+export const customModelEndpointSchema = z.object({
+  id: z.string().min(1).max(64).regex(safeIdentifierPattern, "Endpoint ID may only use letters, numbers, dots, underscores, and hyphens."),
+  name: z.string().min(1).max(100),
+  type: customModelProviderTypeSchema,
+  wireApi: customModelWireApiSchema.optional(),
+  baseUrl: z.string().min(1).max(500),
+  auth: customModelAuthMethodSchema,
+  models: z.array(customModelEntrySchema).min(1).max(64),
+}).strict().superRefine((endpoint, ctx) => {
+  const seenIds = new Set<string>();
+  for (let i = 0; i < endpoint.models.length; i++) {
+    const model = endpoint.models[i]!;
+    if (seenIds.has(model.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["models", i, "id"],
+        message: `Duplicate model ID "${model.id}" within endpoint.`,
+      });
+    }
+    seenIds.add(model.id);
+  }
+  if (endpoint.type === "anthropic" && endpoint.auth === "entra") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["auth"],
+      message: "Anthropic endpoints require API key authentication.",
+    });
+  }
+});
+export type CustomModelEndpoint = z.infer<typeof customModelEndpointSchema>;
+
+export const customModelEndpointsListSchema = z.array(customModelEndpointSchema).max(32).superRefine((endpoints, ctx) => {
+  const seenIds = new Set<string>();
+  for (let i = 0; i < endpoints.length; i++) {
+    const endpoint = endpoints[i]!;
+    if (seenIds.has(endpoint.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [i, "id"],
+        message: `Duplicate endpoint ID "${endpoint.id}".`,
+      });
+    }
+    seenIds.add(endpoint.id);
+  }
+});
+
+export const modelEndpointKeyStatusSchema = z.object({
+  configured: z.boolean(),
+  available: z.boolean(),
+  error: z.string().nullable(),
+}).strict();
+export type ModelEndpointKeyStatus = z.infer<typeof modelEndpointKeyStatusSchema>;
+
+export const customModelEndpointWithStatusSchema = z.object({
+  endpoint: customModelEndpointSchema,
+  keyStatus: modelEndpointKeyStatusSchema,
+}).strict();
+export type CustomModelEndpointWithStatus = z.infer<typeof customModelEndpointWithStatusSchema>;
+
+export const saveCustomModelEndpointRequestSchema = z.object({
+  endpoint: customModelEndpointSchema,
+  apiKey: z.string().max(4096).optional(),
+}).strict();
+export type SaveCustomModelEndpointRequest = z.infer<typeof saveCustomModelEndpointRequestSchema>;
+
+export const setModelEndpointKeyRequestSchema = z.object({
+  endpointId: z.string().min(1).max(64).regex(safeIdentifierPattern),
+  apiKey: z.string().min(1).max(4096),
+}).strict();
+export type SetModelEndpointKeyRequest = z.infer<typeof setModelEndpointKeyRequestSchema>;
+
+export const endpointIdRequestSchema = z.object({
+  endpointId: z.string().min(1).max(64).regex(safeIdentifierPattern),
+}).strict();
+
+export const testCustomModelRequestSchema = z.object({
+  endpointId: z.string().min(1).max(64).regex(safeIdentifierPattern),
+  modelId: z.string().min(1).max(128).regex(safeIdentifierPattern),
+  endpoint: customModelEndpointSchema.optional(),
+  draftKey: z.string().max(4096).optional(),
+}).strict();
+export type TestCustomModelRequest = z.infer<typeof testCustomModelRequestSchema>;
+
+export const connectionTestErrorCodeSchema = z.enum([
+  "ok",
+  "endpoint_invalid",
+  "key_required",
+  "sign_in_unavailable",
+  "store_unavailable",
+  "auth_rejected",
+  "deployment_unknown",
+  "invalid_response",
+  "rate_limited",
+  "timeout",
+  "redirect_rejected",
+  "forbidden_destination",
+  "provider_unavailable",
+]);
+export type ConnectionTestErrorCode = z.infer<typeof connectionTestErrorCodeSchema>;
+
+export const connectionTestResultSchema = z.object({
+  ok: z.boolean(),
+  code: connectionTestErrorCodeSchema,
+  message: z.string().min(1).max(500),
+}).strict();
+export type ConnectionTestResult = z.infer<typeof connectionTestResultSchema>;
+
+export const decisionConnectionSchema = z.object({
+  endpoint: z.string().min(1).max(500),
+  deployment: z.string().min(1).max(128),
+  auth: customModelAuthMethodSchema,
+}).strict();
+export type DecisionConnection = z.infer<typeof decisionConnectionSchema>;
+
+export const decisionConnectionStateSchema = z.object({
+  connection: decisionConnectionSchema.nullable(),
+  keyStatus: modelEndpointKeyStatusSchema,
+  storageError: z.string().nullable(),
+}).strict();
+export type DecisionConnectionState = z.infer<typeof decisionConnectionStateSchema>;
+
+export const saveDecisionConnectionRequestSchema = z.object({
+  connection: decisionConnectionSchema,
+  apiKey: z.string().max(4096).optional(),
+}).strict();
+export type SaveDecisionConnectionRequest = z.infer<typeof saveDecisionConnectionRequestSchema>;
+
+export const testDecisionConnectionRequestSchema = z.object({
+  connection: decisionConnectionSchema.optional(),
+  draftKey: z.string().max(4096).optional(),
+}).strict();
+export type TestDecisionConnectionRequest = z.infer<typeof testDecisionConnectionRequestSchema>;
+
+export const packBrowserDriverSchema = z.enum(["standard", "decision-1"]);
+export type PackBrowserDriver = z.infer<typeof packBrowserDriverSchema>;
+
+export const packBrowserDriverStatusSchema = z.object({
+  driver: packBrowserDriverSchema,
+  storageError: z.string().nullable(),
+}).strict();
+export type PackBrowserDriverStatus = z.infer<typeof packBrowserDriverStatusSchema>;

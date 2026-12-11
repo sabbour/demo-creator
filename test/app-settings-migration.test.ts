@@ -304,3 +304,54 @@ test("oversized serialized settings leave the disk and in-memory values unchange
     assert.deepEqual(await readdir(user), ["app-settings.json"]);
   } finally { await directory.cleanup(); }
 });
+
+test("v1 upgrade and v2 reload preserve or default customModelEndpoints, decisionConnection, and packBrowserDriver", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const user = path.join(directory.path, "user");
+    await mkdir(user, { recursive: true });
+    await writeFile(path.join(user, "app-settings.json"), JSON.stringify({ schemaVersion: 1, copilot: choice }));
+
+    const settings = new AppSettingsStore(user);
+    assert.deepEqual(await settings.getCustomModelEndpoints(), []);
+    assert.deepEqual(await settings.getDecisionConnection(), { connection: null, storageError: null });
+    assert.deepEqual(await settings.getPackBrowserDriver(), { driver: "standard", storageError: null });
+
+    await settings.saveCustomModelEndpoint({
+      id: "foundry-1",
+      name: "Foundry One",
+      type: "openai",
+      wireApi: "responses",
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1/",
+      auth: "apiKey",
+      models: [{
+        id: "gpt-4o",
+        deployment: "gpt-4o-deploy",
+        label: "GPT-4o",
+        modelId: "gpt-4o",
+        capabilities: { structuredOutput: true, toolCalling: true, vision: { enabled: false }, reasoningEfforts: [] },
+        limits: { maxPromptTokens: 32000, maxContextWindowTokens: 64000, maxOutputTokens: 4096 },
+      }],
+    });
+    await settings.saveDecisionConnection({
+      endpoint: "https://contoso.cognitiveservices.azure.com",
+      deployment: "Microsoft-Decision-1.1",
+      auth: "apiKey",
+    });
+    await settings.setPackBrowserDriver("decision-1");
+
+    const reloaded = new AppSettingsStore(user);
+    const endpoints = await reloaded.getCustomModelEndpoints();
+    assert.equal(endpoints.length, 1);
+    assert.equal(endpoints[0]!.baseUrl, "https://contoso.services.ai.azure.com/openai/v1");
+    assert.deepEqual(await reloaded.getDecisionConnection(), {
+      connection: {
+        endpoint: "https://contoso.cognitiveservices.azure.com/providers/microsoft/v1/systemone",
+        deployment: "Microsoft-Decision-1.1",
+        auth: "apiKey",
+      },
+      storageError: null,
+    });
+    assert.deepEqual(await reloaded.getPackBrowserDriver(), { driver: "decision-1", storageError: null });
+  } finally { await directory.cleanup(); }
+});

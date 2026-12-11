@@ -31,12 +31,13 @@ import {
   packEvidenceReceiptSchemaV1,
   type PackFileV1,
   type PackEvidenceReceiptV1,
-  type PackManifestV1,
+  type PackComponentManifest,
 } from "../shared/packs.js";
 import {
   computePackCandidateHash,
   runPackControlChecksV1,
   validatePackPackageBytes,
+  validatePackPackageBytesForFormat,
   validatePackWorkspaceSnapshot,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
@@ -47,7 +48,7 @@ export interface PackDraftFileV1 {
 }
 
 export interface PackDraftPackageV1 {
-  manifest: PackManifestV1;
+  manifest: PackComponentManifest;
   manifestYaml: string;
   files: PackDraftFileV1[];
 }
@@ -648,7 +649,8 @@ export class PackStore {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (!snapshot.candidate) throw new Error("A current Pack candidate is required.");
     this.validateDraft(snapshot, draftPackage);
-    const packagedEvidenceIds = new Set(draftPackage.manifest.references.map((receipt) => receipt.evidenceId));
+    const packagedEvidenceIds = new Set(draftPackage.manifest.references.flatMap((receipt) =>
+      "filePath" in receipt ? [receipt.evidenceId] : []));
     const supplementalEvidence = snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId));
     const evidence = this.serializeEvidence(evidenceValue, supplementalEvidence);
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
@@ -877,7 +879,7 @@ export class PackStore {
         manifest.validation.find((record) => record.check === "schema")?.status !== "passing") {
       throw new Error("The saved Pack candidate does not match its materialized package.");
     }
-    const result = validatePackPackageBytes(
+    const result = validatePackPackageBytesForFormat(
       new TextEncoder().encode(draftPackage.manifestYaml),
       draftPackage.files.map((file) => ({ path: file.path, kind: "file" as const, bytes: file.bytes })),
       this.sha256,
@@ -900,7 +902,8 @@ export class PackStore {
         !["builtEntry", "sourceHash", "buildHash"].includes(key))));
     const expectedPaths = new Set([
       ...candidate.output.files.map((file) => file.path),
-      ...manifest.references.map((receipt) => receipt.filePath),
+      ...manifest.references.flatMap((receipt) =>
+        "filePath" in receipt ? [receipt.filePath] : []),
       ...manifest.files.filter((file) => file.role === "license").map((file) => file.path),
       ...manifest.build.outputs.map((output) => output.path),
       ...manifest.files.filter((file) => file.role === "test-evidence").map((file) => file.path),
@@ -935,8 +938,12 @@ export class PackStore {
       const savedReceipt = manifest.references.find((receipt) => receipt.evidenceId === evidenceId);
       const sourceReceipt = snapshot.selectedEvidence.find((receipt) => receipt.evidenceId === evidenceId);
       if (!savedReceipt || !sourceReceipt) throw new Error("The Pack evidence receipt is missing.");
-      const { filePath: _savedPath, rights: _savedRights, ...savedMetadata } = savedReceipt;
+      const { rights: _savedRights, ...savedWithPath } = savedReceipt;
       const { filePath: _sourcePath, rights: _sourceRights, ...sourceMetadata } = sourceReceipt;
+      const savedMetadata: Record<string, unknown> = "filePath" in savedWithPath
+        ? Object.fromEntries(Object.entries(savedWithPath).filter(([key]) => key !== "filePath"))
+        : { ...savedWithPath };
+      if (savedMetadata.schemaVersion === 3) savedMetadata.schemaVersion = 1;
       if (JSON.stringify(savedMetadata) !== JSON.stringify(sourceMetadata)) {
         throw new Error("A Pack evidence receipt changed during materialization.");
       }
@@ -945,7 +952,7 @@ export class PackStore {
       if (!manifest.assets.some((asset) =>
         asset.assetId === assetId && manifest.references.some((receipt) =>
           receipt.evidenceId === asset.evidenceId && receipt.assetId === assetId &&
-          receipt.filePath === asset.filePath))) {
+          "filePath" in receipt && receipt.filePath === asset.filePath))) {
         throw new Error("A Pack asset is not backed by its selected receipt.");
       }
     }
@@ -954,7 +961,7 @@ export class PackStore {
           !manifest.assets.some((asset) => asset.assetId === icon.assetId &&
             asset.filePath === icon.filePath) ||
           !manifest.references.some((receipt) => receipt.evidenceId === icon.sourceEvidenceId &&
-            receipt.filePath === icon.originalFilePath)) {
+            "filePath" in receipt && receipt.filePath === icon.originalFilePath)) {
         throw new Error("The Pack dependency icon inventory changed during materialization.");
       }
     }
@@ -1051,7 +1058,7 @@ export class PackStore {
       }
       return { path: file.path, bytes: content };
     });
-    const result = validatePackPackageBytes(
+    const result = validatePackPackageBytesForFormat(
       new TextEncoder().encode(draft.manifestYaml),
       files.map((file) => ({ ...file, kind: "file" as const })),
       this.sha256,

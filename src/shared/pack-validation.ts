@@ -988,7 +988,7 @@ export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: Pac
 export type PackSha256V1 = (bytes: Uint8Array) => string;
 
 export function computePackValidationInputHashesV1(
-  manifest: Pick<PackManifestV1,
+  manifest: Pick<PackManifestV1 | PackManifestV3ComponentPack,
     "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build"> &
     Partial<Pick<PackManifestV1, "dependencies">>,
   sha256: PackSha256V1,
@@ -1021,7 +1021,8 @@ export function computePackValidationInputHashesV1(
 }
 
 export function packEvidenceGapsV1(
-  manifest: Pick<PackManifestV1, "productBuild" | "components" | "references" | "compatibility">,
+  manifest: Pick<PackManifestV1 | PackManifestV3ComponentPack,
+    "productBuild" | "components" | "references" | "compatibility">,
 ): string[] {
   const gaps: string[] = [];
   if (manifest.references.length === 0) return gaps;
@@ -1517,10 +1518,11 @@ export function validatePackPackageBytesForFormat(
 
 // Bindings do not establish provenance: main must independently inspect imported claims.
 export function validatePackLibraryRecord(
-  value: unknown, inspected: PackIntegrityResultV1, sha256: PackSha256V1,
+  value: unknown, inspected: PackIntegrityResultV1 | PackIntegrityResultV3, sha256: PackSha256V1,
 ): PackLibraryRecordV1 {
   const record = parse(packLibraryRecordSchemaV1, value);
-  const manifest = validatePackManifest(inspected.manifest, sha256);
+  const manifest = validatePackManifestForFormat(inspected.manifest, sha256);
+  requireThat(manifest.schemaVersion !== 2, "library.status", "A Component Pack is required.");
   requireThat(manifest.status === "executable-candidate" && manifest.build.status === "succeeded", "library.status", "A draft cannot enter the accepted library.");
   requireThat(record.packId === manifest.identity.packId && record.version === manifest.identity.version &&
     record.contentHash === inspected.contentHash && record.acceptance.contentHash === inspected.contentHash,

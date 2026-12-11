@@ -724,6 +724,7 @@ export const packManifestSchemaV3ComponentPack = z.discriminatedUnion("status", 
   }),
 ]);
 export type PackManifestV3ComponentPack = z.infer<typeof packManifestSchemaV3ComponentPack>;
+export type PackComponentManifest = PackManifestV1 | PackManifestV3ComponentPack;
 const iconCollectionManifestFieldsV2 = {
   schemaVersion: z.literal(2),
   kind: z.literal("icon-collection"),

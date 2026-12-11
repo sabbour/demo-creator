@@ -7,8 +7,26 @@ import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { AppSettingsStore, appSettingsReadErrorMessage } from "../src/main/app-settings-store.js";
 import { registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
-import { appSettingsChannels } from "../src/shared/app-settings.js";
+import {
+  ModelEndpointSecretStore,
+  endpointSecretKeyId,
+  DECISION_SECRET_KEY_ID,
+  type SafeStorageLike,
+} from "../src/main/model-endpoint-secret-store.js";
+import { appSettingsChannels, customModelEndpointSchema } from "../src/shared/app-settings.js";
 import { defaultVoicePreferences, foundryDictationModel } from "../src/shared/voice.js";
+
+function createFakeSafeStorage(available = true): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (plainText: string) => Buffer.from(`enc:${Buffer.from(plainText, "utf8").toString("hex")}`, "utf8"),
+    decryptString: (encrypted: Buffer) => {
+      const text = encrypted.toString("utf8");
+      if (!text.startsWith("enc:")) throw new Error("Invalid encrypted payload");
+      return Buffer.from(text.slice(4), "hex").toString("utf8");
+    },
+  };
+}
 
 async function fixture() {
   const directory = path.resolve("test", ".test-data", `app-settings-${randomUUID()}`);
@@ -256,5 +274,263 @@ test("agent alert switches default on and persist independently across older set
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  }
+});
+
+test("custom model endpoint schema enforces base modelId, token limits, unique IDs, and anthropic auth", () => {
+  const validModel = {
+    id: "gpt-4o-custom",
+    deployment: "gpt-4o-deploy",
+    label: "GPT-4o Custom",
+    modelId: "gpt-4o",
+    capabilities: {
+      structuredOutput: true,
+      toolCalling: true,
+      vision: { enabled: true, supportedMediaTypes: ["image/png"], maxPromptImages: 4, maxPromptImageSize: 1024_000 },
+      reasoningEfforts: [],
+    },
+    limits: {
+      maxPromptTokens: 64_000,
+      maxContextWindowTokens: 128_000,
+      maxOutputTokens: 16_384,
+    },
+  };
+
+  assert.equal(
+    customModelEndpointSchema.safeParse({
+      id: "foundry-east",
+      name: "Foundry East",
+      type: "openai",
+      wireApi: "responses",
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+      auth: "apiKey",
+      models: [validModel],
+    }).success,
+    true,
+  );
+
+  // Missing base modelId when structuredOutput / toolCalling / reasoningEfforts enabled
+  assert.equal(
+    customModelEndpointSchema.safeParse({
+      id: "foundry-east",
+      name: "Foundry East",
+      type: "openai",
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+      auth: "apiKey",
+      models: [{ ...validModel, modelId: undefined }],
+    }).success,
+    false,
+  );
+
+  // Prompt or output limits exceeding context limit
+  assert.equal(
+    customModelEndpointSchema.safeParse({
+      id: "foundry-east",
+      name: "Foundry East",
+      type: "openai",
+      baseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+      auth: "apiKey",
+      models: [{ ...validModel, limits: { maxPromptTokens: 200_000, maxContextWindowTokens: 128_000, maxOutputTokens: 1000 } }],
+    }).success,
+    false,
+  );
+
+  // Slash in endpoint or model ID rejected
+  assert.equal(
+    customModelEndpointSchema.safeParse({
+      id: "bad/id",
+      name: "Bad",
+      type: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      auth: "apiKey",
+      models: [validModel],
+    }).success,
+    false,
+  );
+
+  // Anthropic with entra rejected
+  assert.equal(
+    customModelEndpointSchema.safeParse({
+      id: "anth",
+      name: "Anthropic",
+      type: "anthropic",
+      baseUrl: "https://api.anthropic.com",
+      auth: "entra",
+      models: [validModel],
+    }).success,
+    false,
+  );
+});
+
+test("custom endpoints keep metadata and keys separate, keep key on label edit, clear key on destination change or removal, and return secret-free IPC replies", async () => {
+  const directory = await fixture();
+  try {
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    const ipc = {
+      handle: (name: string, fn: (...args: any[]) => Promise<unknown>) => { handlers.set(name, fn); },
+      removeHandler: (name: string) => { handlers.delete(name); },
+    };
+    const store = new AppSettingsStore(directory);
+    const secretStore = new ModelEndpointSecretStore(directory, async () => createFakeSafeStorage(true));
+    const unregister = registerAppSettingsIpc(
+      ipc,
+      event => {
+        if (!(event as unknown as { trusted: boolean }).trusted) throw new Error("untrusted");
+      },
+      store,
+      () => true,
+      () => true,
+      undefined,
+      () => false,
+      undefined,
+      { secretStore },
+    );
+
+    const secretA = "sk-secret-value-alpha-12345";
+    const secretB = "sk-secret-value-bravo-67890";
+    const trusted = { trusted: true };
+
+    const endpointA = {
+      id: "foundry-a",
+      name: "Foundry A",
+      type: "openai" as const,
+      wireApi: "responses" as const,
+      baseUrl: "https://contoso-a.services.ai.azure.com/openai/v1/",
+      auth: "apiKey" as const,
+      models: [{
+        id: "m1",
+        deployment: "gpt-deploy-1",
+        label: "Model One",
+        modelId: "gpt-4o",
+        capabilities: { structuredOutput: true, toolCalling: true, vision: { enabled: false }, reasoningEfforts: [] },
+        limits: { maxPromptTokens: 32000, maxContextWindowTokens: 64000, maxOutputTokens: 4096 },
+      }],
+    };
+    const endpointB = {
+      ...endpointA,
+      id: "foundry-b",
+      name: "Foundry B",
+      baseUrl: "https://contoso-b.cognitiveservices.azure.com/openai/v1",
+      auth: "entra" as const,
+    };
+
+    const save = handlers.get(appSettingsChannels.saveCustomModelEndpoint)!;
+    const list = handlers.get(appSettingsChannels.listCustomModelEndpoints)!;
+    const keyStatus = handlers.get(appSettingsChannels.getCustomModelEndpointKeyStatus)!;
+    const remove = handlers.get(appSettingsChannels.removeCustomModelEndpoint)!;
+
+    const savedA = await save(trusted, { endpoint: endpointA, apiKey: secretA });
+    const savedB = await save(trusted, { endpoint: endpointB });
+    assert.equal(JSON.stringify(savedA).includes(secretA), false);
+    assert.equal(JSON.stringify(savedB).includes(secretB), false);
+
+    // Check disk files never contain plaintext key
+    const settingsText = await readFile(path.join(directory, "app-settings.json"), "utf8");
+    const keysText = await readFile(path.join(directory, "model-endpoint-keys.json"), "utf8");
+    assert.equal(settingsText.includes(secretA), false);
+    assert.equal(keysText.includes(secretA), false);
+    assert.equal(settingsText.includes("https://contoso-a.services.ai.azure.com/openai/v1"), true);
+
+    const listed = await list(trusted) as Array<{ endpoint: unknown; keyStatus: { configured: boolean } }>;
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0]!.keyStatus.configured, true);
+    assert.equal(listed[1]!.keyStatus.configured, false);
+    assert.equal(JSON.stringify(listed).includes(secretA), false);
+
+    // Label edit preserves key
+    await save(trusted, { endpoint: { ...endpointA, name: "Foundry A Renamed" } });
+    assert.deepEqual(await keyStatus(trusted, { endpointId: "foundry-a" }), {
+      configured: true,
+      available: true,
+      error: null,
+    });
+    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), secretA);
+
+    // Destination change deletes old key
+    await save(trusted, { endpoint: { ...endpointA, baseUrl: "https://contoso-other.services.ai.azure.com/openai/v1" } });
+    assert.deepEqual(await keyStatus(trusted, { endpointId: "foundry-a" }), {
+      configured: false,
+      available: true,
+      error: null,
+    });
+    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
+
+    // Re-save key, then remove endpoint -> key deleted
+    await save(trusted, { endpoint: endpointA, apiKey: secretB });
+    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), secretB);
+    await remove(trusted, { endpointId: "foundry-a" });
+    assert.equal(await secretStore.getKey(endpointSecretKeyId("foundry-a")), null);
+
+    unregister();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Decision-1 connection record, packBrowserDriver, and unavailable safeStorage behave safely", async () => {
+  const directory = await fixture();
+  try {
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    const ipc = {
+      handle: (name: string, fn: (...args: any[]) => Promise<unknown>) => { handlers.set(name, fn); },
+      removeHandler: (name: string) => { handlers.delete(name); },
+    };
+    const store = new AppSettingsStore(directory);
+    const unavailableSecretStore = new ModelEndpointSecretStore(directory, async () => createFakeSafeStorage(false));
+    const unregister = registerAppSettingsIpc(
+      ipc,
+      () => undefined,
+      store,
+      () => true,
+      () => true,
+      undefined,
+      () => false,
+      undefined,
+      { secretStore: unavailableSecretStore },
+    );
+
+    const saveDecision = handlers.get(appSettingsChannels.saveDecisionConnection)!;
+    const getDecision = handlers.get(appSettingsChannels.getDecisionConnection)!;
+    const removeDecision = handlers.get(appSettingsChannels.removeDecisionConnection)!;
+    const getDriver = handlers.get(appSettingsChannels.getPackBrowserDriver)!;
+    const setDriver = handlers.get(appSettingsChannels.setPackBrowserDriver)!;
+
+    assert.deepEqual(await getDriver({}), { driver: "standard", storageError: null });
+    assert.deepEqual(await setDriver({}, "decision-1"), { driver: "decision-1", storageError: null });
+    assert.deepEqual(await getDriver({}), { driver: "decision-1", storageError: null });
+
+    await assert.rejects(
+      saveDecision({}, {
+        connection: {
+          endpoint: "https://contoso.services.ai.azure.com",
+          deployment: "Microsoft-Decision-1.1",
+          auth: "apiKey",
+        },
+        apiKey: "decision-secret",
+      }),
+    );
+
+    // Without apiKey, metadata saves and keyStatus reports unavailable
+    const saved = await saveDecision({}, {
+      connection: {
+        endpoint: "https://contoso.services.ai.azure.com",
+        deployment: "Microsoft-Decision-1.1",
+        auth: "apiKey",
+      },
+    }) as { connection: { endpoint: string }; keyStatus: { configured: boolean; available: boolean } };
+    assert.equal(saved.connection.endpoint, "https://contoso.services.ai.azure.com/providers/microsoft/v1/systemone");
+    assert.equal(saved.keyStatus.configured, false);
+    assert.equal(saved.keyStatus.available, false);
+
+    const state = await getDecision({}) as { connection: { deployment: string } | null };
+    assert.equal(state.connection?.deployment, "Microsoft-Decision-1.1");
+
+    await removeDecision({});
+    assert.equal((await getDecision({}) as { connection: unknown }).connection, null);
+    assert.equal(await unavailableSecretStore.getKey(DECISION_SECRET_KEY_ID), null);
+
+    unregister();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
 });

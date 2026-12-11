@@ -71,6 +71,7 @@ import { agentStopMessage, type AgentStopCause } from "../shared/agent-stop-reas
 import { ToolLoopStopError } from "./agent-tool-loop-guard.js";
 import {
   assembleAgentTaskRuntime,
+  agentTaskCapabilityRequirements,
   formatAgentDisclosure,
   formatAgentTaskSendPrompt,
   resolveAgentRuntimeDirectory,
@@ -169,6 +170,166 @@ export interface DraftSession {
 }
 
 type ReasoningEffort = NonNullable<SessionConfig["reasoningEffort"]>;
+
+export interface CustomModelEndpoint {
+  id: string;
+  name: string;
+  providerType: "openai" | "azure" | "anthropic";
+  wireApi?: "completions" | "responses";
+  baseUrl: string;
+  pinnedRelayUrl?: string;
+  authMethod: "apiKey" | "entra";
+  models: CustomModelDefinition[];
+}
+
+export interface CustomModelDefinition {
+  id: string;
+  displayName?: string;
+  wireModel: string;
+  modelId?: string;
+  capabilities: {
+    structuredOutput: boolean;
+    toolCalling: boolean;
+    vision?: {
+      mediaTypes: string[];
+      maxImages: number;
+      maxImageSize: number;
+    };
+    reasoningEfforts?: string[];
+  };
+  maxPromptTokens?: number;
+  maxContextWindowTokens?: number;
+  maxOutputTokens?: number;
+}
+
+export interface CustomModelSettingsSource {
+  listEndpoints(): Promise<readonly CustomModelEndpoint[]>;
+  getKey(endpointId: string): Promise<string | null>;
+}
+
+type ExtendedModelChoice = ModelChoice & {
+  customEndpointId?: string;
+  customModelId?: string;
+  customVendorGroup?: string;
+  supportsStructuredOutput?: boolean;
+  supportsTools?: boolean;
+  unavailableReason?: string;
+};
+
+export interface CustomModelBinding {
+  endpoint: CustomModelEndpoint;
+  model: CustomModelDefinition;
+  provider: NonNullable<SessionConfig["providers"]>[number];
+  providerModel: NonNullable<SessionConfig["models"]>[number];
+  fingerprint: string;
+}
+
+export function customModelChoice(
+  endpoint: CustomModelEndpoint,
+  model: CustomModelDefinition,
+  keyAvailable: boolean,
+): ExtendedModelChoice {
+  const id = `${endpoint.id}/${model.id}`;
+  const missingBase = (model.capabilities.structuredOutput ||
+    model.capabilities.toolCalling ||
+    Boolean(model.capabilities.reasoningEfforts?.length)) && !model.modelId;
+  const unavailableReason = !keyAvailable && endpoint.authMethod === "apiKey"
+    ? `Save an API key for ${endpoint.name}.`
+    : missingBase
+      ? "Declare a supported base model ID for tools, structured output, or reasoning."
+      : undefined;
+  return {
+    id,
+    name: model.displayName ?? model.wireModel,
+    vendorGroup: endpoint.name as ModelChoice["vendorGroup"],
+    customVendorGroup: endpoint.name,
+    customEndpointId: endpoint.id,
+    customModelId: model.id,
+    supportsReasoningEffort: Boolean(model.capabilities.reasoningEfforts?.length),
+    supportedReasoningEfforts: model.capabilities.reasoningEfforts?.slice() ?? [],
+    supportsStructuredOutput: model.capabilities.structuredOutput,
+    supportsTools: model.capabilities.toolCalling,
+    vision: model.capabilities.vision ? {
+      support: "supported",
+      mediaTypes: model.capabilities.vision.mediaTypes.slice(),
+      maxImages: model.capabilities.vision.maxImages,
+      maxPromptImageSize: model.capabilities.vision.maxImageSize,
+      limitsMalformed: false,
+    } : { support: "unsupported", limitsMalformed: false },
+    ...(model.maxContextWindowTokens ? { maxContextWindowTokens: model.maxContextWindowTokens } : {}),
+    ...(unavailableReason ? { unavailableReason } : {}),
+  };
+}
+
+export function mapCustomModelBinding(
+  endpoint: CustomModelEndpoint,
+  model: CustomModelDefinition,
+  key: string | null,
+): CustomModelBinding {
+  if (endpoint.authMethod === "apiKey" && !key) {
+    throw new Error(`Save an API key for ${endpoint.name} before using this model.`);
+  }
+  const baseUrl = endpoint.pinnedRelayUrl ?? endpoint.baseUrl;
+  const provider: CustomModelBinding["provider"] = {
+    name: endpoint.id,
+    type: endpoint.providerType,
+    ...(endpoint.wireApi ? { wireApi: endpoint.wireApi } : {}),
+    baseUrl,
+    ...(endpoint.authMethod === "apiKey" && key ? { apiKey: key } : {}),
+    ...(endpoint.authMethod === "entra" && key ? {
+      bearerTokenProvider: async () => key,
+    } : {}),
+  };
+  const providerModel: CustomModelBinding["providerModel"] = {
+    id: model.id,
+    provider: endpoint.id,
+    wireModel: model.wireModel,
+    ...(model.modelId ? { modelId: model.modelId } : {}),
+    ...(model.displayName ? { name: model.displayName } : {}),
+    ...(model.maxPromptTokens ? { maxPromptTokens: model.maxPromptTokens } : {}),
+    ...(model.maxContextWindowTokens ? { maxContextWindowTokens: model.maxContextWindowTokens } : {}),
+    ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
+    capabilities: {
+      supports: {
+        vision: Boolean(model.capabilities.vision),
+        reasoningEffort: Boolean(model.capabilities.reasoningEfforts?.length),
+      },
+      limits: {
+        ...(model.capabilities.vision ? {
+          vision: {
+            supported_media_types: model.capabilities.vision.mediaTypes,
+            max_prompt_images: model.capabilities.vision.maxImages,
+            max_prompt_image_size: model.capabilities.vision.maxImageSize,
+          },
+        } : {}),
+      },
+    },
+  };
+  return {
+    endpoint,
+    model,
+    provider,
+    providerModel,
+    fingerprint: JSON.stringify([endpoint.id, endpoint.baseUrl, endpoint.providerType,
+      endpoint.wireApi, model.id, model.wireModel, model.modelId, key ? "credential" : "none"]),
+  };
+}
+
+export function assertCustomModelCapabilities(
+  choice: ExtendedModelChoice,
+  requirements: { structuredOutput: boolean; toolCalling: boolean; reasoningEffort?: string },
+): void {
+  if (requirements.structuredOutput && choice.supportsStructuredOutput !== true) {
+    throw new Error(`${choice.name} does not support the structured output required for this request. No request was sent.`);
+  }
+  if (requirements.toolCalling && choice.supportsTools !== true) {
+    throw new Error(`${choice.name} does not support tool calling required for this request. No request was sent.`);
+  }
+  if (requirements.reasoningEffort &&
+      !choice.supportedReasoningEfforts.includes(requirements.reasoningEffort)) {
+    throw new Error(`${choice.name} does not support the selected reasoning effort. No request was sent.`);
+  }
+}
 
 interface CanvasOwnerSession {
   registration?: EditionCanvasRegistration;
@@ -335,12 +496,17 @@ export function sessionOptions(
   reasoningEffort?: ReasoningEffort,
   canvasOptions?: Pick<SessionConfig, "canvases" | "canvasProvider" | "onEvent">,
   browserTools: Tool[] = [],
-  agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">
+  agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
+  customModelBinding?: CustomModelBinding,
 ): SessionConfig {
   const enableSkills = agentRuntime?.enableSkills ?? false;
   return {
     model: modelId,
     allowedModels: [modelId],
+    ...(customModelBinding ? {
+      providers: [customModelBinding.provider],
+      models: [customModelBinding.providerModel],
+    } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     workingDirectory,
     additionalDirectories: [],
@@ -393,6 +559,7 @@ export function sessionOptions(
 
 export class CopilotService {
   private readonly diagnostics: CopilotDiagnostics;
+  private customModelSettings: CustomModelSettingsSource | undefined;
   private diagnosticLoggingFailureListener: (() => void) | undefined;
   private client: DraftClient | undefined;
   private runtime: RuntimePaths | undefined;
@@ -652,6 +819,10 @@ export class CopilotService {
 
   setProjectSessionPersistence(value: ProjectSessionPersistence): void {
     this.projectSessionPersistence = value;
+  }
+
+  setCustomModelSettings(value: CustomModelSettingsSource): void {
+    this.customModelSettings = value;
   }
 
   private parseMeaningfulPackResponse<T extends { message: string }>(response: T): T {
@@ -1176,10 +1347,22 @@ export class CopilotService {
       this.readinessPhase = "models";
       const models = await client.listModels();
       if (!this.isReadinessCurrent(generation)) return this.readinessSnapshot;
-      const choices = models
+      const copilotChoices = models
         .filter((model) => model.policy === undefined || model.policy.state === "enabled")
         .map(toModelChoice)
         .filter((model): model is ModelChoice => model !== null);
+      const customChoices: ModelChoice[] = [];
+      if (this.customModelSettings) {
+        for (const endpoint of await this.customModelSettings.listEndpoints()) {
+          const key = endpoint.authMethod === "apiKey"
+            ? await this.customModelSettings.getKey(endpoint.id)
+            : null;
+          for (const model of endpoint.models) {
+            customChoices.push(customModelChoice(endpoint, model, key !== null));
+          }
+        }
+      }
+      const choices = [...copilotChoices, ...customChoices];
       this.readinessPhase = "rechecking";
       const finalAuth = await client.getAuthStatus();
       if (!this.isReadinessCurrent(generation)) return this.readinessSnapshot;
@@ -1202,7 +1385,7 @@ export class CopilotService {
       this.knownIdentity = identity;
       this.readyModels = new Set(choices.map((model) => model.id));
       this.modelChoices = new Map(choices.map((model) => [model.id, model]));
-      if (choices.length === 0) {
+      if (copilotChoices.length === 0 && customChoices.length === 0) {
         return {
           state: "no-models",
           ready: false,
@@ -1934,6 +2117,27 @@ export class CopilotService {
       this.client !== undefined && this.readyModels.has(modelId);
   }
 
+  private async resolveCustomModelBinding(modelId: string): Promise<CustomModelBinding | undefined> {
+    const slash = modelId.indexOf("/");
+    if (slash < 1) return undefined;
+    if (!this.customModelSettings) {
+      throw new Error("The saved custom-model endpoint is no longer available. Choose a Copilot model.");
+    }
+    const endpointId = modelId.slice(0, slash);
+    const modelIdValue = modelId.slice(slash + 1);
+    const endpoint = (await this.customModelSettings.listEndpoints())
+      .find((candidate) => candidate.id === endpointId);
+    if (!endpoint) {
+      throw new Error("The saved custom-model endpoint was removed. Choose a Copilot model. No request was sent.");
+    }
+    const model = endpoint.models.find((candidate) => candidate.id === modelIdValue);
+    if (!model) {
+      throw new Error("The saved custom model was removed. Choose a Copilot model. No request was sent.");
+    }
+    const key = await this.customModelSettings.getKey(endpoint.id);
+    return mapCustomModelBinding(endpoint, model, key);
+  }
+
   isReady(): boolean {
     return !this.readinessPromise && this.readinessSnapshot.ready && this.client !== undefined;
   }
@@ -1994,6 +2198,9 @@ export class CopilotService {
     session: DraftSession
   ): Promise<(() => Promise<void>) | undefined> {
     if (!attachments.some((item) => item.mimeType !== docxMimeType)) return undefined;
+    if ((this.modelChoices.get(modelId) as ExtendedModelChoice | undefined)?.customEndpointId) {
+      return undefined;
+    }
     const client = this.client;
     const identity = this.knownIdentity;
     if (!client || !identity?.host || !identity.login) {
@@ -2436,6 +2643,7 @@ export class CopilotService {
     await prepareRuntimePaths(paths);
     let session: DraftSession | undefined;
     try {
+      const customBinding = await this.resolveCustomModelBinding(options.modelId);
       session = await client.createSession(
         sessionOptions(
           options.modelId,
@@ -2456,6 +2664,7 @@ export class CopilotService {
             enableSkills: options.enableSkills,
             skillDirectories: options.skillDirectories,
           },
+          customBinding,
         ),
       );
       const requestId = randomUUID();
@@ -2588,6 +2797,17 @@ export class CopilotService {
       throw new Error("The shared browser or agent instructions changed after request preparation. Review the request again before sending.");
     }
     const browserTools = agentRuntime ? agentRuntime.tools : [];
+    const customChoice = this.modelChoices.get(modelId) as ExtendedModelChoice | undefined;
+    if (customChoice?.customEndpointId) {
+      assertCustomModelCapabilities(customChoice, {
+        ...agentTaskCapabilityRequirements(taskName, browserTools),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      });
+      if (customChoice.unavailableReason) {
+        throw new Error(`${customChoice.unavailableReason} No request was sent.`);
+      }
+    }
+    const customModelBinding = await this.resolveCustomModelBinding(modelId);
     const sessionInstructions = agentRuntime ? agentRuntime.systemInstructions : instructions;
     const sendPrompt = agentRuntime
       ? formatAgentTaskSendPrompt(agentRuntime.taskInstructions, prompt)
@@ -2831,7 +3051,7 @@ export class CopilotService {
           }
         : undefined;
       const baseOptions = sessionOptions(
-          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, browserTools, agentRuntime
+          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, browserTools, agentRuntime, customModelBinding
         );
       const configuredOptions = {
         ...baseOptions,
@@ -3000,10 +3220,17 @@ export class CopilotService {
           unsubscribeActivity = session.onPackActivity((update) => emitActivityUpdate(update));
         }
       }
-      const recheckAccount = skipReviewedImagePreflight ? undefined : await Promise.race([
+      const recheckAccount = customModelBinding || skipReviewedImagePreflight ? undefined : await Promise.race([
         this.recheckImageModelBeforeSend(modelId, attachments, session),
         interrupted
       ]);
+      if (customModelBinding) {
+        const currentBinding = await this.resolveCustomModelBinding(modelId);
+        if (currentBinding?.fingerprint !== customModelBinding.fingerprint) {
+          throw new Error("The custom model destination or credential changed. Review the selected model and send again.");
+        }
+        this.assertImageAttachments(modelId, attachments);
+      }
       await Promise.race([Promise.resolve().then(() => beforeSend?.()), interrupted]);
       if (recheckAccount) {
         await Promise.race([Promise.resolve().then(recheckAccount), interrupted]);

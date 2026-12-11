@@ -23,9 +23,24 @@ export function restoreChatModelSelection(
   const desired = !selectionIsExplicit && saved && models.some(model => model.id === saved.modelId)
     ? saved : current;
   const model = models.find(item => item.id === desired.modelId);
-  if (!model) return { modelId: defaultChatModelId(models), reasoningEffort: "" };
+  if (!model || (model as ModelChoice & { unavailableReason?: string }).unavailableReason) {
+    return {
+      modelId: defaultChatModelId(models.filter(item =>
+        !(item as ModelChoice & { unavailableReason?: string }).unavailableReason)),
+      reasoningEffort: "",
+    };
+  }
   return {
     modelId: model.id,
     reasoningEffort: model.supportedReasoningEfforts.includes(desired.reasoningEffort) ? desired.reasoningEffort : ""
   };
+}
+
+export function missingCustomModelNotice(
+  saved: ChatModelPreference | null,
+  restored: ChatModelPreference,
+): string | null {
+  return saved && saved.modelId.includes("/") && saved.modelId !== restored.modelId
+    ? "The saved custom model endpoint, model, or key is unavailable. The eligible Copilot default is selected."
+    : null;
 }
