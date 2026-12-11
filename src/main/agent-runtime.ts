@@ -103,6 +103,7 @@ const packWorkspaceTools = [
   "pack_workspace_list",
   "pack_workspace_read",
   "pack_workspace_write",
+  "pack_workspace_write_many",
   "pack_build",
 ] as const;
 

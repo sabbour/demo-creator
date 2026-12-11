@@ -1524,6 +1524,9 @@ export class BrowserAgentControl {
       viewport: { width: number; height: number; scale: number };
       scopeKey: string;
     }> {
+      if (typeof page.evaluate !== "function" || typeof page.exposeFunction !== "function") {
+        throw new Error("The shared browser observation contract is unavailable.");
+      }
       const snapshot = await this.captureBrowserElementSnapshot(expectedOwner, this.tabId(page));
       const beforeRevision = snapshot.revision;
       const cached = this.browserElementSnapshots.get(page);
@@ -6639,7 +6642,10 @@ export class BrowserAgentControl {
           invocation?.signal,
         );
         this.activeToolInvocationSignal = requestSignal;
-        const navigationTabId = this.activeTabId;
+        const navigationTabId = rawArgs && typeof rawArgs === "object" &&
+          typeof (rawArgs as Record<string, unknown>).tabId === "string"
+          ? (rawArgs as Record<string, string>).tabId
+          : this.activeTabId;
         let releaseNavigation: (() => void) | undefined;
         try {
           throwIfAborted(requestSignal, "The browser action was cancelled.");
@@ -6688,10 +6694,11 @@ export class BrowserAgentControl {
                     args,
                     withInvocationSignal(invocation, signal),
                   );
-                  const captureScope = name === "browser_screenshot" ||
-                      name.startsWith("browser_component_")
+                  const captureScope = name === "browser_screenshot"
                     ? packScopeKeyForBrowserOwner(expectedOwner)
-                    : null;
+                    : name.startsWith("browser_component_")
+                      ? componentCaptureScope(expectedOwner, this.tabId(page))
+                      : null;
                   if (name.startsWith("browser_component_")) {
                     await waitForCapturePageReady(page, signal);
                   }
@@ -6721,10 +6728,11 @@ export class BrowserAgentControl {
                       })
                     : await execute();
                 };
-              const captureScope = name === "browser_screenshot" ||
-                  name.startsWith("browser_component_")
+              const captureScope = name === "browser_screenshot"
                 ? packScopeKeyForBrowserOwner(expectedOwner)
-                : null;
+                : name.startsWith("browser_component_")
+                  ? componentCaptureScope(expectedOwner, this.tabId(page))
+                  : null;
               result = captureScope
                 ? await operation(requestSignal)
                 : await runToolWithDeadline(
@@ -9309,6 +9317,11 @@ function browserToolExecutionTimeoutMs(name: string): number {
   if (name === "browser_snapshot") return toolExecutionTimeoutMs;
   if (/^browser_(click|hover|type|select|scroll_to_element|press|scroll|switch_tab|close_tab|set_viewport)$/u.test(name)) return 5_000;
   return toolExecutionTimeoutMs;
+}
+
+function componentCaptureScope(owner: BrowserOwnerToken | null, tabId: string | undefined): string | null {
+  const scope = packScopeKeyForBrowserOwner(owner);
+  return scope && tabId ? `${scope}:browser-tab:${tabId}` : scope;
 }
 
 async function runToolWithDeadline<T>(

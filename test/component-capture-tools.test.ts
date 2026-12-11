@@ -12,9 +12,111 @@ import {
   compareComponentPngs,
   comparePatternStructure,
   compareTextRuns,
+  compactComponentCaptureResult,
+  compactComponentCssResult,
+  captureReusedComponentRead,
   encodeRgbaPng,
   withTextCheck,
 } from "../src/main/component-capture-tools.js";
+
+test("reuses browser capture results by revision and stable evidence id", async () => {
+  const page = {} as import("playwright-core").Page;
+  let revision = 4;
+  let captures = 0;
+  const observe = async (_page: import("playwright-core").Page, target: { elementId?: string; selector?: string }) => ({
+    snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision },
+    selector: target.elementId === "7" ? "#stable" : target.selector ?? "#stable",
+    viewport: { width: 800, height: 600, scale: 1 },
+    scopeKey: "pack:test",
+  });
+  const read = () => captureReusedComponentRead({
+    page,
+    readType: "styles",
+    target: { elementId: "7" },
+    options: {},
+    capture: async () => {
+      captures += 1;
+      return JSON.stringify({ element: { properties: { color: "red" } } });
+    },
+    compact: compactComponentCaptureResult,
+    observe,
+  });
+  const first = JSON.parse(await read());
+  assert.equal(captures, 1);
+  assert.equal(first.evidenceId.startsWith("capture-4-"), true);
+  assert.deepEqual(JSON.parse(await read()), { evidenceId: first.evidenceId, unchanged: true });
+  const detail = JSON.parse(await captureReusedComponentRead({
+    page, readType: "styles", options: {}, resultId: first.evidenceId,
+    capture: async () => { throw new Error("must not recapture"); },
+    compact: compactComponentCaptureResult, observe,
+  }));
+  assert.deepEqual(detail.element.properties, { color: "red" });
+  revision += 1;
+  await assert.rejects(captureReusedComponentRead({
+    page, readType: "styles", options: {}, resultId: first.evidenceId,
+    capture: async () => "", compact: compactComponentCaptureResult, observe,
+  }), /stale/u);
+});
+
+test("compact capture payloads deduplicate styles and css declarations under the size cap", () => {
+  const styles = compactComponentCaptureResult(JSON.stringify({
+    elements: Array.from({ length: 20 }, () => ({ properties: { display: "flex", color: "red" } })),
+  }));
+  const parsed = JSON.parse(styles);
+  assert.equal(parsed.styles.length, 1);
+  assert.ok(parsed.elements.every((item: { styleIndex: number }) => item.styleIndex === 0));
+  assert.ok(Buffer.byteLength(styles) <= 18_000);
+
+  const css = compactComponentCssResult(JSON.stringify({
+    elements: [{
+      rules: Array.from({ length: 20 }, () => ({
+        declarations: [{ name: "color", value: "red", important: true }],
+      })),
+    }],
+  }));
+  const cssValue = JSON.parse(css);
+  assert.equal(cssValue.declarations.length, 1);
+  assert.ok(cssValue.elements[0].rules.every((rule: { declarationIndexes: number[] }) =>
+    rule.declarationIndexes[0] === 0));
+  assert.ok(Buffer.byteLength(css) <= 18_000);
+});
+
+test("capture reuse keeps independent read writes ordered on the same page key", async () => {
+  const page = {} as import("playwright-core").Page;
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => { finish = resolve; });
+  let active = 0;
+  let maximum = 0;
+  const observe = async () => ({
+    snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+    selector: "#one",
+    viewport: { width: 800, height: 600, scale: 1 },
+    scopeKey: "pack:test",
+  });
+  const read = () => captureReusedComponentRead({
+    page,
+    readType: "styles",
+    target: { selector: "#one" },
+    options: {},
+    capture: async () => {
+      active += 1;
+      maximum = Math.max(maximum, active);
+      await gate;
+      active -= 1;
+      return JSON.stringify({ properties: {} });
+    },
+    compact: compactComponentCaptureResult,
+    observe,
+  });
+  const first = read();
+  const second = read();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(maximum, 1);
+  finish();
+  const [one, two] = await Promise.all([first, second]);
+  assert.equal(JSON.parse(one).evidenceId, JSON.parse(two).evidenceId);
+});
 
 const layoutFixture = `<!doctype html><style>
   body { margin:0; } .region { border: 1px solid transparent; } #command { display:flex; gap:12px; margin-bottom:8px; }

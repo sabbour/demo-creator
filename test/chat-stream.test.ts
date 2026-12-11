@@ -339,7 +339,7 @@ test("mid-stream SDK errors and final validation errors never publish a candidat
   }
 });
 
-test("stream has no automatic timeout and Stop cancels cleanly", async (t) => {
+test("stream has no total timeout and Stop cancels cleanly", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const context = await setup(1_000);
   try {
@@ -348,17 +348,19 @@ test("stream has no automatic timeout and Stop cancels cleanly", async (t) => {
     const rejected = assert.rejects(sending, /stopped/);
     void sending.then(() => { settled = true; }, () => { settled = true; });
     await context.client.started.promise;
-    t.mock.timers.tick(120_001);
+    t.mock.timers.tick(100_000);
+    context.client.listener?.('{"message":"Still working');
     await Promise.resolve();
     assert.equal(settled, false);
+    t.mock.timers.tick(100_000);
     assert.equal(context.client.sendTimeout, 2_147_483_647);
     await context.chat.cancelCurrentRequest();
     await rejected;
-    assert.deepEqual(context.events.map((event) => event.type), ["start", "cancelled"]);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "cancelled"]);
     assert.equal(context.client.aborts, 1);
     assert.equal(context.client.unsubscribed, 1);
     context.client.lateListener?.('{"message":"late"}');
-    assert.equal(context.events.length, 2);
+    assert.equal(context.events.length, 3);
   } finally {
     t.mock.timers.reset();
     await context.copilot.stop();

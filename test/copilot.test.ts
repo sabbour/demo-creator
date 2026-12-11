@@ -3609,7 +3609,11 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
   const fake = new FakeClient();
   const sendStarted = deferred();
   const sendGate = deferred();
-  fake.sendStarted = sendStarted.resolve;
+  const retryStarted = deferred();
+  fake.sendStarted = () => {
+    if (fake.sendCount === 2) retryStarted.resolve();
+    else sendStarted.resolve();
+  };
   fake.sendGate = sendGate.promise;
   fake.chatResponse = {
     message: "Reviewed.",
@@ -3637,6 +3641,7 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
     await sendStarted.promise;
     t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
     await new Promise<void>((resolve) => setImmediate(resolve));
+    await retryStarted.promise;
     assert.equal(fake.abortCount, 1);
     assert.equal(fake.sendCount, 2);
     sendGate.resolve();

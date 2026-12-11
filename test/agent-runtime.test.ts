@@ -39,6 +39,26 @@ function fakeTool(name: string): Tool {
   };
 }
 
+test("Pack efficiency prompts require compact reuse and bounded retries", async () => {
+  const runtime = resolveAgentRuntimeDirectory();
+  const files = await Promise.all([
+    readFile(path.join(runtime, "tasks", "pack-component-chat.md"), "utf8"),
+    readFile(path.join(runtime, "tasks", "pack-icons-chat.md"), "utf8"),
+    readFile(path.join(runtime, "tasks", "director-coordinate.md"), "utf8"),
+    readFile(path.join(runtime, "skills", "pack-shared-browser", "SKILL.md"), "utf8"),
+    readFile(path.join(runtime, "skills", "pack-canvas-protocol", "SKILL.md"), "utf8"),
+  ]);
+  const prompt = files.join("\n");
+  assert.match(prompt, /browser_explore/u);
+  assert.match(prompt, /evidence ID/u);
+  assert.match(prompt, /next.*Coverage gap/iu);
+  assert.match(prompt, /batch related/iu);
+  assert.match(prompt, /deterministic failure/iu);
+  assert.match(prompt, /transient failure once/iu);
+  assert.match(prompt, /reobserve/iu);
+  assert.doesNotMatch(prompt, /Fluent UI|Material UI|Chakra UI/u);
+});
+
 class InspectableClient implements DraftClient {
   configs: SessionConfig[] = [];
   prompts: string[] = [];
@@ -318,7 +338,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
     assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
     assert.match(packComponents.taskInstructions,
-      /`canvas_get_state` once when this request starts[\s\S]*after a Canvas or workspace write/u);
+      /`canvas_get_state` once at turn start[\s\S]*after a Canvas or workspace write/u);
     assert.match(packComponents.taskInstructions, /site-agnostic building-block taxonomy/u);
     assert.match(packComponents.taskInstructions, /small reusable components, not one page/u);
     assert.match(packComponents.taskInstructions, /Pack References and pinned dependencies/u);

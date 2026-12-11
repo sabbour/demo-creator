@@ -3,6 +3,7 @@ import test from "node:test";
 import type { BrowserElementSnapshot } from "../src/main/browser-agent-control.js";
 import type { DecisionResponse } from "../src/main/foundry-decision-client.js";
 import {
+  buildBrowserExploreTool,
   explorePackBrowser,
   packBrowserExploreLimits,
   summarizePackBrowserExplore,
@@ -243,10 +244,91 @@ test("browser exploration result is compact and keeps current element IDs", () =
   });
   assert.ok(output.length <= 12_000);
   const parsed = JSON.parse(output);
-  assert.ok(parsed.snapshot.elements.length <= 80);
-  assert.ok(parsed.snapshot.elements.length > 0);
-  assert.equal(parsed.snapshot.elements[0].id, "1");
-  assert.equal(parsed.snapshot.elements[0].text.length, 120);
+  assert.ok(parsed.summary.length <= 2_000);
+  assert.ok(parsed.evidence.length <= 5);
+  assert.ok(parsed.evidence[0].elementIds.length <= 80);
+  assert.equal(parsed.evidence[0].elementIds[0], "1");
+  assert.equal(parsed.page.documentKey, current.documentKey);
   assert.equal("decisions" in parsed, false);
   assert.equal("observations" in parsed, false);
+  assert.equal("snapshot" in parsed, false);
+  assert.equal(parsed.continuation.available, false);
+});
+
+test("step limit exposes a continuation marker and evidence reference", () => {
+  const output = summarizePackBrowserExplore({
+    observations: [snapshot()],
+    decisions: [decision("WAIT")],
+    steps: 8,
+    acted: true,
+    stopped: "step-limit",
+    message: "More page evidence may be available.",
+    packCompletion: false,
+  });
+  const parsed = JSON.parse(output);
+  assert.deepEqual(parsed.continuation, {
+    available: true,
+    reason: "step-limit",
+  });
+  assert.match(parsed.evidence[0].id, /^browser:/u);
+});
+
+test("the explore tool returns a bounded targeted read by evidence ID", async () => {
+  const tool = buildBrowserExploreTool({
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async () => "acted",
+    },
+    client: { decide: async () => decision("DONE") },
+    generateText: async () => "query",
+  });
+  const first = await tool.handler!({ goal: "Find evidence" }, {
+    sessionId: "session",
+    toolCallId: "call",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  const initial = JSON.parse((first as { textResultForLlm: string }).textResultForLlm);
+  const detail = await tool.handler!({ evidenceId: initial.evidence[0].id }, {
+    sessionId: "session",
+    toolCallId: "detail",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  const text = (detail as { textResultForLlm: string }).textResultForLlm;
+  assert.ok(text.length <= 12_000);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.evidenceId, initial.evidence[0].id);
+  assert.equal(parsed.elements[0].id, "1");
+});
+
+test("explorer metrics keep Decision usage separate from Standard fallback", async () => {
+  const metrics: unknown[] = [];
+  const tool = buildBrowserExploreTool({
+    control: {
+      captureBrowserElementSnapshot: async () => snapshot(),
+      executeBrowserElementAction: async () => "acted",
+    },
+    resolveClient: async () => ({
+      modelId: "decision-test",
+      client: {
+        decide: async () => ({
+          ...decision("DONE"),
+          usage: { inputTokens: 12, outputTokens: 3 },
+        }),
+      },
+    }),
+    generateText: async () => "query",
+    recordMetrics: (value) => { metrics.push(value); },
+  });
+  await tool.handler!({ goal: "Find evidence" }, {
+    sessionId: "session",
+    toolCallId: "call-decision",
+    toolName: "browser_explore",
+    arguments: {},
+  });
+  assert.equal((metrics[0] as { driver: string }).driver, "decision-1");
+  assert.equal((metrics[0] as { inputTokens: number }).inputTokens, 12);
+  assert.equal((metrics[0] as { outputTokens: number }).outputTokens, 3);
+  assert.equal((metrics[0] as { toolCallId: string }).toolCallId, "call-decision");
 });

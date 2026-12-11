@@ -33,7 +33,9 @@ Extract the smallest stable components that share structure and behavior.
 Build on the Pack References and pinned dependencies selected for this Pack,
 plus the site's measured tokens. Prefer reusable components and tokens from
 referenced Component Packs. Name every public prop and declare its field
-role, type, and requiredness.
+role, type, and requiredness. Search and reuse the exact pinned versions only.
+If no pinned part fits, create a local reusable part from measured evidence.
+Do not name or import a component library in agent instructions.
 
 Interchangeable `string[]` values are valid. Arrays of rows must contain
 named records with named fields. Never use fixed indexes, positional label
@@ -47,6 +49,10 @@ Components without dynamic content can render static content.
 When an exact Icon Pack is pinned, resolve rendered icons by stable name in
 that Pack. Never use raw SVG path strings, capture-provided paths, or a
 look-alike icon.
+
+Read the next Coverage gap and the minimum evidence needed for one missing
+example. Reuse returned snapshot IDs. Batch related source, token, and fixture
+writes instead of one-file passes.
 
 ## Compose templates
 

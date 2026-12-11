@@ -19,12 +19,16 @@ Build the isolated preview with the Pack's reusable components and templates.
    responsive overflow, and local control behavior. A passing pixel score
    cannot override a structural or identity failure.
 3. **Repair shared causes once.** Group failures by their root cause. Fix
-   measured tokens or reusable components before local overrides. Use
-   synthetic values, the Pack's own exports, and required region order.
+   measured tokens or reusable components before local overrides. Batch
+   related writes. Use synthetic values, the Pack's own exports, pinned
+   dependencies, and required region order.
 4. **Confirm and stop.** Run one confirmation pass for the repaired cases.
    Stop when the shared policy and the separate checks pass. Do not spend
    another pass pixel-chasing a case that already passes. Keep unresolved
    cases and missing evidence visible in Coverage.
 
 Use `browser_component_css` as reference input only when a real mismatch
-needs investigation. Write the Pack's own React, CSS, and token names.
+needs investigation; read an evidence or snapshot ID instead of a full state.
+Do not repeat an unchanged deterministic failure. For a transient failure,
+check state and permission before one retry. Reobserve before retrying an
+uncertain Browser action.

@@ -47,6 +47,30 @@ export interface PackBrowserExploreResult {
   packCompletion: false;
 }
 
+function compactEvidenceDetail(
+  id: string,
+  snapshot: BrowserElementSnapshot,
+): string {
+  const detail = {
+    evidenceId: id,
+    page: {
+      revision: snapshot.revision,
+      documentKey: snapshot.documentKey,
+      pageReady: snapshot.pageReady,
+    },
+    elements: snapshot.elements.slice(0, 80).map((element) => ({
+      id: element.id,
+      role: element.role,
+      text: element.text.slice(0, 120),
+      type: element.targetType,
+    })),
+  };
+  while (JSON.stringify(detail).length > 12_000 && detail.elements.length) {
+    detail.elements.pop();
+  }
+  return JSON.stringify(detail);
+}
+
 export interface PackBrowserExploreSummary {
   steps: number;
   acted: boolean;
@@ -445,30 +469,16 @@ export function buildBrowserExploreTool(
           return { textResultForLlm: "The evidence ID is no longer available.", resultType: "failure" };
         }
         const current = await options.control.captureBrowserElementSnapshot();
-        if (current.documentKey !== cached.documentKey || current.revision !== cached.revision) {
+        if (current.browserId !== cached.browserId || current.tabId !== cached.tabId ||
+            current.documentKey !== cached.documentKey || current.revision !== cached.revision) {
           evidenceCache.delete(evidenceId);
           return {
             textResultForLlm: "The evidence is stale; explore the current page again.",
             resultType: "failure",
           };
         }
-        return {
-          textResultForLlm: JSON.stringify({
-            evidenceId,
-            page: {
-              revision: current.revision,
-              documentKey: current.documentKey,
-              pageReady: current.pageReady,
-            },
-            elements: current.elements.slice(0, 80).map((element) => ({
-              id: element.id,
-              role: element.role,
-              text: element.text.slice(0, 120),
-              type: element.targetType,
-            })),
-          }),
-          resultType: "success",
-        };
+        const detail = compactEvidenceDetail(evidenceId, current);
+        return { textResultForLlm: detail, resultType: "success" };
       }
       const requestSignal = options.signal?.();
       const signal = invocation?.signal && requestSignal
@@ -477,7 +487,7 @@ export function buildBrowserExploreTool(
       const resolved = options.resolveClient ? await options.resolveClient() : null;
       const client = resolved?.client ?? options.client ?? null;
       const driver = client && resolved ? "decision-1" as const : "standard" as const;
-      const modelId = resolved?.modelId ?? "selected-chat-model";
+      const modelId = resolved?.modelId ?? "standard";
       if (!client) {
         const snapshot = await options.control.captureBrowserElementSnapshot();
         const result = stop(

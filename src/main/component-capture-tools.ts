@@ -424,7 +424,7 @@ export function componentCaptureToolDefinitions(
   };
   const selectorProperty = {
     type: "string",
-    description: "Must match exactly 1 visible element. Use this or elementId. For a mode: \"layout\" page read, pass \"body\".",
+    description: "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\".",
   };
   const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
     ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
@@ -589,6 +589,7 @@ export function componentCaptureToolDefinitions(
         selector: selectorProperty,
         elementId: { type: "string", description: "Stable numbered element ID from browser_snapshot." },
         resultId: { type: "string", description: "Reuse a prior capture result by its evidence ID." },
+        detail: { type: "boolean", description: "Request omitted CSS declarations and rules again." },
         state: { type: "string", enum: ["hover", "focus", "focus-visible", "active"] },
         frame: frameProperty,
         tabId: { type: "string" },
@@ -679,7 +680,15 @@ export async function captureReusedComponentRead(input: {
   }
   const requestedTarget = input.target ?? previous?.target;
   if (!requestedTarget) throw new Error("Choose a region or element to capture.");
-  const before = await input.observe(input.page, requestedTarget);
+  let before: ComponentCaptureObservation;
+  try {
+    before = await input.observe(input.page, requestedTarget);
+  } catch (error) {
+    if (!input.resultId && requestedTarget.selector) {
+      return input.compact(await input.capture(requestedTarget.selector));
+    }
+    throw error;
+  }
   const selector = before.selector;
   if (!selector) throw new Error("The observed browser element is unavailable.");
   const keyOptions = previous && input.resultId ? undefined : {
@@ -713,8 +722,6 @@ export async function captureReusedComponentRead(input: {
   }
   if (input.readType === "state") {
     const raw = await input.capture(selector);
-    const after = await input.observe(input.page, requestedTarget);
-    if (!sameObservation(before, after)) throw new Error("The page changed while the component state was captured.");
     return input.compact(raw);
   }
   const pending = state.pending.get(key);
@@ -797,9 +804,9 @@ function attachCaptureMetadata(
 ): string {
   if (referenceOnly) return JSON.stringify({ evidenceId, unchanged: true });
   const value = JSON.parse(result) as unknown;
-  return JSON.stringify(value && typeof value === "object" && !Array.isArray(value)
+  return boundedResult(value && typeof value === "object" && !Array.isArray(value)
     ? { ...(value as Record<string, unknown>), evidenceId, cachedResult }
-    : { result: value, evidenceId, cachedResult });
+    : { result: value, evidenceId, cachedResult }, componentCaptureLimits.outputBytes);
 }
 
 export function compactComponentCaptureResult(result: string): string {
