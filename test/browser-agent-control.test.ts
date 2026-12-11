@@ -230,9 +230,15 @@ test("browser component timeout keeps sharing when the browser is connected and 
   const page = makePage();
   let healthProbes = 0;
   let invalidations = 0;
+  let stopCount = 0;
+  const captureStarted = deferred<void>();
+  const captureWork = deferred<number>();
   Object.assign(page.page, {
     locator: () => ({
-      count: () => new Promise<number>(() => {}),
+      count: () => {
+        captureStarted.resolve();
+        return captureWork.promise;
+      },
     }),
     evaluate: async () => {
       healthProbes += 1;
@@ -251,25 +257,34 @@ test("browser component timeout keeps sharing when the browser is connected and 
   (control as unknown as {
     invalidateConnection(browserId: string, reason: string, toolName?: string): Promise<void>;
   }).invalidateConnection = async () => { invalidations += 1; };
+  const originalStop = control.stop.bind(control);
+  control.stop = async (reason) => {
+    stopCount += 1;
+    await originalStop(reason);
+  };
   const css = getPackTool(control, "browser_component_css");
   const pending = css({ selector: "#component" }) as Promise<{
     textResultForLlm: string;
     resultType: string;
   }>;
-  await Promise.resolve();
+  await captureStarted.promise;
 
   t.mock.timers.tick(90_000);
   const result = await pending;
   assert.equal(result.resultType, "failure");
   assert.equal(
     result.textResultForLlm,
-    "The browser action failed: The page is busy. Wait a moment, then retry with a narrower selector.",
+    "The page took too long to respond. Wait a few seconds and retry the capture.",
   );
   assert.equal(healthProbes, 0);
   assert.equal(invalidations, 0);
   assert.equal(control.state().sharing, true);
   assert.equal(control.state().browserId, browserId);
   assert.equal(control["browser"], browser);
+  captureWork.resolve(0);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(stopCount, 0);
+  assert.equal(control.state().sharing, true);
   await control.stop();
 });
 
@@ -278,9 +293,13 @@ test("browser component timeout invalidates sharing when the browser is disconne
   const page = makePage();
   let healthProbes = 0;
   let invalidations = 0;
+  const captureStarted = deferred<void>();
   Object.assign(page.page, {
     locator: () => ({
-      count: () => new Promise<number>(() => {}),
+      count: () => {
+        captureStarted.resolve();
+        return new Promise<number>(() => {});
+      },
     }),
     evaluate: async () => {
       healthProbes += 1;
@@ -312,12 +331,12 @@ test("browser component timeout invalidates sharing when the browser is disconne
   const pending = getPackTool(control, "browser_component_css")({
     selector: "#component",
   }) as Promise<{ textResultForLlm: string; resultType: string }>;
-  await Promise.resolve();
+  await captureStarted.promise;
   t.mock.timers.tick(90_000);
   const result = await pending;
 
   assert.equal(result.resultType, "failure");
-  assert.match(result.textResultForLlm, /browser_component_css.*timed out after 15 seconds/u);
+  assert.match(result.textResultForLlm, /The page took too long to respond/u);
   assert.equal(healthProbes, 0);
   assert.equal(invalidations, 1);
   assert.equal(shared.closeCount, 1);
@@ -328,6 +347,94 @@ test("browser component timeout invalidates sharing when the browser is disconne
   assert.equal(invalidationEvent?.connectionConnected, false);
   assert.equal(invalidationEvent?.toolName, "browser_component_css");
   await control.stop();
+});
+
+test("browser component timeout waits for load and network quiet before starting the capture timer", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  let captureStarted = false;
+  let releaseLoad!: () => void;
+  const load = new Promise<void>((resolve) => { releaseLoad = resolve; });
+  const waitStates: string[] = [];
+  Object.assign(page.page, {
+    waitForLoadState: async (state: string) => {
+      waitStates.push(state);
+      if (state === "load") await load;
+    },
+    locator: () => ({
+      count: async () => {
+        captureStarted = true;
+        return 0;
+      },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "capture-ready-wait", generation: 1 };
+  const { browser } = makeBrowser([page.page]);
+  const packControl = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser,
+  });
+  await packControl.share(browserId, true);
+
+  const pending = getPackTool(packControl, "browser_component_css")({
+    selector: "#component",
+  }) as Promise<unknown>;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(20_000);
+  assert.equal(captureStarted, false);
+  releaseLoad();
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(5_000);
+  await pending;
+
+  assert.deepEqual(waitStates, ["load", "networkidle"]);
+  assert.equal(captureStarted, true);
+  await packControl.stop();
+});
+
+test("cancelled Pack capture request stops browser sharing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = makePage();
+  const controller = new AbortController();
+  let stopCount = 0;
+  const captureStarted = deferred<void>();
+  Object.assign(page.page, {
+    locator: () => ({
+      count: () => {
+        captureStarted.resolve();
+        return new Promise<number>(() => {});
+      },
+    }),
+  });
+  const owner = { kind: "pack" as const, id: "capture-request-cancel", generation: 1 };
+  const { browser } = makeBrowser([page.page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    getRequestSignal: () => controller.signal,
+    onStateChanged: () => {},
+    connect: async () => browser,
+  });
+  await control.share(browserId, true);
+  const originalStop = control.stop.bind(control);
+  control.stop = async (reason) => {
+    stopCount += 1;
+    await originalStop(reason);
+  };
+
+  const pending = getPackTool(control, "browser_component_css")({
+    selector: "#component",
+  }) as Promise<{ textResultForLlm: string; resultType: string }>;
+  await captureStarted.promise;
+  controller.abort();
+  const result = await pending;
+
+  assert.equal(result.resultType, "failure");
+  assert.equal(control.state().sharing, false);
+  assert.ok(stopCount >= 1);
 });
 
 test("browser component calls on the same page run sequentially", async () => {

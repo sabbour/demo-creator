@@ -1,6 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const maxWaitingCaptures = 2;
+const packCaptureTimeoutErrorName = "PackCaptureTimeoutError";
+
+export function isPackCaptureTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === packCaptureTimeoutErrorName;
+}
 
 type CaptureContext = {
   signal: AbortSignal;
@@ -171,10 +176,12 @@ export class PackCaptureCoordinator {
   private start<T>(scopeKey: string, state: CaptureState, job: CaptureJob<T>): void {
     job.removeExternalAbort?.();
     this.bindExternalAbort(job);
-    const timer = setTimeout(() => job.controller.abort(
-      new Error(job.timeoutMessage ??
-        `The Pack capture exceeded its ${job.timeoutMs / 1000}-second limit.`),
-    ), job.timeoutMs);
+    const timer = setTimeout(() => {
+      const error = new Error(job.timeoutMessage ??
+        `The Pack capture exceeded its ${job.timeoutMs / 1000}-second limit.`);
+      error.name = packCaptureTimeoutErrorName;
+      job.controller.abort(error);
+    }, job.timeoutMs);
     const trackDrain = (operation: Promise<unknown>) => {
       job.drains.add(operation.then(() => undefined, () => undefined));
     };

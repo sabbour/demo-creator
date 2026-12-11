@@ -57,7 +57,10 @@ import {
   type AccountControlKind,
   type DomSensitiveHint,
 } from "./capture-redaction.js";
-import { packCaptureCoordinator } from "./pack-capture-coordinator.js";
+import {
+  isPackCaptureTimeoutError,
+  packCaptureCoordinator,
+} from "./pack-capture-coordinator.js";
 
 const requireFromMain = createRequire(__filename);
 
@@ -6324,6 +6327,9 @@ export class BrowserAgentControl {
                       name.startsWith("browser_component_")
                     ? packScopeKeyForBrowserOwner(expectedOwner)
                     : null;
+                  if (name.startsWith("browser_component_")) {
+                    await waitForCapturePageReady(page, signal);
+                  }
                   return captureScope
                     ? await packCaptureCoordinator.run(captureScope, {
                         signal,
@@ -6332,9 +6338,9 @@ export class BrowserAgentControl {
                           : name.startsWith("browser_component_")
                             ? 15_000
                             : 10_000,
-                        timeoutMessage: `The browser action "${name}" timed out after ${
-                          name === "browser_screenshot" || name === "browser_snapshot" ? 10 : 15
-                        } seconds.`,
+                        timeoutMessage: name.startsWith("browser_component_")
+                        ? "The page took too long to respond. Wait a few seconds and retry the capture."
+                        : `The browser action "${name}" timed out after 10 seconds.`,
                         run: async (captureSignal) => {
                           this.activeToolInvocationSignal = captureSignal;
                           return run(
@@ -6344,7 +6350,7 @@ export class BrowserAgentControl {
                           );
                         },
                         cleanup: async (signal) => {
-                          if (!signal.aborted) return;
+                          if (!requestSignal?.aborted) return;
                           await this.stop("A Pack capture stopped before completion.");
                         },
                       })
@@ -6384,7 +6390,9 @@ export class BrowserAgentControl {
                 );
               } else if (name.startsWith("browser_component_")) {
                 return {
-                  textResultForLlm: "The browser action failed: The page is busy. Wait a moment, then retry with a narrower selector.",
+                  textResultForLlm: isPackCaptureTimeoutError(error)
+                    ? "The page took too long to respond. Wait a few seconds and retry the capture."
+                    : "The browser action failed: The page is busy. Wait a moment, then retry with a narrower selector.",
                   resultType: "failure",
                 };
               }
@@ -8906,7 +8914,8 @@ function isCdpBrowserTool(name: string): boolean {
 
 function isBlockedCdpError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return /browser action ".*" timed out/u.test(error.message);
+  return isPackCaptureTimeoutError(error) ||
+    /browser action ".*" timed out/u.test(error.message);
 }
 
 function isNavigationContextError(error: unknown): boolean {
@@ -8968,6 +8977,23 @@ async function abortable<T>(
       },
     );
   });
+}
+
+async function waitForCapturePageReady(
+  page: Page,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (typeof page.waitForLoadState !== "function") return;
+  await abortable(
+    page.waitForLoadState("load", { timeout: actionTimeoutMs }).catch(() => undefined),
+    signal,
+    "The browser action was cancelled.",
+  );
+  await abortable(
+    page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => undefined),
+    signal,
+    "The browser action was cancelled.",
+  );
 }
 
 async function readPageTitle(
