@@ -37,9 +37,11 @@ import {
   packBrowserDriverSchema,
   packBrowserDriverStatusSchema,
   requestDiagnosticsSettingSchema,
+  saveDecisionConnectionRequestSchema,
   saveCustomModelEndpointRequestSchema,
   setModelDefaultRequestSchema,
   testCustomModelRequestSchema,
+  testDecisionConnectionRequestSchema,
   endpointIdRequestSchema,
 } from "../shared/app-settings.js";
 import {
@@ -322,6 +324,24 @@ const api: DesktopApi = {
   ),
   getDecisionConnection: async () => decisionConnectionStateSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getDecisionConnection)
+  ),
+  saveDecisionConnection: async (connection, apiKey) => decisionConnectionStateSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.saveDecisionConnection,
+      saveDecisionConnectionRequestSchema.parse({
+        connection,
+        ...(apiKey ? { apiKey } : {}),
+      }),
+    )
+  ),
+  testDecisionConnection: async (connection, draftKey) => connectionTestResultSchema.parse(
+    await ipcRenderer.invoke(
+      appSettingsChannels.testDecisionConnection,
+      testDecisionConnectionRequestSchema.parse({
+        ...(connection ? { connection } : {}),
+        ...(draftKey ? { draftKey } : {}),
+      }),
+    )
   ),
   getVoicePreferences: async () => voicePreferencesSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getVoicePreferences)

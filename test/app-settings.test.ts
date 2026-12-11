@@ -514,6 +514,27 @@ test("settings migrate custom endpoint sign-in auth to API key auth without losi
   }
 });
 
+test("settings migrate the saved Browser driver into the Browser role default", async () => {
+  const directory = await fixture();
+  try {
+    await writeFile(
+      path.join(directory, "app-settings.json"),
+      JSON.stringify({ schemaVersion: 2, packBrowserDriver: "decision-1" }),
+    );
+    const store = new AppSettingsStore(directory);
+    assert.deepEqual((await store.getModelDefaults()).defaults, {
+      browser: "decision-1",
+    });
+    const persisted = JSON.parse(await readFile(
+      path.join(directory, "app-settings.json"),
+      "utf8",
+    ));
+    assert.equal(persisted.modelDefaults.browser, "decision-1");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("Decision-1 connection record, packBrowserDriver, and unavailable safeStorage behave safely", async () => {
   const directory = await fixture();
   try {

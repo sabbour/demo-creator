@@ -14,14 +14,23 @@ export interface DirectorBoardJournalEntry<T> {
 
 export class DirectorBoardJournal {
   private readonly root: string;
+  private readonly inputs = new Map<string, DirectorBoardJournalEntry<unknown>>();
 
   constructor(root: string) {
     this.root = path.resolve(root);
   }
 
   async writeInput<T>(ownerId: string, value: T): Promise<DirectorBoardJournalEntry<T>> {
+    const serialized = Buffer.from(stableJson(value));
+    if (serialized.byteLength > maximumBytes) throw new Error("The Project board journal entry is too large.");
+    const hash = createHash("sha256").update(serialized).digest("hex");
+    const key = `${ownerId}\0${hash}`;
+    const cached = this.inputs.get(key);
+    if (cached) return structuredClone(cached) as DirectorBoardJournalEntry<T>;
     const ref = `director-input:${randomUUID()}`;
-    return this.write(ownerId, ref, value);
+    const entry = await this.write(ownerId, ref, value);
+    this.inputs.set(key, entry);
+    return entry;
   }
 
   async writeResult<T>(

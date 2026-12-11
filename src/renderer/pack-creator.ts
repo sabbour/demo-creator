@@ -884,6 +884,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     : undefined;
   window.addEventListener("resize", updatePackPreviewLayout);
   window.addEventListener("scroll", updatePackPreviewLayout, true);
+  const rerenderVirtualIcons = (event: Event) => {
+    const target = event.target;
+    if (iconMode && target instanceof Element && target.classList.contains("pack-creator-host")) {
+      const host = target.firstElementChild as HTMLElement | null;
+      if (host) requestAnimationFrame(() => renderIconWorkspace(host));
+    }
+  };
+  window.addEventListener("scroll", rerenderVirtualIcons, true);
   window.addEventListener("focus", updatePackPreviewLayout);
   document.addEventListener("visibilitychange", updatePackPreviewLayout);
   let savedDrafts: PackWorkspaceListItemV1[] = [];
@@ -4850,9 +4858,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       list.push(asset);
       categories.set(category, list);
     }
-    const sortedCategories = [...categories].sort(([left], [right]) => left.localeCompare(right));
     const allVisibleAssets = page?.rows ?? [];
+    const sortedCategories = [...categories].sort(([, left], [, right]) => {
+      const leftLast = Math.max(...left.map((asset) =>
+        allVisibleAssets.findIndex((item) => item.assetId === asset.assetId)));
+      const rightLast = Math.max(...right.map((asset) =>
+        allVisibleAssets.findIndex((item) => item.assetId === asset.assetId)));
+      return leftLast - rightLast;
+    });
     const canvas = node("main", undefined, "pack-contact-sheet-canvas");
+    const virtualStyles = node("style");
+    const virtualRules: string[] = [];
     canvas.tabIndex = -1;
     canvas.dataset.packFocus = "icon-canvas";
     canvas.setAttribute("aria-label", `${snapshot.brief.product.name} icons`);
@@ -4863,8 +4879,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const columns = Math.max(1, Math.floor((availableWidth + 8) / 120));
     const rowHeight = 120;
     const viewportHeight = scrollHost.clientHeight || 720;
-    const viewportStart = 0;
-    const viewportEnd = Math.max(viewportHeight, rowsHeight(allVisibleAssets.length, columns, rowHeight));
+    const scrollTop = scrollHost.scrollTop;
+    const canvasTop = Number.isFinite(canvas.offsetTop) ? canvas.offsetTop : 0;
+    const viewportStart = Math.max(0, scrollTop - canvasTop);
+    const atEnd = scrollTop > 0 &&
+      scrollTop + scrollHost.clientHeight >= scrollHost.scrollHeight - 2;
+    const viewportEnd = atEnd || allVisibleAssets.length <= 64
+      ? Math.max(viewportStart + viewportHeight, rowsHeight(allVisibleAssets.length, columns, rowHeight))
+      : viewportStart + viewportHeight;
+    if (atEnd) {
+      // Re-rendering at the bottom uses the final page window.
+      iconPageNumber = Math.max(1, iconPage?.pageCount ?? 1);
+    }
     const headingHeight = 48;
     const sectionGap = 12;
     iconMountedThumbnailKeys.clear();
@@ -4879,7 +4905,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (categoryEnd >= viewportStart && categoryTop <= viewportEnd) {
         if (categoryTop > priorEnd) {
           const spacer = node("div", undefined, "pack-virtual-spacer");
-          spacer.style.height = `${categoryTop - priorEnd}px`;
+          const className = `pack-virtual-gap-${virtualRules.length}`;
+          virtualRules.push(`.${className}{height:${categoryTop - priorEnd}px}`);
+          spacer.classList.add(className);
           canvas.append(spacer);
         }
         const section = node("section", undefined, "pack-icon-section");
@@ -4904,12 +4932,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         grid.setAttribute("aria-colcount", String(columns));
         const relativeStart = Math.max(0, viewportStart - (categoryTop + headingHeight));
         const relativeEnd = Math.max(0, viewportEnd - (categoryTop + headingHeight));
-        const firstRow = Math.max(0, Math.floor(relativeStart / rowHeight) - 1);
-        const lastRow = Math.min(rows, Math.ceil(relativeEnd / rowHeight) + 1);
+        const firstRow = assets.length <= 64
+          ? 0
+          : Math.max(0, Math.floor(relativeStart / rowHeight) - 1);
+        const lastRow = assets.length <= 64 || atEnd
+          ? rows
+          : Math.min(rows, Math.ceil(relativeEnd / rowHeight) + 1);
         const firstIndex = firstRow * columns;
         const lastIndex = Math.min(assets.length, lastRow * columns);
-        grid.style.height = `${gridHeight}px`;
-        grid.style.paddingTop = `${firstRow * rowHeight + 12}px`;
+        const className = `pack-virtual-grid-${virtualRules.length}`;
+        virtualRules.push(`.${className}{height:${gridHeight}px;padding-top:${firstRow * rowHeight + 12}px}`);
+        grid.classList.add(className);
         for (let index = firstIndex; index < lastIndex; index++) {
           const asset = assets[index]!;
           const tile = node("div", undefined, `pack-icon-tile${iconMarkedAssetIds.has(asset.assetId) ? " is-marked" : ""}`);
@@ -4976,12 +5009,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const totalHeight = categoryTop;
     if (totalHeight > priorEnd) {
       const spacer = node("div", undefined, "pack-virtual-spacer");
-      spacer.style.height = `${totalHeight - priorEnd}px`;
+      const className = `pack-virtual-gap-${virtualRules.length}`;
+      virtualRules.push(`.${className}{height:${totalHeight - priorEnd}px}`);
+      spacer.classList.add(className);
       canvas.append(spacer);
     }
     if (categories.size === 0) {
       canvas.append(node("p", iconSearchQuery ? "No icons match this filter." : "No icons are in this Pack.", "pack-sheet-empty"));
     }
+    virtualStyles.textContent = virtualRules.join("");
+    canvas.prepend(virtualStyles);
     host.append(canvas);
     const activePager = node("nav", undefined, "pack-icon-pager");
     activePager.setAttribute("aria-label", "Icon pages");
@@ -7273,6 +7310,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     previewLayoutEnabled = false;
     window.removeEventListener("resize", updatePackPreviewLayout);
     window.removeEventListener("scroll", updatePackPreviewLayout, true);
+    window.removeEventListener("scroll", rerenderVirtualIcons, true);
     window.removeEventListener("focus", updatePackPreviewLayout);
     document.removeEventListener("visibilitychange", updatePackPreviewLayout);
     void options.api.setPackPreviewLayout({

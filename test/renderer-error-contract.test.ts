@@ -29,6 +29,9 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   context.projectPackBusy ??= false;
   context.storyChatExecutionMode ??= "interactive";
   context.directorDecisions ??= null;
+  context.currentProjectPackReferences ??= () => [];
+  context.getPackReferenceMessageError ??= () => null;
+  context.queueChatHistoryBottom ??= () => {};
   if (["sendChatRequest", "sendM1dReviewedPage"].includes(name)) {
     loadFunction(source, "updateChatProposalAfterSend", context);
   }

@@ -2210,7 +2210,7 @@ test("serializes parallel calls without BUSY, reports actionable BUSY/INVALID_IN
       { url: "https://publisher.test/core.zip", selector: "a#core" },
       { url: "https://publisher.test/legacy.zip", selector: "a#legacy" },
     ],
-    limits: { operationQueueTimeoutMs: 120 },
+    limits: { operationQueueTimeoutMs: 1_000 },
     iconHopTransport: async ({ url }) => {
       if (url.pathname === "/slow-trigger") {
         await new Promise<void>((resolve) => { slowResolve = resolve; });

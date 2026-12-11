@@ -14,6 +14,7 @@ import {
 import { orderedModelGroups } from "../src/renderer/composer-settings.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
 import { modelDefaultsSchema } from "../src/shared/app-settings.js";
+import { copilotSettingsSearchTerms } from "../src/renderer/custom-model-settings.js";
 import { makeTestDirectory } from "./helpers.js";
 
 type TestContext = Record<string, unknown>;
@@ -47,6 +48,14 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.rendererErrorText ??= (error: unknown) =>
+    error instanceof Error ? error.message : String(error);
+  context.isDirectorChatComposer ??= () => false;
+  context.replyToSelectedTask ??= false;
+  context.currentProjectPackReferences ??= () => [];
+  context.getPackReferenceMessageError ??= () => null;
+  context.queueChatHistoryBottom ??= () => {};
+  context.storyChatExecutionMode ??= "interactive";
   const declaration = findFunction(source, name);
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -587,7 +596,7 @@ test("a successful Copilot re-check keeps the selected model and effort for Send
   await send();
   assert.deepEqual(calls, [[
     "Make a change.", "edition-1", "model-2", "high",
-    "00000000-0000-4000-8000-000000000101", "message-1"
+    "00000000-0000-4000-8000-000000000101", "message-1", "interactive"
   ]]);
   assert.equal((sendContext.chatRequestStatus as { textContent: string }).textContent, "Response complete");
   assert.equal(sendContext.chatFailure, null);
@@ -753,6 +762,7 @@ test("model role defaults persist with validation and preserve migration fallbac
       browser: "decision-1",
       "director-worker": "endpoint/worker",
     });
+
     const reopened = new AppSettingsStore(directory.path);
     assert.deepEqual((await reopened.getModelDefaults()).defaults, {
       browser: "decision-1",
@@ -761,4 +771,30 @@ test("model role defaults persist with validation and preserve migration fallbac
   } finally {
     await directory.cleanup();
   }
+});
+
+test("Copilot settings search covers role defaults and Browser driver", () => {
+  for (const term of ["default", "browser driver", "decision", "director"]) {
+    assert.equal(copilotSettingsSearchTerms.includes(term), true);
+  }
+});
+
+test("Default models owns Browser selection and Decision setup stays visible", async () => {
+  const settings = await readFile(
+    path.join(process.cwd(), "src", "renderer", "custom-model-settings.ts"),
+    "utf8",
+  );
+  const composer = await readFile(
+    path.join(process.cwd(), "src", "renderer", "composer-settings.ts"),
+    "utf8",
+  );
+  assert.doesNotMatch(settings, /Standard \(selected\)|Browser driver: Decision-1/u);
+  assert.doesNotMatch(composer, /browser-driver-divider|onBrowserDriver/u);
+  assert.match(settings, /decision-model-endpoint/u);
+  assert.match(settings, /decision-model-deployment/u);
+  assert.match(settings, /decision-model-key/u);
+  assert.match(settings, /Pack browser steps/u);
+  assert.doesNotMatch(settings, /Pack browser_explore/u);
+  assert.match(composer, /fallbackPositions: \["above"\]/u);
+  assert.match(composer, /autoSize: true/u);
 });

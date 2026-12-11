@@ -1,16 +1,16 @@
-import { build } from "esbuild";
-import { loadPolicy } from "@open-policy-agent/opa-wasm";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import { ensureWebView2Sdk } from "./webview2-sdk.mjs";
-import { buildPackRuntime } from "./pack-build-runtime.mjs";
 
 const root = process.cwd();
 const output = resolve(root, "dist");
 
 const sdkPackage = process.platform === "win32" ? await ensureWebView2Sdk(root) : undefined;
+const { build } = await import("esbuild");
+const { loadPolicy } = await import("@open-policy-agent/opa-wasm");
+const { buildPackRuntime } = await import("./pack-build-runtime.mjs");
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });

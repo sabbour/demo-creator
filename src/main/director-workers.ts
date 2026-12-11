@@ -837,7 +837,17 @@ export class DirectorWorkerService {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await rename(temporary, file);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await rename(temporary, file);
+          break;
+        } catch (error) {
+          if (!["EPERM", "EACCES", "EBUSY"].includes(
+            (error as NodeJS.ErrnoException).code ?? "",
+          ) || attempt === 4) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+      }
     } finally {
       if (handle) await handle.close().catch(() => undefined);
       await rm(temporary, { force: true }).catch(() => undefined);

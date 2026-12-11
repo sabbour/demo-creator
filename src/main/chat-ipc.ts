@@ -148,29 +148,23 @@ export function registerChatBatchIpcHandlers(
               packReferences,
             );
       }
-      return mode === undefined
-        ? chat.sendBatchMessage(
-            message,
-            editionIds,
-            modelId,
-            expectedProjectVersion,
-            reasoningEffort,
-            references,
-            undefined,
-            undefined,
-            packReferences,
-          )
-        : chat.sendBatchMessage(
-            message,
-            editionIds,
-            modelId,
-            expectedProjectVersion,
-            reasoningEffort,
-            references,
-            undefined,
-            mode,
-            packReferences,
-          );
+      const baseArgs = [
+        message,
+        editionIds,
+        modelId,
+        expectedProjectVersion,
+        reasoningEffort,
+        references,
+      ] as const;
+      if (mode !== undefined) {
+        return packReferences === undefined
+          ? chat.sendBatchMessage(...baseArgs, undefined, mode)
+          : chat.sendBatchMessage(...baseArgs, undefined, mode, packReferences);
+      }
+      if (packReferences !== undefined) {
+        return chat.sendBatchMessage(...baseArgs, undefined, undefined, packReferences);
+      }
+      return chat.sendBatchMessage(...baseArgs);
     }
   );
   ipcMain.handle(chatBatchIpcChannels.refresh, (event, candidateId: unknown) => {

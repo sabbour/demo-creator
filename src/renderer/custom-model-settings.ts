@@ -29,12 +29,21 @@ export interface CustomModelSettingsApi {
   save(endpoint: RendererCustomEndpoint, draftKey?: string): Promise<void>;
   remove(endpointId: string): Promise<void>;
   test(endpointId: string, modelId: string, draftKey?: string): Promise<string>;
-  saveBrowserDriver?(driver: "standard" | "decision-1"): Promise<void>;
-  testDecision?(draftKey?: string): Promise<string>;
+  decision?: {
+    load(): Promise<{
+      endpoint: string;
+      deployment: string;
+      keySaved: boolean;
+    } | null>;
+    save(endpoint: string, deployment: string, draftKey?: string): Promise<{ keySaved: boolean }>;
+    test(endpoint: string, deployment: string, draftKey?: string): Promise<string>;
+  };
   setDefaultModel?(role: string, modelId: string): Promise<void>;
 }
 
 export type DefaultModelRole = "chat" | "browser" | "director-worker";
+export const copilotSettingsSearchTerms =
+  "custom model byok default models browser driver decision director worker";
 
 export function DefaultModelsSettings({
   models,
@@ -49,7 +58,7 @@ export function DefaultModelsSettings({
 }): ReactElement {
   const roles: Array<[DefaultModelRole, string, string]> = [
     ["chat", "Chat", "Pack Chat and Chief Director chats"],
-    ["browser", "Browser driver", "Pack browser_explore"],
+    ["browser", "Browser driver", "Pack browser steps"],
     ["director-worker", "Director workers", "Chief Director worker sessions"],
   ];
   const browserModels: ModelChoice[] = [
@@ -116,7 +125,9 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   let endpoints: RendererCustomEndpoint[] = [];
   let busy = false;
   let status = "";
-  let driver: "standard" | "decision-1" = "standard";
+  let decisionEndpoint = "";
+  let decisionDeployment = "";
+  let decisionKeySaved = false;
 
   const button = (label: string, action: () => Promise<void>) =>
     fluentButton(label, { disabled: busy, onClick: () => void run(action) });
@@ -240,18 +251,61 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       "Foundry Decision-1",
       "The Browser driver sends redacted page text to Foundry. It is separate from the chat model."
     );
-    const standard = button(driver === "standard" ? "Standard (selected)" : "Standard", async () => {
-      driver = "standard"; await api.saveBrowserDriver?.(driver);
+    const endpointInput = fluentInput({
+      id: "decision-model-endpoint",
+      value: decisionEndpoint,
+      placeholder: "https://resource.services.ai.azure.com",
+      disabled: busy,
     });
-    const decisionChoice = button(driver === "decision-1" ? "Browser driver (selected)" : "Browser driver: Decision-1", async () => {
-      driver = "decision-1"; await api.saveBrowserDriver?.(driver);
+    const deploymentInput = fluentInput({
+      id: "decision-model-deployment",
+      value: decisionDeployment,
+      placeholder: "Microsoft-Decision-1.1",
+      disabled: busy,
     });
-    const test = button("Test Decision-1", async () => {
-      status = await api.testDecision?.() ?? "Decision-1 is not connected yet.";
+    const keyInput = fluentInput({
+      id: "decision-model-key",
+      type: "password",
+      placeholder: decisionKeySaved ? "Replace saved key" : "API key",
+      autocomplete: "new-password",
+      disabled: busy,
     });
-    const driverRow = settingsRow("Browser driver", "Choose Standard or Foundry Decision-1 for Pack Browser work.");
-    driverRow.controls.append(standard, decisionChoice, test);
-    decision.append(driverRow.element);
+    const endpointRow = settingsRow("Endpoint URL");
+    endpointRow.controls.append(endpointInput);
+    const deploymentRow = settingsRow("Deployment or model name");
+    deploymentRow.controls.append(deploymentInput);
+    const keyRow = settingsRow("API key");
+    keyRow.controls.append(keyInput);
+    decision.append(endpointRow.element, deploymentRow.element, keyRow.element);
+    const keyStatus = document.createElement("p");
+    keyStatus.className = "settings-status";
+    keyStatus.textContent = decisionKeySaved ? "Key saved." : "No key saved.";
+    decision.append(keyStatus);
+    const actions = document.createElement("div");
+    actions.className = "section-actions";
+    actions.append(
+      button("Save", async () => {
+        const endpoint = endpointInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        const deployment = deploymentInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        const key = keyInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        if (!endpoint || !deployment) throw new Error("Enter an endpoint URL and deployment name.");
+        const saved = await api.decision?.save(endpoint, deployment, key || undefined);
+        decisionEndpoint = endpoint;
+        decisionDeployment = deployment;
+        decisionKeySaved = saved?.keySaved ?? decisionKeySaved;
+        const keyControl = keyInput.querySelector<HTMLInputElement>("input");
+        if (keyControl) keyControl.value = "";
+        status = "Decision-1 connection saved.";
+      }),
+      button("Test connection", async () => {
+        const endpoint = endpointInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        const deployment = deploymentInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        const key = keyInput.querySelector<HTMLInputElement>("input")?.value.trim() ?? "";
+        status = await api.decision?.test(endpoint, deployment, key || undefined) ??
+          "Decision-1 is not connected yet.";
+      }),
+    );
+    decision.append(actions);
     if (status) {
       const message = document.createElement("p");
       message.className = "settings-status";
@@ -263,6 +317,12 @@ export function customModelSettings(api: CustomModelSettingsApi): {
   };
   const refresh = async () => {
     endpoints = await api.list();
+    const connection = await api.decision?.load();
+    if (connection) {
+      decisionEndpoint = connection.endpoint;
+      decisionDeployment = connection.deployment;
+      decisionKeySaved = connection.keySaved;
+    }
     render();
   };
   render();

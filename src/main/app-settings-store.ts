@@ -65,17 +65,38 @@ function code(error: unknown): string | undefined {
   return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
-function migrateCustomModelAuth(raw: unknown): { value: unknown; changed: boolean } {
-  if (!isRecord(raw) || !Array.isArray(raw.customModelEndpoints)) {
+function migrateCustomModelSettings(raw: unknown): { value: unknown; changed: boolean } {
+  if (!isRecord(raw)) {
     return { value: raw, changed: false };
   }
   let changed = false;
-  const endpoints = raw.customModelEndpoints.map((endpoint) => {
-    if (!isRecord(endpoint) || endpoint.auth !== "entra") return endpoint;
+  let endpoints = raw.customModelEndpoints;
+  if (Array.isArray(endpoints)) {
+    endpoints = endpoints.map((endpoint) => {
+      if (!isRecord(endpoint) || endpoint.auth !== "entra") return endpoint;
+      changed = true;
+      return { ...endpoint, auth: "apiKey" };
+    });
+  }
+  let defaults = raw.modelDefaults;
+  if ((!isRecord(defaults) || defaults.browser === undefined) &&
+      (raw.packBrowserDriver === "standard" || raw.packBrowserDriver === "decision-1")) {
     changed = true;
-    return { ...endpoint, auth: "apiKey" };
-  });
-  return { value: changed ? { ...raw, customModelEndpoints: endpoints } : raw, changed };
+    defaults = {
+      ...(isRecord(defaults) ? defaults : {}),
+      browser: raw.packBrowserDriver,
+    };
+  }
+  return {
+    value: changed
+      ? {
+          ...raw,
+          ...(Array.isArray(endpoints) ? { customModelEndpoints: endpoints } : {}),
+          ...(isRecord(defaults) ? { modelDefaults: defaults } : {}),
+        }
+      : raw,
+    changed,
+  };
 }
 
 function validateSettingsDocument(raw: unknown): DocumentV2 {
@@ -122,8 +143,13 @@ function validateSettingsDocument(raw: unknown): DocumentV2 {
     ? packBrowserDriverSchema.parse(raw.packBrowserDriver)
     : undefined;
   const parsedModelDefaults = raw.modelDefaults !== undefined
-    ? modelDefaultsSchema.parse(raw.modelDefaults)
-    : undefined;
+    ? modelDefaultsSchema.parse({
+        ...(parsedDriver !== undefined ? { browser: parsedDriver } : {}),
+        ...modelDefaultsSchema.parse(raw.modelDefaults),
+      })
+    : parsedDriver !== undefined
+      ? { browser: parsedDriver }
+      : undefined;
   return {
     schemaVersion: 2,
     ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
@@ -166,7 +192,7 @@ export class AppSettingsStore {
         const bytes = await readFile(this.file);
         if (bytes.length > maxBytes) throw new Error();
         const parsedRaw: unknown = JSON.parse(bytes.toString("utf8"));
-        const migration = migrateCustomModelAuth(parsedRaw);
+        const migration = migrateCustomModelSettings(parsedRaw);
         const rawVersion = isRecord(migration.value) ? migration.value.schemaVersion : undefined;
         document = validateSettingsDocument(migration.value);
         upgrade ||= migration.changed;

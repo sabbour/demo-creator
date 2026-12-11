@@ -111,6 +111,33 @@ async function openGrid(page: Page, simulateStyleAttributes: boolean) {
         if (key.startsWith("on")) return () => () => {};
         return async (request: { assetId?: string }) => {
           if (key === "getPackIconCollection") return snapshot;
+          if (key === "pagePackIconCollection") {
+            return {
+              workspaceId: snapshot.workspaceId,
+              revision: snapshot.revision,
+              list: "active",
+              page: 1,
+              pageCount: 1,
+              total: snapshot.assets.length,
+              pageStart: 1,
+              pageEnd: snapshot.assets.length,
+              rows: snapshot.assets.map((asset) => ({
+                assetId: asset.assetId,
+                name: asset.name,
+                displayName: asset.name.replace(/\.svg$/u, ""),
+                category: asset.category,
+                imageHash: asset.receipt.sha256,
+                mime: asset.mime,
+                selected: asset.selected,
+              })),
+              safetyRows: [],
+              categories: Array.from({ length: 30 }, (_, index) => ({
+                name: `Category ${String(index).padStart(2, "0")}`,
+                count: Math.ceil(snapshot.assets.length / 30),
+              })),
+              validMarkedAssetIds: [],
+            };
+          }
           if (key.startsWith("list")) return [];
           if (key === "previewPackIcon") return { handleId: request.assetId };
           if (key === "readPackIconPreview") return { mime: "image/svg+xml", bytes: svg };
@@ -128,6 +155,7 @@ async function openGrid(page: Page, simulateStyleAttributes: boolean) {
       },
     });
     const scrollHost = document.querySelector<HTMLElement>(".pack-creator-host")!;
+    scrollHost.style.setProperty("overflow-y", "auto");
     const host = scrollHost.firstElementChild as HTMLElement;
     (window as unknown as { packGrid: { mountPackCreator: Function } }).packGrid.mountPackCreator(host, {
       api: stub(),
@@ -156,6 +184,13 @@ async function openGrid(page: Page, simulateStyleAttributes: boolean) {
     };
 
     const opened = await waitFor(() => tilesInView().length > 0, 30_000);
+    if (simulateStyleAttributes) {
+      const grid = document.querySelector<HTMLElement>(".pack-contact-sheet-grid");
+      grid?.setAttribute("style", "height: 120px;");
+      for (const style of Array.from(document.querySelectorAll<HTMLStyleElement>(".pack-contact-sheet-canvas > style"))) {
+        style.remove();
+      }
+    }
     const mountedAtOpen = document.querySelectorAll(".pack-icon-tile").length;
     const scrollHeight = scrollHost.scrollHeight;
     const clientHeight = scrollHost.clientHeight;

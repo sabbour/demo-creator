@@ -1296,8 +1296,8 @@ function createIconRunBinding(
 }
 
 const packIconRunProgressSchemaV1 = z.strictObject({
-  completed: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
-  total: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+  completed: z.number().int().min(1).max(10_000),
+  total: z.number().int().min(1).max(10_000),
 }).refine((value) => value.completed <= value.total);
 
 async function runIconEntrypoint(

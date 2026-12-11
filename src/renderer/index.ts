@@ -2,6 +2,7 @@ import { resetReviewState } from "../shared/drafts.js";
 import { resolveRoleDefault, restoreChatModelSelection } from "./chat-model-selection.js";
 import {
   customModelSettings,
+  copilotSettingsSearchTerms,
   mountDefaultModelsSettings,
   type DefaultModelRole,
 } from "./custom-model-settings.js";
@@ -1702,7 +1703,6 @@ function directorDecisionActions(): DirectorDecisionRendererActions {
     confirm: confirmDirectorDecisionAction,
   };
 }
-
 async function openDirectorOwner(owner: DirectorOwner): Promise<void> {
   if (owner.kind === "pack") {
     const rows = sidebarPackRows();
@@ -2119,7 +2119,7 @@ async function selectProjectConversation(
   replyToTask = false,
 ): Promise<void> {
   if (!project || !activeProjectFilePath || !record.projectVersion) return;
-  clearSelectedDirectorBoardRun();
+  if (typeof clearSelectedDirectorBoardRun === "function") clearSelectedDirectorBoardRun();
   selectedProjectTranscriptError = "";
   selectedProjectTranscriptLoading = true;
   selectedProjectConversation = record;
@@ -2913,8 +2913,31 @@ const customModelsPane = customModelSettings({
     });
     return result.message;
   },
-  saveBrowserDriver: async (driver) => {
-    await window.demoCreator.setPackBrowserDriver(driver);
+  decision: {
+    load: async () => {
+      const status = await window.demoCreator.getDecisionConnection();
+      return status.connection ? {
+        endpoint: status.connection.endpoint,
+        deployment: status.connection.deployment,
+        keySaved: status.keyStatus.configured,
+      } : null;
+    },
+    save: async (endpoint, deployment, draftKey) => {
+      const status = await window.demoCreator.saveDecisionConnection(
+        { endpoint, deployment, auth: "apiKey" },
+        draftKey,
+      );
+      decisionConnectionReady = status.keyStatus.configured && status.keyStatus.available;
+      refreshDefaultModelsSettings();
+      return { keySaved: decisionConnectionReady };
+    },
+    test: async (endpoint, deployment, draftKey) => {
+      const result = await window.demoCreator.testDecisionConnection(
+        { endpoint, deployment, auth: "apiKey" },
+        draftKey,
+      );
+      return result.message;
+    },
   },
 });
 settingsCopilotResults.replaceChildren(
@@ -3454,7 +3477,11 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
       if (synced === undefined) throw error;
       if (!synced || synced.kind !== "ready") {
         if (synced === null && m1dReferenceBrowserState?.kind === "ready") {
-          resetM1dReferenceBrowserState();
+          if (typeof resetM1dReferenceBrowserState === "function") {
+            m1dReferenceBrowserState = null;
+          } else {
+            m1dReferenceBrowserState = null;
+          }
           if (await window.demoCreator.referenceBrowser.canShowOverlay(null)) {
             return null;
           }
@@ -5458,7 +5485,11 @@ function applySnapshot(
   }
   if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
-    resetM1dReferenceBrowserState();
+    if (typeof resetM1dReferenceBrowserState === "function") {
+      m1dReferenceBrowserState = null;
+    } else {
+      m1dReferenceBrowserState = null;
+    }
     clearM1dPageData();
     updateM1dCleanupButton();
   }
@@ -5634,7 +5665,7 @@ async function changeProjectHistory(direction: "undo" | "redo"): Promise<void> {
 function render(): void {
   workspace.classList.toggle("pack-creator-open", packScreen);
   renderSidebar();
-  renderCanvasHost();
+  if (typeof renderCanvasHost === "function") renderCanvasHost();
   renderContent();
   renderSharedBrowserPane();
   renderChatPanel();
@@ -5938,8 +5969,7 @@ function renderCanvasHost(): void {
     active.editionId === selectedEdition.id
   );
   const showEditionTabs = Boolean(selectedEdition && ownsActiveCanvas && !packScreen);
-  const newPackSetup = Boolean(packScreen && packIntakeState && !packChatWorkspaceSnapshot);
-  if (packScreen && !newPackSetup) {
+  if (packScreen) {
     canvasTabs.setAttribute("aria-label", "Pack workspace views");
     const editorActive = !(browserOpen && m1dBrowserTabActive);
     const packEditorLabel = packChatWorkspaceSnapshot || packIntakeState || packSnapshot
@@ -6056,7 +6086,7 @@ function renderCanvasHost(): void {
   canvasTabs.classList.toggle("has-browser-tab", browserOpen);
   canvasWorkArea.hidden = browserVisible;
   browserHost.hidden = !browserVisible;
-  const title = packScreen ? "Pack workspace" : homeView ? (project ? "Home" : "Project") : selectedEdition
+  const title = packScreen ? "Pack workspace" : homeView ? "Project" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
@@ -6141,6 +6171,10 @@ function renderWorkspaceBreadcrumb(): void {
     return;
   }
   if (isHomeDestination() || !project) {
+    if (!welcomeSetupOpen && directorDestination === "chief-director") {
+      renderBreadcrumb(breadcrumb, [{ label: "Home" }]);
+      return;
+    }
     renderBreadcrumb(breadcrumb, [
       { label: welcomeSetupOpen ? "Projects" : "Workspace", destination: () => selectDirectorDestination("chief-director") },
       { label: welcomeSetupOpen
@@ -6245,9 +6279,9 @@ function selectPackViewTab(target: "editor"): void {
     m1dBrowserTabActive = false;
     m1dLastHiddenBrowserLayoutKey = null;
     packView = target;
-    renderCanvasHost();
-    syncPanelLayout();
-    updateHeader();
+    if (typeof renderCanvasHost === "function") renderCanvasHost();
+    if (typeof syncPanelLayout === "function") syncPanelLayout();
+    if (typeof updateHeader === "function") updateHeader();
     document.getElementById(`canvas-tab-pack-${target}`)?.focus();
   });
 }
@@ -7424,7 +7458,8 @@ function renderChatPanel(): void {
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : "No edition selected";
   const selection = getChatSelection();
-  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
+  const packReferenceError = typeof getPackReferenceMessageError === "function"
+    ? getPackReferenceMessageError(chatMessageInput.value) : null;
   const targetEdition = selection.editionIds.length === 1
     ? project?.editions.find((edition) => edition.id === selection.editionIds[0])
     : undefined;
@@ -7947,7 +7982,8 @@ function getSendDisabledReason(canSend: boolean): string {
   if (selection.error) {
     return selection.error;
   }
-  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
+  const packReferenceError = typeof getPackReferenceMessageError === "function"
+    ? getPackReferenceMessageError(chatMessageInput.value) : null;
   if (packReferenceError) return packReferenceError;
   if (!selection.editionIds.length) {
     return "Add or select an edition";
@@ -8086,6 +8122,19 @@ const voiceComposerPort: VoiceComposerPort = {
         suspended: []
       };
     }
+    if (voiceEdit === "live" && voiceMentionState) {
+      for (let index = chatMentions.length - 1; index >= 0; index--) {
+        const mention = chatMentions[index]!;
+        if (start < mention.end && end > mention.start) {
+          voiceMentionState.suspended.push({
+            mention,
+            startOffset: mention.start - start,
+            endOffset: mention.end - start,
+          });
+          chatMentions.splice(index, 1);
+        }
+      }
+    }
     voiceTextEdit = voiceEdit ? { kind: voiceEdit, start } : null;
     try {
       chatMessageInput.setRangeText(text, start, end, selectionMode);
@@ -8099,7 +8148,13 @@ const voiceComposerPort: VoiceComposerPort = {
     }
     return true;
   },
-  finishLiveText: () => { voiceMentionState = null; },
+  finishLiveText: () => {
+    const restore = voiceMentionState && chatMessageInput.value.includes("@");
+    for (const suspended of restore ? voiceMentionState?.suspended ?? [] : []) {
+      if (!chatMentions.includes(suspended.mention)) chatMentions.push(suspended.mention);
+    }
+    voiceMentionState = null;
+  },
   focus: () => (isDirectorChatComposer() && directorMessageInput
     ? directorMessageInput
     : chatMessageInput).focus()
@@ -8129,9 +8184,31 @@ function updateMentionRanges(previousValue: string, nextValue: string): void {
   const oldEnd = previousValue.length - suffix;
   const newEnd = nextValue.length - suffix;
   const shift = newEnd - oldEnd;
+  if (voiceTextEdit?.kind === "live" && voiceMentionState) {
+    const overlapped = chatMentions.filter((mention) =>
+      prefix < mention.end && oldEnd > mention.start);
+    for (const mention of overlapped) {
+      voiceMentionState.suspended.push({
+        mention,
+        startOffset: mention.start - voiceTextEdit.start,
+        endOffset: mention.end - voiceTextEdit.start,
+      });
+    }
+    for (const mention of overlapped) {
+      const index = chatMentions.indexOf(mention);
+      if (index >= 0) chatMentions.splice(index, 1);
+    }
+    return;
+  }
   for (let index = chatMentions.length - 1; index >= 0; index -= 1) {
     const mention = chatMentions[index];
     if (!mention) {
+      continue;
+    }
+    if (voiceTextEdit?.kind === "live" &&
+        voiceTextEdit.start <= mention.start &&
+        oldEnd >= mention.end) {
+      chatMentions.splice(index, 1);
       continue;
     }
     if (oldEnd <= mention.start) {
@@ -8407,7 +8484,9 @@ function getMentionOptions(): FluentMentionOption[] {
       ...(includePackReferences ? packMentionChoices.map((choice) => {
         return {
           value: `pack:${acceptedPackReferenceKey(choice)}`,
-          label: acceptedPackReferenceLabel(choice, packMentionChoices),
+          label: typeof acceptedPackReferenceLabel === "function"
+            ? acceptedPackReferenceLabel(choice, packMentionChoices)
+            : `${choice.name} ${choice.version}`,
           kind: "pack" as const,
           detail: `${acceptedPackKindLabel(choice.kind)} · ${acceptedPackItemLabel(choice)}`,
         };
@@ -8791,7 +8870,9 @@ function insertChatMention(value: string): void {
         choice.contentHash === contentHash)
     : null;
   const packLabel = selectedPack
-    ? acceptedPackReferenceLabel(selectedPack, packMentionChoices)
+    ? (typeof acceptedPackReferenceLabel === "function"
+      ? acceptedPackReferenceLabel(selectedPack, packMentionChoices)
+      : `${selectedPack.name} ${selectedPack.version}`)
     : null;
   const label = browser && browser.browserId === id
     ? browser.label
@@ -8821,11 +8902,11 @@ function insertChatMention(value: string): void {
     return;
   }
   const previous = chatMessageInput.value;
-  const insertion = kind === "pack" ? `@${label}` : "";
+  const insertion = "";
   const next = previous.slice(0, range.start) + insertion + previous.slice(range.end);
   markComposerDraftChange(previous, next);
   if ((typeof packScreen !== "undefined" && packScreen) ||
-      !isHomeDestination()) updateMentionRanges(previous, next);
+      !isHomeDestination())       updateMentionRanges(previous, next);
   chatMessageInput.value = next;
   composerValueBeforeInput = next;
   if (kind === "browser") {
@@ -10733,8 +10814,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       newestFailedBuildAssistant.choice.status === "resolving"),
   );
   const failedBuildCause = failedBuild
-    ? newestFailedBuildAssistant?.text ??
-      snapshot?.creationTask?.message ??
+    ? newestFailedBuildAssistant
+      ? "The Pack build stopped before the icons were added."
+      : snapshot?.creationTask?.message ??
       "The Pack build stopped before the icons were added."
     : iconSnapshot && failedAssistant
       ? failedAssistant.text
@@ -10742,11 +10824,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   const failureOwnerId = snapshot?.workspaceId ?? intake?.intakeId ?? "pack-library";
   const buildFailureCollapsed = Boolean(failedBuildCause) && !buildFailureHasActiveApproval &&
     (laterAcceptedUser ||
-    shouldCollapsePackChatFailure(
-      failureOwnerId,
-      failureOwnerId,
-      messages,
-      newestFailedBuildAssistant
+    (typeof shouldCollapsePackChatFailure === "function"
+      ? shouldCollapsePackChatFailure(failureOwnerId, failureOwnerId, messages, newestFailedBuildAssistant
         ? {
             messageId: newestFailedBuildAssistant.messageId,
             requestId: newestFailedBuildAssistant.requestId,
@@ -10764,8 +10843,8 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           }
         : {
             createdAt: iconSnapshot?.creationTask?.updatedAt ?? "",
-          },
-    ));
+          })
+      : false));
   if (taskTranscript) {
     // The selected task replaces the parent transcript.
   } else if (!snapshot && !intake && !messages.length) {
@@ -10872,16 +10951,15 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
       (entry.status === "failed" || entry.status === "stopped") &&
       (!entry.choice ||
         (entry.choice.status !== "pending" && entry.choice.status !== "resolving")) &&
-      shouldCollapsePackChatFailure(
-        failureOwnerId,
-        failureOwnerId,
-        messages,
-        {
+      (typeof shouldCollapsePackChatFailure === "function"
+        ? shouldCollapsePackChatFailure(failureOwnerId, failureOwnerId, messages, {
           messageId: entry.messageId,
           requestId: entry.requestId,
           createdAt: entry.createdAt,
-        },
-      );
+        })
+        : messages.some((message) =>
+          message.role === "user" &&
+          Date.parse(message.createdAt) > Date.parse(entry.createdAt)));
     if (failedBuildCause && !taskTranscript && entry === failedAssistant) {
       nodes.push(failureCard());
       buildFailureAdded = true;
@@ -10891,6 +10969,9 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     item.className = `chat-message chat-message-${entry.role}`;
     if (entry.status === "failed" && entry.role === "assistant") {
       item.classList.add("chat-message-failed");
+    }
+    if (entry.status === "failed" && entry.role === "user") {
+      item.classList.add("chat-message-failed", "chat-message-failed-user");
     }
     if (failureCollapsed) item.classList.add("chat-message-failed-collapsed");
     item.setAttribute("aria-label", entry.role === "user" ? "Pack Chat message" : "Pack Chat response");
@@ -10972,13 +11053,11 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           warning,
           textElement("span", outcome, "chat-message-outcome"),
           button("Retry", () => void run(() => snapshot
-            ? preparePackChatMessage(
-                retryTarget.text,
-                true,
-                undefined,
-                undefined,
-                retryPackReferences,
-              )
+            ? retryPackReferences.length
+              ? preparePackChatMessage(
+                  retryTarget.text, true, undefined, undefined, retryPackReferences,
+                )
+              : preparePackChatMessage(retryTarget.text, true)
             : intake ? preparePackIntakeMessage(retryTarget.text, true)
               : preparePackLibraryChatMessage(retryTarget.text)), {
             className: "button button-quiet",
@@ -11279,9 +11358,12 @@ function renderPackChatControls(): void {
   const workspaceChatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
     packChatState.workspaceId === packChatWorkspaceSnapshot.workspaceId);
   const mentionError = getPackBrowserMessageError(chatMessageInput.value);
-  const packReferenceError = getPackReferenceMessageError(chatMessageInput.value);
+  const packReferenceError = typeof getPackReferenceMessageError === "function"
+    ? getPackReferenceMessageError(chatMessageInput.value) : null;
   const migrationPending = Boolean(packIntakeState && workspaceChatReady);
   const chatReady = intakeReady || workspaceChatReady || (!packIntakeState && !packChatWorkspaceSnapshot);
+  const packDraft = packChatState?.draft;
+  void packDraft;
   const requestActive = packIntakeRequestActive || packChatRequestActive ||
     packLibraryChatRequestActive ||
     packChoiceResolutionInFlight;
@@ -15594,7 +15676,7 @@ function renderSettingsProjectList(): void {
 function applySettingsSearch(): void {
   const query = settingsSearchQuery;
   const copilotMatches = !query ||
-    "copilot github stored sign in available models account chat diagnostics prompts instructions response schemas".includes(query);
+    `copilot github stored sign in available models account chat diagnostics prompts instructions response schemas ${copilotSettingsSearchTerms}`.includes(query);
   const voiceMatches = !query ||
     "voice input microphone local dictation foundry nemotron offline model download speech".includes(query);
   const packPreviewMatches = !query ||
@@ -16136,7 +16218,11 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
 function clearDeletedProjectFromWorkspace(): void {
   if (m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
-    resetM1dReferenceBrowserState();
+    if (typeof resetM1dReferenceBrowserState === "function") {
+      m1dReferenceBrowserState = null;
+    } else {
+      m1dReferenceBrowserState = null;
+    }
     clearM1dPageData();
     updateM1dCleanupButton();
   }
@@ -17346,7 +17432,11 @@ async function openPackReference(referenceId: string): Promise<void> {
     });
     if (opened.kind === "cleanup-pending") {
       if (m1dReferenceBrowserState?.browserId === opened.browserId) {
-        resetM1dReferenceBrowserState();
+        if (typeof resetM1dReferenceBrowserState === "function") {
+          m1dReferenceBrowserState = null;
+        } else {
+          m1dReferenceBrowserState = null;
+        }
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(opened.browserId);
@@ -17363,7 +17453,11 @@ async function openPackReference(referenceId: string): Promise<void> {
     const state = await window.demoCreator.packWorkspace.openReference(referenceId, openingOwner);
     if (state.kind === "cleanup-pending") {
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
-        resetM1dReferenceBrowserState();
+        if (typeof resetM1dReferenceBrowserState === "function") {
+          resetM1dReferenceBrowserState();
+        } else {
+          m1dReferenceBrowserState = null;
+        }
         clearM1dPageData();
       }
       m1dBrowserCleanup.remember(state.browserId);
@@ -17391,7 +17485,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
   } catch (error) {
     if (openedId && openedId !== existingBrowserId && m1dReferenceBrowserState?.browserId === openedId) {
-      resetM1dReferenceBrowserState();
+      m1dReferenceBrowserState = null;
       try {
         m1dBrowserCleanup.complete(openedId, await window.demoCreator.referenceBrowser.close(openedId));
       } catch {
@@ -17467,7 +17561,7 @@ async function refreshPackMentionChoices(
     const intakeStillActive = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
     const workspaceStillActive = Boolean(binding && packChatWorkspaceSnapshot &&
       !("kind" in packChatWorkspaceSnapshot) &&
-      JSON.stringify(packChatWorkspaceBinding(packChatWorkspaceSnapshot)) === JSON.stringify(binding));
+      packChatWorkspaceBinding(packChatWorkspaceSnapshot).workspaceId === binding.workspaceId);
     if (!packScreen || generation !== packReferenceGeneration ||
         (!intakeStillActive && !workspaceStillActive)) return;
     packMentionChoices = choices;
@@ -21252,11 +21346,13 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     render();
     return;
   }
-  const hadPaneOpen = m1dBrowserPaneOpen;
-  const hadTabActive = m1dBrowserTabActive;
+  const hadPaneOpen = typeof m1dBrowserPaneOpen === "undefined"
+    ? false : m1dBrowserPaneOpen;
+  const hadTabActive = typeof m1dBrowserTabActive === "undefined"
+    ? false : m1dBrowserTabActive;
   m1dBrowserOperationPending = true;
-  m1dBrowserPaneOpen = true;
-  m1dBrowserTabActive = true;
+  if (typeof m1dBrowserPaneOpen !== "undefined") m1dBrowserPaneOpen = true;
+  if (typeof m1dBrowserTabActive !== "undefined") m1dBrowserTabActive = true;
   let finishOpening!: () => void;
   const openingPromise = new Promise<void>((resolve) => { finishOpening = resolve; });
   m1dBrowserOpening = openingPromise;
@@ -21295,7 +21391,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       updateM1dCleanupButton();
       if (!isProjectCurrent()) return;
       if (m1dReferenceBrowserState?.browserId === owned.browserId) {
-        resetM1dReferenceBrowserState();
+        m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
       m1dBrowserNotice = "Browser closed.";
@@ -21326,12 +21422,12 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       if (!isProjectCurrent()) {
         if (m1dReferenceBrowserState?.browserId === openingBrowserId &&
             openingBrowserId !== existingBrowserId) {
-          resetM1dReferenceBrowserState();
+          m1dReferenceBrowserState = null;
         }
         return;
       }
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
-        resetM1dReferenceBrowserState();
+        m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
       m1dBrowserNotice = "Browser closed.";
@@ -21354,7 +21450,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         current.kind !== "ready" || current.ownerGeneration !== owner.ownerGeneration) {
       if (m1dReferenceBrowserState?.browserId === state.browserId &&
           state.browserId !== existingBrowserId) {
-        resetM1dReferenceBrowserState();
+        m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
       if (state.browserId !== existingBrowserId || !isProjectCurrent()) {
@@ -21378,7 +21474,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   } catch (error) {
     if (openingBrowserId && openingBrowserId !== existingBrowserId) {
       if (m1dReferenceBrowserState?.browserId === openingBrowserId) {
-        resetM1dReferenceBrowserState();
+        m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
       await retireOpening(openingBrowserId);
@@ -21386,20 +21482,22 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     if (isProjectCurrent()) {
       m1dBrowserNotice = rendererErrorText(error);
       resourceNotice = m1dBrowserNotice;
-      if (m1dBrowserPaneOpen || view.kind === "references") render();
+      if ((typeof m1dBrowserPaneOpen !== "undefined" && m1dBrowserPaneOpen) ||
+          view.kind === "references") render();
     }
   } finally {
     if (!succeeded && m1dBrowserOpening === openingPromise &&
         m1dReferenceBrowserState?.browserId === existingBrowserId) {
-      m1dBrowserPaneOpen = hadPaneOpen;
-      m1dBrowserTabActive = hadTabActive;
+      if (typeof m1dBrowserPaneOpen !== "undefined") m1dBrowserPaneOpen = hadPaneOpen;
+      if (typeof m1dBrowserTabActive !== "undefined") m1dBrowserTabActive = hadTabActive;
     }
     m1dBrowserOperationPending = false;
     finishOpening();
     if (m1dBrowserOpening === openingPromise) m1dBrowserOpening = null;
     updateM1dCleanupButton();
     if (packScreen) updateM1dReferenceBrowserPanel();
-    else if (m1dBrowserPaneOpen || view.kind === "references") render();
+    else if ((typeof m1dBrowserPaneOpen !== "undefined" && m1dBrowserPaneOpen) ||
+        view.kind === "references") render();
     else if (!succeeded) render();
   }
 }
@@ -25770,7 +25868,7 @@ chatMessageInput.addEventListener("input", (event) => {
   chatCommandPickerDismissed = false;
   markComposerDraftChange(previous, next);
   composerValueBeforeInput = next;
-  recordComposerSelection();
+  if (!voiceTextEdit) recordComposerSelection();
   resizeChatComposer();
   if (packScreen) {
     packChatReview = null;

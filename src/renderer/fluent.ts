@@ -1198,7 +1198,9 @@ function FluentMentionListView({
         : option.kind === "pack" ? SquareMultipleRegular : LinkRegular;
     const type = option.kind === "edition" ? "Edition"
       : option.kind === "browser" ? "Browser"
-        : option.kind === "pack" ? "Pack" : "Reference";
+        : option.kind === "pack"
+          ? option.detail.startsWith("Component Pack") ? "Component Pack" : "Icon Pack"
+          : "Reference";
     return React.createElement(
       Option,
       {

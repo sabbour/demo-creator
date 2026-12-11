@@ -11,6 +11,11 @@ type TestFunction = (...args: unknown[]) => unknown;
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
   context.actionFormDraft ??= null;
+  context.directorDestination ??= "chief-director";
+  context.directorProjection ??= null;
+  context.isWorkspaceBusy ??= () => false;
+  context.directorNavigation ??= [];
+  context.m1dViewportMenuOverlayTokens ??= new Set();
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name
@@ -126,6 +131,8 @@ test("SDK canvas navigation acknowledges guarded local application only", async 
     chatSelectedEditionId: "",
     canvasReturnFocusId: "",
     packScreen: false,
+    directorNavigation: [{ id: "chief-director", label: "Chief Director" }],
+    directorDestination: "chief-director",
     welcomeSetupOpen: false,
     canvasOpeners: new Map(),
     document: { getElementById: () => null },
@@ -275,7 +282,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
 
   render();
   assert.equal(nodeText(canvasBreadcrumb), "Home");
-  assert.equal(canvasTitle.textContent, "Welcome");
+  assert.equal(canvasTitle.textContent, "Project");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
 

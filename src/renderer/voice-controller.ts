@@ -398,6 +398,16 @@ export class LocalVoiceController {
     if (pending) {
       if (!sameComposer(pending.captured, snapshot)) {
         this.pendingRestoration = null;
+        this.composer.insertPlainText(
+          pending.captured.text.slice(
+            pending.captured.selectionStart,
+            pending.captured.selectionEnd,
+          ),
+          pending.insertion.start,
+          pending.insertion.end,
+          "preserve",
+          "restore"
+        );
         this.composer.finishLiveText?.();
       } else {
         updateLiveInsertion(pending.insertion, snapshot);
@@ -646,6 +656,7 @@ export class LocalVoiceController {
     if (this.activeJob !== job || this.localRun !== job.localRun) return;
     if (inserted) {
       this.liveInsertion = null;
+      this.composer.finishLiveText?.();
       this.composer.focus();
       this.clearJob(job);
       this.current = { phase: "idle" };
@@ -667,7 +678,7 @@ export class LocalVoiceController {
     const insertion = this.liveInsertion;
     const snapshot = this.composer.snapshot();
     if (!captured || !insertion || !sameTarget(captured, snapshot)) return false;
-    updateLiveInsertion(insertion, snapshot);
+    if (!this.writingTranscript) updateLiveInsertion(insertion, snapshot);
     if (insertion.invalidated || snapshot.composing) return false;
 
     const replacement = text
@@ -677,6 +688,8 @@ export class LocalVoiceController {
       return false;
     }
     if (insertion.text === replacement || (insertion.text === null && !text)) return true;
+    insertion.invalidated = false;
+    insertion.damaged = false;
     this.writingTranscript = true;
     let inserted: boolean;
     try {
@@ -693,6 +706,8 @@ export class LocalVoiceController {
     insertion.observedDraft = updated.text;
     insertion.draftRevision = updated.draftRevision;
     insertion.selectionRevision = updated.selectionRevision;
+    insertion.invalidated = false;
+    insertion.damaged = false;
     if (!sameTarget(captured, updated)) {
       void this.onTargetChanged();
       return false;
@@ -727,6 +742,7 @@ export class LocalVoiceController {
         "preserve",
         "restore"
       );
+      this.composer.finishLiveText?.();
     } finally {
       this.writingTranscript = false;
     }
@@ -934,8 +950,11 @@ function sameComposer(
 }
 
 function updateLiveInsertion(insertion: LiveInsertion, snapshot: VoiceComposerSnapshot): void {
+  const ownCaret = insertion.text !== null &&
+    snapshot.selectionStart === insertion.end &&
+    snapshot.selectionEnd === insertion.end;
   if (snapshot.draftRevision !== insertion.draftRevision ||
-      snapshot.selectionRevision !== insertion.selectionRevision ||
+      snapshot.selectionRevision !== insertion.selectionRevision && !ownCaret ||
       snapshot.text !== insertion.observedDraft) {
     insertion.invalidated = true;
   }

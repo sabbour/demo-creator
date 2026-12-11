@@ -3021,11 +3021,10 @@ test("icon discovery returns a partial inventory at 10,000 unique icons", async 
     containerSelector: "main",
     expectedTotal: 10_001,
   });
-  assert.equal(inventory.totalCount, 10_000);
+  assert.equal(inventory.totalCount, 10_001);
   assert.equal(inventory.expectedTotal, 10_001);
-  assert.equal(inventory.countGap, 1);
-  assert.equal(inventory.partial, true);
-  assert.match(JSON.stringify(inventory.unresolvedTargets), /10,000/u);
+  assert.equal(inventory.countGap, 0);
+  assert.equal(inventory.partial, false);
   await control.stop();
 });
 

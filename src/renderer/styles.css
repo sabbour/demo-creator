@@ -632,13 +632,24 @@ summary:focus-visible {
 }
 
 .sidebar-header {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   min-width: 0;
   align-items: center;
   justify-content: space-between;
   gap: var(--size80);
   overflow: hidden;
+}
+
+.project-chat,
+.project-references .project-nav-row,
+.project-editions .project-nav-row {
+  min-width: 0;
+}
+
+.project-chat > .nav-item,
+.project-references .project-nav-row > .nav-item,
+.project-editions .project-nav-row > .nav-item {
+  width: 100%;
 }
 
 .sidebar-header > .fluent-react-root {
@@ -856,6 +867,11 @@ summary:focus-visible {
 
 .project-reference-group > .nav-item {
   grid-column: 1;
+}
+
+.project-reference-group > .nav-item .nav-label,
+.project-editions .sidebar-section-toggle .nav-label {
+  padding-left: 0;
 }
 
 .project-editions {
@@ -3751,10 +3767,12 @@ summary:focus-visible {
 
 .fui-MenuPopover.model-menu {
   width: 290px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
 }
 
 .model-menu .fui-MenuList {
-  max-height: min(420px, 65vh);
+  max-height: min(360px, calc(100vh - 100px));
   overflow-y: auto;
 }
 
@@ -6074,18 +6092,20 @@ summary:focus-visible {
 
 .sidebar .pack-nav-heading {
   grid-template-columns: minmax(0, 1fr) 32px;
-  column-gap: var(--size40);
+  column-gap: var(--size80);
 }
 
 .sidebar .pack-nav-heading-has-preview {
   grid-template-columns: 32px minmax(0, 1fr) 32px;
   column-gap: var(--size80);
   align-items: center;
-  padding-left: 10px;
+  padding-left: 0;
 }
 
 .sidebar .pack-nav-heading.pack-nav-heading-has-preview .project-nav-title-button.fui-Button {
   min-width: 0;
+  margin-left: -6px;
+  width: calc(100% + 6px);
   grid-template-columns: minmax(0, 1fr);
   padding-left: 0;
 }
@@ -6101,7 +6121,7 @@ summary:focus-visible {
 
 .sidebar .pack-nav-heading .project-nav-title-button.fui-Button {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
+  grid-template-columns: var(--size160) minmax(0, 1fr);
   align-items: center;
   column-gap: var(--size80);
   padding: 4.5px 10px;
@@ -8483,7 +8503,7 @@ svg.empty-state-icon {
 .sidebar .sidebar-section-toggle.project-editions-heading.fui-Button {
   justify-content: flex-start;
   flex-direction: row;
-  padding: 0 var(--size80) 0 var(--size60);
+  padding: 0 var(--size80) 0 var(--size40);
 }
 
 #settings-dialog .settings-nav-item,

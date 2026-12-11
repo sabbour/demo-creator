@@ -274,6 +274,7 @@ test("workspace handoff consumes snapshot and migrated Chat together", async () 
   };
   let opened = false;
   const context = {
+    bindPackConversationWorkspace: () => {},
     packReferenceGeneration: 0,
     packChoiceFocusId: null,
     packIntakeState: { intakeId: "intake-1", revision: 3 },
@@ -376,6 +377,7 @@ test("choice result invalidates an older workspace Chat load", async () => {
     browserEpoch: null,
   };
   const context = {
+    bindPackConversationWorkspace: () => {},
     packReferenceGeneration: 0,
     packChoiceFocusId: null,
     packChoiceResolutionInFlight: true,
@@ -460,6 +462,8 @@ test("a stale Pack owner rejection does not show a Chat notice", async () => {
     references: [],
   };
   const context = {
+    chatMessageInput: { value: "" },
+    bindPackConversationWorkspace: () => {},
     packReferenceGeneration: 0,
     packIntakeState: null,
     packIntakeReview: null,
@@ -539,6 +543,7 @@ test("workspace snapshots rebind an in-flight intake choice to workspace Stop", 
   const tracked: unknown[] = [];
   let opened = 0;
   const context = {
+    bindPackConversationWorkspace: () => {},
     packChoiceResolutionInFlight: true,
     packChoiceActiveRequestId: "choice-request-1",
     packIntakeState: { intakeId: "intake-1", revision: 2 },

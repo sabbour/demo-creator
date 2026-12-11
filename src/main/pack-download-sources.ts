@@ -1468,7 +1468,8 @@ export class PackDownloadSourceService {
       const displayName = safeDownloadDisplayName(parsedTarget.href, args.format);
 
       if (!this.options.fileDownloadSandbox) {
-        if (this.options.hostDownloadForTests) {
+        if (this.options.hostDownloadForTests ||
+            this.options.browserHost.getDownloadTransportOptions?.(window)?.iconHopTransport) {
           const transport = this.options.browserHost.getDownloadTransportOptions?.(window) ?? {};
           const result = await this.downloadWithRedirects({
             initialUrl: matchedLink.matchedUrl,
@@ -1512,6 +1513,25 @@ export class PackDownloadSourceService {
             throw new PackDownloadSourceError("FILE_TYPE_UNSUPPORTED", "The downloaded file is invalid.");
           }
           const finalParsed = new URL(result.finalUrl);
+          const currentPage = this.options.browserHost.getPackDownloadPageContext(window, args.tabId);
+          if (currentPage.denied || !currentPage.approved) {
+            await this.safeDeleteEntry(tempPath).catch(() => undefined);
+            throw new PackDownloadSourceError("SITE_DENIED", "This site is not allowed for this Pack.", {
+              host: new URL(currentPage.origin).hostname,
+            });
+          }
+          this.assertBoundSiteApprovalsCurrent(window, {
+            scopeKey: pageCtx.scopeKey,
+            pageOrigin: pageCtx.origin,
+            targetOrigin,
+            targetUrl: matchedLink.matchedUrl,
+            finalOrigin: finalParsed.origin,
+            finalUrl: result.finalUrl,
+            tabId: args.tabId,
+            browserId: pageCtx.browserId,
+            shareGeneration: pageCtx.generation,
+            pageUrl: pageCtx.pageUrl,
+          });
           await rename(tempPath, finalPath);
           const record: DownloadedSourceFile = {
             fileId, workspaceId: context.workspaceId, ownerGeneration: context.ownerGeneration,

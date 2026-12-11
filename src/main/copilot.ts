@@ -1630,22 +1630,28 @@ export class CopilotService {
       resolveResult(copyCopilotUsage(this.usageSnapshot));
     };
     this.invalidateUsageWait = () => finish(copyCopilotUsage(this.usageSnapshot), true);
-    timer = setTimeout(() => {
-      if (generation !== this.usageGeneration || this.usagePromise !== result) return;
-      this.usageGeneration += 1;
-      if (!published) {
-        this.publishUsageSnapshot(this.unavailableUsage(
-          "The Copilot usage check took too long. Refresh to try again."
-        ));
-      }
-      finish(this.usageSnapshot, true);
-    }, this.requestTimeoutMs);
+    const startDeadline = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (generation !== this.usageGeneration || this.usagePromise !== result) return;
+        this.usageGeneration += 1;
+        if (!published) {
+          this.publishUsageSnapshot(this.unavailableUsage(
+            "The Copilot usage check took too long. Refresh to try again."
+          ));
+        }
+        finish(this.usageSnapshot, true);
+      }, this.requestTimeoutMs);
+    };
+    startDeadline();
     if (!owner && this.accountingSession?.disconnectFailed && previous.state === "available") {
       publishVerified(previous);
     }
     const read = owner
       ? this.readUsage(owner, generation)
-      : this.readAccountingUsage(client, runtime!, generation, previous, publishVerified);
+      : this.readAccountingUsage(
+          client, runtime!, generation, previous, publishVerified, startDeadline,
+        );
     void read.then(
       (snapshot) => finish(snapshot, published),
       (error: unknown) => {
@@ -1668,7 +1674,8 @@ export class CopilotService {
     runtime: RuntimePaths,
     generation: number,
     previousSnapshot: CopilotUsageSnapshot,
-    publishVerified: (snapshot: CopilotUsageData) => void
+    publishVerified: (snapshot: CopilotUsageData) => void,
+    restartDeadline: () => void,
   ): Promise<CopilotUsageData> {
     const previous = this.accountingSession;
     if (previous) {
@@ -1765,6 +1772,7 @@ export class CopilotService {
       }
       const owner: CopilotQuotaOwner = { client, session, clientGeneration, ownerGeneration };
       accounting.reading = true;
+      restartDeadline();
       let snapshot: CopilotUsageData;
       try {
         snapshot = await this.readUsage(owner, generation,
@@ -2076,10 +2084,12 @@ export class CopilotService {
     if (typeof description !== "string" || !description.trim()) {
       throw new Error("Add a project description before you request a draft.");
     }
-    return this.generateWithSchema(description, modelId, descriptionChatInstructions,
+    const result = await this.generateWithSchema(description, modelId, descriptionChatInstructions,
       generatedChatResponseSchema, normalizeGeneratedChatResponse, undefined, [], undefined, onMessageDelta,
       undefined, true, undefined, false, undefined, false, onActivity, undefined,
       undefined, false, undefined, projectId);
+    await this.diagnostics.flush();
+    return result;
   }
 
   async generateChat(

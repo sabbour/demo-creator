@@ -12,6 +12,7 @@ import { ProjectStore } from "../src/main/project-store.js";
 import { ProjectSettingsStore } from "../src/main/project-settings-store.js";
 import { resourceTransferInputs, windowsCopiedFiles } from "../src/main/resource-transfer.js";
 import { ChatService } from "../src/main/chat-service.js";
+import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
 import type { ResourceBlob } from "../src/shared/resources.js";
 import { applyResourceMetadata, docxMimeType } from "../src/shared/resources.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
@@ -47,9 +48,31 @@ async function fixture() {
       isAuthenticated: true, authType: "user", host: "https://github.com", login: "resource-test"
     }),
     listModels: async () => [visionModel],
+    resumeSession: async (sessionId, config) => {
+      const resumed = await client.createSession({ ...config, sessionId } as SessionConfig);
+      Object.assign(resumed, { agentTaskSession: {
+        sessionId,
+        rpc: { tasks: {
+          list: async () => ({ tasks: [] }),
+          getProgress: async () => ({}),
+          sendMessage: async () => ({ sent: true }),
+        } },
+        getEvents: async () => [],
+      } });
+      return resumed;
+    },
     createSession: async (config) => {
       sessionOptions = config;
       return {
+        ...(config.sessionId ? { agentTaskSession: {
+          sessionId: config.sessionId,
+          rpc: { tasks: {
+            list: async () => ({ tasks: [] }),
+            getProgress: async () => ({}),
+            sendMessage: async () => ({ sent: true }),
+          } },
+          getEvents: async () => [],
+        } } : {}),
         getSelectedAgent: async () => config.agent ?? null,
         getActiveAccount: async () => ({
           kind: "activeAccount",
@@ -67,6 +90,24 @@ async function fixture() {
     }
   };
   const copilot = new CopilotService(directory.path, () => client);
+  const metadata = new ChatMetadataStore(directory.path);
+  copilot.setProjectSessionPersistence({
+    binding: async (projectId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      return metadata.projectCopilotSession(context);
+    },
+    created: async (projectId, sessionId) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.markCopilotSessionCreated(context, sessionId);
+    },
+    canvases: async (projectId, sessionId, canvases, bindings) => {
+      const context = store.getOpenProjectContext();
+      assert.equal(context.project.id, projectId);
+      await metadata.updateCopilotSessionCanvases(context, sessionId, canvases, bindings);
+    },
+  });
   await copilot.check();
   const service = new ResourceService(store, settings, copilot);
   return { directory, projectDirectory, store, settings, service, copilot, client, calls,
@@ -382,6 +423,15 @@ test("native DOCX refuses changed attachment descriptors and missing SDK byte tr
       [{ ...preview.attachments![0]!, data: Buffer.from("different bytes").toString("base64") }]),
       /verified SDK byte-attachment route/);
     f.client.createSession = async (config) => ({
+      ...(config.sessionId ? { agentTaskSession: {
+        sessionId: config.sessionId,
+        rpc: { tasks: {
+          list: async () => ({ tasks: [] }),
+          getProgress: async () => ({}),
+          sendMessage: async () => ({ sent: true }),
+        } },
+        getEvents: async () => [],
+      } } : {}),
       getSelectedAgent: async () => config.agent ?? null,
       sendAndWait: async () => { throw new Error("Must not send without original attachment bytes."); },
       disconnect: async () => {}

@@ -243,8 +243,8 @@ test("all application dialog constructors use the browser handoff", async () => 
   const source = await readFile("src/renderer/index.ts", "utf8");
   assert.match(source, /hideForOverlay\(/);
   assert.match(source, /releaseOverlay\(/);
-  assert.match(source, /settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,\s*migrationCompleteDialog, previewDialog/);
-  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 5);
+  assert.match(source, /settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,\s*migrationCompleteDialog, previewDialog, browserSafetyDialog/);
+  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 7);
   assert.match(source, /referenceBrowser\.canShowOverlay\(/);
   const fluent = await readFile("src/renderer/fluent.ts", "utf8");
   assert.match(fluent, /if \(surface === element\) \{\s*setPortalVisibility\(open\);\s*return;/);

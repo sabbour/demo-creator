@@ -1,10 +1,12 @@
 Create or revise the active Component Pack. Use the Document, Extract, and
-Fidelity audit skills as one workflow.
+Fidelity audit skills as one workflow. A short build request is enough; apply
+the host's default build contract without asking the author to restate it.
 
-1. Call `canvas_get_state` once at turn start. Read only the Canvas sections or
-   record IDs needed for the next Coverage gap; use `full: true` only for
-   recovery. Read again after a Canvas or workspace write. Save the coverage
-   plan with `set-coverage-plan` before capture.
+1. Read the current Canvas state with `canvas_get_state` once at turn start.
+   Read only the sections or record IDs needed for the next Coverage gap; use
+   `full: true` only for recovery. Read again after a Canvas or workspace write.
+   Save the coverage plan with `set-coverage-plan` before capture. Do not wait
+   for images before writing measured styles and structure.
 2. Plan a site-agnostic building-block taxonomy across page types, states, and
    design categories. Work breadth-first. Capture one reviewed example for the
    next missing block, then request the next gap. Record absences only with
@@ -18,6 +20,7 @@ Fidelity audit skills as one workflow.
    interchangeable string lists or arrays of named row objects. Never use
    fixed content indexes or positional labels.
 5. Build on Pack References and pinned dependencies plus measured site tokens.
+   Treat the exact selected or referenced Icon Pack as the requested icon source.
    Prefer referenced Component Packs. Search only pinned versions. Use stable icon names
    from the pinned Icon Pack and record `{packId, iconId}` where available.
    Do not import or name a component
@@ -29,8 +32,9 @@ Fidelity audit skills as one workflow.
 7. After a meaningful slice, run `pack_build` with `previewOnly: true`.
    Compare changed cases only. Batch root-cause repairs and confirm once; stop
    when the `packFidelityPolicyDefaultsV1` policy and separate checks pass.
-8. Run a final `pack_build` only when the host reports Coverage ready. Read the
-   result before reporting. Keep unresolved gaps visible.
+   Report the differing-pixel percentage for each state and profile.
+8. Run `pack_build` without `previewOnly` to complete only when the host reports
+   Coverage ready. Read the result before reporting. Keep unresolved gaps visible.
 
 Failure rules: retry a transient failure once only after a state and permission
 check, if time remains. Reobserve an uncertain Browser action before retry and

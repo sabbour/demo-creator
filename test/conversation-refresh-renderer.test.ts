@@ -93,6 +93,8 @@ test("task record refresh updates the parent chat and keeps composer focus and o
     renderSidebarPreservingFocus() {},
     renderSidebar() {},
     renderChatPanel() { chatRenders += 1; },
+    safeConversationError: (error: unknown) =>
+      error instanceof Error ? error.message : String(error),
   };
   const run = runInNewContext(`${transpile(refresh.getText(parsed))}
     refreshConversationRecords`, context) as () => Promise<void>;

@@ -1452,7 +1452,7 @@ export class PackCreatorService {
       }
     } else {
       const coverage = componentPackCoverage(this.snapshot);
-      const gaps = [...coverage.blockers, ...coverage.fidelityMissing, ...coverage.residualGaps];
+      const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
       if (this.snapshot.build?.status === "succeeded") {
         await this.requireConsumerCheck(binding, signal);

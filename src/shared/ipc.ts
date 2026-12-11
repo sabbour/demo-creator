@@ -602,6 +602,14 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
     keyStatus: import("./app-settings.js").ModelEndpointKeyStatus;
     storageError: string | null;
   }>;
+  saveDecisionConnection(
+    connection: DecisionConnection,
+    apiKey?: string,
+  ): Promise<import("./app-settings.js").DecisionConnectionState>;
+  testDecisionConnection(
+    connection?: DecisionConnection,
+    draftKey?: string,
+  ): Promise<ConnectionTestResult>;
   getRequestDiagnostics(): Promise<boolean>;
   setRequestDiagnostics(enabled: boolean): Promise<void>;
   getPackBrowserAllSites(): Promise<PackBrowserAllSitesStatus>;

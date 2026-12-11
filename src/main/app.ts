@@ -1531,7 +1531,7 @@ copilot.setSdkCanvasListeners({
 });
 
 projectStore.onDidChange((change) => {
-  invalidateDirector();
+  if (typeof invalidateDirector === "function") invalidateDirector();
   permissionGeneration += 1;
   if (mainWindow && !mainWindow.isDestroyed()) {
     const window = mainWindow as ReferenceBrowserWindow;

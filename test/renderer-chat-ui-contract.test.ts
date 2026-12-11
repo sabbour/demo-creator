@@ -75,6 +75,27 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   context.applyPackChatActivityEvent ??= (state: unknown) => state;
   context.finalizePackChatActivity ??= finalizePackChatActivity;
   context.fluentPackChatActivity ??= () => ({ host: {}, update() {} });
+  context.bindPackConversationWorkspace ??= () => {};
+  context.chatMessageInput ??= { value: "" };
+  context.packIntakeState ??= null;
+  context.packMentionChoices ??= [];
+  context.packMentionChoicesLoaded ??= false;
+  context.isChatAtBottom ??= () => true;
+  context.packConversation ??= { state: { selected: null, replyToTask: false } };
+  context.disposePackCreator ??= null;
+  context.refreshActivePackChatRequest ??= () => {};
+  context.liveAgentBrowserId = typeof context.liveAgentBrowserId === "function"
+    ? context.liveAgentBrowserId
+    : () => null;
+  context.acceptedPackReferenceKey ??= (reference: { packId: string; version: string; contentHash: string }) =>
+    `${reference.packId}@${reference.version}:${reference.contentHash}`;
+  context.acceptedPackReferenceLabel ??= (reference: { packId: string; name: string; version: string }, references: Array<typeof reference>) =>
+    `${reference.name} ${reference.version}${references.filter((item) =>
+      item.name === reference.name && item.version === reference.version).length > 1 ? ` (${reference.packId})` : ""}`;
+  context.acceptedPackKindLabel ??= (kind: string) =>
+    kind === "icon-collection" ? "Icon Pack" : "Component Pack";
+  context.acceptedPackItemLabel ??= (reference: { kind: string; itemCount?: number }) =>
+    `${reference.itemCount ?? 0} ${reference.kind === "icon-collection" ? "icons" : "components"}`;
   context.sameStringSet ??= (left: string[], right: string[]) =>
     left.length === right.length && new Set(left).size === left.length &&
     left.every((value) => right.includes(value));
@@ -85,6 +106,13 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   };
   context.captureActivityFocus ??= () => undefined;
   context.restoreActivityFocus ??= () => {};
+  context.resolvePackDraftAfterLoad ??= (saved: string, before: string, current: string) =>
+    ({ draft: current || saved || before, persist: current !== "" });
+  context.setPackComposerDraft ??= (draft: string) => {
+    const input = context.chatMessageInput as { value: string } | undefined;
+    if (input) input.value = draft;
+  };
+  context.restoreChatComposerControls ??= () => {};
   context.isActivityWidgetMounted ??= (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
     widget.isMounted?.() ?? widget.host.isConnected;
   if (["applyChatProposal", "applyChatBatchProposal", "discardChatCandidate", "discardChatBatchCandidate"].includes(name)) {
@@ -628,8 +656,8 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
   const source = await readSource("index.ts");
   const hash = "a".repeat(64);
   const choices = [
-    { packId: "pack-one", version: "1.0.0", contentHash: hash, name: "Shared Icons", iconCount: 10 },
-    { packId: "pack-two", version: "1.0.0", contentHash: "b".repeat(64), name: "Shared Icons", iconCount: 20 },
+    { packId: "pack-one", version: "1.0.0", contentHash: hash, name: "Shared Icons", kind: "icon-collection", itemCount: 10 },
+    { packId: "pack-two", version: "1.0.0", contentHash: "b".repeat(64), name: "Shared Icons", kind: "icon-collection", itemCount: 20 },
   ];
   const options = loadFunction(source, "getMentionOptions", {
     packScreen: true,
@@ -639,8 +667,8 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
     project: null,
   })() as Array<{ value: string; label: string; detail: string }>;
   assert.equal(options.length, 2);
-  assert.match(options[0]!.detail, /pack-one/u);
-  assert.match(options[1]!.detail, /pack-two/u);
+  assert.match(options[0]!.detail, /10 icons/u);
+  assert.match(options[1]!.detail, /20 icons/u);
   assert.notEqual(options[0]!.value, options[1]!.value);
 
   const mentions: unknown[] = [];
@@ -674,7 +702,8 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
   assert.equal(input.value, "Use ");
   assert.deepEqual(JSON.parse(JSON.stringify(mentions))[0], {
     kind: "pack", packId: "pack-one", version: "1.0.0", contentHash: hash,
-    packName: "Shared Icons", label: "Shared Icons 1.0.0 (pack-one)", start: 4, end: 4,
+    packName: "Shared Icons", packKind: "icon-collection",
+    label: "Shared Icons 1.0.0 (pack-one)", start: 4, end: 4,
   });
   const serialize = loadFunction(source, "currentPackReferences", {
     chatMessageInput: { value: input.value },
@@ -685,6 +714,7 @@ test("Component Pack mention picker selects exact icon Pack versions by keyboard
     version: "1.0.0",
     contentHash: hash,
     name: "Shared Icons",
+    kind: "icon-collection",
     label: "Shared Icons 1.0.0 (pack-one)",
     start: 4,
     end: 4,
@@ -710,7 +740,7 @@ test("delayed accepted Pack choices cannot update another workspace", async () =
     renderMentionTokens: () => {},
     renderChatPanel: () => {},
     rendererErrorText: (error: unknown) => String(error),
-    window: { demoCreator: { listPackDependencies: () => pending } },
+    window: { demoCreator: { listAcceptedPackReferences: () => pending } },
   };
   loadFunction(source, "packChatWorkspaceBinding", context);
   const refresh = loadFunction(source, "refreshPackMentionChoices", context);
@@ -797,7 +827,7 @@ test("loading Pack choices rerenders controls to enable the mention action", asy
       browserEpoch: null,
     }),
     window: { demoCreator: {
-      listPackDependencies: async () => [{
+      listAcceptedPackReferences: async () => [{
         packId: "fixture-icons",
         version: "1.0.0",
         contentHash: "a".repeat(64),
@@ -3095,6 +3125,7 @@ test("late Packs parent chat loads cannot overwrite a different destination", as
     packLandingChatDraft: "Packs draft",
     composerValueBeforeInput: "Project draft",
     disposePackCreator: null,
+    packChatComposerTarget: "library",
     render() {},
     renderChatPanel() { throw new Error("late render"); },
     window: {
@@ -3117,16 +3148,16 @@ test("late Packs parent chat loads cannot overwrite a different destination", as
 
 test("chat heading identifies Welcome, Packs, named Pack chats, projects, and tasks", async () => {
   const source = await readSource("index.ts");
-  assert.match(findFunction(source, "renderChatRecipient").getText(), /Packs chat/u);
+  assert.doesNotMatch(findFunction(source, "renderChatRecipient").getText(), /Packs chat/u);
   assert.match(findFunction(source, "renderChatRecipient").getText(), /Pack chat/u);
   const stopped = new Error("Heading rendered");
   const cases = [
-    { homeSelected: true, welcomeSetupOpen: true, expected: "Welcome chat" },
-    { packScreen: true, expected: "Packs chat" },
-    { packScreen: true, packIntakeState: { scope: { productName: "   " } }, expected: "Packs chat" },
+    { homeSelected: true, welcomeSetupOpen: true, expected: "Project chat" },
+    { packScreen: true, expected: "Pack chat" },
+    { packScreen: true, packIntakeState: { scope: { productName: "   " } }, expected: "Pack chat" },
     { packScreen: true, packIntakeState: { scope: { productName: "  Azure  " } }, expected: "Azure Pack chat" },
     { packScreen: true, packChatWorkspaceSnapshot: { brief: { product: { name: "Azure" } } }, expected: "Azure Pack chat" },
-    { packScreen: true, packChatWorkspaceSnapshot: { brief: { product: { name: "" } } }, expected: "Packs chat" },
+    { packScreen: true, packChatWorkspaceSnapshot: { brief: { product: { name: "" } } }, expected: "Pack chat" },
     { expected: "Launch chat" },
     { selectedProjectConversation: { kind: "agent-task", label: "Draft story" }, expected: "Draft story" },
   ];

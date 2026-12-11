@@ -429,7 +429,7 @@ test("CopilotService forwards safe SDK tool/intent events, ignores reasoning, an
   resolveSend({ message: "late", changeSet: null, a2uiMessages: [] });
 });
 
-test("default SDK client maps tool/intent events safely and never subscribes to reasoning events", async () => {
+test("default SDK client maps tool/intent events safely without exposing reasoning deltas", async () => {
   sessionHandlers.clear();
   const { CopilotService } = await copilotModule;
   const service = new CopilotService("unused-test-path");
@@ -442,7 +442,10 @@ test("default SDK client maps tool/intent events safely and never subscribes to 
   const originalSend = FakeSdkSession.prototype.sendAndWait;
   FakeSdkSession.prototype.sendAndWait = async function () {
     assert.equal(sessionHandlers.has("assistant.reasoning"), false);
-    assert.equal(sessionHandlers.has("assistant.reasoning_delta"), false);
+    assert.equal(sessionHandlers.has("assistant.reasoning_delta"), true);
+    emitSdkEvent("assistant.reasoning_delta", {
+      data: { deltaContent: "SECRET_REASONING_SENTINEL" },
+    });
 
     emitSdkEvent("assistant.intent", { data: { intent: "Checking Bearer SECRET_SENTINEL_123" } });
     emitSdkEvent("tool.execution_start", {

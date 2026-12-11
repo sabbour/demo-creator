@@ -36,6 +36,7 @@ type CaptureJob<T> = {
   removeExternalAbort?: (() => void) | undefined;
   timeoutMs: number;
   timeoutMessage?: string | undefined;
+  ready?: ((signal: AbortSignal) => Promise<void>) | undefined;
   run: (signal: AbortSignal, trackDrain: (operation: Promise<unknown>) => void) => Promise<T>;
   cleanup?: ((signal: AbortSignal) => Promise<void>) | undefined;
   outcome: Promise<CaptureOutcome<T>>;
@@ -61,6 +62,7 @@ export class PackCaptureCoordinator {
       signal?: AbortSignal | undefined;
       timeoutMs: number;
       timeoutMessage?: string | undefined;
+      ready?: ((signal: AbortSignal) => Promise<void>) | undefined;
       run: (
         signal: AbortSignal,
         trackDrain: (operation: Promise<unknown>) => void,
@@ -133,6 +135,7 @@ export class PackCaptureCoordinator {
     signal?: AbortSignal | undefined;
     timeoutMs: number;
     timeoutMessage?: string | undefined;
+    ready?: ((signal: AbortSignal) => Promise<void>) | undefined;
     run: (
       signal: AbortSignal,
       trackDrain: (operation: Promise<unknown>) => void,
@@ -147,6 +150,7 @@ export class PackCaptureCoordinator {
       externalSignal: options.signal,
       timeoutMs: options.timeoutMs,
       timeoutMessage: options.timeoutMessage,
+      ready: options.ready,
       run: options.run,
       cleanup: options.cleanup,
       outcome: new Promise((resolve) => { resolveOutcome = resolve; }),
@@ -178,12 +182,15 @@ export class PackCaptureCoordinator {
   private start<T>(scopeKey: string, state: CaptureState, job: CaptureJob<T>): void {
     job.removeExternalAbort?.();
     this.bindExternalAbort(job);
-    const timer = setTimeout(() => {
-      const error = new Error(job.timeoutMessage ??
-        `The Pack capture exceeded its ${job.timeoutMs / 1000}-second limit.`);
-      error.name = packCaptureTimeoutErrorName;
-      job.controller.abort(error);
-    }, job.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const startTimer = () => {
+      timer = setTimeout(() => {
+        const error = new Error(job.timeoutMessage ??
+          `The Pack capture exceeded its ${job.timeoutMs / 1000}-second limit.`);
+        error.name = packCaptureTimeoutErrorName;
+        job.controller.abort(error);
+      }, job.timeoutMs);
+    };
     const trackDrain = (operation: Promise<unknown>) => {
       job.drains.add(operation.then(() => undefined, () => undefined));
     };
@@ -191,6 +198,8 @@ export class PackCaptureCoordinator {
       let outcome: CaptureOutcome<T>;
       let operation: Promise<T> | undefined;
       try {
+        await job.ready?.(job.controller.signal);
+        startTimer();
         operation = captureContext.run(
           { signal: job.controller.signal, trackDrain },
           () => job.run(job.controller.signal, trackDrain),
@@ -217,7 +226,7 @@ export class PackCaptureCoordinator {
       } catch (error) {
         outcome = { ok: false, error: this.captureError(error, job.controller.signal) };
       } finally {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         job.removeExternalAbort?.();
       }
       if (job.controller.signal.aborted) job.resolveOutcome(outcome);

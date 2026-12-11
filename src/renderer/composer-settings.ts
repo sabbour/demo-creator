@@ -18,9 +18,6 @@ export interface ComposerToolPermissionsState {
 export interface ComposerPackControlsState {
   mode: PackChatExecutionMode;
   onMode(mode: PackChatExecutionMode): void;
-  browserDriver?: "standard" | "decision-1";
-  onBrowserDriver?(driver: "standard" | "decision-1"): void;
-  browserDriverReason?: string;
 }
 
 export interface ComposerSettingsState {
@@ -46,6 +43,11 @@ export function modelPicker(
   const [query, setQuery] = React.useState("");
   const selected = state.models.find((model) => model.id === state.modelId);
   return h(Menu, {
+    positioning: {
+      position: "below",
+      fallbackPositions: ["above"],
+      autoSize: true,
+    },
     children: [
       h(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
         h(Button, {
@@ -238,7 +240,6 @@ export function ComposerModeMenuList({
     checkedValues: {
       mode: [activeMode],
       packBrowserAccess: [toolPermissions?.allSitesEnabled ? "approve-all" : "ask-per-site"],
-      browserDriver: [packControls?.browserDriver ?? "standard"],
     },
     "aria-label": "Mode and tool permissions",
   },
@@ -260,22 +261,6 @@ export function ComposerModeMenuList({
     h(MenuDivider, { key: "pack-permissions-divider" }),
     h(MenuGroupHeader, { key: "pack-permissions-heading" }, "Tool permissions"),
     h(ComposerToolPermissionItems, { state, toolPermissions }),
-  ] : []),
-  ...(packControls?.onBrowserDriver ? [
-    h(MenuDivider, { key: "browser-driver-divider" }),
-    h(MenuGroupHeader, { key: "browser-driver-heading" }, "Browser driver"),
-    ...(["standard", "decision-1"] as const).map((driver) => h(MenuItemRadio, {
-      key: `browser-driver-${driver}`,
-      name: "browserDriver",
-      value: driver,
-      disabled: driver === "decision-1" && Boolean(packControls.browserDriverReason),
-      onClick: () => packControls.onBrowserDriver?.(driver),
-    }, h("span", { className: "composer-menu-item-copy" },
-      h("span", null, driver === "standard" ? "Standard" : "Foundry Decision-1"),
-      h("span", { className: "composer-menu-subtitle" },
-        driver === "decision-1"
-          ? packControls.browserDriverReason ?? "Synthetic Decision driver. Separate from the main model."
-          : "Use the main model for Browser choices and checks.")))),
   ] : []));
 }
 

@@ -1430,7 +1430,7 @@ test("dictation controls stay available in Home and Pack Chat", async () => {
     /if \(isPackChat\)\s*\{\s*renderPackChatControls\(\);\s*renderVoiceControllerUi\(\);\s*return;/);
   assert.doesNotMatch(functionText("renderPackChatControls"),
     /(?:chatMicrophone|chatVoiceCancelButton|chatVoiceStatus|chatVoiceReview)\.hidden\s*=/);
-  assert.match(functionText("renderPackChatControls"), /packChatState!\.draft/);
+  assert.match(functionText("renderPackChatControls"), /packChatState\?\.draft/);
   assert.match(functionText("queuePackChatDraftSave"), /draft:\s*chatMessageInput\.value/);
   assert.match(functionText("renderPackChatControls"), /!localVoiceController\?\.sendBlocked/);
   assert.match(functionText("preparePackChatMessage"), /localVoiceController\?\.sendBlocked/);

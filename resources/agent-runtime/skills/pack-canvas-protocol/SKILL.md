@@ -5,6 +5,8 @@ description: Protocol for filling shared Pack Canvas fields, normalizing version
 
 Follow this protocol at the start of each Pack Chat turn:
 
+Use `canvas_list_capabilities`, `canvas_get_state`, and `canvas_invoke_action`.
+
 1. Use the known capability schema version. Read only named Canvas sections or
    record IDs needed for the next Coverage gap; use `full: true` only for
    recovery. Pass the expected revision to Canvas actions and batch related

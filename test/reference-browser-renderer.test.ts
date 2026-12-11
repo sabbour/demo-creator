@@ -632,6 +632,7 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
       `let exitCode = 0; let taskActive = true; let loopbackDebugOperations = 0;
        let externalRequestCount = 0; let localFixtureRequestCount = 0; let fakeTransport;
        let savedReferenceController; let savedPageFixture; let savedProjectDirectory;
+       let harnessDirectory;
        ${declaration}; return finish;`
     )(
       selfTest, controller, window, options.lastCloseResult,

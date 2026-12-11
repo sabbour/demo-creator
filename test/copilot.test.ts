@@ -3145,7 +3145,8 @@ test("SDK failures write safe diagnostics and report logging failures", async ()
       message: copilotRequestFailedMessage
     });
     const log = await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8");
-    const record = JSON.parse(log);
+    const records = log.trim().split("\n").map((line) => JSON.parse(line));
+    const record = records.find((entry) => entry.event === "copilot-request-failed")!;
     assert.equal(record.code, "ECONNRESET");
     assert.equal(record.httpStatus, 503);
     assert.equal(record.taskName, "demo-welcome-setup");
@@ -3156,22 +3157,25 @@ test("SDK failures write safe diagnostics and report logging failures", async ()
     });
     const sendWithoutTask = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
       .trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(sendWithoutTask[1].operation, "send");
-    assert.equal("taskName" in sendWithoutTask[1], false);
-    assert.equal(sendWithoutTask[1].modelId, "model-live");
+    const secondSend = sendWithoutTask.filter((entry) => entry.operation === "send").at(-1)!;
+    assert.equal(secondSend.operation, "send");
+    assert.equal("taskName" in secondSend, false);
+    assert.equal(secondSend.modelId, "model-live");
     fake.createSession = async () => {
       throw Object.assign(new Error("private cookie and URL"), { response: { status: 429 }, code: -32603 });
     };
     await assert.rejects(() => service.generate("private prompt", "model-live"), {
       message: "The Copilot runtime could not complete this request. Retry the request."
     });
-    const records = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
+    const createRecords = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
       .trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(records[2].operation, "create-session");
-    assert.equal(records[2].httpStatus, 429);
-    assert.equal(records[2].rpcCode, -32603);
-    assert.equal("taskName" in records[2], false);
-    assert.equal(records[2].modelId, "model-live");
+    const createRecord = createRecords.filter((entry) =>
+      entry.operation === "create-session").at(-1)!;
+    assert.equal(createRecord.operation, "create-session");
+    assert.equal(createRecord.httpStatus, 429);
+    assert.equal(createRecord.rpcCode, -32603);
+    assert.equal("taskName" in createRecord, false);
+    assert.equal(createRecord.modelId, "model-live");
     assert.equal(copilotErrorMessage(new Error(
       `${copilotRequestFailedMessage} Local diagnostic logging failed.`
     )), `${copilotRequestFailedMessage} Local diagnostic logging failed.`);

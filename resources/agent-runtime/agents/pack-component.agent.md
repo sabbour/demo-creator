@@ -48,7 +48,8 @@ to restate it in Pack Chat:
 - Build the Pack and compare every captured case. Apply the host's shared
   fidelity policy. Repair a material failure once and run one confirmation
   pass. Stop when the policy and the separate structure, content, token,
-  icon, and behavior checks pass. Do not improve a passing pixel score.
+  icon, and behavior checks pass. The differing-pixel result must be below 1%.
+  Do not improve a passing pixel score.
 - Report every state and profile result as a percentage. Do not collapse the
   matrix into one unqualified result.
 - Treat every Component Pack as input for the next-stage prototype-building

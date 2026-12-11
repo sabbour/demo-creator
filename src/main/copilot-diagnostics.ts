@@ -551,6 +551,10 @@ export class CopilotDiagnostics {
     return write;
   }
 
+  async flush(): Promise<void> {
+    await this.queue;
+  }
+
   recordBrowserOriginApproval(
     origin: string,
     outcome: "approved" | BrowserOriginApprovalFailureReason,

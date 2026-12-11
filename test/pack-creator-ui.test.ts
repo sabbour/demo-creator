@@ -396,6 +396,22 @@ class MockElement {
     return this.children.at(-1) ?? null;
   }
 
+  get firstElementChild(): MockElement | null {
+    return this.children[0] ?? null;
+  }
+
+  get offsetTop(): number {
+    return this.rect.top;
+  }
+
+  get clientHeight(): number {
+    return this.rect.height;
+  }
+
+  get clientWidth(): number {
+    return this.rect.width;
+  }
+
   get classList(): { add: (...tokens: string[]) => void; contains: (token: string) => boolean } {
     return {
       add: (...tokens) => {
@@ -1423,6 +1439,7 @@ test("Pack workspace refresh suppresses transient owner change notices", async (
   const notices: string[] = [];
   const context: Record<string, unknown> = {
     packReferenceGeneration: 0,
+    chatMessageInput: { value: "" },
     packSnapshot: null,
     packOwner: null,
     packReferences: [],

@@ -292,7 +292,7 @@ test("every Settings destination has a decorative icon and one pane heading", as
     assert.match(source, new RegExp(`\\["${icon}", "${name}", "nav-icon"\\]`, "u"));
   }
   assert.match(source, /fluentIconContainerElement\("folder", "settings-project-icon"\)/u);
-  assert.match(source, /<h2 id="settings-title">Copilot<\/h2>/u);
+  assert.match(source, /<h2 id="settings-title" class="visually-hidden">Copilot<\/h2>/u);
   assert.doesNotMatch(source, /settings-local-voice-title|<h3>Pack preview<\/h3>/u);
 });
 
@@ -345,6 +345,7 @@ test("settings search selects the first matching category and checks all categor
     project: null,
     refreshSettingsSection: (section: string) => refreshedSections.push(section)
   };
+  context.renderSettingsBreadcrumb = () => {};
   const applySearch = loadFunction(source, "applySettingsSearch", context as RendererContext);
 
   applySearch();

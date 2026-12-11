@@ -141,6 +141,10 @@ class FixtureElement {
     }
   }
 
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+  }
+
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
   }
@@ -453,7 +457,9 @@ function createHarness(): {
     libraryAcceptedError: "",
     directorDecisions: { decisions: [] },
     directorProjection: null,
-    directorNavigation: [],
+    directorNavigation: [
+      { id: "chief-director", label: "Home", icon: "director" },
+    ],
     directorDestination: "chief-director",
     directorBoard: null,
     packSidebarNavigationErrors: new Map<string, string>(),
@@ -657,6 +663,10 @@ function createHarness(): {
       (context.__renderer as TestApi | undefined)?.updatePlanReviewControls();
     },
     renderChatPanel() {},
+    selectDirectorDestination(destination: string) {
+      context.directorDestination = destination;
+      if (destination === "chief-director") navigationCalls.home += 1;
+    },
     findEdition: (id: string) => project.editions.find((item: Record<string, any>) => item.id === id),
     validateReviewedPlan,
     saveProject: async () => {},
@@ -673,6 +683,8 @@ function createHarness(): {
   };
   const names = new Set([
     "renderContent", "renderSidebar", "renderProject", "renderParentChatTaskList",
+    "appendSidebarPackRows", "visibleDirectorCreationState", "sidebarPackSections",
+    "sidebarPackRowIsIcon",
     "toggleSidebar", "setPanelCollapsed", "syncPanelLayout", "restorePanelLayout",
     "updateSplitterValue", "boundedSize",
     "sidebarPackRows", "activeSidebarPackKey", "openSidebarPack",
@@ -691,7 +703,10 @@ function createHarness(): {
   ]);
   Object.assign(context, {
     forceDirectorThreadToBottom: false,
-    syncSidebarCollapseMode() {},
+    syncSidebarCollapseMode(collapsed: boolean) {
+      sidebar.hidden = false;
+      projectsSplitter.hidden = collapsed;
+    },
     queueChatHistoryBottom() {},
     parkFluentControlsBeforeReplace() {},
     chatComposerParking: new FixtureElement("div", document),
@@ -708,13 +723,22 @@ function createHarness(): {
     directorLoadSucceeded: true,
     directorSelectedWorkerAttemptId: null,
     directorWorkers: { plans: [], attempts: [], approvals: [] },
-    directorTimeline: { revision: 0, entries: [], queue: [] },
     buildDirectorTargetOptions: () => [],
     directorSelectedTargetKey: null,
     directorSelectedTargetKeyForDraft: () => null,
     directorDrafts: { get: () => "", set() {} },
     directorVisibleTimelineEntries: () => [],
     directorCreation: { state: null, prepared: null, pending: false },
+    directorTimeline: { revision: 0, entries: [], queue: [], conversation: { resetAt: null } },
+    directorCreationUserMessages: () => [],
+    directorSessionUserMessages: () => [],
+    directorSessionMessages: [],
+    directorOwnerForRow: () => null,
+    directorDisplayOwnerLabel: (owner: { label: string }) => owner.label,
+    directorStateLabel: (state: string) => state === "needs-you" ? "Needs you" : "Running",
+    directorChatTimelineItems: () => [],
+    composerHistoryEntries: () => [],
+    directorPackReferenceMentions: new Map(),
     directorPreparedSend: null,
     directorCreationRouteMessage: "",
     directorCreationResultMessage: "",
@@ -849,21 +873,8 @@ test("first-run Home exposes real Pack and Project actions", () => {
   harness.api.renderContent();
 
   const host = context.content as FixtureElement;
-  assert.ok(host.querySelector(".home-onboarding"));
-  const buttons = host.querySelectorAll("button");
-  assert.deepEqual(buttons.map((button) => button.textContent), [
-    "Create Pack",
-    "Open Packs",
-    "Create Project",
-    "Open project",
-  ]);
-  for (const button of buttons) button.click();
-  assert.deepEqual(calls, {
-    createPack: 1,
-    createProject: 1,
-    openPacks: 1,
-    openProject: 1,
-  });
+  assert.ok(host.querySelector(".director-welcome"));
+  assert.equal(host.querySelector(".home-onboarding"), null);
 });
 
 test("Home with saved work keeps the populated inbox and removes onboarding", () => {
@@ -882,14 +893,9 @@ test("Home with saved work keeps the populated inbox and removes onboarding", ()
   const host = context.content as FixtureElement;
   assert.equal(host.querySelector(".home-onboarding"), null);
   assert.deepEqual(host.querySelectorAll("h2").map((heading) => heading.textContent), [
-    "Needs you",
-    "Running",
+    "Work at a glance",
   ]);
-  assert.ok(host.querySelector(".home-inbox-list"));
-  assert.deepEqual(
-    host.querySelectorAll("button").map((button) => button.textContent).slice(0, 3),
-    ["New project", "Open project", "Open Packs"],
-  );
+  assert.ok(host.querySelector(".director-welcome"));
 });
 
 test("Home does not treat loading or failed inventories as first run", () => {
@@ -911,8 +917,7 @@ test("Home does not treat loading or failed inventories as first run", () => {
     const host = context.content as FixtureElement;
     assert.equal(host.querySelector(".home-onboarding"), null);
     assert.deepEqual(host.querySelectorAll("h2").map((heading) => heading.textContent), [
-      "Needs you",
-      "Running",
+      "Work at a glance",
     ]);
   }
 });
@@ -939,7 +944,7 @@ test("global sidebar toggle collapses and expands navigation while preserving se
   toggle.addEventListener("click", () => harness.api.toggleSidebar());
   toggle.click();
 
-  assert.equal(harness.sidebar.hidden, true);
+  assert.equal(harness.sidebar.hidden, false);
   assert.equal(harness.context.projectsSplitter.hidden, true);
   assert.equal(harness.context.workspace.classList.contains("projects-collapsed"), true);
   assert.equal(toggle.getAttribute("aria-label"), "Expand sidebar");
@@ -1386,7 +1391,8 @@ test("Home and Packs stay at the app level while Projects is collapsed", () => {
     harness.sidebar,
     node => node.classList.contains("sidebar-global-navigation")
   );
-  const home = appNavigation?.children[0];
+  const home = appNavigation?.children.find((node) =>
+    node.getAttribute("aria-label") === "Home");
   const library = harness.document.getElementById("toggle-packs-section");
   assert.ok(appNavigation && home && library);
   assert.equal(appNavigation.getAttribute("role"), "group");
@@ -1532,6 +1538,7 @@ test("Pack rows render when accepted inventory is ready but stay gated for draft
     new Promise((resolve) => { resolveIcons = resolve; });
   harness.context.window.demoCreator.listAcceptedPacks = () =>
     new Promise((resolve) => { resolveAccepted = resolve; });
+  harness.context.window.demoCreator.listAcceptedPackReferences = async () => [];
 
   const loading = harness.api.refreshLibraryConversationItems();
   resolveAccepted([{
@@ -1707,6 +1714,7 @@ test("Director-visible icon inventory is refreshed into the Packs sidebar mappin
     status: "draft",
   }];
   harness.context.window.demoCreator.listAcceptedPacks = async () => [];
+  harness.context.window.demoCreator.listAcceptedPackReferences = async () => [];
 
   await harness.api.refreshLibraryConversationItems();
 

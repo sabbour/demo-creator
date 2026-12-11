@@ -107,6 +107,23 @@ function loadFunctions(source: string, names: string[], context: TestContext): R
   context.attachWelcomeCompletedActivity ??= () => {};
   context.updateWelcomeChatStreamNode ??= () => {};
   context.finalizePackChatActivity ??= finalizePackChatActivity;
+  context.directorProjection ??= null;
+  context.directorLoading ??= false;
+  context.directorBoard ??= null;
+  context.directorBoardLoading ??= false;
+  context.directorBoardRefreshTimer ??= null;
+  context.scheduleDirectorBoardRefresh ??= () => {};
+  context.clearSelectedDirectorBoardRun ??= () => {};
+  context.refreshCopilotUsage ??= async () => {};
+  context.setNotice ??= () => {};
+  context.renderSidebarPreservingFocus ??= () => {};
+  context.renderWorkspaceBreadcrumb ??= () => {};
+  context.renderContent ??= () => {};
+  context.renderChatMarkdown ??= (value: string) => ({
+    classList: { add() {} },
+    dataset: {},
+    textContent: value
+  });
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = names.flatMap((name) => {
     if (name === "selectHomeDestination") {
@@ -163,7 +180,7 @@ test("Home entry refreshes the Chief Director without requiring a loaded project
   await api.selectHomeDestination();
 
   assert.equal(context.directorDestination, "chief-director");
-  assert.equal(conversationRefreshes, 1);
+  assert.equal(conversationRefreshes, 0);
   assert.equal(projectionRefreshes, 1);
   assert.equal(context.welcomeChatLoadError,
     "Home Chat could not be loaded. Retry to load it again.");
@@ -1497,6 +1514,10 @@ test("the Welcome form uses the shared A2UI renderer and submits only its local 
     disabled = false;
     dataset: Record<string, string> = {};
     attributes = new Map<string, string>();
+    classList = {
+      add: () => {},
+      toggle: () => false,
+    };
     children: MockNode[] = [];
     parentElement: MockNode | null = null;
     listeners = new Map<string, Array<() => void>>();

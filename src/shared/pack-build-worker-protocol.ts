@@ -46,8 +46,8 @@ const transferHeaderSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     schemaVersion: z.literal(1), binding: packBuildWorkerBindingSchemaV1,
     kind: z.literal("progress"),
-    completed: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
-    total: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+    completed: z.number().int().min(1).max(10_000),
+    total: z.number().int().min(1).max(10_000),
   }),
   z.strictObject({
     schemaVersion: z.literal(1), binding: packBuildWorkerBindingSchemaV1,
