@@ -80,6 +80,10 @@ Thumbs.db
 .squad/config.json
 test/fixtures/reference-browser/pack-ref-*/
 # Test and review scratch output
+# Tests create temporary root folders named ".<prefix>-<random>". Tracked root
+# dot folders (.github, .squad, .copilot, .vscode, .impeccable) have no hyphen.
+/.*-*/
+/.voice-work/
 /.pack-exchange-gh-case-*/
 /.pack-subresource-*/
 /.sidebar-baseline-*/

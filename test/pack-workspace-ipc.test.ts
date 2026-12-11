@@ -13,9 +13,10 @@ import { PackStore } from "../src/main/pack-store.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import type { PackWorkspaceOwner } from "../src/shared/pack-workspace-ipc.js";
 import { makeBinding, makeBrief, makeIntake } from "./pack-creator-fixtures.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("trusted IPC creates a saved workspace and opens its saved reference", async (t) => {
-  const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-${randomUUID()}`);
+  const root = (await makeTestDirectory(undefined, "pack-ipc-")).path;
   await mkdir(root, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
@@ -35,7 +36,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
   });
 
   await t.test("a delayed create failure cannot close the replacement workspace", async (t) => {
-    const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-race-${randomUUID()}`);
+    const root = (await makeTestDirectory(undefined, "pack-ipc-race-")).path;
     await mkdir(root, { recursive: true });
     t.after(() => rm(root, { recursive: true, force: true }));
     const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
@@ -129,7 +130,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     assert.equal(owners.getBinding(window)?.workspaceId, thirdId);
   });
   await t.test("a delayed stale create save cannot commit after its owner closes", async (t) => {
-    const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-stale-save-${randomUUID()}`);
+    const root = (await makeTestDirectory(undefined, "pack-ipc-stale-save-")).path;
     await mkdir(root, { recursive: true });
     t.after(() => rm(root, { recursive: true, force: true }));
     const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });

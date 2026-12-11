@@ -32,6 +32,7 @@ import {
   makeWorkspace,
 } from "./pack-creator-fixtures.js";
 
+import { makeTestDirectory } from "./helpers.js";
 const workerBinding: PackBuildWorkerBindingV1 = {
   requestId: "worker-request",
   generation: 1,
@@ -54,7 +55,7 @@ test("worker selects only the app-owned Windows x64 compiler", () => {
 });
 
 test("worker artifact verification accepts package metadata normalized by electron-builder", async () => {
-  const root = path.join(process.cwd(), `.mxc-worker-artifacts-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.mxc-worker-artifacts-');
   const workerPath = "dist/main/pack-build-worker.js";
   const compilerPath = "node_modules/@esbuild/win32-x64/esbuild.exe";
   const boundaryPath = "dist/main/package.json";
@@ -213,9 +214,8 @@ test("worker workspace operations list, read, and write bounded Pack files per M
   let terminated = 0;
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
-      const root = path.join(process.cwd(), `.mxc-workspace-operation-${randomUUID()}`);
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-workspace-operation-');
       roots.push(root);
-      await mkdir(root, { recursive: true });
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() { throw new Error("Workspace file operations must not compile."); },
@@ -423,8 +423,7 @@ test("worker status returns to idle after confirmed workspace process cleanup", 
   const statuses: string[] = [];
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
-      const root = path.join(process.cwd(), `.mxc-workspace-status-${randomUUID()}`);
-      await mkdir(root, { recursive: true });
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-workspace-status-');
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() { throw new Error("Workspace file operations must not compile."); },
@@ -598,9 +597,8 @@ test("icon workspace operations list, write, and read bounded task files per MXC
   let terminated = 0;
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
-      const root = path.join(process.cwd(), `.mxc-icon-workspace-${randomUUID()}`);
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-icon-workspace-');
       roots.push(root);
-      await mkdir(root, { recursive: true });
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() {
@@ -776,9 +774,8 @@ test("icon workspace runner executes in per-call scratch directory with minimal 
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
       launchedTimeouts.push(request.timeoutMs);
-      const root = path.join(process.cwd(), `.mxc-icon-run-${randomUUID()}`);
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-icon-run-');
       roots.push(root);
-      await mkdir(root, { recursive: true });
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() {
@@ -870,8 +867,7 @@ test("icon workspace runner fails closed on unsafe entrypoints, cancellation cle
   // Cancellation + unconfirmed cleanup blocks reuse until process tree stops.
   let canStop = false;
   const controller = new AbortController();
-  const cancelRoot = path.join(process.cwd(), `.mxc-icon-cancel-${randomUUID()}`);
-  await mkdir(cancelRoot, { recursive: true });
+  const { path: cancelRoot } = await makeTestDirectory(undefined, '.mxc-icon-cancel-');
   const cancelService = new MxcPackBuildWorkerService({
     async launch(request) {
       const { main, worker } = createPipePair();
@@ -965,9 +961,8 @@ test("icon workspace runner rejects deep trees, overlong output paths, and hard-
   const workerErrors: unknown[] = [];
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
-      const root = path.join(process.cwd(), `.mxc-icon-bounds-${randomUUID()}`);
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-icon-bounds-');
       roots.push(root);
-      await mkdir(root, { recursive: true });
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() { throw new Error("not used"); },
@@ -1134,9 +1129,8 @@ test("icon workspace runner forwards only increasing declared progress milestone
   const progressEvents: Array<[number, number]> = [];
   const service = new MxcPackBuildWorkerService({
     async launch(request) {
-      const root = path.join(process.cwd(), `.mxc-icon-progress-${randomUUID()}`);
+      const { path: root } = await makeTestDirectory(undefined, '.mxc-icon-progress-');
       roots.push(root);
-      await mkdir(root, { recursive: true });
       const { main, worker } = createPipePair();
       const task = runPackBuildWorker(worker, {
         async build() { throw new Error("not used"); },

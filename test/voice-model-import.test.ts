@@ -10,6 +10,7 @@ import { foundryDictationModel } from "../src/shared/voice.js";
 import { importVoiceModel } from "../src/main/voice-model-import.js";
 import { VoiceModelInstaller } from "../src/main/voice-model-installer.js";
 
+import { makeTestDirectory } from "./helpers.js";
 const Zip = require("adm-zip") as new () => {
   addFile(name: string, value: Buffer): void;
   toBuffer(): Buffer;
@@ -17,7 +18,7 @@ const Zip = require("adm-zip") as new () => {
 const variant = `${foundryDictationModel}-generic-cpu`;
 
 async function fixture() {
-  const root = path.join(process.cwd(), ".voice-work", `import-test-${randomUUID()}`);
+  const root = (await makeTestDirectory(undefined, "voice-work-import-")).path;
   const input = path.join(root, "input");
   const cache = path.join(root, "cache");
   await mkdir(input, { recursive: true });

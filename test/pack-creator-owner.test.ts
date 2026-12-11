@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
+import { makeTestDirectory } from "./helpers.js";
 
 function makeWindow(id: number, destroyed = false): ReferenceBrowserWindow {
   return Object.assign(new EventEmitter(), {
@@ -106,7 +107,7 @@ test("retains intake ownership across revisions and rotates it for a new intake"
 });
 
 test("bindWorkspace allows an ancestor directory junction while rejecting a leaf symlink or junction", async (t) => {
-  const root = path.join(process.cwd(), `.pack-owner-junction-test-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-owner-junction-test-');
   const realBase = path.join(root, "real-base");
   const aliasBase = path.join(root, "alias-base");
   const workspacesRoot = path.join(realBase, "pack-workspaces");
@@ -136,7 +137,7 @@ test("bindWorkspace allows an ancestor directory junction while rejecting a leaf
 });
 
 test("restoreIntake with expectedOwner atomically restores intake without publishing an empty owner", async (t) => {
-  const root = path.join(process.cwd(), `.pack-owner-restore-test-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-owner-restore-test-');
   const wsDir = path.join(root, "ws-one");
   await mkdir(wsDir, { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));

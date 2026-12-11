@@ -8,6 +8,7 @@ import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import * as ts from "typescript";
 import { voiceShortcutAction } from "../src/renderer/voice-settings.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("the shortcut toggles recording or uses push-to-talk press and release", () => {
   assert.equal(voiceShortcutAction(false, true, "idle"), "start");
@@ -380,7 +381,7 @@ test("composer controls keep the same Fluent buttons across Director content rep
     },
     bundle: true, write: false, platform: "browser", format: "iife", globalName: "FluentFixture"
   });
-  const profile = path.resolve("test", "artifacts", `voice-fluent-lifecycle-${randomUUID()}`);
+  const profile = (await makeTestDirectory(undefined, "voice-fluent-lifecycle-")).path;
   await mkdir(path.dirname(profile), { recursive: true });
   await mkdir(profile);
   try {
@@ -1019,7 +1020,7 @@ test("the real composer preserves mentions and aligns voice status", async (t) =
       }
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-  const profile = path.resolve("test", "artifacts", `voice-dom-${randomUUID()}`);
+  const profile = (await makeTestDirectory(undefined, "voice-dom-")).path;
   await mkdir(path.dirname(profile), { recursive: true });
   await mkdir(profile);
   try {

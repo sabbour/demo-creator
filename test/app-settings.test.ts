@@ -15,6 +15,7 @@ import {
 } from "../src/main/model-endpoint-secret-store.js";
 import { appSettingsChannels, customModelEndpointSchema } from "../src/shared/app-settings.js";
 import { defaultVoicePreferences, foundryDictationModel } from "../src/shared/voice.js";
+import { makeTestDirectory } from "./helpers.js";
 
 function createFakeSafeStorage(available = true): SafeStorageLike {
   return {
@@ -29,8 +30,7 @@ function createFakeSafeStorage(available = true): SafeStorageLike {
 }
 
 async function fixture() {
-  const directory = path.resolve("test", ".test-data", `app-settings-${randomUUID()}`);
-  await mkdir(directory, { recursive: true });
+  const { path: directory } = await makeTestDirectory(undefined, 'app-settings-');
   return directory;
 }
 

@@ -200,9 +200,12 @@ import { registerAgentAlerts } from "./agent-alerts.js";
 import { AppSettingsStore } from "./app-settings-store.js";
 import { registerAppSettingsIpc } from "./app-settings-ipc.js";
 import {
+  DECISION_SECRET_KEY_ID,
   endpointSecretKeyId,
   ModelEndpointSecretStore,
 } from "./model-endpoint-secret-store.js";
+import { FoundryDecisionClient } from "./foundry-decision-client.js";
+import { buildBrowserExploreTool } from "./pack-browser-explore.js";
 import { ModelEndpointRelay } from "./model-endpoint-relay.js";
 import {
   createProjectWithLifecycle,
@@ -504,10 +507,11 @@ async function roleModelDefault(
     available.find((candidate) => candidate.id === saved.preference?.modelId) ??
     available[0];
   if (!model) throw new Error("A model is not ready.");
+  const savedEffort = saved.preference?.reasoningEffort;
   return {
     modelId: model.id,
-    ...(copilot.isReasoningEffortAvailable(model.id, saved.preference?.reasoningEffort ?? "")
-      ? { reasoningEffort: saved.preference?.reasoningEffort }
+    ...(savedEffort && copilot.isReasoningEffortAvailable(model.id, savedEffort)
+      ? { reasoningEffort: savedEffort }
       : model.defaultReasoningEffort
         ? { reasoningEffort: model.defaultReasoningEffort }
         : {}),
@@ -703,11 +707,35 @@ copilot.setBrowserToolsProvider((taskName) => {
       : copilot.canvasTools()
     : [];
   if (taskName?.startsWith("pack-")) {
+    const control = mainWindow ? browserAgentControls.get(mainWindow.id) : undefined;
+    const exploreTool = control ? buildBrowserExploreTool({
+      control,
+      signal: () => copilot.currentRequestSignal(),
+      mode: "shadow",
+      generateText: async () => {
+        throw new Error("TYPE_TEXT generation is not available while Browser Decision-1 is in shadow mode.");
+      },
+      resolveClient: async () => {
+        const driver = await appSettingsStore.getPackBrowserDriver();
+        if (driver.driver !== "decision-1") return null;
+        const [configured, key] = await Promise.all([
+          appSettingsStore.getDecisionConnection(),
+          modelEndpointSecrets.getKey(DECISION_SECRET_KEY_ID).catch(() => null),
+        ]);
+        if (!configured.connection || !key) return null;
+        return new FoundryDecisionClient({
+          endpoint: configured.connection.endpoint,
+          model: configured.connection.deployment,
+          apiKey: key,
+        });
+      },
+    }) : null;
     return mainWindow
       ? packWorkspaces.guardQueuedDownloadTools(referenceWindow, [
           ...(browserAgentControls.has(mainWindow.id)
             ? bindBrowserTools(browserAgentControls.get(mainWindow.id)!, { owner, mode: "pack" })
             : []),
+          ...(exploreTool ? [exploreTool] : []),
           ...canvasTools,
           ...packWorkspaces.acquisitionTools(referenceWindow),
           ...packWorkspaces.componentEvidenceTools(referenceWindow),
@@ -2892,6 +2920,14 @@ const directorBoardRuntime = new ProjectBoardRuntime({
   model: async () => {
     return roleModelDefault("director-worker");
   },
+  modelSessionOptions: (modelId, workingDirectory, configDirectory, instructions, reasoningEffort) =>
+    copilot.modelSessionOptions(
+      modelId,
+      workingDirectory,
+      configDirectory,
+      instructions,
+      reasoningEffort as never,
+    ),
   authorizeStart: async (context) => {
     if (!copilot.status().ready) throw new Error("Copilot is not ready.");
     const current = projectStore.getOpenProjectContext();

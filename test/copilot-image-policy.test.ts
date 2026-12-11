@@ -7,6 +7,7 @@ import type { GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/co
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import { copilotRequestFailedMessage } from "../src/shared/copilot-errors.js";
 import type { ResourceBlob } from "../src/shared/resources.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const modelId = "synthetic-vision-model";
 const imageBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -127,7 +128,7 @@ class FakeImageClient implements DraftClient {
 }
 
 async function readyService(models: ModelInfo[]) {
-  const directory = path.join(process.cwd(), "test", ".test-data", randomUUID());
+  const directory = (await makeTestDirectory(undefined, "copilot-image-policy-")).path;
   await mkdir(directory, { recursive: true });
   const client = new FakeImageClient(models);
   const service = new CopilotService(directory, () => client);

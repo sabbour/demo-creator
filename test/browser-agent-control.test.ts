@@ -25,6 +25,7 @@ import {
 } from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
 import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const browserId = "e6312725-7228-4a2d-bcb9-8485808d8432";
 const secondBrowserId = "920d4ba9-8db9-4af4-89cb-273c65be6597";
@@ -158,9 +159,11 @@ test("browser snapshot reuses its compact cache and invalidates it after DOM cha
     exposeFunction: async (_name: string, callback: () => void) => {
       observerChanged = callback;
     },
-    evaluate: async () => {
+    evaluate: async (callback: unknown) => {
+      if (typeof callback === "function" && callback.toString().includes("MutationObserver")) {
+        return undefined;
+      }
       captures += 1;
-      if (captures % 2 === 1) return undefined;
       return {
         title: "Example",
         pageReady: true,
@@ -197,7 +200,7 @@ test("browser snapshot reuses its compact cache and invalidates it after DOM cha
   page.emitNavigation("https://example.test/next");
   const navigated = await control.captureBrowserElementSnapshot(owner);
   assert.equal(navigated.revision, refreshed.revision + 1);
-  assert.equal(captures, 5);
+  assert.equal(captures, 4);
   await control.stop();
 });
 
@@ -5080,8 +5083,7 @@ test("Pack agent reuses an approved author-owned tab origin without prompting wh
 });
 
 test("Pack origin approval survives ownerGeneration bumps, promotePackScope, and service reload from disk", async (t) => {
-  const userData = path.join(process.cwd(), `.pack-approval-test-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-approval-test-');
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const page = makePage("https://start.test/");
@@ -5304,8 +5306,7 @@ test("isOriginApprovedForPack covers approved origins, discovered CDN asset orig
 test("discovered icon inventory persists to disk, survives promotePackScope, and reloads on fresh instance", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
-  const userData = path.join(process.cwd(), `.pack-inventory-disk-test-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-inventory-disk-test-');
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
 
   const page = await realBrowser.newPage();
@@ -5373,7 +5374,7 @@ test("discovered icon inventory persists to disk, survives promotePackScope, and
 test("pack-discovered-icons persistence works across an ancestor directory junction and rejects leaf symlinks", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
-  const root = path.join(process.cwd(), `.pack-inventory-junction-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-inventory-junction-');
   const realUserData = path.join(root, "real-userdata");
   const aliasUserData = path.join(root, "alias-userdata");
   await fs.mkdir(realUserData, { recursive: true });
@@ -5461,8 +5462,7 @@ test("isSameApprovedSite compares registrable domains, blocks multi-tenant suffi
   assert.equal(isSameApprovedSite("https://iconcloud.design", "https://[::ffff:127.0.0.1]"), false);
 
   // Cross-site settled redirect during browser_navigate must prompt, restore, and must not persist evil target.
-  const userData = path.join(process.cwd(), `.pack-redirect-guard-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-redirect-guard-');
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
 
   let pageAddress = "https://approved.test/";
@@ -5533,8 +5533,7 @@ test("capture tools read only frames from the approved site or its recorded byte
 });
 
 test("one site approval covers a same-site redirect to another host without a second card", async (t) => {
-  const userData = path.join(process.cwd(), `.pack-same-site-redirect-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-same-site-redirect-');
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
   let pageAddress = "https://portal.contoso.com/";
   const page = {
@@ -5725,8 +5724,7 @@ test("acquireIconAssets enforces fetchPermittedIconBytes origin, SSRF, and redir
 test("reopened draft acquireIconInventory with empty browserId restores target silently and ensurePackOriginApproved fails closed on denial", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
-  const userData = path.join(process.cwd(), `.pack-reopen-test-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-reopen-test-');
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
 
   const page = await realBrowser.newPage();
@@ -5879,8 +5877,7 @@ test("reopened draft acquireIconInventory with empty browserId restores target s
 });
 
 test("explicit site denials persist across attachTarget, browser_open_tab reuse, share, and isSameApprovedSite redirects until explicit user approval", async (t) => {
-  const userData = path.join(process.cwd(), `.pack-denial-persist-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-denial-persist-');
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const page = makePage("https://iconcloud.design/icons");
@@ -5979,8 +5976,7 @@ test("explicit site denials persist across attachTarget, browser_open_tab reuse,
 test("acquireIconInventory detaches and closes unapproved targets when post-attach redirect check fails", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
-  const userData = path.join(process.cwd(), `.pack-inventory-detach-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-inventory-detach-');
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
 
   const page = await realBrowser.newPage();
@@ -6798,8 +6794,7 @@ test("linked-file download loads the approved page's own file link when the file
   }));
   answerRedirectTargets(page, ["bytes.test"]);
   await page.goto("https://files.test/tree/set");
-  const userData = path.join(process.cwd(), `.pack-linked-frame-${randomUUID()}`);
-  await fs.mkdir(userData, { recursive: true });
+  const { path: userData } = await makeTestDirectory(undefined, '.pack-linked-frame-');
   t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const owner = { kind: "pack" as const, id: "ws-linked-frame", generation: 1, packScopeKey: "pack:ws-linked-frame" };
   const control = new BrowserAgentControl({

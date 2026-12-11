@@ -34,6 +34,7 @@ import {
   sha256,
 } from "./pack-creator-fixtures.js";
 
+import { makeTestDirectory } from "./helpers.js";
 class MemoryFileSystem implements PackLibraryFileSystem {
   private readonly directories = new Set<string>();
   private readonly files = new Map<string, Buffer>();
@@ -536,8 +537,7 @@ test("dependency metadata resolution reads no icon or validation files and cache
 });
 
 test("icon Pack acceptance preserves existing-record and incomplete-package errors", async (t) => {
-  const root = path.join(process.cwd(), `.pack-icon-existing-errors-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-icon-existing-errors-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const manifest = createPackIconCollectionManifestV2("existing-error-icons", "1.0.0");
   const draft = {
@@ -918,8 +918,7 @@ function exchangeZip(draft: PackDraftPackageV1, extras: Array<{ name: string; da
 
 test("Pack import rejects unsafe ZIP paths, tampered bytes, and missing exact dependencies", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-import-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-import-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const unsafe = path.join(root, "unsafe.zip");
   await fs.writeFile(unsafe, exchangeZip(executableDraft, [
@@ -975,8 +974,7 @@ test("Pack import rejects unsafe ZIP paths, tampered bytes, and missing exact de
 
 test("Pack import is idempotent, rejects conflicts, and removes a failed commit", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-import-atomic-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-import-atomic-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const fileSystem = new MemoryFileSystem();
   const library = new PackLibraryStore(root, fileSystem);
@@ -999,8 +997,7 @@ test("Pack import is idempotent, rejects conflicts, and removes a failed commit"
 
 test("deletes an accepted Pack package and record and rejects paths outside storage", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-library-delete-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-library-delete-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const record = await library.accept(
@@ -1019,8 +1016,7 @@ test("deletes an accepted Pack package and record and rejects paths outside stor
 });
 
 test("resolves exact icon dependency pins and bundles only used icons", async (t) => {
-  const root = path.join(process.cwd(), `.pack-dependencies-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-dependencies-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const iconManifest = createPackIconCollectionManifestV2("azure-icons", "1.2.3");
@@ -1156,8 +1152,7 @@ test("resolves exact icon dependency pins and bundles only used icons", async (t
 });
 
 test("component dependency retries replace stale materialized source bytes", async (t) => {
-  const root = path.join(process.cwd(), `.component-dependency-retry-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.component-dependency-retry-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const dependency = await makeExecutableFixture();
@@ -1215,8 +1210,7 @@ test("component dependency retries replace stale materialized source bytes", asy
 });
 
 test("Project Pack inspection loads and verifies the exact accepted icon version", async (t) => {
-  const root = path.join(process.cwd(), `.project-pack-inspect-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.project-pack-inspect-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const iconManifest = createPackIconCollectionManifestV2("project-icons", "1.0.0");
@@ -1286,8 +1280,7 @@ test("Project Pack inspection loads and verifies the exact accepted icon version
 });
 
 test("Project Pack inspection verifies the accepted Component Pack path", async (t) => {
-  const root = path.join(process.cwd(), `.project-component-inspect-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.project-component-inspect-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const { executableDraft } = await makeExecutableFixture();
   const library = new PackLibraryStore(root);
@@ -1308,8 +1301,7 @@ test("Project Pack inspection verifies the accepted Component Pack path", async 
 });
 
 test("accepted Pack reference choices include Icon Packs and Component Packs", async (t) => {
-    const root = path.join(process.cwd(), `.pack-reference-choices-${randomUUID()}`);
-    await fs.mkdir(root);
+    const { path: root } = await makeTestDirectory(undefined, '.pack-reference-choices-');
     t.after(() => fs.rm(root, { recursive: true, force: true }));
     const library = new PackLibraryStore(root);
     const iconManifest = createPackIconCollectionManifestV2("shared-icons", "1.0.0");
@@ -1365,8 +1357,7 @@ test("accepted Pack reference choices include Icon Packs and Component Packs", a
 });
 
 test("accepted Pack metadata reads are cached by exact version and content hash", async (t) => {
-    const root = path.join(process.cwd(), `.pack-metadata-cache-${randomUUID()}`);
-    await fs.mkdir(root);
+    const { path: root } = await makeTestDirectory(undefined, '.pack-metadata-cache-');
     t.after(() => fs.rm(root, { recursive: true, force: true }));
     const memory = new MemoryFileSystem();
     const library = new PackLibraryStore(root, memory);
@@ -1411,8 +1402,7 @@ test("accepted Pack metadata reads are cached by exact version and content hash"
 
 test("saves incomplete fidelity results without installing them", async (t) => {
   const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-library-test-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const prior = await library.accept(executableDraft, packageHash(executableDraft), "local-author", "2026-01-01T00:00:00.000Z");
@@ -1492,8 +1482,7 @@ test("saves incomplete fidelity results without installing them", async (t) => {
 
 test("interrupted file writes leave prior acceptance intact and allow a verified retry", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-library-test-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   let failure: "package" | "record" | "rename" | "collision" | null = null;
   let collisionPath = "";
@@ -1563,8 +1552,7 @@ test("interrupted file writes leave prior acceptance intact and allow a verified
 
 test("package promotion retries transient Windows lock errors and preserves other failures", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-library-rename-test-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-library-rename-test-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   let packageRenameErrors: string[] = [];
   let packageRenameCalls = 0;
@@ -1605,8 +1593,7 @@ test("package promotion retries transient Windows lock errors and preserves othe
 
 test("rejects stale approval and changed same-version evidence bytes", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
-  await fs.mkdir(root);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-library-test-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
   const hash = packageHash(executableDraft);
@@ -1956,7 +1943,7 @@ test("component Pack acceptance rejects a latest icon collection version", async
 
 test("PackLibraryStore succeeds when userData sits beneath a junction while rejecting symlinks inside the library", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
-  const base = path.join(process.cwd(), `.pack-library-junction-test-${randomUUID()}`);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-library-junction-test-');
   const realParent = path.join(base, "real-root");
   const junctionParent = path.join(base, "junction-root");
   const userData = path.join(junctionParent, "userData");

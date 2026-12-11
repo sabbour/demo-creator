@@ -5,6 +5,7 @@ import type { DecisionResponse } from "../src/main/foundry-decision-client.js";
 import {
   explorePackBrowser,
   packBrowserExploreLimits,
+  summarizePackBrowserExplore,
   type PackBrowserExploreOptions,
 } from "../src/main/pack-browser-explore.js";
 
@@ -221,4 +222,30 @@ test("shadow mode records decisions and never acts", async () => {
   assert.equal(actions, 0);
   assert.equal(calls, 2);
   assert.equal(result.decisions.length, 2);
+});
+
+test("browser exploration result is compact and keeps current element IDs", () => {
+  const elements = Array.from({ length: 100 }, (_, index) => ({
+    id: String(index + 1),
+    role: "button",
+    text: "x".repeat(500),
+    targetType: "click" as const,
+  }));
+  const current = { ...snapshot(), elements };
+  const output = summarizePackBrowserExplore({
+    observations: [current],
+    decisions: [decision("DONE")],
+    steps: 1,
+    acted: false,
+    stopped: "done",
+    message: "done",
+    packCompletion: false,
+  });
+  assert.ok(output.length <= 12_000);
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.snapshot.elements.length, 80);
+  assert.equal(parsed.snapshot.elements[0].id, "1");
+  assert.equal(parsed.snapshot.elements[0].text.length, 120);
+  assert.equal("decisions" in parsed, false);
+  assert.equal("observations" in parsed, false);
 });

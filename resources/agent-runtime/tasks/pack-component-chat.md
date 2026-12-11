@@ -18,6 +18,10 @@ Document, Extract, and Fidelity audit skills as one workflow.
    masked evidence with `pack_capture_evidence`. It needs no further approval
    on an approved site; do not wait on the Canvas `capture` action. Do not
    enter live data, submit a form, or replay captured pages as the Pack.
+   Use `browser_explore` for a multi-step search for a page state or evidence
+   goal. Reuse the returned element IDs while the returned `documentKey` remains
+   current. `browser_explore` gathers evidence; it does not complete or approve
+   the Pack.
 4. Save the draft progressively with `pack_workspace_write` and
    `pack_component_write`. Build small reusable components, not one page
    component per pattern. Give each public prop a name and declared field

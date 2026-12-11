@@ -66,6 +66,7 @@ import type {
   DirectorCreationState,
 } from "../src/shared/director-creation.js";
 
+import { makeTestDirectory } from "./helpers.js";
 test("Director navigation keeps the agreed order and has no Home destination", () => {
   assert.deepEqual(
     directorNavigation.map((item) => item.label),
@@ -2223,7 +2224,7 @@ test("Director hierarchy status markers render as 12 pixel round dots in Chromiu
         },
         bundle: true, write: false, platform: "browser", format: "iife", globalName: "HierarchyFixture",
     });
-    const profile = path.resolve("test", "artifacts", `director-hierarchy-${randomUUID()}`);
+    const { path: profile } = await makeTestDirectory(undefined, "director-hierarchy-");
     await mkdir(profile, { recursive: true });
     try {
         const browser = await chromium.launchPersistentContext(profile, {
@@ -2284,7 +2285,7 @@ test("Pack delete confirmations use a full readable row at narrow and wide sizes
     t.skip("Microsoft Edge is not available.");
     return;
   }
-  const profile = path.resolve("test", "artifacts", `pack-delete-layout-${randomUUID()}`);
+  const { path: profile } = await makeTestDirectory(undefined, "pack-delete-layout-");
   await mkdir(profile, { recursive: true });
   try {
     const browser = await chromium.launchPersistentContext(profile, {

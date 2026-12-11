@@ -48,9 +48,9 @@ export function missingCustomModelNotice(
 export type DefaultModelRole = "chat" | "browser" | "director-worker";
 
 export interface DefaultModelPreferences {
-  chat?: string;
-  browser?: string;
-  "director-worker"?: string;
+  chat?: string | undefined;
+  browser?: string | undefined;
+  "director-worker"?: string | undefined;
 }
 
 export function resolveRoleDefault(

@@ -3,6 +3,9 @@ Use Canvas tools for supported brief, source, and selection details. Keep acquis
 For collection intent, version, reference URLs, or source label, propose one complete `update-brief` change with the current values and the supported edit.
 Use the author's version or a clear source version. Without either, use Pack version `1.0.0` and do not call it a source release.
 Follow `pack-icon-target`. Discover each category scope once and keep original SVG markup or files.
+Use `browser_explore` for multi-step searches for a library, category, download,
+or file-listing view. Reuse the returned element IDs while the returned
+`documentKey` remains current. A `DONE` result ends exploration, not Pack creation.
 For the same scalable SVG design offered at several sizes, choose the one size that best fits the author's request and the source. Do not set a global SVG size. Preserve distinct designs, styles, and shapes.
 Use the observed identities and unique Pack names. Report count gaps and duplicate content.
 Use Pack workspace tools with relative Pack paths and write generated output under `out/`.

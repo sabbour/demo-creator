@@ -20,6 +20,7 @@ import {
 } from "../src/renderer/component-pack-editor/model.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { componentPackCoverage } from "../src/shared/pack-component-coverage.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("Component Pack editor model opens Overview and exposes the ten-state grid", () => {
   const snapshot = componentPackEditorFixture();
@@ -331,7 +332,7 @@ test("Component Pack editor caches images and lists dependencies once per render
 
 test("Component Pack Canvas rows use container-aware geometry without overlap", async () => {
   const browser = await chromium.launch({ headless: true });
-  const artifactDirectory = path.join(process.cwd(), "test", "artifacts", "pack-canvas-layout");
+  const { path: artifactDirectory } = await makeTestDirectory(undefined, "pack-canvas-layout-");
   await mkdir(artifactDirectory, { recursive: true });
   try {
     const page = await browser.newPage({ viewport: { width: 820, height: 1100 } });

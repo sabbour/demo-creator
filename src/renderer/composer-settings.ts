@@ -43,11 +43,7 @@ export function modelPicker(
     label: "Choose model",
   },
 ): ReactElement {
-  const queryState = React.useState("");
-  const [query, setQuery] = queryState;
-  const choices = state.models.filter((item) =>
-    `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase()
-      .includes(query.toLocaleLowerCase()));
+  const [query, setQuery] = React.useState("");
   const selected = state.models.find((model) => model.id === state.modelId);
   return h(Menu, {
     children: [
@@ -60,23 +56,58 @@ export function modelPicker(
           "aria-label": options.label,
         }, selected?.name ?? options.label)),
       h(MenuPopover, { key: "popover", className: "composer-menu model-menu" },
-        h(Input, {
-          id: `${options.id}-search`, appearance: "underline",
-          placeholder: "Search models", "aria-label": "Search models", value: query,
-          onChange: (_event, data) => setQuery(data.value),
-        }),
-        h(MenuList, { checkedValues: { model: [state.modelId] }, "aria-label": "Available models" },
-          ...orderedModelGroups(choices).map(({ name, choices: grouped }) =>
-            h(MenuGroup, { key: name },
-              h(MenuGroupHeader, null, name),
-              ...grouped.map((item) => h(MenuItemRadio, {
-                key: item.id, name: "model", value: item.id,
-                disabled: Boolean((item as SelectableModelChoice).unavailableReason),
-                onClick: () => state.onModel(item.id),
-              }, h("span", null, item.name))))),
-        )),
+        h(ModelChoiceList, {
+          id: `${options.id}-search`,
+          models: state.models,
+          selectedId: state.modelId,
+          query,
+          onQuery: setQuery,
+          onSelect: state.onModel,
+        })),
     ],
   });
+}
+
+export function ModelChoiceList({
+  id,
+  models,
+  selectedId,
+  query,
+  onQuery,
+  onSelect,
+}: {
+  id: string;
+  models: readonly ModelChoice[];
+  selectedId: string;
+  query: string;
+  onQuery(value: string): void;
+  onSelect(value: string): void;
+}): ReactElement {
+  const choices = models.filter((item) =>
+    `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase()
+      .includes(query.toLocaleLowerCase()));
+  return h(React.Fragment, null,
+    h(Input, {
+      id, appearance: "underline", placeholder: "Search models",
+      "aria-label": "Search models", value: query,
+      onChange: (_event, data) => onQuery(data.value),
+    }),
+    h(MenuList, { checkedValues: { model: [selectedId] }, "aria-label": "Available models" },
+      ...orderedModelGroups(choices).map(({ name, choices: grouped }) =>
+        h(MenuGroup, { key: name },
+          h(MenuGroupHeader, null, name),
+          ...grouped.map((item) => h(MenuItemRadio, {
+            key: item.id, name: "model", value: item.id,
+            icon: h(ProviderIcon, { modelId: item.id }),
+            disabled: Boolean((item as SelectableModelChoice).unavailableReason),
+            ...(item.unavailableReason ? { secondaryContent: item.unavailableReason } : {}),
+            onClick: () => onSelect(item.id),
+          }, h("span", null, item.name,
+            item.unavailableReason
+              ? h("span", { className: "composer-menu-subtitle" }, item.unavailableReason)
+              : null))))),
+      ...(!choices.length ? [h(MenuItem, { key: "empty", disabled: true }, "No matching models")] : []),
+    ));
 }
 
 const h = React.createElement;
@@ -302,8 +333,6 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
         ...(packControls ? { packControls } : {}),
         ...(toolPermissions ? { toolPermissions } : {}),
       })));
-  const models = state.models.filter((item) =>
-    `${item.id} ${item.name} ${item.vendorGroup}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const settings = menu({
     positioning: { position: "above", align: "start" },
     onOpenChange: (_event, data) => { if (!data.open) setQuery(""); }
@@ -315,31 +344,14 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
         h(MenuTrigger, { disableButtonEnhancement: true },
           h(MenuItem, { secondaryContent: model?.name ?? "Choose model", "aria-label": "Choose model" }, "Model")),
         h(MenuPopover, { className: "composer-menu model-menu" },
-          h(Input, {
-            id: "composer-model-search", appearance: "underline", placeholder: "Search models",
-            "aria-label": "Search models", value: query,
-            onChange: (_event, data) => setQuery(data.value),
-            onKeyDown: (event) => {
-              if (!["Escape", "Tab", "ArrowDown", "ArrowUp"].includes(event.key)) event.stopPropagation();
-            }
-          }),
-          h(MenuList, { checkedValues: { model: [state.modelId] }, "aria-label": "Available models" },
-            ...orderedModelGroups(models).map(({ name: vendor, choices }) => {
-              return h(MenuGroup, { key: vendor },
-                h(MenuGroupHeader, null, vendor),
-                ...choices.map(item => h(MenuItemRadio, {
-                  key: item.id, name: "model", value: item.id,
-                  icon: h(ProviderIcon, { modelId: item.id }),
-                  disabled: Boolean(item.unavailableReason),
-                  ...(item.unavailableReason ? { secondaryContent: item.unavailableReason } : {}),
-                  onClick: () => state.onModel(item.id)
-                }, h("span", null, item.name, item.unavailableReason
-                  ? h("span", { className: "composer-menu-subtitle" }, item.unavailableReason)
-                  : null)))
-              );
-            }),
-            ...(!models.length ? [h(MenuItem, { key: "empty", disabled: true }, "No matching models")] : [])
-          ))),
+          h(ModelChoiceList, {
+            id: "composer-model-search",
+            models: state.models,
+            selectedId: state.modelId,
+            query,
+            onQuery: setQuery,
+            onSelect: state.onModel,
+          }))),
       ...(model?.supportsReasoningEffort && model.supportedReasoningEfforts.length ? [
         menu({ key: "effort", positioning: { position: "after", align: "end" } },
           h(MenuTrigger, { disableButtonEnhancement: true },

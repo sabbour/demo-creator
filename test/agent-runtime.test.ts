@@ -161,6 +161,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "browser_close_tab",
       "browser_snapshot",
       "browser_screenshot",
+      "browser_explore",
       "browser_icon_candidates",
       "browser_discover_icon_inventory",
       "pack_inventory_status",
@@ -243,7 +244,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-shared-browser",
     ]);
-    assert.equal(packIcons.tools.length, 31);
+    assert.equal(packIcons.tools.length, 32);
     assert.deepEqual(packIcons.tools.map((tool) => tool.name).slice(-8), [
       "pack_workspace_list",
       "pack_workspace_read",
@@ -278,6 +279,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.match(iconSkill, /SITE_DENIED.*report the denied site and stop instead of retrying/u);
     assert.match(packIcons.taskInstructions, /call `pack_fetch_source_file` and decide from its current tool result, not from earlier chat replies/u);
     assert.match(packIcons.taskInstructions, /earlier "blocked" answer is not a `SITE_DENIED` result/u);
+    assert.match(packIcons.taskInstructions, /Use `browser_explore` for multi-step/u);
     assert.match(canvasSkill, /set the initial Pack version to `0\.1\.0`/u);
     assert.match(canvasSkill, /do not present it as a source release/u);
 
@@ -323,6 +325,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.match(packComponents.taskInstructions, /referenced Component Packs/u);
     assert.match(packComponents.taskInstructions, /packFidelityPolicyDefaultsV1/u);
     assert.match(packComponents.taskInstructions, /synthetic example data/u);
+    assert.match(packComponents.taskInstructions, /Use `browser_explore` for a multi-step/u);
     assert.doesNotMatch(packComponents.taskInstructions, /at or above 1%|below 1%|at the 1%/u);
     assert.doesNotMatch(packComponents.taskInstructions, /Write each page pattern as one page/u);
     assert.match(packComponents.profile.prompt,
@@ -547,6 +550,7 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
     "browser_close_tab",
     "browser_snapshot",
     "browser_screenshot",
+    "browser_explore",
     "browser_icon_candidates",
     "browser_discover_icon_inventory",
     "pack_inventory_status",
@@ -600,6 +604,7 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(intake.includes("pack_capture_evidence"), false);
 
   const icons = toolNames("pack-icons-chat");
+  assert.equal(icons.includes("browser_explore"), true);
   assert.equal(icons.includes("browser_screenshot"), true);
   assert.equal(icons.includes("browser_icon_candidates"), true);
   assert.equal(icons.includes("pack_workspace_run"), true);
@@ -608,6 +613,7 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(icons.includes("browser_compare_component_screenshots"), false);
 
   const components = toolNames("pack-components-chat");
+  assert.equal(components.includes("browser_explore"), true);
   assert.equal(components.includes("browser_screenshot"), false);
   assert.equal(components.includes("browser_snapshot"), false);
   assert.equal(components.includes("pack_capture_evidence"), true);

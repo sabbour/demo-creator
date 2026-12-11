@@ -14,6 +14,7 @@ import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type { DirectorCreationState } from "../src/shared/director-creation.js";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import type { SessionConfig } from "@github/copilot-sdk";
+import { makeTestDirectory } from "./helpers.js";
 
 function projectProposal() {
   return {
@@ -41,7 +42,7 @@ async function harness(
     listAcceptedPackReferences?: () => Promise<any[]>;
   } = {},
 ) {
-  const directory = await mkdtemp(path.join(process.cwd(), ".director-creation-test-"));
+  const directory = (await makeTestDirectory(undefined, ".director-creation-test-")).path;
   const setup: any[] = [];
   let createProjectCalls = 0;
   let createPackCalls = 0;
@@ -482,7 +483,7 @@ test("Director does not start a run when it reuses an existing Pack", async () =
 });
 
 test("Director Pack setup registers no canvas or browser tools", async () => {
-  const directory = await mkdtemp(path.join(process.cwd(), ".director-setup-tools-test-"));
+  const directory = (await makeTestDirectory(undefined, ".director-setup-tools-test-")).path;
   let config: SessionConfig | undefined;
   const session: DraftSession = {
     sendAndWait: async () => ({
@@ -538,7 +539,7 @@ test("Director Pack setup registers no canvas or browser tools", async () => {
 });
 
 test("Director icon work starts a separate Pack agent SDK session", async () => {
-  const directory = await mkdtemp(path.join(process.cwd(), ".director-icon-session-test-"));
+  const directory = (await makeTestDirectory(undefined, ".director-icon-session-test-")).path;
   const configs: SessionConfig[] = [];
   let sentPrompt = "";
   let createCalls = 0;

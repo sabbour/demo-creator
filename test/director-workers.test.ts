@@ -16,6 +16,7 @@ import type {
   DirectorWorkerProposal,
 } from "../src/shared/director-workers.js";
 
+import { makeTestDirectory } from "./helpers.js";
 interface FakeSession extends DraftSession {
   id: string;
   stopped: boolean;
@@ -160,7 +161,7 @@ function runtime(overrides: Partial<DirectorWorkerRuntime> = {}): DirectorWorker
 }
 
 async function workspace(t: { after(callback: () => Promise<void>): void }) {
-  const directory = await mkdtemp(path.join("test-artifacts", "director-workers-"));
+  const directory = (await makeTestDirectory(undefined, "director-workers-")).path;
   t.after(async () => rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
   return directory;
 }

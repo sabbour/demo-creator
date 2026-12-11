@@ -4,6 +4,7 @@ import React, { type ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import type { ModelChoice } from "../shared/ipc.js";
 import { modelPicker, type ComposerSettingsState } from "./composer-settings.js";
+import type { CustomModelEndpoint } from "../shared/app-settings.js";
 
 export interface RendererCustomModel {
   id: string;
@@ -20,6 +21,7 @@ export interface RendererCustomEndpoint {
   baseUrl: string;
   keySaved: boolean;
   models: RendererCustomModel[];
+  raw: CustomModelEndpoint;
 }
 
 export interface CustomModelSettingsApi {
@@ -37,6 +39,7 @@ export type DefaultModelRole = "chat" | "browser" | "director-worker";
 export function DefaultModelsSettings({
   models,
   defaults,
+  decisionReady,
   onChange,
 }: {
   models: ModelChoice[];
@@ -153,9 +156,14 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       controls.className = "section-actions";
       controls.append(
         editKey,
-        button("Add or edit", async () => {
+        button("Edit", async () => {
           const input = editKey.querySelector<HTMLInputElement>("input");
-          await api.save(structuredClone(endpoint), input?.value || undefined);
+          const name = window.prompt("Endpoint name", endpoint.name)?.trim();
+          if (!name) return;
+          const baseUrl = window.prompt("HTTPS endpoint URL", endpoint.baseUrl)?.trim();
+          if (!baseUrl) return;
+          await api.save({ ...endpoint, name, baseUrl, raw: { ...endpoint.raw, name, baseUrl } },
+            input?.value || undefined);
           await refresh();
         }),
         button("Remove", async () => { await api.remove(endpoint.id); await refresh(); }),
@@ -178,14 +186,53 @@ export function customModelSettings(api: CustomModelSettingsApi): {
       }
     }
     custom.append(button("Add endpoint", async () => {
+      const name = window.prompt("Endpoint name")?.trim();
+      const baseUrl = window.prompt("HTTPS endpoint URL")?.trim();
+      const providerText = window.prompt(
+        "Provider: openai, azure, or anthropic",
+        "openai",
+      )?.trim();
+      const modelId = window.prompt("Model display ID")?.trim();
+      const deployment = window.prompt("Service model or deployment ID")?.trim();
+      const baseModelId = window.prompt("Supported base model ID")?.trim();
+      if (!name || !baseUrl || !providerText || !modelId || !deployment || !baseModelId) return;
+      if (!["openai", "azure", "anthropic"].includes(providerText)) {
+        throw new Error("Provider must be openai, azure, or anthropic.");
+      }
       const id = crypto.randomUUID();
+      const providerType = providerText as CustomModelEndpoint["type"];
       await api.save({
         id,
-        name: "New endpoint",
-        providerType: "openai",
-        baseUrl: "https://",
+        name,
+        providerType,
+        baseUrl,
         keySaved: false,
         models: [],
+        raw: {
+          id,
+          name,
+          type: providerType,
+          ...(providerType !== "anthropic" ? { wireApi: "responses" as const } : {}),
+          baseUrl,
+          auth: "apiKey",
+          models: [{
+            id: modelId,
+            deployment,
+            label: deployment,
+            modelId: baseModelId,
+            capabilities: {
+              structuredOutput: true,
+              toolCalling: true,
+              vision: { enabled: false },
+              reasoningEfforts: [],
+            },
+            limits: {
+              maxPromptTokens: 100_000,
+              maxContextWindowTokens: 128_000,
+              maxOutputTokens: 16_000,
+            },
+          }],
+        },
       });
       await refresh();
     }));

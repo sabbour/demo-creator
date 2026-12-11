@@ -12,6 +12,7 @@ import { PackStore } from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { makeBinding, makeBrief } from "./pack-creator-fixtures.js";
+import { makeTestDirectory } from "./helpers.js";
 
 function window(): ReferenceBrowserWindow {
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
@@ -46,7 +47,7 @@ function makeCapture(
 }
 
 test("saved Pack reference resolves only for its current workspace owner", async (t) => {
-  const directory = path.resolve("test", "fixtures", "reference-browser", `pack-ref-${randomUUID()}`);
+  const directory = (await makeTestDirectory(undefined, "pack-ref-")).path;
   await mkdir(directory, { recursive: true });
   const root = await realpath(directory);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -132,7 +133,7 @@ test("saved Pack reference resolves only for its current workspace owner", async
 });
 
 test("a saved Pack opens its references under the workspace owner", async (t) => {
-  const directory = path.resolve("test", "fixtures", "reference-browser", `pack-create-ref-${randomUUID()}`);
+  const directory = (await makeTestDirectory(undefined, "pack-create-ref-")).path;
   await mkdir(directory, { recursive: true });
   const root = await realpath(directory);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -154,7 +155,7 @@ test("a saved Pack opens its references under the workspace owner", async (t) =>
   });
 
   test("a failed late-reference save rolls back the reference and leaves the brief owner unchanged", async (t) => {
-    const directory = path.resolve("test", "fixtures", "reference-browser", `pack-ref-save-fail-${randomUUID()}`);
+    const directory = (await makeTestDirectory(undefined, "pack-ref-save-fail-")).path;
     await mkdir(directory, { recursive: true });
     const root = await realpath(directory);
     t.after(() => rm(root, { recursive: true, force: true }));

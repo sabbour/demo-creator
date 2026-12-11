@@ -4,10 +4,10 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("saved non-isolated settings do not change the default mode or persist a session choice", async (t) => {
-  const directory = path.resolve("test", ".test-data", `pack-settings-${randomUUID()}`);
-  await mkdir(directory, { recursive: true });
+  const { path: directory } = await makeTestDirectory(undefined, 'pack-settings-');
   t.after(() => rm(directory, { recursive: true, force: true }));
   const oldSetting = JSON.stringify({
     schemaVersion: 1,

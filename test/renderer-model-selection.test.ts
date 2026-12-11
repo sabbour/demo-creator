@@ -13,6 +13,7 @@ import {
 } from "../src/renderer/chat-model-selection.js";
 import { orderedModelGroups } from "../src/renderer/composer-settings.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
+import { modelDefaultsSchema } from "../src/shared/app-settings.js";
 import { makeTestDirectory } from "./helpers.js";
 
 type TestContext = Record<string, unknown>;
@@ -81,6 +82,17 @@ function makeCheckContext(
     selectedModelId: "model-2",
     selectedReasoningEffort: "high",
     savedChatModelPreference: null,
+    modelDefaults: {},
+    decisionConnectionReady: false,
+    modelDefaultsLoaded: false,
+    loadModelDefaults: async () => {},
+    resolveRoleDefault,
+    resolvedDefaultModels: () => ({
+      chat: "model-1",
+      browser: "standard",
+      "director-worker": "model-1",
+    }),
+    refreshDefaultModelsSettings: () => {},
     chatModelPreferenceLoadPromise: undefined,
     chatModelSelectionExplicit: false,
     chatModelSelectionRestored: false,
@@ -727,4 +739,26 @@ test("role defaults resolve across Copilot and custom models", () => {
   assert.deepEqual(resolveRoleDefault("browser", {
     browser: "removed/model",
   }, models), { modelId: "copilot-default", fallback: true });
+});
+
+test("model role defaults persist with validation and preserve migration fallback", async () => {
+  assert.throws(() => modelDefaultsSchema.parse({ chat: "" }));
+  const directory = await makeTestDirectory();
+  const store = new AppSettingsStore(directory.path);
+  try {
+    assert.deepEqual((await store.getModelDefaults()).defaults, {});
+    await store.setModelDefault("browser", "decision-1");
+    await store.setModelDefault("director-worker", "endpoint/worker");
+    assert.deepEqual((await store.getModelDefaults()).defaults, {
+      browser: "decision-1",
+      "director-worker": "endpoint/worker",
+    });
+    const reopened = new AppSettingsStore(directory.path);
+    assert.deepEqual((await reopened.getModelDefaults()).defaults, {
+      browser: "decision-1",
+      "director-worker": "endpoint/worker",
+    });
+  } finally {
+    await directory.cleanup();
+  }
 });

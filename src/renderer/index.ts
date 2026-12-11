@@ -1,6 +1,7 @@
 import { resetReviewState } from "../shared/drafts.js";
 import { resolveRoleDefault, restoreChatModelSelection } from "./chat-model-selection.js";
 import {
+  customModelSettings,
   mountDefaultModelsSettings,
   type DefaultModelRole,
 } from "./custom-model-settings.js";
@@ -2877,8 +2878,47 @@ alertsStatus.setAttribute("role", "status");
 alertsSection.append(alertsControlHost, alertsStatus);
 const defaultModelsHost = document.createElement("div");
 defaultModelsHost.id = "settings-default-models";
+const customModelsPane = customModelSettings({
+  list: async () => {
+    const entries = await window.demoCreator.listCustomModelEndpoints();
+    return entries.map(({ endpoint, keyStatus }) => ({
+      id: endpoint.id,
+      name: endpoint.name,
+      providerType: endpoint.type,
+      baseUrl: endpoint.baseUrl,
+      keySaved: keyStatus.configured,
+      models: endpoint.models.map((model) => ({
+        id: model.id,
+        displayName: model.label,
+        wireModel: model.deployment,
+        modelId: model.modelId,
+      })),
+      raw: endpoint,
+    }));
+  },
+  save: async (endpoint, draftKey) => {
+    await window.demoCreator.saveCustomModelEndpoint({
+      endpoint: endpoint.raw,
+      ...(draftKey ? { apiKey: draftKey } : {}),
+    });
+  },
+  remove: async (endpointId) => {
+    await window.demoCreator.removeCustomModelEndpoint(endpointId);
+  },
+  test: async (endpointId, modelId, draftKey) => {
+    const result = await window.demoCreator.testCustomModelEndpointModel({
+      endpointId,
+      modelId,
+      ...(draftKey ? { draftKey } : {}),
+    });
+    return result.message;
+  },
+  saveBrowserDriver: async (driver) => {
+    await window.demoCreator.setPackBrowserDriver(driver);
+  },
+});
 settingsCopilotResults.replaceChildren(
-  copilotConnection, diagnosticsSection, alertsSection, defaultModelsHost,
+  copilotConnection, diagnosticsSection, customModelsPane.host, defaultModelsHost, alertsSection,
 );
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);

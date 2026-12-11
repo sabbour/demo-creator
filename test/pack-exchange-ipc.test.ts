@@ -18,10 +18,10 @@ import {
   stringifyPackManifestYamlForFormat,
 } from "../src/shared/pack-validation.js";
 import { createPackIconCollectionManifestV2, sha256 } from "./pack-creator-fixtures.js";
+import { makeTestDirectory } from "./helpers.js";
 
 test("PackExchangeIPC enforces trusted window, exports/imports ZIP, emits progress, and supports cancel", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-ipc-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-ipc-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const sourceLibrary = new PackLibraryStore(path.join(root, "source"));

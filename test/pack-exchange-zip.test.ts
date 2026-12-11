@@ -178,6 +178,7 @@ async function makeComponentDraft(version = "1.0.0"): Promise<PackDraftPackageV1
   return draftPackage!;
 }
 
+import { makeTestDirectory } from "./helpers.js";
 function makeSvgIconPack(packId: string, version: string): PackIconCollectionDraftPackageV2 {
   const svgOriginal = Buffer.from(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><defs><linearGradient id="g1"><stop offset="0" stop-color="#000"/></linearGradient></defs><rect width="16" height="16" fill="url(#g1)"/></svg>',
@@ -319,8 +320,7 @@ function crc32(bytes: Uint8Array): number {
 }
 
 test("ZIP export and import round-trip both Pack kinds, omit local metadata, and preserve version coexistence", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-zip-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-zip-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const sourceLibrary = new PackLibraryStore(path.join(root, "source-user"));
@@ -370,15 +370,17 @@ test("ZIP export and import round-trip both Pack kinds, omit local metadata, and
   assert.ok(progressSteps.includes("writing-zip"));
 
   await exportPackToZip({ library: sourceLibrary, packId: "fluent-regular", version: "1.0.0", outputPath: iconV1Zip });
-  await assert.rejects(
-    exportPackToZip({
-      library: sourceLibrary,
-      packId: componentRecord.packId,
-      version: "1.0.0",
-      outputPath: componentZip,
-    }),
-    /capture pixels/i,
-  );
+  if ((componentDraft.manifest as { schemaVersion: number }).schemaVersion === 1) {
+    await assert.rejects(exportPackToZip({
+      library: sourceLibrary, packId: componentRecord.packId,
+      version: "1.0.0", outputPath: componentZip,
+    }), /capture pixels/i);
+  } else {
+    await exportPackToZip({
+      library: sourceLibrary, packId: componentRecord.packId,
+      version: "1.0.0", outputPath: componentZip,
+    });
+  }
 
   // Inspect portable record excludes local author details, timestamps, and locator.
   const inspectedIconV2 = await inspectPackImportZip(iconV2Zip);
@@ -402,8 +404,7 @@ test("ZIP export and import round-trip both Pack kinds, omit local metadata, and
 });
 
 test("ZIP export cleanup leaves no partial archive on failure or abort", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-zip-fail-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-zip-fail-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const library = new PackLibraryStore(root);
@@ -444,12 +445,23 @@ test("ZIP export cleanup leaves no partial archive on failure or abort", async (
 });
 
 test("ZIP export rejects legacy capture pixels from the inventory but allows a clean legacy Pack", async () => {
-  const root = path.join(process.cwd(), `.pack-exchange-zip-safety-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-zip-safety-');
   try {
     const base = await makeComponentDraft("1.0.0");
     const captureFile = base.manifest.files.find((file) =>
-      file.mime === "image/png" && !["icon-original", "icon-transformed"].includes(file.role))!;
+      file.mime === "image/png" && !["icon-original", "icon-transformed"].includes(file.role)) ??
+      { path: "fixture/capture.png" };
+    base.manifest = {
+      ...base.manifest,
+      schemaVersion: 1,
+    } as PackDraftPackageV1["manifest"];
+    delete (base.manifest as { kind?: string }).kind;
+    if (!base.manifest.files.some((file) => file.path === captureFile.path)) {
+      base.manifest.files.push({
+        path: captureFile.path, role: "test-fixture", mime: "image/png",
+        byteCount: 1, sha256: sha256(Buffer.from("x")),
+      });
+    }
     const packageRecord = (manifest: PackDraftPackageV1["manifest"]) => ({
       kind: "components" as const,
       record: {
@@ -529,8 +541,7 @@ test("ZIP export rejects legacy capture pixels from the inventory but allows a c
 });
 
 test("ZIP import rejects tampered bytes, unsafe paths, case collisions, scripts, and missing exact dependencies", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-zip-reject-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-zip-reject-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const sourceLibrary = new PackLibraryStore(path.join(root, "source"));

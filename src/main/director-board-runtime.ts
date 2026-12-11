@@ -254,16 +254,22 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
       this.options.packagedResourcesPath,
     ));
     let session: Awaited<ReturnType<CopilotClient["createSession"]>> | undefined;
+    let revokeModelBinding = () => {};
     try {
       await client.start();
+      const modelSession = this.options.modelSessionOptions
+        ? await this.options.modelSessionOptions(
+            binding.modelId, staging, path.join(staging, "config"),
+            this.instructions(request.ticket.operation), binding.reasoningEffort,
+          )
+        : {
+            options: sessionOptions(binding.modelId, staging, path.join(staging, "config"),
+              this.instructions(request.ticket.operation), binding.reasoningEffort),
+            revoke: () => {},
+          };
+      revokeModelBinding = modelSession.revoke;
       session = await client.createSession({
-        ...sessionOptions(
-          binding.modelId,
-          staging,
-          path.join(staging, "config"),
-          this.instructions(request.ticket.operation),
-          binding.reasoningEffort,
-        ),
+        ...modelSession.options,
         sessionId: request.run.runtimeSessionId,
         name: `Demo Creator ${request.ticket.title}`,
       });
@@ -345,6 +351,7 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
         if (cleanup.length) {
           throw new CleanupUnresolvedError("The Project draft ended, but cleanup is unresolved.", cleanup);
         }
+        revokeModelBinding();
         this.liveRuns.delete(request.run.id);
         this.stopping.delete(request.run.id);
       }
@@ -616,6 +623,7 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
       if (cleanup.length) {
         throw new CleanupUnresolvedError("The Project draft ended, but cleanup is unresolved.", cleanup);
       }
+      revokeModelBinding();
     }
   }
 

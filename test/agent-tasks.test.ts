@@ -9,6 +9,7 @@ import {
   type AgentTaskSession,
 } from "../src/main/agent-tasks.js";
 import { PackTaskMetadataStore } from "../src/main/pack-task-store.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const parentSessionId = "parent-session";
 const agentTaskId = "child-agent";
@@ -211,7 +212,7 @@ test("agent task event refresh filters deltas and coalesces overlapping meaningf
 });
 
 test("Pack child tasks sync real SDK tasks, filter transcripts, enforce owner isolation, and report send failures", async () => {
-  const scratchRoot = path.join(process.cwd(), `.test-pack-tasks-${Date.now()}`);
+  const scratchRoot = (await makeTestDirectory(undefined, ".test-pack-tasks-")).path;
   await mkdir(scratchRoot, { recursive: true });
   try {
     const packA = { packId: "pack-a", packLabel: "Pack A", packKind: "components" as const };

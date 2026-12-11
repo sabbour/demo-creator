@@ -16,6 +16,7 @@ import {
   type WelcomeProjectSetupResponse
 } from "../src/shared/welcome-chat.js";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type TestContext = Record<string, unknown>;
 
@@ -1381,7 +1382,7 @@ test("real Chromium scroll hosts preserve Pack and Director reader position", as
     return Math.abs(host.scrollTop - (host.scrollHeight - host.clientHeight)) <= 1;
   };
 </script>`;
-  const profile = path.resolve("test", "artifacts", `chat-scroll-${randomUUID()}`);
+  const profile = (await makeTestDirectory(undefined, "chat-scroll-")).path;
   await mkdir(path.dirname(profile), { recursive: true });
   await mkdir(profile);
   let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;

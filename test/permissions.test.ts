@@ -10,10 +10,11 @@ import type {
   PermissionRequest
 } from "../src/shared/permissions.js";
 
+import { makeTestDirectory } from "./helpers.js";
 const target = "https://example.test";
 
 async function makeUserData(): Promise<{ path: string; cleanup: () => Promise<void> }> {
-  const directory = path.join(process.cwd(), "test", ".permissions-data", randomUUID());
+  const directory = (await makeTestDirectory(undefined, ".permissions-data-")).path;
   await mkdir(directory, { recursive: true });
   return {
     path: directory,
@@ -500,7 +501,7 @@ test("audit records are local, bounded, and contain sanitized operation data", a
 });
 
 test("PackSiteApprovalStore works across ancestor junctions, rejects symlinked permissions directory, and tracks deniedOrigins", async (t) => {
-  const root = path.join(process.cwd(), `.pack-approvals-junction-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.pack-approvals-junction-');
   const realUserData = path.join(root, "real-userdata");
   const aliasUserData = path.join(root, "alias-userdata");
   await mkdir(realUserData, { recursive: true });

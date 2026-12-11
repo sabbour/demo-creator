@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { chromium } from "playwright-core";
 import * as ts from "typescript";
 import { rendererErrorText } from "../src/renderer/renderer-error-text.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type MockNode = {
   id: string;
@@ -1082,8 +1083,7 @@ function contrastRatio(foreground: string, background: string): number {
 
 test("Resources keeps a usable canvas and reachable controls at 720px wide", async () => {
   const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
-  const profile = path.join(process.cwd(), `.resource-layout-${process.pid}-${randomUUID()}`);
-  await mkdir(profile);
+  const { path: profile } = await makeTestDirectory(undefined, `.resource-layout-${process.pid}-`);
   let browserContext: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
   try {
     browserContext = await chromium.launchPersistentContext(profile, { headless: true });

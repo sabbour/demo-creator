@@ -176,19 +176,28 @@ export class FoundryDecisionClient implements DecisionTestClient {
     if (!names.size || names.size > 16) {
       throw new FoundryDecisionClientError("Decision questions are empty or exceed the limit.", "invalid_response");
     }
-    const target = normalizeDecisionEndpoint(
-      this.options.endpoint,
-      this.options.pinnedRequestOptions?.extraAllowedHosts
-        ? { extraAllowedHosts: this.options.pinnedRequestOptions.extraAllowedHosts }
-        : {},
-    );
     try {
-      const response = await this.fetch(target, {
+      const target = normalizeDecisionEndpoint(
+        this.options.endpoint,
+        this.options.pinnedRequestOptions?.extraAllowedHosts
+          ? { extraAllowedHosts: this.options.pinnedRequestOptions.extraAllowedHosts }
+          : {},
+      );
+      const timeoutMs = Math.min(
+        options.timeoutMs ?? this.options.timeoutMs ?? defaultTimeoutMs,
+        defaultTimeoutMs,
+      );
+      const timeoutController = new AbortController();
+      const requestSignal = options.signal
+        ? AbortSignal.any([options.signal, timeoutController.signal])
+        : timeoutController.signal;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const responsePromise = this.fetch(target, {
         ...this.options.pinnedRequestOptions,
         providerKind: "decision",
         method: "POST",
-        timeoutMs: Math.min(options.timeoutMs ?? this.options.timeoutMs ?? defaultTimeoutMs, 2_000),
-        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs,
+        signal: requestSignal,
         headers: {
           "content-type": "application/json",
           "api-key": this.options.apiKey,
@@ -199,6 +208,23 @@ export class FoundryDecisionClient implements DecisionTestClient {
           questions,
         }),
       });
+      let response;
+      try {
+        response = await Promise.race([
+          responsePromise,
+          new Promise<never>((_resolve, reject) => {
+            timeout = setTimeout(() => {
+              timeoutController.abort();
+              reject(new FoundryDecisionClientError(
+                "The Decision request timed out.",
+                "timeout",
+              ));
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
       if (response.status < 200 || response.status >= 300) throw responseError(response.status);
       return parseResponse(response.bodyText, this.options.model, names);
     } catch (error) {

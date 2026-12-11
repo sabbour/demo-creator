@@ -38,6 +38,7 @@ import {
   type VoiceSetupManifest
 } from "../src/main/voice-setup.js";
 
+import { makeTestDirectory } from "./helpers.js";
 const userDataDirectory = "C:\\Users\\author\\AppData\\Roaming\\Demo Creator";
 const runtime: VerifiedVoiceRuntime = {
   manifestVerified: true,
@@ -66,7 +67,7 @@ test("production setup uses one app-owned user-data folder", () => {
 });
 
 test("voice setup requires fresh one-use consent and keeps the production gate closed", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-consent-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-consent-")).path;
   let baseStatus = getLocalVoiceSetupStatusForUserData(fixtureRoot);
   const service = new LocalVoiceSetupService({
     userDataDirectory: fixtureRoot,
@@ -168,7 +169,7 @@ test("supervisor verification fails closed on a missing or mismatched helper pin
 });
 
 test("supervisor refuses a helper whose packaged hash manifest does not match", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("native/voice-process-supervisor/test", "manifest-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "manifest-")).path;
   const helperPath = path.join(fixtureRoot, "voice-process-supervisor.exe");
   const manifestPath = path.join(fixtureRoot, "voice-process-supervisor.manifest.json");
   const bytes = Buffer.from("helper fixture");
@@ -229,7 +230,7 @@ test("production adapter refuses to launch without a checked runtime", async () 
 });
 
 test("production adapter rejects a replaced runtime file before launch", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-runtime-replaced-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-runtime-replaced-")).path;
   const paths = getLocalVoiceSetupPaths(fixtureRoot);
   await mkdir(paths.runtimeDirectory, { recursive: true });
   await mkdir(path.dirname(paths.modelPath), { recursive: true });
@@ -274,7 +275,7 @@ test("production adapter rejects a replaced runtime file before launch", async (
 });
 
 test("voice setup verifies downloads and installs only the pinned runtime files and model", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-setup-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-setup-")).path;
   const executable = Buffer.from("pinned executable");
   const library = Buffer.from("pinned library");
   const model = Buffer.from("pinned model");
@@ -341,7 +342,7 @@ test("voice setup verifies downloads and installs only the pinned runtime files 
 });
 
 test("failed voice setup preserves unrelated setup directories", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-setup-cleanup-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-setup-cleanup-")).path;
   const paths = getLocalVoiceSetupPaths(fixtureRoot);
   const backupDirectory = path.join(paths.root, ".setup-user-backup");
   await mkdir(backupDirectory, { recursive: true });
@@ -394,7 +395,7 @@ test("failed voice setup preserves unrelated setup directories", async () => {
 });
 
 test("voice setup rejects a corrupt model and preserves an existing pinned runtime", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-setup-failure-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-setup-failure-")).path;
   const executable = Buffer.from("pinned executable");
   const library = Buffer.from("pinned library");
   const model = Buffer.from("pinned model");
@@ -458,7 +459,7 @@ test("voice setup rejects a corrupt model and preserves an existing pinned runti
 });
 
 test("voice download checks exact length, SHA-256, and approved redirect origins", async () => {
-  const fixtureRoot = await mkdtemp(path.resolve("test", "voice-download-"));
+  const fixtureRoot = (await makeTestDirectory(undefined, "voice-download-")).path;
   const destination = path.join(fixtureRoot, "artifact.bin");
   const bytes = Buffer.from("pinned bytes");
   const progress: number[] = [];

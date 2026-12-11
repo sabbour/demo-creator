@@ -32,6 +32,7 @@ import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collec
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import type { PackWorkspaceBindingV1 } from "../src/shared/pack-creator.js";
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../src/shared/pack-icon-collection.js";
+import { makeTestDirectory } from "./helpers.js";
 
 interface ZipEntrySpec {
   name: string;
@@ -192,7 +193,7 @@ async function createPackHarness(options: {
   fileDownloadSandbox?: ConstructorParameters<typeof PackDownloadSourceService>[0]["fileDownloadSandbox"];
   decodeImage?: (bytes: Uint8Array) => { width: number; height: number } | null;
 } = {}) {
-  const root = path.join(process.cwd(), "test", `.test-work-dl-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-dl-');
   const userData = path.join(root, "user-data");
   await mkdir(userData, { recursive: true });
   const window = { isDestroyed: () => false } as ReferenceBrowserWindow;
@@ -804,8 +805,7 @@ test("nested ZIP with SVG+PNG variants in folders yields one variant per icon, e
 });
 
 test("archive reader rejects zip bombs by ratio, total expanded size, entry count, and oversized single file", async (t) => {
-  const dir = path.join(process.cwd(), "test", `.test-work-archive-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
+  const { path: dir } = await makeTestDirectory(undefined, '.test-work-archive-');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   // 1. Ratio bomb (> 200:1): 100 KB of zeroes deflates to ~115 bytes (~870:1).
@@ -940,8 +940,7 @@ test("archive reader rejects zip bombs by ratio, total expanded size, entry coun
 });
 
 test("archive reader rejects path traversal, absolute/backslash/drive paths, symlinks, encrypted entries, duplicates, and conflicts", async (t) => {
-  const dir = path.join(process.cwd(), "test", `.test-work-unsafe-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
+  const { path: dir } = await makeTestDirectory(undefined, '.test-work-unsafe-');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const cases: Array<{ label: string; specs: ZipEntrySpec[]; expectedCode: string }> = [
@@ -1235,8 +1234,7 @@ test("Download only on explicit tool call: BrowserAgentControl does not record b
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
-  const root = path.join(process.cwd(), "test", `.test-work-bac-dl-${randomUUID()}`);
-  await mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-bac-dl-');
   t.after(() => rm(root, { recursive: true, force: true }));
 
   let downloadFetched = false;
@@ -1692,7 +1690,7 @@ test("cross-source byte-host persistence, legacy migration, generic errors, and 
 
   // 2. Persisted (sourceOrigin, assetOrigin) pairs survive restart without leaking to Source B,
   //    and legacy multi-origin records without assetOriginsBySource are dropped rather than leaked.
-  const root = path.join(process.cwd(), "test", `.test-work-persist-src-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-persist-src-');
   const userData = path.join(root, "user-data");
   await mkdir(path.join(userData, "permissions"), { recursive: true });
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1762,8 +1760,7 @@ test("cross-source byte-host persistence, legacy migration, generic errors, and 
 });
 
 test("archive reader supports ZIP64 and data-descriptor entries, and rejects inflated-overrun, NFKC duplicates, and bidi Cf chars", async (t) => {
-  const dir = path.join(process.cwd(), "test", `.test-work-arch-extra-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
+  const { path: dir } = await makeTestDirectory(undefined, '.test-work-arch-extra-');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   // 1. Valid ZIP64 and data-descriptor entries succeed and read correctly.
@@ -2135,8 +2132,7 @@ test("streamHttpHop enforces chunked caps without Content-Length, idle/total tim
 
 test("enforces COLLECTION_LIMIT when existing plus planned icons exceed 10,000 icons", async (t) => {
   const validZip = buildSyntheticZip([{ name: "a.svg", data: VALID_SVG("a") }]);
-  const root = path.join(process.cwd(), "test", `.test-work-col-limit-${randomUUID()}`);
-  await mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-col-limit-');
   t.after(() => rm(root, { recursive: true, force: true }));
   const window = { isDestroyed: () => false } as ReferenceBrowserWindow;
 
@@ -2621,8 +2617,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
 
   // 5. Real BrowserAgentControl: Allow-all skips prompt, while Autopilot without Allow-all still prompts.
   for (const allowAll of [false, true]) {
-    const rootCtrl = path.join(process.cwd(), "test", `.test-work-ctrl-redir-${randomUUID()}`);
-    await mkdir(rootCtrl, { recursive: true });
+    const { path: rootCtrl } = await makeTestDirectory(undefined, '.test-work-ctrl-redir-');
     t.after(() => rm(rootCtrl, { recursive: true, force: true }));
     const win = { isDestroyed: () => false } as ReferenceBrowserWindow;
     const scopeKey = `pack:ws-${allowAll ? "all" : "auto"}`;
@@ -2707,8 +2702,7 @@ test("redirect approval prompts for exact origin, resumes download, enforces pre
     const promptEntered = new Promise<void>((resolve) => {
       releasePrompt = resolve;
     });
-    const rootWait = path.join(process.cwd(), "test", `.test-work-wait-${randomUUID()}`);
-    await mkdir(rootWait, { recursive: true });
+    const { path: rootWait } = await makeTestDirectory(undefined, '.test-work-wait-');
     t.after(() => rm(rootWait, { recursive: true, force: true }));
     const win = { isDestroyed: () => false } as ReferenceBrowserWindow;
     let ownerGen = 1;
@@ -2979,8 +2973,7 @@ test("tgz archive indexing, SVG import, and nested-archive rejection", async (t)
 });
 
 test("tgz archive reader rejects unsafe paths, links, PAX traversal, gzip bombs, and entry cap", async (t) => {
-  const dir = path.join(process.cwd(), "test", `.test-tgz-safety-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
+  const { path: dir } = await makeTestDirectory(undefined, '.test-tgz-safety-');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const cases: Array<{ label: string; tgz: Buffer; code: string; limits?: { maxTreeEntries?: number; maxExpansionRatio?: number } }> = [

@@ -28,6 +28,7 @@ import {
 } from "../src/shared/pack-icon-collection.js";
 import { validatePackManifest } from "../src/shared/pack-validation.js";
 import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const svg = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><path id="shape" d="M1 1h30v30H1z" fill="#000"/></svg>',
@@ -57,9 +58,8 @@ async function setup(browserAssets: Array<{
   mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
   bytes: Uint8Array;
 }> = [], packageBuilder?: Pick<MxcPackBuildWorkerService, "buildIconCollection">) {
-  const root = path.join(process.cwd(), "test", `.test-work-icon-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-icon-');
   const sourcePath = path.join(root, "original.svg");
-  await mkdir(root, { recursive: true });
   await writeFile(sourcePath, svg);
   const library = new PackLibraryStore(path.join(root, "user-data"));
   const store = new PackIconCollectionStore(path.join(root, "user-data"));
@@ -1053,9 +1053,8 @@ test("unapproved shared-browser assets never enter the icon workspace", async (t
 });
 
 test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts, and reopens offline", async (t) => {
-  const root = path.join(process.cwd(), "test", `.test-work-1466-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-1466-');
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(root, { recursive: true });
   const library = new PackLibraryStore(path.join(root, "user-data"));
   const store = new PackIconCollectionStore(path.join(root, "user-data"));
 
@@ -1188,9 +1187,8 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, accepts,
 });
 
 test("failed, unsafe, duplicate, or cancelled full-library intake preserves prior saved draft", async (t) => {
-  const root = path.join(process.cwd(), "test", `.test-work-intake-fail-${randomUUID()}`);
+  const { path: root } = await makeTestDirectory(undefined, '.test-work-intake-fail-');
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(root, { recursive: true });
   const library = new PackLibraryStore(path.join(root, "user-data"));
   const store = new PackIconCollectionStore(path.join(root, "user-data"));
 

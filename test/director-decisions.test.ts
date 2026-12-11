@@ -18,6 +18,7 @@ import {
   renderDirectorDecisionInbox,
 } from "../src/renderer/director-decisions.js";
 import type { DirectorDecisionRecord } from "../src/shared/director-decisions.js";
+import { makeTestDirectory } from "./helpers.js";
 
 function settledDecision(
   state: DirectorDecisionRecord["state"],
@@ -115,7 +116,7 @@ function fakeWindow(): BrowserWindow {
 
 async function workspace(t: { after(callback: () => Promise<void>): void }) {
   await mkdir("test-artifacts", { recursive: true });
-  const directory = await mkdtemp(path.resolve("test-artifacts", "director-decisions-"));
+  const directory = (await makeTestDirectory(undefined, "director-decisions-")).path;
   t.after(async () => {
     await rm(directory, { recursive: true, force: true });
   });

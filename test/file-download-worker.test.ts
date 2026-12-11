@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import { after, before, mock, test } from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
 import { build } from "esbuild";
+import { makeTestDirectory } from "./helpers.js";
 
 const moduleMock = mock as unknown as {
   module(specifier: string, options: { exports: Record<string, unknown> }): unknown;
@@ -114,8 +115,7 @@ async function waitForExit(child: ReturnType<typeof spawn>, timeoutMs = 5000): P
 }
 
 test("built worker starts in download mode, processes failure, and exits while stdin remains open", async () => {
-  const workDir = path.join(process.cwd(), "test", `.test-worker-${randomUUID()}`);
-  await mkdir(workDir, { recursive: true });
+  const { path: workDir } = await makeTestDirectory(undefined, '.test-worker-');
   try {
     const child = spawnBuiltWorker("download", workDir);
     const messages: Array<Record<string, unknown>> = [];
@@ -172,8 +172,7 @@ test("built worker starts in download mode, processes failure, and exits while s
 });
 
 test("built worker handles multiple lines sent before waiters without dropping data", async () => {
-  const workDir = path.join(process.cwd(), "test", `.test-worker-${randomUUID()}`);
-  await mkdir(workDir, { recursive: true });
+  const { path: workDir } = await makeTestDirectory(undefined, '.test-worker-');
   try {
     const child = spawnBuiltWorker("download", workDir);
     const messages: Array<Record<string, unknown>> = [];
@@ -208,8 +207,7 @@ test("built worker handles multiple lines sent before waiters without dropping d
 });
 
 test("built worker completes inspect-archive and extract-archive with exit code 0 while stdin stays open", async () => {
-  const workDir = path.join(process.cwd(), "test", `.test-worker-${randomUUID()}`);
-  await mkdir(workDir, { recursive: true });
+  const { path: workDir } = await makeTestDirectory(undefined, '.test-worker-');
   const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>', "utf8");
   await writeFile(path.join(workDir, "source.bin"), buildMinimalZip("icons/app.svg", svgBytes));
 
@@ -261,7 +259,7 @@ test("built worker completes inspect-archive and extract-archive with exit code 
 });
 
 test("MxcFileDownloadSandbox settles on success and failure while worker stdin stays open, and emits executionStarted only after worker acknowledgment", async () => {
-  const workDir = path.join(process.cwd(), "test", `.test-sandbox-${randomUUID()}`);
+  const { path: workDir } = await makeTestDirectory(undefined, '.test-sandbox-');
   const tempRoot = path.join(workDir, "tmp");
   const destPath = path.join(workDir, "out", "icon.svg");
   await mkdir(tempRoot, { recursive: true });
@@ -618,8 +616,7 @@ test("MxcFileDownloadSandbox settles on success and failure while worker stdin s
 });
 
 test("built worker skips symbolic links in ZIP archives while indexing regular SVG entries", async () => {
-  const workDir = path.join(process.cwd(), "test", `.test-worker-symlink-${randomUUID()}`);
-  await mkdir(workDir, { recursive: true });
+  const { path: workDir } = await makeTestDirectory(undefined, '.test-worker-symlink-');
   const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>', "utf8");
   await writeFile(
     path.join(workDir, "source.bin"),

@@ -253,18 +253,20 @@ test("generates and materializes a validated editable draft from reviewed select
   await service.saveDraft(makeBinding(generated));
   assert.equal(saved.length, 1);
   const draft = saved[0]!.draft as {
-    manifest: { status: string; build: { status: string }; components: Array<{ sourceHash: string }>; files: Array<{ path: string; sha256: string }> };
+    manifest: { schemaVersion: number; kind: string; status: string; build: { status: string }; components: Array<{ sourceHash: string }>; references: Array<{ schemaVersion: number }>; files: Array<{ path: string; sha256: string }> };
     files: Array<{ path: string; bytes: Uint8Array }>;
   };
   assert.equal(draft.manifest.status, "draft");
+  assert.equal(draft.manifest.schemaVersion, 3);
+  assert.equal(draft.manifest.kind, "component-pack");
   assert.equal(draft.manifest.build.status, "not-run");
   const source = draft.files.find((file) => file.path === "src/Overview.tsx")!;
   const sourceRecord = draft.manifest.files.find((file) => file.path === source.path)!;
   assert.equal(sourceRecord.sha256, sha256(source.bytes));
   assert.equal(draft.manifest.components[0]!.sourceHash, sourceRecord.sha256);
   const evidencePath = `evidence/${sha256(new TextEncoder().encode("evidence-primary"))}.txt`;
-  assert.ok(draft.files.some((file) => file.path === evidencePath));
-  assert.ok(!draft.files.some((file) => file.path.includes("evidence-primary")));
+  assert.ok(!draft.files.some((file) => file.path === evidencePath));
+  assert.equal(draft.manifest.references[0]?.schemaVersion, 3);
   assert.equal(generated.candidate!.contentHash.length, 64);
 });
 
@@ -542,13 +544,13 @@ test("replaces editable source as a new candidate revision before draft save", a
 });
 
 test("copies selected receipt-owned assets into the draft with main-derived file hashes", async () => {
-  const image = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+  const image = new TextEncoder().encode("RIFFtestWEBP");
   const baseReceipt = makeReceipt();
   const receipt: PackEvidenceReceiptV1 = {
     ...baseReceipt,
     assetId: "asset-primary",
-    representation: "screenshot",
-    filePath: "source/evidence-primary.png",
+    representation: "icon",
+    filePath: "source/evidence-primary.webp",
     byteCount: image.byteLength,
     sha256: sha256(image),
     supplyPurposes: ["local-review", "model-context", "pack-asset"],
@@ -564,7 +566,7 @@ test("copies selected receipt-owned assets into the draft with main-derived file
   };
   const evidenceReader = {
     async read() {
-      return { bytes: image, mimeType: "image/png", licenseBytes: new TextEncoder().encode("Fixture license text.") };
+      return { bytes: image, mimeType: "image/webp", licenseBytes: new TextEncoder().encode("Fixture license text.") };
     },
   };
   const store = {

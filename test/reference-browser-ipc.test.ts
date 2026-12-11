@@ -15,6 +15,7 @@ import {
   type ReferenceBrowserLayout
 } from "../src/shared/reference-browser.js";
 
+import { makeTestDirectory } from "./helpers.js";
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
 class FakeHost {

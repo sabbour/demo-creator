@@ -32,6 +32,7 @@ import {
   type PackIconSourceFileEvidenceReceiptV2,
 } from "../src/shared/packs.js";
 import { sha256 } from "./pack-creator-fixtures.js";
+import { makeTestDirectory } from "./helpers.js";
 
 function makeSvgIconPack(packId: string, version: string, extraText = "ok"): PackIconCollectionDraftPackageV2 {
   const svgOriginal = Buffer.from(
@@ -156,8 +157,7 @@ async function initBareRemote(repoPath: string): Promise<void> {
 }
 
 test("GitHub tool and multi-account checks report install/update guidance and keep non-active selection isolated", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-gh-tools-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-tools-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const library = new PackLibraryStore(root);
 
@@ -223,8 +223,7 @@ test("GitHub tool and multi-account checks report install/update guidance and ke
 });
 
 test("GitHub publish enforces private default, public confirmation, secret scan, CAS tip check, and no hooks/token leaks", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-gh-pub-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-pub-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const remoteRepo = path.join(root, "remote.git");
@@ -323,8 +322,7 @@ test("GitHub publish enforces private default, public confirmation, secret scan,
   });
 
   test("GitHub publish rejects a legacy Pack whose inventory contains capture pixels", async () => {
-    const root = path.join(process.cwd(), `.pack-exchange-gh-capture-${randomUUID()}`);
-    await fs.mkdir(root, { recursive: true });
+    const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-capture-');
     try {
       const icon = makeSvgIconPack("capture-pack", "1.0.0");
       const capture = {
@@ -613,8 +611,7 @@ test("GitHub publish enforces private default, public confirmation, secret scan,
 });
 
 test("GitHub publish handles protected branches, lost responses, and repo-created-then-failed recovery", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-gh-err-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-err-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const remoteRepo = path.join(root, "remote.git");
@@ -703,8 +700,7 @@ test("GitHub publish handles protected branches, lost responses, and repo-create
 });
 
 test("GitHub import rejects submodules, executable mode, and access denial without account fallback", async (t) => {
-  const root = path.join(process.cwd(), `.pack-exchange-gh-imp-reject-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-imp-reject-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const remoteRepo = path.join(root, "remote.git");
@@ -847,8 +843,7 @@ test("Secret scanner detects .env and .env.* credentials, skips binary/oversized
   assert.equal(scrubbed.includes(basic), false);
   assert.equal(scrubbed, "fatal: [REDACTED] ([REDACTED])");
 
-  const root = path.join(process.cwd(), `.pack-exchange-env-secret-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-env-secret-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const icon = makeSvgIconPack("env-secret-pack", "1.0.0", "clean");
@@ -972,8 +967,7 @@ test("GitHub blob reads bound batch output bytes for three 32 MiB blobs and boun
   assert.equal(duped.length, 1);
 
   // End-to-end executeImport with 3 x 32 MiB blobs verifies total output per cat-file call stays < 64 MiB.
-  const root = path.join(process.cwd(), `.pack-exchange-gh-3x32-${randomUUID()}`);
-  await fs.mkdir(root, { recursive: true });
+  const { path: root } = await makeTestDirectory(undefined, '.pack-exchange-gh-3x32-');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
   const blobA = Buffer.alloc(maxFile, 0x31);

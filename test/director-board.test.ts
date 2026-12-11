@@ -20,6 +20,7 @@ import {
   type DirectorBoardStartRequest,
 } from "../src/shared/director-board.js";
 import type { DirectorBoardRecord, DirectorBoardRunRecord } from "../src/main/director-board-store.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type RuntimeTerminal = {
   outcome: "completed" | "failed" | "interrupted";
@@ -137,7 +138,7 @@ class RecordingRuntime implements DirectorBoardRuntimeAdapter {
 
 async function workspace(t: { after(callback: () => Promise<void>): void }) {
   await mkdir("test-artifacts", { recursive: true });
-  const directory = await mkdtemp(path.join("test-artifacts", "director-board-"));
+  const directory = (await makeTestDirectory(undefined, "director-board-")).path;
   t.after(async () => { await rm(directory, { recursive: true, force: true }); });
   return directory;
 }

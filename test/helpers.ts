@@ -1,20 +1,33 @@
-import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import type { TestContext } from "node:test";
 import type { DemoProject } from "../src/shared/model.js";
 import type {
   PairRequest, VideoToolFileSnapshot, VideoToolPairGuard, VideoToolsPathHelper
 } from "../src/main/video-tools-paths.js";
 
-const dataRoot = path.join(process.cwd(), "test", ".test-data");
-
-export async function makeTestDirectory(): Promise<{ path: string; cleanup: () => Promise<void> }> {
-  await mkdir(dataRoot, { recursive: true });
-  const directory = path.join(dataRoot, randomUUID());
-  await mkdir(directory);
+export async function makeTestDirectory(
+  t?: Pick<TestContext, "after">,
+  prefix = "demo-creator-test-",
+): Promise<{ path: string; cleanup: () => Promise<void> }> {
+  const directory = await mkdtemp(path.join(tmpdir(), prefix));
+  const cleanup = async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EBUSY" || attempt === 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+      }
+    }
+  };
+  t?.after(cleanup);
   return {
     path: directory,
-    cleanup: () => rm(directory, { recursive: true, force: true })
+    cleanup,
   };
 }
 

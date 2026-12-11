@@ -7,6 +7,7 @@ import { AgentTasksAdapter } from "../src/main/agent-tasks.js";
 import { registerConversationIpc } from "../src/main/conversation-ipc.js";
 import { PackTaskMetadataStore } from "../src/main/pack-task-store.js";
 import type { ConversationRecord } from "../src/shared/conversation.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type Handler = (event: IpcMainInvokeEvent, value?: unknown) => unknown;
 
@@ -404,7 +405,7 @@ test("conversation IPC routes Pack child-task list, transcript, route, and rejec
 });
 
 test("conversation Library and recent lists reconcile persisted running and idle Pack tasks when parent session is absent", async () => {
-  const scratchRoot = path.join(process.cwd(), `.test-conv-ipc-${Date.now()}`);
+  const scratchRoot = (await makeTestDirectory(undefined, ".test-conv-ipc-")).path;
   await mkdir(scratchRoot, { recursive: true });
   try {
     const packOwner = { packId: "pack-restart", packLabel: "Pack Restart", packKind: "components" as const };
@@ -459,7 +460,7 @@ test("conversation Library and recent lists reconcile persisted running and idle
     });
 
     test("saved completed Pack task without a result is shown as failed", async () => {
-      const scratchRoot = path.join(process.cwd(), `.test-conv-result-${Date.now()}`);
+      const scratchRoot = (await makeTestDirectory(undefined, ".test-conv-result-")).path;
       await mkdir(scratchRoot, { recursive: true });
       try {
         const owner = { packId: "pack-empty-result", packLabel: "Azure", packKind: "icons" as const };

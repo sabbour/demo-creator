@@ -47,6 +47,28 @@ export interface PackBrowserExploreResult {
   packCompletion: false;
 }
 
+export interface PackBrowserExploreSummary {
+  steps: number;
+  acted: boolean;
+  stopped: PackBrowserExploreStopReason;
+  message: string;
+  packCompletion: false;
+  snapshot: {
+    address: string;
+    title: string;
+    pageReady: boolean;
+    documentKey: string;
+    elements: Array<{
+      id: string;
+      role: string;
+      text: string;
+      type: "click" | "text" | "select" | "option";
+      selectId?: string;
+      optionValue?: string;
+    }>;
+  } | null;
+}
+
 export interface PackBrowserExploreOptions {
   goal: string;
   control: Pick<BrowserAgentControl,
@@ -362,7 +384,9 @@ function scoreQuestionType(_candidates: readonly string[]): "score" {
 }
 
 export function buildBrowserExploreTool(
-  options: Omit<PackBrowserExploreOptions, "goal" | "signal"> & {
+  options: Omit<PackBrowserExploreOptions, "goal" | "signal" | "client"> & {
+    client?: Pick<FoundryDecisionClient, "decide">;
+    resolveClient?: () => Promise<Pick<FoundryDecisionClient, "decide"> | null>;
     signal?: () => AbortSignal | undefined;
   },
 ): Tool {
@@ -391,16 +415,64 @@ export function buildBrowserExploreTool(
       const signal = invocation?.signal && requestSignal
         ? AbortSignal.any([invocation.signal, requestSignal])
         : invocation?.signal ?? requestSignal;
-      const { signal: _signal, ...baseOptions } = options;
+      const client = options.client ?? await options.resolveClient?.() ?? null;
+      if (!client) {
+        const snapshot = await options.control.captureBrowserElementSnapshot();
+        return {
+          textResultForLlm: summarizePackBrowserExplore(stop(
+            [snapshot],
+            [],
+            1,
+            false,
+            "blocked",
+            "The selected Browser driver is Standard; continue with the returned snapshot.",
+          )),
+          resultType: "success",
+        };
+      }
+      const { signal: _signal, client: _client, resolveClient: _resolveClient, ...baseOptions } = options;
       const result = await explorePackBrowser({
         ...baseOptions,
+        client,
         goal,
         ...(signal ? { signal } : {}),
       });
       return {
-        textResultForLlm: JSON.stringify(result),
+        textResultForLlm: summarizePackBrowserExplore(result),
         resultType: result.stopped === "error" ? "failure" : "success",
       };
     },
   };
+}
+
+export function summarizePackBrowserExplore(result: PackBrowserExploreResult): string {
+  const latest = result.observations.at(-1);
+  const summary: PackBrowserExploreSummary = {
+    steps: result.steps,
+    acted: result.acted,
+    stopped: result.stopped,
+    message: result.message,
+    packCompletion: false,
+    snapshot: latest ? {
+      address: latest.address,
+      title: latest.title,
+      pageReady: latest.pageReady,
+      documentKey: latest.documentKey,
+      elements: latest.elements.slice(0, 80).map((element) => ({
+        id: element.id,
+        role: element.role,
+        text: element.text.slice(0, 120),
+        type: element.targetType,
+        ...(element.selectId ? { selectId: element.selectId } : {}),
+        ...(element.optionValue !== undefined
+          ? { optionValue: element.optionValue.slice(0, 120) }
+          : {}),
+      })),
+    } : null,
+  };
+  while (JSON.stringify(summary).length > 12_000 &&
+      summary.snapshot?.elements.length) {
+    summary.snapshot.elements.pop();
+  }
+  return JSON.stringify(summary);
 }

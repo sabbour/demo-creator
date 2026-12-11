@@ -13,7 +13,7 @@ import { MxcPackBuildWorkerService } from "../src/main/pack-build-worker.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import {
   computePackCandidateHash, computePackValidationInputHashesV1, stringifyPackManifestYaml,
-  validatePackManifest,
+  validatePackManifestForFormat,
 } from "../src/shared/pack-validation.js";
 import {
   MxcPackPreviewIsolation, MxcSdkPackPreviewBackend,
@@ -23,6 +23,7 @@ import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import { buildPackConsumerKit } from "../src/shared/pack-consumer.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import { makeBinding, makeCandidate, makeEvidenceMap, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const require = createRequire(path.join(process.cwd(), "package.json"));
 const { buildPackRuntime, verifyPackRuntimeDependencyGraph } = require("./scripts/pack-build-runtime.mjs") as {
@@ -131,8 +132,9 @@ function addComponentSources(
   const inputHashes = computePackValidationInputHashesV1(manifest, (bytes) =>
     createHash("sha256").update(bytes).digest("hex"));
   manifest.validation = manifest.validation.map((record) => ({ ...record, inputHashes: structuredClone(inputHashes) }));
-  const validatedManifest = validatePackManifest(manifest, (bytes) =>
+  const validatedManifest = validatePackManifestForFormat(manifest, (bytes) =>
     createHash("sha256").update(bytes).digest("hex"));
+  if (validatedManifest.schemaVersion === 2) throw new Error("Expected Component Pack.");
   const nextDraft = {
     ...draft,
     manifest: validatedManifest,
@@ -147,11 +149,10 @@ function addComponentSources(
 }
 
 test("runtime dependency verification rejects a tampered transitive package", async () => {
-  const base = path.join(process.cwd(), `.pack-runtime-lock-test-${randomUUID()}`);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-runtime-lock-test-');
   const lock = JSON.parse(await readFile(path.join(process.cwd(), "package-lock.json"), "utf8")) as {
     packages: Record<string, { version?: string; dependencies?: object; peerDependencies?: object }>;
   };
-  await mkdir(base);
   try {
     const packages = Object.fromEntries(["node_modules/react-dom", "node_modules/react", "node_modules/scheduler"]
       .map((key) => [key, lock.packages[key]]));
@@ -243,8 +244,7 @@ async function inspectOutput(outcome: Awaited<ReturnType<PackBuildService["build
 
 test("verified app runtime builds declared sources and blocks tampering and imports", { timeout: 120_000 }, async () => {
   if (process.platform !== "win32") return;
-  const base = path.join(process.cwd(), `.pack-runtime-test-${randomUUID()}`);
-  await mkdir(base);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-runtime-test-');
   try {
     const runtime = await packageRuntime(base);
     const service = new PackBuildService({ resolveDirectory: runtime.root, loadEsbuild: async () => esbuild });
@@ -283,8 +283,7 @@ test("verified app runtime builds declared sources and blocks tampering and impo
 
 test("Pack internal runtime imports are type-only", { timeout: 120_000 }, async () => {
   if (process.platform !== "win32") return;
-  const base = path.join(process.cwd(), `.pack-runtime-import-test-${randomUUID()}`);
-  await mkdir(base);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-runtime-import-test-');
   try {
     const runtime = await packageRuntime(base);
     const service = new PackBuildService({ resolveDirectory: runtime.root, loadEsbuild: async () => esbuild });
@@ -311,8 +310,7 @@ export default function Overview() { return [runtime, primitives]; }`);
 
 test("1, 8, 16, and 64 Fluent components share runtime chunks under the Pack output limit", { timeout: 120_000 }, async () => {
   if (process.platform !== "win32") return;
-  const base = path.join(process.cwd(), `.pack-runtime-size-test-${randomUUID()}`);
-  await mkdir(base);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-runtime-size-test-');
   try {
     const runtime = await packageRuntime(base);
     const service = new PackBuildService({ resolveDirectory: runtime.root, loadEsbuild: async () => esbuild });
@@ -398,8 +396,7 @@ test("the test package builds React and Fluent inside the MXC filesystem boundar
   skip: process.platform !== "win32" || process.env.MXC_NATIVE_TEST_APPROVED !== "1",
   timeout: 120_000,
 }, async () => {
-  const base = path.join(process.cwd(), `.pack-runtime-mxc-${randomUUID()}`);
-  await mkdir(base);
+  const { path: base } = await makeTestDirectory(undefined, '.pack-runtime-mxc-');
   let safeToRemove = true;
   let worker: MxcPackBuildWorkerService | undefined;
   let stderr = "";

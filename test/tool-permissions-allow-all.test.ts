@@ -25,11 +25,11 @@ import {
 } from "../src/renderer/pack-browser-access.js";
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = path.resolve("test", ".test-data", `${prefix}-${randomUUID()}`);
-  await mkdir(dir, { recursive: true });
+  const { path: dir } = await makeTestDirectory(undefined, `${prefix}-`);
   return dir;
 }
 
+import { makeTestDirectory } from "./helpers.js";
 test("AppSettingsStore defaults packBrowserAllSites off, persists across restart, and fails closed on read/write errors", async () => {
   const dir = await makeTempDir("allow-all-store");
   try {

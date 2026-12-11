@@ -64,6 +64,7 @@ const commonBrowserTools = [
 const packBrowserTools = [
   ...commonBrowserTools,
   "browser_screenshot",
+  "browser_explore",
 ] as const;
 
 const packIconBrowserTools = [
@@ -81,6 +82,7 @@ const packComponentBrowserTools = [
   "browser_set_viewport",
   "browser_switch_tab",
   "browser_close_tab",
+  "browser_explore",
   "browser_scroll_to_element",
   "browser_navigate",
   "canvas_list_capabilities",

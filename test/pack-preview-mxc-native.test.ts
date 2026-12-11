@@ -50,6 +50,7 @@ import {
 } from "./pack-creator-fixtures.js";
 import type { PackDraftPackageV1 } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import { makeTestDirectory } from "./helpers.js";
 
 const execFile = promisify(execFileCallback);
 const deniedCodes = new Set(["EACCES", "EPERM"]);
@@ -85,7 +86,7 @@ interface ProbeResult {
 test("MXC processcontainer denies a host canary and host loopback, then cleans its child tree", {
   skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
 }, async () => {
-  const ownedRoot = join(process.cwd(), `.mxc-preview-native-${randomUUID()}`);
+  const ownedRoot = (await makeTestDirectory(undefined, ".mxc-preview-native-")).path;
   const hostOnlyDirectory = join(ownedRoot, "host-only");
   const scratchDirectory = join(ownedRoot, "scratch");
   const canaryPath = join(hostOnlyDirectory, "canary.txt");
@@ -274,7 +275,7 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
   skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
 }, async () => {
   const packagePaths = await nativePackagePaths();
-  const ownedRoot = join(process.cwd(), `.mxc-packaged-worker-${randomUUID()}`);
+  const ownedRoot = (await makeTestDirectory(undefined, ".mxc-packaged-worker-")).path;
   const scratchRoot = join(ownedRoot, "worker-scratch");
   const scratchPaths: string[] = [];
   let scratchRemoved = false;
@@ -413,7 +414,7 @@ test("the packaged Pack icon runner isolates task-authored code inside MXC and c
   skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
 }, async () => {
   const packagePaths = await nativePackagePaths();
-  const ownedRoot = join(process.cwd(), `.mxc-packaged-icon-runner-${randomUUID()}`);
+  const ownedRoot = (await makeTestDirectory(undefined, ".mxc-packaged-icon-runner-")).path;
   const hostOnlyDir = join(ownedRoot, "host-only");
   const canaryPath = join(hostOnlyDir, "canary.txt");
   const scratchRoot = join(ownedRoot, "worker-scratch");
@@ -601,7 +602,7 @@ test("the packaged Pack preview renders inside the app-owned WebContentsView", {
   timeout: 90_000,
 }, async () => {
   const packagePaths = await nativePackagePaths();
-  const ownedRoot = join(process.cwd(), `.mxc-packaged-embedded-preview-${randomUUID()}`);
+  const ownedRoot = (await makeTestDirectory(undefined, ".mxc-packaged-embedded-preview-")).path;
   const inputPath = join(ownedRoot, "preview-input.json");
   const userProfile = join(ownedRoot, "profile");
   const appData = join(userProfile, "AppData", "Roaming");
@@ -783,7 +784,7 @@ async function runPackagedWorkerFailure(
   workerExited: boolean;
   scratchRemoved: boolean;
 }> {
-  const ownedRoot = join(process.cwd(), `.mxc-packaged-worker-message-${randomUUID()}`);
+  const ownedRoot = (await makeTestDirectory(undefined, ".mxc-packaged-worker-message-")).path;
   const scratchDirectory = join(ownedRoot, "scratch");
   const runtimePaths = { ...packagePaths, tempDirectory: ownedRoot };
   await mkdir(ownedRoot, { recursive: false });
@@ -1380,7 +1381,7 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 test("native process cleanup removes scratch when kill, wait, and dispose all fail", async () => {
-  const scratch = join(process.cwd(), `.mxc-cleanup-regression-${randomUUID()}`);
+  const scratch = (await makeTestDirectory(undefined, ".mxc-cleanup-regression-")).path;
   await mkdir(scratch, { recursive: false });
   const fakeProcess = {
     id: 12345,
@@ -1394,7 +1395,7 @@ test("native process cleanup removes scratch when kill, wait, and dispose all fa
 });
 
 test("native process cleanup reports a process that times out after kill", async () => {
-  const scratch = join(process.cwd(), `.mxc-cleanup-timeout-${randomUUID()}`);
+  const scratch = (await makeTestDirectory(undefined, ".mxc-cleanup-timeout-")).path;
   await mkdir(scratch, { recursive: false });
   const errors = await cleanupMxcProcess({
     id: 43211,
