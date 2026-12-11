@@ -45,6 +45,13 @@ export interface ProjectBoardRuntimeOptions {
   ): Promise<void>;
   packagedResourcesPath?: string | undefined;
   clientFactory?: DraftClientFactory | undefined;
+  modelSessionOptions?(
+    modelId: string,
+    workingDirectory: string,
+    configDirectory: string,
+    instructions: string,
+    reasoningEffort?: string,
+  ): Promise<{ options: SessionConfig; revoke(): void }>;
 }
 
 interface LiveRun {
@@ -261,6 +268,7 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
         name: `Demo Creator ${request.ticket.title}`,
       });
     } catch (error) {
+      revokeModelBinding();
       const cleanup = await cleanupSdkRuntime({
         client,
         staging,
@@ -537,11 +545,25 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
       this.options.userDataDirectory, process.env, runId,
     ));
     let session: Awaited<ReturnType<typeof client.createSession>> | undefined;
+    let revokeModelBinding = () => {};
     try {
       await client.start();
+      const modelSession = this.options.modelSessionOptions
+        ? await this.options.modelSessionOptions(
+            binding.modelId,
+            staging,
+            path.join(staging, "config"),
+            this.instructions(request.ticket.operation),
+            binding.reasoningEffort,
+          )
+        : {
+            options: sessionOptions(binding.modelId, staging, path.join(staging, "config"),
+              this.instructions(request.ticket.operation), binding.reasoningEffort),
+            revoke: () => {},
+          };
+      revokeModelBinding = modelSession.revoke;
       session = await client.createSession({
-        ...sessionOptions(binding.modelId, staging, path.join(staging, "config"),
-          this.instructions(request.ticket.operation), binding.reasoningEffort),
+        ...modelSession.options,
         sessionId: request.run.runtimeSessionId,
         name: `Demo Creator ${request.ticket.title}`,
       });
