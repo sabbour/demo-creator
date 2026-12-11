@@ -5,6 +5,12 @@ import {
   packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1, packPathSchema,
 } from "./packs.js";
 import { packPreviewStateSchemaV1 } from "./pack-runtime.js";
+import {
+  packComponentBuildingBlockTaxonomy,
+  packConsumerCheckResultSchemaV1,
+  packComponentCoverageEntrySchemaV1,
+} from "./pack-usability.js";
+export * from "./pack-usability.js";
 
 export const packBriefSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), request: packTextSchema,
@@ -58,6 +64,13 @@ const coverageReason = z.strictObject({
 });
 export const packCoveragePlanSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
+  buildingBlocks: z.array(packComponentCoverageEntrySchemaV1)
+    .max(packComponentBuildingBlockTaxonomy.length)
+    .refine(
+      (items) => new Set(items.map((item) => item.blockId)).size === items.length,
+      "Each building block needs one coverage entry.",
+    )
+    .optional(),
   pages: z.partialRecord(z.enum(Object.keys(packCoveragePageTypes) as
     Array<keyof typeof packCoveragePageTypes>), z.discriminatedUnion("status", [
     z.strictObject({ status: z.literal("planned"), patternIds: z.array(packIdSchema).max(64) }),
@@ -223,6 +236,7 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
   browser: packBrowserAcknowledgementSchemaV1.nullable(),
   fidelity: z.array(packComponentFidelityResultSchemaV1).max(128).optional(),
   patternFidelity: z.array(packPatternFidelityResultSchemaV1).max(128).optional(),
+  consumerCheck: packConsumerCheckResultSchemaV1.nullable().optional(),
   creationTask: packCreationTaskSchemaV1.nullable().optional(),
 });
 export type PackWorkspaceSnapshotV1 = z.infer<typeof packWorkspaceSnapshotSchemaV1>;

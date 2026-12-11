@@ -687,6 +687,77 @@ export class PackPreviewRendererHost {
     return result as Record<string, unknown>;
   }
 
+  async inspectConsumer(bindingValue: PackPreviewBindingV1): Promise<{
+    identities: Array<{
+      identityId: string;
+      componentId: string;
+      exportName: string;
+      placementId: string;
+      regionId: string;
+    }>;
+    visibleText: string[];
+  }> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    const active = this.active;
+    const execute = active?.view.webContents.mainFrame.executeJavaScript;
+    if (!active || !this.isCurrent(active) || !active.ready ||
+        JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
+      throw new PackPreviewRendererHostError("The isolated consumer preview is unavailable.");
+    }
+    const result = await execute.call(active.view.webContents.mainFrame, `(() => {
+      const identities = [...document.querySelectorAll("[data-pack-identity]")].map((node) => ({
+        identityId: node.getAttribute("data-pack-identity") ?? "",
+        componentId: node.getAttribute("data-pack-component") ?? "",
+        exportName: node.getAttribute("data-pack-export") ?? "",
+        placementId: node.getAttribute("data-pack-placement") ?? "",
+        regionId: node.getAttribute("data-pack-region") ?? "",
+      }));
+      const visibleText = (document.body.innerText ?? "")
+        .split(/\\n+/u).map((value) => value.trim()).filter(Boolean);
+      return { identities, visibleText };
+    })()`, true);
+    if (!result || typeof result !== "object") {
+      throw new PackPreviewRendererHostError("The isolated consumer preview returned no DOM result.");
+    }
+    return result as {
+      identities: Array<{
+        identityId: string; componentId: string; exportName: string;
+        placementId: string; regionId: string;
+      }>;
+      visibleText: string[];
+    };
+  }
+
+  async driveConsumerControl(
+    bindingValue: PackPreviewBindingV1,
+    controlId: string,
+  ): Promise<void> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    const active = this.active;
+    const execute = active?.view.webContents.mainFrame.executeJavaScript;
+    if (!active || !this.isCurrent(active) || !active.ready ||
+        JSON.stringify(active.binding) !== JSON.stringify(binding) || !execute) {
+      throw new PackPreviewRendererHostError("The isolated consumer preview is unavailable.");
+    }
+    const clicked = await execute.call(active.view.webContents.mainFrame, `(() => {
+      const expected = ${JSON.stringify(controlId)};
+      const control = [...document.querySelectorAll(
+        "[data-pack-control-id],[data-control-id],[aria-controls],button,a,input,select,textarea"
+      )].find((node) =>
+        node.id === expected ||
+        node.getAttribute("name") === expected ||
+        node.getAttribute("aria-label") === expected ||
+        node.getAttribute("data-pack-control-id") === expected ||
+        node.getAttribute("data-control-id") === expected);
+      if (!(control instanceof HTMLElement)) return false;
+      control.click();
+      return true;
+    })()`, true);
+    if (clicked !== true) {
+      throw new PackPreviewRendererHostError(`Pack control "${controlId}" is not rendered.`);
+    }
+  }
+
   async open(inputValue: PackPreviewRendererHostOpenV1): Promise<PackPreviewRendererHostHandle> {
     if (this.active || this.opening) throw new Error("Close the current Pack preview before opening another.");
     const binding = packPreviewBindingSchemaV1.parse(inputValue.binding);

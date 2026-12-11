@@ -228,7 +228,7 @@ test("format v2 accepts code-free icon collections and rejects invalid branch da
   assert.equal(packAssetRefSchema.safeParse({ packId: "icons", packVersion: "1.0.0", assetId: "icon-record" }).success, true);
   assert.equal(packAssetRefSchema.safeParse({ packId: "icons", packVersion: "1.0.0", assetId: "icon-record", componentId: "fake" }).success, false);
 
-  assert.throws(() => validatePackCandidateOutputForFormat({ ...candidate, schemaVersion: 3 }, selectionV2), /schemaVersion/);
+  assert.throws(() => validatePackCandidateOutputForFormat({ ...candidate, schemaVersion: 3 }, selectionV2), /kind/);
   assert.throws(() => validatePackCandidateOutputForFormat({ ...candidate, kind: "component" }, selectionV2), /kind/);
   assert.throws(() => validatePackCandidateOutputForFormat(
     Object.fromEntries(Object.entries(candidate).filter(([key]) => key !== "kind")), selectionV2,
@@ -258,7 +258,7 @@ test("format v2 accepts code-free icon collections and rejects invalid branch da
   assert.ok(notApplicable.every((item) => item.reason && item.reason.length > 0));
   assert.ok(notApplicable.every((item) => !manifest.validation.some((record) => record.check === item.check)));
 
-  assert.throws(() => validatePackManifestForFormat({ ...manifest, schemaVersion: 3 }), /schemaVersion/);
+  assert.throws(() => validatePackManifestForFormat({ ...manifest, schemaVersion: 3 }), /kind/);
   assert.throws(() => validatePackManifestForFormat({ ...manifest, kind: "component" }), /kind/);
   assert.equal(packManifestSchemaV2IconCollection.safeParse({ ...manifest, assets: [] }).success, false);
   assert.equal(packManifestSchemaV2IconCollection.safeParse({ ...manifest, components: [{ componentId: "fake" }] }).success, false);

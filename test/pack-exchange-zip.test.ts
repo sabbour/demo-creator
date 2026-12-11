@@ -370,7 +370,15 @@ test("ZIP export and import round-trip both Pack kinds, omit local metadata, and
   assert.ok(progressSteps.includes("writing-zip"));
 
   await exportPackToZip({ library: sourceLibrary, packId: "fluent-regular", version: "1.0.0", outputPath: iconV1Zip });
-  await exportPackToZip({ library: sourceLibrary, packId: componentRecord.packId, version: "1.0.0", outputPath: componentZip });
+  await assert.rejects(
+    exportPackToZip({
+      library: sourceLibrary,
+      packId: componentRecord.packId,
+      version: "1.0.0",
+      outputPath: componentZip,
+    }),
+    /capture pixels/i,
+  );
 
   // Inspect portable record excludes local author details, timestamps, and locator.
   const inspectedIconV2 = await inspectPackImportZip(iconV2Zip);
@@ -389,13 +397,8 @@ test("ZIP export and import round-trip both Pack kinds, omit local metadata, and
   assert.equal(olderRestore.kind, "imported");
   assert.equal((await targetLibrary.listRecords()).length, 2);
 
-  // Round-trip Component Pack and verify manifest, files, and hash match source.
-  const inspectedComponent = await inspectPackImportZip(componentZip);
-  const componentInstall = await targetLibrary.importPortable(inspectedComponent.portableRecord, inspectedComponent.draft);
-  assert.equal(componentInstall.kind, "imported");
-  const loadedTarget = await targetLibrary.load(componentRecord.packId, componentRecord.version);
-  assert.equal(loadedTarget?.record.contentHash, componentRecord.contentHash);
-  assert.equal(loadedTarget?.manifestYaml, componentDraft.manifestYaml);
+  assert.equal((await sourceLibrary.load(componentRecord.packId, componentRecord.version))?.manifestYaml,
+    componentDraft.manifestYaml);
 });
 
 test("ZIP export cleanup leaves no partial archive on failure or abort", async (t) => {
@@ -438,6 +441,91 @@ test("ZIP export cleanup leaves no partial archive on failure or abort", async (
     /cancelled/i,
   );
   assert.deepEqual((await fs.readdir(root)).filter((name) => name.includes("aborted.zip")), []);
+});
+
+test("ZIP export rejects legacy capture pixels from the inventory but allows a clean legacy Pack", async () => {
+  const root = path.join(process.cwd(), `.pack-exchange-zip-safety-${randomUUID()}`);
+  await fs.mkdir(root, { recursive: true });
+  try {
+    const base = await makeComponentDraft("1.0.0");
+    const captureFile = base.manifest.files.find((file) =>
+      file.mime === "image/png" && !["icon-original", "icon-transformed"].includes(file.role))!;
+    const packageRecord = (manifest: PackDraftPackageV1["manifest"]) => ({
+      kind: "components" as const,
+      record: {
+        schemaVersion: 1 as const,
+        status: "accepted" as const,
+        packId: manifest.identity.packId,
+        version: manifest.identity.version,
+        contentHash: sha256(Buffer.from("record")),
+        packageLocator: "pack-fixture",
+        acceptance: {
+          actor: "local-author" as const,
+          authorId: "fixture-author",
+          acceptedAt: "2026-12-11T00:00:00.000Z",
+          contentHash: sha256(Buffer.from("record")),
+        },
+        inspectedValidationHashes: [{ validationId: "schema", sha256: sha256(Buffer.from("schema")) }],
+      },
+      manifest,
+      manifestYaml: "unused",
+      files: base.files,
+      portableRecord: {
+        schemaVersion: 1 as const,
+        packId: manifest.identity.packId,
+        version: manifest.identity.version,
+        contentHash: sha256(Buffer.from("portable")),
+        inspectedValidationHashes: [{ validationId: "schema", sha256: sha256(Buffer.from("schema")) }],
+      },
+    });
+    const unsafeManifest = {
+      ...base.manifest,
+      files: base.manifest.files.map((file) => file.path === captureFile.path
+        ? { ...file, role: "capture" as const, mime: "image/png" as const }
+        : file),
+    };
+    await assert.rejects(exportPackToZip({
+      library: { async loadForExchange() { return packageRecord(unsafeManifest); } },
+      packId: base.manifest.identity.packId,
+      version: base.manifest.identity.version,
+      outputPath: path.join(root, "unsafe.zip"),
+    }), /capture pixels/i);
+
+    const cleanManifest = {
+      ...base.manifest,
+      files: base.manifest.files.map((file) =>
+        file.mime === "image/png" && !["icon-original", "icon-transformed"].includes(file.role)
+          ? { ...file, path: "evidence/page.txt", mime: "text/plain" as const, role: "test-evidence" as const }
+          : file),
+    };
+    const outputPath = path.join(root, "clean.zip");
+    await exportPackToZip({
+      library: { async loadForExchange() { return packageRecord(cleanManifest); } },
+      packId: cleanManifest.identity.packId,
+      version: cleanManifest.identity.version,
+      outputPath,
+    });
+    assert.equal((await fs.stat(outputPath)).size > 0, true);
+
+    const format3Output = path.join(root, "format-3.zip");
+    await exportPackToZip({
+      library: {
+        async loadForExchange() {
+          return packageRecord({
+            ...cleanManifest,
+            schemaVersion: 3,
+            kind: "component-pack",
+          } as unknown as PackDraftPackageV1["manifest"]);
+        },
+      },
+      packId: cleanManifest.identity.packId,
+      version: cleanManifest.identity.version,
+      outputPath: format3Output,
+    });
+    assert.equal((await fs.stat(format3Output)).size > 0, true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test("ZIP import rejects tampered bytes, unsafe paths, case collisions, scripts, and missing exact dependencies", async (t) => {

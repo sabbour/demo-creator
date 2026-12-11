@@ -108,6 +108,7 @@ function createHarness(
   const chatStates = new Map<string, ReturnType<typeof createPackChatState>>();
   const dependencyChoices: Array<{
     packId: string; version: string; contentHash: string; name: string; iconCount: number;
+    kind?: "icons" | "components";
   }> = [];
   const acceptedPackReferences: Array<{
     packId: string;
@@ -456,6 +457,9 @@ test("accepted Pack listing adds trusted manifest metadata without loading a pac
     kind: "icons",
     usedByProjectCount: 0,
   }]);
+  const inventory = await harness.service.listDirectorInventory();
+  assert.equal(inventory.find((item) => item.ownerId === record.packId)?.packKind, "icons");
+  assert.equal(inventory.find((item) => item.ownerId === record.packId)?.state, "completed");
 });
 
 test("Director inventory reports an active icon collection as running", async () => {
@@ -825,7 +829,7 @@ test("Director Component Pack creation pins exact tagged icon Pack references", 
     kind: "icon-collection" as const,
     iconCount: 4,
   };
-  harness.dependencyChoices.push(reference);
+  harness.dependencyChoices.push({ ...reference, kind: "icons" });
   const created = await harness.service.createSaved(harness.window, makeIntake());
   const pinned = await harness.service.pinComponentPackReferences(
     harness.window,
@@ -970,7 +974,7 @@ test("visual dependency icon search rejects a region outside reviewed evidence p
   harness.destroy();
 });
 
-test("Component Pack Chat accepts Component Pack references but rejects pinning them", async () => {
+test("Component Pack Chat accepts Component Pack references for exact pinning", async () => {
       const hash = "3".repeat(64);
       let modelContext = "";
       const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
@@ -1009,7 +1013,20 @@ test("Component Pack Chat accepts Component Pack references but rejects pinning 
         reviewId: review.reviewId,
       });
       assert.equal(JSON.parse(modelContext).packReferences[0].kind, "component-pack");
-      assert.deepEqual(await harness.service.listPackDependencies(), []);
+      harness.dependencyChoices.push({
+        ...reference,
+        kind: "components",
+        iconCount: 0,
+      });
+      const pinned = await harness.service.pinComponentPackReferences(
+        harness.window, [reference],
+      );
+      assert.deepEqual(pinned.candidate?.output.dependencies, [{
+        packId: reference.packId,
+        version: reference.version,
+        contentHash: reference.contentHash,
+        kind: "components",
+      }]);
       harness.destroy();
     });
 
@@ -1909,7 +1926,7 @@ test("reviewing evidence clears stale component and pattern fidelity", async () 
   const drafted = service.replaceCandidate(candidate, makeBinding(attached));
   const comparison = {
     status: "matched" as const,
-    threshold: 0.01,
+    threshold: 0.05,
     colorThreshold: 0.1,
     width: 1,
     height: 1,
@@ -5069,6 +5086,7 @@ test("simultaneous Pack Chat sends reserve the review before admission", async (
   assert.equal(active?.workspaceId, workspace.workspaceId);
   assert.equal(active?.requestId, review.reviewId);
   assert.equal(active?.message, "Create the requested Pack outcome.");
+  assert.equal(active?.mode, "interactive");
   assert.ok(active?.events.some((event) => event.type === "start"));
   assert.equal(modelCalls, 1);
   modelResponse.resolve({ message: "The Pack outcome is ready to review.", changeSet: null });
@@ -6453,6 +6471,48 @@ test("Pack Chat sends accepted capture setup from the current Canvas state", asy
     },
   }]);
   harness.destroy();
+});
+
+test("Autopilot accepts a proposed capture setup and reports its mode as the active request", async () => {
+  const modelStarted = deferred<void>();
+  const modelResponse = deferred<unknown>();
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => {
+      modelStarted.resolve();
+      return modelResponse.promise;
+    });
+  try {
+    const workspace = harness.service.create(harness.window, makeBrief());
+    await harness.store.saveReference(workspace.workspaceId, "source-main", "https://example.test/");
+    const binding = makeBinding(workspace);
+    const review = await harness.service.preparePackChat(harness.window, {
+      binding,
+      message: "Build this Pack.",
+      modelId: "model-live",
+      mode: "autopilot",
+    });
+    const sending = harness.service.sendPackChat(harness.window, { binding, reviewId: review.reviewId });
+    await modelStarted.promise;
+    assert.equal(harness.service.currentActivePackChatRequest(harness.window)?.mode, "autopilot");
+    modelResponse.resolve({
+      message: "I set up the overview capture.",
+      changeSet: {
+        summary: "Capture the overview.",
+        change: {
+          kind: "capture-setup",
+          referenceId: "source-main",
+          surfaceId: "overview",
+          profileId: "desktop-light",
+          stateDescription: "Overview after navigation.",
+        },
+      },
+    });
+    const state = await sending;
+
+    assert.deepEqual(state.changeSets.map((changeSet) => changeSet.status), ["accepted"]);
+  } finally {
+    harness.destroy();
+  }
 });
 
 test("accepted capture Canvas edits invalidate prepared Pack Chat reviews", async () => {

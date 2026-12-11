@@ -95,6 +95,68 @@ async function createReviewedDraft(service: PackIconCollectionWorkspaceService) 
   return { created, added, reviewed: added, assetId: asset.assetId };
 }
 
+test("icon store load reuses an unchanged validated workspace", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const initial = await context.store.load(reviewed.workspaceId);
+  assert.ok(initial);
+  await context.store.save({
+    ...initial,
+    draftPackage: buildPackIconCollectionDraftPackage(initial.snapshot, initial.assets),
+  });
+
+  const loadStagedV3 = context.store["loadStagedV3"].bind(context.store);
+  let validations = 0;
+  context.store["loadStagedV3"] = (async (...args) => {
+    validations += 1;
+    return loadStagedV3(...args);
+  }) as typeof context.store["loadStagedV3"];
+
+  const first = await context.store.load(reviewed.workspaceId);
+  const second = await context.store.load(reviewed.workspaceId);
+  assert.equal(validations, 1);
+  assert.notEqual(first, second);
+  second!.assets[0]!.original.fill(0);
+  const third = await context.store.load(reviewed.workspaceId);
+  assert.notDeepEqual(
+    third!.assets[0]!.original,
+    second!.assets[0]!.original,
+  );
+  assert.equal(validations, 1);
+});
+
+test("icon store save invalidates its validated workspace cache", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const initial = await context.store.load(reviewed.workspaceId);
+  assert.ok(initial);
+  await context.store.save({
+    ...initial,
+    draftPackage: buildPackIconCollectionDraftPackage(initial.snapshot, initial.assets),
+  });
+
+  const loadStagedV3 = context.store["loadStagedV3"].bind(context.store);
+  let validations = 0;
+  context.store["loadStagedV3"] = (async (...args) => {
+    validations += 1;
+    return loadStagedV3(...args);
+  }) as typeof context.store["loadStagedV3"];
+
+  const first = await context.store.load(reviewed.workspaceId);
+  assert.ok(first);
+  await context.store.load(reviewed.workspaceId);
+  const revision = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+    ...first.snapshot,
+    revision: first.snapshot.revision + 1,
+  });
+  await context.store.save({ ...first, snapshot: revision });
+  const changed = await context.store.load(reviewed.workspaceId);
+  assert.equal(changed?.snapshot.revision, revision.revision);
+  assert.equal(validations, 2);
+});
+
 test("icon workspace creation deduplicates normalized reference URLs", async () => {
   const { root, service } = await setup();
   try {

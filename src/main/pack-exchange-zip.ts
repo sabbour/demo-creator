@@ -9,6 +9,7 @@ import {
   PACK_EXCHANGE_LIMITS,
   type PackExchangeStep,
 } from "../shared/pack-exchange.js";
+import { classifyPackManifestCompatibility } from "../shared/packs.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
 
 const deflateRawAsync = promisify(deflateRaw);
@@ -110,6 +111,15 @@ export async function exportPackToZip(
   const loaded = await options.library.loadForExchange(options.packId, options.version);
   if (options.signal?.aborted) {
     throw new Error("Pack ZIP export was cancelled.");
+  }
+  const compatibility = classifyPackManifestCompatibility(loaded.manifest);
+  if (compatibility.exportReason === "capture-pixels") {
+    throw new Error(
+      "This Pack version contains capture pixels. Create and accept a clean version before export.",
+    );
+  }
+  if (!compatibility.exportAllowed) {
+    throw new Error("This Pack format cannot be exported.");
   }
 
   const portableRecordBytes = Buffer.from(JSON.stringify(loaded.portableRecord, null, 2), "utf8");

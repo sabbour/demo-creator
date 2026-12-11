@@ -46,6 +46,7 @@ function createHarness() {
     packChatBusy: false,
     packIntakeRequestActive: false,
     packChatRequestActive: false,
+    packChatMainActiveRequestId: null as string | null,
     m1dReferenceBrowserState: { browserId: "browser-a" },
     m1dBrowserAgentState: { sharing: true, browserId: "browser-a" },
     packCreatorHost: null,
@@ -240,4 +241,66 @@ test("conversation record load stops when leaving the current Pack fails", async
 
   assert.deepEqual(events, ["focus-trigger"]);
   assert.equal(context.packChatWorkspaceSnapshot.workspaceId, "draft-a");
+});
+
+const enterCode = ts.transpileModule([
+  functionText("openPackWorkspaceAction"),
+  functionText("liveAgentBrowserId"),
+].join("\n"), {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+}).outputText;
+
+function createEnterHarness(mainActiveRequestId: string | null) {
+  const closes: boolean[] = [];
+  const context: any = {
+    packScreen: false,
+    packChatBusy: false,
+    packIntakeRequestActive: false,
+    packChatRequestActive: false,
+    packChatMainActiveRequestId: mainActiveRequestId,
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: null,
+    packLibraryChatLoadGeneration: 0,
+    packLandingChatDraft: "",
+    canvasPanelCollapsed: false,
+    m1dBrowserOpening: Promise.resolve(),
+    m1dReferenceBrowserState: { kind: "ready", browserId: "browser-a" } as
+      { kind: string; browserId: string } | null,
+    m1dBrowserAgentState: { sharing: true, browserId: "browser-a" },
+    chatMessageInput: { value: "", selectionStart: 0, selectionEnd: 0 },
+    chatMentions: [],
+    structuredClone,
+    isWorkspaceBusy: () => false,
+    flushBeforeProjectSwitch: async () => true,
+    closeM1dReferenceBrowser: async (explicit: boolean) => {
+      closes.push(explicit);
+      context.m1dReferenceBrowserState = null;
+    },
+    setPanelCollapsed: () => {},
+    bindPackConversationWorkspace: () => {},
+    setPackComposerDraft: () => {},
+    render: () => {},
+    window: { demoCreator: { getPackLibraryChat: () => new Promise(() => {}) } },
+  };
+  runInNewContext(`${enterCode}\nObject.assign(globalThis, { openPackWorkspaceAction });`, context);
+  return { context, closes };
+}
+
+test("entering Packs keeps the shared browser of a Pack run that main started", async () => {
+  const { context, closes } = createEnterHarness("request-auto");
+
+  await context.openPackWorkspaceAction();
+
+  assert.deepEqual(closes, []);
+  assert.equal(context.m1dReferenceBrowserState?.browserId, "browser-a");
+  assert.equal(context.packScreen, true);
+});
+
+test("entering Packs closes the shared browser when no Pack run is active", async () => {
+  const { context, closes } = createEnterHarness(null);
+
+  await context.openPackWorkspaceAction();
+
+  assert.deepEqual(closes, [true]);
+  assert.equal(context.packScreen, true);
 });

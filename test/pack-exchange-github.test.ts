@@ -322,6 +322,50 @@ test("GitHub publish enforces private default, public confirmation, secret scan,
     },
   });
 
+  test("GitHub publish rejects a legacy Pack whose inventory contains capture pixels", async () => {
+    const root = path.join(process.cwd(), `.pack-exchange-gh-capture-${randomUUID()}`);
+    await fs.mkdir(root, { recursive: true });
+    try {
+      const icon = makeSvgIconPack("capture-pack", "1.0.0");
+      const capture = {
+        path: "evidence/page.png",
+        role: "capture" as const,
+        mime: "image/png" as const,
+        byteCount: 1,
+        sha256: sha256(Uint8Array.of(0)),
+      };
+      const loaded = {
+        kind: "components" as const,
+        record: {} as never,
+        manifest: {
+          schemaVersion: 1 as const,
+          files: [capture],
+          identity: icon.manifest.identity,
+        } as never,
+        manifestYaml: "",
+        files: [{ path: capture.path, bytes: Uint8Array.of(0) }],
+        portableRecord: {} as never,
+      };
+      const service = new PackExchangeGitHubService({
+        userDataDirectory: path.join(root, "user"),
+        library: {
+          async loadForExchange() { return loaded; },
+          async importPortable() { throw new Error("not used"); },
+        },
+        runCommand: async () => ({ stdout: Buffer.from('{"hosts":[]}'), stderr: Buffer.alloc(0), exitCode: 0 }),
+      });
+      const result = await service.preparePublish({
+        packId: "capture-pack", version: "1.0.0", host: "github.com", account: "alice",
+        owner: "alice", repository: "packs", branch: "main",
+        createRepository: true, visibility: "private", createBranch: true,
+      });
+      assert.equal(result.kind, "blocked");
+      if (result.kind === "blocked") assert.match(result.reason, /capture pixels/i);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   // 1. Secret scan blocks publish without revealing the secret value.
   const secretBlocked = await service.preparePublish({
     packId: "secret-pack",

@@ -18,6 +18,10 @@ Acceptance checks are Planned.
 2026-12-09. See [Capture limits and recovery](#capture-limits-and-recovery).
 Performance targets are Proposed. Acceptance checks are Planned.
 
+**Status of Component Pack usability (PACK-57 through PACK-61):** Proposed.
+See [Component Pack usability](#component-pack-usability--proposed).
+Acceptance checks are Planned.
+
 ## Simplified Pack flow
 
 **Status:** Proposed. **Acceptance criteria:** Planned. See
@@ -98,11 +102,13 @@ demo rebuilds the same screens.
 
 Goals:
 
-1. Every surface is a faithful, full-screen recreation of a real product,
-   including typography, spacing, colors, and real icons.
+1. Recreated surfaces preserve the product's typography, spacing, colors,
+   and icons. Reusable parts also work in new layouts and flows.
 2. Packs are reusable library resources across projects and editions.
 3. Fidelity is measured by tests against reference captures, not by opinion.
 4. Packs show when the real product changes.
+5. A Project agent can use a Component Pack to build a new flow with new
+   content, without visiting the original site.
 
 ## Non-goals
 
@@ -214,6 +220,23 @@ Library intake remain available.
   approval for tool actions, downloads, change sets, acceptance, or
   publication.
 
+  The first Pack run, and any other active Pack Chat run, continues when
+  the author is not on the Pack workspace. While the run uses the shared
+  Pack browser, leaving or entering the Pack workspace hides the browser
+  and keeps its page at the background viewport size. It does not close the
+  browser or stop sharing. When no Pack run is active, leaving the
+  workspace closes the browser as before. `pack_capture_evidence` captures
+  the hidden page at its background viewport size. The capture keeps the
+  [agent capture masking](#agent-capture-masking) and review rules.
+
+  The first run uses the mode confirmed in Director, and Pack Chat shows
+  that mode while the run is active. In **Autopilot**, the run continues
+  without author prompts until the Pack is built and validated, or a
+  sign-in, an explicit denial, or a limit stops it. Autopilot accepts a
+  proposed capture setup and an exact dependency edit. The capture still
+  needs approved site access. Scope, brief, and other candidate edits stay
+  with the author.
+
 ### Accepted Pack References in chat — Proposed
 
 [CHAT-101](./chat-and-agent-ui.md#pack-references-in-chat--proposed) defines
@@ -226,15 +249,16 @@ Component Pack Chat.
 | Create a Project in Director | Save each confirmed Icon Pack or Component Pack as an exact Project dependency under [PACK-30](#pack-ownership-and-project-dependencies--accepted). |
 | Use a Pack in Project or Prototype Chat | Include the selected Icon Pack or Component Pack in the request disclosure. An explicit **Use** action saves the Project dependency under PACK-30. |
 | Create a Pack in Director | Save all confirmed References in the new draft, including each `packId`, `version`, `contentHash`, `name`, and `kind`. Keep these authoring inputs separate from package dependencies. This applies to new Component Packs and new Icon Packs. |
-| Use a Pack in an existing Component Pack | Include the selected Icon Pack or Component Pack as an authoring Reference in the request disclosure. An accepted Icon Pack becomes a dependency only through the explicit pin action under [PACK-55](#pack-55--pack-to-pack-dependencies). A Component Pack remains Reference input; it does not become a package dependency. |
+| Use a Pack in an existing Component Pack | Include the selected Icon Pack or Component Pack as an authoring Reference in the request disclosure. An explicit pin action under [PACK-55](#pack-55--pack-to-pack-dependencies) saves an accepted Icon Pack as a dependency. [PACK-58](#pack-58--check-the-public-kit-before-completion) proposes extending that action to Component Packs for new builds. A tag alone does not save a pin. |
 
 On confirmation, Main passes the exact References to the creation service as
 structured input, not as names parsed from chat. For a Project, store the
 pin fields in `demo.yaml`; use the exact Library record for the displayed
 name and kind. For a Pack, keep the confirmed References on the draft.
-Only the existing dependency checks admit an Icon Pack as a Component Pack
-dependency. An Icon Pack draft does not gain package dependencies from
-these References.
+Keep the existing Icon Pack dependency checks. The proposed PACK-58
+extension adds Component Packs as eligible dependencies for new Component
+Pack builds. An Icon Pack draft does not gain dependencies from these
+References.
 
 Create Prototypes inside an existing Project. Prototype Chat uses that
 Project's Pack dependencies and follows the same PACK-30 **Use** action.
@@ -383,11 +407,10 @@ collection follows PACK-43 instead of requiring screens or controls.
 
 ### Design tokens
 
-- **PACK-2:** The Azure portal and Microsoft Foundry packs use Fluent UI v9
-  tokens. At 100% UI scale, the pack builder measures each reference screen's
-  captured styles and uses those measurements as fidelity targets. Current
-  examples are body text 14 px, standard control height 32 px, and blade
-  titles 24 px with semibold (600) weight.
+- **PACK-2:** At 100% UI scale, the Pack builder measures each reference
+  screen's styles and uses those measurements as fidelity targets. Reuse
+  compatible tokens from the author's selected Packs under
+  [PACK-58](#pack-58--check-the-public-kit-before-completion).
 - **PACK-3:** Surfaces use only pack tokens and primitives. A literal color,
   font size, or spacing value in a surface fails the pack lint check.
 
@@ -455,7 +478,7 @@ collection follows PACK-43 instead of requiring screens or controls.
   deterministic test result wins. See
   [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md).
 - **PACK-44 — Runtime imports and shared chunks:** Build all component entries
-  for a Pack in one ESM build. Emit shared React and Fluent UI code once, and
+  for a Pack in one ESM build. Emit shared runtime code once, and
   count each emitted file once against the 32 MiB output limit. A component
   preview receives its entry, its component-specific outputs, and the shared
   chunks from that build. In this milestone,
@@ -497,7 +520,10 @@ one batch, then confirm in one final pass.
 The Component Pack agent's own profile instructions own the normal
 end-to-end build defaults. A short request, such as `@IconPack build the
 Product Pack`, applies the complete workflow; the author does not need to
-repeat it in the message. The agent captures every required viewport and UI
+repeat it in the message. For builds under the proposed
+[fidelity policy](#pack-59--use-a-shared-fidelity-tolerance), use that policy's
+limits and repair order instead of the 1% instruction below. The agent
+captures every required viewport and UI
 scale case in the Pack's profile matrix, using the
 [proposed default in PACK-11](#reference-captures-and-fidelity-tests) when no
 matrix is configured. Main automatically masks dynamic or sensitive
@@ -697,6 +723,9 @@ the reuse and profile contracts in PACK-29 through PACK-31.
 
 #### PACK-51 — Fidelity checks
 
+The proposed [fidelity policy](#pack-59--use-a-shared-fidelity-tolerance)
+changes the limits and repair order for new Component Pack builds.
+
 For each requested component, declare its state and render-profile test
 matrix before capture. Include the default and applicable requested
 non-default states, such as hover, focus, selected, open, disabled, loading,
@@ -830,6 +859,9 @@ a pattern is **Matched** when every required case passes all checks.
 Uses the capture and preview boundary in
 [ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
 
+The proposed [coverage checklist](#pack-57--plan-coverage-for-reusable-parts-and-page-types)
+replaces the fixed page example targets below for new builds.
+
 Save a coverage plan in the Canvas before screenshot capture. List working
 views in the approved scope and give each intended example a stable
 pattern ID. Plan at least two distinct reviewed examples for each page
@@ -913,11 +945,12 @@ component and pattern comparison counts, and the remaining gaps.
 See [ADR 0031](../architecture/decisions/0031-versioned-component-pack-consumer-contract.md).
 
 The consumer is the **prototype-building agent**. It uses one exact
-Component Pack version and the Demo Creator Pack runtime to build new demo
-screens and flows that look and behave like the product. It supplies the
-scenario, copy, and synthetic data. The Pack supplies the reusable parts and
-rules. The output is a React kit, not a new framework or a copy of the
-captured pages. Icon-only Packs keep their existing contract.
+Component Pack version, its exact dependencies, and the Demo Creator Pack
+runtime to build new demo screens and flows that look and behave like the
+product. It supplies the scenario, copy, and synthetic data. The Pack
+supplies the reusable parts and rules. The output is a React kit, not a
+new framework or a copy of the captured pages. Icon-only Packs keep
+their existing contract.
 
 **What the kit contains**
 
@@ -930,7 +963,7 @@ captured pages. Icon-only Packs keep their existing contract.
 | Rules and examples | Supply a runnable TSX snippet for every public component and template. Document which components belong in each region, permitted and prohibited combinations, order, spacing tokens, and density for supported profiles. Document product tone, label casing, and synthetic data style. Explain accessible names, keyboard use, focus entry and return, and how fields announce errors where applicable. |
 
 Use the [PACK-44 build](#pack-builder): one build for all entries, in
-ECMAScript module (ESM) format, with shared React and Fluent UI chunks and
+ECMAScript module (ESM) format, with shared runtime chunks and
 the same output limit. `@demo-creator/pack-runtime` and
 `@demo-creator/pack-primitives` remain type-only imports. The host supplies
 the runtime. Use Pack assets and the pinned build dependencies. Keep source
@@ -977,7 +1010,9 @@ component or pattern rather than substitute one from outside the Pack.
 and the exact Pack version. Start with the consumer manifest and use only
 its linked kit artifacts and the Pack runtime. Keep captured pages, replay
 fixtures, and the original site out of the authoring input. Use the Pack's
-supported patterns. For example, compose a list and create form for a
+supported patterns. [PACK-60](#pack-60--require-a-fresh-project-agent-smoke-test)
+proposes that Main run this check before completion, not just at handoff.
+For example, compose a list and create form for a
 resource type absent from the capture set, with new columns, fields, and
 actions. Build the new composition offline from the declared exports in
 a fresh workspace without changing the pinned Pack. Render it in isolated
@@ -1004,6 +1039,185 @@ form validation recovery. It returns consumer-handoff results. This result
 does not change Pack readiness or captured-screen fidelity evidence. It fails
 for changed region order, invalid placement, wrong token value, or missing
 validation recovery.
+
+#### Component Pack usability — Proposed
+
+**Status:** Proposed. **Acceptance criteria:** Planned.
+The rules below apply to new Component Pack builds and rebuilds. They
+replace the fixed coverage targets in PACK-53, the fidelity limits and
+repair instructions in PACK-48 and PACK-51 through PACK-53, and the
+handoff-only completion rule in PACK-54 for these builds. Capture safety,
+exact version pins, and the separate author approvals stay in place.
+See [ADR 0046](../architecture/decisions/0046-verify-component-pack-usability-before-completion.md)
+and the [architecture overview](../architecture/overview.md#9-architecture-decisions).
+
+##### PACK-57 — Plan coverage for reusable parts and page types
+
+Main provides the same checklist for every site. Extend the existing
+coverage plan with the entries below. Keep its page patterns, component
+state matrix, and measured design categories in the same coverage view.
+Do not add a separate checklist.
+
+| Group | Entries |
+| --- | --- |
+| Frame | App shell, top bar, side navigation, breadcrumb |
+| Page parts | Page header, toolbar or command bar, tabs |
+| Data | Table or list, filters, search, detail panel, key-value summary |
+| Input | Form field, form section, multi-step flow, confirmation dialog |
+| Feedback | Status badge, toast or banner, empty state, loading state |
+| Page types | List, detail or overview, create or edit flow, settings, dashboard |
+
+Save the plan before screenshot capture. Map each observed entry to a
+reusable component or page template and link at least one reviewed
+example from the approved scope. One reviewed page can support several
+entries. Record an absent entry with a reason and reviewed evidence of
+the inspected scope. An entry hidden by sign-in, missing permission, or
+a failed capture is a gap, not an absence. Main blocks completion on
+unresolved entries and requires at least one supported page type. Keep
+PACK-53's state matrix, measurement checklist, and comparison budget.
+Do not add parts the source does not show.
+
+##### PACK-58 — Check the public kit before completion
+
+Main validates the generated consumer manifest and the actual source and
+rendered examples. Show each failure in Coverage with the component or
+template ID and the field, import, or region to fix.
+
+- Declare a role for each public field in the consumer schema: content,
+  state, action, or slot. Declare its type and requiredness. For content
+  arrays, declare one item role for interchangeable scalar values or named,
+  typed fields for records such as rows. Compile against the actual public
+  exports. Trace content arrays through aliases and helpers. Reject fixed
+  index reads, fixed positional destructuring, or index-based branching
+  that maps scalar items to different content roles. Normal iteration
+  over interchangeable values is valid, including preserving their order.
+  If the checker cannot resolve how an array supplies public content,
+  fail with the input and source location. Render a default and a second
+  set of synthetic values to check that the declared inputs change output.
+- Resolve each template's component graph from the actual exports of the
+  Pack and its pinned Component Packs, including through wrappers and
+  local helpers. For each supported layout, match the instantiated
+  components to the required placements in the rendered region tree.
+  A reusable composite wrapper is valid when Main
+  can resolve and verify its constituent Pack components and placements.
+  A dependency import does not replace the Pack's reusable composition.
+  Reject missing or empty required regions, unresolved component
+  bindings, imports that never render, and a one-off whole-page component
+  in place of reusable placements. The app shell contains its navigation
+  and page content. Where present, the breadcrumb precedes the heading;
+  the command bar and filters precede the data they control. Permit
+  recorded responsive changes that preserve reading and focus order.
+- Build on the Packs the author selected for this Pack. Reuse public
+  components and tokens from referenced Component Packs where they fit
+  the observed roles and layout. Use the existing explicit pin action
+  for both Pack kinds before consuming their exports or assets. Resolve
+  each used dependency by Pack ID, version, and content hash. Validate
+  actual imports and token references against those pins. Reject missing
+  or incompatible dependencies and dependency cycles. Where no selected
+  component fits, build a local reusable component. Style the result with
+  the site's measured, evidence-linked tokens. Reuse a dependency token
+  when it matches the measured role and value. Keep coordinates used for
+  comparison out of the public guidance; use layout rules and token names.
+- When the Pack pins an Icon Pack, resolve each rendered icon by its
+  stable name and Pack ID in an exact pinned version. Check the references
+  against the bundled icon inventory and the component and template
+  usage records. Reject raw SVG paths used as icon props, fixtures, or
+  embedded icon markup. Report a missing match instead of substituting
+  a different icon. Components without icons have no icon usage records.
+
+##### PACK-59 — Use a shared fidelity tolerance
+
+For these builds, the proposed host defaults are **at most 5%** differing
+counted pixels and **at most 4 CSS pixels** of position or size difference.
+Apply the limits to each required component or pattern case. Keep
+PACK-51's comparison inputs, perceptual color threshold, mask rules,
+and separate text checks. Use the position tolerance for text boxes as
+well. Text content, measured token values, icon identity, region and
+component order, and local control behavior still have their own checks.
+Passing the pixel limit does not excuse a failure in these checks.
+
+Record the policy version, limits, and measured results. Missing evidence
+for a required comparison blocks completion. After the first comparison,
+repair failures in one batch and run one confirmation pass. Stop when the
+case passes. Keep remaining failures visible in Coverage. Do not spend
+another pass reducing differences that already pass the limits.
+
+##### PACK-60 — Require a fresh Project agent smoke test
+
+After the final build and required checks pass, Main selects a short
+smoke-test recipe from PACK-57 coverage. A recipe names the template,
+required reusable components, profile, inputs, and expected visible
+results. Record the recipe and the seed used to generate synthetic values
+that differ from the capture. Use the same recipe and seed for unchanged
+inputs.
+
+- If supported, exercise a local interaction or navigation. For example,
+  open a list with new rows, create an item, and show success.
+- If coverage shows no supported interaction or navigation, use a static
+  recipe. Compose the supported template and reusable parts with two
+  synthetic datasets. Render both. Verify the same required regions and
+  part identities and the expected visible content changes. Do not invent
+  interactions. An unresolved interaction is a coverage gap, not a reason
+  to use the static recipe.
+
+Main starts a fresh prototype-building agent session in an isolated
+workspace. The agent starts at the manifest and reads only the current
+kit and its pinned assets and runtime. It cannot change the Pack or use
+the original site, capture evidence, authoring transcript, or other
+Projects. Main compiles and renders the output offline. Verify in the
+rendered tree that the selected template and required components are
+instantiated from the resolved Pack exports in the expected regions.
+For interactive recipes, drive the visible controls on those Pack
+instances and verify the resulting render. Main binds identities to the
+compiled component graph; unused
+imports, hand-built substitutes, and agent-supplied labels do not count.
+Check the synthetic content and PACK-54's composition, spacing, and form
+recovery requirements where applicable.
+
+Main enforces a proposed limit of **180 seconds** from session start
+through verification, **four model requests** including retries, and
+**24 tool calls** including rejected calls. Stop on timeout or before a
+call would exceed its budget. If the runtime cannot enforce a limit,
+record the check as unavailable. On stop, timeout, or draft change,
+cancel pending work, close the agent and preview, and remove temporary
+files and grants. Ignore late results. Release attempt resources on
+success and failure too.
+
+Save the recipe, seed, outcome, and failure reason if applicable. Bind a
+pass to the digest of the tested kit bytes, pins, runtime, recipe and
+seed, plus the checker version. Reuse a stored pass for an exact match
+after the other build checks pass, even when the draft revision changed.
+Do not start a new agent for an unchanged rebuild. A change to a tested
+input or the checker version requires a fresh run. Never reuse a failure.
+A failed, stopped, unavailable, or stale result blocks **Complete** and
+library acceptance. Keep preview, the draft, and retry available. Keep
+the last accepted version and its Project pins unchanged.
+
+##### PACK-61 — Keep draft storage bounded and capture images local
+
+After a successful draft save, keep the current candidate snapshot and
+at most two prior snapshots for that Component Pack workspace. Preserve
+any snapshot an active operation still needs; prune it when that
+operation ends. Update the recovery pointer before pruning. Never prune
+accepted versions, Project pins, or local evidence still in use.
+
+Use synthetic names, accounts, rows, and form values in published fixtures,
+examples, and smoke-test output. Keep capture screenshots and pixel-based
+comparison artifacts in local evidence, including masked screenshots.
+Keep sanitized evidence IDs, hashes, review state, and check summaries
+in the package without a file path to local pixels. For a new build, the
+accepted version, ZIP export, and published package contain no capture
+pixels, including copies in a fixture, asset, or encoded source. Main
+checks the actual package before acceptance and before export or
+publication. Keep asset files licensed for reuse, such as pinned icons,
+under their existing rules. Do not rewrite an old immutable version.
+If it contains a capture image, require a clean new version before
+export or publication, regardless of the capture's source label.
+
+Use the proposed [Component Pack format 3 evidence contract](./product-pack-format.md#component-pack-format-3-evidence--proposed).
+Keep legacy versions readable. Rebuild legacy drafts into the new format
+without changing accepted versions. Test the format, rebuild, import, and
+export paths before enabling the PACK-60 completion gate.
 
 #### PACK-55 — Pack-to-Pack dependencies
 
@@ -1078,8 +1292,10 @@ pin per Pack ID, so `{packId, iconId}` always identifies one asset in the
 declared version. The host resolves pins only from the accepted local Pack
 library and verifies the hashes. There are no version ranges, automatic
 upgrades, substitutes, network requests, or access to draft dependencies.
-The first release permits Component Pack to icon Pack pins only. The pin
-record can identify other Pack kinds if a later design allows them.
+The existing first release permits only icon Pack pins. The proposed
+[PACK-58 extension](#pack-58--check-the-public-kit-before-completion)
+adds Component Pack pins for new builds, with the same exact-version and
+author approval rules.
 
 **Find dependency icons.** Give the Component Pack agent one read-only tool,
 scoped to the current draft and its resolved icon dependencies.
@@ -2911,6 +3127,20 @@ late result after Stop, owner replacement, or window close.
 
 ## Acceptance and validation
 
+### Component Pack usability — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| PACK-57 applies one checklist to different sites. | Build from a controlled application and a smaller site. Verify stable mappings in the existing Coverage view. Check that reviewed absence passes, a blocked or missing entry does not, and one page can provide evidence for several parts. | Planned |
+| PACK-58 accepts reusable APIs and rejects positional content and invalid composition. | Pass an interchangeable string list, an array of named row records, and a composite wrapper that renders reusable Pack parts. Render each with two synthetic datasets. Reject fixed-index and destructured positional labels, a one-off whole-page component, a missing required region, and bad region order. Verify each failure names the affected ID. | Planned |
+| PACK-58 checks author-selected dependencies and measured tokens. | Tag an Icon Pack and a Component Pack. Verify that tags alone save no pins. Pin both exact versions and build a template that renders an exported component and a named icon and resolves a matching dependency token and a locally measured token. Build a local component where no pinned part fits. Reject an unpinned import, a changed hash, a missing token, a missing icon name, and an embedded SVG path. | Planned |
+| PACK-59 checks tolerance separately from structure and behavior. | Compare controlled fixtures at and above both limits. Verify that a case above 1% but within the proposed limits passes when its other checks pass. Break region order with the same pixel score and verify failure. Omit a required reference and verify a completion gap. | Planned |
+| PACK-60 verifies actual Pack instances in interactive and static recipes. | Complete a list-to-create flow through the selected template and its Pack controls. Import the kit without rendering it and substitute hand-built controls that produce the same result; verify failure. For static coverage, verify that two datasets change visible content in the same Pack template and parts without any action. Reject an unresolved interaction presented as static coverage. | Planned |
+| PACK-60 bounds each run and reuses an exact pass. | Stop a hung run at the deadline and stop attempts that exceed either call budget. Verify no completion or acceptance, resource cleanup, ignored late results, and available preview. Rebuild unchanged inputs with a new draft revision; verify the saved recipe, seed, and pass are reused with no agent call and acceptance can proceed. Change a tested input or checker version and verify that a new pass is required. | Planned |
+| PACK-60 keeps the attempt isolated and rejects stale results. | Request a forbidden input, stop a run, and edit the kit during a run. Verify that forbidden input is unavailable, late output never clears the gate, and retry starts with the current kit. A prose-only reply never passes. | Planned |
+| PACK-61 protects recovery and excludes private pixels and values from distribution. | Save more than three candidates, interrupt a save before its pointer update, and protect one in-use snapshot. Verify restart finds the current candidate and pruning resumes when the operation ends. Build from a signed-in fixture with test-only account values and try to embed its image in both a screenshot record and encoded source. Inspect the accepted package, ZIP, and publish payload for capture pixels and private values. Verify that local comparison still works and that an older unsafe version cannot be shared. | Planned |
+| PACK-61 preserves compatibility before PACK-60 is enabled. | Open a legacy version and verify its bytes and pins stay unchanged. Rebuild a legacy draft with local evidence. Import a format 3 package without the capture files and reject a format 3 package that supplies a capture path or omits a required evidence record. Reject export and publication of a legacy version containing a capture image. | Planned |
+
 ### Director Pack creation acceptance
 
 | Criterion | How to verify | State or evidence |
@@ -2918,15 +3148,17 @@ late result after Stop, owner replacement, or window close.
 | Director confirms the right type before creating a Pack (PACK-56). | In Director, request Azure and Fluent UI icon Packs in separate attempts, then request a Component Pack. Verify the proposed type and material input, retained setup in Director, and the matching new Library owner after confirmation and valid intake. Try an unknown type, conflicting types, an invalid value, a changed source, and Decline. Verify clarification or renewed review and no premature owner. | Planned |
 | Source access still needs its own approval (PACK-56). | Use a controlled source page. Confirm the type, then deny the required site or share approval. Inspect browser operations, disclosed input and downloads for zero unauthorized access. Allow the exact source and compare the disclosed input with the approved scope. Repeat with another Pack and verify the first Pack's grant and transcript are not reused. | Planned |
 | New Pack confirmation starts the reviewed first run without a sidebar row (PACK-56/CHAT-95). | Request an Azure or Fluent UI Icon Pack from `https://iconcloud.design` and a Component Pack for `https://portal.azure.com` with tagged references. Confirm the disclosed input in Autopilot and assert one tracked Pack Chat SDK session per new draft, the exact request and References with no intake transcript, and no run for a reused Pack. Deny source access and assert no access or download. | Planned |
+| The first Pack run finishes without the Pack workspace on screen (PACK-56/CHAT-95). | Confirm a new Component Pack in Director and stay in Director. Verify that `pack_capture_evidence` saves masked or pending evidence from the hidden browser. Open the Pack from the sidebar and through the Packs library during the run. Verify the same browser stays open, sharing continues, and the run completes. With no active run, leave the workspace and verify the browser closes. | Planned |
+| The first Pack run keeps its Autopilot mode end to end (PACK-56). | Confirm a new Component Pack in Director in **Autopilot**. Open the Pack during the run and verify that Pack Chat shows **Autopilot**. Make the agent propose a capture setup and verify that it is accepted and the run continues without an author prompt. Verify that a scope or brief proposal still waits for the author, and that a denied site stops the run. | Planned |
 | The owner write records the exact Pack for recovery (PACK-56). | Interrupt immediately after the owner write, before in-memory migration or reply. Restart, open a different Pack, and recover the saved attempt. Verify that Director shows the original Pack and draft IDs and does not replay the import or create another Pack. Confirm the exact original draft and current input to start work again when no prior start exists. Race concurrent confirmations, Stop and a stale revision. Verify unrelated owners and pins are unchanged. | Planned |
-| Pack creation preserves all confirmed References (PACK-56/CHAT-101). | Tag Azure 1.0.0, Fluent UI System Icons 1.0.0, and an accepted Component Pack in one Director request. Confirm creation of a Component Pack. Compare all five fields for each tag in the review, first run, and saved draft. Verify that only the two Icon Packs are pinned as exact dependencies under PACK-55. Interrupt after the draft write and verify recovery opens the same draft with all three References and no duplicate Pack. Repeat creation and recovery for an Icon Pack with a Component Pack Reference. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
+| Pack creation preserves all confirmed References (PACK-56/CHAT-101). | Tag two accepted Icon Packs and an accepted Component Pack in one Director request. Confirm creation of a Component Pack. Compare all five fields for each tag in the review, first run, and saved draft. Verify that the draft retains all three References separately from exact dependency pins. Interrupt after the draft write and verify recovery opens the same draft with no duplicate Pack. Repeat creation and recovery for an Icon Pack with a Component Pack Reference. Remove a tag or invalidate its hash after review and verify that the earlier confirmation cannot commit. | Planned |
 
 ### Pack ownership and Project dependencies — all checks Planned
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Projects use exact Library versions. | In a Project chat, use an existing Pack version. Save a newer ready version in Library and verify the pin and resolved content stay unchanged. Update the pin deliberately and verify **Used by** shows the new version. Delete the Project and verify the Pack and both saved versions remain in Library. | Planned |
-| Existing work uses tagged Packs according to kind (CHAT-101). | In an existing Project or Prototype, tag both Pack kinds and inspect the exact references in the disclosed request. Verify that an explicit **Use** saves both dependency pins. In an existing Component Pack, tag both kinds and inspect the disclosed references. Verify that the existing pin action accepts the selected Icon Pack and does not turn the Component Pack Reference into a dependency. | Planned |
+| Existing work keeps tagged References separate from dependency pins (CHAT-101). | In a Project, Prototype, or Component Pack, tag both Pack kinds and inspect the exact References in the disclosed request. Verify that tagging alone saves no pins. Test the explicit pin action for Component Pack builds under PACK-58. | Planned |
 | Unavailable authoring References stay visible and cannot be used (CHAT-101). | Save an Icon Pack Reference on a draft without a dependency pin and delete its accepted Library version. Verify deletion succeeds. Reopen the draft and check the original name, version, and **Unavailable** state. In a second fixture, change the content hash while keeping the same ID and version. Test the Reference link, Send, Project **Use**, and a Component Pack pin write after the change. Verify no Library navigation to a substitute, no dispatch, and no dependency write. Restore the exact version and verify the original Reference resolves. Add a dependency pin and verify that deletion is blocked. | Planned |
 | Project References opens the exact accepted Pack version. | Link a component Pack and an icon Pack with identical display names and multiple versions. Reopen each link and verify the selected Pack ID, version, and hash. Try a draft, a missing version, and a hash mismatch. Verify none opens or replaces a saved link. Restore the exact version and verify the original link works. | Planned |
 | A missing dependency waits on Library work. | Request a missing Pack from a Project. Verify the build appears as a Pack child under Library, not under the Project, and the Project chat links to it. Check the Pack Canvas shows the Project and pending version. Fail the build and make a different version ready; verify dependent work remains blocked. Make the required version ready under the existing acceptance rules and verify it satisfies the dependency. | Planned |
@@ -2990,7 +3222,7 @@ late result after Stop, owner replacement, or window close.
 | Changing an input invalidates dependent validation results. | Change a selected capture and a component. Preserve the last ready package and do not reuse stale results for the new build. | Planned |
 | Editions in two different projects reuse one ready Pack version with different fixture values and no cross-project mutation. | Compile both from exact pins, compare component/asset hashes, and inspect each edition's displayed values. | Planned |
 | A ready version declares and satisfies runtime/profile compatibility; source-specific facts are not generic defaults. | Contract/fidelity tests for declared profiles plus a fixture inventory check for required edition-owned values. | Planned |
-| PACK-44 builds Packs with 1, 8, 16, and 64 distinct Fluent components without duplicating shared runtime output, while enforcing the 32 MiB output limit and type-only internal imports. | Build synthetic Packs at each size and total their unique emitted files. Confirm the selected component loads its shared chunks in the preview renderer. Build with type-only imports from both internal modules; require value imports to fail with module-specific `use import type` diagnostics. | Planned |
+| PACK-44 builds Packs with 1, 8, 16, and 64 distinct components without duplicating shared runtime output, while enforcing the 32 MiB output limit and type-only internal imports. | Build synthetic Packs at each size and total their unique emitted files. Confirm the selected component loads its shared chunks in the preview renderer. Build with type-only imports from both internal modules; require value imports to fail with module-specific `use import type` diagnostics. | Planned |
 | Pack Creator uses real schema-constrained Copilot orchestration and adapts to different briefs (PACK-32/33/36). | Offline injected SDK/tool tests verify selected-model configuration, the strict response schema, real tool bindings, differing plans for differing inputs, bounded repair, no canned fallback, and rejection of unsupported effects. Persist, reopen, edit, and revalidate the emitted candidate; inspect original asset and provenance hashes. Use the real-app scenarios below for live model behavior. | Planned |
 | Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Use the real-app scenarios below for native handoff and Azure access. | Planned |
 | The Azure portal is the first live target for the Component Pack agent (PACK-48–51). | Use an approved, controlled Azure portal session in the native Browser. The author signs in if required. Capture the shell and one blade with a command menu and populated and empty table states. Declare `desktop-100` and a supported narrow profile. Require every case in the Pack's profile matrix to pass. Verify the design record and local controls in the Canvas. Reopen offline and reuse the same version with different fixtures. | Planned |

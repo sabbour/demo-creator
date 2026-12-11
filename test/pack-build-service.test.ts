@@ -184,8 +184,8 @@ function testPlugin(options: BuildOptions) {
   assert.deepEqual(resolve("../chunk-ABC123.js", "pack-runtime", "react.js", "import-statement"), {
     errors: [{ text: "The Pack runtime import is invalid." }],
   });
-  assert.deepEqual(resolve("@fluentui/react-icons/Button", "pack-source", "src/Overview.tsx", "import-statement"), {
-    errors: [{ text: 'Pack import "@fluentui/react-icons/Button" is not allowed.' }],
+  assert.deepEqual(resolve("@example/icons/Button", "pack-source", "src/Overview.tsx", "import-statement"), {
+    errors: [{ text: 'Pack import "@example/icons/Button" is not allowed.' }],
   });
   assert.deepEqual(resolve("https://example.test/a.css", "pack-source", "src/overview.css", "url-token"), {
     errors: [{ text: "CSS URLs must reference a declared Pack asset." }],
@@ -428,6 +428,51 @@ test("reports compiler errors as a failed draft with no built outputs", async ()
   assert.equal(outcome.draftPackage.manifest.build.status, "failed");
   assert.equal(outcome.draftPackage.manifest.files.some((file) => file.role === "built-js"), false);
   assert.equal(outcome.draftPackage.manifest.validation.find((item) => item.check === "build")?.status, "failing");
+});
+
+test("returns actionable public-kit failures before invoking the compiler", async () => {
+  const snapshot = makeWorkspace();
+  const candidate = makeCandidate(
+    snapshot,
+    "export default function Overview({ labels }) { return <main>{labels[0]} {labels[22 + 3]}</main>; }",
+  );
+  candidate.components[0]!.fixtureSchema = {
+    type: "object",
+    properties: {
+      labels: {
+        type: "array",
+        items: { type: "string", minLength: 1, maxLength: 80 },
+        minItems: 26,
+        maxItems: 26,
+      },
+    },
+    required: ["labels"],
+    additionalProperties: false,
+  };
+  candidate.components[0]!.testFixtures = [{
+    fixtureId: "labels-first",
+    purpose: "test-data",
+    values: { labels: Array.from({ length: 26 }, (_, index) => `Label ${index}`) },
+  }, {
+    fixtureId: "labels-second",
+    purpose: "test-data",
+    values: { labels: Array.from({ length: 26 }, (_, index) => `Synthetic ${index}`) },
+  }];
+  const { snapshot: generated, draftPackage } = await makeDraft(snapshot, candidate);
+  let compilerCalls = 0;
+  const service = new PackBuildService({
+    loadEsbuild: async () => {
+      compilerCalls++;
+      return fakeCompiler(outputResult);
+    },
+  });
+  const outcome = await service.build(generated, draftPackage, new AbortController().signal);
+  assert.equal(outcome.result.status, "failed");
+  assert.equal(compilerCalls, 0);
+  assert.ok(outcome.result.diagnostics.some((item) =>
+    item.message.includes('Component "overview"') &&
+    item.message.includes('field "labels"') &&
+    item.message.includes("positional array values")));
 });
 
 test("rewrites a CSS URL only when it maps to a declared Pack asset", async () => {

@@ -31,6 +31,7 @@ import {
 } from "../shared/pack-exchange.js";
 import type { PackImportResult } from "../shared/pack-workspace-ipc.js";
 import { parsePackManifestYamlForFormat } from "../shared/pack-validation.js";
+import { classifyPackManifestCompatibility } from "../shared/packs.js";
 import { validateArchiveEntryPath } from "./archive-reader.js";
 import { validatePackExchangeEnvelopeAndPayload } from "./pack-import.js";
 import { scanPackFilesForSecrets, scrubSecretsFromText } from "./pack-exchange-secrets.js";
@@ -672,6 +673,22 @@ export class PackExchangeGitHubService {
     const request = packExchangeGitHubPublishPrepareRequestSchema.parse(rawRequest);
     const folderPath = packExchangeFolderPath(request.packId, request.version);
 
+    const loaded = await this.options.library.loadForExchange(request.packId, request.version);
+    const compatibility = classifyPackManifestCompatibility(loaded.manifest);
+    if (compatibility.exportReason === "capture-pixels") {
+      return {
+        kind: "blocked",
+        code: "invalid-pack",
+        reason: "This Pack version contains capture pixels. Create and accept a clean version before publishing.",
+      };
+    }
+    if (!compatibility.exportAllowed) {
+      return {
+        kind: "blocked",
+        code: "invalid-pack",
+        reason: "This Pack format cannot be published.",
+      };
+    }
     const tools = await this.checkTools(signal);
     if (!tools.ready) {
       return { kind: "blocked", code: "tools-missing", reason: tools.guidance!, guidance: tools.guidance! };
@@ -686,7 +703,6 @@ export class PackExchangeGitHubService {
       bytesTotal: null,
     });
 
-    const loaded = await this.options.library.loadForExchange(request.packId, request.version);
     const portableRecordBytes = Buffer.from(JSON.stringify(loaded.portableRecord, null, 2), "utf8");
     const manifestBytes = Buffer.from(loaded.manifestYaml, "utf8");
     const outgoingFiles: Array<{ path: string; bytes: Uint8Array }> = [

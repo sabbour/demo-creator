@@ -3310,6 +3310,8 @@ const packConversation: PackConversationController = createPackConversationContr
 let packChatRequestActive = false;
 /** The Pack Chat request that main started and the renderer adopted from a tool status update. */
 let packChatAdoptedRequestId: string | null = null;
+/** The Pack Chat request that main reports as running, also when the Pack workspace is not shown. */
+let packChatMainActiveRequestId: string | null = null;
 let packChatBusy = false;
 let packChatNotice = "";
 let packChatActivityState: PackChatActivityState | null = null;
@@ -9652,6 +9654,7 @@ function applyTrackedPackChatEvent(event: import("../shared/chat-stream.js").Cha
 }
 
 function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): void {
+  packChatMainActiveRequestId = request?.requestId ?? null;
   if (!request && packChatAdoptedRequestId) {
     settleAdoptedPackChatRequest();
     return;
@@ -9669,6 +9672,8 @@ function adoptActivePackChatRequest(request: ActivePackChatRequestV1 | null): vo
   packChatRequestBinding = request.binding;
   packChatAdoptedRequestId = request.requestId;
   packChatToolTaskId = request.requestId;
+  // A request started outside this composer, such as a Chief Director first run, keeps its mode.
+  if (request.mode) packChatExecutionMode = request.mode;
   if (packChatState &&
       packChatState.workspaceId === request.workspaceId &&
       !packChatState.messages.some((message) => message.requestId === request.requestId)) {
@@ -16900,6 +16905,7 @@ async function openPackWorkspace(): Promise<void> {
 function liveAgentBrowserId(): string | null {
   const browserId = m1dReferenceBrowserState?.browserId;
   const packRunActive = packChatBusy || packIntakeRequestActive || packChatRequestActive ||
+    packChatMainActiveRequestId !== null ||
     packChatWorkspaceSnapshot?.creationTask?.status === "running";
   return browserId && packRunActive && m1dBrowserAgentState.sharing &&
       m1dBrowserAgentState.browserId === browserId
@@ -16929,6 +16935,8 @@ async function openPackWorkspaceAction(preserveLiveBrowserId?: string): Promise<
   if (isWorkspaceBusy() || packScreen) return;
   if (!(await flushBeforeProjectSwitch())) return;
   await m1dBrowserOpening;
+  // A running Pack run keeps its shared browser hidden in the background while the author navigates.
+  preserveLiveBrowserId ??= liveAgentBrowserId() ?? undefined;
   const preservingLiveBrowser = Boolean(
     preserveLiveBrowserId &&
     m1dReferenceBrowserState?.kind === "ready" &&

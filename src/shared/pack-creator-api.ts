@@ -17,6 +17,7 @@ import {
   packVersionSchema,
   type PackEvidenceReceiptV1,
 } from "./packs.js";
+export * from "./pack-usability.js";
 
 export const packEvidenceSuitabilitySchemaV1 = z.strictObject({
   establishes: z.array(packTextSchema).max(8),

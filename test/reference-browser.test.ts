@@ -1310,6 +1310,61 @@ test("Pack startup records native author sign-in options with and without agent 
   }
 });
 
+test("Pack evidence capture works while the Pack browser is hidden in the background", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 1, overlayEpoch: 0,
+  });
+  (h.host as unknown as { uri: string }).uri = "https://author.example.test/";
+
+  const evidence = await h.controller.capturePackEvidence(h.window, opened.browserId);
+
+  assert.equal(h.host.visible, false);
+  assert.deepEqual(evidence.origin, { kind: "public-web", url: "https://author.example.test/" });
+  assert.equal(evidence.pixelWidth, h.host.bounds.width);
+  assert.equal(evidence.pixelHeight, h.host.bounds.height);
+  assert.ok(evidence.pixelWidth > 0 && evidence.pixelHeight > 0);
+  assert.equal(evidence.maySend, false);
+
+  // A browser that is marked visible while its pane is empty keeps valid background bounds.
+  const session = (h.controller as unknown as {
+    sessions: Map<string, { visible: boolean }>;
+  }).sessions.get(opened.browserId)!;
+  session.visible = true;
+  await h.controller.viewportChanged(h.window, opened.browserId, { width: 1280, height: 800 });
+  assert.deepEqual(h.host.bounds, { x: 0, y: 0, width: 1280, height: 800 });
+});
+
+test("cancelling a Pack evidence capture keeps the Pack browser open", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 400, height: 300, sequence: 1, overlayEpoch: 0,
+  });
+  (h.host as unknown as { uri: string }).uri = "https://author.example.test/";
+  const pending = h.controller.capturePackEvidence(h.window, opened.browserId);
+
+  await h.controller.cancelPackEvidence(h.window, opened.browserId);
+  await pending;
+
+  assert.equal((await h.controller.state(h.window, opened.browserId)).kind, "ready");
+  const next = await h.controller.capturePackEvidence(h.window, opened.browserId);
+  assert.equal(next.browserId, opened.browserId);
+});
+
 test("Pack reference uses its own owner, browser controls, and isolated profile", async (t) => {
   const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openPackReference(h.window, h.action);

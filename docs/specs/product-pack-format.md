@@ -70,9 +70,11 @@ proposal to drop Pack publishing. Local builds still do not publish.
 - **PACKFMT-1:** Use a local directory with `manifest.yaml` and only the files
   listed in that manifest. Parse plain YAML data with the existing safe
   parsing constraints: no aliases, custom executable tags, duplicate keys,
-  or unsupported schema versions. `schemaVersion` is integer `1` for this
-  component format, independent of the existing Demo schema. The icon-only
-  extension below uses format version `2`.
+  or unsupported schema versions. The legacy Component Pack format uses
+  `schemaVersion: 1`. The icon-only format uses `schemaVersion: 2`.
+  The proposed [Component Pack format 3](#component-pack-format-3-evidence--proposed)
+  uses a separate manifest branch. These versions are independent of the
+  Demo schema.
 - **PACKFMT-2:** A component manifest requires the following logical records.
   Lists cannot be empty unless explicitly stated. PACKFMT-15–18 define the
   separate icon-only branch.
@@ -104,6 +106,47 @@ proposal to drop Pack publishing. Local builds still do not publish.
   intake does not execute them. Before isolated preview, validate the bundle
   contract and review its external-effect boundary. No product-service call,
   credential access, or runtime dependency download is allowed.
+
+#### Component Pack format 3 evidence — Proposed
+
+For new builds under
+[PACK-61](./product-packs.md#pack-61--keep-draft-storage-bounded-and-capture-images-local),
+write `schemaVersion: 3` and `kind: component-pack` in `manifest.yaml`.
+Select the strict reader from the version and kind, not from missing
+files or paths. The legacy Component Pack and icon-only branches keep
+their existing schemas and hash rules.
+
+Store capture screenshots and pixel-based comparison artifacts in local
+evidence. The format 3 manifest records the sanitized evidence ID,
+SHA-256 hash, and review state without a file path for those artifacts.
+Validation records link the metadata by ID and record the check result
+and input hashes. Reject missing metadata links, capture paths in the
+metadata, and capture pixels in the package. Asset receipts, including
+those for reusable icons, still link to packaged bytes. During the build,
+verify local evidence bytes against their receipts. During import, check
+the evidence metadata and its links without retrieving local pixels.
+Import does not repeat the capture comparison.
+
+For [PACK-58](./product-packs.md#pack-58--check-the-public-kit-before-completion),
+record each pin's Pack kind, Pack ID, exact version, and content
+hash. The consumer manifest maps used component exports, token IDs, and
+icon names to their pins. Verify those references against the accepted
+dependency manifests. Compile the used parts and assets into the current
+kit without including whole dependency archives. Keep the approved build
+and asset checks. If an exact dependency is unavailable, name it and keep
+the draft. Do not fetch or substitute another version.
+
+Apply PACKFMT-3 to the packaged file inventory. Compute the package hash
+with PACKFMT-14's tuple algorithm using `3` as the first array item.
+Keep the exact manifest bytes, tuple ordering, and library-record
+exclusion rules.
+
+| Operation | Compatibility rule |
+| --- | --- |
+| Load an accepted legacy Component Pack | Read it with the format 1 reader. Preserve the package bytes, hash, and pins. |
+| Rebuild a legacy draft | Verify its local receipts and move its capture pixels to local evidence before writing format 3. If required local evidence is missing or fails validation, report the gap. Keep the saved draft available for recovery. Use a new version if the old version is already accepted. |
+| Import a format 3 Component Pack | Validate the version and kind, metadata links, and packaged bytes. Capture files are neither required nor allowed. Readers that do not support format 3 reject it as unsupported. |
+| Export or publish a legacy Component Pack | Reject a version with capture pixels regardless of its evidence source label. Require a clean new version. A version without capture pixels keeps the existing export and publication checks. |
 
 ### Exact pins and compatibility
 
@@ -170,10 +213,11 @@ A Component Pack includes its own complete package. For a Pack with
 this includes the exact dependency pins, the originals and packaged
 derivatives of all bundled icons, and their listed provenance and inventory
 files. It does not include separate copies of the pinned icon Pack archives.
-Main still checks the exact local dependency versions where PACK-55 requires
-them. If a dependency is missing or has changed, name the Pack ID, version,
-and expected hash. The author imports the exact icon Pack separately, then
-retries the Component Pack import. Import never retrieves a dependency.
+Main still checks the exact local dependency versions where PACK-55 and
+PACK-58 require them. If a dependency is missing or has changed, name
+the Pack ID, version, and expected hash. The author imports the exact
+dependency separately, then retries the Component Pack import. Import
+never retrieves a dependency.
 
 **Shared ZIP and Git intake.** Main reads the envelope in app-owned staging.
 Apply the safe path, strict schema, closed inventory, byte and hash, asset

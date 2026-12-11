@@ -70,10 +70,13 @@ export interface ComponentPackCoverageGroup {
 export function componentPackCoverageGroups(
   coverage: ReturnType<typeof componentPackCoverage>,
 ): ComponentPackCoverageGroup[] {
+  const blocksComplete = coverage.buildingBlocks.filter((item) =>
+    item.status === "supported" || item.status === "absent").filter((item) => !item.gap);
   const pagesComplete = coverage.pages.filter((item) => item.count >= item.target);
   const designComplete = coverage.design.filter((item) => item.count > 0);
   const statesComplete = coverage.componentStates.filter((item) => item.count >= item.total);
   const groupedPrefixes = [
+    ...coverage.buildingBlocks.map((item) => `${item.label}:`),
     ...coverage.pages.map((item) => `${item.label}:`),
     ...coverage.design.map((item) => `${item.label}:`),
     ...coverage.componentStates.flatMap((item) => [`${item.label}:`, `${item.componentId}:`]),
@@ -83,6 +86,14 @@ export function componentPackCoverageGroups(
     ...coverage.fidelityMissing,
   ];
   return [
+    {
+      title: "Building blocks",
+      summary: `${blocksComplete.length} of ${coverage.buildingBlocks.length} building blocks are resolved`,
+      missing: coverage.buildingBlocks.flatMap((item) => item.gap ? [item.gap] : []),
+      complete: blocksComplete.map((item) =>
+        `${item.label}: ${item.status === "absent" ? "not present" : `supported by ${item.mappings.join(", ")}`}`),
+      prompt: "Map each building block to reusable Pack parts, or record reviewed evidence that it is absent or blocked.",
+    },
     {
       title: "Page types",
       summary: `${pagesComplete.length} of ${coverage.pages.length} page types have enough examples`,

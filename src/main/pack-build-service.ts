@@ -21,7 +21,10 @@ import {
   type PackSha256V1,
 } from "../shared/pack-validation.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
-import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
+import {
+  packConsumerManifestSchemaV2,
+  packConsumerUsabilityFailures,
+} from "../shared/pack-consumer.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
 import { readPackBuildRuntime } from "./pack-build-worker-artifacts.js";
 
@@ -470,6 +473,29 @@ export class PackBuildService {
         reason: "A Pack build has not run.",
       }),
     });
+    const consumerFile = draftPackage.files.find((file) =>
+      file.path === draftPackage.manifest.consumerManifestPath);
+    if (consumerFile) {
+      const usabilityFiles = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
+      let usabilityFailures: string[];
+      try {
+        usabilityFailures = packConsumerUsabilityFailures(
+          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(consumerFile.bytes)),
+          candidate.output,
+          usabilityFiles,
+        );
+      } catch (error) {
+        usabilityFailures = [safeErrorMessage(error)];
+      }
+      if (usabilityFailures.length) {
+        return this.failure(
+          basePackage,
+          "failed",
+          "The public Pack kit is not reusable.",
+          usabilityFailures.map((message) => diagnostic("error", message)),
+        );
+      }
+    }
     const deadline = Date.now() + packLimitsV1.buildDeadlineMs;
     let compiler: PackEsbuild;
     try {

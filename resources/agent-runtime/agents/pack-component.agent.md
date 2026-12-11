@@ -45,9 +45,10 @@ to restate it in Pack Chat:
   matrix. Include `desktop-100` and `desktop-125` when those profiles are
   required. Capture dynamic or sensitive content through the host's automatic
   masking path.
-- Build the Pack and compare every captured case. Repair each fidelity
-  difference and repeat the comparison until the differing-pixel percentage
-  is below 1%, or the host identifies a missing-input or safety blocker.
+- Build the Pack and compare every captured case. Apply the host's shared
+  fidelity policy. Repair a material failure once and run one confirmation
+  pass. Stop when the policy and the separate structure, content, token,
+  icon, and behavior checks pass. Do not improve a passing pixel score.
 - Report every state and profile result as a percentage. Do not collapse the
   matrix into one unqualified result.
 - Treat every Component Pack as input for the next-stage prototype-building

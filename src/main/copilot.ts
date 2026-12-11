@@ -2073,6 +2073,40 @@ export class CopilotService {
     );
   }
 
+  async generateConsumerSmokeResponse(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+    onActivity?: (update: PackChatActivityUpdate) => void,
+  ): Promise<unknown> {
+    return this.generateWithSchema(
+      prompt,
+      modelId,
+      "",
+      z.strictObject({
+        files: z.array(z.strictObject({
+          path: z.string().min(1).max(256),
+          content: z.string().max(256_000),
+        })).min(1).max(32),
+      }),
+      (value) => value,
+      undefined,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      false,
+      signal,
+      true,
+      undefined,
+      false,
+      onActivity,
+      "demo-story-single",
+      undefined,
+      true,
+    );
+  }
+
   async generatePackChatResponse(
     prompt: string,
     modelId: string,

@@ -384,7 +384,6 @@ async function loadPacks(
   try {
     for (const item of await options.listPackInventory()) {
       inventory.set(item.ownerId, item);
-      if (item.diagnostic) reasons.push("Pack workspace inventory is incomplete.");
     }
   } catch (error) {
     reasons.push(safeReason(error));

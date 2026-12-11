@@ -204,7 +204,7 @@ test("samples responsive widths and restores the original viewport", async () =>
   });
 });
 
-test("compares lossless screenshots at the one-percent differing-pixel limit", async () => {
+test("compares lossless screenshots at the shared five-percent differing-pixel limit", async () => {
   await fixture(async (page) => {
     await page.setViewportSize({ width: 100, height: 100 });
     await page.setContent(`<style>
@@ -223,7 +223,10 @@ test("compares lossless screenshots at the one-percent differing-pixel limit", a
       (element as HTMLElement).style.width = "11px";
     });
     const overLimit = compareComponentPngs(source, await page.screenshot({ type: "png" }));
-    assert.equal(overLimit.status, "differences-found");
+    assert.equal(overLimit.status, "matched");
+    const tooLarge = compareComponentPngs(source, syntheticPng(100, 100, (x, y) =>
+      x >= 0 && x < 6 && y >= 0 && y < 100 ? 0 : 255));
+    assert.equal(tooLarge.status, "differences-found");
     assert.ok(overLimit.overlayPng);
   });
 });
@@ -252,7 +255,7 @@ test("does not count anti-aliased text edges or small color shifts as differing 
 
   const block = syntheticPng(20, 20, (x, y) => bar(x, y) || (x < 4 && y < 4) ? 0 : 255);
   const changed = compareComponentPngs(source, block);
-  assert.equal(changed.status, "differences-found");
+  assert.equal(changed.status, "matched");
   assert.equal(changed.differingPixels, 16);
 });
 
@@ -283,14 +286,14 @@ test("leaves captured text boxes out of the pixel count without a band and keeps
   assert.equal(counted.textExcludedPixels, 40);
   assert.equal(counted.countedShare, 360 / 400);
   assert.equal(counted.unmaskedShare, 1, "text boxes do not change the unmasked share");
-  assert.equal(compareComponentPngs(source, glyphs).status, "differences-found", "without text boxes the glyphs count");
+  assert.equal(compareComponentPngs(source, glyphs).status, "matched", "without text boxes the glyphs count against the shared limit");
 
   // No band around text boxes: a change right beside the box counts against the remaining pixels.
   const beside = syntheticPng(20, 20, (x, y) => x === 14 && y >= 4 && y < 8 ? 0 : 255);
   const besideResult = compareComponentPngs(source, beside, { textBoxes });
   assert.equal(besideResult.differingPixels, 4);
   assert.equal(besideResult.differingPixelRatio, 4 / 360);
-  assert.equal(besideResult.status, "differences-found");
+  assert.equal(besideResult.status, "matched");
 
   // Text that covers every unmasked pixel gives no pixel score, not a 0% difference or missing evidence.
   const allText = compareComponentPngs(source, glyphs, { textBoxes: [{ x: 0, y: 0, width: 20, height: 20 }] });
@@ -299,7 +302,7 @@ test("leaves captured text boxes out of the pixel count without a band and keeps
   assert.equal(allText.unmaskedShare, 1);
 });
 
-test("checks text runs by text, computed style, and a 1 CSS pixel position tolerance", () => {
+test("checks text runs by text, computed style, and a four CSS pixel position tolerance", () => {
   const style = { fontFamily: "\"Segoe UI\", sans-serif", fontSize: "14px", fontWeight: "400", color: "rgb(36, 36, 36)", lineHeight: "20px" };
   const source = [
     { text: "Resource groups", box: { x: 10, y: 4, width: 100, height: 20 }, style },
@@ -311,7 +314,7 @@ test("checks text runs by text, computed style, and a 1 CSS pixel position toler
     { text: "Create", box: { x: 10, y: 40, width: 40, height: 20 }, style },
     { text: "xxxxxxxxxxxxxxx", box: { x: 10, y: 70, width: 90, height: 20 }, style },
   ];
-  assert.deepEqual(compareTextRuns(source, preview), [], "a 1 CSS pixel shift and masked text pass");
+  assert.deepEqual(compareTextRuns(source, preview), [], "a position shift at or below the limit and masked text pass");
 
   for (const [property, key, value] of [
     ["font-family", "fontFamily", "Arial"], ["font-size", "fontSize", "15px"], ["font-weight", "fontWeight", "600"],
@@ -320,8 +323,8 @@ test("checks text runs by text, computed style, and a 1 CSS pixel position toler
     const changed = preview.map((run) => run.text === "Create" ? { ...run, style: { ...style, [key]: value } } : run);
     assert.deepEqual(compareTextRuns(source, changed), [{ text: "Create", property, source: style[key], preview: value }]);
   }
-  const shifted = preview.map((run) => run.text === "Create" ? { ...run, box: { ...run.box, x: 11.5 } } : run);
-  assert.deepEqual(compareTextRuns(source, shifted), [{ text: "Create", property: "position", source: "10,40", preview: "11.5,40" }]);
+  const shifted = preview.map((run) => run.text === "Create" ? { ...run, box: { ...run.box, x: 14.5 } } : run);
+  assert.deepEqual(compareTextRuns(source, shifted), [{ text: "Create", property: "position", source: "10,40", preview: "14.5,40" }]);
   const renamed = preview.map((run) => run.text === "Create" ? { ...run, text: "New" } : run);
   assert.deepEqual(compareTextRuns(source, renamed).map((item) => item.property), ["missing", "extra"]);
 

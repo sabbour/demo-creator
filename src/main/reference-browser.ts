@@ -2971,16 +2971,18 @@ export class ReferenceBrowserController {
     return this.captureSession(window, browserId, true);
   }
 
+  /**
+   * Waits for an in-flight Pack evidence capture to settle after its tool call stops.
+   * The browser session and sharing stay open; a native capture that hangs closes the
+   * session through its own deadline in captureToResult.
+   */
   async cancelPackEvidence(
     window: ReferenceBrowserWindow,
     browserId: string,
   ): Promise<void> {
     const session = this.sessions.get(browserId);
     if (!session || session.window !== window || session.sourceKind !== "pack") return;
-    const result = await this.closeSession(session, "cancelled");
-    if (result.kind !== "closed") {
-      throw new Error("The Pack capture browser cleanup is still pending.");
-    }
+    await this.drainPendingCaptures(session);
   }
 
   private async captureSession(
@@ -2996,7 +2998,14 @@ export class ReferenceBrowserController {
     if (allowPack && session.sourceKind === "project") {
       throw new Error("Pack evidence can only come from the shared Pack browser.");
     }
-    if (session.overlayLatchHeld || session.overlayHidden ||
+    // A Pack run captures evidence while the author is on another page. The hidden page keeps
+    // its background viewport, so the native capture has the same size as a visible capture.
+    const background = allowPack && session.sourceKind === "pack" &&
+      this.isPackBackgroundEligible(session);
+    if (background) this.ensureBackgroundLogicalViewport(session);
+    if (background
+      ? session.captureBounds.width < 1 || session.captureBounds.height < 1
+      : session.overlayLatchHeld || session.overlayHidden ||
         !session.visible || session.bounds.width < 1 || session.bounds.height < 1) {
       throw new Error(session.sourceKind === "fixture"
         ? "Show the fixture browser before capturing it."
@@ -3035,7 +3044,8 @@ export class ReferenceBrowserController {
       controlEpoch,
       overlayEpoch,
       driver !== null,
-      driver !== null || session.sourceKind === "project"
+      driver !== null || session.sourceKind === "project",
+      background,
     );
     session.pendingCaptures.add(operation);
     try {
@@ -4994,11 +5004,12 @@ function toViewportLayoutBounds(
 ): { bounds: PhysicalBounds; zoom: number } {
   const width = Math.round(viewport.width * scaleFactor);
   const height = Math.round(viewport.height * scaleFactor);
-  if (!visible) return {
+  const pane = visible ? toPhysicalBounds(layout, contentWidth, contentHeight, scaleFactor) : null;
+  // An empty pane means that the workspace is not on screen. Keep the background viewport.
+  if (!pane || pane.width < 1 || pane.height < 1) return {
     bounds: { x: 0, y: 0, width, height },
     zoom: 1,
   };
-  const pane = toPhysicalBounds(layout, contentWidth, contentHeight, scaleFactor);
   const paneDips = {
     x: pane.x / scaleFactor,
     y: pane.y / scaleFactor,

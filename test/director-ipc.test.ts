@@ -139,6 +139,51 @@ test("Director projection keeps stable owners and incomplete healthy coverage se
   assert.doesNotMatch(json, /projectFilePath|C:\\\\|prompt|transcript|browser evidence|grants/iu);
 });
 
+test("pack inventory diagnostics stay on draft rows without failing source coverage", async () => {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
+  registerDirectorIpc({
+    ipcMain: { handle: (channel: string, handler: (event: IpcMainInvokeEvent) => unknown) =>
+      handlers.set(channel, handler) } as never,
+    requireTrustedWindow: () => ({}),
+    listRecentProjects: async () => ({ entries: [], error: null }),
+    getOpenProject: () => null,
+    resolveProject: async () => null as never,
+    metadata: { listConversations: async () => [] } as never,
+    agentTasks: {
+      refresh: async () => {},
+      refreshPack: async () => {},
+      listPackConversations: async () => [],
+    } as never,
+    listPackInventory: async () => [{
+      ownerId: "legacy-workspace",
+      label: "Legacy Component Pack",
+      lifecycle: "draft",
+      packKind: "components",
+      revision: 0,
+      state: "unknown",
+      updatedAt: "2026-12-11T00:00:00.000Z",
+      diagnostic: "consumerManifestPath: invalid",
+    }, {
+      ownerId: "azure-icons",
+      label: "Azure",
+      lifecycle: "accepted",
+      packKind: "icons",
+      revision: 0,
+      state: "completed",
+      updatedAt: "2026-12-11T00:00:00.000Z",
+      version: "1.0.0",
+    }],
+    listPackOwners: async () => [],
+    copilotStatus: () => ({ state: "ready", ready: true, message: "", models: [] }),
+    onInvalidate: () => {},
+    now: () => Date.parse("2026-12-11T00:00:00.000Z"),
+  });
+  const result = await handlers.get(directorIpcChannels.load)!({} as never) as DirectorProjection;
+  assert.equal(result.coverage.find((item) => item.source === "packs")?.complete, true);
+  assert.equal(result.work.find((row) => row.ownerId === "legacy-workspace")?.state, "unknown");
+  assert.equal(result.work.find((row) => row.ownerId === "azure-icons")?.state, "completed");
+});
+
 test("Director projection includes a closed Project with verified unfinished work", async () => {
   const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
   const task = record({ id: "unfinished", ownerId: "closed-project" });

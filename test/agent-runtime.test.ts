@@ -316,9 +316,15 @@ test("ignores profile front matter configuration and scopes tools and skills per
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
     assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
     assert.match(packComponents.taskInstructions,
-      /`canvas_get_state` once when this request starts[\s\S]*only after a Canvas or workspace write/u);
-    assert.match(packComponents.taskInstructions,
-      /handoff for the next-stage prototype-building\s+agent/u);
+      /`canvas_get_state` once when this request starts[\s\S]*after a Canvas or workspace write/u);
+    assert.match(packComponents.taskInstructions, /site-agnostic building-block taxonomy/u);
+    assert.match(packComponents.taskInstructions, /small reusable components, not one page/u);
+    assert.match(packComponents.taskInstructions, /Pack References and pinned dependencies/u);
+    assert.match(packComponents.taskInstructions, /referenced Component Packs/u);
+    assert.match(packComponents.taskInstructions, /packFidelityPolicyDefaultsV1/u);
+    assert.match(packComponents.taskInstructions, /synthetic example data/u);
+    assert.doesNotMatch(packComponents.taskInstructions, /at or above 1%|below 1%|at the 1%/u);
+    assert.doesNotMatch(packComponents.taskInstructions, /Write each page pattern as one page/u);
     assert.match(packComponents.profile.prompt,
       /Mixed screens must isolate each Pack's tokens, CSS, and IDs/u);
     assert.equal(packComponents.agentName, "pack-component");
@@ -330,6 +336,16 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-component-fidelity-audit",
       "pack-shared-browser",
     ]);
+    const componentInstructions = (await Promise.all(
+      packComponents.skillDirectories.map((directory) =>
+        readFile(path.join(directory, "SKILL.md"), "utf8")),
+    ).then((instructions) => [packComponents.taskInstructions, ...instructions].join("\n")));
+    assert.match(componentInstructions, /interchangeable `string\[\]`|interchangeable string lists/u);
+    assert.match(componentInstructions, /arrays of named row objects/u);
+    assert.match(componentInstructions, /stable icon names/u);
+    assert.match(componentInstructions, /referenced Component Packs/u);
+    assert.doesNotMatch(componentInstructions, /Fluent UI|Fluent React/u);
+    assert.doesNotMatch(componentInstructions, /raw capture replay|one page component per pattern/u);
 
     for (const taskName of [
       "pack-intake",

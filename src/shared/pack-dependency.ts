@@ -23,6 +23,18 @@ export const packDependencyConsumerManifestBaseSchemaV2 = z.strictObject({
   packId: packIdSchema,
   packVersion: packVersionSchema,
   dependencies: z.array(packDependencyPinSchemaV1).max(packLimitsDependencyV1.dependencies),
+  dependencyComponents: z.array(z.strictObject({
+    packId: packIdSchema,
+    componentId: packIdSchema,
+    sourcePath: packPathSchema,
+    exportName: z.string().min(1).max(256),
+  })).max(8192).optional().default([]),
+  dependencyTokens: z.array(z.strictObject({
+    packId: packIdSchema,
+    tokenId: packIdSchema,
+    cssProperty: z.string().min(1).max(256),
+    values: z.record(packIdSchema, z.string().min(1).max(512)),
+  })).max(8192).optional().default([]),
   dependencyIcons: z.array(z.strictObject({
     packId: packIdSchema,
     iconId: packIdSchema,
@@ -47,7 +59,7 @@ export const packDependencyConsumerManifestSchemaV2 = packDependencyConsumerMani
     ...value.componentIconUsage,
     ...value.templateIconUsage,
   ].entries()) {
-    if (!inventory.has(`${usage.packId}\0${usage.iconId}`)) {
+    if (inventory.size > 0 && !inventory.has(`${usage.packId}\0${usage.iconId}`)) {
       context.addIssue({
         code: "custom",
         message: "The icon usage record is outside the bundled inventory.",
@@ -96,6 +108,14 @@ export function packDependencyIconKey(value: z.infer<typeof packIconReferenceSch
   iconId: string;
 }): string {
   return `${value.packId}\0${value.iconId}`;
+}
+
+export function packDependencyIconIsBundled(
+  manifest: Pick<PackDependencyConsumerManifestV2, "dependencyIcons">,
+  value: z.infer<typeof packIconReferenceSchemaV1>,
+): boolean {
+  const key = packDependencyIconKey(value);
+  return manifest.dependencyIcons.some((icon) => packDependencyIconKey(icon) === key);
 }
 
 export const packDependencyIntegritySchemaV1 = z.strictObject({

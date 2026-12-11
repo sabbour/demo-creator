@@ -4,6 +4,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import { packComponentSnapshotRetentionCount } from "../shared/pack-usability.js";
+import { packFidelityPolicyDefaultsV1 } from "../shared/pack-usability.js";
 import {
   directorPackCreationBindingSchemaV1,
   packIntakeStateSchemaV1,
@@ -77,6 +79,7 @@ export interface PackStoreFileSystem {
     name: string;
     isDirectory(): boolean;
     isSymbolicLink(): boolean;
+    isFile?(): boolean;
   }>>;
   lstat(path: string): Promise<{
     isDirectory(): boolean;
@@ -181,6 +184,8 @@ export class PackStore {
   private readonly intakeRoot: string;
   private readonly savingWorkspaces = new Set<string>();
   private readonly savingIntakes = new Set<string>();
+  private readonly workspaceReaderCounts = new Map<string, number>();
+  private readonly pendingCandidatePrunes = new Set<string>();
 
   constructor(
     private readonly userDataDirectory: string,
@@ -268,26 +273,39 @@ export class PackStore {
   }
 
   async delete(id: string): Promise<boolean> {
-    packIdSchema.parse(id);
-    const workspace = await this.removeDirectoryInside(this.workspaceRoot, this.workspaceDirectory(id));
-    const intake = await this.removeDirectoryInside(this.intakeRoot, this.intakeDirectory(id));
+    const parsed = z.union([packIdSchema, packHashSchema]).parse(id);
+    const rawStorageKey = packHashSchema.safeParse(parsed).success ? parsed : null;
+    const workspaceKey = rawStorageKey
+      ? path.join(this.workspaceRoot, rawStorageKey)
+      : this.workspaceDirectory(parsed);
+    const workspace =
+      await this.removeDirectoryInside(this.workspaceRoot, workspaceKey);
+    const intakeKey = rawStorageKey
+      ? path.join(this.intakeRoot, rawStorageKey)
+      : this.intakeDirectory(parsed);
+    const intake =
+      await this.removeDirectoryInside(this.intakeRoot, intakeKey);
     return workspace || intake;
   }
 
   async loadWorkspace(workspaceId: string): Promise<PackStoredWorkspaceV1 | null> {
     packIdSchema.parse(workspaceId);
-    const directory = this.workspaceDirectory(workspaceId);
-    if (!await this.isRegularDirectory(directory)) return null;
-    const storedBytes = await this.readRegularFile(path.join(directory, "workspace.json"));
-    if (!storedBytes) return null;
-    let raw: unknown;
+    this.beginWorkspaceRead(workspaceId);
     try {
-      raw = JSON.parse(storedBytes.toString("utf8"));
-    } catch {
-      throw new Error("The saved Pack workspace is not valid JSON.");
+      const directory = this.workspaceDirectory(workspaceId);
+      if (!await this.isRegularDirectory(directory)) return null;
+      const storedBytes = await this.readRegularFile(path.join(directory, "workspace.json"));
+      if (!storedBytes) return null;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(storedBytes.toString("utf8"));
+      } catch {
+        throw new Error("The saved Pack workspace is not valid JSON.");
+      }
+      return await this.loadStoredWorkspace(directory, raw, workspaceId);
+    } finally {
+      await this.endWorkspaceRead(workspaceId);
     }
-
-    return this.loadStoredWorkspace(directory, raw, workspaceId);
   }
 
   private async loadStoredWorkspace(
@@ -698,6 +716,7 @@ export class PackStore {
     }), "utf8");
     assertOwnerCurrent?.();
     await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
+    await this.pruneCandidateSnapshots(snapshot.workspaceId);
   }
 
   private async commitBrief(
@@ -751,6 +770,7 @@ export class PackStore {
       true,
       assertOwnerCurrent,
     );
+    await this.pruneCandidateSnapshots(snapshot.workspaceId);
   }
 
   private serializeEvidence(
@@ -946,6 +966,7 @@ export class PackStore {
           !candidate.output.compatibility.renderProfiles.some((profile) =>
             profile.profileId === result.profileId) ||
           !component.supportedStates.some((state) => state.stateId === result.stateId) ||
+          result.threshold !== packFidelityPolicyDefaultsV1.maxDifferingPixelRatio &&
           result.threshold !== 0.01 ||
           !fidelityRecord ||
           result.evidencePaths.some((filePath) => !listed.has(filePath))) {
@@ -963,7 +984,10 @@ export class PackStore {
     for (const result of snapshot.patternFidelity ?? []) {
       const patternsFile = candidate.output.files.find((file) =>
         file.path === "design/patterns.json");
-      if (!patternsFile || result.threshold !== 0.01 ||
+      if (!patternsFile || (
+        result.threshold !== packFidelityPolicyDefaultsV1.maxDifferingPixelRatio &&
+        result.threshold !== 0.01
+      ) ||
           result.evidencePaths.some((filePath) => !listed.has(filePath))) {
         throw new Error("The Pack pattern fidelity result is not linked to its design record.");
       }
@@ -1118,14 +1142,22 @@ export class PackStore {
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new Error("The Pack deletion target is not a regular directory.");
     }
-    const canonicalRoot = await (this.fileSystem.realpath ?? realpath)(root);
-    const canonicalTarget = await (this.fileSystem.realpath ?? realpath)(target);
+    const canonicalRoot = this.fileSystem.realpath
+      ? await this.fileSystem.realpath(root)
+      : await realpath(root);
+    const canonicalTarget = this.fileSystem.realpath
+      ? await this.fileSystem.realpath(target)
+      : await realpath(target);
     const canonicalRelative = path.relative(canonicalRoot, canonicalTarget);
     if (!canonicalRelative || canonicalRelative === ".." ||
         canonicalRelative.startsWith(`..${path.sep}`) || path.isAbsolute(canonicalRelative)) {
       throw new Error("The Pack deletion path escapes its storage root.");
     }
-    await (this.fileSystem.rm ?? rm)(target, { recursive: true, force: true });
+    if (this.fileSystem.rm) {
+      await this.fileSystem.rm(target, { recursive: true, force: true });
+    } else {
+      await rm(target, { recursive: true, force: true });
+    }
     return true;
   }
 
@@ -1165,6 +1197,84 @@ export class PackStore {
   private legacyDraftFileName(candidateId: string, revision: number, candidateHash: string): string {
     const key = this.sha256(new TextEncoder().encode(`${candidateId}\0${revision}\0${candidateHash}`));
     return `candidate-${key}.json`;
+  }
+
+  private beginWorkspaceRead(workspaceId: string): void {
+    this.workspaceReaderCounts.set(workspaceId, (this.workspaceReaderCounts.get(workspaceId) ?? 0) + 1);
+  }
+
+  private async endWorkspaceRead(workspaceId: string): Promise<void> {
+    const remaining = (this.workspaceReaderCounts.get(workspaceId) ?? 1) - 1;
+    if (remaining > 0) {
+      this.workspaceReaderCounts.set(workspaceId, remaining);
+      return;
+    }
+    this.workspaceReaderCounts.delete(workspaceId);
+    if (this.pendingCandidatePrunes.delete(workspaceId)) {
+      await this.pruneCandidateSnapshots(workspaceId);
+    }
+  }
+
+  private async pruneCandidateSnapshots(workspaceId: string): Promise<void> {
+    if ((this.workspaceReaderCounts.get(workspaceId) ?? 0) > 0) {
+      this.pendingCandidatePrunes.add(workspaceId);
+      return;
+    }
+    const directory = this.workspaceDirectory(workspaceId);
+    if (!await this.isRegularDirectory(directory)) return;
+    const pointerBytes = await this.readRegularFile(path.join(directory, "workspace.json"));
+    if (!pointerBytes) return;
+    let snapshot: PackWorkspaceSnapshotV1;
+    try {
+      snapshot = validatePackWorkspaceSnapshot(
+        storedSnapshotSchema.parse(JSON.parse(pointerBytes.toString("utf8"))).snapshot,
+        this.sha256,
+      );
+    } catch {
+      return;
+    }
+    const protectedNames = new Set<string>();
+    if (snapshot.candidate) {
+      protectedNames.add(this.draftFileName(
+        snapshot.revision,
+        snapshot.candidate.candidateId,
+        snapshot.candidate.revision,
+        snapshot.candidate.contentHash,
+      ));
+      protectedNames.add(this.legacyDraftFileName(
+        snapshot.candidate.candidateId,
+        snapshot.candidate.revision,
+        snapshot.candidate.contentHash,
+      ));
+    }
+    const entries = await this.fileSystem.readdir(directory, { withFileTypes: true });
+    const snapshots: Array<{ name: string; revision: number }> = [];
+    for (const entry of entries) {
+      if (!/^candidate-[a-f0-9]{64}\.json$/u.test(entry.name) ||
+          entry.isSymbolicLink() || entry.isDirectory()) continue;
+      const bytes = await this.readRegularFile(path.join(directory, entry.name));
+      if (!bytes) continue;
+      try {
+        const record = storedDraftSchema.parse(JSON.parse(bytes.toString("utf8")));
+        snapshots.push({ name: entry.name, revision: record.candidateRevision });
+      } catch {
+        protectedNames.add(entry.name);
+      }
+    }
+    const retained = snapshots
+      .filter((entry) => !protectedNames.has(entry.name))
+      .sort((left, right) => right.revision - left.revision || right.name.localeCompare(left.name))
+      .slice(0, packComponentSnapshotRetentionCount)
+      .map((entry) => entry.name);
+    for (const entry of retained) protectedNames.add(entry);
+    for (const entry of snapshots) {
+      if (protectedNames.has(entry.name)) continue;
+      try {
+        await this.fileSystem.unlink(path.join(directory, entry.name));
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+    }
   }
 
   private async resolveCanonicalPath(target: string): Promise<string> {

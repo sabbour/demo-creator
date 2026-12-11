@@ -231,6 +231,7 @@ export const packDependencyPinSchemaV1 = z.strictObject({
   packId: packIdSchema,
   version: packVersionSchema,
   contentHash: packHashSchema,
+  kind: z.enum(["icons", "components"]).optional(),
 });
 export type PackDependencyPinV1 = z.infer<typeof packDependencyPinSchemaV1>;
 export const packBundledDependencyIconSchemaV1 = z.strictObject({
@@ -374,9 +375,15 @@ export const packCandidateOutputSchemaV2IconCollection = z.strictObject({
   selectedAssetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets),
 });
 export type PackCandidateOutputV2IconCollection = z.infer<typeof packCandidateOutputSchemaV2IconCollection>;
+export const packCandidateOutputSchemaV3ComponentPack = packCandidateOutputSchemaV1.extend({
+  schemaVersion: z.literal(3),
+  kind: z.literal("component-pack"),
+});
+export type PackCandidateOutputV3ComponentPack = z.infer<typeof packCandidateOutputSchemaV3ComponentPack>;
 export const packCandidateOutputSchema = z.union([
   packCandidateOutputSchemaV1,
   packCandidateOutputSchemaV2IconCollection,
+  packCandidateOutputSchemaV3ComponentPack,
 ]);
 export type PackCandidateOutput = z.infer<typeof packCandidateOutputSchema>;
 
@@ -389,6 +396,15 @@ export const packFileSchemaV1 = z.strictObject({
   byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024), sha256: packHashSchema,
 });
 export type PackFileV1 = z.infer<typeof packFileSchemaV1>;
+export const packCaptureRasterMimeTypes = Object.freeze(["image/png", "image/jpeg", "image/webp"] as const);
+export function packInventoryContainsCapturePixels(
+  files: readonly Pick<PackFileV1, "path" | "role" | "mime">[],
+): boolean {
+  return files.some((file) => {
+    if (!packCaptureRasterMimeTypes.includes(file.mime as typeof packCaptureRasterMimeTypes[number])) return false;
+    return file.role !== "icon-original" && file.role !== "icon-transformed";
+  });
+}
 export const packIconCollectionFileSchemaV2 = packFileSchemaV1.refine((file) => {
   if (!["icon-original", "icon-transformed", "license", "test-evidence"].includes(file.role)) return false;
   return file.role !== "icon-transformed" || (file.mime === "image/svg+xml" && file.path.endsWith(".svg"));
@@ -672,6 +688,42 @@ export const packManifestSchemaV1 = z.discriminatedUnion("status", [
   }),
 ]);
 export type PackManifestV1 = z.infer<typeof packManifestSchemaV1>;
+export const packEvidenceMetadataSchemaV3 = packEvidenceReceiptSchemaV1.omit({ filePath: true }).extend({
+  schemaVersion: z.literal(3),
+});
+export type PackEvidenceMetadataV3 = z.infer<typeof packEvidenceMetadataSchemaV3>;
+export const packFormat3ReferenceSchema = z.union([
+  packEvidenceMetadataSchemaV3,
+  packEvidenceReceiptSchemaV1.refine(
+    (receipt) => receipt.representation !== "screenshot",
+    "Format 3 screenshot evidence must use pathless metadata.",
+  ),
+]);
+export type PackFormat3Reference = z.infer<typeof packFormat3ReferenceSchema>;
+const manifestFieldsV3 = {
+  ...manifestFields,
+  schemaVersion: z.literal(3),
+  kind: z.literal("component-pack"),
+  files: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files).refine(
+    (files) => !packInventoryContainsCapturePixels(files),
+    "Format 3 package inventories cannot contain capture pixels.",
+  ),
+  references: z.array(packFormat3ReferenceSchema).max(128 + packLimitsDependencyV1.icons),
+};
+export const packManifestSchemaV3ComponentPack = z.discriminatedUnion("status", [
+  z.strictObject({
+    ...manifestFieldsV3,
+    status: z.literal("draft"),
+    blockedReasons: z.array(packTextSchema).min(1).max(128),
+  }),
+  z.strictObject({
+    ...manifestFieldsV3,
+    components: z.array(packManifestComponentSchemaV1).min(1).max(64),
+    status: z.literal("executable-candidate"),
+    blockedReasons: z.array(packTextSchema).max(0),
+  }),
+]);
+export type PackManifestV3ComponentPack = z.infer<typeof packManifestSchemaV3ComponentPack>;
 const iconCollectionManifestFieldsV2 = {
   schemaVersion: z.literal(2),
   kind: z.literal("icon-collection"),
@@ -699,8 +751,67 @@ export const packManifestSchemaV2IconCollection = z.discriminatedUnion("status",
   }),
 ]);
 export type PackManifestV2IconCollection = z.infer<typeof packManifestSchemaV2IconCollection>;
-export const packManifestSchema = z.union([packManifestSchemaV1, packManifestSchemaV2IconCollection]);
+export const packManifestSchema = z.union([
+  packManifestSchemaV1,
+  packManifestSchemaV2IconCollection,
+  packManifestSchemaV3ComponentPack,
+]);
 export type PackManifest = z.infer<typeof packManifestSchema>;
+
+export type PackManifestCompatibility = {
+  format: "legacy-component-pack" | "icon-collection-v2" | "component-pack-v3" | "unsupported";
+  canLoad: boolean;
+  canRebuildDraft: boolean;
+  metadataOnlyEvidenceImport: boolean;
+  exportAllowed: boolean;
+  exportReason: "allowed" | "capture-pixels" | "unsupported-format";
+};
+export function classifyPackManifestCompatibility(manifest: {
+  schemaVersion?: unknown;
+  kind?: unknown;
+  files?: readonly Pick<PackFileV1, "path" | "role" | "mime">[];
+}): PackManifestCompatibility {
+  if (manifest.schemaVersion === 3 && manifest.kind === "component-pack") {
+    const containsPixels = packInventoryContainsCapturePixels(manifest.files ?? []);
+    return {
+      format: "component-pack-v3",
+      canLoad: true,
+      canRebuildDraft: true,
+      metadataOnlyEvidenceImport: true,
+      exportAllowed: !containsPixels,
+      exportReason: containsPixels ? "capture-pixels" : "allowed",
+    };
+  }
+  if (manifest.schemaVersion === 1) {
+    const containsPixels = packInventoryContainsCapturePixels(manifest.files ?? []);
+    return {
+      format: "legacy-component-pack",
+      canLoad: true,
+      canRebuildDraft: true,
+      metadataOnlyEvidenceImport: false,
+      exportAllowed: !containsPixels,
+      exportReason: containsPixels ? "capture-pixels" : "allowed",
+    };
+  }
+  if (manifest.schemaVersion === 2 && manifest.kind === "icon-collection") {
+    return {
+      format: "icon-collection-v2",
+      canLoad: true,
+      canRebuildDraft: false,
+      metadataOnlyEvidenceImport: false,
+      exportAllowed: true,
+      exportReason: "allowed",
+    };
+  }
+  return {
+    format: "unsupported",
+    canLoad: false,
+    canRebuildDraft: false,
+    metadataOnlyEvidenceImport: false,
+    exportAllowed: false,
+    exportReason: "unsupported-format",
+  };
+}
 export const packLibraryRecordSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), status: z.literal("accepted"),
   packId: packIdSchema, version: packVersionSchema, contentHash: packHashSchema,

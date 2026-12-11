@@ -88,7 +88,7 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.close(window, parsePackWorkspaceOwner(args[0])));
   handle(packCreatorIpcChannels.listWorkspaces, 0, () => options.workspaces.listWorkspaces());
   handle(packCreatorIpcChannels.deletePack, 1, (window, args) =>
-    options.workspaces.deletePack(window, packIdSchema.parse(args[0])));
+    options.workspaces.deletePack(window, args[0]));
   handle(packCreatorIpcChannels.listAcceptedPacks, 0, () => options.workspaces.listAcceptedPacks());
   handle(packCreatorIpcChannels.listAcceptedPackReferences, 1, (_window, args) =>
     options.workspaces.listAcceptedPackReferences(

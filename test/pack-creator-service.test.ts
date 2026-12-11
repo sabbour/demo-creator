@@ -5,7 +5,7 @@ import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
 import { PackCreatorService, type PackCreatorServiceDependencies } from "../src/main/pack-creator-service.js";
 import type { PackBuildService, PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
 import { PackPreviewIsolationError } from "../src/main/pack-preview-host.js";
-import type { PackStore } from "../src/main/pack-store.js";
+import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import {
   makeBinding,
   makeCandidate,
@@ -266,6 +266,34 @@ test("generates and materializes a validated editable draft from reviewed select
   assert.ok(draft.files.some((file) => file.path === evidencePath));
   assert.ok(!draft.files.some((file) => file.path.includes("evidence-primary")));
   assert.equal(generated.candidate!.contentHash.length, 64);
+});
+
+test("records named pinned icons in the generated consumer manifest", async () => {
+  const workspace = makeWorkspace();
+  const candidate = makeCandidate(workspace);
+  candidate.dependencies = [{
+    packId: "named-icons",
+    version: "1.0.0",
+    contentHash: "a".repeat(64),
+    kind: "icons",
+  }];
+  candidate.components[0]!.dependencies.icons = [{
+    packId: "named-icons",
+    iconId: "status-ready",
+  }];
+  const { service, saved } = createService({ snapshot: workspace, response: candidate });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const draft = saved[0]!.draft as PackDraftPackageV1;
+  const consumer = draft.files.find((file) =>
+    file.path === "consumer/manifest.json")!;
+  const manifest = JSON.parse(new TextDecoder().decode(consumer.bytes));
+  assert.deepEqual(manifest.componentIconUsage, [{
+    componentId: "overview",
+    packId: "named-icons",
+    iconId: "status-ready",
+  }]);
 });
 
 test("rejects malformed candidate output and preserves the prior candidate", async () => {

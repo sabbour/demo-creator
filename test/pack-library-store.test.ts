@@ -1155,6 +1155,65 @@ test("resolves exact icon dependency pins and bundles only used icons", async (t
   (library as unknown as { load: typeof library.load }).load = originalComponentLoader;
 });
 
+test("component dependency retries replace stale materialized source bytes", async (t) => {
+  const root = path.join(process.cwd(), `.component-dependency-retry-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const dependency = await makeExecutableFixture();
+  const dependencyRecord = await library.accept(
+    dependency.executableDraft,
+    packageHash(dependency.executableDraft),
+    "local-author",
+    "2026-12-11T00:00:00.000Z",
+  );
+  const dependent = await makeExecutableFixture();
+  const manifest = {
+    ...dependent.executableDraft.manifest,
+    status: "draft" as const,
+    blockedReasons: ["Resolve component dependencies."],
+    dependencies: [{
+      packId: dependencyRecord.packId,
+      version: dependencyRecord.version,
+      contentHash: dependencyRecord.contentHash,
+      kind: "components" as const,
+    }],
+  };
+  const draft = {
+    ...dependent.executableDraft,
+    manifest,
+    manifestYaml: stringifyPackManifestYaml(manifest, sha256),
+  } as PackDraftPackageV1;
+  const first = await library.materializeComponentPackDependencies(draft);
+  const firstConsumer = JSON.parse(new TextDecoder().decode(
+    first.files.find((file) => file.path === "consumer/manifest.json")!.bytes));
+  const dependencySource = firstConsumer.dependencyComponents[0];
+  assert.ok(dependencySource);
+  assert.ok(first.files.some((file) => file.path === dependencySource.sourcePath));
+
+  const failedBuildRetry = structuredClone(first);
+  const stale = failedBuildRetry.files.find((file) => file.path === dependencySource.sourcePath)!;
+  stale.bytes = new TextEncoder().encode("stale failed-build output");
+  failedBuildRetry.manifest.status = "draft";
+  failedBuildRetry.manifest.blockedReasons = ["Retry failed build."];
+  failedBuildRetry.manifestYaml = stringifyPackManifestYaml(
+    failedBuildRetry.manifest, sha256,
+  );
+  const second = await library.materializeComponentPackDependencies(failedBuildRetry);
+  const acceptedSource = dependency.executableDraft.files.find((file) =>
+    file.path === dependencySource.sourcePath.replace(
+      `dependencies/${dependencyRecord.packId}/`, "",
+    ))!;
+  assert.deepEqual(
+    second.files.find((file) => file.path === dependencySource.sourcePath)!.bytes,
+    acceptedSource.bytes,
+  );
+  const secondConsumer = JSON.parse(new TextDecoder().decode(
+    second.files.find((file) => file.path === "consumer/manifest.json")!.bytes));
+  assert.ok(second.files.some((file) =>
+    file.path === secondConsumer.dependencyComponents[0].sourcePath));
+});
+
 test("Project Pack inspection loads and verifies the exact accepted icon version", async (t) => {
   const root = path.join(process.cwd(), `.project-pack-inspect-${randomUUID()}`);
   await fs.mkdir(root);
@@ -1294,12 +1353,13 @@ test("accepted Pack reference choices include Icon Packs and Component Packs", a
       choice.itemCount === executableDraft.manifest.components.length));
     assert.deepEqual(
       await library.listDependencyChoices(""),
-      choices.filter((choice) => choice.kind === "icon-collection").map((choice) => ({
+      choices.map((choice) => ({
         packId: choice.packId,
         version: choice.version,
         contentHash: choice.contentHash,
         name: choice.name,
         iconCount: choice.itemCount,
+        kind: choice.kind === "icon-collection" ? "icons" : "components",
       })),
     );
 });

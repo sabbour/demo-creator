@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { packCoveragePageTypes, packCoverageStates, type PackWorkspaceSnapshotV1 } from "./pack-creator.js";
+import {
+  packComponentBuildingBlockTaxonomy,
+  type PackComponentBuildingBlockId,
+} from "./pack-usability.js";
 import { isAcceptedPackEvidenceReview, packIdSchema, packPatternsSchemaV1, packTextSchema } from "./packs.js";
 
 export const packDesignCategories = {
@@ -20,6 +24,37 @@ export const packDesignCategories = {
   breakpoints: "Breakpoints",
   density: "Density",
 } as const;
+
+export const packComponentBuildingBlockLabels: Readonly<Record<
+  PackComponentBuildingBlockId,
+  string
+>> = Object.freeze({
+  "app-shell": "App shell",
+  "top-bar": "Top bar",
+  "side-navigation": "Side navigation",
+  breadcrumb: "Breadcrumb",
+  "page-header": "Page header",
+  "toolbar-command-bar": "Toolbar or command bar",
+  tabs: "Tabs",
+  "table-list": "Table or list",
+  filters: "Filters",
+  search: "Search",
+  "detail-panel": "Detail panel",
+  "key-value-summary": "Key-value summary",
+  "form-field": "Form field",
+  "form-section": "Form section",
+  "multi-step-flow": "Multi-step flow",
+  "confirmation-dialog": "Confirmation dialog",
+  "status-badge": "Status badge",
+  "toast-banner": "Toast or banner",
+  "empty-state": "Empty state",
+  "loading-state": "Loading state",
+  "list-page": "List page",
+  "detail-overview-page": "Detail or overview page",
+  "create-edit-flow-page": "Create or edit flow page",
+  "settings-page": "Settings page",
+  "dashboard-page": "Dashboard page",
+});
 
 /** The record in design/values.json. */
 export const packDesignValuesSchemaV1 = z.strictObject({
@@ -131,6 +166,69 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     });
 
   const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
+  const buildingBlockEntries = new Map(
+    (plan?.buildingBlocks ?? []).map((entry) => [entry.blockId, entry]),
+  );
+  const buildingBlocks = packComponentBuildingBlockTaxonomy.map((blockId) => {
+    const label = packComponentBuildingBlockLabels[blockId];
+    const entry = buildingBlockEntries.get(blockId);
+    if (!entry) {
+      const gap = `${label}: choose supported, absent, or blocked coverage.`;
+      blockers.push(gap);
+      return { blockId, label, status: "missing" as const, mappings: [], note: null, gap };
+    }
+    if (entry.status === "absent") {
+      if (!hasEvidence(entry.evidenceIds)) {
+        const gap = `${label}: review evidence for the recorded absence.`;
+        blockers.push(gap);
+        return {
+          blockId, label, status: entry.status, mappings: [],
+          note: entry.reason, gap,
+        };
+      }
+      return {
+        blockId, label, status: entry.status, mappings: [],
+        note: `Not present: ${entry.reason}`, gap: null,
+      };
+    }
+    if (entry.status === "blocked") {
+      const gap = `${label}: ${entry.reason}`;
+      blockers.push(gap);
+      return {
+        blockId, label, status: entry.status, mappings: [],
+        note: entry.reason, gap,
+      };
+    }
+    const componentIds = entry.componentIds.filter((id) => components.has(id));
+    const patternIds = entry.patternIds.filter((id) =>
+      patterns.some((pattern) => pattern.patternId === id));
+    const mappings = [...componentIds, ...patternIds];
+    const missingMappings = entry.componentIds.filter((id) => !components.has(id))
+      .concat(entry.patternIds.filter((id) => !patterns.some((pattern) => pattern.patternId === id)));
+    if (!mappings.length) {
+      const gap = `${label}: map this block to a saved component or page template.`;
+      blockers.push(gap);
+      return {
+        blockId, label, status: entry.status, mappings,
+        note: null, gap,
+      };
+    }
+    if (missingMappings.length || !hasEvidence(entry.evidenceIds)) {
+      const gap = `${label}: link the saved mappings to reviewed evidence.`;
+      blockers.push(gap);
+      return {
+        blockId, label, status: entry.status, mappings,
+        note: mappings.join(", "), gap,
+      };
+    }
+    return {
+      blockId, label, status: entry.status, mappings,
+      note: mappings.join(", "), gap: null,
+    };
+  });
+  if (!buildingBlocks.some((block) => block.status === "supported" && !block.gap)) {
+    blockers.push("Support at least one building block with a saved mapping.");
+  }
   const matrix = new Map((plan?.components ?? []).map((item) => [item.componentId, item.states]));
   const componentIds = new Set([...components.keys(), ...matrix.keys()]);
   const componentStates: Array<{
@@ -244,7 +342,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     blockers.push(`The plan exceeds ${maxComparisons} comparisons. Reduce the capture scope before building.`);
   }
   return {
-    pages, design, componentStates, blockers, fidelityMissing, residualGaps,
+    buildingBlocks, pages, design, componentStates, blockers, fidelityMissing, residualGaps,
     states: { count: stateCount, total: componentIds.size * packCoverageStates.length },
     components: { count: componentCount, total: componentTotal },
     patterns: { count: patternCount, total: patternTotal },

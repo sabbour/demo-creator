@@ -19,6 +19,7 @@ const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, t
 const names = ["bindPackConversationWorkspace", "updatePackWorkspace", "openPackReference", "openPackCreatorReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
+  "packChatComposerTargetKey", "mergePackChatDraft",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
   "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
   "markPackChatMessageAccepted",
@@ -398,6 +399,12 @@ function harness() {
       draft: "",
       messages: [],
     }),
+    savePackLibraryChatDraft: async (draft: string) => ({
+      schemaVersion: 1,
+      revision: 1,
+      draft,
+      messages: [],
+    }),
     closePackIconCollection: async (binding: unknown) => {
       closedIconBindings.push(binding);
       return true;
@@ -436,7 +443,7 @@ function harness() {
     rendererErrorText,
     shouldAdoptActivePackChatRequest,
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
-    packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
+    packChatDraftGeneration: 0, packChatComposerTarget: "library", packReturnComposer: null, packChatNotice: "",
     packChatWorkspaceSnapshot: null as typeof snapshot | null,
     packConversation: {
       state: { packId: null as string | null, selected: null, replyToTask: false, loading: false, error: null },

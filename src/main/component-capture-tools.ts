@@ -20,6 +20,7 @@ import {
   type CaptureScope,
 } from "./capture-frames.js";
 import { currentCaptureSignal, trackCaptureDrain, throwIfCaptureStopped } from "./pack-capture-coordinator.js";
+import { packFidelityPolicyDefaultsV1, packFidelityPolicyVersionV1 } from "../shared/pack-usability.js";
 
 export const componentCaptureToolNames = [
   "browser_component_styles",
@@ -45,10 +46,11 @@ export const componentCaptureLimits = Object.freeze({
   outputBytes: 18_000,
   widths: 8,
   pngBytes: 8 * 1024 * 1024,
-  differingPixelRatio: 0.01,
+  differingPixelRatio: packFidelityPolicyDefaultsV1.maxDifferingPixelRatio,
   colorThreshold: 0.1,
   maskBandPixels: 3,
-  positionToleranceCssPixels: 1,
+  positionToleranceCssPixels: packFidelityPolicyDefaultsV1.maxPositionOrSizeDeltaCssPixels,
+  fidelityPolicyVersion: packFidelityPolicyVersionV1,
 });
 
 const allowedProperties = [
@@ -518,7 +520,7 @@ export function componentCaptureToolDefinitions(
     },
     {
       name: "browser_compare_pattern_screenshots",
-      description: "Compare one reviewed page-pattern capture with isolated preview pixels and fixed structural probes. The 1% pixel limit and structural order checks both apply.",
+      description: "Compare one reviewed page-pattern capture with isolated preview pixels and fixed structural probes. The shared fidelity pixel limit and structural order checks both apply.",
       properties: {
         evidenceId: { type: "string" },
         patternId: { type: "string" },
@@ -2243,7 +2245,7 @@ export function compareComponentPngs(
       if (textMask[pixel] && !excluded[pixel]) textExcludedPixels++;
     }
   }
-  // Masked pixels and the band are left out; the 1% limit applies to the counted pixels only.
+  // Masked pixels and the band are left out; the policy limit applies to counted pixels only.
   const previewPixels = new Uint8Array(preview.rgba);
   for (let pixel = 0; pixel < width * height; pixel++) {
     if (!excluded[pixel]) continue;
@@ -2413,7 +2415,7 @@ const textStyleProperties = [
 /**
  * Checks the captured text separately from the pixels (PACK-51): each visible, unmasked source
  * run needs a preview run with the same text, the same computed font family, size, weight,
- * color, and line height, and a box within 1 CSS pixel of the source position.
+ * color, and line height, and a box within the shared position limit of the source position.
  */
 export function compareTextRuns(
   source: readonly TextRun[],
@@ -2486,7 +2488,7 @@ export function withTextCheck(
     status: "differences-found",
     textDifferences: differences,
     gap: (comparison.status === "differences-found"
-      ? `The source and isolated preview differ beyond the 1% pixel limit. ${summary}`
+      ? `The source and isolated preview differ beyond the ${comparison.threshold * 100}% pixel limit. ${summary}`
       : summary).slice(0, 900),
   };
 }

@@ -11,6 +11,7 @@ import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
 import { packCoveragePageTypes, packCoveragePlanSchemaV1, packCoverageStates } from "../src/shared/pack-creator.js";
+import { packComponentBuildingBlockTaxonomy } from "../src/shared/pack-usability.js";
 import { componentPackCoverage, packDesignCategories } from "../src/shared/pack-component-coverage.js";
 import { createPackIntakeState } from "../src/shared/pack-intake.js";
 import {
@@ -26,8 +27,32 @@ import {
   makeWorkspace,
   sha256,
 } from "./pack-creator-fixtures.js";
+import type { PackConsumerSmokeAdapter } from "../src/main/pack-consumer-smoke-test.js";
 import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+
+function makePassingConsumerCheckAdapter(): PackConsumerSmokeAdapter {
+  return {
+    async runAgent({ kit }) {
+      const manifestFile = kit.files.find((file) => file.path === kit.manifest.consumerManifestPath);
+      if (!manifestFile) throw new Error("Consumer manifest missing.");
+      const manifest = JSON.parse(new TextDecoder().decode(manifestFile.bytes));
+      return {
+        files: [{
+          path: "composition.tsx",
+          content: `import Template from "kit-template"; export default () => <Template />;\n// ${JSON.stringify(manifest.identityMap)}`,
+        }],
+        usage: { modelRequests: 1, toolCalls: 1 },
+      };
+    },
+    async render({ recipe, inputIndex, output }) {
+      const values = Object.values(recipe.inputs[inputIndex]!.values).filter(
+        (value): value is string => typeof value === "string");
+      const identities = JSON.parse(output.files[0]!.content.split("// ")[1]!);
+      return { identities, visibleText: values };
+    },
+  };
+}
 
 class MemoryFileSystem implements PackStoreFileSystem {
   private readonly directories = new Set<string>();
@@ -37,6 +62,15 @@ class MemoryFileSystem implements PackStoreFileSystem {
   failNextWorkspaceRename = false;
   renameFailures = new Map<string, string[]>();
   readonly renameAttempts = new Map<string, number>();
+  blockCandidateRead: (() => Promise<void>) | null = null;
+
+  async realpath(target: string): Promise<string> {
+    const resolved = path.resolve(target);
+    if (!this.directories.has(resolved) && !this.files.has(resolved)) {
+      throw Object.assign(new Error("Missing path."), { code: "ENOENT" });
+    }
+    return resolved;
+  }
 
   async mkdir(directory: string): Promise<void> {
     let current = path.resolve(directory);
@@ -47,6 +81,7 @@ class MemoryFileSystem implements PackStoreFileSystem {
       if (parent === current) break;
       current = parent;
     }
+
   }
 
   async readdir(directory: string) {
@@ -56,9 +91,11 @@ class MemoryFileSystem implements PackStoreFileSystem {
     for (const candidate of this.directories) {
       if (path.dirname(candidate) === root) names.add(path.basename(candidate));
     }
+
     for (const candidate of this.files.keys()) {
       if (path.dirname(candidate) === root) names.add(path.basename(candidate));
     }
+
     return [...names].map((name) => {
       const directoryEntry = this.directories.has(path.join(root, name));
       return {
@@ -85,6 +122,11 @@ class MemoryFileSystem implements PackStoreFileSystem {
     const key = path.resolve(file);
     this.readCounts.set(key, (this.readCounts.get(key) ?? 0) + 1);
     if (path.basename(file) === "workspace.json") this.workspaceReads += 1;
+    if (path.basename(file).startsWith("candidate-") && this.blockCandidateRead) {
+      const block = this.blockCandidateRead;
+      this.blockCandidateRead = null;
+      await block();
+    }
     const contents = this.files.get(key);
     if (!contents) throw Object.assign(new Error("Missing file."), { code: "ENOENT" });
     return Buffer.from(contents);
@@ -123,6 +165,16 @@ class MemoryFileSystem implements PackStoreFileSystem {
   async unlink(file: string): Promise<void> {
     const key = path.resolve(file);
     if (!this.files.delete(key)) throw Object.assign(new Error("Missing file."), { code: "ENOENT" });
+  }
+
+  async rm(directory: string, _options: { recursive: boolean; force: boolean }): Promise<void> {
+    const root = path.resolve(directory);
+    for (const file of [...this.files.keys()]) {
+      if (file === root || file.startsWith(`${root}${path.sep}`)) this.files.delete(file);
+    }
+    for (const item of [...this.directories]) {
+      if (item === root || item.startsWith(`${root}${path.sep}`)) this.directories.delete(item);
+    }
   }
 }
 
@@ -209,6 +261,22 @@ test("saves, lists, and reopens an incomplete Pack intake with its unsent draft"
     draft: "Stale edit.",
   }, 0), /changed/i);
   assert.equal((await store.loadPackIntake(state.intakeId))?.draft, state.draft);
+});
+
+test("deletes an invalid draft by its listed workspace storage key", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-delete-invalid-test-root", fileSystem);
+  const workspace = makeWorkspace([]);
+  const directory = store.workspaceDirectory(workspace.workspaceId);
+  await fileSystem.mkdir(directory);
+  await fileSystem.writeFile(path.join(directory, "workspace.json"),
+    Buffer.from(JSON.stringify({ invalid: true })), { flag: "wx" });
+  const listed = await store.listWorkspaces();
+  const invalid = listed.find((item) => item.kind === "invalid");
+  assert.ok(invalid);
+  assert.equal(invalid.workspaceId, path.basename(directory));
+  assert.equal(await store.delete(invalid.workspaceId), true);
+  await assert.rejects(fileSystem.lstat(directory), /Missing/u);
 });
 
 test("loads hashless stored Pack intake choices as stale retry cards", async () => {
@@ -504,6 +572,7 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
       },
     },
     store,
+    consumerCheckAdapter: makePassingConsumerCheckAdapter(),
     builder,
   });
   service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
@@ -811,7 +880,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     previewPng: new Uint8Array(png),
     comparison: {
       status: "matched",
-      threshold: 0.01,
+      threshold: 0.05,
       colorThreshold: 0.1,
       width: 1,
       height: 1,
@@ -834,7 +903,7 @@ test("stores a matched Component Pack screenshot comparison as fidelity evidence
     previewPng: new Uint8Array(png),
     comparison: {
       status: "matched",
-      threshold: 0.01,
+      threshold: 0.05,
       colorThreshold: 0.1,
       width: 1,
       height: 1,
@@ -1012,7 +1081,7 @@ test("persists page-pattern fidelity around 1% only when pixels and structure ma
     ...input,
     status: "matched" as const,
     comparison: {
-      status: "matched" as const, threshold: 0.01, colorThreshold: 0.1,
+      status: "matched" as const, threshold: 0.05, colorThreshold: 0.1,
       width: 1, height: 1, comparedPixels: 1, differingPixels: 0,
       differingPixelRatio: 0.01, maskedPixels: 0, maskedPixelRatio: 0,
       dimensionDelta: { width: 0, height: 0 }, gap: null, overlayPng: null,
@@ -1118,6 +1187,23 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   });
   const plan = packCoveragePlanSchemaV1.parse({
     schemaVersion: 1,
+    buildingBlocks: packComponentBuildingBlockTaxonomy.map((blockId) => blockId === "detail-overview-page"
+      ? {
+        blockId,
+        status: "supported",
+        componentIds: ["overview"],
+        patternIds: ["overview-0", "overview-1"],
+        evidenceIds: ["evidence-primary", "evidence-second"],
+        reason: null,
+      }
+      : {
+        blockId,
+        status: "absent",
+        componentIds: [],
+        patternIds: [],
+        evidenceIds: ["evidence-primary"],
+        reason: "The controlled fixture does not show this building block.",
+      }),
     pages: Object.fromEntries(Object.keys(packCoveragePageTypes).map((type) => [type,
       type === "detail-overview" ? { status: "planned", patternIds: ["overview-0", "overview-1"] }
         : { status: "not-present", reason: "The controlled fixture navigation has only overview routes.",
@@ -1137,6 +1223,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
       return { bytes: sources.get(receipt.evidenceId)!, mimeType: "image/png" };
     } },
     store,
+    consumerCheckAdapter: makePassingConsumerCheckAdapter(),
     builder: new PackBuildService({
       resolveDirectory: "C:\\pack-component-coverage-build",
       loadEsbuild: async () => ({
@@ -1218,7 +1305,7 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   await assert.rejects(service.buildForComponentAgent(makeBinding(built), false),
     /Overview 1: add a current comparison for this page state\./u);
   const comparison = {
-    status: "matched" as const, threshold: 0.01, colorThreshold: 0.1,
+    status: "matched" as const, threshold: 0.05, colorThreshold: 0.1,
     width: 1, height: 1, comparedPixels: 1, differingPixels: 0, differingPixelRatio: 0,
     maskedPixels: 0, maskedPixelRatio: 0, dimensionDelta: { width: 0, height: 0 },
     gap: null, overlayPng: null,
@@ -1337,6 +1424,91 @@ test("failed replacement keeps the last saved Pack candidate available after rel
   const recovered = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(recovered?.snapshot.candidate?.contentHash, previousHash);
   assert.match(Buffer.from(recovered!.draftPackage!.files.find((file) => file.path === "src/Overview.tsx")!.bytes).toString("utf8"), /Version one/);
+});
+
+test("draft saves prune snapshots to the current candidate and retention limit", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-store-pruning-root", fileSystem);
+  const workspace = makeWorkspace();
+  const outputs = ["one", "two", "three", "four", "five"].map((version) =>
+    makeCandidate(workspace, `export default function Overview() { return <main>${version}</main>; }`));
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() {
+        return outputs.shift()!;
+      },
+    },
+    evidenceReader: {
+      async read(receipt) {
+        return makeEvidenceMap(workspace.selectedEvidence).get(receipt.evidenceId)!;
+      },
+    },
+    store,
+  });
+
+  for (let index = 0; index < 5; index++) {
+    const current = service.currentSnapshot();
+    service.start({ binding: makeBinding(current), review: makeReview(current) });
+    const generated = await waitFor(service);
+    await service.saveDraft(makeBinding(generated));
+  }
+  const directory = store.workspaceDirectory(workspace.workspaceId);
+  const snapshots = (await fileSystem.readdir(directory))
+    .filter((entry) => /^candidate-[a-f0-9]{64}\.json$/u.test(entry.name));
+  assert.equal(snapshots.length, 1 + 2);
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(
+    snapshots.some((entry) =>
+      entry.name === `candidate-${sha256(new TextEncoder().encode(
+        `${loaded!.snapshot.revision}\0${loaded!.snapshot.candidate!.candidateId}\0` +
+        `${loaded!.snapshot.candidate!.revision}\0${loaded!.snapshot.candidate!.contentHash}`,
+      ))}.json`),
+    true,
+  );
+});
+
+test("active readers protect the candidate they are loading until the read finishes", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-store-reader-root", fileSystem);
+  const workspace = makeWorkspace();
+  const outputs = ["one", "two"].map((version) =>
+    makeCandidate(workspace, `export default function Overview() { return <main>${version}</main>; }`));
+  const service = new PackCreatorService(workspace, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return outputs.shift()!; },
+    },
+    evidenceReader: {
+      async read(receipt) {
+        return makeEvidenceMap(workspace.selectedEvidence).get(receipt.evidenceId)!;
+      },
+    },
+    store,
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const first = await waitFor(service);
+  await service.saveDraft(makeBinding(first));
+
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  fileSystem.blockCandidateRead = () => blocked;
+  const reading = store.loadWorkspace(workspace.workspaceId);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  service.start({ binding: makeBinding(first), review: makeReview(first) });
+  const second = await waitFor(service);
+  await service.saveDraft(makeBinding(second));
+  const beforeRelease = (await fileSystem.readdir(store.workspaceDirectory(workspace.workspaceId)))
+    .filter((entry) => /^candidate-[a-f0-9]{64}\.json$/u.test(entry.name));
+  assert.equal(beforeRelease.length, 2);
+
+  release();
+  assert.equal((await reading)?.snapshot.candidate?.contentHash, first.candidate?.contentHash);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const afterRelease = (await fileSystem.readdir(store.workspaceDirectory(workspace.workspaceId)))
+    .filter((entry) => /^candidate-[a-f0-9]{64}\.json$/u.test(entry.name));
+  assert.equal(afterRelease.length, 2);
 });
 
 test("fidelity repair history counts attempts per turn and a match after a failure as a repair", async () => {

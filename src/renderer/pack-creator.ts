@@ -6195,12 +6195,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const coverage = componentPackCoverage(snapshot);
-    const completedChecks = coverage.pages.filter((page) => page.count >= page.target).length
+    const completedChecks = coverage.buildingBlocks.filter((block) => !block.gap).length
+      + coverage.pages.filter((page) => page.count >= page.target).length
       + coverage.design.filter((value) => value.count > 0).length
       + coverage.componentStates.filter((component) => component.count >= component.total).length
       + coverage.components.count
       + coverage.patterns.count;
-    const totalChecks = coverage.pages.length
+    const totalChecks = coverage.buildingBlocks.length
+      + coverage.pages.length
       + coverage.design.length
       + coverage.componentStates.length
       + coverage.components.total
@@ -6221,6 +6223,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     };
     const completePages = coverage.pages.filter((page) => page.count >= page.target).length;
     const measured = coverage.design.filter((value) => value.count > 0).length;
+    const buildingBlockStatus = (status: "supported" | "absent" | "blocked" | "missing") =>
+      status === "supported" ? "Supported"
+        : status === "absent" ? "Not present"
+          : status === "blocked" ? "Blocked"
+            : "Needs a decision";
+    detail(
+      `Building blocks: ${coverage.buildingBlocks.filter((block) => !block.gap).length} of ${coverage.buildingBlocks.length} resolved`,
+      coverage.buildingBlocks.map((block) =>
+        `${block.label}: ${block.note ?? buildingBlockStatus(block.status)}`),
+    );
     detail(`Page types: ${completePages} of ${coverage.pages.length} covered or not present`, coverage.pages.map(
       (page) => `${page.label}: ${page.note ?? `${page.count} of ${page.target} reviewed examples`}`,
     ));

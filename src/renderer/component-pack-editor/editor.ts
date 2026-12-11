@@ -1188,11 +1188,37 @@ function renderCoverage(
   const coverage = model.coverage;
   const summary = element("div", "component-pack-summary");
   summary.append(
+    element("span", "", `${coverage.buildingBlocks.filter((item) => !item.gap).length} / ${coverage.buildingBlocks.length} building blocks resolved`),
     element("span", "", `${coverage.pages.filter((item) => item.count >= item.target).length} / ${coverage.pages.length} page types complete`),
     element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design value groups complete`),
     element("span", "", `${coverage.componentStates.filter((item) => item.count >= item.total).length} / ${coverage.componentStates.length} components complete`),
   );
   page.append(summary);
+  page.append(element("h3", "component-pack-section-heading", "Building blocks"));
+  const blockTable = element("table", "component-pack-coverage-table");
+  const blockHead = element("thead");
+  const blockHeadRow = element("tr");
+  blockHeadRow.append(
+    element("th", "", "Building block"),
+    element("th", "", "Status"),
+    element("th", "", "Evidence or mapping"),
+  );
+  blockHead.append(blockHeadRow);
+  const blockBody = element("tbody");
+  for (const item of coverage.buildingBlocks) {
+    const row = element("tr");
+    const status = item.status === "supported" ? "Supported"
+      : item.status === "absent" ? "Not present"
+        : item.status === "blocked" ? "Blocked" : "Needs a decision";
+    row.append(
+      element("td", "", item.label),
+      element("td", "", status),
+      element("td", "", item.note ?? "No coverage entry"),
+    );
+    blockBody.append(row);
+  }
+  blockTable.append(blockHead, blockBody);
+  page.append(blockTable);
   for (const group of componentPackCoverageGroups(coverage)) {
     const section = element("section", "component-pack-coverage-group");
     const heading = element("div", "component-pack-coverage-group-heading");
@@ -1255,12 +1281,14 @@ function renderCoverage(
 export function coverageCompletion(
   coverage: ComponentPackEditorModel["coverage"],
 ): { covered: number; total: number } {
-  const covered = coverage.pages.filter((item) => item.count >= item.target).length
+  const covered = coverage.buildingBlocks.filter((item) => !item.gap).length
+    + coverage.pages.filter((item) => item.count >= item.target).length
     + coverage.design.filter((item) => item.count > 0).length
     + coverage.componentStates.filter((item) => item.count >= item.total).length
     + coverage.components.count
     + coverage.patterns.count;
-  const total = coverage.pages.length
+  const total = coverage.buildingBlocks.length
+    + coverage.pages.length
     + coverage.design.length
     + coverage.componentStates.length
     + coverage.components.total

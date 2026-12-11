@@ -94,6 +94,14 @@ import {
   type ComponentScreenshotComparison,
 } from "./component-capture-tools.js";
 import { redactCandidateDesignFiles } from "./capture-redaction.js";
+import {
+  PackConsumerSmokeTest,
+  buildStaticConsumerCheckRecipe,
+  resolvedConsumerKitDigest,
+  type PackConsumerSmokeAdapter,
+} from "./pack-consumer-smoke-test.js";
+import { packConsumerManifestSchemaV2 } from "../shared/pack-consumer.js";
+import { packConsumerCheckCheckerVersion } from "../shared/pack-usability.js";
 
 export interface PackCreatorModel {
   isModelAvailable(modelId: string): boolean;
@@ -114,6 +122,12 @@ export interface PackCreatorModel {
     onMessageDelta?: (delta: string) => void,
     activityRequestId?: string,
     packId?: string,
+  ): Promise<unknown>;
+  generateConsumerSmokeResponse?(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+    onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
   ): Promise<unknown>;
   generateIconPackChatResponse?(
     prompt: string,
@@ -183,6 +197,7 @@ export interface PackCreatorServiceDependencies {
   library?: Pick<PackLibraryStore, "accept"> &
     Partial<Pick<PackLibraryStore, "materializeComponentPackDependencies" | "resolveDependencyPins">>;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
+  consumerCheckAdapter?: PackConsumerSmokeAdapter;
   sha256?: PackSha256V1;
 }
 
@@ -361,7 +376,6 @@ function buildDraftPackage(
   if (output.components.length > 0) {
     const consumer = buildPackConsumerKit(output, {
       dependencies: output.dependencies,
-      ...(output.dependencies.length ? { componentIconUsage: [] } : {}),
       templateIconUsage: [],
     });
     for (const source of consumer.files) {
@@ -383,9 +397,8 @@ function buildDraftPackage(
     const prepared = evidence.get(evidenceId);
     if (!prepared) throw new PackCreatorError("required-evidence", "The candidate references evidence that was not selected for this request.");
     const entry = evidenceFile(prepared.receipt, prepared.mimeType, sha256);
-    const bytes = prepared.bytes;
-    const record = fileRecord(entry.path, entry.role, entry.mime, bytes, sha256);
-    files.push({ path: entry.path, bytes });
+    const record = fileRecord(entry.path, entry.role, entry.mime, prepared.bytes, sha256);
+    files.push({ path: entry.path, bytes: prepared.bytes });
     inventory.push(record);
     const receipt = { ...prepared.receipt, filePath: entry.path };
     references.push(receipt);
@@ -648,6 +661,7 @@ export class PackCreatorService {
   private activeRequest: ActiveRequest | undefined;
   private activeBuild: ActiveBuild | undefined;
   private activeAcceptance: ActiveAcceptance | undefined;
+  private consumerCheck: PackConsumerSmokeTest | null = null;
   private activeValidation: ActiveValidation | undefined;
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
@@ -669,6 +683,9 @@ export class PackCreatorService {
     this.snapshot = validatePackWorkspaceSnapshot(initialSnapshot, this.sha256);
     this.draftPackage = initialDraftPackage;
     this.workspaceSaved = initiallySaved;
+    if (dependencies.consumerCheckAdapter) {
+      this.consumerCheck = new PackConsumerSmokeTest(dependencies.consumerCheckAdapter);
+    }
     this.persisted = {
       workspaceRevision: this.snapshot.revision,
       candidateId: this.snapshot.candidate?.candidateId ?? null,
@@ -946,6 +963,7 @@ export class PackCreatorService {
       browser: null,
       fidelity: [],
       patternFidelity: [],
+      consumerCheck: null,
     });
     return this.currentSnapshot();
   }
@@ -1198,6 +1216,7 @@ export class PackCreatorService {
       browser: null,
       fidelity: [],
       patternFidelity: [],
+      consumerCheck: null,
     });
     return this.currentSnapshot();
   }
@@ -1277,6 +1296,7 @@ export class PackCreatorService {
       findings: output.findings,
       fidelity: [],
       patternFidelity: [],
+      consumerCheck: this.snapshot.consumerCheck ?? null,
     });
     return this.currentSnapshot();
   }
@@ -1303,7 +1323,7 @@ export class PackCreatorService {
     }
     if (draftPackage.manifest.dependencies.length &&
         !this.dependencies.library?.materializeComponentPackDependencies) {
-      throw new PackCreatorError("build-failure", "The local Pack library is required to build dependency icons.");
+      throw new PackCreatorError("build-failure", "The local Pack library is required to resolve dependency pins.");
     }
     const active: ActiveBuild = {
       controller: new AbortController(),
@@ -1349,6 +1369,7 @@ export class PackCreatorService {
         preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
         fidelity: [],
         patternFidelity: [],
+        consumerCheck: this.snapshot.consumerCheck ?? null,
         findings: outcome.result.status === "succeeded"
           ? priorFindings
           : [...priorFindings, finding("build-failure", outcome.result.reason)].slice(-packLimitsV1.diagnostics),
@@ -1384,6 +1405,9 @@ export class PackCreatorService {
       const coverage = componentPackCoverage(this.snapshot);
       const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
       if (gaps.length) throw new PackCreatorError("required-evidence", componentCoverageMessage(gaps));
+      if (this.snapshot.build?.status === "succeeded") {
+        await this.requireConsumerCheck(binding, signal);
+      }
     }
     // The comparisons belong to this build. Recompiling would clear them.
     if (this.snapshot.build?.status === "succeeded") return this.currentSnapshot();
@@ -1395,6 +1419,7 @@ export class PackCreatorService {
 
   cancelBuild(): void {
     const active = this.activeBuild;
+    this.consumerCheck?.stop();
     if (!active) return;
     this.activeBuild = undefined;
     active.controller.abort();
@@ -1405,6 +1430,7 @@ export class PackCreatorService {
       throw new PackCreatorError("stale-identity", "The Pack build changed before cancellation.");
     }
     const active = this.activeBuild;
+    this.consumerCheck?.stop();
     if (!active) return;
     if (!this.isCurrentBuildOwner(active)) {
       throw new PackCreatorError("stale-identity", "The Pack build belongs to an older candidate.");
@@ -1694,7 +1720,7 @@ export class PackCreatorService {
     const reason = status === "passing"
       ? null
       : input.comparison.gap ?? (status === "failing"
-        ? "The source and isolated preview differ beyond the 1% pixel limit."
+        ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
         : "The fidelity case is missing evidence.");
     const evidence: PackAcceptanceCheckEvidenceV1[] = [
       {
@@ -1773,7 +1799,7 @@ export class PackCreatorService {
       evidencePaths: fidelityRecord.evidencePaths.filter((path) =>
         path === receipt.filePath || !priorEvidencePaths.includes(path)),
       reason: input.comparison.gap ?? (input.comparison.status === "differences-found"
-        ? "The source and isolated preview differ beyond the 1% pixel limit."
+        ? `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`
         : null),
       comparedAt: new Date().toISOString(),
     };
@@ -1829,7 +1855,10 @@ export class PackCreatorService {
       throw new PackCreatorError("required-evidence", "The pattern comparison case is not declared.");
     }
     if (input.comparison.threshold !== componentCaptureLimits.differingPixelRatio) {
-      throw new PackCreatorError("fidelity-unverified", "Pattern comparison must use the 1% pixel limit.");
+      throw new PackCreatorError(
+        "fidelity-unverified",
+        "Pattern comparison must use the current shared fidelity policy.",
+      );
     }
     const derivedStatus = input.comparison.status === "evidence-missing"
       ? "evidence-missing"
@@ -1963,7 +1992,7 @@ export class PackCreatorService {
       reason: input.comparison.gap ?? (input.status === "differences-found"
         ? (input.structureDifferences.length
           ? "The page or form structure differs from the captured pattern."
-          : "The source and isolated preview differ beyond the 1% pixel limit.")
+          : `The source and isolated preview differ beyond the ${input.comparison.threshold * 100}% pixel limit.`)
         : null),
       comparedAt: new Date().toISOString(),
     };
@@ -1998,6 +2027,74 @@ export class PackCreatorService {
       throw new PackCreatorError("required-evidence", "The saved Pack preview artifact is not available.");
     }
     return { mimeType: file.mime, bytes: new Uint8Array(bytes) };
+  }
+
+  private consumerManifest() {
+    const path = this.draftPackage?.manifest.consumerManifestPath;
+    const bytes = path ? this.draftPackage?.files.find((file) => file.path === path)?.bytes : undefined;
+    if (!bytes) throw new PackCreatorError("required-evidence", "The resolved consumer kit is unavailable.");
+    return packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(bytes)));
+  }
+
+  private consumerCheckGap(): string | null {
+    if (!this.consumerCheck) return "Run the bounded consumer smoke test before completion or acceptance.";
+    if (!this.draftPackage) return "Resolve the consumer kit before the usability check.";
+    const result = this.snapshot.consumerCheck;
+    if (!result || result.status !== "passed") {
+      return "The bounded consumer smoke test must pass for the current kit.";
+    }
+    const digest = resolvedConsumerKitDigest(this.draftPackage, this.sha256);
+    if (JSON.stringify(result.kitDigest) !== JSON.stringify(digest) ||
+        result.checkerVersion !== packConsumerCheckCheckerVersion) {
+      return "The resolved kit or consumer checker changed. Run a new consumer smoke test.";
+    }
+    return null;
+  }
+
+  async runConsumerCheck(
+    binding: PackWorkspaceBindingV1,
+    signal?: AbortSignal,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    await this.requireConsumerCheck(binding, signal);
+    return this.currentSnapshot();
+  }
+
+  private async requireConsumerCheck(
+    binding: PackWorkspaceBindingV1,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.consumerCheck) {
+      throw new PackCreatorError(
+        "required-evidence",
+        "The bounded consumer smoke-test runner is unavailable in this app build.",
+      );
+    }
+    if (!this.draftPackage || !same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack kit changed before the usability check.");
+    }
+    const existing = this.snapshot.consumerCheck;
+    const currentDigest = resolvedConsumerKitDigest(this.draftPackage, this.sha256);
+    if (existing?.status === "passed" &&
+        existing.checkerVersion === packConsumerCheckCheckerVersion &&
+        JSON.stringify(existing.kitDigest) === JSON.stringify(currentDigest)) return;
+    const manifest = this.consumerManifest();
+    const seed = this.snapshot.consumerCheck?.recipe.seed ??
+      `pack-${resolvedConsumerKitDigest(this.draftPackage, this.sha256).sha256.slice(0, 16)}`;
+    const recipe = buildStaticConsumerCheckRecipe(manifest, seed);
+    const result = await this.consumerCheck.run(
+      this.draftPackage, recipe, this.sha256, this.currentSnapshot(), signal,
+    );
+    if (!same(binding, this.currentBinding())) return;
+    if (result.status === "passed" &&
+        JSON.stringify(result.kitDigest) !==
+          JSON.stringify(resolvedConsumerKitDigest(this.draftPackage, this.sha256))) {
+      return;
+    }
+    this.setSnapshot({ ...this.snapshot, consumerCheck: result });
+    if (result.status !== "passed") {
+      throw new PackCreatorError("required-evidence",
+        `The consumer smoke test ${result.status}: ${result.failureReasons.join(" ")}`.trim());
+    }
   }
 
   libraryAcceptanceData(binding: PackWorkspaceBindingV1): PackLibraryAcceptancePreviewV1 {
@@ -2039,6 +2136,8 @@ export class PackCreatorService {
           !this.draftPackage.manifest.consumerManifestPath) {
         blockers.push("Resolve and bundle every pinned Pack dependency before library acceptance.");
       }
+      const consumerGap = this.consumerCheckGap();
+      if (consumerGap) blockers.push(consumerGap);
       if (this.draftPackage.manifest.status !== "executable-candidate") {
         blockers.push(...this.draftPackage.manifest.validation
           .filter((record) => record.check !== "rights" && record.status !== "passing")
@@ -2104,6 +2203,8 @@ export class PackCreatorService {
         incomplete?.reason ?? "Every Pack validation gate must pass for the current candidate.",
       );
     }
+    const consumerGap = this.consumerCheckGap();
+    if (consumerGap) throw new PackCreatorError("required-evidence", consumerGap);
     const actualContentHash = validatePackPackageBytes(
       new TextEncoder().encode(draftPackage.manifestYaml),
       draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),

@@ -11,8 +11,14 @@ import {
 } from "./packs.js";
 import {
   packDependencyConsumerManifestBaseSchemaV2,
+  packDependencyIconIsBundled,
   type PackDependencyConsumerManifestV2,
 } from "./pack-dependency.js";
+import {
+  packComponentFieldRoleSchemaV1,
+  packRenderedIdentityMapRecordSchemaV1,
+  type PackComponentFieldRoleV1,
+} from "./pack-usability.js";
 
 const consumerApiPropertySchema = z.strictObject({
   name: packIdSchema,
@@ -24,6 +30,7 @@ const consumerApiPropertySchema = z.strictObject({
 });
 const consumerApiSchema = z.strictObject({
   props: z.array(consumerApiPropertySchema).max(128),
+  fieldRoles: z.array(packComponentFieldRoleSchemaV1).max(128).optional(),
   slots: z.array(z.strictObject({
     name: packIdSchema,
     type: z.string().min(1).max(256),
@@ -75,6 +82,7 @@ export const packConsumerManifestSchemaV2 = packDependencyConsumerManifestBaseSc
   scopeId: z.string().regex(/^[a-z0-9-]+$/u).min(1).max(160).optional(),
   components: z.array(packConsumerComponentSchemaV2).max(64).optional(),
   templates: z.array(packConsumerTemplateSchemaV2).max(64).optional(),
+  identityMap: z.array(packRenderedIdentityMapRecordSchemaV1).max(8192).optional(),
   tokenFiles: z.strictObject({
     css: packPathSchema,
     json: packPathSchema,
@@ -92,7 +100,7 @@ export const packConsumerManifestSchemaV2 = packDependencyConsumerManifestBaseSc
     ...value.componentIconUsage,
     ...value.templateIconUsage,
   ].entries()) {
-    if (!inventory.has(`${usage.packId}\0${usage.iconId}`)) {
+    if (inventory.size > 0 && !inventory.has(`${usage.packId}\0${usage.iconId}`)) {
       context.addIssue({
         code: "custom",
         message: "The icon usage record is outside the bundled inventory.",
@@ -153,10 +161,45 @@ function jsonType(schema: z.infer<typeof packLocalSchemaV1>): string {
   return schema.type;
 }
 
-function apiFor(component: PackComponentV1, profiles: string[]) {
+function fieldRoleFor(name: string, schema: z.infer<typeof packLocalSchemaV1>):
+  PackComponentFieldRoleV1 {
+  const state = /(?:^|[_-])(active|checked|disabled|empty|error|invalid|loading|open|selected|status|state)(?:$|[_-])/u;
+  const action = /^on[A-Z]|(?:^|[_-])(action|command)(?:$|[_-])/u;
+  const slot = /(?:^|[_-])(child|children|contentSlot|footer|header|slot)(?:$|[_-])/u;
+  const role = action.test(name) ? "action"
+    : slot.test(name) ? "slot"
+      : state.test(name) ? "state"
+        : "content";
+  const valueType = schema.type === "array"
+    ? schema.items.type === "object" ? "array-record" : "array-scalar"
+    : schema.type === "object" ? "record" : "scalar";
+  const itemSchema = schema.type === "array" && schema.items.type === "object"
+    ? schema.items
+    : null;
+  return {
+    field: name,
+    role,
+    valueType,
+    required: false,
+    ...(itemSchema ? {
+      itemFields: Object.entries(itemSchema.properties).map(([field, item]) => ({
+        field,
+        role: /^(active|checked|disabled|open|selected|status)$/u.test(field) ? "state" as const
+          : /^on[A-Z]|Action$|Command$/u.test(field) ? "action" as const
+            : "content" as const,
+        valueType: item.type === "string" || item.type === "number" || item.type === "integer"
+          ? item.type === "integer" ? "number" : item.type
+          : "boolean",
+        required: itemSchema.required.includes(field),
+      })),
+    } : {}),
+  };
+}
+
+function apiFor(component: PackComponentV1, profiles: string[], fixtureProp: boolean) {
   const fixtureSchema = component.fixtureSchema;
   if (fixtureSchema.type !== "object") throw new Error("A public component needs an object fixture schema.");
-  const props = Object.entries(fixtureSchema.properties).map(([name, schema]) => ({
+  const fixtureProps = Object.entries(fixtureSchema.properties).map(([name, schema]) => ({
     name,
     type: jsonType(schema),
     required: fixtureSchema.required.includes(name),
@@ -168,6 +211,12 @@ function apiFor(component: PackComponentV1, profiles: string[]) {
       ? { defaultValue: (component.testFixtures[0].values as Record<string, unknown>)[name] } : {}),
     ...(schema.type === "string" && schema.enum ? { allowedValues: schema.enum } : {}),
   }));
+  const props = fixtureProp ? [{
+    name: "fixture",
+    type: jsonType(fixtureSchema),
+    required: true,
+    description: `Synthetic fixture content for ${component.componentId}.`,
+  }] : fixtureProps;
   const slots = Object.entries(fixtureSchema.properties)
     .filter(([, schema]) => schema.type === "object" || schema.type === "array")
     .map(([name, schema]) => ({
@@ -177,6 +226,10 @@ function apiFor(component: PackComponentV1, profiles: string[]) {
     }));
   return {
     props,
+    fieldRoles: Object.entries(fixtureSchema.properties).map(([name, schema]) => ({
+      ...fieldRoleFor(name, schema),
+      required: fixtureSchema.required.includes(name),
+    })),
     slots,
     events: component.controls.map((control) => ({
       name: control.controlId,
@@ -187,6 +240,68 @@ function apiFor(component: PackComponentV1, profiles: string[]) {
     states: component.supportedStates.map((state) => state.stateId),
     supportedProfiles: profiles,
   };
+}
+
+function syntheticValue(
+  schema: z.infer<typeof packLocalSchemaV1>,
+  name: string,
+  variant: number,
+  itemOffset: number | null = null,
+): unknown {
+  if (schema.type === "object") {
+    return Object.fromEntries(Object.entries(schema.properties).map(([field, value]) =>
+      [field, syntheticValue(value, field, variant, itemOffset)]));
+  }
+  if (schema.type === "array") {
+    const length = Math.max(schema.minItems, Math.min(schema.maxItems, 2));
+    return Array.from({ length }, (_, index) =>
+      syntheticValue(schema.items, name, variant, (itemOffset ?? 0) + index));
+  }
+  if (schema.type === "string") {
+    if (schema.enum?.length) return schema.enum[(variant + (itemOffset ?? 0)) % schema.enum.length];
+    const suffix = itemOffset === null
+      ? `${variant + 1}`
+      : `${variant + 1}-${itemOffset + 1}`;
+    const value = `Synthetic ${name} ${suffix}`;
+    return value.slice(0, schema.maxLength).padEnd(schema.minLength, "x");
+  }
+  if (schema.type === "integer") {
+    if (schema.enum?.length) return schema.enum[(variant + (itemOffset ?? 0)) % schema.enum.length];
+    const start = Math.ceil(schema.minimum);
+    return Math.min(schema.maximum, start + variant + (itemOffset ?? 0));
+  }
+  if (schema.type === "number") {
+    if (schema.enum?.length) return schema.enum[(variant + (itemOffset ?? 0)) % schema.enum.length];
+    return Math.min(schema.maximum, Math.max(schema.minimum, variant + 1 + (itemOffset ?? 0)));
+  }
+  if (schema.enum?.length) return schema.enum[variant % schema.enum.length];
+  return variant % 2 === 1;
+}
+
+function usesFixtureProp(component: PackComponentV1, files: PackCandidateOutputV1["files"]): boolean {
+  const source = files.find((file) => file.path === component.sourceEntry)?.content ?? "";
+  return /\bfixture\s*[?:]/u.test(source) ||
+    /(?:\{[^}]*\bfixture\b[^}]*\})\s*(?::[^=,)]+)?(?:[,)])/u.test(source) ||
+    /\bprops\.fixture\b/u.test(source);
+}
+
+function consumerComponentProps(
+  component: PackComponentV1,
+  fixture: unknown,
+  files: PackCandidateOutputV1["files"],
+): string {
+  return usesFixtureProp(component, files)
+    ? `fixture={${JSON.stringify(fixture)}}`
+    : `{...${JSON.stringify(fixture)}}`;
+}
+
+function syntheticFixtures(component: PackComponentV1): [unknown, unknown] {
+  const variants = [0, 1].map((variant) =>
+    syntheticValue(component.fixtureSchema, component.componentId, variant));
+  if (JSON.stringify(variants[0]) === JSON.stringify(variants[1])) {
+    variants[1] = syntheticValue(component.fixtureSchema, `${component.componentId}-alternate`, 1);
+  }
+  return [variants[0], variants[1]];
 }
 
 function tokenValueType(value: string): Pick<z.infer<typeof packConsumerTokenSchemaV2>, "valueType" | "unit"> {
@@ -272,7 +387,7 @@ export function buildPackConsumerKit(
   ].join("\n");
 
   const components = candidate.components.map((component) => {
-    const api = apiFor(component, profiles);
+    const api = apiFor(component, profiles, usesFixtureProp(component, candidate.files));
     return {
       componentId: component.componentId,
       sourcePath: component.sourceEntry,
@@ -281,6 +396,7 @@ export function buildPackConsumerKit(
       supportedProfiles: profiles,
       api: {
         props: api.props,
+        fieldRoles: api.fieldRoles,
         slots: api.slots,
         events: api.events,
         variants: api.variants,
@@ -305,7 +421,10 @@ export function buildPackConsumerKit(
       usage: `Compose the ${pattern.name} regions without using captured page content.`,
       supportedProfiles: pattern.layouts.map((item) => item.profileId),
       api: {
-        props: [{ name: "slots", type: "{ [regionId: string]: React.ReactNode }", required: false, description: "New content for each named region." }],
+        props: [
+          { name: "slots", type: "{ [regionId: string]: React.ReactNode }", required: false, description: "New content for each named region." },
+          { name: "variant", type: "0 | 1", required: false, description: "Choose one of two synthetic render datasets." },
+        ],
         slots: slots.map((slot) => ({
           name: slot.slotName,
           type: "React.ReactNode",
@@ -319,6 +438,24 @@ export function buildPackConsumerKit(
       examplePath: `consumer/examples/${templateId}.tsx`,
       componentIds,
     };
+  });
+  const identityMap = patternTemplates.flatMap((template) => {
+    const pattern = patterns.patterns.find((item) => item.patternId === template.patternId);
+    return pattern?.layouts.flatMap((layout) => layout.placements.map((placement) => {
+      const region = layout.regions.find((item) => item.regionId === placement.regionId);
+      const component = candidate.components.find((item) => item.componentId === placement.componentId);
+      if (!region || !component) {
+        throw new Error(`Template "${template.templateId}" has an unresolved placement.`);
+      }
+      return packRenderedIdentityMapRecordSchemaV1.parse({
+        identityId: `${template.templateId}-${layout.profileId}-${placement.placementId}`,
+        templateId: template.templateId,
+        componentId: component.componentId,
+        placementId: placement.placementId,
+        regionId: region.regionId,
+        exportName: exportId(component.componentId, "pack"),
+      });
+    })) ?? [];
   });
 
   const files: PackConsumerGeneratedFileV1[] = [
@@ -389,7 +526,7 @@ export function buildPackConsumerKit(
   for (const component of components) {
     const source = relativeToConsumer(component.examplePath, component.sourcePath);
     const sourceComponent = candidate.components.find((item) => item.componentId === component.componentId)!;
-    const fixture = sourceComponent.testFixtures[0]?.values ?? {};
+    const fixtures = syntheticFixtures(sourceComponent);
     files.push({
       path: component.examplePath,
       role: "source",
@@ -398,8 +535,13 @@ export function buildPackConsumerKit(
         `import ${JSON.stringify(relativeToConsumer(component.examplePath, "consumer/tokens.css"))};`,
         `import ${exportId(component.componentId)} from ${JSON.stringify(source)};`,
         "",
+        `export function ${exportId(component.componentId, "exampleVariants")}() {`,
+        `  return [${fixtures.map((fixture) =>
+          `<div data-demo-pack=${JSON.stringify(scopeId)}><${exportId(component.componentId)} ${consumerComponentProps(sourceComponent, fixture, candidate.files)} /></div>`).join(", ")}];`,
+        "}",
+        "",
         `export default function ${exportId(component.componentId, "example")}() {`,
-        `  return <div data-demo-pack=${JSON.stringify(scopeId)}><${exportId(component.componentId)} {...${JSON.stringify(fixture)}} /></div>;`,
+        `  return <>{${exportId(component.componentId, "exampleVariants")}()}</>;`,
         "}",
       ].join("\n"),
     });
@@ -414,19 +556,46 @@ export function buildPackConsumerKit(
     const pattern = patterns.patterns.find((item) => item.patternId === template.patternId)!;
     const layout = pattern.layouts[0]!;
     const slots = template.slots.map((slot) => `    "${slot.regionId}": React.ReactNode;`).join("\n");
-    const renderedRegions = [...layout.regions].sort((a, b) => a.order - b.order).map((region) => {
-      const placement = layout.placements
+    const regionsByParent = new Map<string | null, typeof layout.regions>();
+    for (const region of [...layout.regions].sort((a, b) => a.order - b.order)) {
+      regionsByParent.set(region.parentRegionId,
+        [...(regionsByParent.get(region.parentRegionId) ?? []), region]);
+    }
+    const renderRegion = (region: (typeof layout.regions)[number], indent: string): string => {
+      const placements = layout.placements
         .filter((item) => item.regionId === region.regionId)
-        .sort((a, b) => a.order - b.order)[0];
-      const componentIndex = placement ? template.componentIds.indexOf(placement.componentId) : -1;
-      const componentProps = placement
-        ? candidate.components.find((item) => item.componentId === placement.componentId)?.testFixtures[0]?.values ?? {}
-        : {};
-      const content = componentIndex >= 0
-        ? `<${importNames[componentIndex]} {...${JSON.stringify(componentProps)}} />`
-        : "null";
-      return `      <section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} data-region=${JSON.stringify(region.regionId)} key=${JSON.stringify(region.regionId)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content}}</section>`;
-    });
+        .sort((a, b) => a.order - b.order)
+        .map((placement) => {
+          const componentIndex = template.componentIds.indexOf(placement.componentId);
+          const component = candidate.components.find((item) => item.componentId === placement.componentId)!;
+          const fixtures = syntheticFixtures(component);
+          const identity = packRenderedIdentityMapRecordSchemaV1.parse({
+            identityId: `${template.templateId}-${layout.profileId}-${placement.placementId}`,
+            templateId: template.templateId,
+            componentId: component.componentId,
+            placementId: placement.placementId,
+            regionId: placement.regionId,
+            exportName: exportId(component.componentId, "pack"),
+          });
+          return `<div data-pack-placement=${JSON.stringify(placement.placementId)} ` +
+            `data-pack-identity=${JSON.stringify(identity.identityId)} ` +
+            `data-pack-component=${JSON.stringify(identity.componentId)} ` +
+            `data-pack-export=${JSON.stringify(identity.exportName)} ` +
+            `data-pack-region=${JSON.stringify(identity.regionId)}>` +
+            `<${importNames[componentIndex]} ${usesFixtureProp(component, candidate.files)
+              ? `fixture={variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])}}`
+              : `{...(variant === 0 ? ${JSON.stringify(fixtures[0])} : ${JSON.stringify(fixtures[1])})}`} />` +
+            `</div>`;
+        });
+      const children = regionsByParent.get(region.regionId)?.map((child) =>
+        renderRegion(child, `${indent}  `)) ?? [];
+      const content = [...children, ...placements].join("");
+      return `${indent}<section className=${JSON.stringify(`pack-region-${safeId(region.regionId)}`)} data-region=${JSON.stringify(region.regionId)}>{slots?.[${JSON.stringify(region.regionId)}] ?? ${content
+        ? `(<>${content}</>)`
+        : "null"}}</section>`;
+    };
+    const renderedRegions = (regionsByParent.get(null) ?? []).map((region) =>
+      renderRegion(region, "      "));
     files.push({
       path: sourcePath,
       role: "source",
@@ -440,9 +609,10 @@ export function buildPackConsumerKit(
         `  slots?: Partial<{`,
         slots,
         "  }>;",
+        "  variant?: 0 | 1;",
         "}",
         "",
-        `export function ${template.exportName}({ slots = {} }: ${template.exportName}Props) {`,
+        `export function ${template.exportName}({ slots = {}, variant = 0 }: ${template.exportName}Props) {`,
         "  return (",
         `    <main data-demo-pack=${JSON.stringify(scopeId)} data-pattern=${JSON.stringify(pattern.patternId)}>`,
         ...renderedRegions,
@@ -474,7 +644,7 @@ export function buildPackConsumerKit(
         `import { ${template.exportName} } from ${JSON.stringify(relativeToConsumer(template.examplePath, sourcePath))};`,
         "",
         `export default function ${exportId(template.templateId, "example")}() {`,
-        `  return <${template.exportName} slots={{ ${template.slots.map((slot) => `${JSON.stringify(slot.regionId)}: <div>New scenario content</div>`).join(", ")} }} />;`,
+        `  return <><${template.exportName} variant={0} /><${template.exportName} variant={1} /></>;`,
         "}",
       ].join("\n"),
     });
@@ -496,6 +666,7 @@ export function buildPackConsumerKit(
         iconId: icon.iconId,
       }))),
     templateIconUsage,
+    identityMap,
     components,
     templates: patternTemplates.map(({ componentIds: _componentIds, ...template }) => template),
     tokenFiles: { css: "consumer/tokens.css", json: "consumer/tokens.json" },
@@ -618,4 +789,174 @@ export function validatePackConsumerManifest(
     throw new Error("A consumer kit reference is missing.");
   }
   return manifest;
+}
+
+export function packConsumerUsabilityFailures(
+  manifestValue: unknown,
+  candidate: PackCandidateOutputV1,
+  files: ReadonlyMap<string, Uint8Array | string>,
+): string[] {
+  const manifest = validatePackConsumerManifest(manifestValue, candidate, files);
+  const failures: string[] = [];
+  const textAt = (filePath: string): string | null => {
+    const value = files.get(filePath);
+    if (value === undefined) return null;
+    return typeof value === "string" ? value : new TextDecoder().decode(value);
+  };
+  for (const component of manifest.components ?? []) {
+    const fields = component.api.fieldRoles ?? [];
+    const candidateComponent = candidate.components.find((item) =>
+      item.componentId === component.componentId);
+    if (!candidateComponent) continue;
+    const required = candidateComponent.fixtureSchema.type === "object"
+      ? Object.keys(candidateComponent.fixtureSchema.properties)
+      : [];
+    const declared = new Set(fields.map((field) => field.field));
+    const missing = required.filter((field) => !declared.has(field));
+    if (missing.length) failures.push(
+      `Component "${component.componentId}" does not declare field roles for: ${missing.join(", ")}.`);
+    for (const field of fields) {
+      if (field.valueType === "array-scalar") {
+        const source = candidate.files
+          .filter((file) => file.role === "source")
+          .map((file) => file.content)
+          .join("\n");
+        const escaped = field.field.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+        const aliases = [...source.matchAll(
+          new RegExp(`(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${escaped}\\b`, "gu"),
+        )].map((match) => match[1]!);
+        const names = [escaped, ...aliases.map((alias) =>
+          alias.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"))].join("|");
+        const positional = new RegExp(
+          `\\b(?:${names})\\s*\\[(?:\\d+|[^\\]]*[+\\-*/][^\\]]*)\\]|` +
+          `(?:const|let|var)\\s*\\[[^\\]]+\\]\\s*=\\s*(?:${names})\\b|` +
+          `\\b(?:${names})\\.at\\(\\s*(?:\\d+|[^)]*[+\\-*/][^)]*)\\s*\\)`,
+          "u",
+        ).test(source);
+        if (positional) failures.push(
+          `Component "${component.componentId}" field "${field.field}" uses positional array values. Use named row objects or interchangeable iteration.`);
+      }
+      if (!field.required && fixtureIsRequired(candidateComponent, field.field)) failures.push(
+        `Component "${component.componentId}" field "${field.field}" has incorrect requiredness.`);
+    }
+  }
+  const patternsFile = textAt(manifest.patterns ?? "") ?? "";
+  const patterns = patternsFile ? packPatternsSchemaV1.parse(JSON.parse(patternsFile)) : null;
+  for (const template of manifest.templates ?? []) {
+    const source = textAt(template.sourcePath) ?? "";
+    const pattern = patterns?.patterns.find((item) => item.patternId === template.patternId);
+    if (!pattern) {
+      failures.push(`Template "${template.templateId}" has no resolvable pattern "${template.patternId}".`);
+      continue;
+    }
+    const requiredRegions = new Set(pattern.layouts.flatMap((layout) => layout.regions.map((region) => region.regionId)));
+    const missingSlots = [...requiredRegions].filter((regionId) =>
+      !template.slots.some((slot) => slot.regionId === regionId));
+    if (missingSlots.length) failures.push(
+      `Template "${template.templateId}" is missing regions: ${missingSlots.join(", ")}.`);
+    for (const layout of pattern.layouts) {
+      const ordered = [...layout.regions].sort((a, b) => a.order - b.order);
+      const rank = (role: string) =>
+        /header|banner|heading/u.test(role) ? 0
+          : /breadcrumb|navigation|nav|toolbar|filter/u.test(role) ? 1
+            : /content|main|detail|data/u.test(role) ? 2
+              : 3;
+      const orderRanks = ordered.map((region) => rank(region.role));
+      if (orderRanks.some((value, index) => index > 0 && value < orderRanks[index - 1]!)) {
+        failures.push(
+          `Template "${template.templateId}" region order is invalid in profile "${layout.profileId}". Header, navigation, toolbar, and filters must precede content.`);
+      }
+      const regionIds = new Set(layout.regions.map((region) => region.regionId));
+      const placementIds = new Set(layout.placements.map((placement) => placement.placementId));
+      for (const region of layout.regions) {
+        if (region.parentRegionId && !regionIds.has(region.parentRegionId)) failures.push(
+          `Template "${template.templateId}" region "${region.regionId}" has missing parent "${region.parentRegionId}".`);
+        for (const placementId of region.componentPlacementIds) {
+          if (!placementIds.has(placementId)) failures.push(
+            `Template "${template.templateId}" region "${region.regionId}" has missing placement "${placementId}".`);
+        }
+      }
+      const placed = new Set(layout.placements.map((placement) => placement.componentId));
+      const unknown = [...placed].filter((componentId) =>
+        !candidate.components.some((component) => component.componentId === componentId));
+      if (unknown.length) failures.push(
+        `Template "${template.templateId}" has unresolved components: ${unknown.join(", ")}.`);
+      const requiredPlacements = layout.regions.filter((region) =>
+        region.componentPlacementIds.length > 0 || layout.placements.some((placement) =>
+          placement.regionId === region.regionId));
+      if (requiredPlacements.length === 0 ||
+          requiredPlacements.some((region) => !layout.placements.some((placement) =>
+            placement.regionId === region.regionId || region.componentPlacementIds.includes(placement.placementId)))) {
+        failures.push(
+          `Template "${template.templateId}" has an empty required region in profile "${layout.profileId}".`);
+      }
+      if (layout.regions.length > 1 && layout.placements.length === 1) {
+        const only = candidate.components.find((item) =>
+          item.componentId === layout.placements[0]?.componentId);
+        const onlySource = only ? textAt(only.sourceEntry) ?? "" : "";
+        const ownsOtherComponents = candidate.components.some((component) =>
+          component.componentId !== only?.componentId &&
+          new RegExp(`["'][^"']*${component.componentId}|from\\s+["'][^"']*${component.componentId}`, "iu")
+            .test(onlySource));
+        if (only &&
+            /(?:function\s+\w*Page\b|const\s+\w*Page\b|<header\b[\s\S]*<(?:nav|main|section)\b|<nav\b[\s\S]*<(?:main|section)\b)/u.test(onlySource) &&
+            !ownsOtherComponents) {
+          failures.push(
+            `Template "${template.templateId}" uses one-off page component "${only.componentId}" instead of reusable regions.`);
+        }
+      }
+    }
+    for (const componentId of pattern.componentIds) {
+      if (!source.includes(exportId(componentId, "pack"))) failures.push(
+        `Template "${template.templateId}" does not render component "${componentId}".`);
+    }
+  }
+  for (const component of candidate.components) {
+    const source = textAt(component.sourceEntry) ?? "";
+    const styles = component.stylePaths.map(textAt).join("\n");
+    if (component.dependencies.tokens.length) {
+      const combined = `${source}\n${styles}`;
+      if (!/tokens\.\w+|var\(--pack-[\w-]+\)/u.test(combined)) failures.push(
+        `Component "${component.componentId}" declares measured tokens but its source does not use them.`);
+    }
+    if (candidate.dependencies.length &&
+        /<svg\b|<path\b|(?:path|d)\s*[:=]\s*["'`]\s*[Mm][\d.\s,CLQZ-]+/u.test(source)) {
+      failures.push(
+        `Component "${component.componentId}" embeds raw SVG paths. Declare and use a named icon from a pinned Pack.`);
+    }
+    for (const icon of component.dependencies.icons) {
+      if (!candidate.dependencies.some((dependency) => dependency.packId === icon.packId)) {
+        failures.push(
+          `Component "${component.componentId}" icon "${icon.packId}/${icon.iconId}" has no pinned dependency.`);
+      }
+      if (!source.includes(icon.iconId)) failures.push(
+        `Component "${component.componentId}" does not use named icon "${icon.iconId}".`);
+      if (manifest.dependencyIcons.length > 0 &&
+          !packDependencyIconIsBundled(manifest, icon)) failures.push(
+        `Component "${component.componentId}" icon "${icon.packId}/${icon.iconId}" is not in the bundled inventory.`);
+    }
+  }
+  const dependencyPins = new Map(candidate.dependencies.map((pin) => [pin.packId, pin]));
+  for (const component of manifest.dependencyComponents ?? []) {
+    const pin = dependencyPins.get(component.packId);
+    if (!pin || pin.kind !== "components" || !files.has(component.sourcePath)) {
+      failures.push(
+        `Dependency component "${component.packId}/${component.componentId}" is not resolved from an exact Component Pack pin.`,
+      );
+    }
+  }
+  for (const token of manifest.dependencyTokens ?? []) {
+    const pin = dependencyPins.get(token.packId);
+    if (!pin || pin.kind !== "components") {
+      failures.push(
+        `Dependency token "${token.packId}/${token.tokenId}" is not resolved from an exact Component Pack pin.`,
+      );
+    }
+  }
+  return [...new Set(failures)];
+}
+
+function fixtureIsRequired(component: PackComponentV1, field: string): boolean {
+  return component.fixtureSchema.type === "object" &&
+    component.fixtureSchema.required.includes(field);
 }

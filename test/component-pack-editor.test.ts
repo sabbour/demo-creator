@@ -19,6 +19,7 @@ import {
   patternResultStatus,
 } from "../src/renderer/component-pack-editor/model.js";
 import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
+import { componentPackCoverage } from "../src/shared/pack-component-coverage.js";
 
 test("Component Pack editor model opens Overview and exposes the ten-state grid", () => {
   const snapshot = componentPackEditorFixture();
@@ -108,6 +109,50 @@ test("Component Pack editor lists planned components that the draft does not con
       default: { status: "capture" as const, stateId: "default" },
       disabled: { status: "not-applicable" as const, reason: "No disabled state.", evidenceIds: [] },
     },
+  });
+
+  test("Component Pack coverage distinguishes supported, absent, and blocked building blocks", () => {
+    const fixture = componentPackEditorFixture();
+    const evidenceId = fixture.selectedEvidence[0]!.evidenceId;
+    fixture.coveragePlan!.buildingBlocks = [
+      {
+        blockId: "top-bar",
+        status: "supported",
+        componentIds: [fixture.candidate!.output.components[0]!.componentId],
+        patternIds: [fixture.patternFidelity![0]!.patternId],
+        evidenceIds: [evidenceId],
+        reason: null,
+      },
+      {
+        blockId: "empty-state",
+        status: "absent",
+        componentIds: [],
+        patternIds: [],
+        evidenceIds: [evidenceId],
+        reason: "The reviewed scope has no empty-state example.",
+      },
+      {
+        blockId: "multi-step-flow",
+        status: "blocked",
+        componentIds: [],
+        patternIds: [],
+        evidenceIds: [],
+        reason: "The flow requires an unavailable account permission.",
+      },
+    ];
+
+    const result = componentPackCoverage(fixture);
+    const supported = result.buildingBlocks.find((item) => item.blockId === "top-bar")!;
+    const absent = result.buildingBlocks.find((item) => item.blockId === "empty-state")!;
+    const blocked = result.buildingBlocks.find((item) => item.blockId === "multi-step-flow")!;
+    assert.equal(supported.status, "supported");
+    assert.equal(supported.mappings.length, 2, "one evidence example maps to several saved Pack parts");
+    assert.equal(supported.gap, null);
+    assert.equal(absent.status, "absent");
+    assert.equal(absent.gap, null);
+    assert.match(absent.note!, /^Not present:/u);
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.gap!, /unavailable account permission/u);
   });
   const coveragePlan = { schemaVersion: 1 as const, pages: {}, components: [plan("planned-widget"), plan(savedId)] };
   const empty = {
@@ -585,5 +630,6 @@ test("Component Pack coverage uses plain labels and one action prompt per group"
     assert.doesNotMatch(group.missing.join("\n"), /state matrix|distinct reviewed|measured value/u);
     assert.ok(group.prompt.length > 0);
   }
-  assert.equal(groups.length, 4);
+  assert.equal(groups.length, 5);
+  assert.equal(groups[0]!.title, "Building blocks");
 });

@@ -15,7 +15,7 @@ import {
   shell,
   WebContentsView,
 } from "electron";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -92,6 +92,7 @@ import {
   type PackPreviewWindowOptionsV1,
   type PackPreviewRendererHostOpenV1,
 } from "./pack-preview-renderer-host.js";
+import { createPackConsumerSmokeAdapter } from "./pack-consumer-smoke-adapter.js";
 import type { PackPreviewEventV1 } from "../shared/pack-runtime.js";
 import {
   MxcPackPreviewIsolation,
@@ -751,6 +752,7 @@ const appPath = app.getAppPath();
 const appRuntimeRoot = app.isPackaged ? `${appPath}.unpacked` : appPath;
 let sendPackPreviewEvent = (_event: unknown): void => undefined;
 let packagedEmbeddedPreviewBinding: PackPreviewRendererHostOpenV1["binding"] | undefined;
+const consumerSmokeBindings = new Set<string>();
 const packPreviewRendererHost = new PackPreviewRendererHost({
   preloadPath: path.join(appRuntimeRoot, "dist", "preload", "pack-preview.cjs"),
   getDeviceScale: () => mainWindow && !mainWindow.isDestroyed()
@@ -820,6 +822,7 @@ const packPreviewRendererHost = new PackPreviewRendererHost({
   isCurrent: (binding) => (packagedEmbeddedPreviewTest &&
     packagedEmbeddedPreviewBinding !== undefined &&
     JSON.stringify(binding) === JSON.stringify(packagedEmbeddedPreviewBinding)) ||
+    consumerSmokeBindings.has(JSON.stringify(binding)) ||
     packWorkspaces.isPreviewCurrent(binding),
   onEvent: (event) => sendPackPreviewEvent(event),
   onNativeSandboxProbe: process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1"
@@ -1010,6 +1013,18 @@ packWorkspaces = new PackCreatorWorkspaceService({
   workspaceAgent: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
+  consumerCheckAdapter: createPackConsumerSmokeAdapter({
+    model: copilot,
+    builder: packBuilder,
+    materialize: (draft) => packLibrary.materializeComponentPackDependencies(draft),
+    renderer: packPreviewRendererHost,
+    claimBinding: (binding) => {
+      const key = JSON.stringify(binding);
+      consumerSmokeBindings.add(key);
+      return () => consumerSmokeBindings.delete(key);
+    },
+    sha256: (bytes) => createHash("sha256").update(bytes).digest("hex"),
+  }),
   onSnapshot: (window, snapshot, persisted) => {
     invalidateDirector();
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {

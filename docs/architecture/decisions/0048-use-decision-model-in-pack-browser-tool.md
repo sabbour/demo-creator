@@ -1,0 +1,93 @@
+# ADR 0048: Use a decision model inside the Pack Browser tool
+
+**Status:** Proposed.
+
+## Context
+
+Icon and web Component Pack work repeats Browser reads, action choices, and
+checks. Microsoft Foundry's `Microsoft-Decision-1.1` classifies a supplied
+state with `choice`, `score`, and `noul` questions. It returns probabilities,
+not generated text. Microsoft reports about 123 milliseconds median task time;
+measure end-to-end performance on Demo Creator Pack tasks.
+
+[Jev Ultrafast](https://github.com/browser-use/jev-ultrafast) uses a SystemOne
+decision model to select both an operation and a target from a numbered table.
+It asks about each candidate operation's target in one request and uses the
+answer for the selected operation. [Interview Coach](https://github.com/sabbour/interview-coach)
+shows the Foundry connection in `desktop/decision-shadow.ts` and the synthetic
+test in `desktop/provider-connections.ts`. Its Decision-1 connection is separate
+from its Foundry Responses connection.
+
+## Options considered
+
+| Option | Trade-off |
+| --- | --- |
+| Batch Browser reads and leave all choices with the main model. | Cuts repeated reads and keeps the current decision loop. Still needs a main-model turn for each choice or check. |
+| Use Decision-1 only for checks. | Reduces verification turns. The main model still chooses every operation and target. |
+| Put a bounded controller in one Pack Browser tool. | Batches reads, action choices, and checks while keeping the main agent in charge. Requires a bounded action loop and evaluation. |
+| Replace the Pack agent with a decision model. | Removes the main agent from the loop but loses text generation, Pack writing, and tool orchestration. |
+
+## Decision
+
+Keep the Pack agent and expose the controller as a high-level tool. Main
+owns the Browser, the numbered observations, action validation, and the
+connection. Keep batched capture and snapshot reuse in the shared Browser
+path, independent of the driver.
+
+The Decision-1 adapter posts `{model,state,questions}` to
+`<resource>/providers/microsoft/v1/systemone` with the `api-key` header.
+`model` is the configured Foundry deployment of `Microsoft-Decision-1.1`.
+Main validates the bounded `{model,answers,usage}` reply and refuses redirects.
+Use a direct client: the Decision API is neither Responses nor Chat
+Completions. This proposal starts with text state and key authentication.
+For Test and runtime calls, Main connects to a validated public address on
+each new connection or reconnect, without a second DNS lookup. TLS verifies
+the approved Foundry hostname.
+
+The tool combines operation and target questions against one snapshot.
+Its fixed operations are `CLICK`, `TYPE_TEXT`, `SELECT`, `SCROLL_UP`,
+`SCROLL_DOWN`, `WAIT`, `DONE`, and `BLOCKED`. Target answers are current
+observation IDs, including observed option IDs for `SELECT`. The existing
+executor resolves those IDs and rechecks access, freshness, and the target
+before acting. For `TYPE_TEXT`, the selected main model supplies text only
+when the goal cannot provide it, and the executor still checks the text and
+target under existing rules. The classifier never supplies executable input.
+End the tool on permission loss or Stop. An ambiguous step returns control
+to the main model without granting new authority.
+
+### Tool limits
+
+Start each tool call with a 15-second monotonic deadline and eight decision
+steps. Each provider round uses one step, including a round that selects
+`WAIT` or ends in fallback. Use the smaller of two seconds and the remaining
+tool time for each Decision request. Use the smaller of 500 milliseconds
+and the remaining tool time for `WAIT`. Count all Browser observations and
+actions, validation, waits, and helper generation for `TYPE_TEXT` against
+the same deadline. Never reset the deadline for a new step.
+
+Check the deadline and cancellation before starting each request and before
+each Browser action. On expiry, step exhaustion, or Stop, end the loop and
+cancel pending work. Discard late replies without changing the observation
+cache or starting an action. If an action already started and its effect is
+uncertain, report that state and reobserve before another action.
+
+## Consequences
+
+- The main model still plans, interprets results, and writes Packs. A
+  Decision-1 `DONE` result ends exploration, not Pack acceptance.
+- Do not retry a timed-out decision in the same step. Use Standard when
+  the connection is unavailable.
+- Pass the [evaluation gate](../../specs/chat-and-agent-ui.md#decision-1-evaluation-gate)
+  against Standard batching before allowing Decision-1 actions or replacing
+  main-model checks. A failure in safety, evidence quality, task success,
+  or latency keeps Decision-1 in comparison mode. No classifier result
+  overrides a permission or quality gate.
+
+## Related decisions
+
+- [Chat and agent UI specification](../../specs/chat-and-agent-ui.md#custom-models-and-the-pack-browser-driver--proposed)
+- [ADR 0002: Generation and closed-ended decisions](./0002-llm-generation-with-decision-model-control.md)
+- [ADR 0003: Authoritative deterministic gates](./0003-deterministic-gates-are-authoritative.md)
+- [ADR 0019: Main-owned Browser control](./0019-main-owned-live-browser-control.md)
+- [ADR 0046: Component Pack usability before completion](./0046-verify-component-pack-usability-before-completion.md)
+- [Architecture overview](../overview.md#9-architecture-decisions)

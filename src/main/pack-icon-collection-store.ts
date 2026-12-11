@@ -102,6 +102,14 @@ function isMissing(error: unknown): boolean {
 
 export class PackIconCollectionStore {
   private readonly root: string;
+  private readonly loadCache = new Map<string, {
+    indexHash: string;
+    value: PackIconCollectionStoredWorkspaceV2;
+  }>();
+  private readonly previewCache = new Map<string, {
+    indexHash: string;
+    value: NonNullable<PackIconCollectionDraftListItemV2["previewIcons"]>;
+  }>();
 
   constructor(private readonly userDataDirectory: string) {
     this.root = path.resolve(userDataDirectory, "pack-icon-workspaces");
@@ -113,23 +121,30 @@ export class PackIconCollectionStore {
     if (!await this.isRegularDirectory(directory)) return null;
     const bytes = await this.readRegularFile(path.join(directory, "workspace.json"));
     if (!bytes) return null;
+    const indexHash = hash(bytes);
+    const cached = this.loadCache.get(workspaceId);
+    if (cached?.indexHash === indexHash) return structuredClone(cached.value);
     let raw: unknown;
     try { raw = JSON.parse(bytes.toString("utf8")); }
     catch { throw new Error("The saved icon Pack is not valid JSON."); }
     const stored = storedSchema.parse(raw);
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(stored.snapshot);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved icon Pack identity changed.");
+    let loaded: PackIconCollectionStoredWorkspaceV2;
     if (stored.schemaVersion === 2) {
-      return {
+      loaded = {
         ...this.loadLegacyV2(stored, snapshot),
         ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
       };
+    } else {
+      const staged = await this.loadStagedV3(directory, stored, snapshot);
+      loaded = {
+        ...staged,
+        ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
+      };
     }
-    const loaded = await this.loadStagedV3(directory, stored, snapshot);
-    return {
-      ...loaded,
-      ...(stored.directorCreation ? { directorCreation: stored.directorCreation } : {}),
-    };
+    this.loadCache.set(workspaceId, { indexHash, value: loaded });
+    return structuredClone(loaded);
   }
 
   private loadLegacyV2(
@@ -337,6 +352,8 @@ export class PackIconCollectionStore {
       const staged = await this.readRegularFile(temporary);
       if (!staged?.equals(data)) throw new Error("The staged icon Pack save did not verify.");
       await renameWithRetry(temporary, target);
+      this.loadCache.delete(snapshot.workspaceId);
+      this.previewCache.delete(snapshot.workspaceId);
     } catch (error) {
       await unlink(temporary).catch(() => undefined);
       throw error;
@@ -376,7 +393,7 @@ export class PackIconCollectionStore {
           throw new Error("The saved icon Pack folder does not match its record.");
         }
         const previewIcons = includePreviewIcons
-          ? await this.previewIcons(snapshot)
+          ? await this.previewIcons(snapshot, hash(bytes))
           : [];
         items.push({
           workspaceId: snapshot.workspaceId,
@@ -411,11 +428,14 @@ export class PackIconCollectionStore {
 
   private async previewIcons(
     snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    indexHash: string,
   ): Promise<NonNullable<PackIconCollectionDraftListItemV2["previewIcons"]>> {
+    const cached = this.previewCache.get(snapshot.workspaceId);
+    if (cached?.indexHash === indexHash) return structuredClone(cached.value);
     const loaded = await this.load(snapshot.workspaceId);
     if (!loaded) throw new Error("The saved icon Pack could not be loaded.");
     const sourceById = new Map(loaded.assets.map((asset) => [asset.assetId, asset.original]));
-    return selectPackIconPreviewAssets(snapshot.assets.filter((asset) => asset.selected))
+    const previews = selectPackIconPreviewAssets(snapshot.assets.filter((asset) => asset.selected))
       .flatMap((asset) => {
         const bytes = sourceById.get(asset.assetId);
         return bytes ? [{
@@ -425,6 +445,8 @@ export class PackIconCollectionStore {
           dataBase64: Buffer.from(bytes).toString("base64"),
         }] : [];
       });
+    this.previewCache.set(snapshot.workspaceId, { indexHash, value: previews });
+    return structuredClone(previews);
   }
 
   workspaceDirectory(workspaceId: string): string {
@@ -461,6 +483,8 @@ export class PackIconCollectionStore {
       throw new Error("The icon Pack deletion path escapes its storage root.");
     }
     await rm(target, { recursive: true, force: true });
+    this.loadCache.delete(workspaceId);
+    this.previewCache.delete(workspaceId);
     return true;
   }
 

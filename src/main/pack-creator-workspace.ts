@@ -137,6 +137,7 @@ function isShortPackBuildReference(
 import {
   packEvidenceReceiptSchemaV1,
   packAuthorableFileRoleSchemaV1,
+  packHashSchema,
   packIdSchema,
   packLimitsV1,
   packLimitsDependencyV1,
@@ -206,6 +207,7 @@ import {
   type PackAcceptanceCheckRunnersV1,
 } from "./pack-creator-service.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
+import type { PackConsumerSmokeAdapter } from "./pack-consumer-smoke-test.js";
 import {
   PackCreatorBrowserOwnerRegistry,
   type PackIntakeBrowserOwnerBinding,
@@ -300,7 +302,7 @@ import {
 } from "./capture-content.js";
 import { callPathOf } from "./call-path.js";
 import { renderSafeSvg } from "./safe-media.js";
-import { packCaptureCoordinator } from "./pack-capture-coordinator.js";
+import { isPackCaptureTimeoutError, packCaptureCoordinator } from "./pack-capture-coordinator.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -1133,6 +1135,10 @@ export function componentPackRemainingGaps(snapshot: PackWorkspaceSnapshotV1): s
   const coverage = componentPackCoverage(snapshot);
   const gaps = [...coverage.blockers, ...coverage.fidelityMissing];
   if (!gaps.length && snapshot.build?.status !== "succeeded") gaps.push("Run pack_build to complete the Pack.");
+  if (!gaps.length && snapshot.build?.status === "succeeded" &&
+      snapshot.consumerCheck?.status !== "passed") {
+    gaps.push("Run and pass the bounded consumer smoke test.");
+  }
   return gaps;
 }
 
@@ -1154,8 +1160,7 @@ function unpinnedPackReferencesForContinuation(
   for (const message of state.messages) {
     if (message.role !== "user") continue;
     for (const reference of message.packReferences ?? []) {
-      if (reference.kind !== "icon-collection" ||
-          pinned.some((pin) => matchesPin(reference, pin)) ||
+      if (pinned.some((pin) => matchesPin(reference, pin)) ||
           proposedOrAcceptedPins.some((pin) => matchesPin(reference, pin))) {
         continue;
       }
@@ -1168,6 +1173,19 @@ function unpinnedPackReferencesForContinuation(
 function listedGaps(gaps: readonly string[], limit: number): string {
   const shown = gaps.slice(0, limit).join(" ");
   return gaps.length > limit ? `${shown} ${gaps.length - limit} more gaps are listed in Coverage.` : shown;
+}
+
+/**
+ * Autopilot accepts a pinned dependency edit and a capture setup without the author. A capture
+ * setup only records which page state to capture; the capture itself still follows site access.
+ * Scope, brief, and unpinned candidate edits stay with the author.
+ */
+function autopilotAcceptsComponentChangeSet(changeSet: object): boolean {
+  if ("candidate" in changeSet) {
+    return Boolean((changeSet as PackChatChangeSetV1).packReferences?.length);
+  }
+  return "change" in changeSet &&
+    (changeSet as PackChatWorkspaceChangeSetV1).change.kind === "capture-setup";
 }
 
 export function fitIconPng(
@@ -1420,6 +1438,7 @@ export interface PackCreatorWorkspaceOptions {
       } | null>;
     };
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
+  consumerCheckAdapter?: PackConsumerSmokeAdapter;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   adoptBrowserIntake?(
     window: ReferenceBrowserWindow,
@@ -3718,25 +3737,26 @@ export class PackCreatorWorkspaceService {
   ): Promise<PackWorkspaceSnapshotV1> {
     const workspace = this.openWorkspaces.get(window);
     if (!workspace) throw new Error("Open the Component Pack before pinning its References.");
-    const iconReferences = references.filter((reference) =>
-      reference.kind === "icon-collection");
-    if (!iconReferences.length) return workspace.service.currentSnapshot();
+    if (!references.length) return workspace.service.currentSnapshot();
     const choices = await this.listPackDependencies("");
-    for (const reference of iconReferences) {
+    for (const reference of references) {
       if (!choices.some((choice) =>
         choice.packId === reference.packId &&
         choice.version === reference.version &&
-        choice.contentHash === reference.contentHash)) {
-        throw new Error("Only exact accepted icon Pack references can be pinned.");
+        choice.contentHash === reference.contentHash &&
+        (choice.kind ?? "icons") ===
+          (reference.kind === "component-pack" ? "components" : "icons"))) {
+        throw new Error("Only exact accepted Pack references can be pinned.");
       }
     }
     const snapshot = workspace.service.currentSnapshot();
     const candidate = snapshot.candidate?.output ?? componentPackStarterCandidate(snapshot);
-    const requested = new Map(iconReferences.map((reference) =>
+    const requested = new Map(references.map((reference) =>
       [reference.packId, {
         packId: reference.packId,
         version: reference.version,
         contentHash: reference.contentHash,
+        ...(reference.kind === "component-pack" ? { kind: "components" as const } : {}),
       }]));
     const dependencies = [
       ...candidate.dependencies.filter((pin) => !requested.has(pin.packId)),
@@ -3824,6 +3844,7 @@ export class PackCreatorWorkspaceService {
       startedAt: active.startedAt,
       binding: structuredClone(active.review.binding),
       message: active.review.message,
+      mode: active.mode,
       events: structuredClone(active.events),
     };
   }
@@ -3992,8 +4013,8 @@ export class PackCreatorWorkspaceService {
       ),
       tool(
         "pack_propose_dependency_pin",
-        "Propose one explicit add or replacement change set for all requested exact accepted icon Pack references. " +
-          "Pass packIds with every requested icon Pack ID in one call; packId remains supported for one Pack.",
+        "Propose one explicit add or replacement change set for all requested exact accepted Pack references. " +
+          "Pass packIds with every requested Pack ID in one call; packId remains supported for one Pack.",
         {
           action: { type: "string", enum: ["add", "replace"] },
           packId: { type: "string" },
@@ -4035,10 +4056,7 @@ export class PackCreatorWorkspaceService {
           const requestedReferences = requestedPackIds.map((requestedPackId) => {
             const reference = references.find((item) => item.packId === requestedPackId);
             if (!reference) {
-              throw new Error("Choose every exact accepted icon Pack with @ before proposing a pin.");
-            }
-            if (reference.kind !== undefined && reference.kind !== "icon-collection") {
-              throw new Error("Component Pack References cannot become dependency pins.");
+              throw new Error("Choose every exact accepted Pack with @ before proposing a pin.");
             }
             return reference;
           });
@@ -4047,9 +4065,11 @@ export class PackCreatorWorkspaceService {
             const dependencyChoice = dependencyChoices.find((choice) =>
               choice.packId === reference.packId &&
               choice.version === reference.version &&
-              choice.contentHash === reference.contentHash);
+              choice.contentHash === reference.contentHash &&
+              (choice.kind ?? "icons") ===
+                (reference.kind === "component-pack" ? "components" : "icons"));
             if (!dependencyChoice) {
-              throw new Error("Only accepted icon Packs can become Component Pack dependency pins.");
+              throw new Error("Only exact accepted Packs can become Component Pack dependency pins.");
             }
             const intent = packReferencePinIntent(active.review.message, reference);
             if (intent !== action && !isShortPackBuildReference(active.review.message, reference)) {
@@ -4078,12 +4098,16 @@ export class PackCreatorWorkspaceService {
               ? previousCandidate.dependencies.find((pin) => pin.packId === reference.packId)
               : undefined;
             if (existingProposedPin?.version === reference.version &&
-                existingProposedPin.contentHash === reference.contentHash) {
+                existingProposedPin.contentHash === reference.contentHash &&
+                (existingProposedPin.kind ?? "icons") ===
+                  (reference.kind === "component-pack" ? "components" : "icons")) {
               throw new Error("This request already proposed one of these exact dependency pins.");
             }
             if (existingProposedPin &&
                 (existingProposedPin.version !== reference.version ||
-                  existingProposedPin.contentHash !== reference.contentHash)) {
+                  existingProposedPin.contentHash !== reference.contentHash ||
+                  (existingProposedPin.kind ?? "icons") !==
+                    (reference.kind === "component-pack" ? "components" : "icons"))) {
               throw new Error("This request already proposed a conflicting version of this dependency.");
             }
             const currentPin = snapshot.candidate!.output.dependencies.find(
@@ -4104,6 +4128,7 @@ export class PackCreatorWorkspaceService {
                 packId: reference.packId,
                 version: reference.version,
                 contentHash: reference.contentHash,
+                ...(reference.kind === "component-pack" ? { kind: "components" as const } : {}),
               })),
             ],
           }, candidateSelection(snapshot));
@@ -4368,6 +4393,9 @@ export class PackCreatorWorkspaceService {
         { previewOnly: { type: "boolean" } },
         [],
         async (raw, signal, onExecutionStarted) => {
+          if (this.isPlanModeRequestActive(window)) {
+            throw new Error("Plan mode is active. Return a plan without running the consumer check.");
+          }
           const { previewOnly = false } = z.strictObject({ previewOnly: z.boolean().optional() }).parse(raw);
           const { workspace, binding } = assertCurrent();
           const task = this.activePackChatRequests.get(window);
@@ -4412,6 +4440,24 @@ export class PackCreatorWorkspaceService {
             diagnostics: snapshot.build?.diagnostics ?? [],
             residualGaps: previewOnly ? [] : componentPackCoverage(snapshot).residualGaps,
             ...(comparisons ? { comparisons } : {}),
+          });
+        },
+      ),
+      tool(
+        "pack_consumer_check",
+        "Run the bounded fresh-consumer usability check for the current resolved kit.",
+        {},
+        [],
+        async (_raw, signal) => {
+          if (this.isPlanModeRequestActive(window)) {
+            throw new Error("Plan mode is active. Return a plan without running the consumer check.");
+          }
+          const { workspace, binding } = assertCurrent();
+          const snapshot = await workspace.service.runConsumerCheck(binding, signal);
+          return JSON.stringify({
+            status: snapshot.consumerCheck?.status ?? "unavailable",
+            failureReasons: snapshot.consumerCheck?.failureReasons ?? [],
+            kitDigest: snapshot.consumerCheck?.kitDigest ?? null,
           });
         },
       ),
@@ -5297,7 +5343,8 @@ export class PackCreatorWorkspaceService {
         }
           }),
           cleanup: async (signal) => {
-            if (!signal.aborted) return;
+            // A timeout or the SDK's after-return abort is not a run stop.
+            if (!signal.aborted || isPackCaptureTimeoutError(signal.reason)) return;
             const browserId = this.options.getSharedBrowserId?.(window);
             if (browserId) await this.options.cancelPackCapture?.(window, browserId);
           },
@@ -6003,8 +6050,11 @@ export class PackCreatorWorkspaceService {
           input: request.input,
           ...(request.action === "capture" && this.activePackChatRequests.get(window)?.workspace.kind === "component"
             ? {
-                nextStep: "This capture waits for the author. To save masked evidence now without approval, " +
-                  "call pack_capture_evidence with one of the Pack's surface IDs.",
+                nextStep: this.activePackChatRequests.get(window)?.mode === "autopilot"
+                  ? "Autopilot does not wait for this action. Call pack_capture_evidence now with one of " +
+                    "the Pack's surface IDs to save masked evidence, then continue the coverage plan."
+                  : "This capture waits for the author. To save masked evidence now without approval, " +
+                    "call pack_capture_evidence with one of the Pack's surface IDs.",
               }
             : {}),
         });
@@ -6501,6 +6551,7 @@ export class PackCreatorWorkspaceService {
         ownerId: item.packId,
         label: item.name ?? item.packId,
         lifecycle: "accepted",
+        ...(item.kind ? { packKind: item.kind } : {}),
         revision: 0,
         state: "completed",
         updatedAt: item.acceptance.acceptedAt,
@@ -6785,6 +6836,7 @@ export class PackCreatorWorkspaceService {
 
   async listPackDependencies(query = ""): Promise<Array<{
     packId: string; version: string; contentHash: string; name: string; iconCount: number;
+    kind?: "icons" | "components";
   }>> {
     if (!this.options.library) throw new Error("The local Pack library is unavailable.");
     return this.options.library.listDependencyChoices(query);
@@ -6880,15 +6932,18 @@ export class PackCreatorWorkspaceService {
       signal,
     );
     for (const reference of references) {
-      if (reference.kind === "component-pack" ||
-          !(await this.listPackDependencies("")).some((choice) =>
+      if (!(await this.listPackDependencies("")).some((choice) =>
             choice.packId === reference.packId &&
             choice.version === reference.version &&
-            choice.contentHash === reference.contentHash)) {
-        throw new Error("Component Pack References cannot become dependency pins.");
+            choice.contentHash === reference.contentHash &&
+            (choice.kind ?? "icons") ===
+              (reference.kind === "component-pack" ? "components" : "icons"))) {
+        throw new Error("Only exact accepted Pack references can become dependency pins.");
       }
       const pin = candidate.candidate.dependencies.find((item) => item.packId === reference.packId);
-      if (pin && (pin.version !== reference.version || pin.contentHash !== reference.contentHash)) {
+      if (pin && (pin.version !== reference.version || pin.contentHash !== reference.contentHash ||
+          (pin.kind ?? "icons") !==
+            (reference.kind === "component-pack" ? "components" : "icons"))) {
         throw new Error(
           `The proposed pin conflicts with @${reference.label}. Keep the exact ${reference.version} selection or choose another Pack version.`);
       }
@@ -7100,7 +7155,7 @@ export class PackCreatorWorkspaceService {
   }
 
   async deletePack(window: ReferenceBrowserWindow, idValue: unknown): Promise<boolean> {
-    const id = packIdSchema.parse(idValue);
+    const id = z.union([packIdSchema, packHashSchema]).parse(idValue);
     const drafts = await this.options.store.listWorkspaces();
     const savedDependents: Array<{
       packId: string;
@@ -9488,7 +9543,7 @@ export class PackCreatorWorkspaceService {
         const dependencyChangeSetId = active.dependencyChangeSetId;
         const requestedChangeSet = dependencyChangeSetId
           ? committed.changeSets.find((item) => item.changeSetId === dependencyChangeSetId)
-          : changeSet && "candidate" in changeSet && changeSet.packReferences?.length
+          : changeSet && autopilotAcceptsComponentChangeSet(changeSet)
             ? committed.changeSets.find((item) => item.changeSetId === changeSet.changeSetId)
             : undefined;
         if (requestedChangeSet && requestedChangeSet.status === "proposed") {
@@ -10487,6 +10542,9 @@ export class PackCreatorWorkspaceService {
       ...(this.options.acceptanceChecks ? { acceptanceChecks: this.options.acceptanceChecks } : {}),
       ...(this.options.library ? { library: this.options.library } : {}),
       ...(this.options.previewHost ? { previewHost: this.options.previewHost } : {}),
+      ...(this.options.consumerCheckAdapter ? {
+        consumerCheckAdapter: this.options.consumerCheckAdapter,
+      } : {}),
     }, draftPackage, saved);
     const unsubscribeSnapshot = service.onSnapshot((next) => {
       const activeChat = this.activePackChatRequests.get(window);

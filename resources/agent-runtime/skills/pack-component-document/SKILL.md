@@ -1,61 +1,54 @@
 ---
 name: pack-component-document
-description: Records the observed visual character and design roles of a source interface.
+description: Plans reusable building-block coverage and records the observed visual system.
 ---
 
-## Plan before capture
+## Plan reusable coverage
 
-Read the Canvas and stay inside the approved brief. Use the `set-coverage-plan`
-Canvas action with the current revision. Discover its input schema with
-`canvas_list_capabilities`. Save `schemaVersion: 1`, a `pages` inventory, and
-a `components` state matrix. An initial plan can contain pending research and
-change as new surfaces are found.
+Read the Canvas and stay inside the approved brief. Save a
+`set-coverage-plan` record before capture. Keep one plan with:
+
+- the site-agnostic `packComponentBuildingBlockTaxonomy`;
+- the existing page types;
+- the existing component state matrix;
+- the existing measured design categories.
+
+For every building block, store one shared coverage entry. A supported entry
+maps a reviewed example to one or more saved component or pattern IDs. An
+absent entry records the inspected scope, a reason, and reviewed evidence.
+A blocked entry records the missing permission, capture failure, or other
+concrete reason. A hidden, denied, or failed case is blocked, not absent.
+One reviewed page can map to several blocks, and static content can support a
+block.
+
+Keep the page-type keys and their current roles:
 
 | Page type key | Look for |
 | --- | --- |
-| `list-browse` | Item lists, grids, search, filters, and bulk controls |
-| `detail-overview` | Item detail and summary views reached from a list |
+| `list-browse` | Item lists, grids, and browse surfaces |
+| `detail-overview` | Detail and summary surfaces |
 | `create-edit-form` | Standalone create and edit surfaces |
-| `wizard` | Multi-step paths and review screens, without submitting |
-| `settings` | Preferences, configuration groups, and navigation |
-| `side-panel` | Blades, drawers, and contextual detail panes |
-| `dialog` | Modal and nonmodal dialogs, including their triggers and dismissal |
-| `empty-state` | First-use, no results, and intentionally empty views |
-| `error-state` | Existing validation, service error, or recovery views |
-| `dashboard` | Status summaries, dashboards, and their drill-downs |
+| `wizard` | Multi-step paths and review screens |
+| `settings` | Preferences and configuration groups |
+| `side-panel` | Drawers and contextual detail regions |
+| `dialog` | Dialogs, triggers, and dismissal |
+| `empty-state` | First-use or no-result content |
+| `error-state` | Existing validation or recovery content |
+| `dashboard` | Status summaries and drill-downs |
 
-- For each type, start with `status: "planned"` and a `patternIds` list.
-  Give distinct examples stable IDs. Target at least two examples per type.
-  Repeated widths, themes, or screenshots of the same example are not two
-  examples. Expand beyond the first screen and its neighbors.
-- Use `status: "not-present"` with `reason` and reviewed `evidenceIds` when
-  the type is absent. Say where you looked and what the evidence shows.
-  Access denied, an unopened panel, a timeout, and a single known example
-  are gaps, not absence.
-- Record each discovered reusable type by `componentId`, with its `states`
-  object. Use the matrix in the Extract skill. Add discoveries to the plan
-  instead of replacing the initial scope with the first few captures.
+Give each saved page pattern a stable ID and use `not-present` only with
+reviewed scope evidence. Do not invent a page type or building block that
+the source does not show.
 
-## Explore deliberately
+## Record the kit design
 
-Follow visible navigation, list-to-detail links, and approved single-page
-app routes, including hash routes. Wait for each view to settle. Confirm
-the destination from the rendered heading or region, not the browser tab
-or the page title.
-Use the overlay's own region to distinguish drawers, blades, and dialogs
-from the background. Record the trigger, entry condition, and overlay order.
-Capture existing safe states or ask the author to expose a required state
-by hand; never create, save, or submit live data. Strip query and fragment
-data from saved source URLs. Keep the distinct sanitized pattern IDs even
-when a site exposes several views at the same saved URL.
+Measure hierarchy, grouping, density, alignment, scroll, and responsive
+behavior. Record values in `design/values.json`, then derive `DESIGN.md` and
+`design/components.json` from those records. Describe reusable roles rather
+than a single captured page. Derive the **Page and form patterns** section
+from `design/patterns.json`, including linked evidence, profiles, mappings,
+and gaps.
 
-Describe the source's hierarchy, grouping, density, alignment, scroll, and
-responsive behavior. Identify repeated roles from measured examples, not
-brand assumptions. Put the source values in `design/values.json`. Write
-`DESIGN.md` from that record and `design/components.json`. Derive its
-**Page and form patterns** section from `design/patterns.json`: explain
-the structure, link the evidence and profiles, and name gaps. Do not let
-the summary become a second source of truth.
-
-This evidence-first method draws on [Impeccable](https://impeccable.style/)
-by Paul Bakaus (Apache-2.0). Demo Creator uses its own schema and probes.
+Follow approved navigation and preserve only synthetic names, rows, account
+values, and form content in reusable examples. Strip query and fragment data
+from saved source addresses.

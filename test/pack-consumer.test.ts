@@ -9,6 +9,7 @@ import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import {
   buildPackConsumerKit,
   checkPackConsumerComposition,
+  packConsumerUsabilityFailures,
   packConsumerManifestSchemaV2,
   validatePackConsumerManifest,
 } from "../src/shared/pack-consumer.js";
@@ -23,7 +24,7 @@ import {
 function consumerCandidate() {
   const snapshot = makeWorkspace();
   const candidate = makeCandidate(snapshot,
-    "export default function Overview({ title }: { title: string }) { return <main>{title}</main>; }");
+    'export default function Overview({ title }: { title: string }) { return <main style={{ gap: "var(--pack-spacing-gap)" }}>{title}</main>; }');
   candidate.components[0]!.fixtureSchema = {
     type: "object",
     properties: { title: { type: "string", minLength: 1, maxLength: 100 } },
@@ -132,11 +133,17 @@ test("generates and validates the exact public consumer artifact graph", () => {
   assert.ok(files.some((file) => file.path === "consumer/examples/overview.tsx"));
   assert.equal(parsed.api, "consumer/api.json");
   assert.equal(parsed.apiDocs, "consumer/API.md");
+  assert.equal(packConsumerManifestSchemaV2.safeParse({
+    ...manifest,
+    identityMap: undefined,
+  }).success, true, "legacy consumer manifests do not need the rendered identity map");
   assert.match(parsed.scopeId!, /sample-pack/u);
   assert.match(files.find((file) => file.path === "consumer/tokens.css")!.content,
     new RegExp(`\\[data-demo-pack="${parsed.scopeId}"\\]`, "u"));
   assert.match(files.find((file) => file.path === "consumer/templates/resource-list-template.css")!.content,
     new RegExp(`\\[data-demo-pack="${parsed.scopeId}"\\]`, "u"));
+  assert.match(files.find((file) => file.path === "consumer/templates/resource-list-template.tsx")!.content,
+    /data-pack-identity.*data-pack-component.*data-pack-region/u);
   assert.match(files.find((file) => file.path === "consumer/README.md")!.content,
     /next-stage prototype-building agent/u);
   validatePackConsumerManifest(parsed, candidate, new Map([
@@ -169,7 +176,128 @@ test("uses raw region IDs as the public template slot keys", () => {
   const example = files.find((file) => file.path === template.examplePath)!.content;
   assert.match(source, /"content": React\.ReactNode/u);
   assert.match(source, /slots\?\.\["content"\]/u);
-  assert.match(example, /"content": <div>New scenario content<\/div>/u);
+  assert.match(example, /variant=\{0\}/u);
+  assert.match(example, /variant=\{1\}/u);
+});
+
+test("generates component props and unique schema-valid synthetic array values", async () => {
+  const { snapshot, candidate } = consumerCandidate();
+  const component = candidate.components[0]!;
+  component.fixtureSchema = {
+    type: "object",
+    properties: {
+      label: { type: "string", minLength: 1, maxLength: 100 },
+      tabs: {
+        type: "array",
+        minItems: 2,
+        maxItems: 2,
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", minLength: 1, maxLength: 100 },
+            label: { type: "string", minLength: 1, maxLength: 100, enum: ["One", "Two"] },
+            panelText: { type: "string", minLength: 1, maxLength: 100 },
+          },
+          required: ["id", "label", "panelText"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["label", "tabs"],
+    additionalProperties: false,
+  };
+  component.testFixtures = [{
+    fixtureId: "resource-tabs-first",
+    purpose: "test-data",
+    values: {
+      label: "Views",
+      tabs: [
+        { id: "one", label: "One", panelText: "First panel" },
+        { id: "two", label: "Two", panelText: "Second panel" },
+      ],
+    },
+  }];
+  candidate.files.find((file) => file.path === component.sourceEntry)!.content =
+    "export default function ResourceTabs({ fixture }: { fixture: { label: string; tabs: Array<{ id: string; label: string; panelText: string }> } }) {" +
+    " return <main style={{ gap: \"var(--pack-spacing-gap)\" }}>{fixture.label}{fixture.tabs.map(tab => <section key={tab.id}>{tab.id}{tab.label}{tab.panelText}</section>)}</main>; }";
+  const generated = buildPackConsumerKit(candidate);
+  const example = generated.files.find((file) =>
+    file.path === generated.manifest.components![0]!.examplePath)!.content;
+  assert.match(example, /fixture=\{\{.*"label".*"tabs"/u);
+  assert.doesNotMatch(example, /\{\.\.\.\{"label"/u);
+  assert.match(example, /Synthetic id 1-1/u);
+  assert.match(example, /Synthetic id 1-2/u);
+  assert.match(example, /Synthetic id 2-1/u);
+  assert.match(example, /Synthetic id 2-2/u);
+
+  let draft!: PackDraftPackageV1;
+  const service = new PackBuildService({
+    resolveDirectory: process.cwd(),
+    loadEsbuild: async () => esbuild,
+  });
+  const store = {
+    async saveDraft(_snapshot: PackWorkspaceSnapshotV1, value: PackDraftPackageV1) { draft = value; },
+  } as unknown as PackStore;
+  const second = new PackCreatorService(snapshot, {
+    model: { isModelAvailable: () => true, generatePackCandidate: async () => candidate },
+    evidenceReader: { read: async (receipt) =>
+      makeEvidenceMap(snapshot.selectedEvidence).get(receipt.evidenceId)! },
+    store,
+  });
+  second.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+  for (let attempt = 0; attempt < 100 &&
+      second.currentSnapshot().request?.status !== "completed"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(second.currentSnapshot().request?.status, "completed",
+    JSON.stringify(second.currentSnapshot().findings));
+  await second.saveDraft(makeBinding(second.currentSnapshot()));
+  const built = await service.build(second.currentSnapshot(), draft, new AbortController().signal);
+  assert.equal(built.result.status, "succeeded", JSON.stringify(built.result));
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const files = new Map(built.draftPackage.files.map((file) => [file.path, file.bytes]));
+    await page.route("http://offline.test/**", async (route) => {
+      const filePath = new URL(route.request().url()).pathname.slice(1);
+      const bytes = files.get(filePath);
+      if (!bytes) return route.fulfill({ status: 404, body: "missing" });
+      await route.fulfill({
+        status: 200,
+        contentType: filePath.endsWith(".css") ? "text/css" : "text/javascript",
+        body: Buffer.from(bytes),
+      });
+    });
+    await page.setContent('<main id="offline-root"></main>');
+    const rendered = await page.evaluate(async () => {
+      const moduleUrl = "http://offline.test/build/overview.js";
+      const kit = await import(moduleUrl);
+      const stop = kit.renderConsumerExample(0, document.getElementById("offline-root"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const text = document.getElementById("offline-root")?.textContent ?? "";
+      stop();
+      return text;
+    });
+    assert.match(rendered, /Synthetic id 1-1/u);
+    assert.match(rendered, /Synthetic id 2-2/u);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("empty template regions emit no literal null text", () => {
+  const { candidate } = consumerCandidate();
+  const patterns = JSON.parse(candidate.files.find((file) =>
+    file.path === "design/patterns.json")!.content);
+  patterns.patterns[0].layouts[0].placements = [];
+  patterns.patterns[0].layouts[0].regions[0].componentPlacementIds = [];
+  patterns.patterns[0].layouts[0].regions[1].componentPlacementIds = [];
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  const { files, manifest } = buildPackConsumerKit(candidate);
+  const source = files.find((file) => file.path === manifest.templates![0]!.sourcePath)!.content;
+  assert.doesNotMatch(source, /<>null<\/>/u);
+  assert.match(source, /\?\? null/u);
 });
 
 test("checks new offline composition separately from capture fidelity", () => {
@@ -286,10 +414,186 @@ test("builds generated consumer examples with the pinned offline Pack compiler",
       stop();
       return text;
     });
-    assert.equal(rendered, "New resource list");
+    assert.equal(rendered, "Synthetic title 1Synthetic title 2");
   } finally {
     await browser.close();
   }
+});
+
+test("accepts reusable field roles and rejects positional array content", () => {
+  const { candidate, snapshot } = consumerCandidate();
+  const rowSchema = {
+    type: "array" as const,
+    items: {
+      type: "object" as const,
+      properties: {
+        name: { type: "string" as const, minLength: 1, maxLength: 100 },
+        state: { type: "string" as const, minLength: 1, maxLength: 50 },
+      },
+      required: ["name", "state"],
+      additionalProperties: false as const,
+    },
+    minItems: 1,
+    maxItems: 4,
+  };
+  candidate.components[0]!.fixtureSchema = {
+    type: "object",
+    properties: {
+      title: { type: "string", minLength: 1, maxLength: 100 },
+      rows: rowSchema,
+    },
+    required: ["title", "rows"],
+    additionalProperties: false,
+  };
+  candidate.components[0]!.testFixtures = [{
+    fixtureId: "rows-first",
+    purpose: "test-data",
+    values: { title: "First view", rows: [{ name: "Alpha", state: "Ready" }] },
+  }, {
+    fixtureId: "rows-second",
+    purpose: "test-data",
+    values: { title: "Second view", rows: [{ name: "Beta", state: "Waiting" }] },
+  }];
+  candidate.files.find((file) => file.path === "src/Overview.tsx")!.content =
+    'export default function Overview({ title, rows }) { return <main style={{ gap: "var(--pack-spacing-gap)" }}>{title}{rows.map(row => <div key={row.name}>{row.name}{row.state}</div>)}</main>; }';
+  const generated = buildPackConsumerKit(candidate);
+  const fileMap = new Map([...candidate.files, ...generated.files].map((file) =>
+    [file.path, file.content]));
+  assert.deepEqual(packConsumerUsabilityFailures(generated.manifest, candidate, fileMap), []);
+
+  candidate.components[0]!.fixtureSchema = {
+    type: "object",
+    properties: {
+      labels: {
+        type: "array",
+        items: { type: "string", minLength: 1, maxLength: 100 },
+        minItems: 2,
+        maxItems: 4,
+      },
+    },
+    required: ["labels"],
+    additionalProperties: false,
+  };
+  candidate.components[0]!.testFixtures = [{
+    fixtureId: "labels-first",
+    purpose: "test-data",
+    values: { labels: ["Name", "Status"] },
+  }, {
+    fixtureId: "labels-second",
+    purpose: "test-data",
+    values: { labels: ["Owner", "State"] },
+  }];
+  candidate.files.find((file) => file.path === "src/Overview.tsx")!.content =
+    "export default function Overview({ labels }) { return <main><h1>{labels[0]}</h1><span>{labels[1]}</span></main>; }";
+  const positional = buildPackConsumerKit(candidate);
+  assert.ok(packConsumerUsabilityFailures(
+    positional.manifest,
+    candidate,
+    new Map([...candidate.files, ...positional.files].map((file) => [file.path, file.content])),
+  ).some((failure) => /positional array values/u.test(failure)));
+  assert.equal(snapshot.candidate, null);
+});
+
+test("rejects invalid reusable template shapes and reports their IDs", () => {
+  const { candidate } = consumerCandidate();
+  const makeFailures = () => {
+    const generated = buildPackConsumerKit(candidate);
+    return packConsumerUsabilityFailures(
+      generated.manifest,
+      candidate,
+      new Map([...candidate.files, ...generated.files].map((file) => [file.path, file.content])),
+    );
+  };
+
+  const patterns = JSON.parse(candidate.files.find((file) =>
+    file.path === "design/patterns.json")!.content);
+  patterns.patterns[0].layouts[0].placements = [];
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  assert.ok(makeFailures().some((failure) =>
+    /resource-list-template.*empty required region/u.test(failure)));
+
+  patterns.patterns[0].layouts[0].placements = [{
+    placementId: "content-placement",
+    componentId: "overview",
+    regionId: "content",
+    variantId: null,
+    stateId: "default",
+    order: 0,
+    bounds: { x: 16, y: 80, width: 1248, height: 704 },
+  }];
+  patterns.patterns[0].layouts[0].regions[0].order = 2;
+  patterns.patterns[0].layouts[0].regions[1].order = 1;
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  assert.ok(makeFailures().some((failure) =>
+    /resource-list-template.*region order is invalid/u.test(failure)));
+
+  const pageRegions = patterns.patterns[0].layouts[0].regions;
+  pageRegions[0].role = "heading";
+  pageRegions[0].order = 0;
+  pageRegions[1].order = 1;
+  candidate.files.find((file) => file.path === "src/Overview.tsx")!.content =
+    "export default function ResourcePage() { return <main><header>Title</header><nav>Menu</nav><section>Content</section></main>; }";
+  patterns.patterns[0].layouts[0].regions = [pageRegions[0]!, pageRegions[1]!];
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  assert.ok(makeFailures().some((failure) =>
+    /resource-list-template.*one-off page component/u.test(failure)));
+});
+
+test("requires named icons from the pinned Pack and allows composite wrappers", () => {
+  const { candidate } = consumerCandidate();
+  candidate.dependencies = [{
+    packId: "named-icons", version: "1.0.0", contentHash: "b".repeat(64),
+  }];
+  candidate.components[0]!.dependencies.icons = [{
+    packId: "named-icons", iconId: "status-ready",
+  }];
+  candidate.files.find((file) => file.path === "src/Overview.tsx")!.content =
+    'export default function Overview({ title }) { return <main><svg><path d="M1 1L2 2" /></svg>{title}</main>; }';
+  const generated = buildPackConsumerKit(candidate, {
+    dependencies: candidate.dependencies,
+    dependencyIcons: [{
+      packId: "named-icons", iconId: "status-ready",
+      assetId: "ready-icon", filePath: "dependencies/named-icons/status-ready.svg",
+    }],
+  });
+  const fileMap = new Map([...candidate.files, ...generated.files].map((file) =>
+    [file.path, file.content]));
+  const failures = packConsumerUsabilityFailures(generated.manifest, candidate, fileMap);
+  assert.ok(failures.some((failure) => /raw SVG paths/u.test(failure)));
+
+  const wrapper = structuredClone(candidate.components[0]!);
+  wrapper.componentId = "overview-row";
+  wrapper.name = "Overview row";
+  wrapper.sourceEntry = "src/OverviewRow.tsx";
+  candidate.components.unshift(wrapper);
+  candidate.files.push({
+    path: wrapper.sourceEntry,
+    role: "source",
+    content: 'import Overview from "./Overview"; export default function ReusableFrame({ title }) { return <section><Overview title={title} /></section>; }',
+  });
+  const patterns = JSON.parse(candidate.files.find((file) =>
+    file.path === "design/patterns.json")!.content);
+  patterns.patterns[0].componentIds = ["overview-row", "overview"];
+  patterns.patterns[0].layouts[0].placements[0].componentId = "overview-row";
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  candidate.files.find((file) => file.path === "src/Overview.tsx")!.content =
+    'export default function Overview({ title }) { return <div>{title} status-ready</div>; }';
+  const composite = buildPackConsumerKit(candidate, {
+    dependencies: candidate.dependencies,
+    dependencyIcons: [{
+      packId: "named-icons", iconId: "status-ready",
+      assetId: "ready-icon", filePath: "dependencies/named-icons/status-ready.svg",
+    }],
+  });
+  assert.ok(!packConsumerUsabilityFailures(
+    composite.manifest,
+    candidate,
+    new Map([...candidate.files, ...composite.files].map((file) => [file.path, file.content])),
+  ).some((failure) => /one-off page component/u.test(failure)));
 });
 
 test("consumer kit rejects references from another scope and preserves dependencies", () => {
