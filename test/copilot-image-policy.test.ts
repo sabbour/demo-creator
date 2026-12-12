@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions, GetAuthStatusResponse, Model } from "@microsoft/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import { copilotRequestFailedMessage } from "../src/shared/copilot-errors.js";
 import type { ResourceBlob } from "../src/shared/resources.js";
@@ -32,7 +32,7 @@ const responseStory = {
   }]
 };
 
-function modelInfo(support: unknown, visionLimits?: unknown): ModelInfo {
+function Model(support: unknown, visionLimits?: unknown): Model {
   return {
     id: modelId,
     name: "Synthetic image model",
@@ -43,7 +43,7 @@ function modelInfo(support: unknown, visionLimits?: unknown): ModelInfo {
         ...(visionLimits === undefined ? {} : { vision: visionLimits })
       }
     }
-  } as unknown as ModelInfo;
+  } as unknown as Model;
 }
 
 function auth(login = "alice"): GetAuthStatusResponse {
@@ -88,14 +88,14 @@ function requestPrompt(blob: ResourceBlob): string {
 class FakeImageClient implements DraftClient {
   authStatus = auth();
   authQueue: GetAuthStatusResponse[] = [];
-  models: ModelInfo[];
-  modelQueue: ModelInfo[][] = [];
+  models: Model[];
+  modelQueue: Model[][] = [];
   activeAccountValue: unknown = activeAccount();
   activeAccountQueue: unknown[] = [];
   sendError: Error | undefined;
   sends: Array<{ prompt: string; attachments: ResourceBlob[] }> = [];
 
-  constructor(models: ModelInfo[]) {
+  constructor(models: Model[]) {
     this.models = models;
   }
 
@@ -104,13 +104,13 @@ class FakeImageClient implements DraftClient {
   async getAuthStatus(): Promise<GetAuthStatusResponse> {
     return this.authQueue.shift() ?? this.authStatus;
   }
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(): Promise<Model[]> {
     return this.modelQueue.shift() ?? this.models;
   }
 
-  async createSession(config: SessionConfig): Promise<DraftSession> {
+  async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     return {
-      getSelectedAgent: async () => config.agent ?? null,
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       getActiveAccount: async () => this.activeAccountQueue.shift() ?? this.activeAccountValue,
       sendAndWait: async () => { throw new Error("Image Send must use the byte attachment route."); },
       sendWithAttachments: async (prompt, _schema, attachments) => {
@@ -127,7 +127,7 @@ class FakeImageClient implements DraftClient {
   }
 }
 
-async function readyService(models: ModelInfo[]) {
+async function readyService(models: Model[]) {
   const directory = (await makeTestDirectory(undefined, "copilot-image-policy-")).path;
   const client = new FakeImageClient(models);
   const service = new CopilotService(directory, () => client);
@@ -143,7 +143,7 @@ async function readyService(models: ModelInfo[]) {
 }
 
 test("reported image limits enforce MIME and count without treating size as bytes", async () => {
-  const fixture = await readyService([modelInfo(true, {
+  const fixture = await readyService([Model(true, {
     supported_media_types: ["image/png"],
     max_prompt_images: 2,
     max_prompt_image_size: 1
@@ -205,7 +205,7 @@ test("missing optional limits stay unreported and invalid vision metadata blocks
   ];
 
   for (const item of cases) {
-    const fixture = await readyService([modelInfo(item.support, item.limits)]);
+    const fixture = await readyService([Model(item.support, item.limits)]);
     try {
       const vision = fixture.service.getModelChoice(modelId)?.vision;
       assert.equal(vision?.support, item.expectedSupport, item.label);
@@ -238,7 +238,7 @@ test("missing optional limits stay unreported and invalid vision metadata blocks
 });
 
 test("image Send rechecks account, model, and review state before transport", async () => {
-  const fixture = await readyService([modelInfo(true)]);
+  const fixture = await readyService([Model(true)]);
   const prompt = requestPrompt(image);
   const review = {
     projectVersion: "project-version-1",
@@ -258,14 +258,14 @@ test("image Send rechecks account, model, and review state before transport", as
     assert.equal(fixture.client.sends.length, 0);
 
     fixture.client.authQueue = [];
-    fixture.client.modelQueue = [[modelInfo(false)]];
+    fixture.client.modelQueue = [[Model(false)]];
     await assert.rejects(
       fixture.service.generateChatBatch(prompt, modelId, undefined, [image]),
       /does not report vision support/
     );
     assert.equal(fixture.client.sends.length, 0);
 
-    fixture.client.modelQueue = [[modelInfo(true)]];
+    fixture.client.modelQueue = [[Model(true)]];
     await assert.rejects(
       fixture.service.generateChatBatch(prompt, modelId, undefined, [image], async () => {
         assert.deepEqual(review, reviewedSnapshot);
@@ -281,7 +281,7 @@ test("image Send rechecks account, model, and review state before transport", as
 });
 
 test("a server rejection preserves the exact image request and does not retry", async () => {
-  const fixture = await readyService([modelInfo(true)]);
+  const fixture = await readyService([Model(true)]);
   fixture.client.sendError = new Error("HTTP 413: server rejected the image request.");
   try {
     await assert.rejects(

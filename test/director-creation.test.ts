@@ -13,7 +13,7 @@ import {
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type { DirectorCreationState } from "../src/shared/director-creation.js";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
-import type { SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions } from "@microsoft/copilot-sdk";
 import { makeTestDirectory } from "./helpers.js";
 
 function projectProposal() {
@@ -484,7 +484,7 @@ test("Director does not start a run when it reuses an existing Pack", async () =
 
 test("Director Pack setup registers no canvas or browser tools", async () => {
   const directory = (await makeTestDirectory(undefined, ".director-setup-tools-test-")).path;
-  let config: SessionConfig | undefined;
+  let config: CreateSessionOptions | undefined;
   const session: DraftSession = {
     sendAndWait: async () => ({
       message: "Review the Pack details.",
@@ -529,9 +529,9 @@ test("Director Pack setup registers no canvas or browser tools", async () => {
       new AbortController().signal,
       "Return proposal data only.",
     );
-    assert.equal(config?.tools?.length ?? 0, 0);
-    assert.equal(config?.canvases?.length ?? 0, 0);
-    assert.equal(config?.canvasProvider, undefined);
+    assert.equal(config?.tools?.definitions?.length ?? 0, 0);
+    assert.equal(config?.canvases?.definitions?.length ?? 0, 0);
+    assert.equal(config?.canvases?.provider, undefined);
   } finally {
     await service.stop();
     await rm(directory, { recursive: true, force: true });
@@ -540,7 +540,7 @@ test("Director Pack setup registers no canvas or browser tools", async () => {
 
 test("Director icon work starts a separate Pack agent SDK session", async () => {
   const directory = (await makeTestDirectory(undefined, ".director-icon-session-test-")).path;
-  const configs: SessionConfig[] = [];
+  const configs: CreateSessionOptions[] = [];
   let sentPrompt = "";
   let createCalls = 0;
   const client: DraftClient = {
@@ -595,8 +595,8 @@ test("Director icon work starts a separate Pack agent SDK session", async () => 
       "icon-workspace-1",
     );
     assert.equal(createCalls, 1);
-    assert.equal(configs[0]?.agent, "pack");
-    assert.equal(configs[0]?.customAgents?.[0]?.name, "pack");
+    assert.equal(configs[0]?.agents?.selected, "pack");
+    assert.equal(configs[0]?.agents?.definitions?.[0]?.name, "pack");
     assert.match(sentPrompt, /Import all Azure icons\./u);
   } finally {
     await service.stop();

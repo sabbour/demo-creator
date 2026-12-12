@@ -280,6 +280,10 @@ diagnostics. A compact result must not turn a blocked, denied, failed,
 cancelled, or uncertain action into a success. Preserve the last saved
 draft. Retry a transient failure at most once after checking that the
 current state and permissions still allow the operation and time remains.
+When an Autopilot Pack run fails in Chief Director, allow one new
+attempt for the same work item after re-inspecting saved state; do not
+replay raw mutations, do not retry after user Stop or denied permission,
+and show the second failure cause to the user.
 Do not retry a timed-out Decision-1 request within the same step. If a
 Browser action has an uncertain effect, reobserve the page before any
 retry. Retry only when the new observation shows the action did not take

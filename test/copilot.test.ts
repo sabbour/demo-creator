@@ -7,12 +7,12 @@ import { ZodError } from "zod";
 import type { Browser, Page } from "playwright-core";
 import type {
   CopilotClientOptions,
+  CreateSessionOptions,
   GetAuthStatusResponse,
-  ModelInfo,
-  ResumeSessionConfig,
-  SessionConfig,
+  Model,
+  ResumeSessionOptions,
   Tool
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import {
   CopilotService,
   ModelTurnIdleTimeoutError,
@@ -103,18 +103,18 @@ const story = {
   }]
 };
 
-function modelInfo(
+function Model(
   id: string,
   name: string,
   policyState?: "enabled" | "disabled" | "unconfigured"
-): ModelInfo {
+): Model {
   return {
     id,
     name,
     capabilities: {
       supports: { vision: false, reasoningEffort: false, structured_outputs: true },
       limits: { max_context_window_tokens: 10000 }
-    } as ModelInfo["capabilities"],
+    } as Model["capabilities"],
     ...(policyState ? { policy: { state: policyState, terms: "" } } : {})
   };
 }
@@ -149,7 +149,7 @@ class FakeClient implements DraftClient {
   authGate: Promise<void> | undefined;
   listedModels = 0;
   modelsGate: Promise<void> | undefined;
-  models: ModelInfo[] = [modelInfo("model-live", "Live model")];
+  models: Model[] = [Model("model-live", "Live model")];
   authError: Error | undefined;
   startError: Error | undefined;
   startCalls = 0;
@@ -165,15 +165,15 @@ class FakeClient implements DraftClient {
   disconnectError: Error | undefined;
   createdSessions = 0;
   resumedSessions: string[] = [];
-  resumeConfigs: ResumeSessionConfig[] = [];
+  resumeConfigs: ResumeSessionOptions[] = [];
   resumeError: Error | undefined;
   deletedSessions: string[] = [];
   deleteError: Error | undefined;
   disconnectCount = 0;
   disconnectGate: Promise<void> | undefined;
   disconnectStarted: (() => void) | undefined;
-  sessionConfig: SessionConfig | undefined;
-  sessionConfigs: SessionConfig[] = [];
+  CreateSessionOptions: CreateSessionOptions | undefined;
+  sessionConfigs: CreateSessionOptions[] = [];
   prompt: string | undefined;
   schema: unknown;
   chatResponse: unknown = undefined;
@@ -237,18 +237,18 @@ class FakeClient implements DraftClient {
     return this.authResponses.shift() ?? this.auth;
   }
 
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(): Promise<Model[]> {
     this.listedModels += 1;
     await this.modelsGate;
     return this.models;
   }
 
-  async createSession(config: SessionConfig): Promise<DraftSession> {
+  async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     this.createdSessions += 1;
     return this.makeSession(config);
   }
 
-  async resumeSession(sessionId: string, config: ResumeSessionConfig): Promise<DraftSession> {
+  async resumeSession(sessionId: string, config: ResumeSessionOptions): Promise<DraftSession> {
     this.resumedSessions.push(sessionId);
     this.resumeConfigs.push(config);
     if (this.resumeError) throw this.resumeError;
@@ -260,14 +260,14 @@ class FakeClient implements DraftClient {
     this.deletedSessions.push(sessionId);
   }
 
-  private async makeSession(config: SessionConfig): Promise<DraftSession> {
-    this.sessionConfig = config;
+  private async makeSession(config: CreateSessionOptions): Promise<DraftSession> {
+    this.CreateSessionOptions = config;
     this.sessionConfigs.push(config);
     this.workEntries = await readdir(config.workingDirectory ?? "");
-    const canvas = config.canvases?.[0];
-    const extensionId = config.canvasProvider?.id ?? "";
+    const canvas = config.canvases?.definitions?.[0];
+    const extensionId = config.canvases?.provider?.id ?? "";
     const sessionId = config.sessionId ?? `fake-session-${this.createdSessions}`;
-    const openCanvases = structuredClone((config as ResumeSessionConfig).openCanvases ?? []);
+    const openCanvases = structuredClone([...((config as ResumeSessionOptions).canvases?.open ?? [])]);
     const canvasTransport: CanvasSessionTransport = {
       sessionId,
       rpc: {
@@ -293,6 +293,7 @@ class FakeClient implements DraftClient {
             if (!canvas) throw new Error("No canvas was registered.");
             const providerId = request.extensionId ?? extensionId;
             const result = await canvas.open({
+              session: {} as never,
               sessionId,
               extensionId: providerId,
               canvasId: request.canvasId,
@@ -318,6 +319,7 @@ class FakeClient implements DraftClient {
             if (index < 0 || !canvas) throw new Error("Canvas is not open.");
             const [instance] = openCanvases.splice(index, 1);
             await canvas.onClose?.({
+              session: {} as never,
               sessionId,
               extensionId: instance!.extensionId,
               canvasId: instance!.canvasId,
@@ -344,7 +346,7 @@ class FakeClient implements DraftClient {
         } },
         getEvents: async () => []
       },
-      getSelectedAgent: async () => config.agent ?? null,
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       getActiveAccount: async () => {
         this.activeAccountCalls += 1;
         return this.activeAccounts.shift() ?? this.activeAccount;
@@ -363,7 +365,7 @@ class FakeClient implements DraftClient {
         if (this.toolDispatch) {
           const dispatch = this.toolDispatch;
           this.toolDispatch = undefined;
-          const tool = config.tools?.find(({ name }) => name === dispatch.name);
+          const tool = config.tools?.definitions?.find(({ name }) => name === dispatch.name);
           if (!tool?.handler) throw new Error(`The requested tool was not registered: ${dispatch.name}`);
           this.toolEventListener?.({
             phase: "start",
@@ -479,16 +481,16 @@ test("Chief Director quick starts use the selected model with generic tool-free 
     await service.check();
     const result = await service.generateDirectorQuickStarts("model-live", controller.signal);
     assert.deepEqual(result.map(({ category }) => category), ["icons", "website", "project"]);
-    assert.equal(fake.sessionConfig?.model, "model-live");
-    assert.deepEqual(fake.sessionConfig?.allowedModels, ["model-live"]);
-    assert.deepEqual(fake.sessionConfig?.tools, []);
-    assert.deepEqual(fake.sessionConfig?.availableTools, []);
-    assert.deepEqual(fake.sessionConfig?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+    assert.equal(fake.CreateSessionOptions?.model, "model-live");
+    assert.deepEqual(fake.CreateSessionOptions?.policy?.allowedModels, ["model-live"]);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.definitions, []);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.availableTools, []);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
     assert.equal(fake.schema, directorQuickStartCopilotResponseSchema);
     assert.match(fake.prompt ?? "", /categories.*icons.*website.*project/iu);
-    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Fluent UI System Icons/u);
-    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Azure portal navigation/u);
-    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Do not request or infer author drafts, files/u);
+    assert.match(fake.CreateSessionOptions?.systemMessage?.content ?? "", /Fluent UI System Icons/u);
+    assert.match(fake.CreateSessionOptions?.systemMessage?.content ?? "", /Azure portal navigation/u);
+    assert.match(fake.CreateSessionOptions?.systemMessage?.content ?? "", /Do not request or infer author drafts, files/u);
     assert.doesNotMatch(fake.prompt ?? "", /draft|history|conversation|file path/iu);
   } finally {
     await service.stop();
@@ -535,14 +537,14 @@ test("custom model binding is additive and limited to the selected endpoint", ()
   );
   assert.equal("provider" in options, false);
   assert.equal(options.model, "foundry-main/vision-model");
-  assert.deepEqual(options.allowedModels, ["foundry-main/vision-model"]);
-  assert.equal(options.providers?.length, 1);
-  assert.equal(options.models?.length, 1);
-  assert.equal(options.providers?.[0]?.baseUrl, endpoint.pinnedRelayUrl);
-  assert.equal(options.providers?.[0]?.apiKey, "secret");
-  assert.equal(options.models?.[0]?.wireModel, "deployment-a");
-  assert.equal(options.models?.[0]?.modelId, "gpt-5.1");
-  assert.deepEqual(options.models?.[0]?.capabilities, {
+  assert.deepEqual(options.policy?.allowedModels, ["foundry-main/vision-model"]);
+  assert.equal(options.inference?.providers?.length, 1);
+  assert.equal(options.inference?.models?.length, 1);
+  assert.equal(options.inference?.providers?.[0]?.baseUrl, endpoint.pinnedRelayUrl);
+  assert.equal(options.inference?.providers?.[0]?.apiKey, "secret");
+  assert.equal(options.inference?.models?.[0]?.wireModel, "deployment-a");
+  assert.equal(options.inference?.models?.[0]?.modelId, "gpt-5.1");
+  assert.deepEqual(options.inference?.models?.[0]?.capabilities, {
     supports: { vision: true, reasoningEffort: true },
     limits: {
       vision: {
@@ -638,7 +640,7 @@ test("Chief Director quick-start generation rejects missing categories", async (
 class FakeAttachmentClient extends FakeClient {
   attachments: Parameters<NonNullable<DraftSession["sendWithAttachments"]>>[2] = [];
 
-  override async createSession(config: SessionConfig): Promise<DraftSession> {
+  override async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     const session = await super.createSession(config);
     const sendWithAttachments: NonNullable<DraftSession["sendWithAttachments"]> =
       async (prompt, schema, attachments, timeout) => {
@@ -677,12 +679,15 @@ test("runtime options use the stored user account and omit token and gh-cli cred
     GH_PROMPT_DISABLED: "1"
   });
   const options = clientOptions("C:\\app", environment, "run-1");
-  assert.equal(options.mode, "copilot-cli");
-  assert.equal(options.useLoggedInUser, true);
-  assert.equal(options.gitHubToken, undefined);
-  assert.equal(options.baseDirectory, undefined);
-  assert.equal(options.connection, undefined);
-  assert.equal(options.env?.GH_CONFIG_DIR, path.join("C:\\app", "copilot-m1", "run-1", "gh-config"));
+  assert.equal(options.mode, "coding-agent");
+  assert.equal(options.github?.useLoggedInUser, true);
+  assert.equal(options.github?.token, undefined);
+  assert.equal(options.runtime?.kind, "spawned-stdio");
+  if (options.runtime?.kind === "spawned-stdio") {
+    assert.equal(options.runtime.baseDirectory, undefined);
+    assert.equal(options.runtime.path, undefined);
+    assert.equal(options.runtime.env?.GH_CONFIG_DIR, path.join("C:\\app", "copilot-m1", "run-1", "gh-config"));
+  }
 });
 
 test("packaged service uses the unpacked SDK runtime and keeps its environment on client options", async () => {
@@ -701,26 +706,21 @@ test("packaged service uses the unpacked SDK runtime and keeps its environment o
   try {
     await service.check();
     assert.ok(observedOptions);
-    const connection = observedOptions.connection;
+    const connection = observedOptions.runtime;
     assert.ok(connection);
-    if (connection.kind !== "stdio") {
-      assert.fail("Expected the packaged runtime to use the stdio connection.");
+    if (connection.kind !== "spawned-stdio") {
+      assert.fail("Expected the packaged runtime to use the spawned-stdio connection.");
     }
     assert.equal(
       connection.path,
       path.join(
         resourcesPath,
-        "app.asar.unpacked",
-        "node_modules",
-        "@github",
-        "copilot-sdk-win32-x64",
-        "prebuilds",
+        "copilot-runtime",
         "win32-x64",
         "copilot-runtime.exe"
       )
     );
-    assert.equal(connection.env, undefined);
-    const configDirectory = observedOptions.env?.GH_CONFIG_DIR;
+    const configDirectory = connection.env?.GH_CONFIG_DIR;
     assert.ok(configDirectory);
     assert.equal(path.basename(configDirectory), "gh-config");
     assert.equal(path.dirname(path.dirname(configDirectory)), path.join(testDirectory.path, "copilot-m1"));
@@ -747,17 +747,17 @@ test("session settings isolate generation to one description and a fixed schema"
     assert.equal(fake.schema, generatedStorySchema);
     assert.deepEqual(fake.workEntries, []);
     assert.equal(fake.disconnected, true);
-    assert.ok(fake.sessionConfig);
-    assert.equal(fake.sessionConfig.model, "model-live");
-    assert.deepEqual(fake.sessionConfig.allowedModels, ["model-live"]);
-    assert.deepEqual(fake.sessionConfig.availableTools, []);
-    assert.deepEqual(fake.sessionConfig.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
-    assert.deepEqual(fake.sessionConfig.disabledMcpServers, ["github-mcp-server"]);
-    assert.deepEqual(fake.sessionConfig.mcpServers, {});
-    assert.equal(fake.sessionConfig.enableConfigDiscovery, false);
-    assert.equal(fake.sessionConfig.systemMessage?.mode, "customize");
-    if (fake.sessionConfig.systemMessage?.mode === "customize") {
-      assert.deepEqual(fake.sessionConfig.systemMessage.sections, {
+    assert.ok(fake.CreateSessionOptions);
+    assert.equal(fake.CreateSessionOptions.model, "model-live");
+    assert.deepEqual(fake.CreateSessionOptions.policy?.allowedModels, ["model-live"]);
+    assert.deepEqual(fake.CreateSessionOptions.tools?.availableTools, []);
+    assert.deepEqual(fake.CreateSessionOptions.tools?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+    assert.deepEqual(fake.CreateSessionOptions.mcp?.disabledServers, ["github-mcp-server"]);
+    assert.deepEqual(fake.CreateSessionOptions.mcp?.servers, {});
+    assert.equal(fake.CreateSessionOptions.enableConfigDiscovery, false);
+    assert.equal(fake.CreateSessionOptions.systemMessage?.mode, "customize");
+    if (fake.CreateSessionOptions.systemMessage?.mode === "customize") {
+      assert.deepEqual(fake.CreateSessionOptions.systemMessage.sections, {
         environment_context: { action: "remove" }
       });
 
@@ -804,26 +804,26 @@ test("session settings isolate generation to one description and a fixed schema"
           assert.equal(fake.schema, generatedChatResponseSchema);
           assert.equal(fake.createdSessions, 1);
           assert.equal(fake.disconnected, true);
-          assert.ok(fake.sessionConfig);
-          assert.equal(fake.sessionConfig.systemMessage?.mode, "customize");
-          if (fake.sessionConfig.systemMessage?.mode === "customize") {
-            assert.equal(fake.sessionConfig.systemMessage.content, expectedSingle.systemInstructions);
-            assert.doesNotMatch(fake.sessionConfig.systemMessage.content ?? "", /shared browser tools|Propose an M1 story replacement/iu);
+          assert.ok(fake.CreateSessionOptions);
+          assert.equal(fake.CreateSessionOptions.systemMessage?.mode, "customize");
+          if (fake.CreateSessionOptions.systemMessage?.mode === "customize") {
+            assert.equal(fake.CreateSessionOptions.systemMessage.content, expectedSingle.systemInstructions);
+            assert.doesNotMatch(fake.CreateSessionOptions.systemMessage.content ?? "", /shared browser tools|Propose an M1 story replacement/iu);
           }
-          assert.equal(fake.sessionConfig.agent, "demo");
-          assert.equal(fake.sessionConfig.customAgents?.[0]?.name, "demo");
-          assert.deepEqual(fake.sessionConfig.customAgents?.[0]?.skills, ["demo-story-a2ui"]);
-          assert.deepEqual(fake.sessionConfig.availableTools, []);
-          assert.deepEqual(fake.sessionConfig.mcpServers, {});
-          assert.equal(fake.sessionConfig.enableConfigDiscovery, false);
-          assert.equal(fake.sessionConfig.enableSessionStore, false);
-          assert.equal(fake.sessionConfig.enableSkills, true);
-          assert.equal(fake.sessionConfig.disabledSkills, undefined);
-          assert.deepEqual(fake.sessionConfig.includedBuiltinSkills, []);
-          assert.deepEqual(fake.sessionConfig.skillDirectories, expectedSingle.skillDirectories);
-          assert.deepEqual(fake.sessionConfig.pluginDirectories, []);
-          assert.deepEqual(fake.sessionConfig.instructionDirectories, []);
-          const firstWorkingDirectory = fake.sessionConfig.workingDirectory;
+          assert.equal(fake.CreateSessionOptions.agents?.selected, "demo");
+          assert.equal(fake.CreateSessionOptions.agents?.definitions?.[0]?.name, "demo");
+          assert.deepEqual(fake.CreateSessionOptions.agents?.definitions?.[0]?.skills, ["demo-story-a2ui"]);
+          assert.deepEqual(fake.CreateSessionOptions.tools?.availableTools, []);
+          assert.deepEqual(fake.CreateSessionOptions.mcp?.servers, {});
+          assert.equal(fake.CreateSessionOptions.enableConfigDiscovery, false);
+          assert.equal(fake.CreateSessionOptions.state?.enableCrossSessionStore, false);
+          assert.equal(fake.CreateSessionOptions.skills?.enabled, true);
+          assert.equal(fake.CreateSessionOptions.skills?.disabledSkills, undefined);
+          assert.deepEqual(fake.CreateSessionOptions.skills?.includedBuiltinSkills, []);
+          assert.deepEqual(fake.CreateSessionOptions.skills?.directories, expectedSingle.skillDirectories);
+          assert.deepEqual(fake.CreateSessionOptions.plugins?.directories, []);
+          assert.deepEqual(fake.CreateSessionOptions.instructions?.directories, []);
+          const firstWorkingDirectory = fake.CreateSessionOptions.workingDirectory;
           assert.ok(firstWorkingDirectory);
           assert.deepEqual((await service.generateChat(prompt, "model-live")).story, story);
           assert.equal(fake.createdSessions, 2);
@@ -872,20 +872,20 @@ test("session settings isolate generation to one description and a fixed schema"
           assert.equal((await service.check()).ready, true);
 
           await service.generateDescriptionChat("Draft a chat.", "model-live");
-          assert.deepEqual(fake.sessionConfigs[0]?.tools, []);
-          assert.deepEqual(fake.sessionConfigs[0]?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
-          assert.equal(fake.sessionConfigs[0]?.agent, undefined);
-          assert.equal(fake.sessionConfigs[0]?.enableSkills, false);
+          assert.deepEqual(fake.sessionConfigs[0]?.tools?.definitions, []);
+          assert.deepEqual(fake.sessionConfigs[0]?.tools?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+          assert.equal(fake.sessionConfigs[0]?.agents?.selected, undefined);
+          assert.equal(fake.sessionConfigs[0]?.skills?.enabled, false);
 
           await service.generateChat(prompt, "model-live");
-          assert.deepEqual(fake.sessionConfigs[1]?.tools, [browserTool]);
-          assert.deepEqual(fake.sessionConfigs[1]?.availableTools, ["custom:browser_snapshot"]);
-          assert.deepEqual(fake.sessionConfigs[1]?.excludedTools, ["builtin:*", "mcp:*"]);
-          assert.equal(fake.sessionConfigs[1]?.agent, "demo");
-          assert.equal(fake.sessionConfigs[1]?.enableSkills, true);
-          assert.deepEqual(fake.sessionConfigs[1]?.customAgents?.[0]?.skills, ["demo-story-a2ui", "demo-shared-browser"]);
+          assert.deepEqual(fake.sessionConfigs[1]?.tools?.definitions, [browserTool]);
+          assert.deepEqual(fake.sessionConfigs[1]?.tools?.availableTools, ["custom:browser_snapshot"]);
+          assert.deepEqual(fake.sessionConfigs[1]?.tools?.excludedTools, ["builtin:*", "mcp:*"]);
+          assert.equal(fake.sessionConfigs[1]?.agents?.selected, "demo");
+          assert.equal(fake.sessionConfigs[1]?.skills?.enabled, true);
+          assert.deepEqual(fake.sessionConfigs[1]?.agents?.definitions?.[0]?.skills, ["demo-story-a2ui", "demo-shared-browser"]);
           const demoBrowserSkill = await readFile(
-            path.join(fake.sessionConfigs[1]!.skillDirectories![1]!, "SKILL.md"),
+            path.join(fake.sessionConfigs[1]!.skills?.directories![1]!, "SKILL.md"),
             "utf8"
           );
           assert.match(demoBrowserSkill, /Use browser tools only when the author asks/iu);
@@ -897,17 +897,17 @@ test("session settings isolate generation to one description and a fixed schema"
             editions: [{ editionId: "edition-1", story: generatedStory }]
           };
           await service.generateChatBatch(batchPrompt, "model-live");
-          assert.deepEqual(fake.sessionConfigs[2]?.availableTools, ["custom:browser_snapshot"]);
-          assert.equal(fake.sessionConfigs[2]?.agent, "demo");
-          assert.equal(fake.sessionConfigs[2]?.enableSkills, true);
-          assert.deepEqual(fake.sessionConfigs[2]?.customAgents?.[0]?.skills, ["demo-shared-browser"]);
+          assert.deepEqual(fake.sessionConfigs[2]?.tools?.availableTools, ["custom:browser_snapshot"]);
+          assert.equal(fake.sessionConfigs[2]?.agents?.selected, "demo");
+          assert.equal(fake.sessionConfigs[2]?.skills?.enabled, true);
+          assert.deepEqual(fake.sessionConfigs[2]?.agents?.definitions?.[0]?.skills, ["demo-shared-browser"]);
 
           await service.generate("A project description.", "model-live");
-          assert.deepEqual(fake.sessionConfigs[3]?.tools, []);
-          assert.deepEqual(fake.sessionConfigs[3]?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
-          assert.equal(fake.sessionConfigs[3]?.agent, undefined);
-          assert.equal(fake.sessionConfigs[3]?.enableSkills, false);
-          assert.deepEqual(fake.sessionConfigs[3]?.disabledSkills, ["*"]);
+          assert.deepEqual(fake.sessionConfigs[3]?.tools?.definitions, []);
+          assert.deepEqual(fake.sessionConfigs[3]?.tools?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+          assert.equal(fake.sessionConfigs[3]?.agents?.selected, undefined);
+          assert.equal(fake.sessionConfigs[3]?.skills?.enabled, false);
+          assert.deepEqual(fake.sessionConfigs[3]?.skills?.disabledSkills, ["*"]);
           const m1Instructions = fake.sessionConfigs[3]?.systemMessage;
           assert.equal(m1Instructions?.mode, "customize");
           if (m1Instructions?.mode === "customize") {
@@ -953,17 +953,17 @@ test("session settings isolate generation to one description and a fixed schema"
           assert.equal(fake.prompt, formatAgentTaskSendPrompt(expectedBatch.taskInstructions, prompt));
           assert.equal(fake.schema, generatedChatBatchResponseSchema);
           assert.equal(fake.createdSessions, 1);
-          assert.ok(fake.sessionConfig);
-          if (fake.sessionConfig.systemMessage?.mode === "customize") {
-            assert.equal(fake.sessionConfig.systemMessage.content, expectedBatch.systemInstructions);
+          assert.ok(fake.CreateSessionOptions);
+          if (fake.CreateSessionOptions.systemMessage?.mode === "customize") {
+            assert.equal(fake.CreateSessionOptions.systemMessage.content, expectedBatch.systemInstructions);
           }
-          assert.equal(fake.sessionConfig.agent, "demo");
-          assert.deepEqual(fake.sessionConfig.availableTools, []);
-          assert.deepEqual(fake.sessionConfig.mcpServers, {});
-          assert.equal(fake.sessionConfig.enableSessionStore, false);
-          assert.equal(fake.sessionConfig.enableSkills, false);
-          assert.deepEqual(fake.sessionConfig.disabledSkills, ["*"]);
-          assert.equal("attachments" in fake.sessionConfig, false);
+          assert.equal(fake.CreateSessionOptions.agents?.selected, "demo");
+          assert.deepEqual(fake.CreateSessionOptions.tools?.availableTools, []);
+          assert.deepEqual(fake.CreateSessionOptions.mcp?.servers, {});
+          assert.equal(fake.CreateSessionOptions.state?.enableCrossSessionStore, false);
+          assert.equal(fake.CreateSessionOptions.skills?.enabled, false);
+          assert.deepEqual(fake.CreateSessionOptions.skills?.disabledSkills, ["*"]);
+          assert.equal("attachments" in fake.CreateSessionOptions, false);
         } finally {
           await service.stop();
           await testDirectory.cleanup();
@@ -1206,21 +1206,21 @@ test("session settings isolate generation to one description and a fixed schema"
           await testDirectory.cleanup();
         }
       });
-      assert.equal(fake.sessionConfig.systemMessage.content, draftInstructions);
+      assert.equal(fake.CreateSessionOptions.systemMessage.content, draftInstructions);
     }
-    assert.equal(fake.sessionConfig.enableSkills, false);
-    assert.deepEqual(fake.sessionConfig.hookDirectories, []);
-    assert.deepEqual(fake.sessionConfig.instructionDirectories, []);
-    assert.deepEqual(fake.sessionConfig.pluginDirectories, []);
-    assert.deepEqual(fake.sessionConfig.additionalDirectories, []);
-    assert.equal(fake.sessionConfig.skipCustomInstructions, true);
-    assert.equal(fake.sessionConfig.enableOnDemandInstructionDiscovery, false);
-    assert.equal(fake.sessionConfig.enableFileHooks, false);
-    assert.equal(fake.sessionConfig.enableHostGitOperations, false);
-    assert.equal(fake.sessionConfig.enableSessionStore, false);
-    assert.equal(fake.sessionConfig.skipEmbeddingRetrieval, true);
-    assert.equal(fake.sessionConfig.memory?.enabled, false);
-    assert.equal("attachments" in fake.sessionConfig, false);
+    assert.equal(fake.CreateSessionOptions.skills?.enabled, false);
+    assert.deepEqual(fake.CreateSessionOptions.hooks?.directories, []);
+    assert.deepEqual(fake.CreateSessionOptions.instructions?.directories, []);
+    assert.deepEqual(fake.CreateSessionOptions.plugins?.directories, []);
+    assert.deepEqual(fake.CreateSessionOptions.filesystem?.additionalDirectories, []);
+    assert.equal(fake.CreateSessionOptions.instructions?.skipCustomInstructions, true);
+    assert.equal(fake.CreateSessionOptions.instructions?.onDemandDiscovery, false);
+    assert.equal(fake.CreateSessionOptions.hooks?.enableRepositoryHooks, false);
+    assert.equal(fake.CreateSessionOptions.git?.enableHostGitOperations, false);
+    assert.equal(fake.CreateSessionOptions.state?.enableCrossSessionStore, false);
+    assert.equal(fake.CreateSessionOptions.state?.skipEmbeddingRetrieval, true);
+    assert.equal(fake.CreateSessionOptions.state?.memory?.enabled, false);
+    assert.equal("attachments" in fake.CreateSessionOptions, false);
     const sessionsDirectory = path.join(testDirectory.path, "copilot-m1", "sessions");
     assert.deepEqual(await readdir(sessionsDirectory), []);
   } finally {
@@ -1249,22 +1249,22 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
     assert.equal(fake.schema, welcomeProjectSetupResponseSchema);
     assert.deepEqual(result.a2uiMessages, []);
     assert.equal(result.message, "I have enough detail to set up the project.");
-    assert.equal(fake.sessionConfig?.model, "model-live");
-    assert.equal(fake.sessionConfig?.agent, "demo");
-    assert.equal(fake.sessionConfig?.customAgents?.[0]?.name, "demo");
-    assert.equal(fake.sessionConfig?.systemMessage?.content, expectedWelcome.systemInstructions);
-    assert.deepEqual(fake.sessionConfig?.availableTools, []);
-    assert.deepEqual(fake.sessionConfig?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
-    assert.deepEqual(fake.sessionConfig?.tools, []);
-    assert.deepEqual(fake.sessionConfig?.mcpServers, {});
-    assert.equal(fake.sessionConfig?.requestCanvasRenderer, false);
-    assert.equal(fake.sessionConfig?.enableSkills, false);
-    assert.deepEqual(fake.sessionConfig?.disabledSkills, ["*"]);
-    assert.equal(fake.sessionConfig?.enableSessionStore, false);
-    assert.equal(fake.sessionConfig?.enableConfigDiscovery, false);
-    assert.equal(fake.sessionConfig?.skipCustomInstructions, true);
-    assert.equal(fake.sessionConfig?.canvases, undefined);
-    assert.equal("attachments" in (fake.sessionConfig ?? {}), false);
+    assert.equal(fake.CreateSessionOptions?.model, "model-live");
+    assert.equal(fake.CreateSessionOptions?.agents?.selected, "demo");
+    assert.equal(fake.CreateSessionOptions?.agents?.definitions?.[0]?.name, "demo");
+    assert.equal(fake.CreateSessionOptions?.systemMessage?.content, expectedWelcome.systemInstructions);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.availableTools, []);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.definitions, []);
+    assert.deepEqual(fake.CreateSessionOptions?.mcp?.servers, {});
+    assert.equal(fake.CreateSessionOptions?.canvases?.requestRenderer, false);
+    assert.equal(fake.CreateSessionOptions?.skills?.enabled, false);
+    assert.deepEqual(fake.CreateSessionOptions?.skills?.disabledSkills, ["*"]);
+    assert.equal(fake.CreateSessionOptions?.state?.enableCrossSessionStore, false);
+    assert.equal(fake.CreateSessionOptions?.enableConfigDiscovery, false);
+    assert.equal(fake.CreateSessionOptions?.instructions?.skipCustomInstructions, true);
+    assert.equal(fake.CreateSessionOptions?.canvases?.definitions, undefined);
+    assert.equal("attachments" in (fake.CreateSessionOptions ?? {}), false);
     assert.equal(fake.sendCount, 1);
     assert.equal(fake.disconnectCount, 1);
 
@@ -1330,7 +1330,7 @@ test("Project chat resumes its bound SDK session after the service restarts", as
     assert.equal(fake.resumeConfigs[0]?.workingDirectory, originalDirectory);
     assert.equal(fake.resumeConfigs[0]?.model, fake.sessionConfigs[0]?.model);
     assert.deepEqual(fake.resumeConfigs[0]?.tools, fake.sessionConfigs[0]?.tools);
-    assert.deepEqual(fake.resumeConfigs[0]?.openCanvases, []);
+    assert.deepEqual(fake.resumeConfigs[0]?.canvases?.open, []);
   } finally {
     await first.stop();
     await second.stop();
@@ -1396,9 +1396,9 @@ test("Project reopening restores the SDK Canvas and its local editor identity wi
       metadata, second, new AgentTasksAdapter(second, metadata), store.getOpenProjectContext(), () => true,
     );
     assert.equal(loaded.resumeError, undefined);
-    assert.deepEqual(fake.resumeConfigs[0]?.openCanvases, [snapshot]);
-    assert.equal(fake.resumeConfigs[0]?.agent, "demo");
-    assert.deepEqual(fake.resumeConfigs[0]?.availableTools, fake.sessionConfigs[0]?.availableTools);
+    assert.deepEqual(fake.resumeConfigs[0]?.canvases?.open, [snapshot]);
+    assert.equal(fake.resumeConfigs[0]?.agents?.selected, "demo");
+    assert.deepEqual(fake.resumeConfigs[0]?.tools?.availableTools, fake.sessionConfigs[0]?.tools?.availableTools);
     assert.equal(fake.sendCount, 1);
     await second.selectEditionCanvasItem("editor-one", result.candidate.projectVersion, "edition-1", "cue-1");
     await second.closeEditionCanvas("editor-one");
@@ -1464,8 +1464,8 @@ test("description draft reaches the fake SDK as description-only and returns a t
     assert.equal(fake.schema, generatedChatResponseSchema);
     assert.equal(result.details.prompt, fake.prompt);
     assert.equal(result.details.instructions, descriptionChatInstructions);
-    assert.equal(fake.sessionConfig?.model, "model-live");
-    assert.deepEqual(fake.sessionConfig?.availableTools, []);
+    assert.equal(fake.CreateSessionOptions?.model, "model-live");
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.availableTools, []);
     assert.deepEqual(result.candidate.story, story);
     assert.equal(result.candidate.requestId, result.details.requestId);
     assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
@@ -1519,7 +1519,7 @@ test("fake SDK chat Send decodes strict JSON-string A2UI and preserves exact mes
     assert.match(result.details.instructions, /Agent: Demo \(demo\)/);
     assert.match(result.details.instructions, /Skills: demo-story-a2ui/);
     assert.match(result.details.instructions, /message, story and a2uiMessages/);
-    const a2uiSkillText = await readFile(path.join(fake.sessionConfig!.skillDirectories![0]!, "SKILL.md"), "utf8");
+    const a2uiSkillText = await readFile(path.join(fake.CreateSessionOptions!.skills?.directories![0]!, "SKILL.md"), "utf8");
     assert.match(a2uiSkillText, /JSON-encoded A2UI/);
     assert.deepEqual(result.candidate.story, story);
     assert.equal(result.candidate.a2uiUnavailable, undefined);
@@ -1556,9 +1556,9 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
 
     assert.equal(fake.createdSessions, 1);
     assert.equal(fake.sendCount, 1);
-    assert.equal(fake.sessionConfig?.requestCanvasRenderer, false);
-    assert.equal(fake.sessionConfig?.canvases?.length, 1);
-    assert.equal(fake.sessionConfig?.canvasProvider?.id, sdkCanvasProvider.id);
+    assert.equal(fake.CreateSessionOptions?.canvases?.requestRenderer, false);
+    assert.equal(fake.CreateSessionOptions?.canvases?.definitions?.length, 1);
+    assert.equal(fake.CreateSessionOptions?.canvases?.provider?.id, sdkCanvasProvider.id);
     assert.equal(fake.disconnected, false);
 
     const opened = await service.openEditionCanvas(
@@ -1660,7 +1660,7 @@ test("canvas owner retirement keeps its deadline for a later Chat request", asyn
     t.mock.timers.enable({ apis: ["setTimeout"] });
     assert.equal((await service.check()).ready, true);
     const first = await chat.sendMessage("Review this edition.", "edition-1", "model-live");
-    const previousCanvas = fake.sessionConfigs[0]?.canvases?.[0];
+    const previousCanvas = fake.sessionConfigs[0]?.canvases?.definitions?.[0];
     const previousWorkingDirectory = fake.sessionConfigs[0]?.workingDirectory;
     assert.ok(previousCanvas);
     assert.ok(previousWorkingDirectory);
@@ -1692,6 +1692,7 @@ test("canvas owner retirement keeps its deadline for a later Chat request", asyn
     assert.equal(fake.disconnected, true);
     await access(previousSessionRoot);
     await assert.rejects(async () => previousCanvas.open({
+      session: {} as never,
       sessionId: "fake-session-1",
       extensionId: sdkCanvasProvider.id,
       canvasId: editionEditorCanvasId,
@@ -1755,7 +1756,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     await service.check();
     const sending = chat.sendMessage("Review this edition.", "edition-1", "model-live");
     await listStarted;
-    const canvas = fake.sessionConfig?.canvases?.[0];
+    const canvas = fake.CreateSessionOptions?.canvases?.definitions?.[0];
     assert.ok(canvas);
     let abortCallbackWasStale = false;
     let markAbortActionFinished!: () => void;
@@ -1765,6 +1766,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     fake.abortAction = async () => {
       try {
         await canvas.open({
+          session: {} as never,
           sessionId: "fake-session-1",
           extensionId: sdkCanvasProvider.id,
           canvasId: editionEditorCanvasId,
@@ -1783,6 +1785,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     assert.equal(abortCallbackWasStale, true);
     await assert.rejects(async () => {
       await canvas.open({
+        session: {} as never,
         sessionId: "fake-session-1",
         extensionId: sdkCanvasProvider.id,
         canvasId: editionEditorCanvasId,
@@ -1822,7 +1825,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     await service.check();
     const sending = chat.sendMessage("Review this edition.", "edition-1", "model-live");
     await listStarted;
-    const canvas = fake.sessionConfig?.canvases?.[0];
+    const canvas = fake.CreateSessionOptions?.canvases?.definitions?.[0];
     assert.ok(canvas);
     let abortCallbackWasStale = false;
     let markAbortActionFinished!: () => void;
@@ -1832,6 +1835,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     fake.abortAction = async () => {
       try {
         await canvas.open({
+          session: {} as never,
           sessionId: "fake-session-1",
           extensionId: sdkCanvasProvider.id,
           canvasId: editionEditorCanvasId,
@@ -1855,6 +1859,7 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
     assert.equal(abortCallbackWasStale, true);
     await assert.rejects(async () => {
       await canvas.open({
+        session: {} as never,
         sessionId: "fake-session-1",
         extensionId: sdkCanvasProvider.id,
         canvasId: editionEditorCanvasId,
@@ -1917,7 +1922,7 @@ test("ChatService dispatches browser navigation through the shared browser tool 
 
     assert.equal(address, "https://next.example.test/");
     assert.deepEqual(fake.toolResults, ["Opened https://next.example.test. Title: Shared page"]);
-    assert.ok(fake.sessionConfig?.tools?.some(({ name }) => name === "browser_navigate"));
+    assert.ok(fake.CreateSessionOptions?.tools?.definitions?.some(({ name }) => name === "browser_navigate"));
     assert.equal(candidate.story.cues[0]?.id, "generated-cue");
   } finally {
     await browserControl.stop();
@@ -1998,13 +2003,13 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.models = [
-    modelInfo("auto", "Auto", "enabled"),
-    modelInfo(" AUTO ", "Automatic", "enabled"),
-    modelInfo("router", "Router", "enabled"),
-    modelInfo("router-entry", "Auto", "enabled"),
-    modelInfo("model-live", "Live model", "enabled"),
-    modelInfo("disabled-model", "Disabled model", "disabled"),
-    modelInfo("unconfigured-model", "Unconfigured model", "unconfigured")
+    Model("auto", "Auto", "enabled"),
+    Model(" AUTO ", "Automatic", "enabled"),
+    Model("router", "Router", "enabled"),
+    Model("router-entry", "Auto", "enabled"),
+    Model("model-live", "Live model", "enabled"),
+    Model("disabled-model", "Disabled model", "disabled"),
+    Model("unconfigured-model", "Unconfigured model", "unconfigured")
   ];
   const service = new CopilotService(testDirectory.path, () => fake);
   try {
@@ -2027,7 +2032,7 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
     }
     assert.equal(fake.createdSessions, 0);
     await service.generate("Description.", status.models[0]!.id);
-    assert.equal(fake.sessionConfig?.model, "model-live");
+    assert.equal(fake.CreateSessionOptions?.model, "model-live");
 
     await assert.rejects(
       () => service.generate("Description.", "disabled-model"),
@@ -2044,9 +2049,9 @@ test("model discovery includes only models with native structured output support
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.models = [
-    modelInfo("claude-sonnet", "Claude Sonnet"),
+    Model("claude-sonnet", "Claude Sonnet"),
     {
-      ...modelInfo("structured-false", "Structured false"),
+      ...Model("structured-false", "Structured false"),
       capabilities: {
         supports: {
           vision: false,
@@ -2055,9 +2060,9 @@ test("model discovery includes only models with native structured output support
         },
         limits: { max_context_window_tokens: 10000 }
       }
-    } as unknown as ModelInfo,
+    } as unknown as Model,
     {
-      ...modelInfo("structured-omitted", "Structured omitted"),
+      ...Model("structured-omitted", "Structured omitted"),
       capabilities: {
         supports: { vision: false, reasoningEffort: false },
         limits: { max_context_window_tokens: 10000 }
@@ -2066,7 +2071,7 @@ test("model discovery includes only models with native structured output support
     {
       id: "capabilities-omitted",
       name: "Capabilities omitted"
-    } as ModelInfo
+    } as Model
   ];
   const service = new CopilotService(testDirectory.path, () => fake);
   try {
@@ -2087,7 +2092,7 @@ test("model discovery reports no models when native structured output is unavail
   const fake = new FakeClient();
   fake.models = [
     {
-      ...modelInfo("gemini-4-argon", "Gemini 4 Argon"),
+      ...Model("gemini-4-argon", "Gemini 4 Argon"),
       capabilities: {
         supports: { vision: true, reasoningEffort: true },
         limits: { max_context_window_tokens: 10000 }
@@ -2096,7 +2101,7 @@ test("model discovery reports no models when native structured output is unavail
     {
       id: "missing-capabilities",
       name: "Missing capabilities"
-    } as ModelInfo
+    } as Model
   ];
   const service = new CopilotService(testDirectory.path, () => fake);
   try {
@@ -2157,7 +2162,7 @@ test("readiness Retry retires a no-model client before it loads a fresh catalog"
   const directory = await makeTestDirectory();
   const first = new FakeClient();
   const second = new FakeClient();
-  first.models = [modelInfo("auto", "Auto")];
+  first.models = [Model("auto", "Auto")];
   let factoryCalls = 0;
   const service = new CopilotService(directory.path, () => [first, second][factoryCalls++]!);
   try {
@@ -2196,7 +2201,7 @@ test("readiness timeout ignores a late model catalog", async () => {
 test("a stalled runtime retirement blocks replacement startup after the deadline", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
-  fake.models = [modelInfo("auto", "Auto")];
+  fake.models = [Model("auto", "Auto")];
   const stopStarted = deferred();
   const stopGate = deferred();
   let factoryCalls = 0;
@@ -2206,7 +2211,7 @@ test("a stalled runtime retirement blocks replacement startup after the deadline
   }, undefined, undefined, 1_000);
   try {
     assert.equal((await service.check()).state, "no-models");
-    fake.models = [modelInfo("model-live", "Live model")];
+    fake.models = [Model("model-live", "Live model")];
     fake.stopGate = stopGate.promise;
     fake.stopStarted = stopStarted.resolve;
     const retry = service.retryCheck();
@@ -2270,9 +2275,9 @@ class AccountingFixtureClient extends FakeClient {
   accountingStarted: (() => void) | undefined;
   accountingGate: Promise<void> | undefined;
   accountingCalls = 0;
-  onAccountingSession: ((config: SessionConfig) => Promise<void>) | undefined;
+  onAccountingSession: ((config: CreateSessionOptions) => Promise<void>) | undefined;
 
-  override async createSession(config: SessionConfig): Promise<DraftSession> {
+  override async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     if (config.sessionId) {
       this.accountingCalls += 1;
       this.accountingStarted?.();
@@ -2377,14 +2382,14 @@ test("ready Welcome usage creates one bound zero-turn session and cleans only it
     assert.deepEqual(fake.quotaCalls, ["selection-A"]);
     assert.equal(fake.accountingCalls, 1);
     assert.equal(fake.sendCount, 0);
-    const config = fake.sessionConfig!;
+    const config = fake.CreateSessionOptions!;
     assert.match(config.sessionId!, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(config.tools, []);
-    assert.deepEqual(config.availableTools, []);
+    assert.deepEqual(config.tools?.definitions, []);
+    assert.deepEqual(config.tools?.availableTools, []);
     assert.equal(config.enableConfigDiscovery, false);
-    assert.equal(config.enableSessionStore, false);
-    assert.deepEqual(config.infiniteSessions, { enabled: false });
-    assert.equal(config.requestCanvasRenderer, false);
+    assert.equal(config.state?.enableCrossSessionStore, false);
+    assert.deepEqual(config.state?.infiniteSessions, { enabled: false });
+    assert.equal(config.canvases?.requestRenderer, false);
     assert.deepEqual(fake.workEntries, []);
     assert.equal(path.dirname(path.dirname(config.configDirectory!)), path.dirname(config.workingDirectory!));
     assert.equal(path.basename(config.configDirectory!), config.sessionId);
@@ -2399,7 +2404,7 @@ test("ready Welcome usage creates one bound zero-turn session and cleans only it
     assert.equal((await service.getUsage(false)).state, "available");
     assert.equal(fake.disconnectCount, 1);
     assert.equal((await service.getUsage(true)).state, "available");
-    assert.notEqual(fake.sessionConfig!.configDirectory, config.configDirectory);
+    assert.notEqual(fake.CreateSessionOptions!.configDirectory, config.configDirectory);
     assert.equal(fake.accountingCalls, 2);
     await waitForUsageCleanup(async () => {
       try { await access(lock); return false; } catch { return true; }
@@ -3088,12 +3093,12 @@ test("Auto-only inventory has no default, and SDK model failures expose only a p
   const fake = new FakeClient();
   const service = new CopilotService(directory.path, () => fake);
   try {
-    fake.models = [modelInfo("auto", "Auto")];
+    fake.models = [Model("auto", "Auto")];
     const empty = await service.check();
     assert.equal(empty.ready, false);
     assert.deepEqual(empty.models, []);
     assert.match(empty.message, /Auto is not supported/);
-    fake.models = [modelInfo("model-live", "Live model")];
+    fake.models = [Model("model-live", "Live model")];
     await service.retryCheck();
     fake.generationError = new Error("Execution failed: 400 The requested model is not supported. Request ID: private-id");
     await assert.rejects(() => service.generate("Description.", "model-live"), {
@@ -3297,27 +3302,27 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
     assert.equal(fake.sendCount, 1);
     assert.equal(fake.prompt, formatAgentTaskSendPrompt(expectedPackChat.taskInstructions, request));
     assert.equal(fake.schema, packChatResponseSchemaV1);
-    assert.equal(fake.sessionConfig?.agent, "pack-component");
-    assert.equal(fake.sessionConfig?.customAgents?.[0]?.name, "pack-component");
-    assert.equal(fake.sessionConfig?.systemMessage?.content, expectedPackChat.systemInstructions);
-    assert.equal(fake.sessionConfig?.enableSkills, true);
-    assert.deepEqual(fake.sessionConfig?.customAgents?.[0]?.skills, [
+    assert.equal(fake.CreateSessionOptions?.agents?.selected, "pack-component");
+    assert.equal(fake.CreateSessionOptions?.agents?.definitions?.[0]?.name, "pack-component");
+    assert.equal(fake.CreateSessionOptions?.systemMessage?.content, expectedPackChat.systemInstructions);
+    assert.equal(fake.CreateSessionOptions?.skills?.enabled, true);
+    assert.deepEqual(fake.CreateSessionOptions?.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-component-document",
       "pack-component-extract",
       "pack-component-fidelity-audit",
     ]);
     assert.match(
-      fake.sessionConfig?.customAgents?.[0]?.prompt ?? "",
+      fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "",
       /A short request.*without requiring the author|Default build contract|Capture every required viewport/u,
     );
-    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /desktop-100.*desktop-125/u);
-    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /automatic\s+masking/u);
-    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /below 1%/u);
-    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /state and profile result as a percentage/u);
-    assert.match(fake.sessionConfig?.customAgents?.[0]?.prompt ?? "", /selected or referenced Icon Pack/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /desktop-100.*desktop-125/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /automatic\s+masking/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /below 1%/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /state and profile result as a percentage/u);
+    assert.match(fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "", /selected or referenced Icon Pack/u);
     assert.match(
-      fake.sessionConfig?.customAgents?.[0]?.prompt ?? "",
+      fake.CreateSessionOptions?.agents?.definitions?.[0]?.prompt ?? "",
       /Never publish, declare rights, accept terms, grant permissions, or navigate/u,
     );
     assert.match(expectedPackChat.taskInstructions, /short build request is enough/iu);
@@ -3444,22 +3449,22 @@ test("Pack Chat receives browser tools only after the author shares a page", asy
       "model-live",
       new AbortController().signal,
     );
-    assert.deepEqual(fake.sessionConfig?.tools?.map((tool) => tool.name), [browserTool.name]);
-    assert.equal(fake.sessionConfig?.tools?.[0]?.description, browserTool.description);
-    assert.deepEqual(fake.sessionConfig?.availableTools, ["custom:browser_snapshot"]);
-    assert.deepEqual(fake.sessionConfig?.customAgents?.[0]?.skills, [
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.definitions?.map((tool) => tool.name), [browserTool.name]);
+    assert.equal(fake.CreateSessionOptions?.tools?.definitions?.[0]?.description, browserTool.description);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.availableTools, ["custom:browser_snapshot"]);
+    assert.deepEqual(fake.CreateSessionOptions?.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-icon-target",
       "pack-website-target",
       "pack-shared-browser",
     ]);
-    assert.equal(fake.sessionConfig?.skillDirectories?.length, 4);
+    assert.equal(fake.CreateSessionOptions?.skills?.directories?.length, 4);
     const browserSkill = await readFile(
-      path.join(fake.sessionConfig!.skillDirectories!.at(-1)!, "SKILL.md"),
+      path.join(fake.CreateSessionOptions!.skills?.directories!.at(-1)!, "SKILL.md"),
       "utf8",
     );
     assert.match(browserSkill, /Use browser_snapshot/u);
-    assert.doesNotMatch(fake.sessionConfig?.systemMessage?.content ?? "", /Keep the existing story-editing task/u);
+    assert.doesNotMatch(fake.CreateSessionOptions?.systemMessage?.content ?? "", /Keep the existing story-editing task/u);
 
     copilot.setBrowserToolsProvider(() => []);
     fake.chatResponse = { message: "The Pack is ready.", changeSet: null };
@@ -3469,9 +3474,9 @@ test("Pack Chat receives browser tools only after the author shares a page", asy
       [],
       new AbortController().signal,
     );
-    assert.deepEqual(fake.sessionConfig?.tools, []);
-    assert.deepEqual(fake.sessionConfig?.availableTools, []);
-    assert.deepEqual(fake.sessionConfig?.customAgents?.[0]?.skills, [
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.definitions, []);
+    assert.deepEqual(fake.CreateSessionOptions?.tools?.availableTools, []);
+    assert.deepEqual(fake.CreateSessionOptions?.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-component-document",
       "pack-component-extract",
@@ -4058,7 +4063,7 @@ test("Pack icon chat sends a response grammar budget that leaves room for its to
       "model-live",
       new AbortController().signal,
     );
-    const tools = fake.sessionConfig?.tools ?? [];
+    const tools = fake.sessionConfigs.at(-1)?.tools?.definitions ?? [];
     assert.ok(tools.length > 0);
     assert.equal(fake.responseGrammarBudget, responseGrammarBudget(tools));
     const wire = strictResponseSchema(packIconChatResponseSchemaV2, fake.responseGrammarBudget).toJSONSchema();
@@ -4483,10 +4488,10 @@ test("Demo and Pack expose the same Canvas tool names and outer action schema", 
       await copilot.check();
       fake.chatResponse = { message: "Demo target ready.", a2uiMessages: [] };
       await copilot.generateWelcomeProject("Create a demo", "model-live");
-      const names = fake.sessionConfig?.tools?.map((tool) => tool.name) ?? [];
+      const names = fake.CreateSessionOptions?.tools?.definitions?.map((tool) => tool.name) ?? [];
       assert.ok(names.includes("browser_open_tab"));
       assert.ok(names.includes("browser_list_tabs"));
-      const opener = fake.sessionConfig?.tools?.find((tool) => tool.name === "browser_open_tab");
+      const opener = fake.CreateSessionOptions?.tools?.definitions?.find((tool) => tool.name === "browser_open_tab");
       assert.ok(opener?.handler);
       await opener.handler({ url: "https://demo.test/" }, {} as never);
       assert.equal(opened, true);
@@ -4880,7 +4885,7 @@ test("model vendor groups use only the explicit ID-prefix table, never display n
     ["custom-model", "Other"], ["openai-model", "Other"], ["o-model", "Other"],
     ["vendor/gpt-6", "Other"]
   ] as const;
-  fake.models = cases.map(([id]) => modelInfo(id, "GPT Anthropic Microsoft"));
+  fake.models = cases.map(([id]) => Model(id, "GPT Anthropic Microsoft"));
   const service = new CopilotService(directory.path, () => fake);
   try {
     const status = await service.check();
@@ -5169,7 +5174,7 @@ test("invalid structured model output is rejected without returning a partial st
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.createSession = async (config) => {
-    fake.sessionConfig = config;
+    fake.CreateSessionOptions = config;
     fake.workEntries = await readdir(config.workingDirectory ?? "");
     return {
       sendAndWait: async () => ({
@@ -5222,7 +5227,7 @@ test("Pack intake enables compaction inside the session folder and logs one line
     await copilot.check();
     await copilot.generatePackIntakeResponse(
       JSON.stringify({ message: "Inspect the page." }), "model-live", new AbortController().signal);
-    assert.deepEqual(fake.sessionConfig?.infiniteSessions, { enabled: true });
+    assert.deepEqual(fake.CreateSessionOptions?.state?.infiniteSessions, { enabled: true });
     assert.equal(emitToolCall, undefined);
     const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
     let entries: Record<string, unknown>[] = [];
@@ -5330,5 +5335,160 @@ test("Pack parent turn retains its live agentTaskSession after completion until 
   } finally {
     await copilot.stop();
     await directory.cleanup();
+  }
+});
+
+test("Lane 7 programmaticToolCalling stays off by default, enables on Pack Chat creation and cold resume when opted in, and enforces host allowlist", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const prevEnv = process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING;
+  delete process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING;
+
+  const packBuildTool: Tool = {
+    name: "pack_build",
+    description: "Build pack",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => "built",
+  };
+  const snapshotTool: Tool = {
+    name: "browser_snapshot",
+    description: "Snapshot",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => "snapshot-ok",
+  };
+
+  fake.chatResponse = {
+    message: "Pack ready.",
+    a2uiMessages: [],
+    changeSet: null,
+  };
+
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => [packBuildTool, snapshotTool]);
+  try {
+    await copilot.check();
+
+    // Default: programmaticToolCalling must be off.
+    await copilot.generatePackChatResponse("Inspect pack", "model-live", [], new AbortController().signal);
+    assert.deepEqual(fake.sessionConfigs.at(-1)?.tools?.programmaticToolCalling, { enabled: false });
+
+    // Explicit Lane 7 experiment switch: enabled on creation and enforced before dispatch.
+    process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING = "1";
+    await copilot.generateIconPackChatResponse("Build pack", "model-live", new AbortController().signal);
+    const createdConfig = fake.sessionConfigs.at(-1)!;
+    assert.deepEqual(createdConfig.tools?.programmaticToolCalling, { enabled: true });
+
+    // Simulate run_program child dispatch via tool.execution_start with programToolCallId.
+    const onEvent = createdConfig.events?.onEvent;
+    assert.ok(onEvent);
+    onEvent({
+      id: "evt-1",
+      type: "tool.execution_start",
+      timestamp: new Date().toISOString(),
+      parentId: null,
+      data: {
+        toolCallId: "child-mutating-1",
+        toolName: "pack_build",
+        programToolCallId: "prog-1",
+      },
+    } as never);
+    const guardedBuild = createdConfig.tools?.definitions?.find((t) => t.name === "pack_build");
+    assert.ok(guardedBuild?.handler);
+    await assert.rejects(
+      async () => {
+        await guardedBuild!.handler!({}, {
+          sessionId: "s1",
+          toolCallId: "child-mutating-1",
+          toolName: "pack_build",
+          arguments: {},
+        });
+      },
+      /must be called directly, not from run_program/,
+    );
+
+    onEvent({
+      id: "evt-2",
+      type: "tool.execution_start",
+      timestamp: new Date().toISOString(),
+      parentId: null,
+      data: {
+        toolCallId: "child-read-1",
+        toolName: "browser_snapshot",
+        programToolCallId: "prog-1",
+      },
+    } as never);
+    const guardedSnapshot = createdConfig.tools?.definitions?.find((t) => t.name === "browser_snapshot");
+    assert.equal(
+      await guardedSnapshot!.handler!({}, {
+        sessionId: "s1",
+        toolCallId: "child-read-1",
+        toolName: "browser_snapshot",
+        arguments: {},
+      }),
+      "snapshot-ok",
+    );
+
+    // Cold resume re-supplies tools.programmaticToolCalling.enabled.
+    const opts = sessionOptions(
+      "model-live",
+      directory.path,
+      directory.path,
+      "inst",
+      undefined,
+      undefined,
+      [snapshotTool],
+      undefined,
+      undefined,
+      true,
+    );
+    assert.deepEqual(opts.tools?.programmaticToolCalling, { enabled: true });
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING;
+    } else {
+      process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING = prevEnv;
+    }
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("packaged runtime config uses explicit extraResources and rejects missing or tampered staged files", async () => {
+  const pkg = JSON.parse(await readFile(path.resolve("package.json"), "utf8")) as {
+    build: {
+      extraResources: Array<{ from: string; to: string }>;
+      asarUnpack: string[];
+    };
+  };
+  assert.ok(
+    pkg.build.extraResources.some(
+      (entry) => entry.from === "dist/copilot-runtime/win32-x64" && entry.to === "copilot-runtime/win32-x64",
+    ),
+    "package.json build.extraResources must explicitly stage dist/copilot-runtime/win32-x64",
+  );
+  assert.ok(pkg.build.asarUnpack.includes("node_modules/@microsoft/copilot-sdk/**/*"));
+
+  const { PINNED_RUNTIME_FILES, verifyRuntimeDirectory } = await import(
+    // @ts-expect-error ESM script without .d.ts
+    "../scripts/prepare-vendored-copilot-sdk.mjs"
+  ) as {
+    PINNED_RUNTIME_FILES: Record<string, string>;
+    verifyRuntimeDirectory: (dir: string) => void;
+  };
+  const tempDir = await makeTestDirectory();
+  try {
+    assert.throws(
+      () => verifyRuntimeDirectory(tempDir.path),
+      /Required Copilot runtime file .* is missing/,
+    );
+    for (const fileName of Object.keys(PINNED_RUNTIME_FILES)) {
+      await writeFile(path.join(tempDir.path, fileName), "tampered-content");
+    }
+    assert.throws(
+      () => verifyRuntimeDirectory(tempDir.path),
+      /failed SHA-256 verification/,
+    );
+  } finally {
+    await tempDir.cleanup();
   }
 });

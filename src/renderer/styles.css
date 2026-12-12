@@ -8747,6 +8747,70 @@ svg.empty-state-icon {
   font-weight: 500;
 }
 
+.custom-model-endpoint-group {
+  display: grid;
+  gap: var(--size20);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground1);
+}
+
+.custom-model-endpoint-group > .custom-model-row {
+  padding: var(--size80) 0 var(--size80) var(--size160);
+  border-top: 1px solid var(--colorNeutralStroke2);
+}
+
+.custom-model-endpoint-group .settings-row-control > .section-actions {
+  max-width: 360px;
+}
+
+.custom-model-endpoint-form {
+  display: grid;
+  gap: var(--size160);
+  margin-top: var(--size80);
+  padding: var(--size160);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground2);
+}
+
+.custom-model-endpoint-form > h4,
+.custom-model-endpoint-form > h5 {
+  margin: 0;
+  font-size: var(--fontSizeBody);
+  line-height: var(--lineHeightBody);
+  font-weight: 600;
+}
+
+.custom-model-endpoint-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--size120) var(--size160);
+}
+
+.custom-model-endpoint-model-form {
+  display: grid;
+  gap: var(--size80);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.custom-model-remove-confirmation {
+  display: grid;
+  gap: var(--size80);
+  padding: var(--size120);
+  border: 1px solid var(--colorStatusWarningForeground1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorStatusWarningBackground1);
+}
+
+.custom-model-remove-confirmation > p {
+  margin: 0;
+}
+
 .settings-row-label {
   margin: 0;
   font-size: var(--fontSizeBody);
@@ -9305,6 +9369,10 @@ svg.empty-state-icon {
     align-items: flex-start;
     flex-direction: column;
     gap: var(--size120);
+  }
+
+  .custom-model-endpoint-fields {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .settings-row-control {

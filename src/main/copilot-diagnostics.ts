@@ -344,6 +344,7 @@ export function copilotDiagnostic(
 export interface ToolCallDiagnostic {
   toolName: string;
   toolCallId?: string | undefined;
+  programToolCallId?: string | undefined;
   durationMs: number;
   success: boolean;
   errorCode?: string | undefined;
@@ -360,6 +361,7 @@ export function toolCallDiagnostic(
   const toolName = sanitizeDiagnosticIdentifier(call.toolName);
   const errorCode = sanitizeDiagnosticIdentifier(call.errorCode);
   const toolCallId = sanitizeDiagnosticIdentifier(call.toolCallId);
+  const programToolCallId = sanitizeDiagnosticIdentifier(call.programToolCallId);
   const error = typeof call.error === "string"
     ? sanitizePackChatActivityText(call.error, 300)
     : undefined;
@@ -378,6 +380,7 @@ export function toolCallDiagnostic(
     ...(modelId ? { modelId } : {}),
     toolName: toolName ?? "unknown",
     ...(toolCallId ? { toolCallId } : {}),
+    ...(programToolCallId ? { programToolCallId } : {}),
     durationMs: count(call.durationMs),
     success: call.success === true,
     ...(errorCode ? { errorCode } : {}),

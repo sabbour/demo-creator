@@ -22,7 +22,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { AgentCursorOverlay } from "./agent-cursor-overlay.js";
 import { CopilotService, isPendingOriginApprovalError } from "./copilot.js";
-import { CopilotClient } from "@github/copilot-sdk";
+import { CopilotClient } from "@microsoft/copilot-sdk";
 import {
   reportDiagnosticLoggingFailure,
   sanitizeCopilotUpstreamMessage,

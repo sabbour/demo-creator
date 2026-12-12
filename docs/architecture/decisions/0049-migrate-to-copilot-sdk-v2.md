@@ -1,6 +1,6 @@
 # ADR 0049: Migrate to Copilot SDK v2 and keep a separate runtime process
 
-**Status:** Proposed.
+**Status:** Accepted.
 
 ## Context
 
@@ -67,13 +67,19 @@ own connection.
   process remains after shutdown.
 - The repository has no `.npmrc` override. The effective npm mirror
   reported `2.0.8-preview.2` as latest and did not resolve `2.0.11`.
-  The public registry was not reachable from this environment. Ask the
-  mirror owner to sync `2.0.11` and its matching platform packages. If
-  policy permits, check the exact version from an approved environment
-  with `npm view @microsoft/copilot-sdk@2.0.11 version --registry=https://registry.npmjs.org/`.
-  Resolve the SDK and its platform packages through an approved registry,
-  lock their integrity values, and verify a clean install in continuous
-  integration before merging. Do not use the older preview as a substitute.
+  The public registry was not reachable from this environment. While the
+  mirror lacks `2.0.11`, Demo Creator vendors the `nodejs` package from
+  `https://github.com/microsoft/copilot-sdk` tag `v2.0.11` (commit
+  `fb287b4e21c276b3f44d5d6901538d323cd8a4cc`) under
+  `third-party/copilot-sdk/nodejs` with its upstream MIT license (keeping
+  upstream `package.json` `"version": "0.0.0-dev"` from tag `v2.0.11`) and
+  stages the pinned `1.0.124-3` Windows runtime from
+  `%LOCALAPPDATA%\copilot-sdk\cli\1.0.124-3` (SHA-256 verified on every
+  build) into `dist/copilot-runtime/win32-x64` via explicit
+  `build.extraResources` (`copilot-runtime/win32-x64`). Replace the
+  `file:third-party/copilot-sdk/nodejs` dependency with `"2.0.11"` and
+  lock its registry integrity values once the mirror syncs `2.0.11` and
+  its platform packages. Do not use the older preview as a substitute.
 - If rollout fails, turn off programmatic calling first. If v2 itself
   fails, restore the previous SDK, adapter, and packing rules together.
   Leave saved drafts unchanged; if an older runtime cannot resume a v2

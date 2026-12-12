@@ -1,4 +1,4 @@
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import type { BrowserOwnerToken } from "./browser-owner-adapters.js";
 import { componentCaptureToolNames } from "./component-capture-tools.js";
 

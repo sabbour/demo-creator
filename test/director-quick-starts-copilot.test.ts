@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import type { SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions } from "@microsoft/copilot-sdk";
 import type { DraftClient, DraftSession } from "../src/main/copilot.js";
 import { directorQuickStartInstructions } from "../src/main/director-quick-starts.js";
 import {
@@ -16,7 +16,7 @@ class UnusedSdkExport {}
 
 const rmCalls: string[] = [];
 
-moduleMock.module("@github/copilot-sdk", {
+moduleMock.module("@microsoft/copilot-sdk", {
   exports: {
     CopilotClient: class { constructor() { throw new Error("The real SDK client must not be used."); } },
     RuntimeConnection: { forStdio() { throw new Error("The SDK runtime must not be used."); } },
@@ -63,7 +63,7 @@ async function createHarness(options: {
 } = {}) {
   let disconnects = 0;
   let aborts = 0;
-  let createdConfig: SessionConfig | undefined;
+  let createdConfig: CreateSessionOptions | undefined;
   let sentPrompt: string | undefined;
   let sentSchema: { toJSONSchema(): Record<string, unknown>; parse(value: unknown): unknown } | undefined;
 
@@ -122,21 +122,21 @@ test("generateDirectorQuickStarts disables SDK built-in tools, sends generic gui
   const config = harness.createdConfig();
   assert.ok(config);
   assert.equal((config.systemMessage as { content?: string } | undefined)?.content, directorQuickStartInstructions);
-  assert.deepEqual(config.availableTools, []);
-  assert.deepEqual(config.tools, []);
-  assert.ok(Array.isArray(config.excludedTools));
-  assert.ok(config.excludedTools.includes("builtin:*"));
-  assert.ok(config.excludedTools.includes("mcp:*"));
-  assert.ok(config.excludedTools.includes("custom:*"));
-  assert.deepEqual(config.mcpServers, {});
-  assert.equal(config.enableMcpApps, false);
-  assert.equal(config.enableSkills, false);
-  assert.deepEqual(config.disabledSkills, ["*"]);
-  assert.equal(config.enableSessionStore, false);
-  assert.equal(config.enableFileChangeTracking, false);
-  assert.equal(config.canvases, undefined);
-  assert.equal(config.canvasProvider, undefined);
-  assert.equal(config.agent, undefined);
+  assert.deepEqual(config.tools?.availableTools, []);
+  assert.deepEqual(config.tools?.definitions, []);
+  assert.ok(Array.isArray(config.tools?.excludedTools));
+  assert.ok(config.tools?.excludedTools.includes("builtin:*"));
+  assert.ok(config.tools?.excludedTools.includes("mcp:*"));
+  assert.ok(config.tools?.excludedTools.includes("custom:*"));
+  assert.deepEqual(config.mcp?.servers, {});
+  assert.equal(config.mcp?.enableApps, false);
+  assert.equal(config.skills?.enabled, false);
+  assert.deepEqual(config.skills?.disabledSkills, ["*"]);
+  assert.equal(config.state?.enableCrossSessionStore, false);
+  assert.equal(config.filesystem?.trackFileChanges, false);
+  assert.equal(config.canvases?.definitions, undefined);
+  assert.equal(config.canvases?.provider, undefined);
+  assert.equal(config.agents?.selected, undefined);
 
   const prompt = harness.sentPrompt() ?? "";
   assert.equal(prompt, JSON.stringify({ categories: ["icons", "website", "project"] }));

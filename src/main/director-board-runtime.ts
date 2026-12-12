@@ -1,4 +1,4 @@
-import { CopilotClient, type SessionConfig } from "@github/copilot-sdk";
+import { CopilotClient, type CreateSessionOptions } from "@microsoft/copilot-sdk";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
@@ -51,7 +51,7 @@ export interface ProjectBoardRuntimeOptions {
     configDirectory: string,
     instructions: string,
     reasoningEffort?: string,
-  ): Promise<{ options: SessionConfig; revoke(): void }>;
+  ): Promise<{ options: CreateSessionOptions; revoke(): void }>;
 }
 
 interface LiveRun {
@@ -77,7 +77,7 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
   private readonly liveRuns = new Map<string, LiveRun>();
   private modelBinding = new Map<string, {
     modelId: string;
-    reasoningEffort?: SessionConfig["reasoningEffort"] | undefined;
+    reasoningEffort?: NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"] | undefined;
   }>();
   private stopping = new Set<string>();
   private readonly journal: DirectorBoardJournal;
@@ -421,9 +421,9 @@ export class ProjectBoardRuntime implements DirectorBoardRuntimeAdapter {
         ));
     let session: {
       disconnect(): Promise<void>;
-      getEvents?(): Promise<import("@github/copilot-sdk").SessionEvent[]>;
+      getEvents?(): Promise<import("@microsoft/copilot-sdk").SessionEvent[]>;
       agentTaskSession?: {
-        getEvents(): Promise<import("@github/copilot-sdk").SessionEvent[]>;
+        getEvents(): Promise<import("@microsoft/copilot-sdk").SessionEvent[]>;
       };
     } | undefined;
     let outcome: {
@@ -751,7 +751,7 @@ function blocker(
   return { claims: [], blocker: { code, message, relatedRunId: ticket.currentRunId } };
 }
 
-function normalizeReasoning(value?: string): SessionConfig["reasoningEffort"] {
+function normalizeReasoning(value?: string): NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"] {
   return value === "low" || value === "medium" || value === "high" || value === "xhigh"
     ? value
     : undefined;
@@ -832,9 +832,9 @@ function messageFrom(value: unknown): string {
 
 async function sessionEvents(session: unknown) {
   const value = session as {
-    getEvents?: () => Promise<import("@github/copilot-sdk").SessionEvent[]>;
+    getEvents?: () => Promise<import("@microsoft/copilot-sdk").SessionEvent[]>;
     agentTaskSession?: {
-      getEvents(): Promise<import("@github/copilot-sdk").SessionEvent[]>;
+      getEvents(): Promise<import("@microsoft/copilot-sdk").SessionEvent[]>;
     };
   };
   if (value.agentTaskSession) return value.agentTaskSession.getEvents();

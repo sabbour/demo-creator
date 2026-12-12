@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import { validateA2UIBatch } from "./a2ui.js";
 import {
   type ChatA2UIActionAuthorization,

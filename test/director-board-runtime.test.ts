@@ -8,7 +8,7 @@ import { DirectorBoardStore } from "../src/main/director-board-store.js";
 import { ProjectBoardRuntime } from "../src/main/director-board-runtime.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import type { DraftClient, DraftClientFactory, DraftSession } from "../src/main/copilot.js";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 import { sampleProject, makeTestDirectory } from "./helpers.js";
 
 interface FakeBehavior {

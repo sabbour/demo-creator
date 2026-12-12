@@ -95,7 +95,7 @@ async function launch() {
 
 async function runElectron() {
   const { app, BrowserWindow, dialog, ipcMain } = require("electron");
-  const { CopilotClient } = require("@github/copilot-sdk");
+  const { CopilotClient } = require("@microsoft/copilot-sdk");
   const run = process.env.DEMO_CREATOR_LIVE_TEST_RUN;
   assert.ok(run && (run.startsWith(tmpdir() + path.sep) || run.startsWith(root + path.sep)));
   const profile = path.join(run, "user-data");

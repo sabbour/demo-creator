@@ -14,7 +14,12 @@ import {
 import { orderedModelGroups } from "../src/renderer/composer-settings.js";
 import { AppSettingsStore } from "../src/main/app-settings-store.js";
 import { modelDefaultsSchema } from "../src/shared/app-settings.js";
-import { copilotSettingsSearchTerms } from "../src/renderer/custom-model-settings.js";
+import {
+  copilotSettingsSearchTerms,
+  CustomEndpointSettingsController,
+  type CustomModelSettingsApi,
+  type RendererCustomEndpoint,
+} from "../src/renderer/custom-model-settings.js";
 import { makeTestDirectory } from "./helpers.js";
 
 type TestContext = Record<string, unknown>;
@@ -797,4 +802,253 @@ test("Default models owns Browser selection and Decision setup stays visible", a
   assert.doesNotMatch(settings, /Pack browser_explore/u);
   assert.match(composer, /fallbackPositions: \["above"\]/u);
   assert.match(composer, /autoSize: true/u);
+});
+
+test("closing Settings clears the custom endpoint draft and key", async () => {
+  const index = await readRendererSource();
+  const settings = await readFile(
+    path.join(process.cwd(), "src", "renderer", "custom-model-settings.ts"),
+    "utf8",
+  );
+  assert.match(index, /settingsDialog\.addEventListener\("close", \(\) => \{\s*customModelsPane\.dispose\(\);/u);
+  assert.match(settings, /dispose: \(\) => \{\s*controller\.dispose\(\);[\s\S]*render\(\);/u);
+});
+
+function customEndpoint(
+  id: string,
+  name: string,
+  modelId = `${id}-model`,
+): RendererCustomEndpoint {
+  return {
+    id,
+    name,
+    providerType: "openai",
+    baseUrl: `https://${id}.example.com/v1`,
+    keySaved: true,
+    models: [{
+      id: modelId,
+      displayName: `${name} model`,
+      wireModel: modelId,
+      modelId,
+    }],
+    raw: {
+      id,
+      name,
+      type: "openai",
+      wireApi: "responses",
+      baseUrl: `https://${id}.example.com/v1`,
+      auth: "apiKey",
+      models: [{
+        id: modelId,
+        deployment: modelId,
+        label: `${name} model`,
+        modelId,
+        capabilities: {
+          structuredOutput: true,
+          toolCalling: true,
+          vision: { enabled: false },
+          reasoningEfforts: [],
+        },
+        limits: {
+          maxPromptTokens: 100_000,
+          maxContextWindowTokens: 128_000,
+          maxOutputTokens: 16_000,
+        },
+      }],
+    },
+  };
+}
+
+function customEndpointApi(initial: RendererCustomEndpoint[] = []): {
+  api: CustomModelSettingsApi;
+  saved: RendererCustomEndpoint[];
+} {
+  const saved = structuredClone(initial);
+  return {
+    saved,
+    api: {
+      list: async () => structuredClone(saved),
+      save: async endpoint => {
+        const index = saved.findIndex(item => item.id === endpoint.id);
+        if (index >= 0) saved[index] = structuredClone(endpoint);
+        else saved.push(structuredClone(endpoint));
+      },
+      remove: async endpointId => {
+        const index = saved.findIndex(item => item.id === endpointId);
+        if (index >= 0) saved.splice(index, 1);
+      },
+      test: async () => "Connection succeeded.",
+    },
+  };
+}
+
+function fillEndpoint(controller: CustomEndpointSettingsController, values: {
+  name: string;
+  url: string;
+  modelId: string;
+}): void {
+  assert.ok(controller.draft);
+  controller.draft.name = values.name;
+  controller.draft.baseUrl = values.url;
+  controller.draft.models[0] = {
+    key: controller.draft.models[0]!.key,
+    sourceId: controller.draft.models[0]!.sourceId,
+    id: values.modelId,
+    label: values.modelId,
+    deployment: values.modelId,
+    modelId: values.modelId,
+  };
+}
+
+test("custom endpoint controller adds two endpoints and keeps both", async () => {
+  const { api, saved } = customEndpointApi();
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Production",
+    url: "https://production.example.com/v1",
+    modelId: "gpt-production",
+  });
+  assert.equal(await controller.save(), true);
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Local gateway",
+    url: "https://local.example.com/v1",
+    modelId: "gpt-local",
+  });
+  assert.equal(await controller.save(), true);
+  assert.deepEqual(saved.map(endpoint => endpoint.name), ["Production", "Local gateway"]);
+});
+
+test("editing one custom endpoint leaves the other endpoint unchanged", async () => {
+  const first = customEndpoint("first", "First endpoint");
+  const second = customEndpoint("second", "Second endpoint");
+  const { api, saved } = customEndpointApi([first, second]);
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.edit(controller.endpoints[0]!);
+  controller.draft!.name = "Renamed first endpoint";
+  assert.equal(await controller.save(), true);
+  assert.equal(saved[0]!.name, "Renamed first endpoint");
+  assert.deepEqual(saved[1], second);
+});
+
+test("cancel discards a custom endpoint draft", async () => {
+  const first = customEndpoint("first", "First endpoint");
+  const { api, saved } = customEndpointApi([first]);
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.edit(controller.endpoints[0]!);
+  controller.draft!.name = "Unsaved name";
+  controller.cancel();
+  assert.equal(controller.draft, null);
+  assert.equal(saved[0]!.name, "First endpoint");
+});
+
+test("invalid custom endpoint exposes a visible validation error", async () => {
+  const { api, saved } = customEndpointApi();
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  assert.equal(await controller.save(), false);
+  assert.equal(controller.error, "Enter an endpoint name.");
+  assert.equal(saved.length, 0);
+});
+
+test("endpoint form rerenders preserve the draft key and all edited fields", async () => {
+  const { api } = customEndpointApi();
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  const firstKey = controller.draft!.models[0]!.key;
+  controller.captureForm({
+    name: "Draft endpoint",
+    baseUrl: "https://draft.example.com/v1",
+    apiKey: "draft-secret",
+    models: [{
+      key: firstKey,
+      id: "draft-model",
+      label: "Draft model",
+      deployment: "service-model",
+      modelId: "gpt-4.1",
+    }],
+  });
+  controller.addModel();
+  assert.equal(controller.draft!.apiKey, "draft-secret");
+  assert.equal(controller.draft!.models[0]!.label, "Draft model");
+  const secondKey = controller.draft!.models[1]!.key;
+  controller.captureForm({
+    name: "Updated endpoint",
+    baseUrl: "https://updated.example.com/v1",
+    apiKey: "draft-secret",
+    models: [{
+      key: firstKey,
+      id: "draft-model",
+      label: "Updated model",
+      deployment: "updated-service-model",
+      modelId: "gpt-4.1",
+    }, {
+      key: secondKey,
+      id: "second-model",
+      label: "Second model",
+      deployment: "second-service-model",
+      modelId: "gpt-4.1",
+    }],
+  });
+  controller.removeModel(secondKey);
+  assert.equal(controller.draft!.apiKey, "draft-secret");
+  assert.equal(controller.draft!.name, "Updated endpoint");
+  assert.equal(controller.draft!.models[0]!.label, "Updated model");
+});
+
+test("failed endpoint save keeps the ephemeral key for correction", async () => {
+  const { api } = customEndpointApi();
+  api.save = async () => { throw new Error("The endpoint rejected the settings."); };
+  const controller = new CustomEndpointSettingsController(api);
+  controller.add();
+  fillEndpoint(controller, {
+    name: "Production",
+    url: "https://production.example.com/v1",
+    modelId: "gpt-production",
+  });
+  controller.draft!.apiKey = "draft-secret";
+  assert.equal(await controller.save(), false);
+  assert.equal(controller.draft!.apiKey, "draft-secret");
+  assert.equal(controller.error, "The endpoint rejected the settings.");
+  controller.cancel();
+  assert.equal(controller.draft, null);
+});
+
+test("endpoint removal waits for explicit confirmation and can be canceled", async () => {
+  const endpoint = customEndpoint("first", "First endpoint");
+  const { api, saved } = customEndpointApi([endpoint]);
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.requestRemove(endpoint.id);
+  assert.equal(controller.pendingRemoveId, endpoint.id);
+  assert.equal(saved.length, 1);
+  controller.cancelRemove();
+  assert.equal(controller.pendingRemoveId, null);
+  assert.equal(saved.length, 1);
+  controller.requestRemove(endpoint.id);
+  await controller.remove(endpoint.id);
+  assert.equal(saved.length, 0);
+});
+
+test("editing an older model keeps an optional base model ID absent", async () => {
+  const endpoint = customEndpoint("first", "First endpoint");
+  const model = endpoint.raw.models[0]!;
+  delete model.modelId;
+  model.capabilities = {
+    structuredOutput: false,
+    toolCalling: false,
+    vision: { enabled: false },
+    reasoningEfforts: [],
+  };
+  delete endpoint.models[0]!.modelId;
+  const { api, saved } = customEndpointApi([endpoint]);
+  const controller = new CustomEndpointSettingsController(api);
+  await controller.refresh();
+  controller.edit(controller.endpoints[0]!);
+  assert.equal(await controller.save(), true);
+  assert.equal(saved[0]!.raw.models[0]!.modelId, undefined);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Tool, ToolInvocation } from "@github/copilot-sdk";
+import type { Tool, ToolInvocation } from "@microsoft/copilot-sdk";
 import { guardAgentToolLoops } from "../src/main/agent-tool-loop-guard.js";
 import { agentStopMessage } from "../src/shared/agent-stop-reasons.js";
 

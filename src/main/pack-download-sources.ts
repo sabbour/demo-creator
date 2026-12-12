@@ -5,7 +5,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, rmdir, unlink, w
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import { z } from "zod";
 import { packLimitsIconCollectionV2 } from "../shared/packs.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions, Model } from "@microsoft/copilot-sdk";
 import { CopilotService, resourceMetadataInstructions, type DraftClient } from "../src/main/copilot.js";
 import { ResourceService, prepareResourceContent } from "../src/main/resource-service.js";
 import { ImageAnnotationService } from "../src/main/image-annotations.js";
@@ -18,12 +18,12 @@ import { applyResourceMetadata, docxMimeType } from "../src/shared/resources.js"
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const visionModel: ModelInfo = {
+const visionModel: Model = {
   id: "gpt-6.1-sol", name: "Synthetic verified image model",
   capabilities: { supports: { vision: true, reasoningEffort: false, structured_outputs: true },
     limits: { max_context_window_tokens: 10000,
       vision: { supported_media_types: ["image/png"], max_prompt_images: 2, max_prompt_image_size: 10000 } } }
-} as unknown as ModelInfo;
+} as unknown as Model;
 
 async function fixture() {
   const directory = await makeTestDirectory();
@@ -42,14 +42,14 @@ async function fixture() {
     const index = prompt.indexOf(marker);
     return index >= 0 ? prompt.slice(index + marker.length) : prompt;
   };
-  let sessionOptions: SessionConfig | undefined;
+  let sessionOptions: CreateSessionOptions | undefined;
   const client: DraftClient = {
     start: async () => {}, stop: async () => [], getAuthStatus: async () => ({
       isAuthenticated: true, authType: "user", host: "https://github.com", login: "resource-test"
     }),
     listModels: async () => [visionModel],
     resumeSession: async (sessionId, config) => {
-      const resumed = await client.createSession({ ...config, sessionId } as SessionConfig);
+      const resumed = await client.createSession({ ...config, sessionId } as CreateSessionOptions);
       Object.assign(resumed, { agentTaskSession: {
         sessionId,
         rpc: { tasks: {
@@ -73,7 +73,7 @@ async function fixture() {
           } },
           getEvents: async () => [],
         } } : {}),
-        getSelectedAgent: async () => config.agent ?? null,
+        getSelectedAgent: async () => config.agents?.selected ?? null,
         getActiveAccount: async () => ({
           kind: "activeAccount",
           account: {
@@ -187,8 +187,8 @@ test("metadata request supplies exact UTF-8/URL/image payloads but never extract
     assert.equal(result.details?.attachments.length, 1);
     assert.equal(result.details?.resources[4]?.sha256, createHash("sha256").update(videoBytes).digest("hex"));
     assert.deepEqual(await readFile(f.filePath), before);
-    assert.deepEqual(f.sessionOptions()?.availableTools, []);
-    assert.deepEqual(f.sessionOptions()?.additionalDirectories, []);
+    assert.deepEqual(f.sessionOptions()?.tools?.availableTools, []);
+    assert.deepEqual(f.sessionOptions()?.filesystem?.additionalDirectories, []);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });
 
@@ -373,7 +373,7 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
   try {
     f.client.listModels = async () => [{ ...visionModel, capabilities: {
       supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 }
-    } as ModelInfo["capabilities"] }];
+    } as Model["capabilities"] }];
     await f.copilot.check();
     const source = path.join(f.directory.path, "original.docx");
     const bytes = Buffer.from("opaque fixture bytes, never extracted");
@@ -432,7 +432,7 @@ test("native DOCX refuses changed attachment descriptors and missing SDK byte tr
         } },
         getEvents: async () => [],
       } } : {}),
-      getSelectedAgent: async () => config.agent ?? null,
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       sendAndWait: async () => { throw new Error("Must not send without original attachment bytes."); },
       disconnect: async () => {}
     });

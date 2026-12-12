@@ -228,8 +228,16 @@ Browser snapshot to reduce repeated reads. The author can also opt in to a
 Microsoft Foundry decision model for short Browser steps and checks.
 
 - **CHAT-103 — Manage custom model endpoints.** In **Settings → Custom models**,
-  add, edit, or remove multiple bring-your-own-key (BYOK) endpoints. An endpoint
-  has a name, provider type (OpenAI-compatible, Azure OpenAI, or Anthropic),
+  add, edit, or remove multiple bring-your-own-key (BYOK) endpoints. Choose
+  **Add endpoint** to open an in-app endpoint form. Save the endpoint after
+  entering its name, provider type, HTTPS URL, API key, and one or more models.
+  The list shows each saved endpoint by name and URL with an **Edit** action.
+  Editing one endpoint preserves other saved endpoints. **Cancel** closes the
+  form without saving. Removing an endpoint asks for confirmation and states
+  that the saved API key is deleted with the endpoint. The custom chat endpoint
+  area is labeled separately
+  from the Foundry Decision-1 browser connection. Each endpoint has a name,
+  provider type (OpenAI-compatible, Azure OpenAI, or Anthropic),
   an HTTPS base URL, an authentication method, and one or more models. Each
   model has a service model or deployment ID, a display label, and declared
   capabilities: structured output, tool calling, image input (media types,

@@ -1,4 +1,4 @@
-import type { CustomAgentConfig, Tool } from "@github/copilot-sdk";
+import type { CustomAgentConfig, Tool } from "@microsoft/copilot-sdk";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";

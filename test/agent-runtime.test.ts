@@ -5,10 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import type {
   GetAuthStatusResponse,
-  ModelInfo,
-  SessionConfig,
+  Model,
+  CreateSessionOptions,
   Tool
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import {
   assembleAgentTaskRuntime,
   formatAgentDisclosure,
@@ -62,7 +62,7 @@ test("Pack efficiency prompts require compact reuse and bounded retries", async 
 });
 
 class InspectableClient implements DraftClient {
-  configs: SessionConfig[] = [];
+  configs: CreateSessionOptions[] = [];
   prompts: string[] = [];
   response: unknown = { message: "Done.", a2uiMessages: [] };
   eventsToEmitOnCreate: Array<{ type: string; agentId?: string; data: Record<string, unknown> }> = [];
@@ -73,21 +73,21 @@ class InspectableClient implements DraftClient {
   async getAuthStatus(): Promise<GetAuthStatusResponse> {
     return { isAuthenticated: true, authType: "user", host: "https://github.com", login: "alice" };
   }
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(): Promise<Model[]> {
     return [{
       id: "model-live",
       name: "Live model",
-      capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10_000 } } as ModelInfo["capabilities"],
+      capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10_000 } } as Model["capabilities"],
     }];
   }
-  async createSession(config: SessionConfig): Promise<DraftSession> {
+  async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     this.configs.push(config);
     for (const event of this.eventsToEmitOnCreate) {
-      config.onEvent?.(event as never);
+      config.events?.onEvent?.(event as never);
     }
     const mode = this.selectedAgentMode;
-    const canvases = config.canvases ?? [];
-    const extensionId = config.canvasProvider?.id ?? "";
+    const canvases = config.canvases?.definitions ?? [];
+    const extensionId = config.canvases?.provider?.id ?? "";
     return {
       ...(config.sessionId ? { agentTaskSession: {
         sessionId: config.sessionId,
@@ -119,7 +119,7 @@ class InspectableClient implements DraftClient {
         },
       } : {}),
       ...(mode === "from-config"
-        ? { getSelectedAgent: async () => config.agent ?? null }
+        ? { getSelectedAgent: async () => config.agents?.selected ?? null }
         : mode === "null-rpc"
           ? { getSelectedAgent: async () => null }
           : mode === "wrong-rpc"
@@ -132,7 +132,7 @@ class InspectableClient implements DraftClient {
       disconnect: async () => {},
     };
   }
-  async resumeSession(sessionId: string, config: SessionConfig): Promise<DraftSession> {
+  async resumeSession(sessionId: string, config: CreateSessionOptions): Promise<DraftSession> {
     return this.createSession({ ...config, sessionId });
   }
 }
@@ -867,12 +867,12 @@ test("production paths keep system, agent role, task instructions, and bound dat
     const sentDemo = await chat.sendPreparedRequest(preview.consentId);
     const demoConfig = fake.configs[0]!;
     const demoSendPrompt = fake.prompts[0]!;
-    assert.equal(demoConfig.agent, "demo");
+    assert.equal(demoConfig.agents?.selected, "demo");
     assert.equal(demoConfig.systemMessage?.mode, "customize");
     assert.equal(demoConfig.systemMessage?.content, expectedDemo.systemInstructions);
     assert.doesNotMatch(demoConfig.systemMessage?.content ?? "", /Propose an M1 story replacement|DEMO_USER_MSG_SENTINEL|DEMO_PROJECT_SECRET_SENTINEL/);
-    assert.equal(demoConfig.customAgents?.[0]?.prompt, expectedDemo.profile.prompt);
-    assert.deepEqual(demoConfig.customAgents?.[0]?.skills, ["demo-story-a2ui"]);
+    assert.equal(demoConfig.agents?.definitions?.[0]?.prompt, expectedDemo.profile.prompt);
+    assert.deepEqual(demoConfig.agents?.definitions?.[0]?.skills, ["demo-story-a2ui"]);
     assert.equal(demoSendPrompt, formatAgentTaskSendPrompt(expectedDemo.taskInstructions, preview.prompt));
     assert.match(demoSendPrompt, /Propose an M1 story replacement/);
     assert.match(demoSendPrompt, /DEMO_USER_MSG_SENTINEL/);
@@ -901,10 +901,10 @@ test("production paths keep system, agent role, task instructions, and bound dat
     });
     const packConfig = fake.configs[1]!;
     const packSendPrompt = fake.prompts[1]!;
-    assert.equal(packConfig.agent, "pack");
+    assert.equal(packConfig.agents?.selected, "pack");
     assert.equal(packConfig.systemMessage?.content, expectedPack.systemInstructions);
-    assert.equal(packConfig.customAgents?.[0]?.prompt, expectedPack.profile.prompt);
-    assert.deepEqual(packConfig.customAgents?.[0]?.skills, [
+    assert.equal(packConfig.agents?.definitions?.[0]?.prompt, expectedPack.profile.prompt);
+    assert.deepEqual(packConfig.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-icon-target",
       "pack-website-target",
@@ -990,6 +990,7 @@ test("package.json copies agent-runtime outside app.asar and app.ts passes expli
   };
   assert.deepEqual(pkg.build.extraResources, [
     { from: "resources/agent-runtime", to: "agent-runtime" },
+    { from: "dist/copilot-runtime/win32-x64", to: "copilot-runtime/win32-x64" },
     { from: "resources/icon.png", to: "icon.png" },
   ]);
   assert.equal(pkg.build.win?.icon, "resources/icon.ico");

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions, Model } from "@microsoft/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
 import type { CanvasSessionTransport } from "../src/main/sdk-canvas-adapter.js";
@@ -24,10 +24,10 @@ function extractDisclosedData(prompt: string): string {
 
 const generatedStory = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [], componentRef: null }] };
 
-function nativeCanvasTransport(config: SessionConfig, sessionId: string): CanvasSessionTransport | undefined {
-  const canvases = config.canvases ?? [];
+function nativeCanvasTransport(config: CreateSessionOptions, sessionId: string): CanvasSessionTransport | undefined {
+  const canvases = config.canvases?.definitions ?? [];
   if (canvases.length === 0) return undefined;
-  const extensionId = config.canvasProvider?.id ?? "";
+  const extensionId = config.canvases?.provider?.id ?? "";
   return {
     sessionId,
     rpc: {
@@ -67,7 +67,7 @@ class StreamingClient implements DraftClient {
   lateListener: ((delta: string) => void) | undefined;
   activityListener: ((update: PackChatActivityUpdate) => void) | undefined;
   lateActivityListener: ((update: PackChatActivityUpdate) => void) | undefined;
-  config: SessionConfig | undefined;
+  config: CreateSessionOptions | undefined;
   prompts: string[] = [];
   sendTimeout: number | undefined;
   aborts = 0;
@@ -76,15 +76,15 @@ class StreamingClient implements DraftClient {
   async start() {}
   async stop() { return []; }
   async getAuthStatus() { return { isAuthenticated: true, authType: "user" as const }; }
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(): Promise<Model[]> {
     return [{
       id: "gpt-6.1-sol", name: "GPT-6.1 Sol",
       capabilities: { supports: { vision: false, reasoningEffort: true, structured_outputs: true },
-        limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
+        limits: { max_context_window_tokens: 10000 } } as Model["capabilities"],
       supportedReasoningEfforts: ["medium"]
     }];
   }
-  async createSession(config: SessionConfig): Promise<DraftSession> {
+  async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     this.config = config;
     this.creationStarted.resolve();
     if (this.holdCreation) await this.releaseCreation.promise;
@@ -100,7 +100,7 @@ class StreamingClient implements DraftClient {
         } },
         getEvents: async () => [],
       } } : {}),
-      getSelectedAgent: async () => config.agent ?? null,
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       onMessageDelta: (listener) => {
         this.listener = this.lateListener = listener;
         return () => { this.listener = undefined; this.unsubscribed += 1; };
@@ -119,7 +119,7 @@ class StreamingClient implements DraftClient {
       disconnect: async () => { this.disconnected += 1; }
     };
   }
-  async resumeSession(sessionId: string, config: SessionConfig): Promise<DraftSession> {
+  async resumeSession(sessionId: string, config: CreateSessionOptions): Promise<DraftSession> {
     return this.createSession({ ...config, sessionId });
   }
 }
@@ -210,7 +210,7 @@ test("one fake-SDK call streams ordered Markdown only and publishes a candidate 
   try {
     const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol", "medium");
     await context.client.started.promise;
-    assert.equal(context.client.config?.streaming, true);
+    assert.equal(context.client.config?.events?.streaming, true);
     await assert.rejects(() => context.copilot.generate("Do not send concurrently.", "gpt-6.1-sol"), /current Copilot request/);
     context.client.listener?.('{"message":"**Hello**');
     context.client.listener?.('\\nworld","story":{"cues":[]},"a2uiMessages":[]}');
@@ -395,7 +395,7 @@ test("batch chat streams the model reply before publishing a validated whole-bat
       "Streaming a preview must not change any saved edition.");
     context.client.result.resolve({ message, editions });
     const result = await sending;
-    assert.equal(context.client.config?.streaming, true);
+    assert.equal(context.client.config?.events?.streaming, true);
     assert.deepEqual(pendingEvents.map((event) => event.type), ["start", "delta", "delta"]);
     assert.equal(pendingEvents[1]?.type === "delta" && pendingEvents[1].delta, "**Both");
     assert.equal(pendingEvents[2]?.type === "delta" && pendingEvents[2].delta, " editions are ready.**");
@@ -444,7 +444,7 @@ test("one-target Reference batch uses the same model-message stream", async () =
     const pendingEvents = [...context.events];
     context.client.result.resolve({ message, editions });
     const result = await sending;
-    assert.equal(context.client.config?.streaming, true);
+    assert.equal(context.client.config?.events?.streaming, true);
     assert.equal(result.candidate.message, message);
     assert.deepEqual(JSON.parse(extractDisclosedData(context.client.prompts[0]!)), {
       message: "Use the selected Reference.",
@@ -496,7 +496,7 @@ test("batch chat accepts a no-change reply without changing the saved project", 
     context.client.result.resolve({ message, editions });
 
     const result = await sending;
-    assert.equal(context.client.config?.streaming, true);
+    assert.equal(context.client.config?.events?.streaming, true);
     assert.equal(result.candidate.message, message);
     assert.equal(result.candidate.requestId, result.details.requestId);
     assert.deepEqual(result.candidate.editions.map(({ editionId }) => editionId), targetIds);
@@ -575,7 +575,7 @@ test("description-only draft streams its real reply in one call without sending 
   try {
     const sending = context.chat.generateDescriptionDraft("edition-1", "gpt-6.1-sol", context.saved.snapshot.version);
     await context.client.started.promise;
-    assert.equal(context.client.config?.streaming, true);
+    assert.equal(context.client.config?.events?.streaming, true);
     context.client.listener?.('{"message":"Here is the **draft**."');
     context.client.result.resolve({ message: "Here is the **draft**.", story: generatedStory, a2uiMessages: [] });
     const result = await sending;

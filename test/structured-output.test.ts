@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import test from "node:test";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src/main/copilot.js";
 import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedChatResponse } from "../src/shared/validation.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";

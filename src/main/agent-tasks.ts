@@ -1,4 +1,4 @@
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 import type { ChatMetadataStore } from "./chat-metadata-store.js";
 import type { OpenProjectContext } from "./project-store.js";
 import type {

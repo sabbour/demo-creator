@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { SessionConfig, SessionEvent } from "@github/copilot-sdk";
+import type { CreateSessionOptions, SessionEvent } from "@microsoft/copilot-sdk";
 import { DirectorAdmissionGuard } from "../src/main/director-admission.js";
 import {
   DirectorWorkerService,
@@ -75,9 +75,9 @@ class FakeSdk {
                 permissionRequest,
               },
             });
-            this.permissionResults.push(await config.onPermissionRequest?.(
+            this.permissionResults.push(await config.permissions?.onRequest?.(
               permissionRequest,
-              { sessionId: session.id },
+              { sessionId: session.id } as never,
             ));
           }
           await this.sendGates.get(session.id);

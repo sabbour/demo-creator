@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import { Canvas } from "@github/copilot-sdk";
+import { Canvas } from "@microsoft/copilot-sdk";
 import type { CanvasSessionTransport, SdkCanvasAdapterCallbacks } from "../src/main/sdk-canvas-adapter.js";
 import {
   SdkCanvasAdapter,
@@ -16,7 +16,7 @@ import {
 } from "../src/main/sdk-canvas-navigation.js";
 import type { SdkCanvasNavigation, SdkCanvasStatus, SdkSessionEventFact } from "../src/shared/sdk-canvas.js";
 import type { Story } from "../src/shared/model.js";
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 import { sampleProject } from "./helpers.js";
 import { z } from "zod";
 
@@ -54,6 +54,7 @@ class MockCanvasTransport implements CanvasSessionTransport {
           this.calls.push("open");
           const extensionId = request.extensionId ?? sdkCanvasProvider.id;
           const result = await registration.providerHandlers.open({
+            session: this as never,
             sessionId: this.sessionId,
             extensionId,
             canvasId: request.canvasId,
@@ -81,6 +82,7 @@ class MockCanvasTransport implements CanvasSessionTransport {
           if (index < 0) throw new Error("The fake SDK canvas is not open.");
           const [instance] = this.openCanvases.splice(index, 1);
           await registration.providerHandlers.close({
+            session: this as never,
             sessionId: this.sessionId,
             extensionId: instance!.extensionId,
             canvasId: instance!.canvasId,
@@ -91,6 +93,7 @@ class MockCanvasTransport implements CanvasSessionTransport {
           invoke: async (request) => {
             this.calls.push("action.invoke");
             const result = await registration.providerHandlers.select({
+              session: this as never,
               sessionId: this.sessionId,
               extensionId: sdkCanvasProvider.id,
               canvasId: editionEditorCanvasId,
@@ -456,24 +459,28 @@ test("provider, canvas type, session, and instance mismatches are rejected", asy
     "foreign-instance", "a".repeat(64), "edition-1", "cue-1"
   ), /not bound/);
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: "other-provider",
     canvasId: editionEditorCanvasId,
     instanceId: "canvas-instance-1"
   }), /identity/);
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: "other-canvas",
     instanceId: "canvas-instance-1"
   }), /identity/);
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: "other-session",
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,
     instanceId: "canvas-instance-1"
   }), /identity/);
   await assert.rejects(() => registration.providerHandlers.select({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,
@@ -483,6 +490,7 @@ test("provider, canvas type, session, and instance mismatches are rejected", asy
   }), /registered selection action/);
   await assert.rejects(async () => {
     await registration.providerHandlers.close({
+      session: {} as never,
       sessionId: transport.sessionId,
       extensionId: sdkCanvasProvider.id,
       canvasId: editionEditorCanvasId,
@@ -508,6 +516,7 @@ test("stale request, project, edition, story revision, and selection inputs are 
     storyRevision: "a".repeat(64)
   };
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,
@@ -515,6 +524,7 @@ test("stale request, project, edition, story revision, and selection inputs are 
     input: staleInput
   }), /does not match this request/);
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,
@@ -527,6 +537,7 @@ test("stale request, project, edition, story revision, and selection inputs are 
     }
   }), /does not match this request/);
   await assert.rejects(() => registration.providerHandlers.open({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,
@@ -560,6 +571,7 @@ test("retiring an owner rejects late callbacks and marks open panels unavailable
   assert.equal(statuses.at(-1)?.status, "unavailable");
   await assert.rejects(() => adapter.list(), /not available/);
   await assert.rejects(() => registration.providerHandlers.select({
+    session: {} as never,
     sessionId: transport.sessionId,
     extensionId: sdkCanvasProvider.id,
     canvasId: editionEditorCanvasId,

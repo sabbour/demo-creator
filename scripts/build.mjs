@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import { ensureWebView2Sdk } from "./webview2-sdk.mjs";
+import { prepareVendoredCopilotSdk } from "./prepare-vendored-copilot-sdk.mjs";
 
 const root = process.cwd();
 const output = resolve(root, "dist");
@@ -14,6 +15,7 @@ const { buildPackRuntime } = await import("./pack-build-runtime.mjs");
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
+await prepareVendoredCopilotSdk();
 
 const permissionsPolicyPath = resolve(root, "src", "main", "permissions-policy.wasm");
 const permissionsPolicy = await loadPolicy(await readFile(permissionsPolicyPath));
@@ -62,6 +64,8 @@ await cp(resolve(root, "node_modules", "@open-policy-agent", "opa-wasm", "LICENS
   resolve(output, "licenses", "opa-wasm-LICENSE"));
 await cp(resolve(root, "node_modules", "foundry-local-sdk", "LICENSE"),
   resolve(output, "licenses", "foundry-local-sdk-LICENSE"));
+await cp(resolve(root, "third-party", "copilot-sdk", "LICENSE"),
+  resolve(output, "licenses", "copilot-sdk-LICENSE"));
 await cp(resolve(root, "third-party", "dictation"), resolve(output, "licenses", "dictation"), { recursive: true });
 for (const name of ["yauzl", "pend", "buffer-crc32", "tldts", "tldts-core"]) {
   await cp(resolve(root, "node_modules", name, "LICENSE"), resolve(output, "licenses", `${name}-LICENSE`));
@@ -119,7 +123,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
+  external: ["electron", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/index.js"
 });
 
@@ -130,7 +134,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
+  external: ["electron", "@microsoft/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/app.js"
 });
 

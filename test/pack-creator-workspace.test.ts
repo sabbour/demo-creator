@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
-import type { GetAuthStatusResponse, ModelInfo, SessionConfig, Tool } from "@github/copilot-sdk";
+import type { CreateSessionOptions, GetAuthStatusResponse, Model, Tool } from "@microsoft/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import {
   BrowserAgentControl,
@@ -3474,7 +3474,7 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
     tool?: { name: string; arguments: Record<string, unknown> };
   };
   const turns: ModelTurn[] = [];
-  const calls: Array<{ prompt: string; config: SessionConfig }> = [];
+  const calls: Array<{ prompt: string; config: CreateSessionOptions }> = [];
   const toolResults: unknown[] = [];
   let started = deferred<void>();
   const client: DraftClient = {
@@ -3493,9 +3493,9 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
         supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 10_000 },
       },
-    } as unknown as ModelInfo],
-    createSession: async (config: SessionConfig): Promise<DraftSession> => ({
-      getSelectedAgent: async () => config.agent ?? null,
+    } as unknown as Model],
+    createSession: async (config: CreateSessionOptions): Promise<DraftSession> => ({
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       sendAndWait: async (prompt, schema) => {
         calls.push({ prompt, config });
         const turn = turns.shift();
@@ -3504,7 +3504,7 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
         await turn.gate;
         if (turn.tool) {
           const dispatch = turn.tool;
-          const tool = config.tools?.find(({ name }) => name === dispatch.name);
+          const tool = config.tools?.definitions?.find(({ name }) => name === dispatch.name);
           assert.ok(tool?.handler, `The model requested a missing tool: ${dispatch.name}`);
           toolResults.push(await tool.handler(dispatch.arguments, {
             sessionId: "fake-session",
@@ -3542,7 +3542,7 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
   let canvasTools = (): Tool[] => [];
   copilot.setBrowserToolsProvider(() => [...control.tools(), ...canvasTools()]);
   const systemText = (index: number) => JSON.stringify(calls[index]?.config.systemMessage ?? null);
-  const toolNames = (index: number) => calls[index]?.config.tools?.map(({ name }) => name) ?? [];
+  const toolNames = (index: number) => calls[index]?.config.tools?.definitions?.map(({ name }) => name) ?? [];
 
   let createInput: { productName: string; version: string; intendedContents: string; references: string[] } | null = null;
   const iconState: { snapshot: PackIconCollectionWorkspaceSnapshotV2 | null } = { snapshot: null };
@@ -3666,15 +3666,15 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
     const dataIndex = calls[0]!.prompt.indexOf(marker);
     assert.ok(dataIndex > 0);
     assert.equal(JSON.parse(calls[0]!.prompt.slice(dataIndex + marker.length)).message, request);
-    assert.equal(calls[0]?.config.agent, "pack");
-    assert.deepEqual(calls[0]?.config.customAgents?.[0]?.skills, [
+    assert.equal(calls[0]?.config.agents?.selected, "pack");
+    assert.deepEqual(calls[0]?.config.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-icon-target",
       "pack-website-target",
     ]);
     assert.match(calls[0]?.prompt ?? "", /Sample product|"kind":"icons"/u);
     assert.doesNotMatch(systemText(0), /"currentScope"|Sample product|Define the selected Pack type/iu);
-    assert.doesNotMatch(JSON.stringify(calls[0]?.config.customAgents?.[0]?.skills ?? []), /pack-shared-browser/);
+    assert.doesNotMatch(JSON.stringify(calls[0]?.config.agents?.definitions?.[0]?.skills ?? []), /pack-shared-browser/);
     assert.equal(toolNames(0).includes("browser_snapshot"), false);
     gate.resolve();
     state = await sending as PackIntakeStateV1;
@@ -3766,7 +3766,7 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
       reviewId: answerReview.reviewId,
     }) as PackIntakeStateV1;
     assert.ok(toolNames(2).includes("browser_snapshot"));
-    assert.deepEqual(calls[2]?.config.customAgents?.[0]?.skills, [
+    assert.deepEqual(calls[2]?.config.agents?.definitions?.[0]?.skills, [
       "pack-canvas-protocol",
       "pack-icon-target",
       "pack-website-target",
@@ -3889,7 +3889,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     tool?: { name: string; arguments: Record<string, unknown> };
   };
   const turns: ModelTurn[] = [];
-  const calls: Array<{ prompt: string; config: SessionConfig }> = [];
+  const calls: Array<{ prompt: string; config: CreateSessionOptions }> = [];
   const toolResults: unknown[] = [];
   const client: DraftClient = {
     start: async () => {},
@@ -3907,15 +3907,15 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
         supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 10_000 },
       },
-    } as unknown as ModelInfo],
-    createSession: async (config: SessionConfig): Promise<DraftSession> => ({
-      getSelectedAgent: async () => config.agent ?? null,
+    } as unknown as Model],
+    createSession: async (config: CreateSessionOptions): Promise<DraftSession> => ({
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       sendAndWait: async (prompt, schema) => {
         calls.push({ prompt, config });
         const turn = turns.shift();
         assert.ok(turn, "The model received an unexpected request.");
         if (turn.tool) {
-          const tool = config.tools?.find(({ name }) => name === turn.tool!.name);
+          const tool = config.tools?.definitions?.find(({ name }) => name === turn.tool!.name);
           assert.ok(tool?.handler, `The model requested a missing tool: ${turn.tool.name}`);
           toolResults.push(await tool.handler(turn.tool.arguments, {
             sessionId: "fake-session",
@@ -4138,7 +4138,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     reviewId: firstReview.reviewId,
   }) as PackIntakeStateV1;
   assert.deepEqual(
-    calls[0]?.config.tools?.map((tool) => tool.name),
+    calls[0]?.config.tools?.definitions?.map((tool) => tool.name),
     ["pack_inventory_status", "pack_download_icons"],
   );
   assert.equal(state.scope.productName, "Portable resources");
@@ -4182,8 +4182,8 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     intakeId,
     reviewId: approvedReview.reviewId,
   }) as PackIntakeStateV1;
-  assert.ok(calls[1]?.config.tools?.some((tool) => tool.name === "browser_snapshot"));
-  assert.deepEqual(calls[1]?.config.customAgents?.[0]?.skills, [
+  assert.ok(calls[1]?.config.tools?.definitions?.some((tool) => tool.name === "browser_snapshot"));
+  assert.deepEqual(calls[1]?.config.agents?.definitions?.[0]?.skills, [
     "pack-canvas-protocol",
     "pack-icon-target",
     "pack-website-target",
@@ -4238,7 +4238,7 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     binding: workspaceBinding(),
     reviewId: acquireReview.reviewId,
   }) as PackChatStateV1;
-  assert.ok(calls[2]?.config.tools?.some((tool) => tool.name === "pack_download_icons"));
+  assert.ok(calls[2]?.config.tools?.definitions?.some((tool) => tool.name === "pack_download_icons"));
   assert.deepEqual(acquireProposed.changeSets, []);
   assert.equal(acquireProposed.messages.some((message) => message.choice), false);
   assert.equal(approvalPrompts, 1);

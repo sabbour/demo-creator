@@ -1,4 +1,4 @@
-import type { SessionEvent } from "@github/copilot-sdk";
+import type { SessionEvent } from "@microsoft/copilot-sdk";
 
 export const sdkCanvasNavigationChannel = "sdk-canvas:navigation";
 export const sdkCanvasNavigationAckChannel = "sdk-canvas:navigation-ack";

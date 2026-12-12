@@ -1,7 +1,7 @@
 import { isPendingOriginApprovalError } from "./copilot.js";
 import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import { z } from "zod";
 import { parse as parsePublicSuffix } from "tldts";
 import type {

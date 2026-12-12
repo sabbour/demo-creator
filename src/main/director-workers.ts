@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
-import type { SessionConfig, Tool } from "@github/copilot-sdk";
+import type { CreateSessionOptions, Tool } from "@microsoft/copilot-sdk";
 import type {
   DirectorWorkerAttempt,
   DirectorWorkerPlan,
@@ -33,7 +33,7 @@ export const directorWorkerResultSchema = z.strictObject({
 interface PreparedWorker {
   proposal: DirectorWorkerProposal;
   modelId: string;
-  reasoningEffort?: SessionConfig["reasoningEffort"];
+  reasoningEffort?: NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"];
   instructions: string;
   input: unknown;
   checkpoint?: string;
@@ -65,7 +65,7 @@ export interface DirectorWorkerServiceOptions {
     workingDirectory: string,
     configDirectory: string,
     instructions: string,
-  ): Promise<{ options: SessionConfig; revoke(): void }>;
+  ): Promise<{ options: CreateSessionOptions; revoke(): void }>;
 }
 
 type DirectorWorkerApproval = z.infer<typeof directorWorkerApprovalSchema>;
@@ -533,8 +533,13 @@ export class DirectorWorkerService {
         ...modelSession.options,
         sessionId: attempt.sdkSessionId,
         name: `Demo Creator ${proposal.operation}`,
-        availableTools: prepared.availableTools,
-        onPermissionRequest: async (request) => {
+        tools: {
+          ...modelSession.options.tools,
+          availableTools: prepared.availableTools,
+        },
+        permissions: {
+          ...modelSession.options.permissions,
+          onRequest: async (request) => {
           const actionHash = sha256(JSON.stringify(request));
           const requestId = await this.waitForPermissionRequestId(
             actionHash,
@@ -555,6 +560,7 @@ export class DirectorWorkerService {
           return await this.canCommitApproval(approval.id, actionHash)
             ? { kind: "approved" as const }
             : { kind: "denied-interactively-by-user" as const };
+          },
         },
       });
       const exact = session;
@@ -675,8 +681,14 @@ export class DirectorWorkerService {
       session = await client.resumeSession(attempt.sdkSessionId, {
         ...modelSession.options,
         continuePendingWork: false,
-        availableTools: [],
-        onPermissionRequest: async () => ({ kind: "denied-interactively-by-user" }),
+        tools: {
+          ...modelSession.options.tools,
+          availableTools: [],
+        },
+        permissions: {
+          ...modelSession.options.permissions,
+          onRequest: async () => ({ kind: "denied-interactively-by-user" }),
+        },
       });
       const events = session.getEvents
         ? await session.getEvents()

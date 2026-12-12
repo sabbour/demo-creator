@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { CreateSessionOptions, Model } from "@microsoft/copilot-sdk";
 import type { DraftClient, DraftSession } from "../src/main/copilot.js";
 import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
 import { PackChatToolStatusIndicator } from "../src/renderer/pack-chat-tool-status.js";
@@ -81,24 +81,28 @@ function emitSdkEvent(eventType: string, event: { agentId?: string; data: Record
 
 class UnusedSdkExport {}
 
-moduleMock.module("@github/copilot-sdk", {
+moduleMock.module("@microsoft/copilot-sdk", {
   exports: {
     CopilotClient: class {
       async start() {}
       async stop() { return []; }
       async getAuthStatus() { return { isAuthenticated: true, authType: "user" }; }
-      async listModels(): Promise<ModelInfo[]> {
+      async listModels(): Promise<Model[]> {
         return [{
           id: "model-live",
           name: "Model Live",
-          capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
+          capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as Model["capabilities"],
         }];
       }
-      async createSession(config: SessionConfig) {
-        return new FakeSdkSession(config.agent);
+      async createSession(config: CreateSessionOptions) {
+        return new FakeSdkSession(config.agents?.selected);
       }
     },
-    RuntimeConnection: { forStdio() { throw new Error("The SDK runtime must not be used."); } },
+    RuntimeConnection: {
+      forSpawnedStdio(opts: Record<string, unknown> = {}) {
+        return { kind: "spawned-stdio", ...opts };
+      },
+    },
     CanvasError: UnusedSdkExport,
     createCanvas() { throw new Error("The SDK canvas must not be used."); },
   },
@@ -375,12 +379,12 @@ test("CopilotService forwards safe SDK tool/intent events, ignores reasoning, an
       return [{
         id: "model-live",
         name: "Model Live",
-        capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
+        capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as Model["capabilities"],
       }];
     },
-    async createSession(config: SessionConfig): Promise<DraftSession> {
+    async createSession(config: CreateSessionOptions): Promise<DraftSession> {
       return {
-        getSelectedAgent: async () => config.agent ?? null,
+        getSelectedAgent: async () => config.agents?.selected ?? null,
         onPackActivity(listener) {
           capturedListener = listener;
           return () => { unsubscribed = true; };

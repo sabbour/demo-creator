@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
-import type { Tool } from "@github/copilot-sdk";
-import { defineTool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
+import { defineTool } from "@microsoft/copilot-sdk";
 import { z } from "zod";
 import {
   directorIpcChannels,
@@ -332,6 +332,16 @@ const reportStatusSchema = z.strictObject({
 
 export class DirectorSendService {
   private readonly prepared = new Map<string, PreparedEntry>();
+  private readonly workItemInputs = new Map<string, {
+    target: DirectorTargetRef;
+    message: string;
+    modelId: string;
+    reasoningEffort?: string;
+    mode: DirectorExecutionMode;
+    referenceIds?: string[];
+    packReferenceVersions?: DirectorSendPrepareRequest["packReferenceVersions"];
+  }>();
+  private readonly autoRetrySources = new Map<string, string>();
   private readonly queued = new Map<string, QueuedEntry>();
   private readonly activeReservations = new Map<string, ActiveReservation>();
   private readonly lastEventRevision = new Map<string, number>();
@@ -508,6 +518,17 @@ export class DirectorSendService {
       createdAt: this.nowIso(),
       ...(ownerPrep.firstTurn !== undefined ? { firstTurn: ownerPrep.firstTurn } : {}),
     });
+    this.workItemInputs.set(prepared.requestId, {
+      target: prepared.target,
+      message: request.message,
+      modelId: request.modelId,
+      ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
+      mode,
+      ...(request.referenceIds?.length ? { referenceIds: [...request.referenceIds] } : {}),
+      ...(request.packReferenceVersions?.length
+        ? { packReferenceVersions: structuredClone(request.packReferenceVersions) }
+        : {}),
+    });
     return prepared;
   }
 
@@ -661,6 +682,8 @@ export class DirectorSendService {
     }
 
     const requestId = entry.prepared.requestId;
+    const autoRetryOfRequestId = this.autoRetrySources.get(requestId);
+    if (autoRetryOfRequestId) this.autoRetrySources.delete(requestId);
     const nowIso = this.nowIso();
     const timelineEntry: DirectorTimelineEntry = {
       id: randomUUID(),
@@ -672,6 +695,10 @@ export class DirectorSendService {
       target: entry.prepared.target,
       userMessage: entry.prepared.message,
       status: "checking",
+      ...(autoRetryOfRequestId ? {
+        autoRetryAttempted: true,
+        autoRetryOfRequestId,
+      } : {}),
       ...(startKey ? {
         startKey,
         ownerBinding: structuredClone(entry.prepared.bindings),
@@ -1283,6 +1310,16 @@ export class DirectorSendService {
     if (isMaterial) {
       await this.runMonitorTurn(event, ownerLabel, routeKey);
     }
+
+    if (event.state === "failed" &&
+        this.canAutoRetryAutopilotPack(
+          event.requestId,
+          event.reasonCode,
+          event.blockerMessage ?? event.message,
+          event.requiresAuthorAction,
+        )) {
+      await this.performAutopilotPackRetryOnce(event.requestId);
+    }
   }
 
   private async runMonitorTurn(
@@ -1376,6 +1413,15 @@ export class DirectorSendService {
         if (!outcome.uncertain) {
           await this.recheckQueue();
         }
+        if (!outcome.uncertain &&
+            this.canAutoRetryAutopilotPack(
+              requestId,
+              outcome.reasonCode,
+              outcome.blockerMessage,
+              outcome.needsAuthorAction,
+            )) {
+          await this.performAutopilotPackRetryOnce(requestId);
+        }
       }
     } catch (error) {
       if (this.stoppedRequests.delete(requestId)) return;
@@ -1396,6 +1442,94 @@ export class DirectorSendService {
       });
       this.emitTimeline();
       await this.recheckQueue();
+      if (this.canAutoRetryAutopilotPack(requestId, "unavailable", message, false)) {
+        await this.performAutopilotPackRetryOnce(requestId);
+      }
+    }
+  }
+
+  private isDeniedPermissionFailure(
+    _reasonCode?: DirectorReasonCode,
+    message?: string,
+  ): boolean {
+    if (!message) return false;
+    return /\b(permission(?:s)?\s+(?:denied|rejected|refused|blocked)|denied\s+(?:by\s+)?(?:user|permission)|approval\s+(?:denied|rejected)|origin\s+approval)\b/iu.test(message);
+  }
+
+  private canAutoRetryAutopilotPack(
+    requestId: string,
+    reasonCode?: DirectorReasonCode,
+    message?: string,
+    needsAuthorAction?: boolean,
+  ): boolean {
+    if (this.stoppedRequests.has(requestId)) return false;
+    if (needsAuthorAction) return false;
+    if (this.isDeniedPermissionFailure(reasonCode, message)) return false;
+    const entry = this.entries.find((item) => item.requestId === requestId);
+    if (!entry || entry.ownerKind !== "pack" || entry.status !== "failed") return false;
+    if (entry.autoRetryAttempted || entry.autoRetryOfRequestId) return false;
+    const workItem = this.workItemInputs.get(requestId);
+    return workItem?.mode === "autopilot";
+  }
+
+  private async performAutopilotPackRetryOnce(failedRequestId: string): Promise<void> {
+    const workItem = await this.inGuard(async () => {
+      const failedEntry = this.entries.find((item) => item.requestId === failedRequestId);
+      if (!failedEntry ||
+          failedEntry.autoRetryAttempted ||
+          failedEntry.autoRetryOfRequestId ||
+          failedEntry.status !== "failed" ||
+          this.stoppedRequests.has(failedRequestId)) {
+        return undefined;
+      }
+      const savedWorkItem = this.workItemInputs.get(failedRequestId);
+      if (!savedWorkItem || savedWorkItem.mode !== "autopilot") {
+        return undefined;
+      }
+      failedEntry.autoRetryAttempted = true;
+      failedEntry.updatedAt = this.nowIso();
+      await this.persist();
+      return savedWorkItem;
+    });
+    if (!workItem) return;
+    try {
+      const currentOwner = await this.options.resolveOwner(workItem.target);
+      if (!currentOwner || currentOwner.lifecycle === "accepted" || !currentOwner.ready) {
+        throw new Error(
+          currentOwner?.readinessReason ?? "The Pack workspace is unavailable for retry.",
+        );
+      }
+      const refreshedTarget: DirectorTargetRef =
+        workItem.target.kind === "pack" &&
+        workItem.target.lifecycle === "draft" &&
+        typeof currentOwner.bindings.draftRevision === "number"
+          ? { ...workItem.target, draftRevision: currentOwner.bindings.draftRevision }
+          : workItem.target;
+      const retryPrepared = await this.prepareSend({
+        target: refreshedTarget,
+        message: workItem.message,
+        modelId: workItem.modelId,
+        ...(workItem.reasoningEffort ? { reasoningEffort: workItem.reasoningEffort } : {}),
+        mode: "autopilot",
+        ...(workItem.referenceIds ? { referenceIds: workItem.referenceIds } : {}),
+        ...(workItem.packReferenceVersions ? { packReferenceVersions: workItem.packReferenceVersions } : {}),
+      });
+      this.autoRetrySources.set(retryPrepared.requestId, failedRequestId);
+      await this.sendPrepared({
+        prepareId: retryPrepared.prepareId,
+        expectedRequestId: retryPrepared.requestId,
+      });
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : "Automatic retry failed.";
+      await this.inGuard(async () => {
+        const failedEntry = this.entries.find((item) => item.requestId === failedRequestId);
+        if (failedEntry) {
+          failedEntry.blockerMessage = `${failedEntry.blockerMessage ? `${failedEntry.blockerMessage} ` : ""}Retry failed: ${cause}`;
+          failedEntry.updatedAt = this.nowIso();
+          await this.persist();
+        }
+      });
+      this.emitTimeline();
     }
   }
 

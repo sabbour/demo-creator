@@ -17,7 +17,7 @@ import {
   type DraftClientFactory,
   type DraftSession
 } from "./copilot.js";
-import type { CopilotClientOptions, GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { CopilotClientOptions, CreateSessionOptions, GetAuthStatusResponse, Model } from "@microsoft/copilot-sdk";
 import { copilotRequestFailedMessage } from "../shared/copilot-errors.js";
 import {
   generatedChatResponseSchema,
@@ -144,7 +144,7 @@ class ElectronSmokeDraftClient implements DraftClient {
     return { isAuthenticated: !isFirstCheck, authType: "user" };
   }
 
-  async listModels(): Promise<ModelInfo[]> {
+  async listModels(): Promise<Model[]> {
     return [{
       id: "smoke-model",
       name: "Smoke model",
@@ -159,24 +159,24 @@ class ElectronSmokeDraftClient implements DraftClient {
         supports: { vision: false, reasoningEffort: false },
         limits: { max_context_window_tokens: 8000 }
       }
-    }];
+    }] as unknown as Model[];
   }
 
-  async createSession(config: SessionConfig): Promise<DraftSession> {
+  async createSession(config: CreateSessionOptions): Promise<DraftSession> {
     assert.equal(config.systemMessage?.mode, "customize");
-    assert.deepEqual(config.availableTools, []);
-    assert.deepEqual(config.mcpServers, {});
+    assert.deepEqual(config.tools?.availableTools, []);
+    assert.deepEqual(config.mcp?.servers, {});
     assert.equal(config.enableConfigDiscovery, false);
-    assert.deepEqual(config.additionalDirectories, []);
-    assert.equal(config.enableSessionStore, false);
-    assert.deepEqual(config.pluginDirectories, []);
-    assert.deepEqual(config.instructionDirectories, []);
-    assert.equal(config.requestCanvasRenderer, false);
+    assert.deepEqual(config.filesystem?.additionalDirectories, []);
+    assert.equal(config.state?.enableCrossSessionStore, false);
+    assert.deepEqual(config.plugins?.directories, []);
+    assert.deepEqual(config.instructions?.directories, []);
+    assert.equal(config.canvases?.requestRenderer, false);
     assert.deepEqual(await readdir(config.workingDirectory ?? ""), []);
     return {
-      getSelectedAgent: async () => config.agent ?? null,
+      getSelectedAgent: async () => config.agents?.selected ?? null,
       onMessageDelta: (listener) => {
-        assert.equal(config.streaming, true);
+        assert.equal(config.events?.streaming, true);
         smokeChatStreamListener = listener;
         return () => {
           if (smokeChatStreamListener === listener) {
@@ -186,8 +186,8 @@ class ElectronSmokeDraftClient implements DraftClient {
       },
       sendAndWait: async (prompt, schema) => {
         if (config.systemMessage?.content === descriptionChatInstructions) {
-          assert.equal(config.enableSkills, false);
-          assert.equal(config.agent, undefined);
+          assert.equal(config.skills?.enabled, false);
+          assert.equal(config.agents?.selected, undefined);
           assert.equal(schema, generatedChatResponseSchema);
           assert.equal(prompt, "Persist a reviewed demo plan.");
           electronSmokeDescriptionPrompts.push(prompt);
@@ -219,8 +219,8 @@ class ElectronSmokeDraftClient implements DraftClient {
         const expected = assembleAgentTaskRuntime(isBatch ? "demo-story-batch" : "demo-story-single", {
           agentRuntimeDirectory: runtimeDir
         });
-        assert.equal(config.agent, "demo");
-        assert.equal(config.enableSkills, expected.enableSkills);
+        assert.equal(config.agents?.selected, "demo");
+        assert.equal(config.skills?.enabled, expected.enableSkills);
         if (config.systemMessage?.mode === "customize") {
           assert.equal(config.systemMessage.content, expected.systemInstructions);
         }

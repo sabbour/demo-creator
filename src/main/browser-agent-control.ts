@@ -7,7 +7,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import type { Tool, ToolInvocation } from "@github/copilot-sdk";
+import type { Tool, ToolInvocation } from "@microsoft/copilot-sdk";
 import type { Browser, CDPSession, ElementHandle, Locator, Page } from "playwright-core";
 import { parse as parsePublicSuffix } from "tldts";
 import {

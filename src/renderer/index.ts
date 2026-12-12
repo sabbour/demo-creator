@@ -25791,6 +25791,9 @@ voiceInstallZipButton.addEventListener("click", () => { void installLocalVoiceMo
 voiceInstallFolderButton.addEventListener("click", () => { void installLocalVoiceModel("folder"); });
 voiceInstallCancelButton.addEventListener("click", () => { void cancelLocalVoiceModelInstall(); });
 mustGet<HTMLButtonElement>("#close-settings").addEventListener("click", requestCloseSettings);
+settingsDialog.addEventListener("close", () => {
+  customModelsPane.dispose();
+});
 settingsDialog.addEventListener("cancel", (event) => {
   if (settingsWorkNeedsResolution()) {
     event.preventDefault();

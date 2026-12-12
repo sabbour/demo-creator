@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ResumeSessionConfig } from "@github/copilot-sdk";
+import type { ResumeSessionOptions } from "@microsoft/copilot-sdk";
 import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
 import type { DemoProject, Story } from "./model.js";
 import { normalizeGeneratedStory, validateStory } from "./validation.js";
@@ -66,7 +66,7 @@ export interface ProjectCopilotSessionBinding {
   projectId: string;
   projectFilePath: string;
   created: boolean;
-  openCanvases: NonNullable<ResumeSessionConfig["openCanvases"]>;
+  openCanvases: NonNullable<NonNullable<ResumeSessionOptions["canvases"]>["open"]>;
   canvasBindings?: Record<string, string>;
 }
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Tool, ToolInvocation } from "@github/copilot-sdk";
+import type { Tool, ToolInvocation } from "@microsoft/copilot-sdk";
 import { trustedPackChatToolLabel } from "../shared/pack-chat-activity.js";
 
 /** Repeats of one tool call without new information before the guard tells the agent to change approach. */

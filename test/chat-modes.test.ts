@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import { sendAndRecordChatTurn } from "../src/main/chat-ipc.js";
 import { ChatMetadataStore } from "../src/main/chat-metadata-store.js";
 import { ChatService } from "../src/main/chat-service.js";

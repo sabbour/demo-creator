@@ -1,4 +1,4 @@
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool } from "@microsoft/copilot-sdk";
 import type { BrowserAgentControl, BrowserElementSnapshot } from "./browser-agent-control.js";
 import type {
   DecisionAnswer,
@@ -171,6 +171,12 @@ function snapshotState(goal: string, snapshot: BrowserElementSnapshot): string {
   });
 }
 
+function targetCriteria(ids: readonly string[], label: string): Record<string, string> {
+  return ids.length
+    ? Object.fromEntries(ids.map((id) => [id, `${label} ${id}.`]))
+    : { NONE: `No ${label.toLowerCase()} is available.` };
+}
+
 function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, DecisionQuestion> {
   const clickTargets = snapshot.elements
     .filter((element) => element.targetType === "click")
@@ -193,25 +199,21 @@ function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, Decisio
             ? "The page, permissions, or evidence block progress."
             : `Perform ${operation}.`,
       ])),
-      options: [...packBrowserOperations],
     },
     clickTarget: {
       type: "choice",
       instructions: "If the operation is CLICK, choose the observed element id to click.",
-      criteria: Object.fromEntries(clickTargets.map((id) => [id, `Observed click element ${id}.`])),
-      options: clickTargets.length ? clickTargets : ["NONE"],
+      criteria: targetCriteria(clickTargets, "Observed click element"),
     },
     typeTarget: {
       type: "choice",
       instructions: "If the operation is TYPE_TEXT, choose the observed text field id.",
-      criteria: Object.fromEntries(textTargets.map((id) => [id, `Observed text element ${id}.`])),
-      options: textTargets.length ? textTargets : ["NONE"],
+      criteria: targetCriteria(textTargets, "Observed text element"),
     },
     selectTarget: {
       type: "choice",
       instructions: "If the operation is SELECT, choose the observed option id.",
-      criteria: Object.fromEntries(selectTargets.map((id) => [id, `Observed option ${id}.`])),
-      options: selectTargets.length ? selectTargets : ["NONE"],
+      criteria: targetCriteria(selectTargets, "Observed option"),
     },
   };
 }
@@ -403,22 +405,22 @@ export function createPackBrowserQuickChecks(
       },
       signal,
     ),
-    rankCandidates: (state, candidates, signal) => one(
-      `${state}\nCandidates: ${candidates.map((id) => `[${id}]`).join(", ")}`,
-      "rank",
-      {
-        type: scoreQuestionType(candidates),
-        instructions: "Score which candidate best supports the goal.",
-        criteria: Object.fromEntries(candidates.map((id) => [id, `Candidate ${id}.`])),
-        options: [...candidates],
-      },
-      signal,
-    ),
+    rankCandidates: (state, candidates, signal) => {
+      if (candidates.length < 2) {
+        return Promise.reject(new Error("At least two candidates are required to rank."));
+      }
+      return one(
+        `${state}\nCandidates: ${candidates.map((id) => `[${id}]`).join(", ")}`,
+        "rank",
+        {
+          type: "choice",
+          instructions: "Choose the candidate that best supports the goal.",
+          criteria: Object.fromEntries(candidates.map((id) => [id, `Candidate ${id}.`])),
+        },
+        signal,
+      );
+    },
   };
-}
-
-function scoreQuestionType(_candidates: readonly string[]): "score" {
-  return "score";
 }
 
 export function buildBrowserExploreTool(

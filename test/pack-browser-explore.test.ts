@@ -4,6 +4,7 @@ import type { BrowserElementSnapshot } from "../src/main/browser-agent-control.j
 import type { DecisionResponse } from "../src/main/foundry-decision-client.js";
 import {
   buildBrowserExploreTool,
+  createPackBrowserQuickChecks,
   explorePackBrowser,
   packBrowserExploreLimits,
   summarizePackBrowserExplore,
@@ -331,4 +332,61 @@ test("explorer metrics keep Decision usage separate from Standard fallback", asy
   assert.equal((metrics[0] as { inputTokens: number }).inputTokens, 12);
   assert.equal((metrics[0] as { outputTokens: number }).outputTokens, 3);
   assert.equal((metrics[0] as { toolCallId: string }).toolCallId, "call-decision");
+});
+
+test("quickChecks rankCandidates sends choice question with candidate criteria and stepQuestions puts NONE in criteria", async () => {
+  let capturedQuestions: Record<string, unknown> | undefined;
+  const quickChecks = createPackBrowserQuickChecks({
+    decide: async (_state, questions) => {
+      capturedQuestions = questions as Record<string, unknown>;
+      return {
+        model: "Decision-1",
+        answers: {
+          rank: {
+            probabilities: { "btn-1": 0.2, "btn-2": 0.8 },
+            choice: "btn-2",
+          },
+        },
+        usage: { total_tokens: 8 },
+      };
+    },
+  });
+
+  const answer = await quickChecks.rankCandidates("page state", ["btn-1", "btn-2"]);
+  assert.equal(answer.choice, "btn-2");
+  assert.equal(answer.probabilities["btn-2"], 0.8);
+  const rank = capturedQuestions?.rank as Record<string, unknown>;
+  assert.equal(rank.type, "choice");
+  assert.deepEqual(rank.criteria, {
+    "btn-1": "Candidate btn-1.",
+    "btn-2": "Candidate btn-2.",
+  });
+  assert.equal("options" in rank, false);
+
+  await assert.rejects(
+    quickChecks.rankCandidates("page state", ["only-one"]),
+    /At least two candidates/u,
+  );
+
+  let stepCaptured: Record<string, Record<string, unknown>> | undefined;
+  await explorePackBrowser(baseOptions({
+    control: {
+      captureBrowserElementSnapshot: async () => ({ ...snapshot(), elements: [] }),
+      executeBrowserElementAction: async () => "acted",
+    },
+    client: {
+      decide: async (_state, questions) => {
+        stepCaptured = questions as unknown as Record<string, Record<string, unknown>>;
+        return decision("DONE");
+      },
+    },
+  }));
+  for (const key of ["clickTarget", "typeTarget", "selectTarget"]) {
+    const q = stepCaptured?.[key];
+    assert.ok(q);
+    assert.equal(q.type, "choice");
+    assert.equal("options" in q, false);
+    assert.ok(typeof (q.criteria as Record<string, string>).NONE === "string");
+  }
+  assert.equal("options" in (stepCaptured?.operation ?? {}), false);
 });

@@ -1,4 +1,4 @@
-import type { SessionConfig, Tool } from "@github/copilot-sdk";
+import type { CreateSessionOptions, Tool } from "@microsoft/copilot-sdk";
 import type { DirectorWorkerProposal } from "../shared/director-workers.js";
 import type { AgentTaskName, AssembledAgentTaskRuntime } from "./agent-runtime.js";
 import type { DirectorBoardResourceClaim } from "./director-board.js";
@@ -12,7 +12,7 @@ export interface DirectorAgentAdapter {
     runtime(taskName: AgentTaskName): AssembledAgentTaskRuntime;
   }): Promise<{
     modelId: string;
-    reasoningEffort?: SessionConfig["reasoningEffort"];
+    reasoningEffort?: NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"];
     instructions: string;
     input: unknown;
     checkpoint?: string;

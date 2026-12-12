@@ -1,15 +1,15 @@
-import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
+import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 import type { ProjectCopilotSessionBinding } from "../shared/chat.js";
 import type {
   CopilotClientOptions,
+  CreateSessionOptions,
   CustomAgentConfig,
   GetAuthStatusResponse,
-  ModelInfo,
+  Model,
+  ResumeSessionOptions,
   SessionEvent,
-  SessionConfig,
-  ResumeSessionConfig,
   Tool
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import type { OpenProjectContext } from "./project-store.js";
@@ -206,7 +206,7 @@ export interface DraftSession {
   disconnect(): Promise<void>;
 }
 
-type ReasoningEffort = NonNullable<SessionConfig["reasoningEffort"]>;
+type ReasoningEffort = NonNullable<NonNullable<CreateSessionOptions["inference"]>["reasoningEffort"]>;
 
 export type CustomModelEndpoint = StoredCustomModelEndpoint & { pinnedRelayUrl?: string };
 export type CustomModelDefinition = CustomModelEndpoint["models"][number];
@@ -233,8 +233,8 @@ type ExtendedModelChoice = ModelChoice & {
 export interface CustomModelBinding {
   endpoint: CustomModelEndpoint;
   model: CustomModelDefinition;
-  provider: NonNullable<SessionConfig["providers"]>[number];
-  providerModel: NonNullable<SessionConfig["models"]>[number];
+  provider: NonNullable<NonNullable<CreateSessionOptions["inference"]>["providers"]>[number];
+  providerModel: NonNullable<NonNullable<CreateSessionOptions["inference"]>["models"]>[number];
   fingerprint: string;
   revoke(): void;
 }
@@ -388,6 +388,7 @@ const projectSessionConfigurationSchema = z.object({
   includeBrowserTools: z.boolean(),
   readOnly: z.boolean(),
   streaming: z.boolean(),
+  programmaticToolCalling: z.boolean().optional(),
   canvasEditionId: z.string().min(1).optional(),
 }).strict();
 
@@ -435,10 +436,10 @@ export interface DraftClient {
   start(): Promise<void>;
   stop(): Promise<Error[]>;
   getAuthStatus(): Promise<GetAuthStatusResponse>;
-  listModels(): Promise<ModelInfo[]>;
+  listModels(): Promise<Model[]>;
   getQuota?(selectionId: string): Promise<unknown>;
-  createSession(config: SessionConfig): Promise<DraftSession>;
-  resumeSession?(sessionId: string, config: ResumeSessionConfig): Promise<DraftSession>;
+  createSession(config: CreateSessionOptions): Promise<DraftSession>;
+  resumeSession?(sessionId: string, config: ResumeSessionOptions): Promise<DraftSession>;
   deleteSession?(sessionId: string): Promise<void>;
 }
 
@@ -494,6 +495,31 @@ export function runtimeEnvironment(
   return clean;
 }
 
+export const lane7ProgrammaticToolCallingAllowlist = new Set([
+  "browser_state",
+  "browser_list_tabs",
+  "browser_list_viewports",
+  "browser_snapshot",
+  "browser_read_page",
+  "canvas_list_capabilities",
+  "canvas_get_state",
+  "browser_component_snapshot",
+  "browser_component_css",
+  "browser_component_fonts",
+]);
+
+export const lane7ProgrammaticCallLimit = 20;
+
+export function isLane7ProgrammaticToolCallingEnabled(
+  taskName?: AgentTaskName,
+  explicit?: boolean,
+): boolean {
+  if (taskName !== "pack-components-chat" && taskName !== "pack-icons-chat") {
+    return false;
+  }
+  return explicit ?? (process.env.DEMO_CREATOR_LANE7_PROGRAMMATIC_TOOL_CALLING === "1");
+}
+
 export function clientOptions(
   userDataDirectory: string,
   environment: NodeJS.ProcessEnv,
@@ -504,22 +530,20 @@ export function clientOptions(
   const runtimePath = packagedResourcesPath
     ? path.join(
         packagedResourcesPath,
-        "app.asar.unpacked",
-        "node_modules",
-        "@github",
-        "copilot-sdk-win32-x64",
-        "prebuilds",
+        "copilot-runtime",
         "win32-x64",
         "copilot-runtime.exe"
       )
     : undefined;
   return {
-    mode: "copilot-cli",
-    workingDirectory: paths.clientWorkingDirectory,
-    env: runtimeEnvironment(environment, paths.ghConfigDirectory),
-    useLoggedInUser: true,
-    logLevel: "none",
-    ...(runtimePath ? { connection: RuntimeConnection.forStdio({ path: runtimePath }) } : {})
+    mode: "coding-agent",
+    runtime: RuntimeConnection.forSpawnedStdio({
+      ...(runtimePath ? { path: runtimePath } : {}),
+      workingDirectory: paths.clientWorkingDirectory,
+      env: runtimeEnvironment(environment, paths.ghConfigDirectory),
+    }),
+    github: { useLoggedInUser: true },
+    observability: { logLevel: "none" },
   };
 }
 
@@ -529,22 +553,33 @@ export function sessionOptions(
   configDirectory: string,
   instructions = draftInstructions,
   reasoningEffort?: ReasoningEffort,
-  canvasOptions?: Pick<SessionConfig, "canvases" | "canvasProvider" | "onEvent">,
+  canvasOptions?: Pick<CreateSessionOptions, "canvases" | "events">,
   browserTools: Tool[] = [],
   agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
   customModelBinding?: CustomModelBinding,
-): SessionConfig {
+  programmaticToolCalling = false,
+): CreateSessionOptions {
   const enableSkills = agentRuntime?.enableSkills ?? false;
   return {
     model: modelId,
-    allowedModels: [modelId],
-    ...(customModelBinding ? {
-      providers: [customModelBinding.provider],
-      models: [customModelBinding.providerModel],
-    } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {}),
+    policy: { allowedModels: [modelId] },
+    ...((reasoningEffort || customModelBinding) ? {
+      inference: {
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(customModelBinding ? {
+          providers: [customModelBinding.provider],
+          models: [customModelBinding.providerModel],
+        } : {}),
+        enableCitations: false,
+      },
+    } : {
+      inference: { enableCitations: false },
+    }),
     workingDirectory,
-    additionalDirectories: [],
+    filesystem: {
+      additionalDirectories: [],
+      trackFileChanges: false,
+    },
     configDirectory,
     enableConfigDiscovery: false,
     systemMessage: {
@@ -552,43 +587,61 @@ export function sessionOptions(
       sections: { environment_context: { action: "remove" } },
       content: instructions
     },
-    availableTools: browserTools.map(({ name }) => `custom:${name}`),
-    excludedTools: browserTools.length
-      ? ["builtin:*", "mcp:*"]
-      : ["builtin:*", "mcp:*", "custom:*"],
-    tools: browserTools,
-    mcpServers: {},
-    disabledMcpServers: ["github-mcp-server"],
-    enableMcpApps: false,
-    requestExtensions: false,
-    requestCanvasRenderer: false,
-    enableExperimentalMode: false,
-    skipCustomInstructions: true,
-    enableOnDemandInstructionDiscovery: false,
-    enableFileHooks: false,
-    hookDirectories: [],
-    instructionDirectories: [],
-    enableHostGitOperations: false,
-    enableSessionTelemetry: false,
-    enableSessionStore: false,
-    enableFileChangeTracking: false,
-    enableCitations: false,
-    enableSkills,
-    includedBuiltinSkills: [],
-    ...(enableSkills ? {} : { disabledSkills: ["*"] }),
-    skillDirectories: agentRuntime?.skillDirectories ?? [],
-    agentDirectories: [],
-    customAgents: agentRuntime ? [agentRuntime.profile] : [],
-    ...(agentRuntime ? { agent: agentRuntime.agentName } : {}),
-    customAgentsLocalOnly: true,
-    coauthorEnabled: false,
-    manageScheduleEnabled: false,
-    pluginDirectories: [],
-    memory: { enabled: false },
-    skipEmbeddingRetrieval: true,
-    embeddingCacheStorage: "in-memory",
-    infiniteSessions: { enabled: true },
-    ...canvasOptions
+    tools: {
+      availableTools: browserTools.map(({ name }) => `custom:${name}`),
+      excludedTools: browserTools.length
+        ? ["builtin:*", "mcp:*"]
+        : ["builtin:*", "mcp:*", "custom:*"],
+      definitions: browserTools,
+      manageScheduleEnabled: false,
+      programmaticToolCalling: { enabled: Boolean(programmaticToolCalling) },
+    },
+    mcp: {
+      servers: {},
+      disabledServers: ["github-mcp-server"],
+      enableApps: false,
+    },
+    extensions: { enabled: false },
+    canvases: {
+      requestRenderer: false,
+      ...canvasOptions?.canvases,
+    },
+    experiments: { enableExperimentalMode: false },
+    instructions: {
+      skipCustomInstructions: true,
+      onDemandDiscovery: false,
+      directories: [],
+    },
+    hooks: {
+      enableRepositoryHooks: false,
+      directories: [],
+    },
+    git: {
+      enableHostGitOperations: false,
+      coauthorEnabled: false,
+    },
+    github: { telemetryEnabled: false },
+    state: {
+      enableCrossSessionStore: false,
+      memory: { enabled: false },
+      skipEmbeddingRetrieval: true,
+      embeddingCacheStorage: "in-memory",
+      infiniteSessions: { enabled: true },
+    },
+    skills: {
+      enabled: enableSkills,
+      includedBuiltinSkills: [],
+      ...(enableSkills ? {} : { disabledSkills: ["*"] }),
+      directories: agentRuntime?.skillDirectories ?? [],
+    },
+    agents: {
+      directories: [],
+      definitions: agentRuntime ? [agentRuntime.profile] : [],
+      ...(agentRuntime ? { selected: agentRuntime.agentName } : {}),
+      localDiscoveryOnly: true,
+    },
+    plugins: { directories: [] },
+    ...(canvasOptions?.events ? { events: canvasOptions.events } : {}),
   };
 }
 
@@ -720,6 +773,7 @@ export class CopilotService {
             onToolCall: (listener: (call: ToolCallDiagnostic) => void) => {
               const started = new Map<string, {
                 toolName: string;
+                programToolCallId?: string;
                 at: number;
                 argumentFingerprint: string;
               }>();
@@ -728,6 +782,7 @@ export class CopilotService {
                 session.on("tool.execution_start", (event) => {
                   started.set(event.data.toolCallId, {
                     toolName: event.data.toolName,
+                    ...(event.data.programToolCallId ? { programToolCallId: event.data.programToolCallId } : {}),
                     at: Date.now(),
                     argumentFingerprint: fingerprintToolArguments(fingerprintKey, event.data.arguments),
                   });
@@ -735,6 +790,7 @@ export class CopilotService {
                 session.on("tool.execution_complete", (event) => {
                   const start = started.get(event.data.toolCallId);
                   started.delete(event.data.toolCallId);
+                  const programToolCallId = event.data.programToolCallId ?? start?.programToolCallId;
                   listener({
                     toolName: start?.toolName ?? "unknown",
                     durationMs: start ? Date.now() - start.at : -1,
@@ -743,6 +799,7 @@ export class CopilotService {
                     error: sanitizeCopilotUpstreamMessage(event.data.error?.message),
                     resultChars: event.data.result?.content?.length ?? event.data.error?.message?.length ?? 0,
                     toolCallId: event.data.toolCallId,
+                    ...(programToolCallId ? { programToolCallId } : {}),
                     argumentFingerprint: start?.argumentFingerprint,
                   });
                 }),
@@ -785,7 +842,7 @@ export class CopilotService {
                 for (const unsubscribe of unsubscribes) unsubscribe();
               };
             },
-            getActiveAccount: () => session.rpc.accounts.get({ query: { kind: "activeAccount" } }),
+            getActiveAccount: () => session.rpc.accounts.getActive(),
             getSelectedAgent: async () => {
               const current = await session.rpc.agent.getCurrent();
               return current.agent?.name ?? null;
@@ -793,7 +850,7 @@ export class CopilotService {
             onMessageDelta: (listener: (delta: string) => void) => {
               let messageId: string | undefined;
               return session.on("assistant.message_delta", (event) => {
-                if (event.agentId || event.data.parentToolCallId) return;
+                if (event.agentId) return;
                 messageId ??= event.data.messageId;
                 if (event.data.messageId === messageId) listener(event.data.deltaContent);
               });
@@ -807,7 +864,7 @@ export class CopilotService {
                   if (intent) listener({ type: "intent", intent });
                 }),
                 session.on("tool.execution_start", (event) => {
-                  if (event.agentId || event.data.parentToolCallId) return;
+                  if (event.agentId || event.data.programToolCallId) return;
                   const toolCallId = sanitizePackChatToolCallId(event.data.toolCallId);
                   if (!toolCallId) return;
                   if (typeof event.data.toolName === "string") {
@@ -838,7 +895,7 @@ export class CopilotService {
                   }
                 }),
                 session.on("tool.execution_complete", (event) => {
-                  if (event.agentId || event.data.parentToolCallId) return;
+                  if (event.agentId || event.data.programToolCallId) return;
                   const toolCallId = sanitizePackChatToolCallId(event.data.toolCallId);
                   if (!toolCallId) return;
                   const toolName = toolNamesByCallId.get(toolCallId);
@@ -912,7 +969,7 @@ export class CopilotService {
     reasoningEffort?: ReasoningEffort,
     tools: Tool[] = [],
     agentRuntime?: Pick<AssembledAgentTaskRuntime, "agentName" | "profile" | "enableSkills" | "skillDirectories">,
-  ): Promise<{ options: SessionConfig; revoke(): void }> {
+  ): Promise<{ options: CreateSessionOptions; revoke(): void }> {
     const choice = this.modelChoices.get(modelId) as ExtendedModelChoice | undefined;
     if (choice?.customEndpointId) {
       if (choice.unavailableReason) {
@@ -1777,9 +1834,18 @@ export class CopilotService {
       await waitForIdle();
       if (!current()) return this.usageSnapshot;
       this.accountingSession = accounting;
+      const baseAccountingOptions = sessionOptions(
+        model,
+        workDirectory,
+        configRoot,
+        "Read account quota without a model request.",
+      );
       const session = await client.createSession({
-        ...sessionOptions(model, workDirectory, configRoot, "Read account quota without a model request."),
-        infiniteSessions: { enabled: false },
+        ...baseAccountingOptions,
+        state: {
+          ...baseAccountingOptions.state,
+          infiniteSessions: { enabled: false },
+        },
         sessionId: accounting.sessionId
       });
       accounting.session = session;
@@ -2378,7 +2444,7 @@ export class CopilotService {
     if (available.length !== 1) {
       throw new Error("The selected Copilot model is no longer available for this account. No image was sent.");
     }
-    const choice = toModelChoice(available[0] as unknown as ModelInfo);
+    const choice = toModelChoice(available[0] as unknown as Model);
     if (!choice) {
       throw new Error("The selected Copilot model is no longer available for this account. No image was sent.");
     }
@@ -2710,6 +2776,9 @@ export class CopilotService {
         configuration.taskName, undefined, configuration.readOnly, undefined, context.project.id,
         {
           streaming: configuration.streaming,
+          ...(configuration.programmaticToolCalling !== undefined ? {
+            programmaticToolCalling: configuration.programmaticToolCalling,
+          } : {}),
           ...(configuration.customModelFingerprint ? {
             customModelFingerprint: configuration.customModelFingerprint,
           } : {}),
@@ -2978,8 +3047,13 @@ export class CopilotService {
     readOnly = false,
     activityRequestId?: string,
     projectId?: string,
-    resumeOnly: false | { streaming: boolean; customModelFingerprint?: string } = false,
+    resumeOnly: false | {
+      streaming: boolean;
+      customModelFingerprint?: string;
+      programmaticToolCalling?: boolean;
+    } = false,
     packId?: string,
+    lane7ProgrammaticToolCalling?: boolean,
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -3159,7 +3233,12 @@ export class CopilotService {
       }
       if (canvasOwnerContext || persistentBinding) {
         canvasRegistration = canvasOwnerContext
-          ? this.canvasAdapter.prepare(canvasOwnerContext, persistentBinding)
+          ? this.canvasAdapter.prepare(
+              canvasOwnerContext,
+              persistentBinding
+                ? { ...persistentBinding, openCanvases: [...persistentBinding.openCanvases] }
+                : undefined,
+            )
           : undefined;
         this.canvasOwner = {
           ...(canvasRegistration ? { registration: canvasRegistration } : {}),
@@ -3249,8 +3328,48 @@ export class CopilotService {
         };
         this.activePackToolContext = requestPackToolContext;
       }
-      const sessionEventHandler: SessionConfig["onEvent"] = (canvasRegistration || agentRuntime || projectId || packId)
+      const programmaticToolCallingEnabled = isLane7ProgrammaticToolCallingEnabled(
+        taskName,
+        resumeOnly ? resumeOnly.programmaticToolCalling : lane7ProgrammaticToolCalling,
+      );
+      const programChildCalls = new Map<string, string>();
+      const programChildCounts = new Map<string, number>();
+      const guardedBrowserTools: Tool[] = programmaticToolCallingEnabled
+        ? browserTools.map((tool) => ({
+            ...tool,
+            handler: async (args: unknown, invocation: import("@microsoft/copilot-sdk").ToolInvocation) => {
+              const programToolCallId = programChildCalls.get(invocation.toolCallId);
+              if (programToolCallId) {
+                if (!lane7ProgrammaticToolCallingAllowlist.has(tool.name)) {
+                  throw new Error(`Tool "${tool.name}" must be called directly, not from run_program.`);
+                }
+                const count = (programChildCounts.get(programToolCallId) ?? 0) + 1;
+                programChildCounts.set(programToolCallId, count);
+                if (count > lane7ProgrammaticCallLimit) {
+                  throw new Error(`Programmatic tool calling limit (${lane7ProgrammaticCallLimit} child calls) exceeded.`);
+                }
+              }
+              if (!tool.handler) {
+                throw new Error(`Tool "${tool.name}" does not have a host handler.`);
+              }
+              return tool.handler(args, invocation);
+            },
+          }))
+        : browserTools;
+      const sessionEventHandler: NonNullable<CreateSessionOptions["events"]>["onEvent"] =
+        (canvasRegistration || agentRuntime || projectId || packId || programmaticToolCallingEnabled)
         ? (event) => {
+            if (programmaticToolCallingEnabled && event.type === "tool.execution_start") {
+              const data = event.data as { toolCallId?: unknown; programToolCallId?: unknown };
+              if (typeof data.toolCallId === "string" && typeof data.programToolCallId === "string") {
+                programChildCalls.set(data.toolCallId, data.programToolCallId);
+              }
+            } else if (programmaticToolCallingEnabled && event.type === "tool.execution_complete") {
+              const data = event.data as { toolCallId?: unknown };
+              if (typeof data.toolCallId === "string") {
+                programChildCalls.delete(data.toolCallId);
+              }
+            }
             canvasRegistration?.onEvent(event);
             const parentSessionId = session?.agentTaskSession?.sessionId;
             const eventProjectId = canvasOwnerContext?.projectId ?? projectId;
@@ -3295,16 +3414,24 @@ export class CopilotService {
           }
         : undefined;
       const baseOptions = sessionOptions(
-          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, browserTools, agentRuntime, customModelBinding
+          modelId, workDirectory, configDirectory, sessionInstructions, reasoningEffort, undefined, guardedBrowserTools, agentRuntime, customModelBinding, programmaticToolCallingEnabled
         );
-      const configuredOptions = {
+      const configuredOptions: CreateSessionOptions = {
         ...baseOptions,
-          ...(canvasRegistration ? {
-            canvases: [canvasRegistration.canvas],
-            canvasProvider: sdkCanvasProvider,
+          canvases: {
+            ...baseOptions.canvases,
+            ...(canvasRegistration ? {
+              definitions: [canvasRegistration.canvas],
+              provider: sdkCanvasProvider,
+            } : {}),
+          },
+          ...((sessionEventHandler || onMessageDelta || (resumeOnly && resumeOnly.streaming)) ? {
+            events: {
+              ...baseOptions.events,
+              ...(sessionEventHandler ? { onEvent: sessionEventHandler } : {}),
+              ...(onMessageDelta || (resumeOnly && resumeOnly.streaming) ? { streaming: true } : {}),
+            },
           } : {}),
-          ...(sessionEventHandler ? { onEvent: sessionEventHandler } : {}),
-          ...(onMessageDelta || (resumeOnly && resumeOnly.streaming) ? { streaming: true } : {})
       };
       const saveConfiguration = async () => {
         if (!persistentBinding || resumeOnly) return;
@@ -3314,6 +3441,7 @@ export class CopilotService {
           } : {}),
           reasoningEffort, taskName, includeBrowserTools, readOnly,
           streaming: Boolean(onMessageDelta),
+          ...(programmaticToolCallingEnabled ? { programmaticToolCalling: true } : {}),
           canvasEditionId: canvasOwnerContext?.editionId,
         });
         const configurationPath = path.join(sessionRoot, "configuration.json");
@@ -3335,7 +3463,10 @@ export class CopilotService {
           ? client.resumeSession!(persistentBinding!.id, {
               ...configuredOptions,
               continuePendingWork: false,
-              openCanvases: persistentBinding!.openCanvases,
+              canvases: {
+                ...configuredOptions.canvases,
+                open: persistentBinding!.openCanvases,
+              },
             })
           : client.createSession({
               ...configuredOptions,
@@ -4345,7 +4476,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function toModelChoice(model: ModelInfo): ModelChoice | null {
+function toModelChoice(model: Model): ModelChoice | null {
   if (!isRecord(model) ||
       typeof model.id !== "string" || !model.id ||
       typeof model.name !== "string" || !model.name) {
@@ -4390,7 +4521,7 @@ function toModelChoice(model: ModelInfo): ModelChoice | null {
   };
 }
 
-function modelImageCapabilities(model: ModelInfo): NonNullable<ModelChoice["vision"]> {
+function modelImageCapabilities(model: Model): NonNullable<ModelChoice["vision"]> {
   const capabilities = (model as unknown as Record<string, unknown>).capabilities;
   if (capabilities === undefined) return { support: "unknown", limitsMalformed: false };
   if (!isRecord(capabilities)) return { support: "malformed", limitsMalformed: false };

@@ -242,7 +242,7 @@ test("Director tool calls can use Copilot while a Director turn is active", asyn
     createSession: async (config): Promise<DraftSession> => ({
       sendAndWait: async () => ({}),
       sendAndWaitUnstructured: async () => {
-        const coordinate = config.tools?.find((tool) => tool.name === "director_coordinate_request");
+        const coordinate = config.tools?.definitions?.find((tool) => tool.name === "director_coordinate_request");
         assert.ok(coordinate?.handler);
         service.assertReviewedPageTransportAvailable();
         await coordinate.handler!({}, {} as never);
@@ -2605,6 +2605,237 @@ test("DirectorSend marks Pack run as needs-you and retryable when dispatch ends 
       snapshot.entries[0]?.blockerMessage ?? "",
       /Waiting for you to allow iconcloud\.design/u,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Autopilot Pack failure retries once by re-inspecting saved state and succeeds on second attempt", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-autopilot-retry-"));
+  try {
+    let savedRevision = 1;
+    let dispatchCount = 0;
+    const preparedRevisions: number[] = [];
+    const retryPreparedTargets: number[] = [];
+    const owner = makeIconPackOwner("icon-pack-retry");
+
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => ({
+        ...owner,
+        ownerEpoch: `${owner.ownerId}:${savedRevision}`,
+        bindings: { ...owner.bindings, draftRevision: savedRevision },
+      }),
+      prepareOwnerRequest: async (resolvedOwner, request) => {
+        if (request.target.kind === "pack" && request.target.lifecycle === "draft" &&
+            typeof request.target.draftRevision === "number") {
+          retryPreparedTargets.push(request.target.draftRevision);
+        }
+        preparedRevisions.push(resolvedOwner.bindings.draftRevision ?? -1);
+        return {
+          instructions: "instructions",
+          payloadPreview: request.message,
+          summary: "Azure Icons",
+          preparedHandle: { requestId: request.requestId, revision: resolvedOwner.bindings.draftRevision },
+        };
+      },
+      dispatchOwnerRequest: async (resolvedOwner, entry) => {
+        dispatchCount += 1;
+        if (dispatchCount === 1) {
+          savedRevision = 2;
+          await service.recordOwnerEvent({
+            requestId: entry.prepared.requestId,
+            ownerId: resolvedOwner.ownerId,
+            ownerEpoch: resolvedOwner.ownerEpoch,
+            eventRevision: 1,
+            state: "failed",
+            reasonCode: "unavailable",
+            blockerMessage: "Transient Pack build failure.",
+            message: "Transient Pack build failure.",
+          });
+          return { accepted: true };
+        }
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: resolvedOwner.ownerId,
+          ownerEpoch: resolvedOwner.ownerEpoch,
+          eventRevision: 1,
+          state: "completed",
+          statusLabel: "Completed",
+          message: "Pack completed on retry.",
+        });
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((t) => t.name === "director_get_work_state")!;
+        const coord = turn.tools.find((t) => t.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+        await coord.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+
+    const prepared = await service.prepareSend({
+      target: { kind: "pack", packId: owner.ownerId, lifecycle: "draft", workspaceId: owner.ownerId, draftRevision: 1 },
+      message: "Build Azure icons",
+      modelId: "gpt-6.2-sol",
+      mode: "autopilot",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+
+    const snapshot = service.snapshot();
+    assert.equal(dispatchCount, 2);
+    assert.deepEqual(preparedRevisions, [1, 2]);
+    assert.deepEqual(retryPreparedTargets, [1, 2]);
+    assert.equal(snapshot.entries.length, 2);
+    assert.equal(snapshot.entries[0]?.status, "failed");
+    assert.equal(snapshot.entries[0]?.autoRetryAttempted, true);
+    assert.equal(snapshot.entries[1]?.status, "completed");
+    assert.equal(snapshot.entries[1]?.autoRetryAttempted, true);
+    assert.equal(snapshot.entries[1]?.autoRetryOfRequestId, snapshot.entries[0]?.requestId);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Autopilot Pack second failure stops without infinite loop and shows cause to user", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-autopilot-second-fail-"));
+  try {
+    let dispatchCount = 0;
+    const owner = makeIconPackOwner("icon-pack-fail2");
+
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => owner,
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Icons",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      dispatchOwnerRequest: async (resolvedOwner, entry) => {
+        dispatchCount += 1;
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: resolvedOwner.ownerId,
+          ownerEpoch: resolvedOwner.ownerEpoch,
+          eventRevision: 1,
+          state: "failed",
+          reasonCode: "unavailable",
+          blockerMessage: dispatchCount === 1 ? "First failure." : "Second failure cause for user.",
+          message: dispatchCount === 1 ? "First failure." : "Second failure cause for user.",
+        });
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((t) => t.name === "director_get_work_state")!;
+        const coord = turn.tools.find((t) => t.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+        await coord.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+
+    const prepared = await service.prepareSend({
+      target: { kind: "pack", packId: owner.ownerId, lifecycle: "draft", workspaceId: owner.ownerId, draftRevision: 1 },
+      message: "Build Azure icons",
+      modelId: "gpt-6.2-sol",
+      mode: "autopilot",
+    });
+    await service.send({
+      prepareId: prepared.prepareId,
+      expectedRequestId: prepared.requestId,
+    });
+
+    const snapshot = service.snapshot();
+    assert.equal(dispatchCount, 2);
+    assert.equal(snapshot.entries.length, 2);
+    assert.equal(snapshot.entries[1]?.status, "failed");
+    assert.equal(snapshot.entries[1]?.blockerMessage, "Second failure cause for user.");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Autopilot Pack does not auto-retry after user Stop or denied permission", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "director-autopilot-no-retry-"));
+  try {
+    let dispatchCount = 0;
+    const owner = makeIconPackOwner("icon-pack-no-retry");
+    let stopOnFirst = true;
+
+    const service = new DirectorSendService({
+      userDataDirectory: dir,
+      resolveOwner: async () => owner,
+      prepareOwnerRequest: async (_owner, request) => ({
+        instructions: "instructions",
+        payloadPreview: request.message,
+        summary: "Azure Icons",
+        preparedHandle: { requestId: request.requestId },
+      }),
+      stopOwnerRequest: async () => true,
+      dispatchOwnerRequest: async (resolvedOwner, entry) => {
+        dispatchCount += 1;
+        if (stopOnFirst) {
+          await service.stopRequest({ requestId: entry.prepared.requestId });
+          return { accepted: false, reasonCode: "unavailable", blockerMessage: "Stopped by user." };
+        }
+        await service.recordOwnerEvent({
+          requestId: entry.prepared.requestId,
+          ownerId: resolvedOwner.ownerId,
+          ownerEpoch: resolvedOwner.ownerEpoch,
+          eventRevision: 1,
+          state: "failed",
+          reasonCode: "unavailable",
+          requiresAuthorAction: true,
+          blockerMessage: "Permission denied by user.",
+          message: "Permission denied by user.",
+        });
+        return { accepted: true };
+      },
+      runCoordinationTurn: async (turn) => {
+        const stateTool = turn.tools.find((t) => t.name === "director_get_work_state")!;
+        const coord = turn.tools.find((t) => t.name === "director_coordinate_request")!;
+        const state = await stateTool.handler!(undefined as never, {} as never) as { snapshotRevision: number };
+        await coord.handler!({
+          snapshotRevision: state.snapshotRevision,
+          action: "start",
+          reasonCode: "eligible",
+        }, {} as never);
+      },
+    });
+
+    const first = await service.prepareSend({
+      target: { kind: "pack", packId: owner.ownerId, lifecycle: "draft", workspaceId: owner.ownerId, draftRevision: 1 },
+      message: "Build Azure icons",
+      modelId: "gpt-6.2-sol",
+      mode: "autopilot",
+    });
+    await service.send({ prepareId: first.prepareId, expectedRequestId: first.requestId });
+    assert.equal(dispatchCount, 1);
+    assert.equal(service.snapshot().entries[0]?.status, "interrupted");
+
+    stopOnFirst = false;
+    const second = await service.prepareSend({
+      target: { kind: "pack", packId: owner.ownerId, lifecycle: "draft", workspaceId: owner.ownerId, draftRevision: 1 },
+      message: "Build Azure icons again",
+      modelId: "gpt-6.2-sol",
+      mode: "autopilot",
+    });
+    await service.send({ prepareId: second.prepareId, expectedRequestId: second.requestId });
+    assert.equal(dispatchCount, 2);
+    assert.equal(service.snapshot().entries.length, 2);
+    assert.equal(service.snapshot().entries[1]?.status, "failed");
+    assert.equal(service.snapshot().entries[1]?.autoRetryAttempted, undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

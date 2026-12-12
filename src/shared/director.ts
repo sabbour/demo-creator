@@ -398,6 +398,8 @@ export interface DirectorTimelineEntry {
   updatedAt: string;
   canRemove?: boolean;
   canRetry?: boolean;
+  autoRetryAttempted?: boolean;
+  autoRetryOfRequestId?: string;
   workerPlan?: import("./director-workers.js").DirectorWorkerPlanProposal;
 }
 

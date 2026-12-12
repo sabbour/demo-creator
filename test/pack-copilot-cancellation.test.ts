@@ -8,7 +8,7 @@ const moduleMock = mock as unknown as {
 
 class UnusedSdkExport {}
 
-moduleMock.module("@github/copilot-sdk", {
+moduleMock.module("@microsoft/copilot-sdk", {
   exports: {
     CopilotClient: class { constructor() { throw new Error("The real SDK client must not be used."); } },
     RuntimeConnection: { forStdio() { throw new Error("The SDK runtime must not be used."); } },

@@ -1,4 +1,4 @@
-import { CanvasError, createCanvas } from "@github/copilot-sdk";
+import { CanvasError, createCanvas } from "@microsoft/copilot-sdk";
 import type {
   Canvas,
   CanvasJsonSchema,
@@ -6,7 +6,7 @@ import type {
   CanvasProviderIdentity,
   CopilotSession,
   SessionEvent
-} from "@github/copilot-sdk";
+} from "@microsoft/copilot-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Story } from "../shared/model.js";
