@@ -3735,11 +3735,11 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
   }
 });
 
-test("Pack Chat exits immediately when the loop guard stops repeated tool failures", async () => {
+test("Pack Chat exits once the loop guard reaches its blocked-call stop threshold", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.toolDispatch = { name: "browser_list_tabs", arguments: {} };
-  fake.toolDispatchRepeat = 5;
+  fake.toolDispatchRepeat = 6;
   const copilot = new CopilotService(directory.path, () => fake);
   copilot.setBrowserToolsProvider(() => [{
     name: "browser_list_tabs",
@@ -3752,15 +3752,14 @@ test("Pack Chat exits immediately when the loop guard stops repeated tool failur
   }]);
   try {
     await copilot.check();
-    await assert.rejects(
-      copilot.generatePackChatResponse(
-        JSON.stringify({ message: "Build the Pack." }),
-        "model-live",
-        [],
-        new AbortController().signal,
-      ),
-      /stopped|repeated|stale page/iu,
+    const request = copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Build the Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
     );
+    await assert.rejects(request, /stopped|repeated|stale page/iu);
+    assert.equal(fake.toolResults.length, 6);
     assert.equal(fake.abortCount, 1);
   } finally {
     await copilot.stop();
@@ -3784,13 +3783,12 @@ test("Pack Chat bounds a stale open SDK tool event that never completes", async 
   try {
     await copilot.check();
     const request = copilot.generatePackChatResponse(
-      JSON.stringify({ message: "Build the Pack." }),
-      "model-live",
-      [],
+      JSON.stringify({ message: "Build the Pack." }), "model-live", [],
       new AbortController().signal,
     );
     await new Promise<void>((resolve) => setImmediate(resolve));
     t.mock.timers.tick(15 * 60_001);
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await assert.rejects(request, /120 seconds without output or tool activity/u);
     assert.equal(fake.abortCount, 1);
   } finally {
