@@ -1318,9 +1318,10 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   ] } });
   incomplete.coveragePlan!.pages.settings = { status: "not-present", reason: "No settings.", evidenceIds: ["pending"] };
   const gaps = componentPackCoverage(incomplete).blockers;
-  assert.ok(gaps.some((gap) => gap.includes("1 of 2 distinct reviewed examples")));
-  assert.ok(gaps.some((gap) => gap.includes("Motion durations and easing")));
-  assert.ok(gaps.some((gap) => gap.includes("Settings pages: the absence needs reviewed evidence")));
+  assert.ok(gaps.every((gap) => !gap.includes("1 of 2 distinct reviewed examples")));
+  assert.ok(componentPackCoverage(incomplete).optionalGaps.some((gap) =>
+    gap.includes("Motion durations and easing")));
+  assert.ok(gaps.some((gap) => gap.includes("Settings pages: add reviewed absence evidence")));
 
   await assert.rejects(service.buildForComponentAgent(makeBinding(planned), false),
     /Overview: add a current comparison for the default state\./u);
@@ -1399,7 +1400,9 @@ for (const review of ["reviewed", "auto-masked"] as const) test(`gates Component
   const rejected = service.setDraftEvidenceReview("evidence-second", "rejected", makeBinding(service.currentSnapshot()));
   assert.equal(rejected.selectedEvidence.find((item) => item.evidenceId === "evidence-second")?.review, "rejected");
   assert.equal(rejected.patternFidelity?.some((item) => item.evidenceId === "evidence-second"), false);
-  assert.ok(componentPackCoverage(rejected).blockers.some((gap) => gap.includes("distinct reviewed examples")));
+  assert.ok(componentPackCoverage(rejected).blockers.every((gap) =>
+    !gap.includes("distinct reviewed examples")),
+  "one remaining reviewed example satisfies the minimum");
 });
 
 test("failed replacement keeps the last saved Pack candidate available after reload", async () => {

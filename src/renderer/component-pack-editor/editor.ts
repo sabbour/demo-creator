@@ -654,7 +654,7 @@ function renderOverview(
       kind: "Blocks completion",
       tone: "warning" as const,
       title: gap,
-      detail: "Capture or evidence needed",
+      detail: "Add the missing evidence",
       action: "Recapture",
       run: () => options.onDraftChat(gap.startsWith("Recapture") ? gap : `Recapture evidence for: ${gap}`),
     })),
@@ -1188,9 +1188,9 @@ function renderCoverage(
   const coverage = model.coverage;
   const summary = element("div", "component-pack-summary");
   summary.append(
-    element("span", "", `${coverage.buildingBlocks.filter((item) => !item.gap).length} / ${coverage.buildingBlocks.length} building blocks resolved`),
-    element("span", "", `${coverage.pages.filter((item) => item.count >= item.target).length} / ${coverage.pages.length} page types complete`),
-    element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design value groups complete`),
+    element("span", "", `${coverage.buildingBlocks.filter((item) => item.status !== "missing" && !item.gap).length} / ${coverage.buildingBlocks.filter((item) => item.status !== "missing").length} selected building blocks resolved`),
+    element("span", "", `${coverage.pages.filter((item) => item.target > 0 && item.count >= item.target).length} / ${coverage.pages.filter((item) => item.target > 0).length} selected page types complete`),
+    element("span", "", `${coverage.design.filter((item) => item.count > 0).length} / ${coverage.design.length} design value groups available`),
     element("span", "", `${coverage.componentStates.filter((item) => item.count >= item.total).length} / ${coverage.componentStates.length} components complete`),
   );
   page.append(summary);
@@ -1253,13 +1253,13 @@ function renderCoverage(
     for (const gap of coverage.residualGaps) {
       section.append(element("div", "component-pack-coverage-gap missing", gap));
     }
-    if (coverage.optionalGaps.length) {
-      const section = element("details", "component-pack-coverage-group");
-      section.append(element("summary", "", `Show ${coverage.optionalGaps.length} optional breadth items`));
-      for (const gap of coverage.optionalGaps) {
-        section.append(element("div", "component-pack-coverage-gap", gap));
-      }
-      page.append(section);
+    page.append(section);
+  }
+  if (coverage.optionalGaps.length) {
+    const section = element("details", "component-pack-coverage-group");
+    section.append(element("summary", "", `Show ${coverage.optionalGaps.length} optional breadth items`));
+    for (const gap of coverage.optionalGaps) {
+      section.append(element("div", "component-pack-coverage-gap", gap));
     }
     page.append(section);
   }

@@ -4354,7 +4354,7 @@ test("shared browser shows action feedback and selects a viewport preset without
   await control.share(browserId, true);
   assert.deepEqual(await size(), initial);
   const viewports = JSON.parse(await getTool(control, "browser_list_viewports")({}) as string);
-  assert.equal(viewports.active.id, "full-hd-1920");
+  assert.equal(viewports.active.id, "desktop-1280");
   await getTool(control, "browser_set_viewport")({ presetId: "wide-1600" });
   assert.deepEqual(await size(), initial);
   assert.equal(control.state().viewport?.id, "wide-1600");
@@ -7985,8 +7985,8 @@ test("icon acquisition stops after two restarts for one category, and a later re
   await shared.control.stop();
 });
 
-test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1920x1080", async (t) => {
-  const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1920,1080"] });
+test("browser_component_breakpoints restores CDP null viewport through host viewport callback to 1280x800", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true, args: ["--window-size=1280,800"] });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage({ viewport: null });
   await page.route("https://example.test/**", (route) => route.fulfill({
@@ -8001,8 +8001,9 @@ test("browser_component_breakpoints restores CDP null viewport through host view
     getTarget: () => ({ browserId, port: 43210 }),
     getOwnerToken: () => owner,
     onStateChanged: () => {},
-    onViewportChanged: async () => {
+    onViewportChanged: async (_browserId, viewport) => {
       viewportChangedCalls++;
+      if (viewport) await page.setViewportSize(viewport);
     },
     connect: async () => makeBrowser([page]).browser,
   });
@@ -8015,11 +8016,11 @@ test("browser_component_breakpoints restores CDP null viewport through host view
     widths: [400, 960],
   }) as string);
   assert.equal(result.restored, true);
-  assert.deepEqual(result.restoredViewport, { width: 1920, height: 1080 });
+  assert.deepEqual(result.restoredViewport, { width: 1280, height: 800 });
   assert.ok(viewportChangedCalls >= 2);
   assert.deepEqual(
     await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
-    { width: 1920, height: 1080 },
+    { width: 1280, height: 800 },
   );
   await control.stop();
 });
@@ -8056,7 +8057,7 @@ test("applyCaptureProfile asks the renderer to show the Browser pane so the prof
   await restore();
   await Promise.all(layouts);
   assert.deepEqual(await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })),
-    { width: 1920, height: 1080 });
+    { width: 1280, height: 800 });
   assert.equal(control.state().action, null);
   await control.stop();
 });
@@ -8079,7 +8080,7 @@ test("applyCaptureProfile does not layer a CDP viewport over a visible native zo
     isTargetVisible: () => true,
     onStateChanged: () => {},
     onViewportChanged: async (_browserId, viewport) => {
-      const next = viewport ?? { width: 1440, height: 900 };
+      const next = viewport ?? { width: 1280, height: 800 };
       nativeViewports.push(next);
       await page.setViewportSize(next);
     },
@@ -8104,14 +8105,14 @@ test("applyCaptureProfile does not layer a CDP viewport over a visible native zo
   await restore();
   assert.deepEqual(nativeViewports, [
     { width: 1280, height: 800 },
-    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
   ]);
   await control.stop();
 });
 
 test("applyCaptureProfile uses only the host viewport callback when one is provided", async () => {
   const page = makePage("https://example.test/");
-  let viewport = { width: 1440, height: 900 };
+  let viewport = { width: 1280, height: 800 };
   let setViewportCalls = 0;
   const realPage = page.page as Page & {
     evaluate: (callback: () => unknown) => Promise<unknown>;
@@ -8134,7 +8135,7 @@ test("applyCaptureProfile uses only the host viewport callback when one is provi
     isTargetVisible: () => true,
     onStateChanged: () => {},
     onViewportChanged: async (_browserId, next) => {
-      viewport = next ?? { width: 1440, height: 900 };
+      viewport = next ?? { width: 1280, height: 800 };
     },
     connect: async () => makeBrowser([page.page]).browser,
   });
@@ -8149,7 +8150,7 @@ test("applyCaptureProfile uses only the host viewport callback when one is provi
   });
   assert.deepEqual(viewport, { width: 1280, height: 800 });
   await restore();
-  assert.deepEqual(viewport, { width: 1440, height: 900 });
+  assert.deepEqual(viewport, { width: 1280, height: 800 });
   assert.equal(setViewportCalls, 0);
   assert.deepEqual(cdpMethods.filter((method) =>
     method === "Emulation.clearDeviceMetricsOverride"), [

@@ -7548,7 +7548,7 @@ test("component evidence tool keeps Pack Chat current and records pending captur
   assert.ok(build?.handler);
   for (const args of [{}]) {
     const refused = await build.handler(args, { ...captureCall, toolName: "pack_build", arguments: args });
-    assert.match(JSON.stringify(refused), /0 of 2 distinct reviewed examples/u);
+    assert.match(JSON.stringify(refused), /0 of 1 distinct reviewed examples/u);
     assert.match(JSON.stringify(refused), /"resultType":"failure"/u);
   }
   const savedEvidence: string[][] = [];

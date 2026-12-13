@@ -100,10 +100,10 @@ test("float32 display ratios keep the fitted page at full size", () => {
   }
 });
 
-test("default Full HD viewport uses the exact page size and equal 20 pixel or larger gutters", () => {
+test("default 1280x800 viewport uses the exact page size and equal 20 pixel or larger gutters", () => {
   const pane = { x: 0, y: 0, width: 2000, height: 1120 };
   const fit = fitBrowserViewport(pane, browserViewportPresets[0], 1);
-  assert.deepEqual(fit, { x: 40, y: 20, width: 1920, height: 1080, scale: 1 });
+  assert.deepEqual(fit, { x: 360, y: 160, width: 1280, height: 800, scale: 1 });
   assert.equal(fit.x - pane.x, pane.x + pane.width - fit.x - fit.width);
   assert.equal(fit.y - pane.y, pane.y + pane.height - fit.y - fit.height);
   assert.ok(fit.x - pane.x >= browserViewportGutter);

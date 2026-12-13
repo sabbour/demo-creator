@@ -6355,7 +6355,7 @@ test("agent tab handoff completes while hidden for Pack, while Project/manual/si
   assert.equal(h.host.manualInputEnabled, false);
   assert.deepEqual(
     { width: h.host.bounds.width, height: h.host.bounds.height },
-    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
   );
 
   // Take over and giveControlBack (manual handoff) still require visible Browser.

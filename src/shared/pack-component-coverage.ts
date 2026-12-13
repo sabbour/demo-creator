@@ -203,10 +203,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         optionalGaps.push(`${label}: add a page example when the Pack should cover this page type.`);
       }
       else if (entry.status === "not-present") {
-        gap = `${label}: review evidence that this page type is not used.`;
+        gap = `${label}: review the absence evidence.`;
       }
       if (entry?.status === "not-present") {
-        blockers.push(`${label}: the absence needs reviewed evidence and must not conflict with a saved pattern.`);
+        blockers.push(`${label}: add reviewed absence evidence.`);
       }
       const patternIds = new Set(entry?.status === "planned" ? entry.patternIds : []);
       const examples = captured.filter((pattern) => patternIds.has(pattern.patternId))
@@ -267,9 +267,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     }
     if (entry.status === "blocked") {
       const gap = `${label}: ${entry.reason}`;
-      optionalGaps.push(gap);
+      blockers.push(gap);
       return {
-        blockId, label, status: entry.status, mappings: [], note: entry.reason, gap: null,
+        blockId, label, status: entry.status, mappings: [], note: entry.reason, gap,
       };
     }
     const componentIds = entry.componentIds.filter((id) => components.has(id));
@@ -341,7 +341,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           (state.evidenceIds.length > 0 && !hasEvidence(state.evidenceIds))) {
         missing.push(name);
       } else if (state.status === "blocked") {
-        optionalGaps.push(`${label}: ${state.reason}`);
+        residualGaps.push(`${label}: ${state.reason}`);
       }
     }
     stateCount += requiredStates.length - missing.length;
@@ -363,9 +363,15 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const patternResults = new Map((snapshot.patternFidelity ?? []).map((result) =>
     [key(result.patternId, result.profileId, result.stateId, result.evidenceId), result]));
   const profiles = output?.compatibility.renderProfiles ?? [];
+  const stateIsCaptured = (componentId: string, stateId: string) => {
+    const matrixStates = matrix.get(componentId);
+    return packCoverageStates.some((knownState) =>
+      matrixStates?.[knownState]?.status === "capture" &&
+      matrixStates[knownState].stateId === stateId);
+  };
   const componentTotal = [...components.values()].reduce((total, component) =>
     total + profiles.length * component.supportedStates.filter(({ stateId }) =>
-      stateId === "default" || matrix.get(component.componentId)?.[stateId]
+      stateIsCaptured(component.componentId, stateId)
     ).length, 0);
   const patternTotal = patterns.reduce((total, pattern) =>
     total + new Set(pattern.evidence.map((item) => key(item.profileId, item.stateId, item.evidenceId))).size, 0);
@@ -376,7 +382,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     for (const { profileId } of profiles) {
       const usedEvidence = new Set<string>();
       for (const { stateId } of component.supportedStates) {
-        if (stateId !== "default" && !matrix.get(id)?.[stateId]) continue;
+        if (!stateIsCaptured(id, stateId)) continue;
         const result = componentResults.get(key(id, profileId, stateId));
         if (!result || !component.evidenceIds.includes(result.evidenceId) ||
             !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId) ||

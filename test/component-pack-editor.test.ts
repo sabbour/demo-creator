@@ -153,6 +153,7 @@ test("Component Pack editor lists planned components that the draft does not con
     assert.equal(absent.gap, null);
     assert.match(absent.note!, /^Not present:/u);
     assert.equal(blocked.status, "blocked");
+    assert.match(blocked.note!, /unavailable account permission/u);
     assert.match(blocked.gap!, /unavailable account permission/u);
   });
   const coveragePlan = { schemaVersion: 1 as const, pages: {}, components: [plan("planned-widget"), plan(savedId)] };
@@ -223,6 +224,13 @@ test("Component Pack editor caches images and lists dependencies once per render
         componentPackCacheFixture: {
           componentPackEditorFixture(): {
             candidate: { output: { dependencies: Array<Record<string, string>> } };
+            fidelity: Array<Record<string, unknown>>;
+            patternFidelity: Array<Record<string, unknown>>;
+            coveragePlan: {
+              components: Array<{
+                states: Record<string, { status: string; reason?: string; evidenceIds?: string[] }>;
+              }>;
+            };
           };
           renderComponentPackEditor(
             host: HTMLElement,
@@ -236,6 +244,17 @@ test("Component Pack editor caches images and lists dependencies once per render
         { packId: "icons-a", version: "1.0.0", contentHash: "a".repeat(64) },
         { packId: "icons-b", version: "1.0.0", contentHash: "b".repeat(64) },
       ];
+      snapshot.fidelity = snapshot.fidelity.map((result) =>
+        ({ ...result, status: "matched", reason: null }));
+      snapshot.patternFidelity = snapshot.patternFidelity.map((result) =>
+        ({ ...result, status: "matched", reason: null, structureDifferences: [] }));
+      for (const component of snapshot.coveragePlan.components) {
+        for (const [name, state] of Object.entries(component.states)) {
+          if (state.status === "blocked") {
+            component.states[name] = { status: "not-applicable", reason: "Not included.", evidenceIds: [] };
+          }
+        }
+      }
       const counts = { dependencies: 0, images: 0, previews: 0, selections: 0 };
       const bytes = new Uint8Array([137, 80, 78, 71]);
       const handle = fixture.renderComponentPackEditor(
@@ -295,6 +314,10 @@ test("Component Pack editor caches images and lists dependencies once per render
       const afterFirstComponentRender = { images: counts.images, previews: counts.previews };
       click("Components");
       await new Promise((resolve) => setTimeout(resolve, 20));
+      click("Coverage");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const optionalBreadthVisible = Array.from(document.querySelectorAll("summary"))
+        .some((item) => item.textContent?.includes("optional breadth items"));
       return {
         ...counts,
         dependenciesAfterFirstRender,
@@ -303,6 +326,7 @@ test("Component Pack editor caches images and lists dependencies once per render
         previewsAfterFirstComponentRender: afterFirstComponentRender.previews,
         selection: handle.state.view,
         dependencyPickerRows,
+        optionalBreadthVisible,
       };
     });
     assert.equal(result.dependenciesAfterFirstRender, 1);
@@ -310,7 +334,9 @@ test("Component Pack editor caches images and lists dependencies once per render
     assert.equal(result.dependencies, 2);
     assert.equal(result.images, result.imagesAfterFirstComponentRender);
     assert.equal(result.previews, result.previewsAfterFirstComponentRender);
-    assert.equal(result.selections, 2, "null on Overview, then the selected component once");
+    assert.equal(result.selections, 3, "component selection resets when leaving Components");
+    assert.equal(result.optionalBreadthVisible, true,
+      "optional breadth stays visible without comparison differences");
     assert.deepEqual(result.dependencyPickerRows, [
       {
         className: "component-pack-queue-row component-pack-queue-row-no-badge",
@@ -473,6 +499,7 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
           const copyStyle = copy ? getComputedStyle(copy) : null;
           return {
             overlap,
+            text: copy?.textContent ?? null,
             copyWidth: copy?.getBoundingClientRect().width ?? null,
             copyLines: copy && copyStyle
               ? copy.getBoundingClientRect().height / Number.parseFloat(copyStyle.lineHeight)
@@ -514,7 +541,7 @@ test("Component Pack Canvas rows use container-aware geometry without overlap", 
       assert.ok(geometry.rows.every((row) => row.copyWidth === null || row.copyWidth >= 160),
         `Text column became unreadable at ${width}px.`);
       assert.ok(geometry.rows.every((row) => row.copyLines === null || row.copyLines <= 3.5),
-        `Text exceeded three lines at ${width}px.`);
+        `Text exceeded three lines at ${width}px: ${JSON.stringify(geometry.rows)}`);
       assert.ok(geometry.rows.every((row) =>
         row.actionWhitespace === null || row.actionWhitespace === "nowrap"));
     }
@@ -630,9 +657,40 @@ test("Component Pack coverage treats unplanned breadth as optional", () => {
   assert.ok(coverage.componentStates.every((item) => item.total === 10),
     "declared component states still count");
   const completion = coverageCompletion(coverage);
-  assert.ok(completion.total < fixture.coveragePlan!.buildingBlocks!.length +
-    Object.keys(fixture.coveragePlan!.pages).length + 30,
-  "optional categories do not inflate required coverage totals");
+  assert.equal(coverage.pages.filter((item) => item.target === 0).length, 9);
+  assert.equal(coverage.buildingBlocks.filter((item) => item.status === "missing").length, 24);
+  assert.ok(completion.total > 0);
+});
+
+test("Component Pack fidelity uses mapped capture state IDs", () => {
+  const fixture = componentPackEditorFixture();
+  const component = fixture.candidate!.output.components[0]!;
+  fixture.candidate!.output.components = [component];
+  fixture.coveragePlan!.components = fixture.coveragePlan!.components.filter((item) =>
+    item.componentId === component.componentId);
+  const states = fixture.coveragePlan!.components.find((item) =>
+    item.componentId === component.componentId)!.states;
+  states.default = { status: "capture", stateId: "resting" };
+  states.hover = { status: "capture", stateId: "hover-highlight" };
+  states.disabled = {
+    status: "not-applicable",
+    reason: "This component never disables.",
+    evidenceIds: [],
+  };
+  component.supportedStates = component.supportedStates.map((state) =>
+    state.stateId === "default"
+      ? { ...state, stateId: "resting" }
+      : state.stateId === "hover"
+        ? { ...state, stateId: "hover-highlight" }
+        : state);
+
+  const coverage = componentPackCoverage(fixture);
+  assert.ok(coverage.fidelityMissing.some((gap) =>
+    gap.includes("resting") && gap.startsWith(`${component.name}:`)));
+  assert.ok(coverage.fidelityMissing.some((gap) =>
+    gap.includes("hover-highlight") && gap.startsWith(`${component.name}:`)));
+  assert.equal(coverage.fidelityMissing.some((gap) =>
+    gap.startsWith(`${component.name}:`) && gap.includes("disabled state")), false);
 });
 
 test("Component Pack editor does not request review for auto-masked captures", () => {
@@ -651,8 +709,8 @@ test("Component Pack coverage groups missing work and uses display names", () =>
   const pageGroup = groups.find((group) => group.title === "Page types")!;
   const stateGroup = groups.find((group) => group.title === "Component states")!;
 
-  assert.match(pageGroup.summary, /^\d+ of 10 page types have enough examples$/u);
-  assert.ok(pageGroup.missing.some((gap) => gap.includes("plan two examples")));
+  assert.match(pageGroup.summary, /^\d+ of 5 selected page types have enough examples$/u);
+  assert.ok(pageGroup.missing.every((gap) => !gap.includes("plan two examples")));
   assert.ok(stateGroup.summary.includes("of 12 components"));
   assert.ok(stateGroup.missing.some((gap) => gap.startsWith("Validation message:")));
   assert.ok(!stateGroup.missing.some((gap) => gap.startsWith("validation-message:")));

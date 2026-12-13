@@ -70,9 +70,11 @@ export interface ComponentPackCoverageGroup {
 export function componentPackCoverageGroups(
   coverage: ReturnType<typeof componentPackCoverage>,
 ): ComponentPackCoverageGroup[] {
-  const blocksComplete = coverage.buildingBlocks.filter((item) =>
+  const plannedBlocks = coverage.buildingBlocks.filter((item) => item.status !== "missing");
+  const blocksComplete = plannedBlocks.filter((item) =>
     item.status === "supported" || item.status === "absent").filter((item) => !item.gap);
-  const pagesComplete = coverage.pages.filter((item) => item.count >= item.target);
+  const plannedPages = coverage.pages.filter((item) => item.target > 0);
+  const pagesComplete = plannedPages.filter((item) => item.count >= item.target);
   const designComplete = coverage.design.filter((item) => item.count > 0);
   const statesComplete = coverage.componentStates.filter((item) => item.count >= item.total);
   const groupedPrefixes = [
@@ -88,16 +90,16 @@ export function componentPackCoverageGroups(
   return [
     {
       title: "Building blocks",
-      summary: `${blocksComplete.length} of ${coverage.buildingBlocks.length} building blocks are resolved`,
-      missing: coverage.buildingBlocks.flatMap((item) => item.gap ? [item.gap] : []),
+      summary: `${blocksComplete.length} of ${plannedBlocks.length} selected building blocks are resolved`,
+      missing: plannedBlocks.flatMap((item) => item.gap ? [item.gap] : []),
       complete: blocksComplete.map((item) =>
         `${item.label}: ${item.status === "absent" ? "not present" : `supported by ${item.mappings.join(", ")}`}`),
       prompt: "Map each building block to reusable Pack parts, or record reviewed evidence that it is absent or blocked.",
     },
     {
       title: "Page types",
-      summary: `${pagesComplete.length} of ${coverage.pages.length} page types have enough examples`,
-      missing: coverage.pages.flatMap((item) => item.gap ? [item.gap] : []),
+      summary: `${pagesComplete.length} of ${plannedPages.length} selected page types have enough examples`,
+      missing: plannedPages.flatMap((item) => item.gap ? [item.gap] : []),
       complete: pagesComplete.map((item) => `${item.label}: complete`),
       prompt: "Recapture the missing page-type examples in Coverage. Ask me which page to use before capturing.",
     },

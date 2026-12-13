@@ -860,17 +860,21 @@ Uses the capture and preview boundary in
 [ADR 0030](../architecture/decisions/0030-separate-component-pack-agent-with-shared-tools.md).
 
 The proposed [coverage checklist](#pack-57--plan-coverage-for-reusable-parts-and-page-types)
-replaces the fixed page example targets below for new builds.
+replaces the fixed page example targets below for new builds. Completion
+requires a usable minimum: one supported page type, one reusable
+component, at least one reviewed page example and design value, the
+default component states, and comparisons for every included case. Breadth
+that is outside the saved plan remains visible as optional work and does
+not block completion.
 
 Save a coverage plan in the Canvas before screenshot capture. List working
 views in the approved scope and give each intended example a stable
-pattern ID. Plan at least two distinct reviewed examples for each page
-type: lists or browse pages, details or overviews, create or edit forms,
-wizards, settings, blades or side panels, dialogs, empty states, error
-states, and dashboards. Different render profiles of one example do not
-count twice. Mark a type **Not present on this site** with a reason and
-linked reviewed evidence. One example, blocked access, or a failed capture
-does not establish absence.
+pattern ID. Include the page types that the Pack promises to support and plan at
+least one distinct reviewed example for each included type. Different
+render profiles of one example do not count twice. Mark an included type
+**Not present on this site** with a reason and linked reviewed evidence.
+Omitted page types are optional breadth, not completion gaps. Blocked
+access or a failed capture does not establish absence.
 
 The agent follows approved links and single-page app routes, including
 hash routes, and inspects the panel or dialog itself. It updates the plan
@@ -884,7 +888,8 @@ line per milestone, and asks for input when sign-in, a missing approval,
 or a safety decision blocks the next action. The read-only and redaction
 rules in PACK-49 still apply.
 
-Record a matrix for each reusable component type: default, hover,
+Record a matrix for each reusable component type. Require the default
+state and each observable state included in the Pack scope: hover,
 keyboard focus (`focus-visible`), pressed, open or expanded, selected,
 disabled, invalid or error, loading, and empty. Capture the default and
 each observable applicable state. Give an explicit reason for a state
@@ -929,8 +934,9 @@ for every declared component state and profile and every pattern example.
 Fix the findings in one repair batch, then confirm once. A source or
 evidence change invalidates comparisons according to PACK-51.
 
-Main checks the saved plan, distinct reviewed examples or valid absence
-records, state matrix entries, and nonempty design categories before
+Main checks the saved plan's included page types, distinct reviewed
+examples or valid absence records, required state matrix entries, at least
+one measured design category, and the required comparisons before
 `pack_build` without `previewOnly` completes the Pack. It
 also requires a host-recorded fidelity
 result for each case on the current build. It reports missing items rather
@@ -1072,10 +1078,11 @@ reusable component or page template and link at least one reviewed
 example from the approved scope. One reviewed page can support several
 entries. Record an absent entry with a reason and reviewed evidence of
 the inspected scope. An entry hidden by sign-in, missing permission, or
-a failed capture is a gap, not an absence. Main blocks completion on
-unresolved entries and requires at least one supported page type. Keep
+a failed capture is a gap, not an absence. Main blocks completion on unresolved entries in the saved scope and
+requires at least one supported page type. Keep
 PACK-53's state matrix, measurement checklist, and comparison budget.
-Do not add parts the source does not show.
+Entries outside that scope remain visible as optional breadth. Do not add
+parts the source does not show.
 
 ##### PACK-58 — Check the public kit before completion
 
@@ -3183,7 +3190,7 @@ late result after Stop, owner replacement, or window close.
 | PACK-52 preserves form fields while replacing real or sensitive values. | Observe a controlled two-step create wizard fixture in empty, filled, invalid, and disabled states. Verify groups, labels, required markers, field widths and spacing, help and validation positions, step navigation, and action order. Confirm `valueReplaced` marks a same-shape replacement and no original value leaves capture, including values echoed in messages. Verify no live input, clicks, or submissions. | Local Chromium fixtures cover retained field structure and styles, same-shape replacement, echoed validation redaction, groups, labels, markers, actions, and steps. Live Azure portal form evidence remains Planned. |
 | PACK-52 keeps layout reads within the approved capture scope. | Reject an unapproved origin, stale document, and out-of-scope page or overlay. Verify that a probe returns bounded layout facts without a page tree or raw markup. Report over-limit and incomplete reads as evidence gaps. | The host-owned layout probe uses existing browser bindings and bounded region, placement, and field limits. Live unapproved-origin and stale-document integration cases remain Planned. |
 | PACK-52 reuses and checks patterns offline. | Reopen a saved Pack and rebuild its patterns from `design/patterns.json`, linked components, and tokens. Match the **Page and form patterns** summary to the same records. Reject broken references. Verify a case at 1% passes when structure matches, and a case above 1% fails. Reorder a region or move a component and verify the structural check fails even below 1%. Mark uncaptured states as **Evidence missing**. | Pack store tests round-trip `design/patterns.json` and linked `DESIGN.md`, inventory, tokens, and fidelity results. Pixel-boundary and structural-order tests cover the 1% pass, above-limit failure, and structure failure below 1%. Live isolated preview cases remain Planned. |
-| PACK-53 blocks early completion and shows the gaps. | Exercise missing, duplicate, and reviewed coverage examples, missing design categories, and missing fidelity results. Verify an isolated preview is distinct from completion and the Canvas shows counts and blockers. | Unit and workspace fixture evidence records the gate and checklist. Live acceptance remains Planned. |
+| PACK-53 blocks incomplete Packs without requiring exhaustive breadth. | Exercise a usable minimum, an omitted page type and building block, an included page type without evidence, an undeclared component state, and a missing fidelity result. Verify optional breadth stays visible, incomplete included evidence blocks completion, and an isolated preview remains distinct from completion. | Unit and workspace fixture evidence records the gate and checklist. Live acceptance remains Planned. |
 | PACK-53 carries out a complete live capture. | Use the Azure portal on an approved controlled account. Follow the saved inventory without asking whether to continue, write measurements before image review, capture all applicable states, and run the two bounded verification passes. | Planned |
 | PACK-54 exposes a complete public kit for one exact Pack version. | Resolve the manifest, examples, tokens, and pattern links from a saved Pack. Type-check each example. Reject a missing export or a reference to another version. Change a fixture and verify that the component shows the new content without changing the Pack source. | `test/pack-consumer.test.ts` proves the generated artifact graph and builds every linked example with the real pinned offline compiler. |
 | PACK-54 supports a new flow from the consumer manifest. | In a fresh offline workspace, build a resource list and create form absent from the captures. Render them in isolated preview and check region order, permitted placement, spacing tokens, and local validation. Repeat with a reordered region or a wrong gap and verify the structural check fails. | `test/pack-consumer.test.ts` proves the new resource-list composition, renders new fixture content in offline Chromium, and rejects reordered regions, wrong gaps, and invalid form-field/error records. |
