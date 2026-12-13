@@ -39,7 +39,8 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, componentPackProgress, componentPackStarterCandidate, fitIconPng, packChatBinding, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { componentPackEditorFixture } from "./component-pack-editor-fixture.js";
 import { decodeRgbaPng, encodeRgbaPng } from "../src/main/component-capture-tools.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
@@ -8978,6 +8979,7 @@ async function scopeHandoffHarness(
   kind: "icons" | "components" = "icons",
   componentStage?: (prompt: string, harness: ReturnType<typeof createHarness>) => Promise<unknown>,
   workspaceAgent?: PackCreatorWorkspaceOptions["workspaceAgent"],
+  mode?: "autopilot",
 ) {
   const directory = await makeTestDirectory();
   const library = new PackLibraryStore(directory.path);
@@ -9039,6 +9041,7 @@ async function scopeHandoffHarness(
       ? "Create a Component Pack from https://app.example.test/ with its list and settings pages"
       : "Create an icon pack for the official Google Cloud Platform icons",
     modelId: "model-live",
+    ...(mode ? { mode } : {}),
   }) as { reviewId: string };
   const send = invoke(packCreatorIpcChannels.intakeSend, { intakeId, reviewId: review.reviewId }) as
     Promise<PackIntakeStateV1>;
@@ -9247,6 +9250,58 @@ async function writeTurnNote(h: ReturnType<typeof createHarness>, turn: number):
   const write = h.service.workspaceTools(h.window).find((tool) => tool.name === "pack_workspace_write")!;
   await write.handler!({ path: `notes/turn-${turn}.md`, role: "design", content: `Turn ${turn}.` }, {} as never);
 }
+
+test("Autopilot stops when repeated file edits do not improve coverage", async (t) => {
+  let turns = 0;
+  const { harness, send, packStagePrompts } = await scopeHandoffHarness(
+    t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      await writeTurnNote(h, ++turns);
+      return { message: `Turn ${turns} wrote a note.`, changeSet: null, a2uiMessages: [] };
+    },
+    fakeComponentWorkspaceAgent(),
+    "autopilot",
+  );
+
+  await send;
+  assert.equal(packStagePrompts.length, 3);
+  assert.match([...harness.chatStates.values()].at(-1)!.messages.at(-1)!.text,
+    /^Automatic continuation stopped after three turns without improving coverage\./u);
+});
+
+test("coverage progress credits reviewed building blocks, not unrelated file edits", () => {
+  const snapshot = componentPackEditorFixture();
+  snapshot.coveragePlan!.buildingBlocks = [];
+  const before = componentPackProgress(snapshot);
+  snapshot.candidate!.output.files.push({
+    path: "notes/turn.md", role: "design", content: "Another note.",
+  });
+  const edited = componentPackProgress(snapshot);
+  assert.notEqual(edited.fingerprint, before.fingerprint);
+  assert.deepEqual(edited.coverage, before.coverage);
+
+  snapshot.coveragePlan!.buildingBlocks = [{
+    blockId: "top-bar",
+    status: "supported",
+    componentIds: [snapshot.candidate!.output.components[0]!.componentId],
+    patternIds: [],
+    evidenceIds: [snapshot.selectedEvidence[0]!.evidenceId],
+    reason: null,
+  }];
+  const improved = componentPackProgress(snapshot);
+  assert.ok(improved.coverage.some((value, index) => value > edited.coverage[index]!));
+  assert.notEqual(improved.fingerprint, edited.fingerprint);
+  snapshot.coveragePlan!.buildingBlocks.push({
+    blockId: "empty-state",
+    status: "absent",
+    componentIds: [],
+    patternIds: [],
+    evidenceIds: [snapshot.selectedEvidence[0]!.evidenceId],
+    reason: "The reviewed scope has no empty state.",
+  });
+  const resolvedAbsence = componentPackProgress(snapshot);
+  assert.ok(resolvedAbsence.coverage.some((value, index) => value > improved.coverage[index]!));
+});
 
 test("a component scope opens an empty saved draft, so the agent writes files and components with tools from its first request", async (t) => {
   const savedDrafts: number[] = [];

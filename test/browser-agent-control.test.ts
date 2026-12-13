@@ -276,6 +276,42 @@ test("direct browser actions accept current element IDs and keep selector compat
   }
 });
 
+test("capture element boxes support visible CSS selectors in readable frames", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<iframe id="portal-content" srcdoc="<button name='Apply'>Apply</button>"
+        style="position:absolute;left:100px;top:80px;width:300px;height:200px"></iframe>`,
+    }));
+    await page.goto("https://example.test/");
+    await page.frameLocator("#portal-content").getByRole("button", { name: "Apply" }).waitFor();
+    const owner = {
+      kind: "pack" as const,
+      id: "framed-element-box",
+      generation: 1,
+      packScopeKey: "pack:framed-element-box",
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.approvePackOrigin("https://example.test", owner.packScopeKey);
+    await control.share(browserId, true);
+
+    const box = await control.captureElementBox('button[name="Apply"]:visible');
+    const frame = await page.locator("#portal-content").boundingBox();
+    assert.ok(frame);
+    assert.ok(box.x > frame.x && box.y > frame.y);
+    assert.ok(box.width > 0 && box.height > 0);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
 test("direct browser actions reject stale element IDs instead of reinterpreting them", async () => {
   const realBrowser = await chromium.launch({ headless: true });
   try {

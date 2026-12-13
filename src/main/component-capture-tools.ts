@@ -9,6 +9,7 @@ import {
   type RawLayoutResult,
 } from "./capture-redaction.js";
 import { inspectComponentCss, type CssInspectState } from "./component-css-inspect.js";
+import { browserLocator } from "./browser-locator.js";
 import {
   frameOffset,
   layoutChildFrames,
@@ -2061,7 +2062,7 @@ export async function observeComponentOpenState(
   const target = scope.locator;
   if (await locatorCountBounded(target) !== 1) throw new Error("The component selector must match exactly one visible element.");
   if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
-  const action = actionSelector ? scope.target.locator(actionSelector) : target;
+  const action = actionSelector ? browserLocator(scope.target, actionSelector) : target;
   if (await locatorCountBounded(action) !== 1) throw new Error("The state action selector must match exactly one visible element.");
   if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
   const regionHandle = await target.elementHandle();
@@ -2098,7 +2099,7 @@ export async function captureComponentState(
   const target = scope.locator;
   if (await locatorCountBounded(target) !== 1) throw new Error("The component selector must match exactly one visible element.");
   if (!(await target.isVisible())) throw new Error("The component selector matched a hidden element.");
-  const action = actionSelector ? scope.target.locator(actionSelector) : target;
+  const action = actionSelector ? browserLocator(scope.target, actionSelector) : target;
   if (await locatorCountBounded(action) !== 1) throw new Error("The state action selector must match exactly one visible element.");
   if (!(await action.isVisible())) throw new Error("The state action selector matched a hidden element.");
 
@@ -2379,7 +2380,7 @@ export async function captureComponentBreakpoints(
         });
       }
       await page.waitForTimeout(50);
-      const target = scope.target.locator(selector);
+      const target = scope.locator;
       if (await locatorCountBounded(target) !== 1) throw new Error("The component selector changed during responsive capture.");
       const geometry = await target.evaluate((element) => {
         const style = getComputedStyle(element);

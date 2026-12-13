@@ -64,6 +64,9 @@ Pack's own reusable components in sensible region order:
 - breadcrumb before the page heading;
 - command bar and filters before the data they control.
 
+Apply these reading-order rules to siblings. Preserve nested parent regions;
+their children have an independent local order.
+
 Do not create one whole-page component for each pattern. A reusable wrapper
 is valid when it renders the saved Pack components in the recorded
 placements. Link each example to reviewed evidence and its supported

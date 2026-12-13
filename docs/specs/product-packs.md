@@ -235,7 +235,9 @@ Library intake remain available.
   sign-in, an explicit denial, or a limit stops it. Autopilot accepts a
   proposed capture setup and an exact dependency edit. The capture still
   needs approved site access. Scope, brief, and other candidate edits stay
-  with the author.
+  with the author. Stop automatic continuation after three consecutive turns
+  without new coverage or a successful build or consumer check. Report the
+  remaining gaps. File edits alone do not reset this limit.
 
 ### Accepted Pack References in chat — Proposed
 

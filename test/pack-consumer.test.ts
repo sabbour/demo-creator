@@ -542,6 +542,58 @@ test("rejects invalid reusable template shapes and reports their IDs", () => {
     /resource-list-template.*one-off page component/u.test(failure)));
 });
 
+test("accepts Azure Portal region layouts and rejects a bad sibling order", () => {
+  const { candidate } = consumerCandidate();
+  const patterns = JSON.parse(candidate.files.find((file) =>
+    file.path === "design/patterns.json")!.content);
+  const layout = patterns.patterns[0].layouts[0];
+  const base = layout.regions[0];
+  layout.regions = [
+    ["shell", "shell", null],
+    ["breadcrumb", "breadcrumb", null],
+    ["header", "header", null],
+    ["navigation", "navigation", null],
+    ["essentials", "summary", null],
+    ["tabs", "navigation", null],
+    ["toolbar", "toolbar", null],
+    ["filters", "filters", null],
+    ["content", "content", null],
+  ].map(([regionId, role, parentRegionId], order) => ({
+    ...base,
+    regionId,
+    role,
+    parentRegionId,
+    order,
+    componentPlacementIds: regionId === "content" ? ["content-placement"] : [],
+  }));
+  layout.placements[0].regionId = "content";
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+
+  const failures = () => {
+    const generated = buildPackConsumerKit(candidate);
+    return packConsumerUsabilityFailures(
+      generated.manifest,
+      candidate,
+      new Map([...candidate.files, ...generated.files].map((file) =>
+        [file.path, file.content])),
+    );
+  };
+  assert.equal(failures().some((failure) => /region order is invalid/u.test(failure)), false);
+
+  layout.regions[1]!.parentRegionId = "shell";
+  layout.regions[2]!.parentRegionId = "shell";
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  assert.equal(failures().some((failure) => /region order is invalid/u.test(failure)), false);
+
+  [layout.regions[1]!.order, layout.regions[2]!.order] =
+    [layout.regions[2]!.order, layout.regions[1]!.order];
+  candidate.files.find((file) => file.path === "design/patterns.json")!.content =
+    JSON.stringify(patterns);
+  assert.ok(failures().some((failure) => /resource-list-template.*region order is invalid/u.test(failure)));
+});
+
 test("requires named icons from the pinned Pack and allows composite wrappers", () => {
   const { candidate } = consumerCandidate();
   candidate.dependencies = [{

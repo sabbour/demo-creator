@@ -151,6 +151,49 @@ function relativeToConsumer(from: string, target: string): string {
   return `${fromParts.map(() => "..").join("/") || "."}/${targetParts.join("/")}`;
 }
 
+function regionRoles(role: string): Set<string> {
+  return new Set(role.toLowerCase().split(/[^a-z0-9]+/u).filter(Boolean));
+}
+
+function hasInvalidRegionOrder(regions: Array<{
+  role: string;
+  parentRegionId: string | null;
+  order: number;
+}>): boolean {
+  const byParent = new Map<string | null, typeof regions>();
+  for (const region of [...regions].sort((left, right) => left.order - right.order)) {
+    byParent.set(region.parentRegionId, [...(byParent.get(region.parentRegionId) ?? []), region]);
+  }
+  const classified = (role: string) => {
+    const words = regionRoles(role);
+    return {
+      shell: words.has("shell"),
+      breadcrumb: words.has("breadcrumb"),
+      heading: words.has("banner") || words.has("header") ||
+        words.has("heading") || words.has("title"),
+      control: ["nav", "navigation", "toolbar", "filter", "filters"].some((word) => words.has(word)) ||
+        (words.has("command") && words.has("bar")),
+      content: ["content", "main", "detail", "data"].some((word) => words.has(word)),
+    };
+  };
+  const hasPair = (
+    siblings: typeof regions,
+    earlier: (role: ReturnType<typeof classified>) => boolean,
+    later: (role: ReturnType<typeof classified>) => boolean,
+  ) => siblings.some((region, index) =>
+    later(classified(region.role)) &&
+    siblings.slice(index + 1).some((candidate) => earlier(classified(candidate.role))));
+  for (const siblings of byParent.values()) {
+    if (hasPair(siblings, (role) => role.shell, (role) =>
+      role.breadcrumb || role.heading || role.control || role.content) ||
+        hasPair(siblings, (role) => role.breadcrumb, (role) => role.heading) ||
+        hasPair(siblings, (role) => role.heading || role.control, (role) => role.content)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function jsonType(schema: z.infer<typeof packLocalSchemaV1>): string {
   if (schema.type === "array") return `${jsonType(schema.items)}[]`;
   if (schema.type === "object") {
@@ -855,16 +898,9 @@ export function packConsumerUsabilityFailures(
     if (missingSlots.length) failures.push(
       `Template "${template.templateId}" is missing regions: ${missingSlots.join(", ")}.`);
     for (const layout of pattern.layouts) {
-      const ordered = [...layout.regions].sort((a, b) => a.order - b.order);
-      const rank = (role: string) =>
-        /header|banner|heading/u.test(role) ? 0
-          : /breadcrumb|navigation|nav|toolbar|filter/u.test(role) ? 1
-            : /content|main|detail|data/u.test(role) ? 2
-              : 3;
-      const orderRanks = ordered.map((region) => rank(region.role));
-      if (orderRanks.some((value, index) => index > 0 && value < orderRanks[index - 1]!)) {
+      if (hasInvalidRegionOrder(layout.regions)) {
         failures.push(
-          `Template "${template.templateId}" region order is invalid in profile "${layout.profileId}". Header, navigation, toolbar, and filters must precede content.`);
+          `Template "${template.templateId}" region order is invalid in profile "${layout.profileId}". Shell must precede page regions; breadcrumbs must precede page headings; headings, navigation, toolbars, and filters must precede content.`);
       }
       const regionIds = new Set(layout.regions.map((region) => region.regionId));
       const placementIds = new Set(layout.placements.map((placement) => placement.placementId));

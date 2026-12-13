@@ -46,7 +46,10 @@ import {
   type ComponentScreenshotComparison,
   type ComponentStateGateOptions,
 } from "./component-capture-tools.js";
-import { listReadableFrames } from "./capture-frames.js";
+import {
+  listReadableFrames,
+  resolveCaptureScope,
+} from "./capture-frames.js";
 import { browserLocator } from "./browser-locator.js";
 import { callPathOf } from "./call-path.js";
 import { scanPageForCaptureMasks, type CaptureMaskScan } from "./capture-auto-mask.js";
@@ -7754,7 +7757,23 @@ export class BrowserAgentControl {
           owner,
         );
     } else {
-      locator = page.locator(requireText(selector, "selector"));
+      const scope = await resolveCaptureScope(page, requireText(selector, "selector"), {
+        isFrameAllowed: (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
+      });
+      locator = scope.locator;
+      const count = await locator.count();
+      if (count !== 1) {
+        throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);
+      }
+      const box = await locator.boundingBox({ timeout: actionTimeoutMs });
+      if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
+      if (!scope.info) return box;
+      return {
+        ...box,
+        x: box.x + scope.info.offset.x,
+        y: box.y + scope.info.offset.y,
+      };
     }
     const count = await locator.count();
     if (count !== 1) throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);

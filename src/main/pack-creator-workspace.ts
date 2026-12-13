@@ -1132,23 +1132,40 @@ export function advanceFidelityRepair(
 export const componentPackAutoContinueLimit = 5;
 
 /**
- * A fingerprint of what a Component Pack turn can produce: files, component records, captured
- * states, measured design categories, and fidelity results. A turn that leaves it unchanged made
- * no measurable progress.
+ * Track draft changes separately from completed coverage. Editing files alone can prepare a
+ * later improvement, but must not keep Autopilot running indefinitely.
  */
-export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): string {
+export function componentPackProgress(snapshot: PackWorkspaceSnapshotV1): {
+  fingerprint: string;
+  coverage: number[];
+} {
   const output = snapshot.candidate?.output;
   const coverage = componentPackCoverage(snapshot);
-  return sha256(new TextEncoder().encode(JSON.stringify({
-    files: (output?.files ?? []).map((file) => [file.path, sha256(new TextEncoder().encode(file.content))]),
-    components: output?.components ?? [],
-    states: coverage.states.count,
-    design: coverage.design.map((item) => item.count),
-    fidelity: (snapshot.fidelity ?? []).map((item) =>
-      [item.componentId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
-    patternFidelity: (snapshot.patternFidelity ?? []).map((item) =>
-      [item.patternId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
-  })));
+  const milestones = [
+    ...coverage.pages.map((item) => Number(item.count > 0 || item.note !== null)),
+    ...coverage.design.map((item) => Number(item.count > 0)),
+    ...coverage.buildingBlocks.map((item) =>
+      Number((item.status === "supported" || item.status === "absent") && !item.gap)),
+    coverage.states.count,
+    coverage.components.count,
+    coverage.patterns.count,
+    Number(snapshot.build?.status === "succeeded"),
+    Number(snapshot.consumerCheck?.status === "passed"),
+  ];
+  return {
+    fingerprint: sha256(new TextEncoder().encode(JSON.stringify({
+      files: (output?.files ?? []).map((file) => [file.path, sha256(new TextEncoder().encode(file.content))]),
+      components: output?.components ?? [],
+      milestones,
+      states: coverage.states.count,
+      design: coverage.design.map((item) => item.count),
+      fidelity: (snapshot.fidelity ?? []).map((item) =>
+        [item.componentId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
+      patternFidelity: (snapshot.patternFidelity ?? []).map((item) =>
+        [item.patternId, item.profileId, item.stateId, item.status, item.differingPixelRatio]),
+    }))),
+    coverage: milestones,
+  };
 }
 
 /** The gaps that keep a Component Pack from completion. Empty when the Pack is complete. */
@@ -10993,17 +11010,16 @@ export class PackCreatorWorkspaceService {
   }
 
   /**
-   * Continues a Component Pack request up to five times while the Pack is incomplete and each turn
-   * makes measurable progress. A failed or stopped turn, a question for the author, or the author's
-   * Stop ends the loop. A turn without progress ends it with the remaining gaps. When the limit is
-   * reached after a progressing turn, the author chooses in Chat whether to allow five more.
+   * Continues an incomplete Component Pack while the agent makes progress. Stop on failure,
+   * a pending question, or the author's Stop. Autopilot also stops after three turns without
+   * coverage progress; interactive batches ask the author before continuing past their limit.
    */
   private async continueComponentPackWhileProgressing(
     window: ReferenceBrowserWindow,
     workspace: OpenPackWorkspace,
     review: PackChatReviewV1,
     first: Promise<PackChatStateV1>,
-    progressBefore: string,
+    progressBefore: ReturnType<typeof componentPackProgress>,
     approved?: { turnId: string; firstCount: number; limit: number; autopilot?: boolean },
   ): Promise<PackChatStateV1> {
     let finish!: () => void;
@@ -11017,6 +11033,8 @@ export class PackCreatorWorkspaceService {
       let state = await first;
       let turnId = approved?.turnId ?? review.reviewId;
       let previous = progressBefore;
+      const bestCoverage = [...progressBefore.coverage];
+      let turnsWithoutCoverage = 0;
       let recoveredAfterGuardStop = false;
       const firstCount = approved?.firstCount ?? 1;
       const limit = approved?.limit ?? componentPackAutoContinueLimit;
@@ -11065,13 +11083,25 @@ export class PackCreatorWorkspaceService {
         }
         const progress = componentPackProgress(snapshot);
         // A turn without changes, such as an answer to a question, does not start continuation.
-        if (count === 1 && progress === previous && !guardStop) return state;
-        if (progress === previous) {
+        if (count === 1 && progress.fingerprint === previous.fingerprint && !guardStop) return state;
+        if (progress.fingerprint === previous.fingerprint) {
           if (guardStop && !recoveredAfterGuardStop) {
             recoveredAfterGuardStop = true;
           } else {
             return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
               "Automatic continuation stopped because the last turn made no measurable progress. " +
+              `Remaining gaps: ${listedGaps(gaps, 10)}`);
+          }
+        }
+        if (approved?.autopilot) {
+          const improved = progress.coverage.some((value, index) => value > bestCoverage[index]!);
+          progress.coverage.forEach((value, index) => {
+            bestCoverage[index] = Math.max(bestCoverage[index]!, value);
+          });
+          turnsWithoutCoverage = improved ? 0 : turnsWithoutCoverage + 1;
+          if (turnsWithoutCoverage >= 3) {
+            return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
+              "Automatic continuation stopped after three turns without improving coverage. " +
               `Remaining gaps: ${listedGaps(gaps, 10)}`);
           }
         }
