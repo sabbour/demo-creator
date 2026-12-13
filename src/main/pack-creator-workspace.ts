@@ -283,6 +283,7 @@ import {
   decodeRgbaPng,
   encodeRgbaPng,
   type ComponentScreenshotComparison,
+  type PairedComponentStructure,
 } from "./component-capture-tools.js";
 import {
   redactCandidateDesignFiles,
@@ -1411,6 +1412,11 @@ export interface PackCreatorWorkspaceOptions {
     selector?: string,
     elementId?: string,
   ): Promise<{ x: number; y: number; width: number; height: number }>;
+  capturePairedComponentStructure?<T>(
+    window: ReferenceBrowserWindow,
+    target: { selector?: string; elementId?: string },
+    operation: () => Promise<T>,
+  ): Promise<{ capture: T; structure: PairedComponentStructure }>;
   /** Captures the isolated preview at a source capture's CSS viewport. */
   capturePreviewAt?(
     window: ReferenceBrowserWindow,
@@ -5250,7 +5256,8 @@ export class PackCreatorWorkspaceService {
   componentEvidenceTools(window: ReferenceBrowserWindow): Tool[] {
     return [{
       name: "pack_capture_evidence",
-      description: "Capture and select browser evidence for one component Pack surface and profile.",
+      description: "Capture masked browser evidence for one Component Pack surface and profile. " +
+        "Pass selector or a current elementId to pair the image with bounded, redacted structure and measured styles.",
       parameters: {
         type: "object",
         properties: {
@@ -5342,6 +5349,7 @@ export class PackCreatorWorkspaceService {
           let scanBefore!: CaptureMaskScan | null;
           let capture!: PackBrowserCapturePreviewV1;
           let scanAfter!: CaptureMaskScan | null;
+          let structure: PairedComponentStructure | null = null;
           let elementBox: { x: number; y: number; width: number; height: number } | null = null;
           let observedOpenState = false;
           let checkedReadOnlyOpenState = false;
@@ -5360,28 +5368,54 @@ export class PackCreatorWorkspaceService {
               checkedReadOnlyOpenState = true;
               assertNotStopped();
             }
-            scanBefore = await this.scanCaptureMasksSafely(window);
-            assertNotStopped();
-            if (input.selector || input.elementId) {
-              if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
-              elementBox = await this.options.captureElementBox(window, input.selector, input.elementId);
+            const captureOperation = async () => {
+              scanBefore = await this.scanCaptureMasksSafely(window);
               assertNotStopped();
+              if (input.selector || input.elementId) {
+                if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
+                elementBox = await this.options.captureElementBox(window, input.selector, input.elementId);
+                assertNotStopped();
+              }
+              const image = await this.captureBrowserEvidence(window, {
+                schemaVersion: 1,
+                binding: workspaceBinding(snapshot),
+                browserId,
+                referenceId,
+                surfaceId,
+                profileId,
+                stateDescription: input.stateId
+                  ? `State ${input.stateId} for ${input.surfaceId} at ${profileId}.`
+                  : `Evidence for ${input.surfaceId} at ${profileId}.`,
+                ...(input.stateId ? { stateId: input.stateId } : {}),
+              });
+              assertNotStopped();
+              scanAfter = await this.scanCaptureMasksSafely(window);
+              assertNotStopped();
+              return image;
+            };
+            if ((input.selector || input.elementId) && this.options.capturePairedComponentStructure) {
+              const paired = await this.options.capturePairedComponentStructure(
+                window,
+                {
+                  ...(input.selector ? { selector: input.selector } : {}),
+                  ...(input.elementId ? { elementId: input.elementId } : {}),
+                },
+                captureOperation,
+              );
+              capture = paired.capture;
+              structure = paired.structure;
+            } else {
+              capture = await captureOperation();
+              structure = input.selector || input.elementId
+                ? {
+                    status: "gap",
+                    gap: "The host could not pair the selected region structure with this image.",
+                  }
+                : {
+                    status: "gap",
+                    gap: "Select one visible region with selector or a current elementId to pair structure with this full-surface image.",
+                  };
             }
-            capture = await this.captureBrowserEvidence(window, {
-            schemaVersion: 1,
-            binding: workspaceBinding(snapshot),
-            browserId,
-            referenceId,
-            surfaceId,
-            profileId,
-            stateDescription: input.stateId
-              ? `State ${input.stateId} for ${input.surfaceId} at ${profileId}.`
-              : `Evidence for ${input.surfaceId} at ${profileId}.`,
-            ...(input.stateId ? { stateId: input.stateId } : {}),
-          });
-            assertNotStopped();
-            scanAfter = await this.scanCaptureMasksSafely(window);
-            assertNotStopped();
           };
           try {
             if (input.interaction) {
@@ -5466,6 +5500,11 @@ export class PackCreatorWorkspaceService {
             return JSON.stringify({
               evidenceId: evidence.receipt.evidenceId,
               captureId: capture.captureId,
+              ...(structure ? {
+                structure: Object.assign({}, structure as PairedComponentStructure, {
+                  evidenceId: evidence.receipt.evidenceId,
+                }),
+              } : {}),
               ...(surfaceId !== input.surfaceId ? { surfaceId } : {}),
               review: evidence.receipt.review,
               ...(masking.autoMask.status === "masked"
@@ -6281,9 +6320,11 @@ export class PackCreatorWorkspaceService {
             ? {
                 nextStep: this.activePackChatRequests.get(window)?.mode === "autopilot"
                   ? "Autopilot does not wait for this action. Call pack_capture_evidence now with one of " +
-                    "the Pack's surface IDs to save masked evidence, then continue the coverage plan."
+                    "the Pack's surface IDs and one visible region's selector or current elementId to save " +
+                    "paired evidence, then continue the coverage plan."
                   : "This capture waits for the author. To save masked evidence now without approval, " +
-                    "call pack_capture_evidence with one of the Pack's surface IDs.",
+                    "call pack_capture_evidence with one of the Pack's surface IDs and one visible region's " +
+                    "selector or current elementId.",
               }
             : {}),
         });

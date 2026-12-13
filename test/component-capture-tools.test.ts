@@ -5,6 +5,7 @@ import {
   captureComponentBreakpoints,
   captureComponentFonts,
   captureComponentSnapshot,
+  capturePairedComponentSnapshot,
   captureComponentState,
   componentCaptureToolDefinitions,
   observeComponentOpenState,
@@ -18,6 +19,99 @@ import {
   encodeRgbaPng,
   withTextCheck,
 } from "../src/main/component-capture-tools.js";
+
+test("paired component capture links open-state structure to its image operation and redacts private values", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<button id="opener" aria-expanded="true">Open</button>
+      <section id="menu" role="menu">
+        <div role="menuitem" style="color: rgb(10, 20, 30); padding: 8px">First</div>
+        <div role="menuitem">Private ada@example.test</div>
+        <label>Owner email <input value="owner-secret@example.test"></label>
+      </section>`);
+    let revision = 1;
+    const result = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#menu" },
+      observe: async () => ({
+        snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision },
+        scopeKey: "pack",
+        selector: "#menu",
+        viewport: { width: 320, height: 240, scale: 1 },
+      }),
+      capture: async () => {
+        assert.equal(await page.locator("#opener").getAttribute("aria-expanded"), "true");
+        return { bytes: "image" };
+      },
+    });
+    assert.equal(result.capture.bytes, "image");
+    assert.equal(result.structure.status, "paired");
+    assert.equal(result.structure.observation?.revision, 1);
+    const nodes = result.structure.data?.nodes as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      nodes.filter((node) => node.attributes &&
+        (node.attributes as Record<string, string>).role === "menuitem")
+        .map((node) => node.text),
+      ["First", "Private alex@contoso.example"],
+    );
+    assert.doesNotMatch(JSON.stringify(result.structure), /owner-secret@example\.test/u);
+    const styles = result.structure.data?.styles as Array<Record<string, string>>;
+    assert.ok(styles.some((style) =>
+      style.color === "rgb(10, 20, 30)" && style["padding-top"] === "8px"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("paired component capture keeps its image but reports stale, failed, and truncated metadata as gaps", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+    await page.setContent(`<section id="menu">${Array.from({ length: 60 }, (_, index) =>
+      `<div role="menuitem">Row ${index}</div>`).join("")}</section>`);
+    const observe = (revision: () => number) => async () => ({
+      snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: revision() },
+      scopeKey: "pack",
+      selector: "#menu",
+      viewport: { width: 320, height: 240, scale: 1 },
+    });
+    let staleRevision = 1;
+    const stale = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#menu" },
+      observe: observe(() => staleRevision),
+      capture: async () => {
+        staleRevision++;
+        return { bytes: "image-stale" };
+      },
+    });
+    assert.equal(stale.capture.bytes, "image-stale");
+    assert.equal(stale.structure.status, "gap");
+    assert.match(stale.structure.gap ?? "", /changed/u);
+
+    const truncated = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#menu" },
+      observe: observe(() => 2),
+      capture: async () => ({ bytes: "image-truncated" }),
+    });
+    assert.equal(truncated.structure.status, "gap");
+    assert.equal(truncated.structure.data?.truncated, true);
+    assert.match(truncated.structure.gap ?? "", /limit/u);
+
+    const failed = await capturePairedComponentSnapshot({
+      page,
+      target: { selector: "#missing" },
+      observe: observe(() => 3),
+      capture: async () => ({ bytes: "image-only" }),
+    });
+    assert.equal(failed.capture.bytes, "image-only");
+    assert.equal(failed.structure.status, "gap");
+  } finally {
+    await browser.close();
+  }
+});
 
 test("reuses browser capture results by revision and stable evidence id", async () => {
   const page = {} as import("playwright-core").Page;

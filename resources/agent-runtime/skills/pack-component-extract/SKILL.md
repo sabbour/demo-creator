@@ -13,8 +13,14 @@ Use the existing state keys for every reusable component:
 | `hover`, `focus-visible`, `pressed`, `open`, `selected`, `disabled`, `invalid`, `loading`, `empty` | Supported, not applicable, or blocked with reason and reviewed evidence |
 
 Measure an existing visible state. Do not enter values, submit forms, trigger
-failures, or force a live state with script. Do not treat a restored state
-or CSS rule as screenshot evidence.
+failures, or force a live state with script. Use `pack_capture_evidence` as the
+default extraction path: it returns the masked image and same-state filtered
+structure and measured styles together when the read is complete. Pass one
+region's `selector` or its current `elementId` from `browser_snapshot` so the
+host can read that region with the image. Without either value, the host saves
+the full-surface image with an explicit structure gap. A separate snapshot is a
+fallback for a smaller region after the paired read reports a gap. Do not
+treat a restored state or CSS rule as screenshot evidence.
 
 ## Measure the design system
 
@@ -51,8 +57,10 @@ that Pack. Never use raw SVG path strings, capture-provided paths, or a
 look-alike icon.
 
 Read the next Coverage gap and the minimum evidence needed for one missing
-example. Reuse returned snapshot IDs. Batch related source, token, and fixture
-writes instead of one-file passes.
+example. Reuse the `evidenceId` and paired structure from `pack_capture_evidence`.
+If its structure status is `gap`, keep the image as image-only review evidence
+and do not claim a complete paired measurement. Batch related source, token,
+and fixture writes instead of one-file passes.
 
 ## Compose templates
 
@@ -63,6 +71,11 @@ Pack's own reusable components in sensible region order:
 - shell before navigation and page content;
 - breadcrumb before the page heading;
 - command bar and filters before the data they control.
+
+Use paired structure for measured source order, roles, geometry, and styles.
+Use agent inference for token roles and reusable part boundaries. Use the
+existing validated Icon Pack or asset import path for original icons; never
+copy icon artwork from structural data.
 
 Apply these reading-order rules to siblings. Preserve nested parent regions;
 their children have an independent local order.

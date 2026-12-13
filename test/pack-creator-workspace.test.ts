@@ -85,7 +85,8 @@ function createHarness(
     PackCreatorWorkspaceOptions,
     "isOriginApprovedForPack" | "ensureOriginApprovedForPack" | "rediscoverIconInventory" |
     "builder" | "applyCaptureProfile" | "promotePackScope" |
-    "withComponentState" | "observeComponentOpenState" | "captureElementBox"
+    "withComponentState" | "observeComponentOpenState" | "captureElementBox" |
+    "capturePairedComponentStructure"
   >>,
   acceptedLibrary?: {
     records: PackLibraryRecordV1[];
@@ -10168,6 +10169,8 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   let restoredAfterManual = false;
   let observedSignal = false;
   let capturedActionSelector: string | undefined;
+  let pairedCaptureOperations = 0;
+  let pairedTargets: Array<{ selector?: string; elementId?: string }> = [];
   const browserId = randomUUID();
   const directory = await makeTestDirectory();
   t.after(async () => { await directory.cleanup(); });
@@ -10252,6 +10255,26 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
     {
       applyCaptureProfile: async () => async () => { restoredAfterManual = true; },
       captureElementBox: async () => ({ x: 0, y: 0, width: 200, height: 100 }),
+      capturePairedComponentStructure: async (_window, target, operation) => {
+        pairedCaptureOperations++;
+        pairedTargets.push(target);
+        return {
+          capture: await operation(),
+          structure: {
+            status: observedSignal ? "paired" : "gap",
+            observation: {
+              browserId,
+              tabId: "tab",
+              documentKey: "document",
+              revision: pairedCaptureOperations,
+              viewport: { width: 200, height: 100, scale: 1 },
+            },
+            ...(observedSignal
+              ? { data: { nodes: [{ tag: "section", role: "region", order: 0 }] } }
+              : { gap: "The open state changed during capture." }),
+          },
+        };
+      },
       withComponentState: async (_window, _selector, _state, _operation, options) => {
         capturedActionSelector = options?.actionSelector;
         await options?.onManualOpenRequested?.();
@@ -10317,10 +10340,23 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   const unlinked = JSON.parse(unlinkedRaw as string);
   assert.match(unlinked.nextStep, /not observably open/u);
   assert.equal(unlinked.statesAdded, undefined);
+  assert.equal(unlinked.structure.status, "gap");
+  assert.equal(unlinked.structure.evidenceId, unlinked.evidenceId);
+  assert.match(unlinked.structure.gap, /changed/u);
   assert.equal(
     harness.service.currentSnapshot(harness.window)!.coveragePlan?.components[0]?.states.open,
     undefined,
   );
+
+  const regionlessRaw = await captureTool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+  }, { sessionId: "s", toolCallId: "cap-full-surface", toolName: "pack_capture_evidence", arguments: {} });
+  const regionless = JSON.parse(regionlessRaw as string);
+  assert.ok(regionless.evidenceId);
+  assert.equal(regionless.structure.status, "gap");
+  assert.match(regionless.structure.gap, /selector or a current elementId/u);
+  assert.equal(regionless.structure.evidenceId, regionless.evidenceId);
 
   // When open signal IS observed, stateId is linked and counted toward coverage.
   observedSignal = true;
@@ -10334,6 +10370,14 @@ test("CAP-28 Open it myself stops Pack Chat and Autopilot continuation before cl
   assert.equal(typeof linkedRaw, "string", JSON.stringify(linkedRaw));
   const linked = JSON.parse(linkedRaw as string);
   assert.ok(linked.evidenceId);
+  assert.equal(linked.structure.status, "paired");
+  assert.deepEqual(linked.structure.data.nodes[0], { tag: "section", role: "region", order: 0 });
+  assert.equal(linked.structure.evidenceId, linked.evidenceId);
+  assert.deepEqual(pairedTargets, [
+    { selector: "#search-region" },
+    { selector: "#search-region" },
+  ]);
+  assert.equal(pairedCaptureOperations, 2);
 });
 
 test("queued workspace write keeps original request binding across Stop and a new request reusing the same toolCallId", async (t) => {

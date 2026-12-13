@@ -39,6 +39,7 @@ import {
 } from "./browser-owner-adapters.js";
 import type { BrowserAgentTarget } from "./browser-session.js";
 import {
+  capturePairedComponentSnapshot,
   componentCaptureToolDefinitions,
   captureComponentState,
   componentCaptureToolNames,
@@ -7768,6 +7769,49 @@ export class BrowserAgentControl {
     const box = await locator.boundingBox({ timeout: actionTimeoutMs });
     if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
     return box;
+  }
+
+  async capturePairedComponentStructure<T>(
+    target: { selector?: string; elementId?: string },
+    operation: () => Promise<T>,
+  ): Promise<{
+    capture: T;
+    structure: import("./component-capture-tools.js").PairedComponentStructure;
+  }> {
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
+    if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
+    const { page, address } = this.currentPage(this.generation, this.browserId, this.activeTabId ?? undefined);
+    const neededOrigin = this.unapprovedOriginFor(address, owner);
+    if (neededOrigin) await this.requireOriginApproval(neededOrigin, owner);
+    return capturePairedComponentSnapshot({
+      page,
+      target,
+      frameOptions: {
+        isFrameAllowed: (frameOrigin, topOrigin) =>
+          this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
+      },
+      observe: async (activePage, observedTarget) => {
+        const resolved = await this.resolveBrowserElementSnapshotTarget(
+          activePage,
+          observedTarget,
+          owner,
+          { requireCached: Boolean(observedTarget.elementId) },
+        );
+        return {
+          snapshot: {
+            browserId: resolved.snapshot.browserId,
+            tabId: resolved.snapshot.tabId,
+            documentKey: resolved.snapshot.documentKey,
+            revision: resolved.snapshot.revision,
+          },
+          selector: resolved.selector,
+          viewport: resolved.viewport,
+          scopeKey: resolved.scopeKey,
+        };
+      },
+      capture: operation,
+    });
   }
 
   /**

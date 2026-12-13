@@ -14,7 +14,13 @@ the host's default build contract without asking the author to restate it.
    inspected-scope evidence and failures only with a concrete blocker.
 3. Use `browser_explore` for a multi-step page-state or evidence search. Reuse
    its evidence and element IDs while the page revision and `documentKey` stay
-   current; request an evidence ID instead of recapturing full observations.
+   current. Capture the next gap once with `pack_capture_evidence`; use its
+   masked image and paired structure together to write reusable parts and
+   synthetic fixtures. Pass one region's `selector` or current `elementId` from
+   `browser_snapshot`; otherwise the tool saves the full-surface image and
+   reports that the structure is missing. Request a separate narrow snapshot
+   only when the paired structure reports a concrete gap. Do not count
+   image-only evidence as a complete same-state measurement.
 4. Batch related files with `pack_workspace_write_many`, the expected revision,
    and `pack_component_write`. Build small reusable components, not one page
    component per pattern, with named props and synthetic example data. Use
@@ -28,7 +34,8 @@ the host's default build contract without asking the author to restate it.
    library. Build a local reusable part when no pinned part fits. Keep Pack
    imports, CSS, variables, and IDs package-relative or scoped by the consumer
    `scopeId`.
-6. Compose templates from the Pack's reusable parts in observed region,
+6. Compose templates from the Pack's reusable parts in measured source,
+   region,
    reading, and focus order. Do not duplicate a page as one component.
 7. After a meaningful slice, run `pack_build` with `previewOnly: true`.
    Compare changed cases only. Batch root-cause repairs and confirm once; stop

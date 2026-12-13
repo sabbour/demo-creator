@@ -2,6 +2,8 @@
 
 **Status:** Accepted. **Acceptance:** Planned.
 
+**Status of Project setup from Pack names:** Proposed. **Acceptance:** Planned.
+
 This specification defines the first Prototype agent workflow for demo authors
 within a Project.
 
@@ -21,6 +23,28 @@ connect to live product services, or publish or deploy the Prototype. The
 Demo authoring pipeline remains responsible for Projects and their delivery.
 
 ## Intended behavior and requirements
+
+### Set up a Project from Pack names in Chief Director — Proposed
+
+1. When the author asks for a new page or flow and names one or more Packs,
+   Chief Director proposes a Project for the requested scenario. Resolve Pack
+   names against the local accepted Pack library. A selected Pack reference
+   already identifies an exact version. Ask the author to select a version
+   when a name has several eligible matches, or replace a missing Pack. Do
+   not silently omit a Pack or substitute a different one.
+2. Show the scenario, selected reference inputs, and exact Pack versions in
+   the existing Project setup review. Use an attached screenshot or concept
+   as a selected design reference for the Project and Prototype request, not
+   as a Pack or as proof of live product behavior. Include the actual selected
+   reference in the Project handoff under the existing disclosure rules;
+   a filename or model summary does not replace it.
+3. On confirmation, Main rechecks the Pack IDs, versions, and content hashes
+   before it saves the Project and its dependencies. A stale or conflicting
+   selection returns to review without creating a Project. Open the created
+   Project with the reviewed scenario and references ready for Prototype
+   setup. The Project owns draft creation and starts the Prototype task from
+   a separate Project request, as described below. Director does not start
+   a Prototype task or create an Edition.
 
 ### Prepare and start
 
@@ -175,6 +199,7 @@ Editing the draft leaves earlier versions unchanged. See the
 | A Prototype uses exact kits to make a new flow. | Disconnect network access. Build a list and a form absent from the source captures, with new synthetic content. Test a validation error and recovery. Verify that the source Packs remain unchanged. | Planned |
 | Mixed kits retain their own styles and identities. | On one screen use two Packs with the same token, CSS selectors, and local icon or component IDs. Check that the selected base controls the screen root and that each kit resolves its own tokens and assets, including an overlay. Mount two instances and verify that their IDs and references do not collide. | Planned |
 | Conflicting Pack pins block work. | Select two kits whose dependencies require different versions of the same Pack. Verify that Main reports both pins and the kits that require them, starts no task, and keeps the saved draft and pins. | Planned |
+| Chief Director sets up a Project from named Packs. | Send “Use Foo and Bar Packs to create a Goo page to do Zoo” with a screenshot. Verify the review and created Project retain both exact Pack pins, the scenario, and the selected screenshot. Verify that no Prototype task or Edition starts. Repeat with no screenshot, with an ambiguous name, and with a Pack removed before confirmation. The first request needs no attachment; the last two create no Project until the Pack selection is valid. | Planned |
 | Invalid pins block dispatch without substitution. | Supply a missing dependency, an incompatible consumer manifest, and an exact version with a different hash in separate runs. Verify that Main reports the failing input, starts no task, and keeps the saved selection. | Planned |
 | Chief Director routes Prototype work to the Project. | Request Prototype work through Chief Director. Verify that the route identifies the Project. Submit a plan with a Prototype owner and verify that Main rejects it without creating a Director worker session. | Planned |
 | Chief Director follows each Prototype. | Run work for two Prototypes in one Project, including work started in Project Chat. Exercise queued, running, review, success, failure, and interruption. Check the separate rows, progress summaries, and applied version reference. Finish one task and check that the Project stays active. With the Director model offline, check that status and exact links still update. Open both links and verify no request starts. | Planned |

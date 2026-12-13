@@ -698,6 +698,23 @@ meet these targets. The execution architecture remains undecided.
 
 #### PACK-50 — Design record and reusable components
 
+**Same-state extraction — Proposed. Acceptance: Planned.** For a selected
+Component Pack region, collect the filtered structure and measured styles
+inside the same capture operation as the masked comparison image. Use the
+same target, document, state, and render profile, including when the host
+temporarily opens a menu or applies focus. Return bounded observations for
+the region and its visible children in source order. Include roles, geometry,
+and measured typography, color, and spacing. Link the observations to the
+image evidence ID. Treat token roles and reusable part boundaries as agent
+inferences, not measurements. For original icons, use the existing validated
+asset path rather than copying artwork from the structural read.
+
+If the region changes during capture, or the structural read fails or reaches
+a limit, report the gap. Keep any independently valid image for review, but
+do not count it as complete paired evidence. Keep screenshot consent,
+masking, and read-only rules unchanged. Write the resulting design values
+and patterns to the existing records; do not add raw page captures to the Pack.
+
 Save a versioned design record in the Pack. Generate a human-readable
 `DESIGN.md` summary from its structured data. The structured record owns the
 values; summaries and component code refer to them. Register both files and
@@ -3140,6 +3157,7 @@ late result after Stop, owner replacement, or window close.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| PACK-50 links measured structure and pixels for the same state. | Capture an open menu with repeated rows and styles different from its closed state. Verify that the response links ordered rows and measured styles for the open state to the masked image's evidence ID. Verify that private field values stay out of the response. Change the document between the read and the image, then repeat with a truncated read. Neither attempt supplies complete paired evidence. | Planned |
 | PACK-57 applies one checklist to different sites. | Build from a controlled application and a smaller site. Verify stable mappings in the existing Coverage view. Check that reviewed absence passes, a blocked or missing entry does not, and one page can provide evidence for several parts. | Planned |
 | PACK-58 accepts reusable APIs and rejects positional content and invalid composition. | Pass an interchangeable string list, an array of named row records, and a composite wrapper that renders reusable Pack parts. Render each with two synthetic datasets. Reject fixed-index and destructured positional labels, a one-off whole-page component, a missing required region, and bad region order. Verify each failure names the affected ID. | Planned |
 | PACK-58 checks author-selected dependencies and measured tokens. | Tag an Icon Pack and a Component Pack. Verify that tags alone save no pins. Pin both exact versions and build a template that renders an exported component and a named icon and resolves a matching dependency token and a locally measured token. Build a local component where no pinned part fits. Reject an unpinned import, a changed hash, a missing token, a missing icon name, and an embedded SVG path. | Planned |

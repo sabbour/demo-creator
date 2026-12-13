@@ -8234,6 +8234,86 @@ test("applyCaptureProfile shows the Browser pane when the stored viewport alread
   await control.stop();
 });
 
+test("paired component capture observes a host-opened menu in the real browser and detects revision changes", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage({ viewport: { width: 1280, height: 800 } });
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    status: 200,
+    contentType: "text/html",
+    body: `<!doctype html>
+      <button id="opener" type="button" aria-expanded="false">Menu</button>
+      <section id="panel" role="menu" style="display:none; color: rgb(18, 52, 86); padding: 12px">
+        <button role="menuitem" style="font-weight: 600">First</button>
+      </section>
+      <script>
+        document.getElementById("opener").addEventListener("click", () => {
+          const opener = document.getElementById("opener");
+          const open = opener.getAttribute("aria-expanded") !== "true";
+          opener.setAttribute("aria-expanded", String(open));
+          document.getElementById("panel").style.display = open ? "block" : "none";
+        });
+      </script>`,
+  }));
+  await page.goto("https://example.test/");
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getTargetUrl: () => page.url(),
+    getOwnerToken: () => ({ kind: "pack", id: "paired-capture", generation: 1 }),
+    isPackBrowserAllSitesEnabled: () => true,
+    onStateChanged: () => {},
+    requestOriginApproval: async () => true,
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://example.test");
+  await control.share(browserId, true);
+
+  const paired = await control.withComponentState(
+    "#opener",
+    "open",
+    () => control.capturePairedComponentStructure(
+      { selector: "#panel" },
+      async () => {
+        assert.equal(await page.locator("#opener").getAttribute("aria-expanded"), "true");
+        assert.equal(await page.locator("#panel").evaluate((element) =>
+          getComputedStyle(element).display), "block");
+        return { image: "open-menu" };
+      },
+    ),
+    { mode: "autopilot" },
+  );
+  assert.equal(paired.capture.image, "open-menu");
+  assert.equal(paired.structure.status, "paired");
+  const serialized = JSON.stringify(paired.structure.data);
+  assert.match(serialized, /rgb\(18, 52, 86\)/u);
+  assert.match(serialized, /12px/u);
+  assert.match(serialized, /menuitem/u);
+  assert.equal(await page.locator("#opener").getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator("#panel").evaluate((element) =>
+    getComputedStyle(element).display), "none");
+
+  const changed = await control.withComponentState(
+    "#opener",
+    "open",
+    () => control.capturePairedComponentStructure(
+      { selector: "#panel" },
+      async () => {
+        await page.locator("#panel").evaluate((element) =>
+          element.setAttribute("data-revision-change", "yes"));
+        await page.waitForTimeout(20);
+        return { image: "changed-menu" };
+      },
+    ),
+    { mode: "autopilot" },
+  );
+  assert.equal(changed.capture.image, "changed-menu");
+  assert.equal(changed.structure.status, "gap");
+  assert.match(changed.structure.gap ?? "", /changed/u);
+  assert.equal(await page.locator("#opener").getAttribute("aria-expanded"), "false");
+  await control.stop();
+});
+
 test("CAP-28 BrowserOriginApprovalManager and BrowserAgentControl enforce one-action approval, Allow all, Plan guard, and manual handoff", async () => {
   const manager = new BrowserOriginApprovalManager();
   const sent: Array<{ channel: string; payload: unknown }> = [];

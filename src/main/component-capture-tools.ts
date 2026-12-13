@@ -381,6 +381,81 @@ export interface ComponentCaptureObservation {
   viewport: { width: number; height: number; scale: number };
 }
 
+export interface PairedComponentStructure {
+  status: "paired" | "gap";
+  observation?: {
+    browserId: string;
+    tabId: string;
+    documentKey: string;
+    revision: number;
+    viewport: { width: number; height: number; scale: number };
+  };
+  data?: Record<string, unknown>;
+  gap?: string;
+}
+
+export async function capturePairedComponentSnapshot<T>(input: {
+  page: Page;
+  target: { selector?: string; elementId?: string };
+  observe: NonNullable<ComponentCaptureToolOptions["captureObservation"]>;
+  capture: () => Promise<T>;
+  frameOptions?: CaptureFrameOptions;
+}): Promise<{ capture: T; structure: PairedComponentStructure }> {
+  let before: ComponentCaptureObservation | null = null;
+  let raw: string | null = null;
+  let readGap: string | null = null;
+  try {
+    before = await input.observe(input.page, input.target);
+    const selector = before?.selector ?? input.target.selector;
+    if (!selector) throw new Error("The selected browser region is no longer available.");
+    raw = await captureComponentSnapshot(input.page, selector, "component", input.frameOptions);
+  } catch (error) {
+    readGap = error instanceof Error ? error.message : String(error);
+  }
+
+  const capture = await input.capture();
+  let after: ComponentCaptureObservation | null = null;
+  try {
+    if (before) after = await input.observe(input.page, input.target);
+  } catch (error) {
+    readGap ??= error instanceof Error ? error.message : String(error);
+  }
+
+  if (!before || !after || !sameObservation(before, after)) {
+    return {
+      capture,
+      structure: {
+        status: "gap",
+        gap: readGap ?? "The selected browser region changed between the structural read and image capture.",
+      },
+    };
+  }
+  if (readGap || !raw) {
+    return { capture, structure: { status: "gap", gap: readGap ?? "The structural read failed." } };
+  }
+
+  const compact = JSON.parse(compactComponentCaptureResult(raw)) as Record<string, unknown>;
+  const observation = {
+    browserId: before.snapshot.browserId,
+    tabId: before.snapshot.tabId,
+    documentKey: before.snapshot.documentKey,
+    revision: before.snapshot.revision,
+    viewport: before.viewport,
+  };
+  if (compact.truncated === true) {
+    return {
+      capture,
+      structure: {
+        status: "gap",
+        observation,
+        data: compact,
+        gap: "The structural read reached its limit. Refine the selected region and capture again.",
+      },
+    };
+  }
+  return { capture, structure: { status: "paired", observation, data: compact } };
+}
+
 type ComponentCaptureReadType = "styles" | "fonts" | "snapshot" | "state" | "breakpoints" | "css";
 
 interface CachedComponentCaptureResult {
