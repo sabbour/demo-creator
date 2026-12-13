@@ -206,6 +206,7 @@ class FakeClient implements DraftClient {
   sendTimeout: number | undefined;
   responseGrammarBudget: number | undefined;
   toolDispatch: { name: string; arguments: unknown } | undefined;
+  toolDispatchRepeat = 1;
   toolResults: unknown[] = [];
   toolEventListener: Parameters<NonNullable<DraftSession["onToolEvent"]>>[0] | undefined;
 
@@ -373,12 +374,14 @@ class FakeClient implements DraftClient {
             toolName: dispatch.name,
           });
           try {
-            this.toolResults.push(await tool.handler(dispatch.arguments, {
-              sessionId: `fake-session-${this.createdSessions}`,
-              toolCallId: "fake-tool-call",
-              toolName: dispatch.name,
-              arguments: dispatch.arguments
-            }));
+            for (let index = 0; index < this.toolDispatchRepeat; index++) {
+              this.toolResults.push(await tool.handler(dispatch.arguments, {
+                sessionId: `fake-session-${this.createdSessions}`,
+                toolCallId: `fake-tool-call-${index}`,
+                toolName: dispatch.name,
+                arguments: dispatch.arguments
+              }));
+            }
             this.toolEventListener?.({
               phase: "end",
               toolCallId: "fake-tool-call",
@@ -3726,6 +3729,72 @@ test("Pack Chat retries once after idle timeout and releases Director idle waite
       details.reason === "model-turn-idle-timeout"));
   } finally {
     sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat exits immediately when the loop guard stops repeated tool failures", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.toolDispatch = { name: "browser_list_tabs", arguments: {} };
+  fake.toolDispatchRepeat = 5;
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => [{
+    name: "browser_list_tabs",
+    description: "List tabs",
+    parameters: { type: "object", properties: {} },
+    handler: async () => ({
+      textResultForLlm: "The browser action failed: stale page",
+      resultType: "failure",
+    }),
+  }]);
+  try {
+    await copilot.check();
+    await assert.rejects(
+      copilot.generatePackChatResponse(
+        JSON.stringify({ message: "Build the Pack." }),
+        "model-live",
+        [],
+        new AbortController().signal,
+      ),
+      /stopped|repeated|stale page/iu,
+    );
+    assert.equal(fake.abortCount, 1);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat bounds a stale open SDK tool event that never completes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.toolDispatch = { name: "browser_list_tabs", arguments: {} };
+  const blockedTool = deferred();
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => [{
+    name: "browser_list_tabs",
+    description: "List tabs",
+    parameters: { type: "object", properties: {} },
+    handler: async () => blockedTool.promise,
+  }]);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Build the Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(15 * 60_001);
+    await assert.rejects(request, /120 seconds without output or tool activity/u);
+    assert.equal(fake.abortCount, 1);
+  } finally {
+    blockedTool.resolve();
     t.mock.timers.reset();
     await copilot.stop();
     await directory.cleanup();

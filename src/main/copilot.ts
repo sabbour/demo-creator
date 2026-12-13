@@ -132,6 +132,7 @@ export const resourceMetadataSchema = z.object({
 }).strict();
 const unboundedSdkTimeoutMs = 2_147_483_647;
 export const chatModelTurnIdleTimeoutMs = 120_000;
+const maxOpenToolQuietMs = 15 * 60_000;
 const chatModelTurnIdleTimeoutMessage =
   "The model turn stopped after 120 seconds without output or tool activity. The agent can retry once, or send a new message to continue.";
 
@@ -3144,6 +3145,8 @@ export class CopilotService {
     let unsubscribeDiagnostics: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const openSdkToolCalls = new Set<string>();
+    const openToolNames = new Map<string, string>();
+    let quietOpenToolSince: number | undefined;
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
     let requestPackToolContext: {
       requestId: string | undefined;
@@ -3588,6 +3591,8 @@ export class CopilotService {
         const timestamp = performance.now();
         if (event.phase === "start") {
           openSdkToolCalls.add(event.toolCallId);
+          openToolNames.set(event.toolCallId, event.toolName);
+          quietOpenToolSince ??= performance.now();
           toolStarts.set(event.toolCallId, timestamp);
           void this.diagnostics.recordLifecycle("copilot-tool-start", {
             ...diagnosticBase,
@@ -3599,6 +3604,8 @@ export class CopilotService {
           return;
         }
         openSdkToolCalls.delete(event.toolCallId);
+        openToolNames.delete(event.toolCallId);
+        if (!openSdkToolCalls.size) quietOpenToolSince = undefined;
         const started = toolStarts.get(event.toolCallId);
         toolStarts.delete(event.toolCallId);
         void this.diagnostics.recordLifecycle("copilot-tool-end", {
@@ -3743,7 +3750,19 @@ export class CopilotService {
             if (idleTimer) clearTimeout(idleTimer);
             idleTimer = setTimeout(() => {
               if (openSdkToolCalls.size > 0) {
-                arm();
+                const quietFor = performance.now() - (quietOpenToolSince ?? performance.now());
+                if (quietFor < maxOpenToolQuietMs) {
+                  arm();
+                  return;
+                }
+                void this.diagnostics.recordLifecycle("copilot-open-tool-stalled", {
+                  ...diagnosticBase,
+                  toolNames: [...openToolNames.values()].slice(0, 8),
+                  quietForMs: quietFor,
+                }).catch(() => undefined);
+                requestController.abort();
+                void session?.abort?.().catch(() => undefined);
+                reject(new ModelTurnIdleTimeoutError());
                 return;
               }
               void this.diagnostics.recordLifecycle("copilot-request-pause", {
