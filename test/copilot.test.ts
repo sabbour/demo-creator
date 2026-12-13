@@ -3767,18 +3767,24 @@ test("Pack Chat exits once the loop guard reaches its blocked-call stop threshol
   }
 });
 
-test("Pack Chat bounds a stale open SDK tool event that never completes", async (t) => {
+test("Pack Chat bounds a stale open SDK tool event and retries once", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  let monotonic = 0;
+  t.mock.method(performance, "now", () => monotonic);
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.toolDispatch = { name: "browser_list_tabs", arguments: {} };
   const blockedTool = deferred();
+  const toolStarted = deferred();
   const copilot = new CopilotService(directory.path, () => fake);
   copilot.setBrowserToolsProvider(() => [{
     name: "browser_list_tabs",
     description: "List tabs",
     parameters: { type: "object", properties: {} },
-    handler: async () => blockedTool.promise,
+    handler: async () => {
+      toolStarted.resolve();
+      return blockedTool.promise;
+    },
   }]);
   try {
     await copilot.check();
@@ -3786,11 +3792,13 @@ test("Pack Chat bounds a stale open SDK tool event that never completes", async 
       JSON.stringify({ message: "Build the Pack." }), "model-live", [],
       new AbortController().signal,
     );
+    await toolStarted.promise;
+    monotonic = 15 * 60_001;
+    t.mock.timers.tick(chatModelTurnIdleTimeoutMs + 1);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    t.mock.timers.tick(15 * 60_001);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await assert.rejects(request, /120 seconds without output or tool activity/u);
+    await request;
     assert.equal(fake.abortCount, 1);
+    assert.equal(fake.sendCount, 2);
   } finally {
     blockedTool.resolve();
     t.mock.timers.reset();
