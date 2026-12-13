@@ -47,9 +47,9 @@ export interface BrowserAgentState {
 }
 
 export const browserViewportPresets = [
+  { id: "desktop-1280", label: "Desktop 1280 × 800", width: 1280, height: 800 },
   { id: "full-hd-1920", label: "Full HD 1920 × 1080", width: 1920, height: 1080 },
   { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 },
-  { id: "desktop-1280", label: "Desktop 1280 × 800", width: 1280, height: 800 },
   { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 },
 ] as const;
 

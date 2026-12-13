@@ -287,6 +287,36 @@ test("component selector errors report no matches and multiple matches", async (
   });
 });
 
+test("component selectors support exact named roles with a visible filter", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<section role="region" aria-label="Resource groups" hidden>Hidden</section>
+      <section role="region" aria-label="Resource groups">Visible</section>`);
+    const result = JSON.parse(await captureComponentStyles(
+      page,
+      'region[name="Resource groups"]:visible',
+    ));
+    assert.equal(result.elements.length, 1);
+    assert.equal(result.elements[0]?.tag, "section");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("component captures accept top as the top-page frame alias", async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<section id="surface">Resource groups</section>`);
+    const result = JSON.parse(await captureComponentStyles(page, "#surface", { frame: "top" }));
+    assert.equal(result.frame, undefined);
+    assert.equal(result.elements[0]?.tag, "section");
+  } finally {
+    await browser.close();
+  }
+});
+
 test("component tool schemas explain how selectors are scoped", () => {
   const definitions = componentCaptureToolDefinitions({
     compare: async () => {

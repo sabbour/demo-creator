@@ -609,6 +609,40 @@ test("Component Pack coverage distinguishes residual-only differences", () => {
   }, true), "The Pack preview is ready.");
 });
 
+test("Component Pack coverage treats unplanned breadth as optional", () => {
+  const fixture = componentPackEditorFixture();
+  fixture.coveragePlan!.pages = {
+    "list-browse": fixture.coveragePlan!.pages["list-browse"]!,
+  };
+  fixture.coveragePlan!.components = fixture.coveragePlan!.components.slice(0, 1);
+  fixture.coveragePlan!.buildingBlocks = [{
+    blockId: "top-bar",
+    status: "supported",
+    componentIds: [fixture.candidate!.output.components[0]!.componentId],
+    patternIds: [],
+    evidenceIds: [fixture.selectedEvidence[0]!.evidenceId],
+    reason: null,
+  }];
+  const coverage = componentPackCoverage(fixture);
+
+  assert.ok(coverage.optionalGaps.some((gap) => gap.includes("Detail and overview pages")));
+  assert.ok(!coverage.blockers.some((gap) => gap.includes("Detail and overview pages")));
+  assert.ok(coverage.componentStates.every((item) => item.total === 10),
+    "declared component states still count");
+  const completion = coverageCompletion(coverage);
+  assert.ok(completion.total < fixture.coveragePlan!.buildingBlocks!.length +
+    Object.keys(fixture.coveragePlan!.pages).length + 30,
+  "optional categories do not inflate required coverage totals");
+});
+
+test("Component Pack editor does not request review for auto-masked captures", () => {
+  const source = readFile(path.join(process.cwd(), "src/renderer/component-pack-editor/editor.ts"), "utf8");
+  return source.then((text) => {
+    assert.match(text, /receipt\.review === "pending"/u);
+    assert.doesNotMatch(text, /receipt\.review !== "reviewed"[^;]*actions\.append\(button\("Accept"/u);
+  });
+});
+
 test("Component Pack coverage groups missing work and uses display names", () => {
   const fixture = componentPackEditorFixture();
   fixture.coveragePlan!.components = fixture.coveragePlan!.components.slice(0, 2);

@@ -216,6 +216,8 @@ test("direct browser actions accept current element IDs and keep selector compat
     await page.setContent(`<!doctype html><button id="go" value="original">Go</button>
       <input id="query" aria-label="Query">
       <a id="docs" href="#docs">Docs</a>
+      <a id="resource-groups-hidden" aria-label="Resource groups" hidden href="#groups">Resource groups</a>
+      <a id="resource-groups" aria-label="Resource groups" href="#groups">Resource groups</a>
       <select id="choice" aria-label="Choice"><option value="one">One</option><option value="two">Two</option></select>
       <footer id="footer" tabindex="0">Footer</footer>`);
     const owner = {
@@ -254,6 +256,9 @@ test("direct browser actions accept current element IDs and keep selector compat
     assert.match(await getTool(control, "browser_hover")({
       elementId: await idFor("Docs", "click"),
     }) as string, /Hovered element/u);
+    assert.match(await getTool(control, "browser_click")({
+      target: 'link[name="Resource groups"]:visible',
+    }) as string, /Clicked link/u);
     assert.match(await getTool(control, "browser_select")({
       elementId: await idFor("Choice", "select"),
       value: "two",
@@ -5761,6 +5766,9 @@ test("capture tools read only frames from the approved site or its recorded byte
   const top = "https://portal.contoso.com";
   assert.equal(control.isCaptureFrameOriginAllowed(owner, top, top), true);
   assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.portal.contoso.com", top), true);
+  assert.equal(control.isCaptureFrameOriginAllowed(owner,
+    "https://blade.portal.contoso.com",
+    "https://ms.portal.contoso.com"), true);
   assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://ads.tracker.example", top), false);
   assert.equal(control.isCaptureFrameOriginAllowed(owner, "https://blade.contoso-cdn.net", top), false);
   assert.equal(control.isCaptureFrameOriginAllowed(owner, "http://127.0.0.1:8080", top), false);

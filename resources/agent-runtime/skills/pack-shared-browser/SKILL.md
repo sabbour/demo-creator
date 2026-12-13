@@ -27,6 +27,10 @@ fields, such as `text` or `value`, at the same level. IDs are valid only against
 the current snapshot; read `browser_snapshot` again when an action reports a
 stale element. Never append locator options such as `exact=true` to `target`;
 use a stable CSS selector or an `elementId` instead.
+Supported legacy role selectors include
+`link[name="Resource groups"]:visible`. `:visible` filters hidden matches, and
+`name` is matched exactly. Prefer the `elementId` returned by the current
+snapshot.
 Option rows are not direct action targets. For `browser_select`, use the select
 element's `elementId` and pass the desired `value`.
 Never call browser_snapshot in parallel with browser_navigate on the same tab. Wait for navigation to finish, then take the snapshot.

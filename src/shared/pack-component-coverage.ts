@@ -68,7 +68,7 @@ export const packDesignValuesSchemaV1 = z.strictObject({
   })).max(128)),
 });
 
-const minimumExamples = 2;
+const minimumExamples = 1;
 const maxComparisons = 128;
 const key = (...parts: string[]) => parts.join("\0");
 const stateLabels: Record<(typeof packCoverageStates)[number], string> = {
@@ -176,6 +176,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
   const blockers: string[] = [];
   const residualGaps: string[] = [];
   const fidelityMissing: string[] = [];
+  const optionalGaps: string[] = [];
   if (!plan) blockers.push("Save a Component Pack coverage plan first.");
   const hasEvidence = (ids: string[]) => ids.length > 0 && ids.every((id) => reviewed.has(id));
   const screenshot = (id: string, profileId: string, stateId: string) => {
@@ -198,12 +199,13 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
         return { itemId: type, label, count: 0, target: 0, note: `Not present on this site: ${entry.reason}`, gap: null };
       }
       let gap: string | null = null;
-      if (!entry) gap = `${label}: plan two examples or confirm that this page type is not used.`;
+      if (!entry) {
+        optionalGaps.push(`${label}: add a page example when the Pack should cover this page type.`);
+      }
       else if (entry.status === "not-present") {
         gap = `${label}: review evidence that this page type is not used.`;
       }
-      if (!entry) blockers.push(`${label}: plan two examples or record evidence that this type is not present.`);
-      else if (entry.status === "not-present") {
+      if (entry?.status === "not-present") {
         blockers.push(`${label}: the absence needs reviewed evidence and must not conflict with a saved pattern.`);
       }
       const patternIds = new Set(entry?.status === "planned" ? entry.patternIds : []);
@@ -215,10 +217,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const distinct = new Set(examples.flat()).size;
       const count = Math.min(examples.length, distinct, minimumExamples);
       if (entry?.status === "planned" && count < minimumExamples) {
-        gap = `${label}: add ${minimumExamples - count} more page ${minimumExamples - count === 1 ? "example" : "examples"}.`;
+        gap = `${label}: add a reviewed page example.`;
         blockers.push(`${label}: ${count} of ${minimumExamples} distinct reviewed examples.`);
       }
-      return { itemId: type, label, count, target: minimumExamples, note: null, gap };
+      return { itemId: type, label, count, target: entry ? minimumExamples : 0, note: null, gap };
     });
   if (!pages.some((page) => page.count > 0)) blockers.push("Capture at least one page type.");
   if (patterns.some((pattern) => pattern.type === "dialog-side-panel")) {
@@ -230,10 +232,13 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
       const label = packDesignCategories[id];
       const count = (values?.[id] ?? []).filter((value) =>
         value.evidenceId !== null && selected.has(value.evidenceId) && reviewed.has(value.evidenceId)).length;
-      const gap = count ? null : `${label}: add a design value and review its evidence.`;
-      if (!count) blockers.push(`${label}: add a measured value linked to reviewed evidence.`);
+      const gap = null;
+      if (!count) optionalGaps.push(`${label}: add a measured value linked to reviewed evidence for broader style coverage.`);
       return { itemId: id, label, count, gap };
     });
+  if (!design.some((item) => item.count > 0)) {
+    blockers.push("Add at least one measured design value linked to reviewed evidence.");
+  }
 
   const components = new Map((output?.components ?? []).map((item) => [item.componentId, item]));
   const buildingBlockEntries = new Map(
@@ -243,9 +248,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     const label = packComponentBuildingBlockLabels[blockId];
     const entry = buildingBlockEntries.get(blockId);
     if (!entry) {
-      const gap = `${label}: choose supported, absent, or blocked coverage.`;
-      blockers.push(gap);
-      return { blockId, label, status: "missing" as const, mappings: [], note: null, gap };
+      optionalGaps.push(`${label}: map this block when the Pack should support it.`);
+      return { blockId, label, status: "missing" as const, mappings: [], note: null, gap: null };
     }
     if (entry.status === "absent") {
       if (!hasEvidence(entry.evidenceIds)) {
@@ -263,10 +267,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     }
     if (entry.status === "blocked") {
       const gap = `${label}: ${entry.reason}`;
-      blockers.push(gap);
+      optionalGaps.push(gap);
       return {
-        blockId, label, status: entry.status, mappings: [],
-        note: entry.reason, gap,
+        blockId, label, status: entry.status, mappings: [], note: entry.reason, gap: null,
       };
     }
     const componentIds = entry.componentIds.filter((id) => components.has(id));
@@ -324,8 +327,11 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     }
     const missing: string[] = [];
     const used = new Set<string>();
+    const requiredStates = packCoverageStates.filter((name) =>
+      name === "default" || states?.[name] !== undefined);
     for (const name of packCoverageStates) {
       const state = states[name];
+      if (name !== "default" && !state) continue;
       if (state?.status === "capture") {
         if (!component.supportedStates.some((item) => item.stateId === state.stateId) ||
             used.has(state.stateId)) missing.push(name);
@@ -335,10 +341,10 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
           (state.evidenceIds.length > 0 && !hasEvidence(state.evidenceIds))) {
         missing.push(name);
       } else if (state.status === "blocked") {
-        residualGaps.push(`${label}: ${state.reason}`);
+        optionalGaps.push(`${label}: ${state.reason}`);
       }
     }
-    stateCount += packCoverageStates.length - missing.length;
+    stateCount += requiredStates.length - missing.length;
     const gap = missing.length
       ? `${label}: review ${missing.map(stateLabel).join(", ")}.`
       : null;
@@ -346,8 +352,8 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     componentStates.push({
       componentId: id,
       label,
-      count: packCoverageStates.length - missing.length,
-      total: packCoverageStates.length,
+      count: requiredStates.length - missing.length,
+      total: requiredStates.length,
       gap,
     });
   }
@@ -358,7 +364,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     [key(result.patternId, result.profileId, result.stateId, result.evidenceId), result]));
   const profiles = output?.compatibility.renderProfiles ?? [];
   const componentTotal = [...components.values()].reduce((total, component) =>
-    total + profiles.length * component.supportedStates.length, 0);
+    total + profiles.length * component.supportedStates.filter(({ stateId }) =>
+      stateId === "default" || matrix.get(component.componentId)?.[stateId]
+    ).length, 0);
   const patternTotal = patterns.reduce((total, pattern) =>
     total + new Set(pattern.evidence.map((item) => key(item.profileId, item.stateId, item.evidenceId))).size, 0);
   let componentCount = 0;
@@ -368,6 +376,7 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     for (const { profileId } of profiles) {
       const usedEvidence = new Set<string>();
       for (const { stateId } of component.supportedStates) {
+        if (stateId !== "default" && !matrix.get(id)?.[stateId]) continue;
         const result = componentResults.get(key(id, profileId, stateId));
         if (!result || !component.evidenceIds.includes(result.evidenceId) ||
             !screenshot(result.evidenceId, profileId, stateId) || usedEvidence.has(result.evidenceId) ||
@@ -476,9 +485,9 @@ export function componentPackCoverage(snapshot: PackWorkspaceSnapshotV1) {
     })),
   ];
   return {
-    buildingBlocks, pages, design, componentStates, blockers, fidelityMissing, residualGaps,
+    buildingBlocks, pages, design, componentStates, blockers, fidelityMissing, residualGaps, optionalGaps,
     gaps: nextGaps,
-    states: { count: stateCount, total: componentIds.size * packCoverageStates.length },
+    states: { count: stateCount, total: componentStates.reduce((total, item) => total + item.total, 0) },
     components: { count: componentCount, total: componentTotal },
     patterns: { count: patternCount, total: patternTotal },
   };

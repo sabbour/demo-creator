@@ -650,8 +650,8 @@ export class ReferenceBrowserController {
   private ensureBackgroundLogicalViewport(session: BrowserSessionRecord): void {
     if (!this.isPackBackgroundEligible(session) || !session.host) return;
     if (session.captureBounds.width > 0 && session.captureBounds.height > 0) return;
-    const width = 1440;
-    const height = 900;
+    const width = 1280;
+    const height = 800;
     if (!session.host.setBounds(0, 0, width, height)) {
       throw new Error("The native browser layout failed.");
     }
@@ -2671,7 +2671,7 @@ export class ReferenceBrowserController {
     const effectiveBounds = keepBackgroundViewport
       ? (session.backgroundLayout?.bounds.width && session.backgroundLayout.bounds.height
           ? session.backgroundLayout.bounds
-          : { x: 0, y: 0, width: 1440, height: 900 })
+          : { x: 0, y: 0, width: 1280, height: 800 })
       : bounds;
     const effectiveZoom = keepBackgroundViewport && (bounds.width < 1 || bounds.height < 1)
       ? (session.backgroundLayout?.zoom && session.backgroundLayout.zoom > 0

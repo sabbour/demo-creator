@@ -47,6 +47,7 @@ import {
   type ComponentStateGateOptions,
 } from "./component-capture-tools.js";
 import { listReadableFrames } from "./capture-frames.js";
+import { browserLocator } from "./browser-locator.js";
 import { callPathOf } from "./call-path.js";
 import { scanPageForCaptureMasks, type CaptureMaskScan } from "./capture-auto-mask.js";
 import {
@@ -1613,7 +1614,7 @@ export class BrowserAgentControl {
       }
       if (hasTarget) {
         const target = requireText(args.target, "target");
-        return { locator: page.locator(target), label: target };
+        return { locator: browserLocator(page, target), label: target };
       }
       const elementId = requireText(args.elementId, "elementId");
       const resolved = await this.resolveBrowserElementSnapshotTarget(
@@ -1664,7 +1665,7 @@ export class BrowserAgentControl {
           `${observed.selectId ?? "<select ID>"} and the option value.`,
         );
       }
-      const locator = page.locator(selector);
+      const locator = browserLocator(page, selector);
       const stillVisible = await locator.evaluate((element, expected) => {
         const matches = element.ownerDocument.querySelectorAll(expected.selector);
         const style = getComputedStyle(element);
@@ -8322,7 +8323,9 @@ export class BrowserAgentControl {
     const scopeKey = this.packScopeKeyForOwner(owner);
     if (scopeKey && this.isSiteDeniedForScope(scopeKey, origin)) return false;
     const approved = this.approvedSetForSession(owner);
-    const topApproved = approved.has(top) || (owner?.kind === "pack" && this.isPackAllSitesActive());
+    const topApproved = (owner?.kind === "pack" && this.isPackAllSitesActive()) ||
+      (!scopeKey || !this.isSiteDeniedForScope(scopeKey, top)) &&
+      [...approved].some((candidate) => candidate === top || isSameApprovedSite(candidate, top));
     if (!topApproved) return false;
     const trusted = [
       ...(owner?.kind === "pack" && this.isPackAllSitesActive() ? [top] : []),

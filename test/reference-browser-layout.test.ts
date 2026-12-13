@@ -56,13 +56,16 @@ test("fitted browser lays the page out at exactly the preset size at any pane an
   }
 });
 
-test("Full HD is the default viewport and snaps cleanly at 1.25x and 1.5x DPI", () => {
+test("1280x800 is the default viewport and snaps cleanly at 1.25x and 1.5x DPI", () => {
   assert.deepEqual(browserViewportPresets[0], {
-    id: "full-hd-1920",
-    label: "Full HD 1920 × 1080",
-    width: 1920,
-    height: 1080,
+    id: "desktop-1280",
+    label: "Desktop 1280 × 800",
+    width: 1280,
+    height: 800,
   });
+  assert.equal(browserViewportPresets.some((preset) =>
+    preset.id === "full-hd-1920" && preset.width === 1920 && preset.height === 1080), true,
+  "an explicitly selected viewport remains available");
   const pane = { x: 20, y: 30, width: 768, height: 714 };
   for (const scaleFactor of [1.25, 1.5]) {
     const fit = fitBrowserViewport(pane, browserViewportPresets[0], scaleFactor);

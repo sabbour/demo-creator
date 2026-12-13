@@ -11017,6 +11017,7 @@ export class PackCreatorWorkspaceService {
       let state = await first;
       let turnId = approved?.turnId ?? review.reviewId;
       let previous = progressBefore;
+      let recoveredAfterGuardStop = false;
       const firstCount = approved?.firstCount ?? 1;
       const limit = approved?.limit ?? componentPackAutoContinueLimit;
       for (let count = firstCount; ; count++) {
@@ -11064,11 +11065,15 @@ export class PackCreatorWorkspaceService {
         }
         const progress = componentPackProgress(snapshot);
         // A turn without changes, such as an answer to a question, does not start continuation.
-        if (count === 1 && progress === previous) return state;
+        if (count === 1 && progress === previous && !guardStop) return state;
         if (progress === previous) {
-          return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
-            "Automatic continuation stopped because the last turn made no measurable progress. " +
-            `Remaining gaps: ${listedGaps(gaps, 10)}`);
+          if (guardStop && !recoveredAfterGuardStop) {
+            recoveredAfterGuardStop = true;
+          } else {
+            return await this.appendContinuationNote(window, snapshot.workspaceId, turnId,
+              "Automatic continuation stopped because the last turn made no measurable progress. " +
+              `Remaining gaps: ${listedGaps(gaps, 10)}`);
+          }
         }
         if (count > limit) {
           return await this.askToContinueComponentPack(window, workspace, review, turnId, gaps, count);

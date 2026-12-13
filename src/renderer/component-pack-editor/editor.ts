@@ -634,7 +634,9 @@ function renderOverview(
     element("span", "", `${model.components.length} components`),
     element("span", "", `${pageExamples} page and form examples`),
     element("span", "", `${measured} / ${model.coverage.design.length} design categories measured`),
-    badge(`${model.coverage.blockers.length} completion gaps`, model.coverage.blockers.length ? "warning" : "positive"),
+    badge(model.coverage.blockers.length
+      ? `${model.coverage.blockers.length} completion gaps`
+      : "Minimum coverage complete", model.coverage.blockers.length ? "warning" : "positive"),
   );
   page.append(summary);
 
@@ -728,11 +730,9 @@ function renderOverview(
       const thumbnail = element("div", "component-pack-thumbnail");
       thumbnail.append(evidenceImage(receipt.evidenceId, model, options, `${surface} capture`));
       const actions = element("div", "component-pack-queue-actions");
-      if (options.onReviewEvidence && receipt.review !== "rejected") {
-        if (receipt.review !== "reviewed") {
-          actions.append(button("Accept", () => { void options.onReviewEvidence!(receipt.evidenceId, "accept"); },
-            "component-pack-link"));
-        }
+      if (options.onReviewEvidence && receipt.review === "pending") {
+        actions.append(button("Accept", () => { void options.onReviewEvidence!(receipt.evidenceId, "accept"); },
+          "component-pack-link"));
         actions.append(button("Reject", () => { void options.onReviewEvidence!(receipt.evidenceId, "reject"); },
           "component-pack-link"));
       }
@@ -1253,6 +1253,14 @@ function renderCoverage(
     for (const gap of coverage.residualGaps) {
       section.append(element("div", "component-pack-coverage-gap missing", gap));
     }
+    if (coverage.optionalGaps.length) {
+      const section = element("details", "component-pack-coverage-group");
+      section.append(element("summary", "", `Show ${coverage.optionalGaps.length} optional breadth items`));
+      for (const gap of coverage.optionalGaps) {
+        section.append(element("div", "component-pack-coverage-gap", gap));
+      }
+      page.append(section);
+    }
     page.append(section);
   }
   page.append(element("h3", "component-pack-section-heading", "Page types"));
@@ -1281,15 +1289,16 @@ function renderCoverage(
 export function coverageCompletion(
   coverage: ComponentPackEditorModel["coverage"],
 ): { covered: number; total: number } {
-  const covered = coverage.buildingBlocks.filter((item) => !item.gap).length
-    + coverage.pages.filter((item) => item.count >= item.target).length
-    + coverage.design.filter((item) => item.count > 0).length
+  const covered = coverage.buildingBlocks.filter((item) =>
+    item.status !== "missing" && !item.gap).length
+    + coverage.pages.filter((item) => item.target > 0 && item.count >= item.target).length
+    + (coverage.design.some((item) => item.count > 0) ? 1 : 0)
     + coverage.componentStates.filter((item) => item.count >= item.total).length
     + coverage.components.count
     + coverage.patterns.count;
-  const total = coverage.buildingBlocks.length
-    + coverage.pages.length
-    + coverage.design.length
+  const total = coverage.buildingBlocks.filter((item) => item.status !== "missing").length
+    + coverage.pages.filter((item) => item.target > 0).length
+    + 1
     + coverage.componentStates.length
     + coverage.components.total
     + coverage.patterns.total;

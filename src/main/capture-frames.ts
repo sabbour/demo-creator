@@ -1,4 +1,5 @@
 import type { Frame, Locator, Page } from "playwright-core";
+import { browserLocator } from "./browser-locator.js";
 
 /**
  * Frame access for the read-only capture tools.
@@ -159,23 +160,24 @@ export async function resolveCaptureScope(
   selector: string,
   options: CaptureFrameOptions = {},
 ): Promise<CaptureScope> {
-  if (!hasFrames(page)) return { target: page, locator: page.locator(selector), info: null };
+  if (!hasFrames(page)) return { target: page, locator: browserLocator(page, selector), info: null };
   const inventory = listReadableFrames(page, options.isFrameAllowed);
-  if (options.frame && options.frame !== "main") {
-    const entry = inventory.readable.find((candidate) => candidate.id === options.frame);
+  const frame = options.frame === "top" ? "main" : options.frame;
+  if (frame && frame !== "main") {
+    const entry = inventory.readable.find((candidate) => candidate.id === frame);
     if (!entry) {
-      throw new Error(`Frame ${options.frame} is not available, or its site is not approved for this Pack.`);
+      throw new Error(`Frame ${frame} is not available, or its site is not approved for this Pack.`);
     }
-    return { target: entry.frame, locator: entry.frame.locator(selector), info: await infoFor(entry) };
+    return { target: entry.frame, locator: browserLocator(entry.frame, selector), info: await infoFor(entry) };
   }
-  const mainLocator = page.locator(selector);
-  if (options.frame === "main" || inventory.readable.length < 2 ||
+  const mainLocator = browserLocator(page, selector);
+  if (frame === "main" || inventory.readable.length < 2 ||
       await mainLocator.count().catch(() => 0) > 0) {
     return { target: page, locator: mainLocator, info: null };
   }
   const matches: ReadableFrame[] = [];
   for (const entry of inventory.readable.slice(1)) {
-    const count = await entry.frame.locator(selector).count().catch(() => 0);
+    const count = await browserLocator(entry.frame, selector).count().catch(() => 0);
     if (count > 0) matches.push(entry);
     if (matches.length > 3) break;
   }
@@ -185,7 +187,7 @@ export async function resolveCaptureScope(
   }
   const match = matches[0];
   if (!match) return { target: page, locator: mainLocator, info: null };
-  return { target: match.frame, locator: match.frame.locator(selector), info: await infoFor(match) };
+  return { target: match.frame, locator: browserLocator(match.frame, selector), info: await infoFor(match) };
 }
 
 /** Moves every `bounds` rectangle from frame coordinates to top-page coordinates. */

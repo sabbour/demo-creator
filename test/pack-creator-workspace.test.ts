@@ -9535,6 +9535,24 @@ test("a progressing Component Pack turn that the loop guard stopped continues wi
   assert.doesNotMatch(packStagePrompts[2]!, /The last turn stopped/u);
 });
 
+test("a Component Pack loop-guard stop gets one no-progress recovery turn", async (t) => {
+  const { ToolLoopStopError } = await import("../src/main/agent-tool-loop-guard.js");
+  let turns = 0;
+  const { send, packStagePrompts } = await scopeHandoffHarness(t, saveComponentScope, "components",
+    async (_prompt, h) => {
+      turns++;
+      if (turns === 1) {
+        throw new ToolLoopStopError("The same browser selector failed repeatedly.");
+      }
+      if (turns === 2) await writeTurnNote(h, turns);
+      return { message: `Turn ${turns}.`, changeSet: null, a2uiMessages: [] };
+    }, fakeComponentWorkspaceAgent());
+
+  await send;
+  assert.ok(packStagePrompts.length >= 2);
+  assert.match(packStagePrompts[1]!, /The last turn stopped: The same browser selector failed repeatedly/u);
+});
+
 test("the author's Stop ends host continuation of a Component Pack request", async (t) => {
   let turns = 0;
   let stopped: Promise<unknown> | undefined;
