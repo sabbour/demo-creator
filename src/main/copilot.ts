@@ -3757,7 +3757,7 @@ export class CopilotService {
                 }
                 void this.diagnostics.recordLifecycle("copilot-open-tool-stalled", {
                   ...diagnosticBase,
-                  toolNames: [...openToolNames.values()].slice(0, 8),
+                  toolNames: [...openToolNames.values()].slice(0, 8).join(", "),
                   quietForMs: quietFor,
                 }).catch(() => undefined);
                 requestController.abort();
