@@ -7762,18 +7762,6 @@ export class BrowserAgentControl {
           this.isCaptureFrameOriginAllowed(owner, frameOrigin, topOrigin),
       });
       locator = scope.locator;
-      const count = await locator.count();
-      if (count !== 1) {
-        throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);
-      }
-      const box = await locator.boundingBox({ timeout: actionTimeoutMs });
-      if (!box || box.width < 1 || box.height < 1) throw new Error("The element is not visible.");
-      if (!scope.info) return box;
-      return {
-        ...box,
-        x: box.x + scope.info.offset.x,
-        y: box.y + scope.info.offset.y,
-      };
     }
     const count = await locator.count();
     if (count !== 1) throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);

@@ -282,11 +282,17 @@ test("capture element boxes support visible CSS selectors in readable frames", a
     const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
     await page.route("https://example.test/**", (route) => route.fulfill({
       contentType: "text/html",
-      body: `<iframe id="portal-content" srcdoc="<button name='Apply'>Apply</button>"
+      body: `<iframe id="portal-content"
+        srcdoc="<iframe id='blade'
+          srcdoc=&quot;<button name='Apply'>Apply</button>&quot;
+          style='position:absolute;left:40px;top:30px;width:220px;height:140px'></iframe>"
         style="position:absolute;left:100px;top:80px;width:300px;height:200px"></iframe>`,
     }));
     await page.goto("https://example.test/");
-    await page.frameLocator("#portal-content").getByRole("button", { name: "Apply" }).waitFor();
+    const apply = page.frameLocator("#portal-content")
+      .frameLocator("#blade")
+      .getByRole("button", { name: "Apply" });
+    await apply.waitFor();
     const owner = {
       kind: "pack" as const,
       id: "framed-element-box",
@@ -303,10 +309,7 @@ test("capture element boxes support visible CSS selectors in readable frames", a
     await control.share(browserId, true);
 
     const box = await control.captureElementBox('button[name="Apply"]:visible');
-    const frame = await page.locator("#portal-content").boundingBox();
-    assert.ok(frame);
-    assert.ok(box.x > frame.x && box.y > frame.y);
-    assert.ok(box.width > 0 && box.height > 0);
+    assert.deepEqual(box, await apply.boundingBox());
   } finally {
     await realBrowser.close();
   }
