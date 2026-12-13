@@ -14,6 +14,7 @@ import type {
 } from "./chat.js";
 import type { ProjectLifecycleApi, ProjectPackApi } from "./project-ipc.js";
 import type { ProjectAutosaveApi } from "./autosave.js";
+import type { PrototypeApi } from "./prototype.js";
 import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./resources.js";
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
 import type { PermissionGrant } from "./permissions.js";
@@ -191,7 +192,7 @@ export interface WindowState {
   maximized: boolean;
 }
 
-export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, PrototypeApi, VoiceDictationApi {
   getAgentAlerts(): Promise<AppAlertSettingsStatus>;
   setAgentAlerts(settings: AppAlertSettings): Promise<AppAlertSettingsStatus>;
   onAgentAlertsChanged(listener: (status: AppAlertSettingsStatus) => void): () => void;

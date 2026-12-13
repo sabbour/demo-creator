@@ -18,6 +18,7 @@ import { directorCreationIpcChannels } from "../shared/director-creation.js";
 import { directorBoardIpcChannels } from "../shared/director-board.js";
 import { directorDecisionIpcChannels } from "../shared/director-decisions.js";
 import { workspaceFilesIpcChannels } from "../shared/workspace-files.js";
+import { prototypeIpcChannels } from "../shared/prototype.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
@@ -82,6 +83,18 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  loadPrototypes: () => ipcRenderer.invoke(prototypeIpcChannels.load),
+  createPrototype: (request) => ipcRenderer.invoke(prototypeIpcChannels.create, request),
+  startPrototype: (prototypeId, message) =>
+    ipcRenderer.invoke(prototypeIpcChannels.start, prototypeId, message),
+  refreshPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.refresh, prototypeId),
+  applyPrototype: (prototypeId, candidateId, candidateHash) =>
+    ipcRenderer.invoke(prototypeIpcChannels.apply, prototypeId, candidateId, candidateHash),
+  discardPrototype: (prototypeId, candidateId) =>
+    ipcRenderer.invoke(prototypeIpcChannels.discard, prototypeId, candidateId),
+  editPrototype: (prototypeId, expectedRevision, path, content) =>
+    ipcRenderer.invoke(prototypeIpcChannels.edit, prototypeId, expectedRevision, path, content),
+  stopPrototype: (prototypeId) => ipcRenderer.invoke(prototypeIpcChannels.stop, prototypeId),
   getAgentAlerts: async () => appAlertSettingsStatusSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getAlerts)),
   setAgentAlerts: async (settings) => appAlertSettingsStatusSchema.parse(

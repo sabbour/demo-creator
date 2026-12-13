@@ -192,6 +192,28 @@ Editing the draft leaves earlier versions unchanged. See the
 
 ## Acceptance and validation
 
+### Current implementation evidence
+
+The Project owns saved Prototype drafts, native child task records, staged
+candidates, offline previews, and reviewed source edits. The main process
+rechecks the Project version, Prototype revision, exact Pack identities, and
+consumer-kit hashes before task admission and Apply. A failed offline build or
+consumer composition check blocks Apply. An applied candidate creates an
+immutable Project-local Prototype version; it does not create or change an
+Edition.
+
+Current focused evidence:
+
+- `test/prototype-workspace.test.ts` creates a Project-local draft, starts and
+  refreshes a native child task, builds an offline preview, reviews source and
+  checks, applies an immutable version, and rejects stale input and a missing
+  exact Pack pin.
+- `test/agent-tasks.test.ts` verifies native task transcript ownership, task
+  refresh, replies, Stop controls, and Pack/Project owner isolation.
+
+This evidence covers the first usable creation, preview, review, edit, and
+Apply slice. The full acceptance matrix remains **Planned**.
+
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | A Project can own multiple Prototypes. | Create two with **New Prototype** in one Project. Verify distinct records and that creation neither starts a task nor creates an Edition. Send a request for one draft and verify that the Project starts a native child for the exact draft revision. | Planned |

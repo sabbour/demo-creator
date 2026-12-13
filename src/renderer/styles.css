@@ -6865,6 +6865,111 @@ h4.fui-Text {
   max-width: 790px;
 }
 
+.project-prototypes {
+  max-width: 790px;
+}
+
+.project-prototype-actions,
+.project-prototype-controls,
+.project-prototype-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--size120);
+}
+
+.project-prototype-reference-selection {
+  display: grid;
+  gap: var(--size80);
+  margin: var(--size160) 0;
+  padding: var(--size160);
+  border: 1px solid var(--line);
+}
+
+.project-prototype-reference-selection label {
+  display: flex;
+  align-items: center;
+  gap: var(--size80);
+}
+
+.project-prototype-card-header {
+  justify-content: space-between;
+}
+
+.project-prototype-card-header h3 {
+  margin: 0;
+}
+
+.project-prototype-list {
+  display: grid;
+  gap: var(--size160);
+  margin-top: var(--size160);
+}
+
+.project-prototype-card {
+  padding: var(--size200);
+  border: 1px solid var(--line);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.project-prototype-review {
+  margin-top: var(--size160);
+  padding-top: var(--size160);
+  border-top: 1px solid var(--line);
+}
+
+.project-prototype-preview {
+  width: 100%;
+  min-height: 480px;
+  margin-top: var(--size120);
+  border: 1px solid var(--line);
+  border-radius: var(--borderRadiusMedium);
+  background: white;
+}
+
+.project-prototype-checks {
+  display: grid;
+  gap: var(--size80);
+  padding-left: var(--size240);
+}
+
+.project-prototype-checks .passing {
+  color: var(--colorPaletteGreenForeground1);
+}
+
+.project-prototype-checks .failing {
+  color: var(--colorPaletteRedForeground1);
+}
+
+.project-prototype-review pre {
+  max-height: 320px;
+  overflow: auto;
+  padding: var(--size120);
+  background: var(--colorNeutralBackground3);
+}
+
+.project-prototype-source {
+  display: grid;
+  gap: var(--size120);
+  margin-top: var(--size160);
+}
+
+.project-prototype-source label {
+  display: grid;
+  gap: var(--size80);
+}
+
+.project-prototype-source textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font: 13px/1.5 Consolas, monospace;
+}
+
+.project-prototype-file-name {
+  font-weight: var(--fontWeightSemibold);
+}
+
 .project-overview-title {
   display: flex;
   min-width: 0;

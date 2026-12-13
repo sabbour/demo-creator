@@ -14,6 +14,7 @@ import type {
   ProjectConversationTranscriptRequest,
 } from "../shared/conversation.js";
 import type { ChatHistoryEntry } from "../shared/chat.js";
+import { z } from "zod";
 
 interface TaskAgentInfo {
   type: "agent";
@@ -95,6 +96,48 @@ export class AgentTasksAdapter {
       }),
     ));
     await this.recordEvents(context, session.sessionId, await session.getEvents());
+  }
+
+  async startProject(
+    context: OpenProjectContext,
+    request: { agentType: string; name: string; description: string; prompt: string },
+  ): Promise<string> {
+    const session = this.provider.projectAgentTaskSession(context.project.id);
+    if (!session || !session.rpc.tasks.startAgent) {
+      throw new Error("The Project parent Copilot session is not available. Send a Project Chat request first.");
+    }
+    const result = await session.rpc.tasks.startAgent(request);
+    return z.string().min(1).parse(result.agentId);
+  }
+
+  parentSessionId(projectId: string): string {
+    const session = this.provider.projectAgentTaskSession(projectId);
+    if (!session) {
+      throw new Error("The Project parent Copilot session is not available.");
+    }
+    return session.sessionId;
+  }
+
+  async task(context: OpenProjectContext, taskId: string): Promise<TaskAgentInfo | null> {
+    const session = this.provider.projectAgentTaskSession(context.project.id);
+    if (!session) return null;
+    const result = await session.rpc.tasks.list();
+    const task = result.tasks.find((item): item is TaskAgentInfo =>
+      item.type === "agent" && item.id === taskId);
+    return task ?? null;
+  }
+
+  async cancelProject(
+    context: OpenProjectContext,
+    taskId: string,
+  ): Promise<"stopped" | "failed" | "not-found"> {
+    const session = this.provider.projectAgentTaskSession(context.project.id);
+    if (!session || !session.rpc.tasks.cancel) return "failed";
+    const listed = await session.rpc.tasks.list();
+    if (!listed.tasks.some((task) => task.type === "agent" && task.id === taskId)) {
+      return "not-found";
+    }
+    return (await session.rpc.tasks.cancel({ id: taskId })).cancelled ? "stopped" : "failed";
   }
 
   refreshAfterEvent(context: OpenProjectContext, event: SessionEvent): Promise<void> {

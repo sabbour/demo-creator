@@ -1,0 +1,785 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { build, type Plugin } from "esbuild";
+import { z } from "zod";
+import type { IpcMain } from "electron";
+import {
+  prototypeCandidateSchemaV1,
+  prototypeCreateRequestSchemaV1,
+  prototypeFileSchemaV1,
+  prototypeIpcChannels,
+  prototypeStateSchemaV1,
+  type PrototypeCandidateV1,
+  type PrototypeDraftV1,
+  type PrototypeStateV1,
+} from "../shared/prototype.js";
+import {
+  checkPackConsumerComposition,
+  packConsumerManifestSchemaV2,
+  type PackConsumerCompositionV1,
+  type PackConsumerManifestV2,
+} from "../shared/pack-consumer.js";
+import type { PackLibraryPackageV1 } from "./pack-library-store.js";
+import type { ProjectStore } from "./project-store.js";
+import type { AgentTasksAdapter } from "./agent-tasks.js";
+import type { DemoProject } from "../shared/model.js";
+import { isProjectReferencePath } from "../shared/validation.js";
+
+const agentOutputSchema = z.strictObject({
+  files: z.array(prototypeFileSchemaV1).min(1).max(128),
+  basePackId: z.string().min(1).max(255),
+  compositions: z.array(z.strictObject({
+    packId: z.string().min(1).max(255),
+    composition: z.object({
+      patternId: z.string().min(1),
+      profileId: z.string().min(1),
+      regions: z.array(z.strictObject({
+        regionId: z.string().min(1),
+        componentIds: z.array(z.string().min(1)).max(128),
+      })).max(128),
+      gaps: z.array(z.strictObject({
+        tokenId: z.string().min(1),
+        value: z.number(),
+      })).max(256),
+      validation: z.strictObject({
+        invalid: z.boolean(),
+        recovered: z.boolean(),
+        fieldIds: z.array(z.string().min(1)).max(128).optional(),
+        errorMessage: z.string().max(4000).optional(),
+      }).nullable(),
+    }).strict(),
+  })).min(1).max(32),
+});
+type AgentOutput = z.infer<typeof agentOutputSchema>;
+
+interface PrototypeWorkspaceOptions {
+  projectStore: ProjectStore;
+  library: {
+    load(packId: string, version: string): Promise<PackLibraryPackageV1 | null>;
+  };
+  agentTasks: AgentTasksAdapter;
+  ensureParentSession(context: ReturnType<ProjectStore["getOpenProjectContext"]>): Promise<void>;
+}
+
+interface LoadedPack {
+  packId: string;
+  version: string;
+  contentHash: string;
+  package: PackLibraryPackageV1;
+  consumer: PackConsumerManifestV2;
+}
+
+export class PrototypeWorkspace {
+  constructor(private readonly options: PrototypeWorkspaceOptions) {}
+
+  async load(): Promise<PrototypeStateV1> {
+    return this.readState();
+  }
+
+  async create(value: unknown): Promise<PrototypeStateV1> {
+    const request = prototypeCreateRequestSchemaV1.parse(value);
+    return this.options.projectStore.withProjectWriteLock(async () => {
+      const context = this.options.projectStore.getOpenProjectContext();
+      await this.validateReferences(context.project, request.referenceIds ?? []);
+      const state = await this.readState();
+      const identifier = prototypeId(request.name, state.prototypes.length + 1);
+      if (state.prototypes.some((item) => item.id === identifier)) {
+        throw new Error(`Prototype "${request.name}" already exists.`);
+      }
+      await this.loadComponentPacks(context.project);
+      const prototype = prototypeDraftSchema(context.project, {
+        id: identifier,
+        name: request.name,
+        scenario: request.scenario,
+        referenceIds: request.referenceIds ?? [],
+      });
+      state.prototypes.push(prototype);
+      await this.writeState(state);
+      return structuredClone(state);
+    });
+  }
+
+  async start(prototypeId: string, message: string): Promise<PrototypeStateV1> {
+    return this.options.projectStore.withProjectWriteLock(async () => {
+      const context = this.options.projectStore.getOpenProjectContext();
+      const state = await this.readState();
+      const prototype = this.requirePrototype(state, prototypeId);
+      if (prototype.task?.status === "running") {
+        throw new Error("This Prototype already has a running task. Reply to or stop that task first.");
+      }
+      if (prototype.candidate) {
+        throw new Error("Review or discard the current Prototype candidate before starting another task.");
+      }
+      await this.options.projectStore.assertCurrentVersion(context.version);
+      await this.options.ensureParentSession(context);
+      const packs = await this.loadComponentPacks(context.project);
+      await this.validateReferences(context.project, prototype.referenceIds);
+      const input = {
+        project: {
+          id: context.project.id,
+          version: context.version,
+          name: context.project.name,
+          description: context.project.description,
+        },
+        prototype: {
+          id: prototype.id,
+          name: prototype.name,
+          revision: prototype.revision,
+          scenario: prototype.scenario,
+          files: prototype.files,
+        },
+        request: z.string().trim().min(1).max(16_384).parse(message),
+        packPins: packs.map(({ packId, version, contentHash }) => ({
+          packId, version, contentHash,
+        })),
+        references: await this.referenceDisclosures(context.project, prototype.referenceIds),
+        consumerKits: packs.map((pack) => ({
+          packId: pack.packId,
+          version: pack.version,
+          contentHash: pack.contentHash,
+          manifest: pack.consumer,
+          files: pack.package.files
+            .filter((file) => file.path.startsWith("consumer/") ||
+              file.path === "design/patterns.json")
+            .map((file) => ({
+              path: file.path,
+              text: new TextDecoder("utf-8", { fatal: true }).decode(file.bytes),
+            })),
+        })),
+        outputContract: {
+          files: {
+            entrypoint: "src/App.tsx",
+            allowedRoots: ["src", "fixtures"],
+            imports: "Use react imports for React, relative imports inside the Prototype, and pack:<packId>:<consumer-path> for exact Pack kit files.",
+          },
+          compositions: "Return at least one region composition for each Pack used as a base or mounted kit.",
+        },
+      };
+      const inputHash = digest(JSON.stringify(input));
+      const requestId = randomUUID();
+      const prompt = prototypeTaskPrompt(input);
+      const taskId = await this.options.agentTasks.startProject(context, {
+        agentType: "prototype",
+        name: `Prototype ${prototype.name}`,
+        description: `${prototype.name} for ${context.project.name}`,
+        prompt,
+      });
+      const parentSessionId = this.options.agentTasks.parentSessionId(context.project.id);
+      prototype.task = {
+        id: taskId,
+        parentSessionId,
+        requestId,
+        inputHash,
+        projectVersion: context.version,
+        prototypeRevision: prototype.revision,
+        startedAt: new Date().toISOString(),
+        status: "running",
+        message: "The Prototype task is running.",
+      };
+      delete prototype.candidate;
+      await this.writeState(state);
+      return structuredClone(state);
+    });
+  }
+
+  async refresh(prototypeId: string): Promise<PrototypeStateV1> {
+    const context = this.options.projectStore.getOpenProjectContext();
+    const state = await this.readState();
+    const prototype = this.requirePrototype(state, prototypeId);
+    const task = prototype.task;
+    if (!task) return structuredClone(state);
+    if (task.parentSessionId !== this.options.agentTasks.parentSessionId(context.project.id)) {
+      task.status = "interrupted";
+      task.message = "The Project parent session changed. Send a new Prototype request.";
+      await this.writeState(state);
+      return structuredClone(state);
+    }
+    await this.options.agentTasks.refresh(context);
+    const info = await this.options.agentTasks.task(context, task.id);
+    if (!info) {
+      task.status = "interrupted";
+      task.message = "The runtime no longer reports this Prototype task.";
+    } else if (info.status === "running" || info.status === "idle") {
+      task.status = info.status === "idle" ? "needs-input" : "running";
+      task.message = info.displayName ?? (info.status === "idle"
+        ? "The Prototype task needs input."
+        : "The Prototype task is running.");
+    } else if (info.status === "failed" || info.status === "cancelled") {
+      task.status = info.status === "cancelled" ? "interrupted" : "failed";
+      task.error = info.error ?? "The Prototype task ended without a candidate.";
+      task.message = "The Prototype task did not produce a candidate.";
+    } else if (info.status === "completed") {
+      const raw = info.result ?? info.latestResponse;
+      if (!raw) {
+        task.status = "failed";
+        task.error = "The Prototype task completed without a result.";
+      } else {
+        try {
+          prototype.candidate = await this.buildCandidate(context, prototype, task, raw);
+          task.status = "done";
+          task.message = "A Prototype candidate is ready for review.";
+        } catch (error) {
+          task.status = "failed";
+          task.error = error instanceof Error ? error.message : String(error);
+          task.message = "The Prototype task result was invalid.";
+          delete prototype.candidate;
+        }
+      }
+    }
+    await this.writeState(state);
+    return structuredClone(state);
+  }
+
+  async apply(prototypeId: string, candidateId: string, candidateHash: string): Promise<PrototypeStateV1> {
+    return this.options.projectStore.withProjectWriteLock(async () => {
+      const context = this.options.projectStore.getOpenProjectContext();
+      const state = await this.readState();
+      const prototype = this.requirePrototype(state, prototypeId);
+      const candidate = prototype.candidate;
+      if (!candidate || candidate.id !== candidateId || candidate.contentHash !== candidateHash) {
+        throw new Error("The displayed Prototype candidate changed. Refresh review before applying.");
+      }
+      if (candidate.projectVersion !== context.version ||
+          candidate.prototypeRevision !== prototype.revision ||
+          candidate.inputHash !== prototype.task?.inputHash) {
+        throw new Error("The Prototype input changed. Build and review a new candidate.");
+      }
+      if (candidate.checks.some((check) => check.status === "failing")) {
+        throw new Error("A Prototype check failed. Fix the candidate before Apply.");
+      }
+      const pins = await this.loadComponentPacks(context.project);
+      if (JSON.stringify(candidate.packPins) !== JSON.stringify(pins.map(({ packId, version, contentHash }) => ({
+        packId, version, contentHash,
+      })))) {
+        throw new Error("The exact Pack pins changed. Build and review a new candidate.");
+      }
+      const versionId = `${prototype.id}-v${prototype.revision}`;
+      prototype.versions.push({
+        id: versionId,
+        revision: prototype.revision,
+        contentHash: candidate.contentHash,
+        createdAt: new Date().toISOString(),
+        packPins: structuredClone(candidate.packPins),
+        files: structuredClone(candidate.files),
+      });
+      prototype.files = structuredClone(candidate.files);
+      prototype.revision += 1;
+      delete prototype.task;
+      delete prototype.candidate;
+      await this.writeState(state);
+      return structuredClone(state);
+    });
+  }
+
+  async discard(prototypeId: string, candidateId: string): Promise<PrototypeStateV1> {
+    const state = await this.readState();
+    const prototype = this.requirePrototype(state, prototypeId);
+    if (!prototype.candidate || prototype.candidate.id !== candidateId) {
+      throw new Error("The Prototype candidate changed. Refresh review before discarding.");
+    }
+    delete prototype.candidate;
+    if (prototype.task?.status !== "running") delete prototype.task;
+    await this.writeState(state);
+    return structuredClone(state);
+  }
+
+  async edit(
+    prototypeId: string,
+    expectedRevision: number,
+    filePath: string,
+    content: string,
+  ): Promise<PrototypeStateV1> {
+    return this.options.projectStore.withProjectWriteLock(async () => {
+      const state = await this.readState();
+      const prototype = this.requirePrototype(state, prototypeId);
+      if (prototype.revision !== expectedRevision) {
+        throw new Error("The Prototype changed. Reload its source before editing.");
+      }
+      if (prototype.task?.status === "running" || prototype.candidate) {
+        throw new Error("Stop the task or finish candidate review before editing saved source.");
+      }
+      const file = prototypeFileSchemaV1.parse({ path: filePath, content });
+      const index = prototype.files.findIndex((item) => item.path === file.path);
+      if (index < 0) throw new Error("The selected Prototype source file no longer exists.");
+      prototype.files[index] = file;
+      prototype.revision += 1;
+      delete prototype.task;
+      await this.writeState(state);
+      return structuredClone(state);
+    });
+  }
+
+  async stop(prototypeId: string): Promise<PrototypeStateV1> {
+    const context = this.options.projectStore.getOpenProjectContext();
+    const state = await this.readState();
+    const prototype = this.requirePrototype(state, prototypeId);
+    const task = prototype.task;
+    if (!task) return structuredClone(state);
+    const result = await this.options.agentTasks.cancelProject(context, task.id);
+    if (result === "failed") throw new Error("The Prototype task could not be stopped.");
+    task.status = "interrupted";
+    task.message = "The Prototype task was stopped.";
+    delete prototype.candidate;
+    await this.writeState(state);
+    return structuredClone(state);
+  }
+
+  private async buildCandidate(
+    context: ReturnType<ProjectStore["getOpenProjectContext"]>,
+    prototype: PrototypeDraftV1,
+    task: NonNullable<PrototypeDraftV1["task"]>,
+    raw: string,
+  ): Promise<PrototypeCandidateV1> {
+    if (task.projectVersion !== context.version || task.prototypeRevision !== prototype.revision) {
+      throw new Error("The Prototype changed while its task was running.");
+    }
+    const output = parseAgentOutput(raw);
+    const packs = await this.loadComponentPacks(context.project);
+    const checks: PrototypeCandidateV1["checks"] = [];
+    const contentHash = digest(JSON.stringify({
+      projectId: context.project.id,
+      prototypeId: prototype.id,
+      prototypeRevision: prototype.revision,
+      taskId: task.id,
+      inputHash: task.inputHash,
+      files: output.files,
+      packPins: packs.map(({ packId, version, contentHash }) => ({
+        packId, version, contentHash,
+      })),
+      compositions: output.compositions,
+    }));
+    const base = packs.find((pack) => pack.packId === output.basePackId);
+    if (!base) checks.push({ id: "base-pack", status: "failing", message: "The base Pack is not pinned to this Project." });
+    const importedPackIds = new Set(output.files.flatMap((file) =>
+      [...file.content.matchAll(/["']pack:([^:/"']+):/gu)].map((match) => match[1]!)));
+    for (const packId of importedPackIds) {
+      if (!packs.some((pack) => pack.packId === packId)) {
+        checks.push({ id: `import:${packId}`, status: "failing", message: "The source imports a Pack outside the reviewed pins." });
+      }
+      if (!output.compositions.some((composition) => composition.packId === packId)) {
+        checks.push({ id: `composition:${packId}:missing`, status: "failing", message: "A mounted Pack has no composition review record." });
+      }
+    }
+    for (const composition of output.compositions) {
+      const pack = packs.find((item) => item.packId === composition.packId);
+      if (!pack) {
+        checks.push({ id: `pack:${composition.packId}`, status: "failing", message: "The composition uses a Pack outside the reviewed pins." });
+        continue;
+      }
+      const patternsPath = pack.consumer.patterns!;
+      const patternsFile = pack.package.files.find((file) => file.path === patternsPath);
+      const tokensPath = pack.consumer.tokenFiles!.json;
+      const tokensFile = pack.package.files.find((file) => file.path === tokensPath);
+      if (!patternsFile || !tokensFile) {
+        checks.push({ id: `kit:${pack.packId}`, status: "failing", message: "The consumer kit patterns or tokens are missing." });
+        continue;
+      }
+      const result = checkPackConsumerComposition(
+        JSON.parse(new TextDecoder().decode(patternsFile.bytes)),
+        JSON.parse(new TextDecoder().decode(tokensFile.bytes)),
+        composition.composition as PackConsumerCompositionV1,
+      );
+      checks.push(result.status === "passing"
+        ? { id: `composition:${pack.packId}`, status: "passing", message: "Pack regions, placement, spacing, and recovery checks pass." }
+        : { id: `composition:${pack.packId}`, status: "failing", message: `Pack composition differences: ${result.differences.join(", ")}` });
+    }
+    const preview = await this.buildPreview(output, packs);
+    checks.push(preview.ok
+      ? { id: "offline-build", status: "passing", message: "The offline Prototype build completed." }
+      : { id: "offline-build", status: "failing", message: preview.error });
+    return prototypeCandidateSchemaV1.parse({
+      id: randomUUID(),
+      taskId: task.id,
+      requestId: task.requestId,
+      inputHash: task.inputHash,
+      contentHash,
+      projectVersion: context.version,
+      prototypeId: prototype.id,
+      prototypeRevision: prototype.revision,
+      packPins: packs.map(({ packId, version, contentHash }) => ({ packId, version, contentHash })),
+      files: output.files,
+      previewHtml: preview.html,
+      checks,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  private async buildPreview(
+    output: AgentOutput,
+    packs: LoadedPack[],
+  ): Promise<{ ok: boolean; html: string; error: string }> {
+    const files = new Map(output.files.map((file) => [file.path, file.content]));
+    if (!files.has("src/App.tsx")) {
+      return previewFailure("The candidate does not contain src/App.tsx.");
+    }
+    const packFiles = new Map<string, Uint8Array>();
+    for (const pack of packs) {
+      for (const file of pack.package.files) {
+        if (file.path.startsWith("consumer/") || file.path === "design/patterns.json") {
+          packFiles.set(`${pack.packId}:${file.path}`, file.bytes);
+        }
+      }
+    }
+    const plugin: Plugin = {
+      name: "prototype-virtual-files",
+      setup(instance) {
+        instance.onResolve({ filter: /^react-dom\/client$/ }, () => ({
+          path: require.resolve("react-dom/client"),
+        }));
+        instance.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({
+          path: require.resolve("react/jsx-runtime"),
+        }));
+        instance.onResolve({ filter: /^react$/ }, () => ({
+          path: require.resolve("react"),
+        }));
+        instance.onResolve({ filter: /^@fluentui\/react-components$/ }, () => ({
+          path: require.resolve("@fluentui/react-components"),
+        }));
+        instance.onResolve({ filter: /^@fluentui\/react-icons$/ }, () => ({
+          path: require.resolve("@fluentui/react-icons"),
+        }));
+        instance.onResolve({ filter: /^pack:/ }, (args) => ({
+          path: args.path.slice("pack:".length), namespace: "pack",
+        }));
+        instance.onResolve({ filter: /^\.\.?[\\/]/ }, (args) => {
+          if (args.namespace === "prototype") {
+            return { path: path.posix.normalize(path.posix.join(path.posix.dirname(args.importer), args.path)), namespace: "prototype" };
+          }
+          if (args.namespace === "pack") {
+            const separator = args.importer.indexOf(":");
+            const packId = args.importer.slice(0, separator);
+            const file = args.importer.slice(separator + 1);
+            return {
+              path: `${packId}:${path.posix.normalize(path.posix.join(path.posix.dirname(file), args.path))}`,
+              namespace: "pack",
+            };
+          }
+          const resolved = path.posix.normalize(args.path);
+          if (files.has(resolved) || files.has(`${resolved}.tsx`) || files.has(`${resolved}.ts`)) {
+            return {
+              path: files.has(resolved) ? resolved :
+                files.has(`${resolved}.tsx`) ? `${resolved}.tsx` : `${resolved}.ts`,
+              namespace: "prototype",
+            };
+          }
+          return null;
+        });
+        instance.onLoad({ filter: /.*/, namespace: "prototype" }, (args) => {
+          const content = files.get(args.path);
+          return content === undefined ? null : {
+            contents: content,
+            loader: args.path.endsWith(".css") ? "css" : "tsx",
+            resolveDir: path.dirname(args.path),
+          };
+        });
+        instance.onLoad({ filter: /.*/, namespace: "pack" }, (args) => {
+          const bytes = packFiles.get(args.path);
+          return bytes === undefined ? null : {
+            contents: bytes,
+            loader: args.path.endsWith(".css") ? "css" :
+              args.path.endsWith(".json") ? "json" : "tsx",
+          };
+        });
+        instance.onResolve({ filter: /.*/ }, (args) => {
+          if (args.kind === "entry-point") return null;
+          if (args.path === "react" || args.path.startsWith("react/") ||
+              args.path === "react-dom/client" ||
+              args.path === "@fluentui/react-components" ||
+              args.path === "@fluentui/react-icons" ||
+              args.path.startsWith("pack:")) return null;
+          if (args.namespace === "prototype" || args.namespace === "file") return null;
+          return { errors: [{ text: `Unsupported Prototype import "${args.path}".` }] };
+        });
+      },
+    };
+    try {
+      const result = await build({
+        stdin: {
+          contents: [
+            'import React from "react";',
+            'import { createRoot } from "react-dom/client";',
+            'import App from "./src/App";',
+            'createRoot(document.getElementById("root")!).render(<App />);',
+          ].join("\n"),
+          sourcefile: "entry.tsx",
+          loader: "tsx",
+          resolveDir: "",
+        },
+        plugins: [plugin],
+        bundle: true,
+        write: false,
+        outdir: "preview",
+        platform: "browser",
+        absWorkingDir: process.cwd(),
+        format: "iife",
+        target: "es2022",
+        jsx: "automatic",
+        logLevel: "silent",
+      });
+      const javascript = result.outputFiles.find((file) => file.path.endsWith(".js"))?.text;
+      const css = result.outputFiles.filter((file) => file.path.endsWith(".css")).map((file) => file.text).join("\n");
+      if (!javascript) throw new Error("The Prototype build did not emit JavaScript.");
+      return {
+        ok: true,
+        html: `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:"><style>html,body,#root{min-height:100%;margin:0}body{font-family:Segoe UI,system-ui,sans-serif}${escapeStyle(css)}</style></head><body><div id="root"></div><script>${escapeScript(javascript)}</script></body></html>`,
+        error: "",
+      };
+    } catch (error) {
+      return previewFailure(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private async loadComponentPacks(project: DemoProject): Promise<LoadedPack[]> {
+    const pins = project.packDependencies ?? [];
+    const unique = new Map<string, { version: string; contentHash: string }>();
+    for (const pin of pins) {
+      const prior = unique.get(pin.packId);
+      if (prior && (prior.version !== pin.version || prior.contentHash !== pin.contentHash)) {
+        throw new Error(`Project Pack "${pin.packId}" has conflicting exact pins.`);
+      }
+      unique.set(pin.packId, pin);
+    }
+    const loaded: LoadedPack[] = [];
+    for (const pin of pins) {
+      if (loaded.some((item) => item.packId === pin.packId && item.version === pin.version)) continue;
+      const accepted = await this.options.library.load(pin.packId, pin.version);
+      if (!accepted) throw new Error(`Accepted Pack "${pin.packId}" version ${pin.version} is missing.`);
+      if (accepted.record.contentHash !== pin.contentHash) {
+        throw new Error(`Accepted Pack "${pin.packId}" version ${pin.version} changed. Review the exact pin again.`);
+      }
+      const manifestPath = accepted.manifest.consumerManifestPath;
+      if (!manifestPath) continue;
+      const file = accepted.files.find((item) => item.path === manifestPath);
+      if (!file) throw new Error(`Component Pack "${pin.packId}" has no consumer manifest.`);
+      const consumer = packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(file.bytes)));
+      if (!consumer.components?.length) continue;
+      loaded.push({
+        packId: pin.packId,
+        version: pin.version,
+        contentHash: pin.contentHash,
+        package: accepted,
+        consumer,
+      });
+      for (const dependency of accepted.manifest.dependencies ?? []) {
+        const existing = unique.get(dependency.packId);
+        if (existing && (existing.version !== dependency.version ||
+            existing.contentHash !== dependency.contentHash)) {
+          throw new Error(`Pack "${pin.packId}" and another input require conflicting exact pins for "${dependency.packId}".`);
+        }
+        unique.set(dependency.packId, dependency);
+        if (dependency.kind === "components" &&
+            !loaded.some((item) => item.packId === dependency.packId)) {
+          const packageValue = await this.options.library.load(dependency.packId, dependency.version);
+          if (!packageValue || packageValue.record.contentHash !== dependency.contentHash) {
+            throw new Error(`Component Pack dependency "${dependency.packId}" version ${dependency.version} is missing or changed.`);
+          }
+          const dependencyPath = packageValue.manifest.consumerManifestPath;
+          const dependencyFile = dependencyPath &&
+            packageValue.files.find((item) => item.path === dependencyPath);
+          if (!dependencyFile) throw new Error(`Component Pack dependency "${dependency.packId}" has no consumer manifest.`);
+          loaded.push({
+            packId: dependency.packId,
+            version: dependency.version,
+            contentHash: dependency.contentHash,
+            package: packageValue,
+            consumer: packConsumerManifestSchemaV2.parse(JSON.parse(new TextDecoder().decode(dependencyFile.bytes))),
+          });
+        }
+      }
+    }
+    if (!loaded.length) throw new Error("Link at least one accepted Component Pack with a consumer kit before building a Prototype.");
+    return loaded.sort((left, right) => left.packId.localeCompare(right.packId));
+  }
+
+  private async validateReferences(project: DemoProject, referenceIds: readonly string[]): Promise<void> {
+    for (const id of referenceIds) {
+      const reference = project.references.find((item) => item.id === id);
+      if (!reference) throw new Error(`Reference "${id}" is no longer in this Project.`);
+      if (reference.kind === "webPage" || reference.kind === "figma") continue;
+      if (!isProjectReferencePath(reference.uri)) {
+        throw new Error(`Reference "${id}" has an unsafe local path.`);
+      }
+    }
+  }
+
+  private async referenceDisclosures(
+    project: DemoProject,
+    referenceIds: readonly string[],
+  ): Promise<Array<Record<string, unknown>>> {
+    const context = this.options.projectStore.getOpenProjectContext();
+    const root = path.dirname(context.filePath);
+    return Promise.all(referenceIds.map(async (id) => {
+      const reference = project.references.find((item) => item.id === id);
+      if (!reference) throw new Error(`Reference "${id}" is no longer in this Project.`);
+      if (reference.kind === "webPage" || reference.kind === "figma") {
+        return { id, kind: reference.kind, uri: reference.uri, title: reference.title ?? "" };
+      }
+      if (!isProjectReferencePath(reference.uri)) throw new Error(`Reference "${id}" has an unsafe local path.`);
+      const filePath = path.join(root, ...reference.uri.split("/"));
+      const info = await lstat(filePath);
+      if (info.isSymbolicLink() || !info.isFile()) throw new Error(`Reference "${id}" is not a regular local file.`);
+      const bytes = await readFile(filePath);
+      if (bytes.length !== reference.byteLength ||
+          createHash("sha256").update(bytes).digest("hex") !== reference.sha256) {
+        throw new Error(`Reference "${id}" changed. Review it again before building.`);
+      }
+      if (bytes.length > 1_000_000) throw new Error(`Reference "${id}" exceeds the Prototype disclosure limit.`);
+      return {
+        id,
+        kind: reference.kind,
+        title: reference.title ?? "",
+        mimeType: reference.kind === "screenshot" ? "image/png" : "application/octet-stream",
+        dataBase64: bytes.toString("base64"),
+        byteLength: bytes.length,
+        sha256: reference.sha256,
+      };
+    }));
+  }
+
+  private requirePrototype(state: PrototypeStateV1, id: string): PrototypeDraftV1 {
+    const prototype = state.prototypes.find((item) => item.id === id);
+    if (!prototype) throw new Error("The selected Prototype no longer exists.");
+    return prototype;
+  }
+
+  private async readState(): Promise<PrototypeStateV1> {
+    const context = this.options.projectStore.getOpenProjectContext();
+    try {
+      const raw = await readFile(this.statePath(), "utf8");
+      const state = prototypeStateSchemaV1.parse(JSON.parse(raw));
+      if (state.projectId !== context.project.id) {
+        throw new Error("The Prototype state belongs to another Project.");
+      }
+      return state;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { schemaVersion: 1, projectId: context.project.id, prototypes: [] };
+      }
+      throw error;
+    }
+  }
+
+  private async writeState(state: PrototypeStateV1): Promise<void> {
+    prototypeStateSchemaV1.parse(state);
+    const target = this.statePath();
+    const directory = path.dirname(target);
+    await mkdir(directory, { recursive: true });
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    try {
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private statePath(): string {
+    return path.join(path.dirname(this.options.projectStore.getOpenProjectContext().filePath),
+      ".demo-creator", "prototypes.json");
+  }
+}
+
+function prototypeDraftSchema(project: DemoProject, value: {
+  id: string; name: string; scenario: string; referenceIds: string[];
+}): PrototypeDraftV1 {
+  return {
+    ...value,
+    revision: 1,
+    packPins: structuredClone(project.packDependencies ?? []),
+    files: [],
+    versions: [],
+  };
+}
+
+function prototypeId(name: string, index: number): string {
+  return `${name.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "").slice(0, 80) || "prototype"}-${index}`;
+}
+
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function parseAgentOutput(value: string): AgentOutput {
+  const trimmed = value.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/u.exec(trimmed);
+  return agentOutputSchema.parse(JSON.parse(fenced?.[1] ?? trimmed));
+}
+
+function prototypeTaskPrompt(input: unknown): string {
+  return [
+    "Build the requested editable interactive Prototype from the disclosed exact Pack consumer kits.",
+    "Use only the disclosed Pack files. Reuse their public components, templates, tokens, layout rules, and synthetic fixtures.",
+    "Do not copy a captured page. Do not connect to live services. Do not write files or return a plan.",
+    "Create local interactive React state and synthetic data. Return only one JSON object with:",
+    '{ "files": [{ "path": "src/App.tsx", "content": "..." }], "basePackId": "...", "compositions": [{ "packId": "...", "composition": { "patternId": "...", "profileId": "...", "regions": [...], "gaps": [...], "validation": null } }] }',
+    "Import exact Pack files only through pack:<packId>:<consumer-path>. Keep every file under src/ or fixtures/. Include a default-exported React App in src/App.tsx.",
+    "The host independently builds the offline preview and rejects failed consumer composition checks. Do not claim a check passed.",
+    "",
+    "Disclosed immutable request:",
+    JSON.stringify(input),
+  ].join("\n");
+}
+
+function previewFailure(error: string): { ok: false; html: string; error: string } {
+  const safe = error.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return {
+    ok: false,
+    html: `<!doctype html><html><body style="font-family:Segoe UI;padding:24px"><h1>Preview build failed</h1><pre>${safe}</pre></body></html>`,
+    error,
+  };
+}
+
+function escapeScript(value: string): string {
+  return value.replaceAll("</script", "<\\/script");
+}
+
+function escapeStyle(value: string): string {
+  return value.replaceAll("</style", "<\\/style");
+}
+
+export function registerPrototypeIpc(
+  ipcMain: IpcMain,
+  requireTrustedWindow: (event: Electron.IpcMainInvokeEvent) => Electron.BrowserWindow,
+  workspace: PrototypeWorkspace,
+): void {
+  ipcMain.handle(prototypeIpcChannels.load, (event) => {
+    requireTrustedWindow(event);
+    return workspace.load();
+  });
+  ipcMain.handle(prototypeIpcChannels.create, (event, value) => {
+    requireTrustedWindow(event);
+    return workspace.create(value);
+  });
+  ipcMain.handle(prototypeIpcChannels.start, (event, id, message) => {
+    requireTrustedWindow(event);
+    return workspace.start(z.string().min(1).parse(id), z.string().min(1).max(16_384).parse(message));
+  });
+  ipcMain.handle(prototypeIpcChannels.refresh, (event, id) => {
+    requireTrustedWindow(event);
+    return workspace.refresh(z.string().min(1).parse(id));
+  });
+  ipcMain.handle(prototypeIpcChannels.apply, (event, id, candidateId, candidateHash) => {
+    requireTrustedWindow(event);
+    return workspace.apply(z.string().min(1).parse(id), z.string().min(1).parse(candidateId),
+      z.string().regex(/^[a-f0-9]{64}$/u).parse(candidateHash));
+  });
+  ipcMain.handle(prototypeIpcChannels.discard, (event, id, candidateId) => {
+    requireTrustedWindow(event);
+    return workspace.discard(z.string().min(1).parse(id), z.string().min(1).parse(candidateId));
+  });
+  ipcMain.handle(prototypeIpcChannels.edit, (event, id, revision, filePath, content) => {
+    requireTrustedWindow(event);
+    return workspace.edit(
+      z.string().min(1).parse(id),
+      z.number().int().positive().parse(revision),
+      z.string().min(1).parse(filePath),
+      z.string().max(256_000).parse(content),
+    );
+  });
+  ipcMain.handle(prototypeIpcChannels.stop, (event, id) => {
+    requireTrustedWindow(event);
+    return workspace.stop(z.string().min(1).parse(id));
+  });
+}

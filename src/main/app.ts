@@ -173,6 +173,7 @@ import {
 import { WorkspaceFilesService, registerWorkspaceFilesIpc } from "./workspace-files.js";
 import { bindProjectQuestionsToProjectStore, ProjectQuestionProducer } from "./project-questions.js";
 import { AgentTasksAdapter, shouldRefreshAgentTasks } from "./agent-tasks.js";
+import { PrototypeWorkspace, registerPrototypeIpc } from "./prototype-workspace.js";
 import { PackTaskMetadataStore } from "./pack-task-store.js";
 import { loadProjectChatState, registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
@@ -817,6 +818,29 @@ const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore)
 const packOwners = new PackCreatorBrowserOwnerRegistry();
 const packStore = new PackStore(app.getPath("userData"));
 const packLibrary = new PackLibraryStore(app.getPath("userData"));
+const prototypeWorkspace = new PrototypeWorkspace({
+  projectStore,
+  library: packLibrary,
+  agentTasks,
+  ensureParentSession: async (context) => {
+    await chatMetadata.ensureSession(
+      context,
+      context.project.defaultEditionId
+        ? [context.project.defaultEditionId]
+        : context.project.editions[0] ? [context.project.editions[0].id] : [],
+    );
+    await copilot.resumeProjectSession(context, () => {
+      if (!projectStore.hasOpenProject()) return false;
+      const current = projectStore.getOpenProjectContext();
+      return current.filePath === context.filePath && current.project.id === context.project.id;
+    });
+  },
+});
+registerPrototypeIpc(
+  ipcMain,
+  (event) => requireTrustedAppWindow(event),
+  prototypeWorkspace,
+);
 if (app.isPackaged) {
   // The MXC SDK looks for its native library under app.asar. Windows can load it only from app.asar.unpacked.
   process.env.MXC_FFI_DIR = path.join(`${app.getAppPath()}.unpacked`, "node_modules", "@microsoft", "mxc-sdk",

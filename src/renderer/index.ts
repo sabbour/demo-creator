@@ -389,6 +389,7 @@ import {
   type WelcomeChatRequestDetails,
   type WelcomeChatState
 } from "../shared/welcome-chat.js";
+import type { PrototypeStateV1 } from "../shared/prototype.js";
 
 type View =
   | { kind: "project" }
@@ -3165,6 +3166,11 @@ const composerSettings = fluentComposerSettings({
 chatSettingsControls.append(composerSettings.host);
 
 let project: DemoProject | null = null;
+let prototypeState: PrototypeStateV1 | null = null;
+let prototypeLoading = false;
+let prototypeError = "";
+let prototypeBusy = false;
+const selectedPrototypeReferenceIds = new Set<string>();
 let savedProject: DemoProject | null = null;
 let activeProjectFilePath: string | null = null;
 let activeProjectLayoutVersion: 1 | 2 | undefined;
@@ -5468,6 +5474,11 @@ function applySnapshot(
     (!activeProjectFilePath ||
       projectPathIdentity(projectFilePath) !== projectPathIdentity(activeProjectFilePath));
   if (projectChanged || projectPathChanged) {
+    prototypeState = null;
+    prototypeLoading = false;
+    prototypeError = "";
+    prototypeBusy = false;
+    selectedPrototypeReferenceIds.clear();
     actionFormDraft = null;
     reviewSavePendingEditionId = null;
     homeSelected = false;
@@ -5482,6 +5493,7 @@ function applySnapshot(
     projectPackLoading = false;
     projectPackBusy = false;
     projectPackGeneration += 1;
+    void loadPrototypeState();
   }
   if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
     m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
@@ -20784,6 +20796,7 @@ function renderProject(): void {
     next.append(actions);
   }
   next.append(references);
+  page.append(renderProjectPrototypes());
   page.append(heading);
   if (edition && cues.length > 0) {
     const storyboard = makeSection("Storyboard",
@@ -20862,6 +20875,210 @@ function renderProject(): void {
     page.append(tasks);
   }
   content.append(page);
+}
+
+async function loadPrototypeState(): Promise<void> {
+  if (!project || prototypeLoading) return;
+  prototypeLoading = true;
+  prototypeError = "";
+  try {
+    prototypeState = await window.demoCreator.loadPrototypes();
+  } catch (error) {
+    prototypeError = rendererErrorText(error, "Prototypes could not be loaded.");
+  } finally {
+    prototypeLoading = false;
+    if (view.kind === "project") render();
+  }
+}
+
+async function runPrototypeAction(action: () => Promise<PrototypeStateV1>): Promise<void> {
+  prototypeBusy = true;
+  prototypeError = "";
+  render();
+  try {
+    prototypeState = await action();
+  } catch (error) {
+    prototypeError = rendererErrorText(error, "The Prototype action failed.");
+  } finally {
+    prototypeBusy = false;
+    render();
+  }
+}
+
+function renderProjectPrototypes(): HTMLElement {
+  const section = makeSection("Prototypes", "Build local, editable simulations from the Project's exact Pack pins.");
+  section.classList.add("project-prototypes");
+  if (project?.references.length) {
+    const referenceSelection = document.createElement("fieldset");
+    referenceSelection.className = "project-prototype-reference-selection";
+    referenceSelection.append(textElement("legend", "Design references"));
+    for (const reference of project.references) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = selectedPrototypeReferenceIds.has(reference.id);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selectedPrototypeReferenceIds.add(reference.id);
+        else selectedPrototypeReferenceIds.delete(reference.id);
+      });
+      label.append(checkbox, textElement(
+        "span",
+        reference.title?.trim() || reference.uri,
+      ));
+      referenceSelection.append(label);
+    }
+    section.append(referenceSelection);
+  }
+  const actions = document.createElement("div");
+  actions.className = "project-prototype-actions";
+  actions.append(button("New Prototype", () => {
+    if (!project || prototypeBusy) return;
+    const name = project.name.trim() ? `${project.name} prototype` : "New prototype";
+    const scenario = project.description.trim();
+    if (!scenario) {
+      prototypeError = "Add a Project description before creating a Prototype.";
+      render();
+      return;
+    }
+    void runPrototypeAction(() => window.demoCreator.createPrototype({
+      name,
+      scenario,
+      referenceIds: [...selectedPrototypeReferenceIds],
+    }));
+  }, { className: "button button-primary", disabled: prototypeBusy || isDirty() }));
+  section.append(actions);
+  if (prototypeLoading) {
+    section.append(textElement("p", "Loading Prototypes…", "director-plain-empty"));
+  } else if (prototypeError) {
+    const error = textElement("p", prototypeError, "director-load-error");
+    error.setAttribute("role", "alert");
+    section.append(error);
+  }
+  const prototypes = prototypeState?.prototypes ?? [];
+  if (!prototypes.length && !prototypeLoading) {
+    section.append(textElement("p", "Create a Prototype to build a scenario from this Project's Packs.", "director-plain-empty"));
+    return section;
+  }
+  const list = document.createElement("div");
+  list.className = "project-prototype-list";
+  for (const prototype of prototypes) {
+    const card = document.createElement("article");
+    card.className = "project-prototype-card";
+    const header = document.createElement("div");
+    header.className = "project-prototype-card-header";
+    header.append(textElement("h3", prototype.name), textElement(
+      "span",
+      prototype.candidate ? "Needs review" :
+        prototype.task?.status === "running" ? "Running" :
+          prototype.task?.status === "failed" ? "Failed" :
+            prototype.versions.length ? `Version ${prototype.versions.at(-1)!.revision}` : "Draft",
+      "state-badge",
+    ));
+    card.append(header, textElement("p", prototype.scenario, "section-description"));
+    const controls = document.createElement("div");
+    controls.className = "project-prototype-controls";
+    if (!prototype.task || ["failed", "interrupted"].includes(prototype.task.status)) {
+      controls.append(button("Build or revise", () => {
+        void runPrototypeAction(() => window.demoCreator.startPrototype(
+          prototype.id,
+          `Build or revise this scenario from the exact reviewed inputs: ${prototype.scenario}`,
+        ));
+      }, { className: "button", disabled: prototypeBusy || Boolean(prototype.candidate) }));
+    }
+    if (prototype.task?.status === "running") {
+      controls.append(
+        button("Refresh status", () =>
+          void runPrototypeAction(() => window.demoCreator.refreshPrototype(prototype.id)),
+        { disabled: prototypeBusy }),
+        button("Stop", () =>
+          void runPrototypeAction(() => window.demoCreator.stopPrototype(prototype.id)),
+        { className: "button button-danger", disabled: prototypeBusy }),
+      );
+    }
+    if (prototype.task && prototype.task.status !== "running") {
+      controls.append(button("Refresh status", () =>
+        void runPrototypeAction(() => window.demoCreator.refreshPrototype(prototype.id)),
+      { disabled: prototypeBusy }));
+    }
+    if (prototype.candidate) {
+      const details = document.createElement("details");
+      details.open = true;
+      details.className = "project-prototype-review";
+      details.append(textElement("summary", "Review candidate"));
+      const frame = document.createElement("iframe");
+      frame.className = "project-prototype-preview";
+      frame.title = `${prototype.name} offline preview`;
+      frame.sandbox.add("allow-scripts");
+      frame.srcdoc = prototype.candidate.previewHtml;
+      details.append(
+        frame,
+        textElement("p", `${prototype.candidate.files.length} changed files · ${prototype.candidate.packPins.length} Pack pins`,
+          "next-step-note"),
+      );
+      const checks = document.createElement("ul");
+      checks.className = "project-prototype-checks";
+      for (const check of prototype.candidate.checks) {
+        const item = document.createElement("li");
+        item.textContent = `${check.status === "passing" ? "Pass" : "Fail"} — ${check.message}`;
+        item.className = check.status === "passing" ? "passing" : "failing";
+        checks.append(item);
+      }
+      details.append(checks);
+      const files = document.createElement("details");
+      files.append(textElement("summary", "Changed source"));
+      const source = document.createElement("pre");
+      source.textContent = prototype.candidate.files.map((file) =>
+        `--- ${file.path} ---\n${file.content}`).join("\n\n");
+      files.append(source);
+      details.append(files);
+      const candidate = prototype.candidate;
+      const reviewControls = document.createElement("div");
+      reviewControls.className = "project-prototype-controls";
+      reviewControls.append(
+        button("Apply reviewed candidate", () =>
+          void runPrototypeAction(() => window.demoCreator.applyPrototype(
+            prototype.id, candidate.id, candidate.contentHash,
+          )),
+        {
+          className: "button button-primary",
+          disabled: prototypeBusy || candidate.checks.some((check) => check.status === "failing"),
+        }),
+        button("Discard candidate", () =>
+          void runPrototypeAction(() => window.demoCreator.discardPrototype(
+            prototype.id, candidate.id,
+          )),
+        { disabled: prototypeBusy }),
+      );
+      details.append(reviewControls);
+      card.append(details);
+    }
+    if (prototype.task?.error) card.append(textElement("p", prototype.task.error, "director-load-error"));
+    if (prototype.files.length && !prototype.candidate && prototype.task?.status !== "running") {
+      const source = document.createElement("details");
+      source.className = "project-prototype-source";
+      source.append(textElement("summary", "Editable source"));
+      for (const file of prototype.files) {
+        const group = document.createElement("label");
+        group.append(textElement("span", file.path, "project-prototype-file-name"));
+        const editor = document.createElement("textarea");
+        editor.rows = 18;
+        editor.maxLength = 256_000;
+        editor.value = file.content;
+        group.append(editor);
+        const revision = prototype.revision;
+        source.append(group, button("Save source", () =>
+          void runPrototypeAction(() => window.demoCreator.editPrototype(
+            prototype.id, revision, file.path, editor.value,
+          )),
+        { disabled: prototypeBusy }));
+      }
+      card.append(source);
+    }
+    card.append(controls);
+    list.append(card);
+  }
+  section.append(list);
+  return section;
 }
 
 function renderOwningProjectTask(
