@@ -1391,7 +1391,8 @@ export interface PackCreatorWorkspaceOptions {
   /** Returns one element's box in top-page CSS pixels, for an element-cropped capture. */
   captureElementBox?(
     window: ReferenceBrowserWindow,
-    selector: string,
+    selector?: string,
+    elementId?: string,
   ): Promise<{ x: number; y: number; width: number; height: number }>;
   /** Captures the isolated preview at a source capture's CSS viewport. */
   capturePreviewAt?(
@@ -5245,11 +5246,18 @@ export class PackCreatorWorkspaceService {
           stateId: { type: "string" },
           selector: {
             type: "string",
-            description: "Optional Playwright selector of one element in the top page. The capture is cropped to it.",
+            description: "Optional selector accepted directly by Playwright Locator for one element in the top page. " +
+              "Do not pass locator code or options such as exact=true. Prefer a stable numbered element ID where available. " +
+              "The capture is cropped to the selected element.",
+          },
+          elementId: {
+            type: "string",
+            description: "Optional numbered element ID from the current browser_snapshot. Use instead of selector.",
           },
           actionSelector: {
             type: "string",
-            description: "Optional Playwright selector of the separate opener control when the cropped region is a container.",
+            description: "Optional selector accepted directly by Playwright Locator for the separate opener control " +
+              "when the cropped region is a container. Do not pass locator code or options such as exact=true.",
           },
           interaction: {
             type: "string",
@@ -5283,6 +5291,7 @@ export class PackCreatorWorkspaceService {
             profileId: packIdSchema.optional(),
             stateId: packIdSchema.optional(),
             selector: z.string().trim().min(1).max(2000).optional(),
+            elementId: z.string().trim().min(1).max(64).optional(),
             actionSelector: z.string().trim().min(1).max(2000).optional(),
             interaction: z.enum(["hover", "focus", "open"]).optional(),
           }).parse(raw);
@@ -5336,9 +5345,9 @@ export class PackCreatorWorkspaceService {
             }
             scanBefore = await this.scanCaptureMasksSafely(window);
             assertNotStopped();
-            if (input.selector) {
+            if (input.selector || input.elementId) {
               if (!this.options.captureElementBox) throw new Error("Element captures are not available.");
-              elementBox = await this.options.captureElementBox(window, input.selector);
+              elementBox = await this.options.captureElementBox(window, input.selector, input.elementId);
               assertNotStopped();
             }
             capture = await this.captureBrowserEvidence(window, {
@@ -6026,9 +6035,25 @@ export class PackCreatorWorkspaceService {
       const input = z.strictObject({
         expectedRevision: z.number().int().nonnegative().optional(),
         sections: z.array(z.enum(["brief", "references", "coveragePlan", "coverage", "evidence", "assets", "discoveredInventory", "scope"])).max(8).optional(),
+        brief: z.boolean().optional(),
+        references: z.boolean().optional(),
+        coveragePlan: z.boolean().optional(),
+        coverage: z.boolean().optional(),
+        evidence: z.boolean().optional(),
+        assets: z.boolean().optional(),
+        discoveredInventory: z.boolean().optional(),
+        scope: z.boolean().optional(),
         recordIds: z.array(packIdSchema).max(128).optional(),
         full: z.boolean().optional(),
       }).parse(raw);
+      const requestedSections = new Set(input.sections ?? []);
+      for (const name of [
+        "brief", "references", "coveragePlan", "coverage", "evidence",
+        "assets", "discoveredInventory", "scope",
+      ] as const) {
+        if (input[name] === true) requestedSections.add(name);
+      }
+      if (requestedSections.size) input.sections = [...requestedSections];
       const intake = this.currentPackIntake(window);
       const intakeState = intake ? {
         canvasType: "pack-intake",
@@ -6392,6 +6417,14 @@ export class PackCreatorWorkspaceService {
             ? {
                 expectedRevision: { type: "integer", minimum: 0 },
                 sections: { type: "array", items: { type: "string" } },
+                brief: { type: "boolean", description: "Include the brief section." },
+                references: { type: "boolean", description: "Include the references section." },
+                coveragePlan: { type: "boolean", description: "Include the coveragePlan section." },
+                coverage: { type: "boolean", description: "Include the coverage section." },
+                evidence: { type: "boolean", description: "Include the evidence section." },
+                assets: { type: "boolean", description: "Include the assets section." },
+                discoveredInventory: { type: "boolean", description: "Include the discoveredInventory section." },
+                scope: { type: "boolean", description: "Include the intake scope." },
                 recordIds: { type: "array", items: { type: "string" } },
                 full: { type: "boolean" },
               }

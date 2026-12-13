@@ -172,9 +172,7 @@ function snapshotState(goal: string, snapshot: BrowserElementSnapshot): string {
 }
 
 function targetCriteria(ids: readonly string[], label: string): Record<string, string> {
-  return ids.length
-    ? Object.fromEntries(ids.map((id) => [id, `${label} ${id}.`]))
-    : { NONE: `No ${label.toLowerCase()} is available.` };
+  return Object.fromEntries(ids.map((id) => [id, `${label} ${id}.`]));
 }
 
 function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, DecisionQuestion> {
@@ -187,7 +185,7 @@ function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, Decisio
   const selectTargets = snapshot.elements
     .filter((element) => element.targetType === "option")
     .map((element) => element.id);
-  return {
+  const questions: Record<string, DecisionQuestion> = {
     operation: {
       type: "choice",
       instructions: "Choose the one next browser operation that best advances the goal. Choose DONE only when no further browser observation is useful. BLOCKED means the goal cannot proceed safely.",
@@ -200,22 +198,23 @@ function stepQuestions(snapshot: BrowserElementSnapshot): Record<string, Decisio
             : `Perform ${operation}.`,
       ])),
     },
-    clickTarget: {
-      type: "choice",
-      instructions: "If the operation is CLICK, choose the observed element id to click.",
-      criteria: targetCriteria(clickTargets, "Observed click element"),
-    },
-    typeTarget: {
-      type: "choice",
-      instructions: "If the operation is TYPE_TEXT, choose the observed text field id.",
-      criteria: targetCriteria(textTargets, "Observed text element"),
-    },
-    selectTarget: {
-      type: "choice",
-      instructions: "If the operation is SELECT, choose the observed option id.",
-      criteria: targetCriteria(selectTargets, "Observed option"),
-    },
   };
+  if (clickTargets.length > 1) questions.clickTarget = {
+    type: "choice",
+    instructions: "If the operation is CLICK, choose the observed element id to click.",
+    criteria: targetCriteria(clickTargets, "Observed click element"),
+  };
+  if (textTargets.length > 1) questions.typeTarget = {
+    type: "choice",
+    instructions: "If the operation is TYPE_TEXT, choose the observed text field id.",
+    criteria: targetCriteria(textTargets, "Observed text element"),
+  };
+  if (selectTargets.length > 1) questions.selectTarget = {
+    type: "choice",
+    instructions: "If the operation is SELECT, choose the observed option id.",
+    criteria: targetCriteria(selectTargets, "Observed option"),
+  };
+  return questions;
 }
 
 async function boundedSleep(milliseconds: number, signal: AbortSignal): Promise<void> {
@@ -315,12 +314,21 @@ export async function explorePackBrowser(
         acted = true;
         continue;
       }
-      const question = operation.value === "CLICK"
-        ? decision.answers.clickTarget
+      const targetType = operation.value === "CLICK"
+        ? "click"
         : operation.value === "TYPE_TEXT"
-          ? decision.answers.typeTarget
-          : decision.answers.selectTarget;
-      const target = choice(question);
+          ? "text"
+          : "option";
+      const targetIds = snapshot.elements.filter((element) =>
+        element.targetType === targetType).map((element) => element.id);
+      const questionName = operation.value === "CLICK"
+        ? "clickTarget"
+        : operation.value === "TYPE_TEXT"
+          ? "typeTarget"
+          : "selectTarget";
+      const target = targetIds.length === 1
+        ? { value: targetIds[0]!, confidence: 1 }
+        : choice(decision.answers[questionName]);
       if (!target || target.confidence < packBrowserExploreLimits.minimumConfidence ||
           target.value === "NONE") {
         return stop(observations, decisions, step + 1, acted, "low-confidence", "The selected target was uncertain; the main model resumes.");

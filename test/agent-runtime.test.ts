@@ -311,8 +311,8 @@ test("ignores profile front matter configuration and scopes tools and skills per
     });
     assert.equal(packCandidate.enableSkills, true);
     assert.equal(packCandidate.agentName, "pack-component");
-    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_screenshot"), false);
-    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_snapshot"), false);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_screenshot"), true);
+    assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_snapshot"), true);
     assert.equal(packCandidate.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
     assert.equal(packCandidate.tools.some((tool) => tool.name === "pack_capture_evidence"), true);
     assert.deepEqual(packCandidate.skillNames, [
@@ -335,8 +335,9 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_propose_dependency_pin",
       "pack_search_dependency_icons",
     ]);
-    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_screenshot"), false);
-    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_snapshot"), false);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_screenshot"), true);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_snapshot"), true);
+    assert.equal(packComponents.tools.some((tool) => tool.name === "browser_click"), true);
     assert.equal(packComponents.tools.some((tool) => tool.name === "browser_component_snapshot"), true);
     assert.doesNotMatch(packComponents.taskInstructions, /every turn/u);
     assert.match(packComponents.taskInstructions,
@@ -579,9 +580,12 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
     "pack_download_icons",
     "pack_capture_evidence",
     "browser_click",
+    "browser_hover",
     "browser_type",
+    "browser_select",
     "browser_press",
     "browser_scroll",
+    "browser_scroll_to_element",
     "browser_navigate",
     "browser_component_styles",
     "browser_component_fonts",
@@ -636,13 +640,19 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
 
   const components = toolNames("pack-components-chat");
   assert.equal(components.includes("browser_explore"), true);
-  assert.equal(components.includes("browser_screenshot"), false);
-  assert.equal(components.includes("browser_snapshot"), false);
+  assert.equal(components.includes("browser_screenshot"), true);
+  assert.equal(components.includes("browser_snapshot"), true);
   assert.equal(components.includes("pack_capture_evidence"), true);
   assert.equal(components.includes("browser_icon_candidates"), false);
   assert.equal(components.includes("pack_workspace_run"), false);
-  assert.equal(components.includes("browser_click"), false);
-  assert.equal(components.includes("browser_type"), false);
+  assert.equal(components.includes("browser_click"), true);
+  assert.equal(components.includes("browser_type"), true);
+  assert.equal(components.includes("browser_hover"), true);
+  assert.equal(components.includes("browser_select"), true);
+  assert.equal(components.includes("browser_press"), true);
+  assert.equal(components.includes("browser_scroll"), true);
+  assert.equal(components.includes("browser_scroll_to_element"), true);
+  assert.equal(components.includes("browser_navigate"), true);
   assert.equal(components.includes("browser_component_styles"), true);
   assert.equal(components.includes("browser_component_snapshot"), true);
   assert.equal(components.includes("browser_compare_component_screenshots"), true);
@@ -652,8 +662,8 @@ test("agent tasks receive only the browser tools allowed for their owner and tas
   assert.equal(components.includes("pack_search_dependency_icons"), true);
 
   const candidate = toolNames("pack-candidate");
-  assert.equal(candidate.includes("browser_screenshot"), false);
-  assert.equal(candidate.includes("browser_snapshot"), false);
+  assert.equal(candidate.includes("browser_screenshot"), true);
+  assert.equal(candidate.includes("browser_snapshot"), true);
   assert.equal(candidate.includes("pack_capture_evidence"), true);
   assert.equal(candidate.includes("browser_component_styles"), true);
   assert.equal(candidate.includes("browser_component_snapshot"), true);

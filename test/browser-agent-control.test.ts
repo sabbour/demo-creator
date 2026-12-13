@@ -189,19 +189,255 @@ test("browser snapshot reuses its compact cache and invalidates it after DOM cha
   const first = await control.captureBrowserElementSnapshot(owner);
   const cached = await control.captureBrowserElementSnapshot(owner);
   assert.equal(cached.documentKey, first.documentKey);
-  assert.equal(captures, 2);
+  assert.equal(captures, 1);
   assert.equal(observerChanged !== undefined, true);
 
   observerChanged?.();
   const refreshed = await control.captureBrowserElementSnapshot(owner);
   assert.equal(refreshed.revision, first.revision + 1);
-  assert.equal(captures, 3);
+  assert.equal(captures, 2);
 
   page.emitNavigation("https://example.test/next");
   const navigated = await control.captureBrowserElementSnapshot(owner);
   assert.equal(navigated.revision, refreshed.revision + 1);
-  assert.equal(captures, 4);
+  assert.equal(captures, 3);
   await control.stop();
+});
+
+test("direct browser actions accept current element IDs and keep selector compatibility", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html>",
+    }));
+    await page.goto("https://example.test/");
+    await page.setContent(`<!doctype html><button id="go" value="original">Go</button>
+      <input id="query" aria-label="Query">
+      <a id="docs" href="#docs">Docs</a>
+      <select id="choice" aria-label="Choice"><option value="one">One</option><option value="two">Two</option></select>
+      <footer id="footer" tabindex="0">Footer</footer>`);
+    const owner = {
+      kind: "pack" as const,
+      id: "direct-element-id",
+      generation: 1,
+      packScopeKey: "pack:direct-element-id",
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.approvePackOrigin("https://example.test", owner.packScopeKey);
+    await control.share(browserId, true);
+
+    const idFor = async (text: string, targetType: string) => {
+      const snapshotText = await getTool(control, "browser_snapshot")({}) as string;
+      const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+        elements: Array<{ id: string; text: string; targetType: string }>;
+      };
+      const element = snapshot.elements.find((item) => item.text === text && item.targetType === targetType);
+      assert.ok(element, `Missing ${targetType} element ${text}`);
+      return element.id;
+    };
+
+    assert.match(await getTool(control, "browser_click")({
+      elementId: await idFor("Go", "click"),
+    }) as string, /Clicked element/u);
+    assert.match(await getTool(control, "browser_type")({
+      elementId: await idFor("Query", "text"),
+      text: "portal",
+    }) as string, /Entered text/u);
+    assert.equal(await page.locator("#query").inputValue(), "portal");
+    assert.match(await getTool(control, "browser_hover")({
+      elementId: await idFor("Docs", "click"),
+    }) as string, /Hovered element/u);
+    assert.match(await getTool(control, "browser_select")({
+      elementId: await idFor("Choice", "select"),
+      value: "two",
+    }) as string, /Selected two/u);
+    assert.match(await getTool(control, "browser_scroll_to_element")({
+      elementId: await idFor("Footer", "click"),
+    }) as string, /Scrolled element/u);
+    const goBoxId = await idFor("Go", "click");
+    const goBox = await control.captureElementBox(undefined, goBoxId);
+    assert.ok(goBox.width > 0);
+    await getTool(control, "browser_click")({ target: "#go" });
+    assert.equal(await page.locator("#go").getAttribute("value"), "original");
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("direct browser actions reject stale element IDs instead of reinterpreting them", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html>",
+    }));
+    await page.goto("https://example.test/");
+    await page.setContent(`<button id="go" name="original">Go</button>`);
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.share(browserId, true);
+    const snapshotText = await getTool(control, "browser_snapshot")({}) as string;
+    const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+      elements: Array<{ id: string; text: string }>;
+    };
+    const elementId = snapshot.elements.find((item) => item.text === "Go")?.id;
+    assert.ok(elementId);
+    await page.locator("#go").evaluate((element) => element.setAttribute("name", "changed"));
+
+    const stale = await getTool(control, "browser_click")({ elementId }) as {
+      resultType: string;
+      textResultForLlm: string;
+    };
+    assert.equal(stale.resultType, "failure");
+    assert.match(stale.textResultForLlm, /stale|current browser_snapshot/u);
+    const recovery = JSON.parse(stale.textResultForLlm);
+    assert.equal(recovery.snapshot.elements[0]?.id, elementId);
+    assert.match(recovery.nextStep, /current snapshot/u);
+
+    const selector = await getTool(control, "browser_click")({ target: "#go" }) as string;
+    assert.match(selector, /Clicked #go/u);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("direct browser actions reject a reused element ID after the full page address changes", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html>",
+    }));
+    await page.goto("https://example.test/old");
+    await page.setContent(`<button id="old">Old action</button>
+      <script>window.actionCount = 0; window.addEventListener("click", () => window.actionCount++)</script>`);
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.share(browserId, true);
+    const beforeText = await getTool(control, "browser_snapshot")({}) as string;
+    const before = JSON.parse(beforeText.slice(beforeText.indexOf("{"))) as {
+      elements: Array<{ id: string; text: string }>;
+    };
+    const oldId = before.elements.find((item) => item.text === "Old action")?.id;
+    assert.ok(oldId);
+    await page.evaluate(`(() => {
+      globalThis.__demoCreatorSnapshotObserver?.disconnect();
+      globalThis.__demoCreatorSnapshotChanged = () => {};
+    })()`);
+
+    await page.evaluate(() => {
+      history.replaceState({}, "", "/new");
+      document.querySelector("#old")!.outerHTML = `<button id="new">New action</button>`;
+    });
+    const result = await getTool(control, "browser_click")({ elementId: oldId }) as {
+      resultType: string;
+      textResultForLlm: string;
+    };
+    assert.equal(result.resultType, "failure");
+    assert.match(result.textResultForLlm, /stale|browser_snapshot/u);
+    assert.equal(await page.evaluate(() => (window as unknown as { actionCount: number }).actionCount), 0);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("component capture rejects a reused element ID after the page changes", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html>",
+    }));
+    await page.goto("https://example.test/old");
+    await page.setContent(`<section id="old"><button>Old action</button></section>`);
+    const owner = {
+      kind: "pack" as const,
+      id: "component-stale-id",
+      generation: 1,
+      packScopeKey: "pack:component-stale-id",
+    };
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      getOwnerToken: () => owner,
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.approvePackOrigin("https://example.test", owner.packScopeKey);
+    await control.share(browserId, true);
+    const snapshotText = await getPackTool(control, "browser_snapshot")({}) as string;
+    const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+      elements: Array<{ id: string; text: string }>;
+    };
+    const oldId = snapshot.elements.find((item) => item.text === "Old action")?.id;
+    assert.ok(oldId);
+    await page.evaluate(`(() => {
+      globalThis.__demoCreatorSnapshotObserver?.disconnect();
+      globalThis.__demoCreatorSnapshotChanged = () => {};
+      history.replaceState({}, "", "/new");
+      document.querySelector("#old").outerHTML =
+        '<section id="new"><button>New action</button></section>';
+    })()`);
+
+    const result = await getPackTool(control, "browser_component_styles")({
+      elementId: oldId,
+    }) as { resultType: string; textResultForLlm: string };
+    assert.equal(result.resultType, "failure");
+    assert.match(result.textResultForLlm, /stale|browser_snapshot/u);
+  } finally {
+    await realBrowser.close();
+  }
+});
+
+test("direct browser actions reject option IDs and direct the caller to the select ID", async () => {
+  const realBrowser = await chromium.launch({ headless: true });
+  try {
+    const page = await realBrowser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html>",
+    }));
+    await page.goto("https://example.test/");
+    await page.setContent(`<select id="choice" aria-label="Choice">
+      <option value="one">One</option><option value="two">Two</option>
+    </select>`);
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      onStateChanged: () => {},
+      connect: async () => realBrowser,
+    });
+    await control.share(browserId, true);
+    const snapshotText = await getTool(control, "browser_snapshot")({}) as string;
+    const snapshot = JSON.parse(snapshotText.slice(snapshotText.indexOf("{"))) as {
+      elements: Array<{ id: string; text: string; targetType: string; selectId?: string }>;
+    };
+    const option = snapshot.elements.find((item) => item.text === "One");
+    assert.ok(option);
+    const result = await getTool(control, "browser_select")({
+      elementId: option.id,
+      value: option.text,
+    }) as { resultType: string; textResultForLlm: string };
+    assert.equal(result.resultType, "failure");
+    assert.match(result.textResultForLlm, /option[\s\S]*browser_select with elementId 1[\s\S]*option value/u);
+    assert.ok(option.selectId);
+  } finally {
+    await realBrowser.close();
+  }
 });
 
 test("browser tool deadline returns failure and clears the active action", async (t) => {

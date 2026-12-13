@@ -334,7 +334,7 @@ test("explorer metrics keep Decision usage separate from Standard fallback", asy
   assert.equal((metrics[0] as { toolCallId: string }).toolCallId, "call-decision");
 });
 
-test("quickChecks rankCandidates sends choice question with candidate criteria and stepQuestions puts NONE in criteria", async () => {
+test("quickChecks rankCandidates sends choice question with candidate criteria and omits single-target questions", async () => {
   let capturedQuestions: Record<string, unknown> | undefined;
   const quickChecks = createPackBrowserQuickChecks({
     decide: async (_state, questions) => {
@@ -382,11 +382,33 @@ test("quickChecks rankCandidates sends choice question with candidate criteria a
     },
   }));
   for (const key of ["clickTarget", "typeTarget", "selectTarget"]) {
-    const q = stepCaptured?.[key];
-    assert.ok(q);
-    assert.equal(q.type, "choice");
-    assert.equal("options" in q, false);
-    assert.ok(typeof (q.criteria as Record<string, string>).NONE === "string");
+    assert.equal(stepCaptured?.[key], undefined);
   }
-  assert.equal("options" in (stepCaptured?.operation ?? {}), false);
+});
+
+test("exploration resolves one observed target locally instead of sending a one-option question", async () => {
+  let questions: Record<string, Record<string, unknown>> | undefined;
+  let acted = "";
+  const result = await explorePackBrowser(baseOptions({
+    control: {
+      captureBrowserElementSnapshot: async () => ({
+        ...snapshot(),
+        elements: [{ id: "1", role: "button", text: "Continue", targetType: "click" }],
+      }),
+      executeBrowserElementAction: async (_seen, action) => {
+        acted = action.targetId;
+        return "acted";
+      },
+    },
+    client: {
+      decide: async (_state, sent) => {
+        questions = sent as unknown as Record<string, Record<string, unknown>>;
+        return decision("CLICK");
+      },
+    },
+  }));
+  assert.equal(result.stopped, "step-limit");
+  assert.equal(acted, "1");
+  assert.equal(questions?.clickTarget, undefined);
+  assert.equal("options" in (questions?.operation ?? {}), false);
 });

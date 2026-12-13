@@ -15,6 +15,20 @@ guesses. Reuse its evidence and element IDs while the page revision and
 `documentKey` stay unchanged. Request an evidence ID for targeted detail. The
 tool returns a summary, not its observation history, and cannot grant access or
 complete a Pack.
+If `browser_explore` returns a provider, driver, or format failure, continue with
+`browser_snapshot` and the direct Browser action tools. Do not retry the same
+failed `browser_explore` request. Read the current page first, then use the
+numbered element ID from `browser_snapshot` for the action.
+Pass only Playwright locator selectors to Browser action and capture tools.
+For `browser_click`, `browser_hover`, `browser_type`, `browser_select`, and
+`browser_scroll_to_element`, pass exactly one of `{ target: "<selector>" }` or
+`{ elementId: "<numbered browser_snapshot ID>" }`. Add the action's other
+fields, such as `text` or `value`, at the same level. IDs are valid only against
+the current snapshot; read `browser_snapshot` again when an action reports a
+stale element. Never append locator options such as `exact=true` to `target`;
+use a stable CSS selector or an `elementId` instead.
+Option rows are not direct action targets. For `browser_select`, use the select
+element's `elementId` and pass the desired `value`.
 Never call browser_snapshot in parallel with browser_navigate on the same tab. Wait for navigation to finish, then take the snapshot.
 Use browser_list_viewports and browser_set_viewport when the page needs a different desktop resolution. The default is 1920 × 1080.
 The browser shows a non-interactive action indicator while an authorized agent uses a browser tool. It does not contain typed values or credentials.

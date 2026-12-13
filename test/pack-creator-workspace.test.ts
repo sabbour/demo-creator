@@ -2693,6 +2693,10 @@ test("Pack Canvas tools validate actions, revisions, owners, and approvals", asy
       profileId: "profile-1",
       stateDescription: "Open the primary view.",
     };
+    const evidenceTool = componentHarness.service.componentEvidenceTools(componentHarness.window)[0]!;
+    assert.ok((evidenceTool.parameters as {
+      properties: Record<string, unknown>;
+    }).properties.elementId);
     const captureResult = JSON.parse(await call(
       componentTools.find((tool) => tool.name === "canvas_invoke_action")!,
       {
@@ -2752,6 +2756,12 @@ test("Pack Canvas uses compact replies, targeted reads, and cached capability ve
   assert.equal(targeted.state.evidence.length, 1);
   assert.equal(targeted.state.evidence[0].evidenceId, "evidence-primary");
   assert.equal("brief" in targeted.state, false);
+  const flagSections = JSON.parse(await get.handler!({
+    expectedRevision: snapshot.revision,
+    brief: true,
+    evidence: true,
+  }, {} as never) as string);
+  assert.deepEqual(Object.keys(flagSections.state), ["brief", "evidence"]);
   harness.destroy();
 });
 

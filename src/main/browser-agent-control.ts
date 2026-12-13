@@ -467,6 +467,13 @@ class SharedBrowserPageUnavailableError extends Error {
   }
 }
 
+class BrowserElementSnapshotStaleError extends Error {
+  constructor(message = "The numbered browser element is stale. Read browser_snapshot again.") {
+    super(message);
+    this.name = "BrowserElementSnapshotStaleError";
+  }
+}
+
 const hiddenViewportMessage = "The shared browser is hidden, so it cannot draw a viewport image. " +
   "Use browser_snapshot to read the page instead.";
 const settledQuietPeriodMs = 1500;
@@ -495,6 +502,7 @@ export interface BrowserElementSnapshot {
 }
 
 interface CachedBrowserElementSnapshot {
+  address: string;
   snapshot: BrowserElementSnapshot;
   selectorById: Map<string, string>;
   fingerprintById: Map<string, string>;
@@ -1341,7 +1349,7 @@ export class BrowserAgentControl {
       const revision = this.browserElementSnapshotRevisions.get(page) ?? 0;
       const cached = this.browserElementSnapshots.get(page);
       if (cached &&
-          cached.snapshot.address === address &&
+          cached.address === address &&
           cached.snapshot.revision === revision &&
           cached.snapshot.browserId === browserId &&
           cached.snapshot.tabId === tabId) {
@@ -1504,6 +1512,7 @@ export class BrowserAgentControl {
         elements,
       };
       this.browserElementSnapshots.set(page, {
+        address,
         snapshot,
         selectorById,
         fingerprintById,
@@ -1515,6 +1524,7 @@ export class BrowserAgentControl {
       page: Page,
       target: { selector?: string; elementId?: string },
       expectedOwner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
+      options: { requireCached?: boolean } = {},
     ): Promise<{
       snapshot: BrowserElementSnapshot;
       selector: string;
@@ -1523,6 +1533,44 @@ export class BrowserAgentControl {
     }> {
       if (typeof page.evaluate !== "function" || typeof page.exposeFunction !== "function") {
         throw new Error("The shared browser observation contract is unavailable.");
+      }
+      const requiredCache = target.elementId && options.requireCached
+        ? this.browserElementSnapshots.get(page)
+        : null;
+      if (target.elementId && options.requireCached) {
+        if (!requiredCache || requiredCache.address !== page.url() ||
+            requiredCache.snapshot.revision !==
+              (this.browserElementSnapshotRevisions.get(page) ?? 0) ||
+            requiredCache.snapshot.browserId !== this.browserId ||
+            requiredCache.snapshot.tabId !== this.tabId(page) ||
+            !requiredCache.selectorById.has(target.elementId)) {
+          throw new BrowserElementSnapshotStaleError();
+        }
+      }
+      if (target.elementId && options.requireCached) {
+        const expectedSnapshot = structuredClone(requiredCache!.snapshot);
+        const selector = requiredCache!.selectorById.get(target.elementId);
+        if (!selector) {
+          throw new Error("The numbered browser element is unavailable. Read browser_snapshot again.");
+        }
+        const viewport = await page.evaluate(() => ({
+          width: window.innerWidth,
+          height: window.innerHeight,
+          scale: window.devicePixelRatio,
+        }));
+        const currentCache = this.browserElementSnapshots.get(page);
+        if (currentCache !== requiredCache || requiredCache!.address !== page.url() ||
+            requiredCache!.snapshot.revision !==
+              (this.browserElementSnapshotRevisions.get(page) ?? 0) ||
+            requiredCache!.snapshot.documentKey !== expectedSnapshot.documentKey) {
+          throw new BrowserElementSnapshotStaleError();
+        }
+        return {
+          snapshot: expectedSnapshot,
+          selector,
+          viewport,
+          scopeKey: packScopeKeyForBrowserOwner(expectedOwner) ?? "browser",
+        };
       }
       const snapshot = await this.captureBrowserElementSnapshot(expectedOwner, this.tabId(page));
       const beforeRevision = snapshot.revision;
@@ -1541,7 +1589,9 @@ export class BrowserAgentControl {
       }));
       if ((this.browserElementSnapshotRevisions.get(page) ?? 0) !== beforeRevision ||
           this.browserElementSnapshots.get(page)?.snapshot.documentKey !== snapshot.documentKey) {
-        throw new Error("The browser page changed while the target was resolved.");
+        throw target.elementId && options.requireCached
+          ? new BrowserElementSnapshotStaleError()
+          : new Error("The browser page changed while the target was resolved.");
       }
       return {
         snapshot,
@@ -1549,6 +1599,119 @@ export class BrowserAgentControl {
         viewport,
         scopeKey: packScopeKeyForBrowserOwner(expectedOwner) ?? "browser",
       };
+    }
+
+    private async resolveBrowserActionLocator(
+      page: Page,
+      args: Record<string, unknown>,
+      expectedOwner: BrowserOwnerToken | null,
+    ): Promise<{ locator: Locator; label: string }> {
+      const hasTarget = typeof args.target === "string";
+      const hasElementId = typeof args.elementId === "string";
+      if (hasTarget === hasElementId) {
+        throw new Error("Pass either target or elementId, but not both.");
+      }
+      if (hasTarget) {
+        const target = requireText(args.target, "target");
+        return { locator: page.locator(target), label: target };
+      }
+      const elementId = requireText(args.elementId, "elementId");
+      const resolved = await this.resolveBrowserElementSnapshotTarget(
+        page,
+        { elementId },
+        expectedOwner,
+        { requireCached: true },
+      );
+      const locator = await this.resolveObservedBrowserElement(
+        page,
+        resolved.snapshot,
+        elementId,
+        expectedOwner,
+      );
+      return { locator, label: `element ${elementId}` };
+    }
+
+    private async resolveObservedBrowserElement(
+      page: Page,
+      snapshot: BrowserElementSnapshot,
+      targetId: string,
+      expectedOwner: BrowserOwnerToken | null,
+    ): Promise<Locator> {
+      const address = page.url();
+      if (expectedOwner && !sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null)) {
+        throw new Error("The browser workspace owner changed.");
+      }
+      if (this.unapprovedOriginFor(address, expectedOwner)) {
+        throw new Error("The page is no longer approved for this Pack.");
+      }
+      const cached = this.browserElementSnapshots.get(page);
+      if (!cached || cached.address !== address ||
+          cached.snapshot.documentKey !== snapshot.documentKey ||
+          cached.snapshot.revision !== snapshot.revision ||
+          safePageAddress(address) !== snapshot.address ||
+          cached.snapshot.revision !== (this.browserElementSnapshotRevisions.get(page) ?? 0)) {
+        throw new BrowserElementSnapshotStaleError();
+      }
+      const selector = cached.selectorById.get(targetId);
+      const fingerprint = cached.fingerprintById.get(targetId);
+      const observed = cached.snapshot.elements.find((element) => element.id === targetId);
+      if (!selector || !fingerprint || !observed) {
+        throw new Error("The selected element was not observed in browser_snapshot.");
+      }
+      if (observed.targetType === "option") {
+        throw new Error(
+          `Element ${targetId} is an option. Use browser_select with elementId ` +
+          `${observed.selectId ?? "<select ID>"} and the option value.`,
+        );
+      }
+      const locator = page.locator(selector);
+      const stillVisible = await locator.evaluate((element, expected) => {
+        const matches = element.ownerDocument.querySelectorAll(expected.selector);
+        const style = getComputedStyle(element);
+        const bounds = element.getBoundingClientRect();
+        if (matches.length !== 1 || matches[0] !== element ||
+            style.display === "none" || style.visibility === "hidden" ||
+            Number(style.opacity) === 0 || bounds.width <= 0 || bounds.height <= 0) return false;
+        const center = document.elementFromPoint(
+          bounds.left + bounds.width / 2,
+          bounds.top + bounds.height / 2,
+        );
+        if (!center || !(element === center || element.contains(center))) return false;
+        if (expected.optionValue !== undefined && element instanceof HTMLSelectElement) {
+          return Array.from(element.options).some((option) =>
+            option.value === expected.optionValue &&
+            `${expected.selector}\u001foption\u001f${option.value}` === expected.fingerprint);
+        }
+        const optionValue = element instanceof HTMLSelectElement
+          ? Array.from(element.selectedOptions).map((option) => option.value).join(",")
+          : "";
+        const role = element.getAttribute("role")?.trim() ||
+          (element instanceof HTMLButtonElement ? "button" :
+            element instanceof HTMLAnchorElement ? "link" :
+              element instanceof HTMLSelectElement ? "select" :
+                element instanceof HTMLTextAreaElement ? "textbox" :
+                  element instanceof HTMLInputElement ? element.type || "textbox" :
+                    element.localName);
+        const actualFingerprint = [
+          expected.selector,
+          expected.role,
+          element.getAttribute("name") ?? "",
+          element.getAttribute("value") ?? "",
+          optionValue,
+        ].join("\u001f");
+        return actualFingerprint === expected.fingerprint &&
+          role === expected.role;
+      }, {
+        selector,
+        fingerprint,
+        role: observed.role,
+        optionValue: observed.optionValue ?? undefined,
+      });
+      if (!stillVisible) {
+        throw new BrowserElementSnapshotStaleError(
+          "The observed browser element is stale or covered. Read browser_snapshot again.");
+      }
+      return locator;
     }
 
     async executeBrowserElementAction(
@@ -1575,56 +1738,18 @@ export class BrowserAgentControl {
           cached.snapshot.revision !== snapshot.revision ||
           safePageAddress(address) !== snapshot.address ||
           cached.snapshot.revision !== (this.browserElementSnapshotRevisions.get(page) ?? 0)) {
-        throw new Error("The observed browser element is stale.");
+        throw new BrowserElementSnapshotStaleError();
       }
-      const selector = cached.selectorById.get(action.targetId);
-      const fingerprint = cached.fingerprintById.get(action.targetId);
       const observed = cached.snapshot.elements.find((element) => element.id === action.targetId);
-      if (!selector || !fingerprint || !observed) {
+      if (!observed) {
         throw new Error("The decision selected an element that was not observed.");
       }
-      const locator = page.locator(selector);
-      const stillVisible = await locator.evaluate((element, expected) => {
-        const actualSelector = expected.selector;
-        const matches = element.ownerDocument.querySelectorAll(actualSelector);
-        const style = getComputedStyle(element);
-        const bounds = element.getBoundingClientRect();
-        if (matches.length !== 1 || matches[0] !== element ||
-            style.display === "none" || style.visibility === "hidden" ||
-            Number(style.opacity) === 0 || bounds.width <= 0 || bounds.height <= 0) return false;
-        const center = document.elementFromPoint(
-          bounds.left + bounds.width / 2,
-          bounds.top + bounds.height / 2,
-        );
-        if (!center || !(element === center || element.contains(center))) return false;
-        if (expected.optionValue !== undefined &&
-            element instanceof HTMLSelectElement) {
-          return Array.from(element.options).some((option) =>
-            option.value === expected.optionValue &&
-            `${actualSelector}\u001foption\u001f${option.value}` === expected.fingerprint);
-        }
-        const optionValue = element instanceof HTMLSelectElement
-          ? Array.from(element.selectedOptions).map((option) => option.value).join(",")
-          : "";
-        const role = element.getAttribute("role") ?? element.localName;
-        const actualFingerprint = [
-          actualSelector,
-          expected.role,
-          element.getAttribute("name") ?? "",
-          element.getAttribute("value") ?? "",
-          optionValue,
-        ].join("\u001f");
-        return actualFingerprint === expected.fingerprint &&
-          (role === expected.role || expected.role === "text");
-      }, {
-        selector,
-        fingerprint,
-        role: observed.role,
-        optionValue: observed.optionValue ?? undefined,
-      });
-      if (!stillVisible) {
-        throw new Error("The observed browser element is stale or covered.");
-      }
+      const locator = await this.resolveObservedBrowserElement(
+        page,
+        snapshot,
+        action.targetId,
+        expectedOwner,
+      );
       if (action.operation === "TYPE_TEXT") {
         const inputType = (await locator.getAttribute("type", { timeout: actionTimeoutMs }))?.toLowerCase();
         const autocomplete = (await locator.getAttribute("autocomplete", { timeout: actionTimeoutMs }))
@@ -5760,8 +5885,13 @@ export class BrowserAgentControl {
     const target = {
       type: "string",
       description:
-        'A Playwright selector for one element, for example role=button[name="Sign in"], ' +
-        'text=Pricing, or a CSS selector. Use names from browser_snapshot.'
+        'A selector accepted directly by page.locator for one element, for example ' +
+        'role=button[name="Sign in"], text=Pricing, or a CSS selector. Do not pass a browser_snapshot ' +
+        'element ID here; use elementId instead. Do not pass locator method syntax or options such as exact=true.'
+    };
+    const elementId = {
+      type: "string",
+      description: "A numbered element ID from the current browser_snapshot. Use instead of target."
     };
     const tabId = {
       type: "string",
@@ -6351,9 +6481,10 @@ export class BrowserAgentControl {
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
-        { target, tabId }, async (page, args) => {
+        { target, elementId, tabId }, async (page, args) => {
           const previousAddress = page.url();
-          const locator = page.locator(requireText(args.target, "target"));
+          const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
+          const locator = resolved.locator;
           await this.showCursorAt(locator, "click");
           await this.runActionAndSettleNavigation(page, expectedOwner, previousAddress, async () => {
             await locator.click({ timeout: actionTimeoutMs });
@@ -6364,12 +6495,13 @@ export class BrowserAgentControl {
             const active = this.logicalTabs.get(this.activeTabId);
             if (active) active.address = current.address;
           }
-          return `Clicked ${args.target}. Address: ${safePageAddress(current.address)}`;
-        }, this.generation, this.browserId!, ownerGuard, ["target"], expectedOwner),
+          return `Clicked ${resolved.label}. Address: ${safePageAddress(current.address)}`;
+        }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_type", "Replace the text in one field on the shared browser page.",
-        { target, tabId, text: { type: "string", description: "The text to enter." } },
+        { target, elementId, tabId, text: { type: "string", description: "The text to enter." } },
         async (page, args) => {
-          const locator = page.locator(requireText(args.target, "target"));
+          const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
+          const locator = resolved.locator;
           const inputType = (await locator.getAttribute("type", { timeout: actionTimeoutMs }))
             ?.toLowerCase();
           const autocomplete = (await locator.getAttribute("autocomplete", { timeout: actionTimeoutMs }))
@@ -6381,35 +6513,39 @@ export class BrowserAgentControl {
           await this.showCursorAt(locator, "type");
           await locator.fill(requireString(args.text, "text"), { timeout: actionTimeoutMs });
           this.currentPage(this.generation, this.browserId!);
-          return `Entered text in ${args.target}.`;
-        }, this.generation, this.browserId!, ownerGuard, ["target", "text"], expectedOwner),
+          return `Entered text in ${resolved.label}.`;
+        }, this.generation, this.browserId!, ownerGuard, ["text"], expectedOwner),
       this.tool("browser_hover", "Move the pointer over one element on the shared browser page.",
-        { target, tabId }, async (page, args) => {
-          const locator = page.locator(requireText(args.target, "target"));
+        { target, elementId, tabId }, async (page, args) => {
+          const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
+          const locator = resolved.locator;
           await this.showCursorAt(locator, "move");
           await locator.hover({ timeout: actionTimeoutMs });
-          return `Hovered ${args.target}.`;
-        }, this.generation, this.browserId!, ownerGuard, ["target"], expectedOwner),
+          return `Hovered ${resolved.label}.`;
+        }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_select", "Select one option in a select field on the shared browser page.",
         {
           target,
+          elementId,
           tabId,
           value: { type: "string", description: "The option value to select." },
         }, async (page, args) => {
-          const locator = page.locator(requireText(args.target, "target"));
+          const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
+          const locator = resolved.locator;
           await this.showCursorAt(locator, "select");
           await locator.selectOption(requireText(args.value, "value"), { timeout: actionTimeoutMs });
-          return `Selected ${args.value} in ${args.target}.`;
-        }, this.generation, this.browserId!, ownerGuard, ["target", "value"], expectedOwner),
+          return `Selected ${args.value} in ${resolved.label}.`;
+        }, this.generation, this.browserId!, ownerGuard, ["value"], expectedOwner),
       this.tool("browser_scroll_to_element",
         "Scroll one element on the shared browser page into view.",
-        { target, tabId }, async (page, args) => {
-          const locator = page.locator(requireText(args.target, "target"));
+        { target, elementId, tabId }, async (page, args) => {
+          const resolved = await this.resolveBrowserActionLocator(page, args, expectedOwner);
+          const locator = resolved.locator;
           await this.showCursorAt(locator, "move");
           await locator.scrollIntoViewIfNeeded({ timeout: actionTimeoutMs });
           await this.showCursorAt(locator, "move");
-          return `Scrolled ${args.target} into view.`;
-        }, this.generation, this.browserId!, ownerGuard, ["target"], expectedOwner),
+          return `Scrolled ${resolved.label} into view.`;
+        }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_press", "Press one key on the shared browser page, for example Enter.",
         { key: { type: "string", description: "A Playwright key name, for example Enter or Tab." }, tabId },
         async (page, args) => {
@@ -6536,7 +6672,12 @@ export class BrowserAgentControl {
   ): Tool[] {
     const definitions = componentCaptureToolDefinitions({
       captureObservation: async (page, target) => {
-        const resolved = await this.resolveBrowserElementSnapshotTarget(page, target, expectedOwner);
+        const resolved = await this.resolveBrowserElementSnapshotTarget(
+          page,
+          target,
+          expectedOwner,
+          { requireCached: Boolean(target.elementId) },
+        );
         return {
           snapshot: {
             browserId: resolved.snapshot.browserId,
@@ -6752,6 +6893,34 @@ export class BrowserAgentControl {
             }
             return result;
           } catch (error) {
+            if (error instanceof BrowserElementSnapshotStaleError &&
+                rawArgs && typeof rawArgs === "object" &&
+                typeof (rawArgs as Record<string, unknown>).elementId === "string") {
+              try {
+                const tabId = typeof (rawArgs as Record<string, unknown>).tabId === "string"
+                  ? (rawArgs as Record<string, unknown>).tabId as string
+                  : undefined;
+                const refreshedPage = this.currentPage(
+                  activeGeneration,
+                  activeBrowserId,
+                  tabId,
+                ).page;
+                const refreshed = await this.captureBrowserElementSnapshot(
+                  expectedOwner,
+                  this.tabId(refreshedPage),
+                );
+                return {
+                  textResultForLlm: JSON.stringify({
+                    error: error.message,
+                    nextStep: "Use one elementId from this current snapshot. Do not reuse the stale ID.",
+                    snapshot: refreshed,
+                  }),
+                  resultType: "failure",
+                };
+              } catch {
+                // Keep the stale result when the current page cannot be safely reread.
+              }
+            }
             if (isBlockedCdpError(error) && isCdpBrowserTool(name)) {
               const browser = this.connections.get(activeBrowserId);
               const connected = Boolean(browser?.isConnected());
@@ -7562,12 +7731,30 @@ export class BrowserAgentControl {
   }
 
   /** Returns one element's box in top-page CSS pixels on the active shared Pack tab. */
-  async captureElementBox(selector: string): Promise<{ x: number; y: number; width: number; height: number }> {
+  async captureElementBox(
+    selector?: string,
+    elementId?: string,
+  ): Promise<{ x: number; y: number; width: number; height: number }> {
     const owner = this.options.getOwnerToken?.() ?? null;
     if (!owner || owner.kind !== "pack") throw new Error("A Pack browser owner is required.");
     if (!this.browser || !this.browserId) throw new Error("The author is not sharing a browser page.");
     const { page } = this.currentPage(this.generation, this.browserId);
-    const locator = page.locator(requireText(selector, "selector"));
+    if (Boolean(selector) === Boolean(elementId)) {
+      throw new Error("Pass either selector or elementId, but not both.");
+    }
+    let locator: Locator;
+    if (elementId) {
+      const resolved = await this.resolveBrowserElementSnapshotTarget(
+        page, { elementId }, owner, { requireCached: true });
+      locator = await this.resolveObservedBrowserElement(
+          page,
+          resolved.snapshot,
+          elementId,
+          owner,
+        );
+    } else {
+      locator = page.locator(requireText(selector, "selector"));
+    }
     const count = await locator.count();
     if (count !== 1) throw new Error(`The selector matches ${count} elements. Use a selector for exactly one element.`);
     const box = await locator.boundingBox({ timeout: actionTimeoutMs });

@@ -76,18 +76,7 @@ const packIconBrowserTools = [
 ] as const;
 
 const packComponentBrowserTools = [
-  "browser_open_tab",
-  "browser_list_tabs",
-  "browser_list_viewports",
-  "browser_set_viewport",
-  "browser_switch_tab",
-  "browser_close_tab",
-  "browser_explore",
-  "browser_scroll_to_element",
-  "browser_navigate",
-  "canvas_list_capabilities",
-  "canvas_get_state",
-  "canvas_invoke_action",
+  ...packBrowserTools,
   "pack_capture_evidence",
   "browser_component_styles",
   "browser_component_fonts",

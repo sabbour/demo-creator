@@ -505,6 +505,29 @@ test("saves and restores selected evidence with a brief workspace", async () => 
   assert.deepEqual(restoredEvidence[0]?.licenseBytes, evidence[0]?.licenseBytes);
 });
 
+test("serializes a complete evidence subset for format 3 draft saves", () => {
+  const store = new PackStore("C:\\pack-evidence-subset-test-root", new MemoryFileSystem());
+  const workspace = makeWorkspace();
+  const second = makeReceipt("evidence-second", "UNSELECTED SECRET");
+  const receipts = [workspace.selectedEvidence[0]!, second];
+  const content = makeEvidenceMap(receipts);
+  const evidence = receipts.map((receipt) => ({ receipt, ...content.get(receipt.evidenceId)! }));
+  const serialize = (store as unknown as {
+    serializeEvidence: (
+      values: typeof evidence,
+      selected: typeof receipts,
+      requireComplete?: boolean,
+    ) => unknown[];
+  }).serializeEvidence.bind(store);
+
+  assert.equal(serialize([evidence[1]!], receipts, false).length, 1);
+  assert.throws(() => serialize([evidence[1]!], receipts), /do not match the selected receipts/u);
+  assert.throws(() => serialize([{
+    ...evidence[1]!,
+    receipt: { ...evidence[1]!.receipt, evidenceId: "not-selected" },
+  }], receipts, false), /unselected receipt/u);
+});
+
 test("generates, builds, saves, and reloads a draft without claiming acceptance", async () => {
   const fileSystem = new MemoryFileSystem();
   const store = new PackStore("C:\\pack-source-build-test-root", fileSystem);

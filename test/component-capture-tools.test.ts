@@ -299,7 +299,29 @@ test("component tool schemas explain how selectors are scoped", () => {
   });
   assert.equal(selectors.length, 6);
   assert.ok(selectors.every((description) =>
-    description === "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\"."));
+    description === "A selector accepted directly by Playwright Locator, matching exactly 1 visible element. " +
+      "Prefer an elementId from browser_snapshot. Do not pass locator code or options such as exact=true. " +
+      "For a mode: \"layout\" page read, pass \"body\"."));
+});
+
+test("component reads prefer an element ID when a stale broad selector is also supplied", async () => {
+  await fixture(async (page) => {
+    const definitions = componentCaptureToolDefinitions({
+      captureObservation: async (_page, target) => ({
+        snapshot: { browserId: "browser", tabId: "tab", documentKey: "doc", revision: 1 },
+        selector: target.elementId === "7" ? "#component" : target.selector ?? "#component",
+        viewport: { width: 800, height: 600, scale: 1 },
+        scopeKey: "pack:test",
+      }),
+      compare: async () => { throw new Error("Not used."); },
+    });
+    const styles = definitions.find((item) => item.name === "browser_component_styles")!;
+    const result = JSON.parse(await styles.run(page, {
+      elementId: "7",
+      selector: "button",
+    }) as string);
+    assert.equal(result.elements[0].tag, "section");
+  });
 });
 
 test("snapshots component structure and restores hover, focus, and open states", async () => {

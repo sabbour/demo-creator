@@ -658,7 +658,7 @@ export class PackStore {
     const supplementalEvidence = snapshot.selectedEvidence;
     const shouldPersistLocalEvidence = draftPackage.manifest.schemaVersion === 3;
     const evidence = shouldPersistLocalEvidence && evidenceValue.length
-      ? this.serializeEvidence(evidenceValue, supplementalEvidence)
+      ? this.serializeEvidence(evidenceValue, supplementalEvidence, false)
       : [];
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
       throw new Error("Another Pack save is in progress. Try again after it completes.");
@@ -691,9 +691,15 @@ export class PackStore {
       try { raw = JSON.parse(currentBytes.toString("utf8")); }
       catch { throw new Error("The saved Pack workspace is not valid JSON. No draft was changed."); }
       const currentEnvelope = storedSnapshotSchema.parse(raw);
-      if (!evidence.length && draftPackage.manifest.schemaVersion === 3 &&
-          currentEnvelope.evidence?.length) {
-        evidence.push(...currentEnvelope.evidence);
+      if (draftPackage.manifest.schemaVersion === 3 &&
+          (evidence.length || currentEnvelope.evidence?.length)) {
+        const stored = new Map(currentEnvelope.evidence?.map((item) =>
+          [item.receipt.evidenceId, item]) ?? []);
+        for (const item of evidence) stored.set(item.receipt.evidenceId, item);
+        evidence = snapshot.selectedEvidence.flatMap((receipt) => {
+          const item = stored.get(receipt.evidenceId);
+          return item && JSON.stringify(item.receipt) === JSON.stringify(receipt) ? [item] : [];
+        });
       }
       persistedDirectorCreation = currentEnvelope.directorCreation;
       const current = validatePackWorkspaceSnapshot(currentEnvelope.snapshot, this.sha256);
@@ -789,13 +795,26 @@ export class PackStore {
   private serializeEvidence(
     evidence: readonly PackStoredEvidenceV1[],
     selected: readonly PackEvidenceReceiptV1[],
+    requireComplete = true,
   ): StoredEvidenceEnvelope[] {
-    if (evidence.length !== selected.length) {
+    if (evidence.length > selected.length || requireComplete && evidence.length !== selected.length) {
       throw new Error("The saved Pack evidence bytes do not match the selected receipts.");
     }
+    const byId = new Map(evidence.map((item) => [item.receipt.evidenceId, item]));
+    if (byId.size !== evidence.length) {
+      throw new Error("The saved Pack evidence bytes contain duplicate receipts.");
+    }
+    const unselected = evidence.find((item) =>
+      !selected.some((receipt) => receipt.evidenceId === item.receipt.evidenceId));
+    if (unselected) {
+      throw new Error("The saved Pack evidence bytes contain an unselected receipt.");
+    }
+    const ordered = selected.flatMap((receipt) => {
+      const item = byId.get(receipt.evidenceId);
+      return item ? [{ receipt, item }] : [];
+    });
     let totalBytes = 0;
-    return selected.map((receipt, index) => {
-      const item = evidence[index];
+    return ordered.map(({ receipt, item }) => {
       if (!item || JSON.stringify(item.receipt) !== JSON.stringify(receipt) ||
           !(item.bytes instanceof Uint8Array) || item.bytes.byteLength !== receipt.byteCount ||
           this.sha256(item.bytes) !== receipt.sha256) {

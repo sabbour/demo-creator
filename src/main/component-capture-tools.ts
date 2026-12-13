@@ -424,7 +424,9 @@ export function componentCaptureToolDefinitions(
   };
   const selectorProperty = {
     type: "string",
-    description: "Must match exactly 1 visible element. For a mode: \"layout\" page read, pass \"body\".",
+    description: "A selector accepted directly by Playwright Locator, matching exactly 1 visible element. " +
+      "Prefer an elementId from browser_snapshot. Do not pass locator code or options such as exact=true. " +
+      "For a mode: \"layout\" page read, pass \"body\".",
   };
   const frameOptions = (args: Record<string, unknown>): CaptureFrameOptions => ({
     ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
@@ -433,12 +435,12 @@ export function componentCaptureToolDefinitions(
   const target = (args: Record<string, unknown>) => {
     const selector = typeof args.selector === "string" ? requireText(args.selector, "selector") : undefined;
     const elementId = typeof args.elementId === "string" ? requireText(args.elementId, "elementId") : undefined;
-    if (Boolean(selector) === Boolean(elementId)) {
-      throw new Error("Pass either selector or elementId, but not both.");
+    if (!selector && !elementId) {
+      throw new Error("Pass selector or elementId. Prefer elementId from the current browser_snapshot.");
     }
     return {
-      ...(selector ? { selector } : {}),
       ...(elementId ? { elementId } : {}),
+      ...(!elementId && selector ? { selector } : {}),
       ...(typeof args.frame === "string" ? { frame: requireText(args.frame, "frame") } : {}),
     };
   };
